@@ -26,7 +26,11 @@ jobs:
       matrix:
         python-version: ['3.12', '3.14.10']
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -52,7 +56,11 @@ jobs:
     timeout-minutes: 10
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.14.10'
@@ -65,7 +73,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.12'
@@ -82,7 +94,11 @@ jobs:
       matrix:
         python-version: ['3.12', '3.14.10']
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -128,7 +144,11 @@ jobs:
       # Одноразовая сервис-БД job'а: fixture-тесты пишут только сюда, не в application DSN.
       SISYPHUS_TEST_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.14.10'
@@ -165,7 +185,11 @@ jobs:
       DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
       SISYPHUS_TEST_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.14.10'
@@ -214,7 +238,11 @@ jobs:
       # pg_dump/pg_restore берутся из контейнера PG16, а не из psql хоста.
       SISYPHUS_PG_CLIENT_CONTAINER: pg-client
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.14.10'
@@ -291,7 +319,11 @@ jobs:
     env:
       DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.14.10'
@@ -329,7 +361,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
 
       - uses: astral-sh/setup-uv@v5
         with:
@@ -371,7 +407,11 @@ jobs:
     env:
       DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
     steps:
-      - uses: actions/checkout@v5
+      # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
+      # в sha256-репо, поэтому дерево забирает ручной shallow clone.
+      # Раннерный git >= 2.56 поддерживает sha256-протокол.
+      - name: Checkout (sha256 repo)
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.14.10'
