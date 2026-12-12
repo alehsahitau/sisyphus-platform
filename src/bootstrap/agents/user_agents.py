@@ -1,0 +1,358 @@
+"""Per-user скомпилированные агенты с MCP-инструментами пользователя.
+
+Почему не в `AgentRegistry`: реестр кэширует граф по имени спека и общий для
+процесса, а набор инструментов здесь зависит от пользователя и версии его
+каталога. Кэш ключуется `(agent_id, user_id, provider, model, revision, hash)`
+и ограничен LRU, чтобы память не росла с числом пользователей.
+
+Отдельный граф на пользователя выбран вместо динамического middleware:
+плата — пересборка при изменении каталога; выигрыш — штатный `ToolNode`,
+статический `interrupt_on` и отсутствие состояния графа.
+
+Кэш не является разрешением: инвалидация каталога провайдеров живёт только в
+процессе, где вызван сценарий, поэтому провайдер перепроверяется и перед
+выдачей из кэша, и перед публикацией собранного графа.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from src.agent_core.agents.factory import build_agent
+from src.agent_core.mcp.policy import tool_alias
+from src.agent_core.models.errors import ProviderConfigError
+from src.application.errors import InvalidCommandError
+from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools, user_server_alias
+from src.infrastructure.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from langchain_core.language_models import BaseChatModel
+
+    from src.agent_core.registry import AgentRegistry
+    from src.agent_core.registry.registry import AgentHandle
+    from src.application.llm.service import UserLLMProviderService
+    from src.application.mcp.dto import ExposedMCPTool
+    from src.application.mcp.ports import MCPAuditPort
+    from src.application.mcp.service import UserMCPService
+    from src.domain.llm_provider import UserLLMProvider
+    from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+
+__all__ = ['UserAgentProvider']
+
+_log = get_logger(__name__)
+
+#: Сколько пользовательских графов держать в памяти процесса.
+_MAX_CACHED_AGENTS = 16
+
+
+@dataclass(slots=True)
+class _Entry:
+    """Готовый граф и версия каталога, из которой он собран."""
+
+    handle: AgentHandle
+    revision: str
+
+
+class UserAgentProvider:
+    """Разрешает `AgentHandle` с учётом MCP-инструментов конкретного пользователя."""
+
+    def __init__(
+        self,
+        *,
+        registry: AgentRegistry,
+        service: UserMCPService,
+        credentials: InMemoryMCPCredentialStore,
+        audit: MCPAuditPort | None = None,
+        model_builder: Callable[[str, str, str], BaseChatModel] | None = None,
+        user_llm: UserLLMProviderService | None = None,
+        builtin_providers: frozenset[str] = frozenset(),
+        max_entries: int = _MAX_CACHED_AGENTS,
+    ) -> None:
+        """Собрать провайдер.
+
+        Args:
+            registry: Реестр базовых спеков процесса.
+            service: Каталог пользовательских MCP-серверов.
+            credentials: Сессионные ключи MCP (только память).
+            audit: Durable-аудит вызовов MCP (best-effort).
+            model_builder: Сборка чат-модели по `(provider, model, api_key)`;
+                по умолчанию используется `LLMConfig` процесса.
+            user_llm: Каталог пользовательских LLM-провайдеров.
+            builtin_providers: Имена провайдеров из `LLMConfig`.
+            max_entries: Предел кэша пользовательских графов.
+        """
+        self._registry = registry
+        self._service = service
+        self._credentials = credentials
+        self._audit = audit
+        self._model_builder = model_builder or _default_model_builder
+        self._user_llm = user_llm
+        self._builtin_providers = frozenset(builtin_providers)
+        self._max_entries = max(1, max_entries)
+        self._entries: OrderedDict[tuple[str, str, str, str, str, str], _Entry] = OrderedDict()
+        self._locks: dict[tuple[str, str, str, str, str, str], asyncio.Lock] = {}
+
+    async def resolve(
+        self,
+        agent_id: str,
+        user_id: str,
+        *,
+        provider: str = '',
+        model: str = '',
+        api_key: str = '',
+    ) -> AgentHandle:
+        """Вернуть граф пользователя: с MCP-инструментами и выбранной моделью.
+
+        Сбой сборки MCP не должен отменять ход: пользователь получает базового
+        агента без внешних инструментов, причина остаётся в логе.
+        """
+        exposed: list[ExposedMCPTool] = []
+        revision = ''
+        base_spec = self._registry.get_spec(agent_id)
+        if base_spec.capabilities.allow_user_mcp and self._service.policy.enabled and user_id:
+            try:
+                exposed = await self._service.exposed_tools(user_id)
+                revision = self._service.revision_for(exposed) if exposed else ''
+            except Exception as exc:  # noqa: BLE001 - каталог не должен блокировать чат
+                _log.warning(
+                    'каталог MCP пользователя недоступен',
+                    extra={'agent': agent_id, 'error_type': type(exc).__name__},
+                )
+                exposed = []
+        selected = bool(provider or model or api_key)
+        if not exposed and not selected:
+            return await self._registry.get_handle(agent_id)
+        key_hash = hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:16] if api_key else ''
+        key = (agent_id, user_id, provider, model, revision, key_hash)
+        cached = self._entries.get(key)
+        if cached is not None:
+            await self._revalidate(
+                key=key,
+                agent_id=agent_id,
+                user_id=user_id,
+                provider=provider,
+                stage='cache_hit',
+            )
+            self._entries.move_to_end(key)
+            return cached.handle
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                await self._revalidate(
+                    key=key,
+                    agent_id=agent_id,
+                    user_id=user_id,
+                    provider=provider,
+                    stage='cache_hit',
+                )
+                return cached.handle
+            handle = await self._build(
+                agent_id=agent_id,
+                user_id=user_id,
+                exposed=exposed,
+                provider=provider,
+                model=model,
+                api_key=api_key,
+            )
+            await self._revalidate(
+                key=key,
+                agent_id=agent_id,
+                user_id=user_id,
+                provider=provider,
+                stage='publish',
+            )
+            self._entries[key] = _Entry(handle=handle, revision=revision)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                evicted, _ = self._entries.popitem(last=False)
+                self._locks.pop(evicted, None)
+            _log.info(
+                'собран пользовательский агент',
+                extra={
+                    'agent': agent_id,
+                    'count': len(exposed),
+                    'revision': revision,
+                    'provider': provider,
+                    'model': model,
+                    'has_user_key': bool(api_key),
+                },
+            )
+            return handle
+
+    def invalidate(self, user_id: str) -> None:
+        """Сбросить все графы пользователя (после смены ключа/удаления сервера)."""
+        for key in [key for key in self._entries if key[1] == user_id]:
+            self._entries.pop(key, None)
+            self._locks.pop(key, None)
+
+    def clear(self) -> None:
+        """Очистить кэш (тесты/закрытие контейнера)."""
+        self._entries.clear()
+        self._locks.clear()
+
+    def _is_user_provider(self, provider: str) -> bool:
+        """Отличить пользовательский провайдер от встроенного профиля процесса."""
+        return bool(provider) and provider not in self._builtin_providers
+
+    async def _revalidate(
+        self,
+        *,
+        key: tuple[str, str, str, str, str, str],
+        agent_id: str,
+        user_id: str,
+        provider: str,
+        stage: str,
+    ) -> None:
+        """Перепроверить право исполнения перед выдачей и публикацией графа.
+
+        Инвалидация каталога действует только в процессе, где вызван сценарий,
+        поэтому ни попадание в кэш, ни завершённая сборка не доказывают, что
+        провайдер ещё разрешён. Отозванный провайдер не выдаётся и не
+        публикуется: типизированный отказ без молчаливой подмены модели. Окно
+        между проверкой и записью остаётся узким; его закрывает поколение на
+        ключ, а не ещё одно чтение.
+
+        Args:
+            key: Ключ кэша, под которым граф выдаётся или публикуется.
+            agent_id: Агент для журнала.
+            user_id: Владелец провайдера.
+            provider: Выбранный провайдер.
+            stage: `cache_hit` или `publish` для журнала.
+
+        Raises:
+            InvalidCommandError: Провайдер выключен, удалён, чужой или каталог выключен.
+        """
+        if not self._is_user_provider(provider):
+            return
+        try:
+            await self._usable_user_provider(user_id=user_id, provider=provider)
+        except InvalidCommandError as exc:
+            self._entries.pop(key, None)
+            _log.warning(
+                'отозванный провайдер не допущен к исполнению',
+                extra={
+                    'agent': agent_id,
+                    'user_id': user_id,
+                    'provider': provider,
+                    'stage': stage,
+                    'error_type': type(exc).__name__,
+                },
+            )
+            raise
+
+    async def _usable_user_provider(self, *, user_id: str, provider: str) -> UserLLMProvider:
+        """Вернуть пользовательского провайдера, разрешённого к исполнению.
+
+        Проверка идёт по первичному ключу: глобальный флаг каталога, владение и
+        `enabled` записи. Дешёвое чтение на каждом обращении — цена того, что
+        отзыв в другом процессе вступает в силу до следующего рестарта.
+
+        Raises:
+            InvalidCommandError: Каталог выключен, запись чужая/удалена или провайдер выключен.
+        """
+        if self._user_llm is None or not self._user_llm.policy.enabled:
+            raise InvalidCommandError('Пользовательские провайдеры выключены.')
+        entity = await self._user_llm.get_owned(user_id=user_id, provider_id=provider)
+        if entity is None:
+            raise InvalidCommandError('Провайдер не найден.')
+        if not entity.enabled:
+            raise InvalidCommandError('Провайдер выключен.')
+        return entity
+
+    async def _build(
+        self,
+        *,
+        agent_id: str,
+        user_id: str,
+        exposed: list[ExposedMCPTool],
+        provider: str,
+        model: str,
+        api_key: str,
+    ) -> AgentHandle:
+        """Собрать граф: базовая спека + инструменты пользователя + выбранная модель."""
+        base = self._registry.get_spec(agent_id)
+        tools = (
+            build_user_mcp_tools(
+                exposed=exposed,
+                credentials=self._credentials,
+                audit=self._audit,
+                grant_check=self._service.tool_allowed,
+            )
+            if exposed
+            else ()
+        )
+        interrupt_on = dict(base.capabilities.interrupt_on)
+        for item in exposed:
+            if bool(getattr(item.tool, 'requires_approval', True)):
+                name = tool_alias(user_server_alias(item.server_name), str(item.tool.name))
+                interrupt_on[name] = True
+        updates: dict[str, Any] = {
+            'tools': (*base.tools, *tools),
+            'capabilities': base.capabilities.model_copy(update={'interrupt_on': interrupt_on}),
+        }
+        if provider:
+            updates['provider'] = provider
+        if model:
+            updates['model_params'] = {**base.model_params, 'model': model}
+        spec = base.model_copy(update=updates)
+        chat_model = await self._chat_model(
+            user_id=user_id,
+            provider=provider,
+            model=model,
+            api_key=api_key,
+        )
+        return await build_agent(
+            spec,
+            model=chat_model,
+            checkpointer=self._registry.default_checkpointer,
+            store=self._registry.default_store,
+        )
+
+    async def _chat_model(
+        self,
+        *,
+        user_id: str,
+        provider: str,
+        model: str,
+        api_key: str,
+    ) -> BaseChatModel | None:
+        """Собрать модель: встроенный провайдер или пользовательский протокол."""
+        if not (provider or model or api_key):
+            return None
+        if self._is_user_provider(provider):
+            entity = await self._usable_user_provider(user_id=user_id, provider=provider)
+            from src.infrastructure.llm import build_user_chat_model  # noqa: PLC0415 - разрыв цикла импортов
+
+            try:
+                return build_user_chat_model(entity, model=model, api_key=api_key)
+            except ProviderConfigError as exc:
+                raise InvalidCommandError(
+                    'Не удалось собрать модель провайдера. Проверьте ключ и модель в настройках.',
+                    details={'provider': provider},
+                ) from exc
+        try:
+            return self._model_builder(provider, model, api_key)
+        except ProviderConfigError as exc:
+            raise InvalidCommandError(
+                'Не удалось собрать модель. Проверьте ключ и модель в настройках.',
+                details={'provider': provider},
+            ) from exc
+
+
+def _default_model_builder(provider: str, model: str, api_key: str) -> BaseChatModel:
+    """Собрать модель из `LLMConfig`; пользовательский ключ отключает общий кэш."""
+    from src.agent_core.models import get_chat_model  # noqa: PLC0415 - разрыв цикла импортов bootstrap/agent_core
+
+    overrides: dict[str, Any] = {}
+    if model:
+        overrides['model'] = model
+    if api_key:
+        overrides['api_key'] = api_key
+    return get_chat_model(provider or None, cache=not api_key, **overrides)

@@ -1,0 +1,2 @@
+# Production: схему меняет release-job, а не UI/worker.
+auto_setup = false

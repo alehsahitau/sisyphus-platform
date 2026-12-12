@@ -1,0 +1,513 @@
+"""Порты durable run core: состояние запуска и журнал событий.
+
+Реализации:
+    * in-memory — `tests.support.storage` (только тесты);
+    * PostgreSQL — `src.infrastructure.persistence.runs.run_store_postgres`
+      (`app.runs` / `app.run_events` / `app.run_inputs`).
+
+Протоколы намеренно узкие: координатор (`RunCoordinator`) описывает политику
+(claim/lease/reconcile), а хранилище — только операции.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
+    from datetime import datetime
+
+    from src.application.conversations.dto import FinalReply
+    from src.application.conversations.ports import ConversationRepositoryPort
+    from src.application.events import EventKind, RunStatus
+    from src.application.runs.dto import (
+        QueuedRunMessage,
+        RunEventRecord,
+        RunLease,
+        RunMetrics,
+        RunRecord,
+        RunSnapshot,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class TurnAcceptContext:
+    """Порты, привязанные к одной транзакции приёма хода.
+
+    Действительны только внутри `TurnAcceptUnitOfWorkPort.begin()`: выход из
+    контекста фиксирует или откатывает транзакцию, после чего порты нельзя
+    использовать повторно.
+    """
+
+    conversations: ConversationRepositoryPort
+    runs: TurnAcceptRunsPort
+
+
+@runtime_checkable
+class TurnAcceptRunsPort(Protocol):
+    """Минимум run-хранилища, нужный транзакции приёма."""
+
+    async def accept_with_input(
+        self,
+        *,
+        run: RunRecord,
+        prompt: str | None,
+        secrets: Mapping[str, str] | None = None,
+        fingerprint: str | None = None,
+    ) -> tuple[RunRecord, bool]:
+        """Атомарно сохранить запуск и вход в транзакции контекста."""
+        ...
+
+
+@runtime_checkable
+class TurnAcceptUnitOfWorkPort(Protocol):
+    """Транзакция приёма: разговор, сообщение, запуск и вход фиксируются вместе."""
+
+    def begin(self) -> AbstractAsyncContextManager[TurnAcceptContext]:
+        """Открыть транзакцию; выход без исключения фиксирует, исключение откатывает."""
+        ...
+
+
+@runtime_checkable
+class RequiredCredentialsResolverPort(Protocol):
+    """Серверный вывод несекретных имён ключей, нужных запуску на resume.
+
+    Значения ключей порт не видит и не возвращает: наружу и в БД идут только
+    имена (`llm:<provider>`, `mcp:<server>`).
+    """
+
+    async def resolve(self, *, user_id: str, provider: str) -> tuple[str, ...]:
+        """Вернуть имена требуемых ключей для пользователя и выбранного провайдера."""
+        ...
+
+
+@runtime_checkable
+class RunRepositoryPort(Protocol):
+    """Хранилище состояния запусков."""
+
+    async def create(self, run: RunRecord) -> RunRecord:
+        """Вставить запись запуска без входа (служебные и тестовые пути).
+
+        Пользовательский ход принимается через `accept_with_input`, чтобы запуск
+        и его вход не расходились.
+        """
+        ...
+
+    async def accept_with_input(
+        self,
+        *,
+        run: RunRecord,
+        prompt: str | None,
+        secrets: Mapping[str, str] | None = None,
+        fingerprint: str | None = None,
+    ) -> tuple[RunRecord, bool]:
+        """Атомарно сохранить запуск и его неизменяемый вход.
+
+        Запуск и `app.run_inputs` появляются одной транзакцией: состояния
+        «запуск есть, входа нет» не возникает, и worker не захватит запуск
+        раньше, чем сохранён ход.
+
+        Повтор с тем же `(conversation_id, idempotency_key)` не создаёт второй
+        запуск и не перезаписывает prompt. Секреты дозаполняются, только пока
+        запуск ещё `accepted` и в строке их нет. Если сохранённый fingerprint
+        расходится с переданным, поднимается `IdempotencyConflictError`.
+
+        Args:
+            run: Подготовленная запись запуска (без входа).
+            prompt: Текст хода; `None` — вход не сохраняется (совместимый путь дозаполнения секретов).
+            secrets: Кратковременные ключи MCP; в fingerprint не входят.
+            fingerprint: SHA-256 структурного содержимого команды; `None` —
+                сравнение не выполняется (прямой вызов без ключа идемпотентности).
+
+        Returns:
+            Пару `(запись запуска, создан ли запуск этим вызовом)`.
+
+        Raises:
+            AccountDeletedError: Аккаунт владельца удалён (durable tombstone).
+            IdempotencyConflictError: Тот же ключ связан с другой командой.
+            BusyError: В разговоре уже есть активный запуск с другим ключом.
+        """
+        ...
+
+    async def get(self, run_id: str) -> RunRecord | None:
+        """Вернуть запуск по идентификатору либо `None`."""
+        ...
+
+    async def get_run_snapshot(
+        self,
+        *,
+        run_id: str,
+        after_seq: int = -1,
+        limit: int = 500,
+    ) -> RunSnapshot | None:
+        """Прочитать запуск и страницу журнала одним согласованным чтением.
+
+        Нужен восстановлению проекции после reload/reconnect: два отдельных
+        чтения (`get` + `list_after`) давали разрыв «статус уже финальный, а
+        событие ещё нет» и стоили лишний round-trip на каждый тик polling'а.
+
+        Реализация обязана вернуть `None` только при отсутствии запуска;
+        `events` — события с `seq > after_seq` по возрастанию, не больше
+        `limit`; `next_seq` — `seq` последнего отданного события либо
+        `after_seq`, если событий нет. Проверка владельца остаётся у вызывающего
+        кода: порт не знает про principal.
+        """
+        ...
+
+    async def find_active_by_conversation(self, conversation_id: str) -> RunRecord | None:
+        """Вернуть активный запуск разговора (accepted/running/awaiting_decision)."""
+        ...
+
+    async def find_latest_by_conversation(self, conversation_id: str) -> RunRecord | None:
+        """Вернуть последний запуск разговора в любом статусе.
+
+        Нужен восстановлению экрана после reload: у терминального запуска нет
+        активной записи, но его статус и причина обязаны дойти до пользователя.
+        """
+        ...
+
+    async def list_for_user(self, *, user_id: str, limit: int = 50) -> tuple[RunRecord, ...]:
+        """Вернуть последние запуски пользователя от новых к старым (workspace history)."""
+        ...
+
+    async def find_by_idempotency_key(self, *, conversation_id: str, idempotency_key: str) -> RunRecord | None:
+        """Найти запуск по ключу идемпотентности в рамках разговора."""
+        ...
+
+    async def list_awaiting_before(self, *, cutoff: datetime, limit: int) -> tuple[RunRecord, ...]:
+        """Вернуть `awaiting_decision`, не обновлявшиеся после `cutoff`."""
+        ...
+
+    async def delete_stale_inputs(self, *, cutoff: datetime, limit: int) -> int:
+        """Удалить входы незавершённых запусков старше `cutoff`; вернуть число."""
+        ...
+
+    async def save_input(
+        self,
+        *,
+        run_id: str,
+        prompt: str,
+        now: datetime,
+        secrets: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Сохранить входной ход запуска и кратковременные секреты до claim.
+
+        Returns:
+            `True`, если вход вставлен; `False`, если он уже существует:
+            повторная доставка не перезаписывает первый ход.
+        """
+        ...
+
+    async def get_input(self, run_id: str) -> str | None:
+        """Вернуть входной ход запуска либо `None`, если он уже удалён."""
+        ...
+
+    async def get_input_secrets(self, run_id: str) -> dict[str, str]:
+        """Вернуть секреты запуска (до очистки worker'ом); пустой dict, если нет."""
+        ...
+
+    async def set_input_secrets(self, run_id: str, secrets: Mapping[str, str]) -> None:
+        """Дозаполнить секреты запуска перед resume (только память/кратковременная колонка)."""
+        ...
+
+    async def drop_input_secrets(self, run_id: str) -> None:
+        """Очистить секреты запуска сразу после claim."""
+        ...
+
+    async def delete_input(self, run_id: str) -> None:
+        """Удалить входной ход (privacy: нужен только до терминального статуса)."""
+        ...
+
+    async def list_claimable(
+        self,
+        *,
+        now: datetime,
+        limit: int,
+        max_active_per_user: int | None = None,
+    ) -> list[str]:
+        """Вернуть идентификаторы запусков, доступных для claim (FIFO, не больше `limit`).
+
+        Кандидаты: только `accepted` с входом или `resume_payload` (HITL или
+        checkpoint-resume). `running` с истёкшим lease не отдаётся: reconcile сначала
+        возвращает его в очередь или помечает `interrupted`. Список — подсказка:
+        окончательное решение принимает атомарный `claim`.
+
+        `max_active_per_user` отсекает пользователей, у которых уже столько же
+        `running`-запусков: их новые запуски остаются в `accepted` («подготовка»).
+        """
+        ...
+
+    async def requeue(self, *, run_id: str, decisions: Sequence[Mapping[str, str]], now: datetime) -> RunRecord | None:
+        """Вернуть `awaiting_decision` в очередь на возобновление с решениями HITL.
+
+        Переводит запуск в `accepted`, сохраняет `resume_payload`, сбрасывает
+        `resume_count` и снимает устаревший маркер checkpoint-resume. `None` —
+        запуск не найден или уже не ждёт решения (идемпотентность повторного
+        клика — на уровне use case).
+        """
+        ...
+
+    async def save_resume_budget(self, *, run_id: str, budget: dict[str, object], now: datetime) -> None:
+        """Сохранить накопленный бюджет паузы HITL рядом с будущими решениями."""
+        ...
+
+    async def claim(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        lease_seconds: float,
+        now: datetime,
+        max_active_per_user: int | None = None,
+    ) -> RunRecord | None:
+        """Захватить конкретный запуск: `accepted`/истёкший lease → `running` + lease.
+
+        Это низкоуровневая операция над одной записью, а не выбор кандидатов:
+        `running` с истёкшим lease она **разрешает** перехватить, потому что
+        решение «считать ли такой запуск брошенным» принимает вызывающий код.
+        Политика worker'а (`list_claimable` + `reconcile_stale`) истёкший `running`
+        сначала возвращает в очередь на checkpoint-resume, а после лимита попыток
+        помечает `interrupted` и повторно не исполняет.
+
+        Если задан `max_active_per_user`, claim отклоняется, когда у владельца уже
+        столько же запусков в `running`; запуск остаётся `accepted` и ждёт слота.
+
+        Returns:
+            Обновлённый запуск либо `None`, если он уже терминальный, удерживается
+            другим worker'ом или исчерпал лимит пользователя.
+        """
+        ...
+
+    async def request_cancel(self, *, run_id: str, now: datetime) -> RunRecord | None:
+        """Durable-запрос отмены: выставить `cancel_requested_at` (идемпотентно).
+
+        Отмена не терминальна сама по себе: выполняющий процесс обязан остановиться
+        кооперативно и зафиксировать `cancelled`. `None` — запуск не найден/терминален.
+        """
+        ...
+
+    async def is_cancel_requested(self, run_id: str) -> bool:
+        """Вернуть `True`, если для запуска запрошена отмена."""
+        ...
+
+    async def request_steer(self, *, run_id: str, now: datetime) -> RunRecord | None:
+        """Durable-запрос «доставить очередь сейчас»: выставить `steer_requested_at`.
+
+        Допустим только для `running`: на паузе HITL сообщение сначала ждёт решения.
+        """
+        ...
+
+    async def is_steer_requested(self, run_id: str) -> bool:
+        """Вернуть `True`, если исполнитель должен прервать ход ради очереди."""
+        ...
+
+    async def clear_steer(self, *, run_id: str, now: datetime, lease: RunLease | None = None) -> None:
+        """Снять флаг после того, как сообщения влиты в граф.
+
+        С `lease` флаг снимает только владелец текущей попытки: протухший процесс
+        не должен обслуживать просьбу, адресованную уже другой попытке.
+        `None` оставлен служебным вызовам без lease (тесты, ручная очистка).
+        """
+        ...
+
+    async def heartbeat(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        lease_seconds: float,
+        now: datetime,
+        attempt: int | None = None,
+    ) -> bool:
+        """Продлить lease; `False`, если запуск потерян или lease уже у другого worker'а.
+
+        Если передан `attempt`, продление разрешено только этой попытке: протухший
+        процесс не должен выглядеть владельцем после перехвата.
+        """
+        ...
+
+    async def transition(
+        self,
+        *,
+        run_id: str,
+        status: RunStatus,
+        now: datetime,
+        worker_id: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        attempt: int | None = None,
+    ) -> RunRecord | None:
+        """Сменить статус запуска (терминальный или `awaiting_decision`).
+
+        Если передан `worker_id`, смена разрешена только владельцу lease; с
+        `attempt` — только указанной попытке, иначе протухший процесс выглядел
+        бы владельцем после перехвата. Терминальный переход снимает
+        `steer_requested_at` так же, как `finalize`: просьбу «доставить сейчас»
+        после финала обслуживать некому.
+
+        Returns:
+            Обновлённую запись, уже достигнутый статус (идемпотентный повтор)
+            либо `None`, если запуск не найден или переход запрещён.
+        """
+        ...
+
+    async def touch_last_seq(self, *, run_id: str, seq: int, now: datetime, lease: RunLease | None = None) -> None:
+        """Зафиксировать последний сохранённый `seq` журнала.
+
+        С `lease` обновление выполняется только владельцем текущей попытки.
+        """
+        ...
+
+    async def reconcile_stale(self, *, now: datetime) -> int:
+        """Вернуть просроченный `running` в очередь или прервать после лимита.
+
+        Лимит считается по `resume_count`, а не по `attempt`: HITL-resume после
+        падения получает ровно одну checkpoint-попытку. Терминальные переходы
+        обязаны писать `run.terminal` и метрику в той же транзакции.
+
+        Returns:
+            Количество восстановленных запусков (requeue + interrupted).
+        """
+        ...
+
+
+@runtime_checkable
+class RunFinalizerPort(Protocol):
+    """Атомарный финал запуска: событие, статус и удаление входа одной операцией."""
+
+    async def finalize(  # noqa: PLR0913 - контракт финала собран из именованных полей
+        self,
+        *,
+        run_id: str,
+        worker_id: str | None,
+        status: RunStatus,
+        event: RunEventRecord,
+        now: datetime,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        metrics: RunMetrics | None = None,
+        resume_payload: dict[str, object] | None = None,
+        attempt: int | None = None,
+        final_reply: FinalReply | None = None,
+    ) -> RunRecord | None:
+        """Зафиксировать терминальное событие и статус, удалить вход при терминале.
+
+        PostgreSQL-реализация применяет всё одной транзакцией; in-memory
+        сериализует операции одним lock'ом. Проверка владельца lease входит в
+        операцию: чужой `worker_id` не пишет событие и не меняет статус. Если
+        передан `attempt`, финал разрешён только этой попытке.
+        `metrics` пишутся в `app.run_metrics` в той же транзакции, если переданы.
+        `resume_payload` сливается с payload паузы в той же транзакции: бюджет
+        HITL не теряется между финалом и следующим сегментом.
+        `final_reply` пишется в `app.conversations`/`app.messages` той же
+        транзакцией: иначе `completed` мог бы пережить сбой записи истории.
+
+        Терминальная реализация может сама закрыть остаток очереди сообщений
+        (`app.run_messages: queued → cancelled`) и объявить это признаком
+        `cancels_pending_messages = True`. При `False` (или отсутствии признака)
+        worker обязан вызвать `RunMessageQueuePort.cancel_pending`: иначе
+        сообщение, принятое после последнего вызова модели, останется `queued`
+        у завершённого запуска.
+
+        Returns:
+            Обновлённая запись либо `None`, если запуск уже завершён или lease чужой.
+        """
+        ...
+
+
+@runtime_checkable
+class RunMessageQueuePort(Protocol):
+    """Очередь сообщений пользователя внутри активного запуска."""
+
+    async def enqueue(
+        self,
+        message: QueuedRunMessage,
+        *,
+        idempotency_key: str,
+        limit: int,
+    ) -> QueuedRunMessage:
+        """Поставить сообщение в очередь атомарно с проверкой лимита и статуса.
+
+        Повтор ключа возвращает существующее сообщение даже при полной очереди и
+        терминальном запуске: оно было принято, когда запуск ещё исполнялся.
+        Проверка лимита, терминального статуса и вставка — одна операция, иначе
+        две параллельные постановки обходили бы предел, а сообщение, попавшее в
+        окно между чтением статуса и финалом, оседало бы `queued` навсегда.
+
+        Raises:
+            InvalidCommandError: Очередь заполнена или запуск уже терминальный.
+        """
+        ...
+
+    async def count_pending(self, run_id: str) -> int:
+        """Сколько сообщений ещё не доставлено."""
+        ...
+
+    async def list_pending(self, run_id: str, *, limit: int = 3) -> tuple[QueuedRunMessage, ...]:
+        """Вернуть очередь в порядке поступления."""
+        ...
+
+    async def mark_delivered(self, message_ids: Sequence[str], *, now: datetime) -> int:
+        """Пометить доставленными; идемпотентно по `message_id`."""
+        ...
+
+    async def cancel_pending(self, run_id: str, *, now: datetime) -> int:
+        """Отменить не доставленный остаток очереди завершённого запуска.
+
+        Строка не удаляется, а переходит в `cancelled`: пользователь видит, что
+        сообщение было принято, но не доставлено. Вызывается терминальной
+        транзакцией финала (PostgreSQL) либо worker'ом, если финализатор этим не
+        владеет.
+
+        Returns:
+            Сколько сообщений переведено из `queued` в `cancelled`.
+        """
+        ...
+
+
+@runtime_checkable
+class RunEventStorePort(Protocol):
+    """Журнал application-событий запуска."""
+
+    async def append(self, events: Sequence[RunEventRecord], *, lease: RunLease | None = None) -> int:
+        """Добавить события и вернуть последний `seq` (идемпотентно по `event_id`).
+
+        Если передан `lease`, событие принимается только от владельца текущей
+        попытки; в противном случае возвращается `-1` без записи.
+        """
+        ...
+
+    async def list_after(self, *, run_id: str, after_seq: int = -1, limit: int = 500) -> list[RunEventRecord]:
+        """Вернуть события с `seq > after_seq` в порядке возрастания (bounded)."""
+        ...
+
+    async def last_seq(self, run_id: str) -> int:
+        """Вернуть максимальный сохранённый `seq` (`-1`, если событий нет).
+
+        Источник истины для продолжения последовательности: `app.runs.last_seq`
+        обновляется отдельной транзакцией и может отставать после падения процесса.
+        """
+        ...
+
+    async def find_last(self, *, run_id: str, kind: EventKind) -> RunEventRecord | None:
+        """Вернуть последнее событие указанного вида (`None`, если его нет).
+
+        Смысловая причина исхода (`error`, `degraded_reason`, `answer_caveat`)
+        живёт только в payload `run.terminal`, поэтому восстановление экрана
+        читает именно это событие, а не страницу журнала целиком.
+        """
+        ...
+
+
+__all__ = [
+    'RequiredCredentialsResolverPort',
+    'RunEventStorePort',
+    'RunFinalizerPort',
+    'RunMessageQueuePort',
+    'RunRepositoryPort',
+    'TurnAcceptContext',
+    'TurnAcceptRunsPort',
+    'TurnAcceptUnitOfWorkPort',
+]

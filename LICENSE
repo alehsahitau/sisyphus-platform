@@ -1,0 +1,68 @@
+SISYPHUS PLATFORM — PROPRIETARY SOFTWARE LICENSE
+
+Copyright (c) 2025-2026 Aleh (GitHub: alehsahitau, alehsahitau@gmail.com).
+All rights reserved.
+
+1. OWNERSHIP
+The software "Sisyphus Platform", including its source code, object code, user
+interface, documentation, configuration, prompts, database schemas, tests,
+design, and all derivative works (the "Software"), is the exclusive property
+of the copyright holder named above (the "Licensor") and is protected by
+copyright and other intellectual property laws.
+
+2. NO LICENSE GRANTED
+No license or right of any kind is granted by this file, by access to the
+repository, or by any other means, except under a separate written agreement
+signed by the Licensor. Without such prior written consent, you may NOT:
+  (a) use, run, install, or deploy the Software, in whole or in part;
+  (b) copy, reproduce, download, mirror, or archive it;
+  (c) modify, translate, adapt, or create derivative works;
+  (d) distribute, publish, sublicense, sell, rent, lease, or lend it;
+  (e) provide it, or any part of it, as a hosted, SaaS, or managed service;
+  (f) reverse engineer, decompile, or disassemble it, except to the extent
+      such restriction is prohibited by applicable mandatory law;
+  (g) use it, its code, or its outputs to train, fine-tune, or evaluate
+      machine learning models;
+  (h) remove or alter any copyright, license, or proprietary notices.
+
+3. THIRD-PARTY COMPONENTS
+The Software uses third-party open-source and source-available components
+listed in THIRD_PARTY_NOTICES.md. Those components are NOT owned by the
+Licensor and are governed exclusively by their own licenses (including MIT,
+BSD-3-Clause, ISC, Apache-2.0, PostgreSQL License, LGPL-3.0, and Elastic
+License 2.0). Nothing in this License restricts any right granted to you by
+those licenses with respect to those components. In particular, where a
+component is licensed under the GNU LGPL-3.0 (e.g. psycopg), you retain the
+right to modify and replace that component and to reverse engineer for the
+purpose of debugging such modifications, as required by that license.
+Components licensed under the Elastic License 2.0 (Arize Phoenix) remain
+subject to that license's restriction on providing them as a hosted or
+managed service.
+
+4. CONFIDENTIALITY
+The source code is confidential. Any person who obtains access to it,
+authorized or not, must keep it confidential and must not disclose it.
+
+5. CONTRIBUTIONS
+Any contribution submitted to the Licensor becomes the property of the
+Licensor, or is licensed to the Licensor on an exclusive, perpetual,
+irrevocable, worldwide, royalty-free basis, unless agreed otherwise in writing.
+
+6. TERMINATION AND ENFORCEMENT
+Any use not expressly authorized in writing is an infringement. Upon
+infringement, any permission previously granted terminates automatically and
+you must immediately cease use and destroy all copies. The Licensor reserves
+all legal remedies, including injunctive relief and damages.
+
+7. NO WARRANTY; LIMITATION OF LIABILITY
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE SOFTWARE IS PROVIDED "AS IS",
+WITHOUT WARRANTY OF ANY KIND. THE LICENSOR SHALL NOT BE LIABLE FOR ANY
+DAMAGES ARISING FROM ANY USE OF THE SOFTWARE.
+
+8. GOVERNING LAW
+This License is governed by the laws of the Republic of Poland. Courts
+competent for Gdańsk, Poland, have exclusive jurisdiction, without prejudice
+to mandatory consumer protection rules.
+
+9. CONTACT
+Licensing inquiries: alehsahitau@gmail.com

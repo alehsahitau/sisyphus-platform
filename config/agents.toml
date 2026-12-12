@@ -1,0 +1,107 @@
+# Runtime-настройки core-движка агентов (`deepagents.create_deep_agent`), настройки — src/agent_core/agents/settings.py.
+# Приоритет источников: init kwargs -> env (AGENT_*) -> .env -> этот файл -> secrets;
+# Профильный оверлей `config/<name>.<profile>.toml` читается, только если файл существует.
+
+# Предел шагов графа: фабрика берёт max(этот предел, минимум по составу графа),
+# значение ниже вычисленного не применяется. Оставьте закомментированным, чтобы
+# бюджет следовал за стеком; повышайте только осознанно.
+# recursion_limit = 1000
+
+# Пол для лимита саб-агента. Обычно не нужен: лимит вычисляется по графу
+# субагента и его middleware-бюджетам (`[subagent_capabilities]`).
+# subagent_recursion_limit = 200
+
+# Глубина делегирования: 0 — делегирование выключено, 1 — только прямые саб-агенты.
+max_subagent_depth = 2
+
+# Провайдер по умолчанию для агентов; при отсутствии решает LLMConfig (ollama).
+# default_provider = "ollama"
+
+# Настраивать трейсинг Phoenix при сборке агента (идемпотентно).
+tracing = true
+
+# Класть длину системного промпта в метаданные спанов (сам промпт и так в спанах модели).
+capture_prompt_in_metadata = true
+
+# Режим стрима LangGraph по умолчанию: values | updates | messages | debug.
+stream_default = "values"
+
+# Дефолты AgentCapabilities: применяются к каждому AgentSpec, который не задал
+# поле явно. Меняются здесь, а не в коде спек агентов.
+[capabilities]
+todo_list = true
+# Окно истории: при 40 сообщениях старая часть сжимается, последние 20
+# остаются дословно. Продолжение давнего чата не теряет контекст молча.
+summarization = true
+summarization_trigger = 40
+summarization_keep = 20
+model_call_limit = 100
+tool_call_limit = 50
+# Мягкий выход из цикла: на 75% лимита модель получает предупреждение «сузь план»,
+# на предпоследнем вызове инструменты снимаются и запрашивается synthesis-итог.
+# `ModelCallLimitMiddleware` остаётся жёстким backstop'ом: run завершается `degraded(budget_finalize)`.
+budget_finalize = true
+budget_warn_fraction = 0.75
+# Защита от циклов: одинаковый вызов `tool + args` 5 раз подряд блокируется,
+# run получает `degraded(stuck_loop)`, а следующий вызов модели идёт без tools.
+loop_guard = true
+loop_guard_threshold = 5
+# Мягкие бюджеты запуска: при превышении run получает статус `degraded`
+# (`token_budget`/`time_budget`), но не обрывается на полуслове.
+# max_total_tokens = 60000
+# max_wall_clock_sec = 300.0
+# max_cost_usd = 0.50  # требует [pricing.<provider:model>] в config/llm.toml
+model_retries = 2
+tool_retries = 1
+# Ретраить только идемпотентные инструменты. `propose_memory`/`propose_procedure`
+# (кандидаты памяти), `propose_support_issue`, write/destructive MCP-инструменты и
+# `execute` ретраить нельзя: для side effects нужен статус операции, а не повтор.
+retryable_tools = [
+  "search_memory",
+  "fetch_public_document",
+  "search_public_web",
+  "search_product_docs",
+  "get_run_diagnostics",
+]
+handle_tool_errors = true
+allow_external_fallback = false
+# end — завершить run по достижении лимита, error — поднять ошибку.
+limit_exit_behavior = "end"
+# Режим доступа к инструментам виртуальной ФС (`FilesystemMiddleware` из `deepagents`):
+# all — все инструменты ФС; read_only — только ls/read_file/glob/grep; none — скрыть инструменты ФС.
+filesystem_mode = "read_only"
+# Разрешать ли shell-инструмент `execute` (требует изолированный SandboxBackendProtocol).
+allow_shell_execute = false
+# Автоматически добавлять ли `general-purpose` саб-агента из `deepagents`.
+general_purpose_subagent = false
+# Способ публикации `SubAgentSpec`: tools — отдельные `task_<name>` с трассировкой
+# Phoenix; native — единый `task` через `create_deep_agent(subagents=...)`;
+# both — оба механизма одновременно.
+subagent_mode = "tools"
+
+# Дефолты AgentCapabilities субагентов: узкая задача, middleware-бюджеты обязаны
+# срабатывать раньше предохранителя шагов — честный `degraded` вместо
+# `GraphRecursionError`; лимит шагов при этом вычисляется по графу субагента.
+[subagent_capabilities]
+model_call_limit = 15
+tool_call_limit = 10
+
+# Промпты субагентов: ключ `<agent>/<subagent>`. Значение переопределяет
+# `SubAgentSpec.system_prompt` из кода без релиза; неизвестный ключ — ошибка
+# сборки реестра. Пример:
+# [subagent_prompts]
+# "assistant/reviewer" = """Ты строгий ревьюер результатов."""
+
+# Делегирование саб-агентам: тексты, которые видит модель, и метки для Phoenix.
+[delegation]
+# Тег спанов Phoenix для запусков саб-агентов.
+tag = "subagent"
+
+# Описание инструмента `task_<name>`: {description} подставляется из SubAgentSpec.
+# Это часть промпта родителя — правится здесь, без изменения кода.
+tool_description_template = """{description}
+
+Делегируй этому саб-агенту законченную подзадачу одним вызовом: он не видит историю диалога, поэтому в `task` опиши задачу, входные данные и требуемый формат результата. Вернётся только итоговый ответ саб-агента."""
+
+# Ответ родителю, если саб-агент не вернул текста.
+empty_result_message = "Саб-агент не вернул текстового результата."

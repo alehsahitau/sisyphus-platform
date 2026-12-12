@@ -1,0 +1,502 @@
+"""Durable worker: claim → execute/resume → heartbeat → терминальный статус.
+
+Почему отдельный сценарий, а не код в UI: запуск должен переживать закрытую вкладку
+и рестарт процесса. Worker — единственный писатель событий в durable-режиме, поэтому
+у UI остаётся один путь доставки: чтение `app.run_events` по курсору.
+
+Протокол одного запуска:
+    1. `claim()` — атомарно захватить запуск по lease (чужой живой lease не отбирается);
+    2. heartbeat в фоне продлевает lease; потеря lease останавливает обработку;
+    3. вход берётся из `app.run_inputs`, либо (если есть `resume_payload`) вызывается
+       `resume()` с решениями HITL;
+    4. каждое событие пишется в журнал с монотонным `seq`; дельты батчируются;
+    5. терминальный статус фиксируется `finish()`, вход удаляется (privacy minimization).
+
+`RunWorker` владеет циклом claim/reconcile и слотами; протокол чтения потока
+вынесен в `WorkerExecutionMixin`, запись терминального статуса и истории —
+в `WorkerFinalizeMixin`. Модуль зависит только от портов прикладного слоя и не
+знает про UI-фреймворк.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from src.application.runs.policy import CANCELLED_MESSAGE, INTERNAL_ERROR_MESSAGE
+from src.application.runs.worker_execution import WorkerExecutionMixin
+from src.application.runs.worker_finalize import WorkerFinalizeMixin
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+    from typing import Any
+
+    from src.application.approvals.ports import ProposalRepositoryPort
+    from src.application.conversations.history import ConversationHistoryService
+    from src.application.identity.ports import DeletionTombstonePort
+    from src.application.mcp.ports import MCPRunCredentialPort
+    from src.application.memory.jobs import MemoryJobService
+    from src.application.runs.coordinator import RunCoordinator
+    from src.application.runs.dto import RunRecord
+    from src.application.runs.ports import RunMessageQueuePort
+    from src.application.shared.observability import TraceContextFactory
+    from src.application.shared.ports import RunExecutorPort, RunResumerPort
+
+_log = logging.getLogger(__name__)
+
+#: Сколько вход (prompt и секреты) ждёт worker'а, прежде чем считается потерянным.
+STALE_INPUT_TTL = timedelta(hours=1)
+
+#: Размер накопленной дельты, после которого она уходит в журнал одной записью.
+DEFAULT_DELTA_FLUSH_CHARS = 64
+
+#: Потолок паузы между записями накопленной дельты, миллисекунды.
+DEFAULT_DELTA_FLUSH_MS = 100.0
+
+
+class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
+    """Исполнять durable-запуски в пределах `max_concurrent_runs` слотов.
+
+    Attributes:
+        worker_id: Идентификатор процесса-исполнителя (виден в `app.runs.leased_by`).
+    """
+
+    def __init__(  # noqa: PLR0913 - конфигурация worker'а задаётся явно
+        self,
+        *,
+        runs: RunCoordinator,
+        executor: RunExecutorPort,
+        resumer: RunResumerPort,
+        worker_id: str,
+        poll_interval: float = 1.0,
+        claim_batch: int = 5,
+        max_concurrent_runs: int = 1,
+        max_active_runs_per_user: int | None = None,
+        drain_timeout: float = 0.0,
+        delta_flush_chars: int = DEFAULT_DELTA_FLUSH_CHARS,
+        delta_flush_interval: float = DEFAULT_DELTA_FLUSH_MS / 1000.0,
+        proposals: ProposalRepositoryPort | None = None,
+        history: ConversationHistoryService | None = None,
+        expire_stale: Callable[[], Awaitable[int]] | None = None,
+        sweep_deleted: Callable[[], Awaitable[int]] | None = None,
+        memory_jobs: MemoryJobService | None = None,
+        mcp_credentials: MCPRunCredentialPort | None = None,
+        tombstones: DeletionTombstonePort | None = None,
+        goal_progress: Any | None = None,
+        reconcile_goals: Callable[[], Awaitable[int]] | None = None,
+        flush_tracing: Callable[[], object] | None = None,
+        id_factory: Callable[[], str] | None = None,
+        run_messages: RunMessageQueuePort | None = None,
+        trace_context: TraceContextFactory | None = None,
+    ) -> None:
+        """Собрать worker.
+
+        Args:
+            runs: Координатор durable-состояния (claim/lease/журнал).
+            executor: Порт исполнения нового хода.
+            resumer: Порт возобновления после решения HITL.
+            worker_id: Идентификатор процесса (обязателен и стабилен на процесс).
+            poll_interval: Пауза между опросами, когда очередь пуста.
+            claim_batch: Сколько кандидатов запрашивать за один тик.
+            max_concurrent_runs: Сколько запусков исполнять одновременно.
+            max_active_runs_per_user: Сколько запусков одного пользователя могут
+                быть `running` одновременно; остальные ждут в `accepted`.
+            drain_timeout: Сколько секунд ждать активные запуски после SIGTERM.
+            delta_flush_chars: Порог батчирования `message.delta` перед записью в журнал.
+            delta_flush_interval: Потолок паузы между записями дельт, секунды;
+                `0` — только порог символов.
+            proposals: Хранилище proposals (гасятся при отмене/сбое запуска).
+            history: Запись истории разговора (при `None` история не ведётся).
+            expire_stale: Периодическая очистка proposals (TTL/терминальные запуски).
+            sweep_deleted: Идемпотентная очистка запоздалых графовых строк удалённых
+                аккаунтов; вызывается в том же maintenance-тике.
+            memory_jobs: Durable jobs извлечения памяти после completed run.
+            mcp_credentials: Сессионные ключи MCP: worker кладёт их перед стримом
+                и очищает сам вход после claim.
+            tombstones: Durable-признак удалённого аккаунта: claim без исполнения
+                графа и кооперативная остановка активного запуска.
+            goal_progress: Хук прогресса цели по терминальному статусу запуска.
+            reconcile_goals: Сверка целей без активного запуска.
+            flush_tracing: Хук отправки трейсов после фиксации терминального
+                статуса; вызывается синхронно и не должен блокировать, иначе
+                финализация ждёт сеть. `None` — трейсы не отправляются.
+            id_factory: Генератор `event_id` (детерминизм в тестах).
+            run_messages: Очередь сообщений внутри запуска: доставка
+                в контекст без остановки и «отправить сейчас».
+            trace_context: Фабрика спана/лог-контекста запуска; `None` —
+                наблюдаемость выключена, исполнение продолжается.
+        """
+        if not worker_id.strip():
+            raise ValueError('worker_id обязателен: lease должен быть именованным')
+        self._runs = runs
+        self._executor = executor
+        self._resumer = resumer
+        self.worker_id = worker_id.strip()
+        self._mcp_credentials = mcp_credentials
+        self._goal_progress = goal_progress
+        self._reconcile_goals = reconcile_goals
+        self._poll_interval = max(0.01, poll_interval)
+        self._claim_batch = max(1, claim_batch)
+        self._max_concurrent_runs = max(1, max_concurrent_runs)
+        self._max_active_runs_per_user = (
+            max_active_runs_per_user if max_active_runs_per_user and max_active_runs_per_user > 0 else None
+        )
+        self._drain_timeout = max(0.0, drain_timeout)
+        self._delta_flush_chars = max(1, delta_flush_chars)
+        self._delta_flush_interval = max(0.0, delta_flush_interval)
+        self._proposals = proposals
+        self._history = history
+        self._expire_stale = expire_stale
+        self._sweep_deleted = sweep_deleted
+        self._memory_jobs = memory_jobs
+        self._tombstones = tombstones
+        self._flush_tracing = flush_tracing
+        self._id_factory = id_factory or (lambda: uuid4().hex)
+        self._run_messages = run_messages
+        self._trace_context = trace_context
+        # Периодический reconcile: `running` с истёкшим lease становится `interrupted`
+        # (автоматического переисполнения нет).
+        self._reconcile_interval = max(self._runs.lease_seconds, 5.0)
+        self._last_reconcile = 0.0
+
+    @property
+    def poll_interval(self) -> float:
+        """Пауза опроса очереди, секунды."""
+        return self._poll_interval
+
+    @property
+    def max_concurrent_runs(self) -> int:
+        """Сколько запусков исполнять одновременно."""
+        return self._max_concurrent_runs
+
+    @property
+    def max_active_runs_per_user(self) -> int | None:
+        """Лимит running-запусков на пользователя."""
+        return self._max_active_runs_per_user
+
+    @property
+    def reconcile_interval(self) -> float:
+        """Интервал periodic sweep'ов, секунды."""
+        return self._reconcile_interval
+
+    async def maintenance_tick(self) -> None:
+        """Выполнить общие maintenance-эффекты worker'а.
+
+        Run/memory reconcile остаются у соответствующих task-loop'ов; этот
+        метод — только общие maintenance-эффекты worker'а.
+        """
+        await self._sweep_common()
+
+    async def _sweep_common(self) -> None:  # noqa: C901, PLR0912 - линейный набор независимых sweep'ов
+        """Прогнать sweep'ы, которые нужны и maintenance-тику, и reconcile.
+
+        Каждый sweep изолирован: сбой одного не отменяет остальные и не роняет
+        worker. Порядок между независимыми sweep'ами не является контрактом.
+        """
+        if self._expire_stale is not None:
+            try:
+                await self._expire_stale()
+            except Exception as exc:  # noqa: BLE001 - TTL-политика не должна ронять worker
+                _log.warning('очистка proposals не удалась', extra={'error_type': type(exc).__name__})
+        if self._reconcile_goals is not None:
+            try:
+                stuck = await self._reconcile_goals()
+            except Exception as exc:  # noqa: BLE001 - сверка не должна ронять worker
+                _log.warning('сверка целей не удалась', extra={'error_type': type(exc).__name__})
+            else:
+                if stuck:
+                    _log.info('цели без активного запуска приостановлены', extra={'count': stuck})
+        if self._sweep_deleted is not None:
+            # Запоздалые графовые строки удалённых аккаунтов: LangGraph не имеет FK
+            # на app.users, поэтому worker обязан убрать их после отзыва.
+            try:
+                swept = await self._sweep_deleted()
+            except Exception as exc:  # noqa: BLE001 - sweep не должен ронять worker
+                _log.warning('sweep удалённых аккаунтов не удался', extra={'error_type': type(exc).__name__})
+            else:
+                if swept:
+                    _log.info('запоздалые графовые строки удалённых аккаунтов удалены', extra={'count': swept})
+        try:
+            removed = await self._runs.delete_stale_inputs(
+                cutoff=datetime.now(tz=UTC) - STALE_INPUT_TTL,
+                limit=500,
+            )
+        except Exception as exc:  # noqa: BLE001 - очистка не должна ронять worker
+            _log.warning('очистка протухших входов не удалась', extra={'error_type': type(exc).__name__})
+        else:
+            if removed:
+                _log.warning('удалены протухшие входы запусков', extra={'count': removed})
+
+    async def run_forever(self, stop: asyncio.Event) -> None:
+        """Крутить цикл до `stop.set()`.
+
+        Активные запуски живут в наборе задач, а не внутри одного `tick`: пока
+        слот свободен, worker забирает следующий запуск, не дожидаясь завершения
+        текущего. После `stop` новые claim прекращаются, активные получают
+        `drain_timeout` секунд, затем чтение потока закрывается.
+
+        Args:
+            stop: Событие остановки (SIGINT/SIGTERM в entrypoint).
+        """
+        _log.info('durable worker запущен', extra={'worker_id': self.worker_id})
+        active: set[asyncio.Task[None]] = set()
+        hard_stop = asyncio.Event()
+        try:
+            while not stop.is_set():
+                await self._reconcile_if_due()
+                try:
+                    await self._fill_slots(active, shutdown=hard_stop)
+                except Exception as exc:  # noqa: BLE001 - транзиентный сбой БД не должен убивать worker
+                    _log.error(
+                        'тик worker-а завершился сбоем',
+                        extra={'worker_id': self.worker_id, 'error_type': type(exc).__name__},
+                        exc_info=True,
+                    )
+                if not active:
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=self._poll_interval)
+                    except TimeoutError:
+                        continue
+                    continue
+                done, _pending = await asyncio.wait(
+                    active,
+                    timeout=self._poll_interval,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    active.discard(task)
+                    self._consume_task(task)
+            await self._drain(active, hard_stop)
+        finally:
+            for task in active:
+                task.cancel()
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
+        _log.info('durable worker остановлен', extra={'worker_id': self.worker_id})
+
+    def _trace_scope(
+        self,
+        *,
+        run_id: str,
+        conversation_id: str = '',
+        user_id: str = '',
+        attempt: int = 0,
+        phase: str,
+    ) -> contextlib.AbstractContextManager[None]:
+        """Вернуть спан/лог-контекст запуска или пустой контекст без адаптера."""
+        factory: TraceContextFactory | None = getattr(self, '_trace_context', None)
+        if factory is None:
+            return contextlib.nullcontext()
+        return factory(
+            session_id=conversation_id,
+            user_id=user_id,
+            metadata={
+                'run_id': run_id,
+                'conversation_id': conversation_id,
+                'worker_id': self.worker_id,
+                'attempt': attempt,
+                'phase': phase,
+            },
+            tags=['run', phase],
+        )
+
+    def run_scope(self, record: RunRecord, *, phase: str = 'execute') -> contextlib.AbstractContextManager[None]:
+        """Вернуть спан/лог-контекст запуска для внешнего исполнителя."""
+        return self._trace_scope(
+            run_id=record.run_id,
+            conversation_id=getattr(record, 'conversation_id', ''),
+            user_id=getattr(record, 'user_id', ''),
+            attempt=record.attempt,
+            phase=phase,
+        )
+
+    async def _process_guarded(self, record: RunRecord, *, stop: asyncio.Event) -> None:
+        """Выполнить запуск, не выпуская его сбой за пределы задачи.
+
+        Исключение обязано попасть в журнал здесь: снаружи задачу забирают через
+        `task.result()`, и без этой границы причина падения теряется.
+        """
+        with RunWorker._trace_scope(
+            self,
+            run_id=record.run_id,
+            conversation_id=getattr(record, 'conversation_id', ''),
+            user_id=getattr(record, 'user_id', ''),
+            attempt=record.attempt,
+            phase='execute',
+        ):
+            try:
+                await self.process(record, stop=stop)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - задача не должна падать молча
+                _log.error(
+                    'запуск завершился сбоем worker-а',
+                    extra={
+                        'run_id': record.run_id,
+                        'worker_id': self.worker_id,
+                        'attempt': record.attempt,
+                        'error_type': type(exc).__name__,
+                    },
+                    exc_info=True,
+                )
+
+    def _consume_task(self, task: asyncio.Task[None]) -> None:
+        """Забрать результат задачи, не теряя причину её падения."""
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001 - последняя граница перед потерей причины
+            name = task.get_name()
+            _log.error(
+                'задача запуска завершилась сбоем',
+                extra={
+                    'worker_id': self.worker_id,
+                    'run_id': name[4:] if name.startswith('run:') else None,
+                    'error_type': type(exc).__name__,
+                },
+                exc_info=True,
+            )
+
+    async def _claim_candidates(self, limit: int) -> list[str]:
+        """Вернуть кандидатов на claim (точка расширения для scoped-worker'а)."""
+        return await self._runs.claimable(limit=limit, max_active_per_user=self._max_active_runs_per_user)
+
+    async def _fill_slots(
+        self,
+        active: set[asyncio.Task[None]],
+        *,
+        shutdown: asyncio.Event,
+    ) -> None:
+        """Забрать запуски, пока есть свободные слоты."""
+        free = self._max_concurrent_runs - len(active)
+        if free <= 0:
+            return
+        candidates = await self._claim_candidates(free)
+        for run_id in candidates:
+            if len(active) >= self._max_concurrent_runs:
+                break
+            with self._trace_scope(run_id=run_id, phase='claim'):
+                record = await self._runs.claim(
+                    run_id,
+                    worker_id=self.worker_id,
+                    max_active_per_user=self._max_active_runs_per_user,
+                )
+            if record is None:
+                continue
+            active.add(
+                asyncio.create_task(
+                    self._process_guarded(record, stop=shutdown),
+                    name=f'run:{record.run_id}',
+                )
+            )
+
+    async def _drain(self, active: set[asyncio.Task[None]], hard_stop: asyncio.Event) -> None:
+        """Дать активным запускам завершиться, затем закрыть поток.
+
+        Незавершённый запуск остаётся `running`: его переведёт в `interrupted`
+        reconcile после истечения lease. Статус `cancelled` при остановке не
+        ставится, иначе SIGTERM выглядел бы решением пользователя.
+        """
+        if not active:
+            return
+        _log.info(
+            'worker останавливается: ждём активные запуски',
+            extra={'worker_id': self.worker_id, 'count': len(active), 'drain_seconds': self._drain_timeout},
+        )
+        if self._drain_timeout > 0:
+            done, pending = await asyncio.wait(active, timeout=self._drain_timeout)
+            for task in done:
+                active.discard(task)
+                self._consume_task(task)
+        else:
+            pending = set(active)
+        if pending:
+            _log.warning(
+                'drain_timeout истёк: чтение активных запусков закрывается',
+                extra={'worker_id': self.worker_id, 'count': len(pending)},
+            )
+            hard_stop.set()
+            await asyncio.gather(*pending, return_exceptions=True)
+            active.difference_update(pending)
+
+    async def _reconcile_if_due(self) -> None:
+        """Периодически возвращать просроченные запуски в очередь или прерывать их."""
+        now = time.monotonic()
+        if now - self._last_reconcile < self._reconcile_interval:
+            return
+        self._last_reconcile = now
+        try:
+            restored = await self._runs.reconcile_stale()
+        except Exception as exc:  # noqa: BLE001 - reconcile не должен останавливать worker
+            _log.warning('периодический reconcile не удался', extra={'error_type': type(exc).__name__})
+        else:
+            if restored:
+                _log.warning('восстановлены незавершённые запуски', extra={'count': restored})
+        await self._sweep_common()
+        if self._memory_jobs is not None:
+            try:
+                reconciled = await self._memory_jobs.reconcile(limit=20)
+            except Exception as exc:  # noqa: BLE001 - reconciliation не должна ронять worker
+                _log.warning('reconciliation memory jobs не удалась', extra={'error_type': type(exc).__name__})
+            else:
+                if reconciled:
+                    _log.info('memory jobs восстановлены reconciliation', extra={'count': reconciled})
+
+    async def _process_in_scope(self, record: RunRecord, *, stop: asyncio.Event | None) -> None:
+        """Исполнить запуск внутри run-scope, не меняя семантику исключений."""
+        with self.run_scope(record):
+            await self.process(record, stop=stop)
+
+    async def tick(self, *, stop: asyncio.Event | None = None) -> int:
+        """Захватить и обработать пачку запусков; вернуть число захваченных.
+
+        Внутри пачки запуски исполняются параллельно, но не больше
+        `max_concurrent_runs`. `run_forever` использует постоянный набор задач;
+        `tick` оставлен как однопроходный вход для тестов и скриптов.
+
+        Args:
+            stop: Событие остановки worker'а; прерывает текущий stream и не даёт
+                захватывать новые запуски.
+        """
+        if stop is not None and stop.is_set():
+            return 0
+        limit = min(self._claim_batch, self._max_concurrent_runs)
+        candidates = await self._claim_candidates(limit)
+        records: list[RunRecord] = []
+        for run_id in candidates:
+            if stop is not None and stop.is_set():
+                break
+            with self._trace_scope(run_id=run_id, phase='claim'):
+                record = await self._runs.claim(
+                    run_id,
+                    worker_id=self.worker_id,
+                    max_active_per_user=self._max_active_runs_per_user,
+                )
+            if record is not None:
+                records.append(record)
+        if not records:
+            return 0
+        tasks = [asyncio.create_task(self._process_in_scope(record, stop=stop)) for record in records]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return len(records)
+
+
+__all__ = [
+    'CANCELLED_MESSAGE',
+    'DEFAULT_DELTA_FLUSH_CHARS',
+    'DEFAULT_DELTA_FLUSH_MS',
+    'INTERNAL_ERROR_MESSAGE',
+    'RunWorker',
+]

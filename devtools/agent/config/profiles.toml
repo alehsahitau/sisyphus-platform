@@ -1,0 +1,15 @@
+# Профили проверок toolkit: шаги, предусловия и таймауты.
+# Только имена шагов и предусловия, без секретов.
+# Postgres, порт 8913 и worker lease для UI проверяет preflight, а не requires.
+
+[fast]
+operation = "fast-check"
+steps = ["lint", "format", "types", "tests"]
+requires = ["uv"]
+timeout_seconds = 900
+
+[ui]
+operation = "ui-check"
+steps = ["ui"]
+requires = ["uv"]
+timeout_seconds = 1800

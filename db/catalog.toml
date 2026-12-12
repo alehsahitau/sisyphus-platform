@@ -1,0 +1,386 @@
+#: legend data-tier
+# Единый каталог данных PostgreSQL: истина для владельца, уровня данных, класса PII,
+# retention и пути удаления. Документация обязана совпадать с файлом: реестр PII —
+# docs/arch/security.md, retention-таблица — docs/arch/src_infrastructure_persistence.md,
+# справка — docs/user/09-settings.md; проверка — scripts/db/db_catalog.py --check и
+# tests/contract/test_db_catalog.py.
+# tier: T1 — System of Record (ввёл или подтвердил пользователь); T2 — Execution State
+# (durable-состояние исполнения, регенерируемое из T1); T3 — Transport/Telemetry
+# (доставка и аудит, потеря не теряет T1).
+# pii: none — данных о человеке нет; personal — идентификаторы и метаданные;
+# sensitive — содержимое (сообщения, память, состояние графа).
+# deletion: explicit — явный DELETE при удалении аккаунта; cascade — FK-каскад от
+# родителя; sweep — поздняя идемпотентная очистка (LangGraph, Store);
+# retained:<причина> — строка переживает удаление намеренно.
+# source: system_of_record | derived | transport.
+# retention: account | conversation | run | 1 day after run | 6 months | 180 days | 90 days |
+# 30 days | 1 day after expiry | ttl | lifetime | retained.
+# Scope: app.* из миграций и langgraph.* из bootstrap; public.* не входит — LangGraph
+# пишет только в схему langgraph. app.schema_migrations — ledger миграций db_manager.sh,
+# пользовательских данных не содержит.
+
+[meta]
+scope = 'app.* + langgraph.*'
+excluded = 'public.* (LangGraph пишет в langgraph); app.schema_migrations (ledger миграций)'
+
+# --- identity -----------------------------------------------------------
+
+[[tables]]
+name = 'app.users'
+owner = 'identity'
+tier = 'T1'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.sessions'
+owner = 'identity'
+tier = 'T1'
+pii = 'personal'
+retention = '1 day after expiry'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.password_reset_tokens'
+owner = 'identity'
+tier = 'T1'
+pii = 'personal'
+retention = '1 day after expiry'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.deleted_users'
+owner = 'identity'
+tier = 'T1'
+pii = 'personal'
+retention = 'retained'
+deletion = 'retained:tombstone'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.deleted_user_threads'
+owner = 'identity'
+tier = 'T1'
+pii = 'personal'
+retention = 'retained'
+deletion = 'retained:tombstone'
+source = 'system_of_record'
+
+# --- HITL и журнал операций --------------------------------------------
+
+[[tables]]
+name = 'app.proposals'
+owner = 'hitl'
+tier = 'T1'
+pii = 'sensitive'
+retention = '180 days'
+deletion = 'cascade'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.decisions'
+owner = 'hitl'
+tier = 'T1'
+pii = 'sensitive'
+retention = '180 days'
+deletion = 'cascade'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.operations'
+owner = 'hitl'
+tier = 'T1'
+pii = 'sensitive'
+retention = '180 days'
+deletion = 'cascade'
+source = 'system_of_record'
+
+# --- запуски ------------------------------------------------------------
+
+[[tables]]
+name = 'app.runs'
+owner = 'runs'
+tier = 'T2'
+pii = 'personal'
+retention = '180 days'
+deletion = 'explicit'
+source = 'derived'
+
+[[tables]]
+name = 'app.run_inputs'
+owner = 'runs'
+tier = 'T2'
+pii = 'sensitive'
+retention = 'run'
+deletion = 'cascade'
+source = 'derived'
+
+[[tables]]
+name = 'app.run_messages'
+owner = 'runs'
+tier = 'T2'
+pii = 'sensitive'
+retention = '1 day after run'
+deletion = 'explicit'
+source = 'derived'
+
+[[tables]]
+name = 'app.run_metrics'
+owner = 'runs'
+tier = 'T2'
+pii = 'personal'
+retention = '180 days'
+deletion = 'cascade'
+source = 'derived'
+
+[[tables]]
+name = 'app.run_events'
+owner = 'runs'
+tier = 'T3'
+pii = 'sensitive'
+retention = '30 days'
+deletion = 'cascade'
+source = 'transport'
+
+# --- история разговоров -------------------------------------------------
+
+[[tables]]
+name = 'app.deleted_conversations'
+owner = 'conversations'
+tier = 'T1'
+pii = 'personal'
+retention = '30 days'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.conversations'
+owner = 'conversations'
+tier = 'T1'
+pii = 'sensitive'
+retention = '7 days after deletion'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.messages'
+owner = 'conversations'
+tier = 'T1'
+pii = 'sensitive'
+retention = '6 months'
+deletion = 'cascade'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.conversation_shares'
+owner = 'conversations'
+tier = 'T1'
+pii = 'personal'
+retention = 'conversation'
+deletion = 'cascade'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.message_feedback'
+owner = 'conversations'
+tier = 'T1'
+pii = 'personal'
+retention = 'conversation'
+deletion = 'cascade'
+source = 'system_of_record'
+
+# --- память -------------------------------------------------------------
+
+[[tables]]
+name = 'app.memories'
+owner = 'memory'
+tier = 'T1'
+pii = 'sensitive'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.memory_user_state'
+owner = 'memory'
+tier = 'T2'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'derived'
+
+[[tables]]
+name = 'app.memory_events'
+owner = 'memory'
+tier = 'T3'
+pii = 'personal'
+retention = '180 days'
+deletion = 'explicit'
+source = 'transport'
+
+[[tables]]
+name = 'app.memory_jobs'
+owner = 'memory'
+tier = 'T2'
+pii = 'personal'
+retention = '30 days'
+deletion = 'explicit'
+source = 'derived'
+
+[[tables]]
+name = 'app.memory_suppressions'
+owner = 'memory'
+tier = 'T1'
+pii = 'personal'
+retention = 'ttl'
+deletion = 'explicit'
+source = 'system_of_record'
+
+# --- пользовательский MCP ----------------------------------------------
+
+[[tables]]
+name = 'app.mcp_servers'
+owner = 'mcp'
+tier = 'T1'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.mcp_server_tools'
+owner = 'mcp'
+tier = 'T1'
+pii = 'none'
+retention = 'account'
+deletion = 'cascade'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.mcp_call_events'
+owner = 'mcp'
+tier = 'T3'
+pii = 'personal'
+retention = '90 days'
+deletion = 'explicit'
+source = 'transport'
+
+# --- поиск и LLM-провайдеры --------------------------------------------
+
+[[tables]]
+name = 'app.web_search_usage'
+owner = 'search'
+tier = 'T1'
+pii = 'personal'
+retention = 'conversation'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.user_llm_providers'
+owner = 'llm'
+tier = 'T1'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+# --- цели ---------------------------------------------------------------
+
+# Цель вводит пользователь: контракт результата и решение — его. Шаги и ссылка
+# на артефакт не дублируют текст документа.
+[[tables]]
+name = 'app.goals'
+owner = 'goals'
+tier = 'T1'
+pii = 'sensitive'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+# Связь цель ↔ запуск: производная история исполнения и бюджет.
+[[tables]]
+name = 'app.goal_runs'
+owner = 'goals'
+tier = 'T2'
+pii = 'personal'
+retention = 'account'
+deletion = 'cascade'
+source = 'derived'
+
+# --- уведомления --------------------------------------------------------
+
+# Транспорт значимых событий: ссылка на артефакт и тип, без текста. Событие
+# переживает артефакт только до retention, поэтому хранится 30 дней.
+[[tables]]
+name = 'app.notifications'
+owner = 'notifications'
+tier = 'T3'
+pii = 'personal'
+retention = '30 days'
+deletion = 'explicit'
+source = 'transport'
+
+# --- LangGraph: исполняемое состояние и Store --------------------------
+# Производны: checkpoint из истории разговора, Store из профиля; sweep — по thread-id.
+
+[[tables]]
+name = 'langgraph.checkpoints'
+owner = 'persistence'
+tier = 'T2'
+pii = 'sensitive'
+retention = '6 months'
+deletion = 'sweep'
+source = 'derived'
+
+[[tables]]
+name = 'langgraph.checkpoint_blobs'
+owner = 'persistence'
+tier = 'T2'
+pii = 'sensitive'
+retention = '6 months'
+deletion = 'sweep'
+source = 'derived'
+
+[[tables]]
+name = 'langgraph.checkpoint_writes'
+owner = 'persistence'
+tier = 'T2'
+pii = 'sensitive'
+retention = '6 months'
+deletion = 'sweep'
+source = 'derived'
+
+[[tables]]
+name = 'langgraph.checkpoint_migrations'
+owner = 'persistence'
+tier = 'T2'
+pii = 'none'
+retention = 'lifetime'
+deletion = 'retained:system'
+source = 'derived'
+
+# `langgraph.store` не хранит прикладной профиль пользователя: строки Store —
+# legacy от прежних версий и namespace-записи; удаляются идемпотентным sweep
+# аккаунта.
+[[tables]]
+name = 'langgraph.store'
+owner = 'persistence'
+tier = 'T2'
+pii = 'sensitive'
+retention = 'account'
+deletion = 'sweep'
+source = 'derived'
+
+[[tables]]
+name = 'langgraph.store_migrations'
+owner = 'persistence'
+tier = 'T2'
+pii = 'none'
+retention = 'lifetime'
+deletion = 'retained:system'
+source = 'derived'

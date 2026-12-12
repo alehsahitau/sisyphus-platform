@@ -1,0 +1,39 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // OpenCode v2: MCP-серверы в mcp.servers, права — массивом permissions.
+  // Основной канал для агента — MCP: devtools, Phoenix и браузер.
+  // CLI остаётся для CI и длинных проверок (make agent-check / make check).
+  "skills": ["./devtools/agent/skills"],
+  "mcp": {
+    "servers": {
+      "sisyphus": {
+        "type": "local",
+        "command": ["uv.exe", "run", "--project", "devtools/agent", "--frozen", "python", "-m", "sisyphus_devtools", "mcp"]
+      },
+      "playwright": {
+        "type": "local",
+        "command": ["uv.exe", "run", "--project", "devtools/agent", "--frozen", "python", "-m", "sisyphus_devtools", "ui", "mcp"]
+      },
+      "phoenix": {
+        "type": "remote",
+        "url": "http://localhost:6006/mcp"
+      },
+      // Только локальная разработка: Postgres в restricted-режиме (read-only),
+      // Docker для контейнеров. По умолчанию выключены — включай осознанно.
+      "postgres": {
+        "type": "local",
+        "command": ["uv.exe", "run", "--project", "devtools/agent", "--frozen", "python", "-m", "sisyphus_devtools", "external", "postgres"],
+        "disabled": true
+      },
+      "docker": {
+        "type": "local",
+        "command": ["uv.exe", "run", "--project", "devtools/agent", "--frozen", "python", "-m", "sisyphus_devtools", "external", "docker"],
+        "disabled": true
+      }
+    }
+  },
+  "permissions": [
+    { "action": "git", "resource": "push *", "effect": "deny" },
+    { "action": "git", "resource": "merge *", "effect": "deny" }
+  ]
+}

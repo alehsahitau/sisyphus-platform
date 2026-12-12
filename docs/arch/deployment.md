@@ -1,0 +1,881 @@
+# Эксплуатационный контур: образы, БД, TLS и нагрузка
+
+> Локальный `make up` — для разработки; `compose.prod-like.yml` — для проверки
+> production-топологии на одной машине. Managed PostgreSQL/PITR, egress и
+> production-секреты сюда не входят.
+
+## Два контура
+
+| | Локальный | Prod-like |
+|---|---|---|
+| Запуск | `make up` | `docker compose -f compose.prod-like.yml up -d --build` |
+| UI | `http://127.0.0.1:8913` | `https://localhost:8443` (self-signed) |
+| PostgreSQL | `127.0.0.1:5432` | `127.0.0.1:55432`, приложение — через PgBouncer `56432` |
+| Phoenix | `http://127.0.0.1:6006` | `http://127.0.0.1:16006` + TLS-прокси внутри сети |
+| S3 (исходные файлы) | `s3` профиль `storage`, `127.0.0.1:8333`, `backend=s3` | `s3:8333` только внутри сети + one-shot `storage-init` |
+| DB-роли | одна dev-роль | owner / migrator (DDL) / runtime (DML) |
+
+Ход исполняет только режим `worker`: UI принимает запуск durable-записью и не
+исполняет граф, поэтому `AcceptTurnUseCase` отклоняет ход в `inprocess` — иначе
+он остался бы навсегда `accepted`. Не смешивай контуры на одной БД: роли и
+lease-политики конфликтуют. Порты prod-like выбраны так, чтобы не пересекаться с
+локальным стеком.
+
+Локальный Phoenix публикуется только на loopback: UI `127.0.0.1:6006`, OTLP
+`127.0.0.1:4317`. Auth по умолчанию выключен, поэтому порты не выводятся в сеть;
+внешний доступ — только осознанно через reverse proxy с auth.
+
+S3-совместимое хранилище (`s3`, SeaweedFS) живёт в профиле `storage`:
+`make reflex-run` работает без него на `backend=postgres`, `make up` поднимает
+сервис, выставляет `STORAGE_BACKEND=s3` и endpoint `http://127.0.0.1:8333`
+дочерним процессам. Порт dev-стенда — только `127.0.0.1:8333`; креды берутся из
+`SISYPHUS_S3_ACCESS_KEY`/`SISYPHUS_S3_SECRET_KEY`. На prod-like сервис не
+публикует порт, а one-shot `storage-init` идемпотентно создаёт бакет
+`sisyphus-files` и lifecycle `Expiration.Days=3`; `ui`, `run-worker-*` и
+`memory-worker` ждут `service_healthy` для `s3` и `service_completed_successfully`
+для `storage-init`. Порт, TTL и restore — [src_infrastructure_storage](./src_infrastructure_storage.md).
+
+`make up` собирает шаги сам: Postgres, Phoenix и S3 — через compose хоста,
+`db-setup` — `sh scripts/db/db_manager.sh setup`. Раскладка CLI-скриптов
+(`db/`, `ops/`, `load/`, `quality/`, `dev/`), их назначение и вызывающий код —
+`scripts/README.md`. Make-цели с POSIX-скриптами
+(`db-*`, `check-fast`) на Windows без `sh` в PATH выполняют скрипт в WSL
+(`SISYPHUS_WSL_DISTRO`, по умолчанию `Ubuntu`) с `COMPOSE` от Windows-хоста:
+интеграция Docker Desktop с дистрибутивом может быть выключена, а `docker.exe`
+доступен через interop. `db-backup` пишет в `backups/` в корне репозитория;
+`FILE` для `db-restore` указывай относительным путём от корня — WSL видит
+репозиторий как `/mnt/...`. В compose-режиме `db-restore` перезаписывает БД
+стенда; для drill задайте `DB_MODE=direct` и `RESTORE_DATABASE_URL` отдельной БД —
+скрипт отказывается работать, если URL задан без `direct`. Прямой режим
+(`DB_MODE=direct`) запускай из WSL-сессии: переменные Windows-окружения в
+дистрибутив не наследуются.
+
+## Окружение стенда (`environment/`)
+
+Файлы стенда лежат в `environment/`, а не в корне репозитория. `make env`
+создаёт личный `environment/.env.local` из `environment/.env.local.sample` и не
+перезаписывает существующий (полный перечень ключей — `environment/.env.local.sample`). Секреты в файлах хранятся зашифрованными (`enc:`): стенд обязан передать `APPLICATION_KEY` через окружение, иначе старт с зашифрованными значениями падает.
+`environment/.env.prod` — несекретная prod-раскладка в git; `make env-prod`
+проверяет её наличие и подсказывает восстановить из git, а не подменяет
+dev-шаблоном (иначе prod-файл получил бы local-значения).
+Приоритет: переменные процесса → `.env.local` (кроме профиля `prod`) →
+`.env.<APP_ENV>` → `.env`. Профиль `APP_ENV` (`local|test|prod`) задаёт только
+процесс (compose `environment`, Docker `ARG/ENV`, shell, CI): значение из файла
+игнорируется, иначе профиль выбрался бы раньше, чем прочитан профильный файл.
+
+- Compose-цели Makefile (`db-up`, `db-setup`, `down`, `logs`, `phoenix-*`,
+  `clean`) запускают `docker compose --env-file environment/.env.local`: без
+  этого интерполяция `${POSTGRES_PASSWORD}` и `${PHOENIX_*}` не видит файл
+  стенда. Цели зависят от `make env`, поэтому отсутствующий файл создаётся, а не
+  ломает compose.
+- `make up` и `make dev` передают тот же `--env-file` в
+  `scripts/dev/dev_stack.py`.
+- `compose.prod-like.yml` подключает `environment/.env.prod` через `env_file`;
+  блок `environment:` сильнее файла, поэтому плейсхолдеры не перебивают значения
+  стенда. Секреты в образ и в git не попадают.
+- `.dockerignore` пропускает в контекст только `environment/.env*.sample`:
+  реальные `.env.local` и `.env.prod` остаются на хосте.
+
+## Статика, сжатие и HTTP/2
+
+Frontend-сборка печёт предсжатые `.br` и `.gz` рядом с ассетами
+(`frontend_compression_formats=['brotli','gzip']` в `rxconfig.py`).
+`deploy/nginx/nginx.conf` включает `http2 on` (образ nginx 1.27) и `gzip off`:
+сжатие выбирает upstream по `Accept-Encoding` и отдаёт готовый сайдкар, поэтому
+прокси не должен пересобирать тело и ломать `Content-Encoding`/`Vary`.
+`Cache-Control` ставит приложение (`StaticCacheMiddleware`): хешированные
+`/assets` — `immutable`, HTML — `must-revalidate`, `/share` и `/_upload` —
+`private, no-store`.
+
+## Весь стек в Docker одной командой
+
+```sh
+make.exe stand                  # build образов + весь стенд
+make.exe stand-status           # что поднялось
+make.exe stand-logs             # follow логов
+make.exe stand-down             # остановить, volumes сохраняются
+make.exe stand STAND_WORKERS=1  # всего 2 run-worker (1 фиксированный + 1 реплика)
+```
+
+`stand` — обёртка над `docker compose -f compose.prod-like.yml up -d --build`:
+собирает `sisyphus-ui`, `sisyphus-worker`, `sisyphus-memory-worker` и
+`sisyphus-migrate` из текущего дерева и поднимает s3, postgres-app,
+postgres-phoenix, PgBouncer, migrate, storage-init, два run-worker'а,
+memory-worker, Phoenix с TLS-прокси и nginx на `https://localhost:8443`
+(self-signed). `STAND_WORKERS` масштабирует `run-worker-2`, поэтому всего
+воркеров `1 + STAND_WORKERS`: профиль 2×10 — это `STAND_WORKERS=1` (дефолт),
+`2` даёт трёх воркеров. Ollama должен быть доступен хосту
+(`host.docker.internal:11434`); первый build занимает несколько минут, потому
+что UI компилирует frontend внутри образа. `make up` остаётся dev-путём:
+инфраструктура в compose, UI и worker — процессами хоста с логами в `logs/`.
+
+## Образы
+
+`Dockerfile` собирает четыре цели:
+
+| Target | Назначение | Особенности |
+|---|---|---|
+| `worker` | run-worker | non-root `app`, Chromium в `/ms-playwright` для PDF/рендера |
+| `memory-worker` | extraction | без Chromium и frontend |
+| `ui` | Reflex | Chromium из stage `browser` для экспорта PNG/PDF; frontend компилируется на сборке; prod-процесс пересобирает bundle при старте (Bun прогрет, сеть не нужна) |
+| `migrate` | release-job | `db/`, `scripts/`, `psql`, `sh`; entrypoint `python -m scripts.db.db_release` |
+
+Общие правила:
+
+- зависимости ставятся `uv sync --locked --no-dev --no-install-project --no-build`;
+  базовый образ — `python:3.14.10-slim-bookworm` по digest, `uv`/`uvx` копируются
+  из отдельно закреплённого uv-образа; `UV_PYTHON=/usr/local/bin/python` и
+  `UV_PYTHON_DOWNLOADS=never` запрещают подмену интерпретатора;
+- сборка проверяет `sys.version_info == (3, 14, 10)`, включённый GIL и
+  `uv pip check`; wheel-only установка не должна собирать нативные пакеты из sdist;
+- `browser`-stage ставит `libatomic1` до `playwright install`: bundled Node
+  драйвера Playwright не стартует без этой библиотеки в slim-образе;
+- `PYTHONPATH=/app`, код запускается из `/app/src`;
+- `ARG APP_ENV` (дефолт `prod`) и `ENV APP_ENV` задают профиль образа; стенд
+  перекрывает его compose `environment`/`--env-file`. `ARG SISYPHUS_VERSION`
+  (дефолт `dev`) попадает в `service.version` спанов и логи;
+- `.dockerignore` исключает `.git`, логи и тесты, а из `environment/` пропускает
+  только шаблоны (`environment/.env*.sample`): реальные `.env.local` и
+  `.env.prod` в контекст сборки не попадают; `db/migrations` входит
+  во все образы (readiness сверяет версию схемы со сборкой), остальные части
+  `db/` и `scripts/` попадают только в `migrate`;
+- образы не пишут секреты: только env/compose secrets;
+- `reflex compile` в stage `ui` идёт на TOML-дефолтах: dotenv-файлов в образе
+  нет, поэтому загрузчик обязан молча пропускать их отсутствие;
+- UI-контейнер содержит `docs/user` и HEALTHCHECK на `/healthz`.
+- Reflex 0.11.0 требует Node 22.22.0 для npm-пути, а в UI-образе Node 18 из
+  Debian. Сборка проходит, потому что Reflex ставит собственный Bun и не
+  вызывает npm; для npm-фолбэка (`REFLEX_USE_NPM=1`) Node придётся обновить.
+
+## Доступ с другого устройства (LAN)
+
+`make reflex-run` слушает `127.0.0.1` намеренно: это dev-стенд без периметра.
+Чтобы открыть сборку с телефона или планшета, есть `make lan-run` — явный
+opt-in, а не новое значение по умолчанию.
+
+Что делает цель: поднимает сервер на `0.0.0.0:8913`, добавляет LAN-origin в
+`SISYPHUS_CORS_ALLOWED_ORIGINS` рядом с loopback, выключает `Secure`-cookie
+(по `http://` браузер её не отправит) и выключает публичную регистрацию.
+Адрес печатается в консоль: `LAN UI: http://<ip>:8913`.
+
+Порядок приёмки:
+
+1. `make lan-run`, дождаться печати адреса.
+2. На телефоне открыть этот адрес в той же сети.
+3. Если страница не открывается — разрешить входящий TCP `8913` для локальной
+   подсети в Windows Firewall. Категория сети должна быть «Частная»: для
+   «Общественной» Windows дропает входящие соединения.
+4. Не оставлять режим включённым без необходимости: это dev-стенд без TLS.
+   `Ctrl+C` возвращает обычный локальный запуск.
+
+Порт `8913` — системная константа (E2E, devtools, Dockerfile); отдельной
+переменной для него нет намеренно.
+
+## Память и пользовательские MCP на стенде
+
+Оба контура по умолчанию выключены дефолтами классов (`MemoryConfig`,
+`MCPConfig`), а не отсутствующим файлом. Включаются переменными процесса или
+`environment/.env.local` (личный стенд, в git не хранится); профильные
+оверлеи `config/memory.local.toml` и `config/mcp.local.toml` допустимы, но
+общий `config/memory.toml` включал бы контур и для `prod`.
+
+Память (`MEMORY_*`):
+
+- `MEMORY_READ_ENABLED=true` — поиск и список; без него нельзя включить
+  `pinned`.
+- `MEMORY_WRITE_ENABLED=true` — кандидаты, правила и jobs; без него нельзя
+  включить остальные режимы записи.
+- `MEMORY_PINNED_ENABLED=true` — подтверждённые закреплённые записи попадают в
+  контекст хода.
+- `MEMORY_SEMANTIC_CANDIDATES_ENABLED=true`, `MEMORY_PROCEDURAL_ENABLED=true` —
+  кандидаты в предпочтения и правила; применяются только после подтверждения.
+- `MEMORY_EPISODIC_ENABLED=true` — эпизод из текста пользовательского
+  сообщения (до 2000 символов) пишется сразу действующим, TTL 90 дней, без
+  подтверждения. При первом старте memory-worker `reconcile` ставит jobs для
+  завершённых запусков за последние 7 дней, поэтому включение может разобрать
+  уже накопленную переписку. Это отдельное решение владельца установки.
+  Решение для этого стенда: `episodic` **включён**, `llm_extractor` — нет
+  (живая модель не поднята); включать extractor отдельно и после стабильной
+  работы baseline.
+- `MEMORY_LLM_EXTRACTOR_ENABLED=true` — заменяет детерминированный baseline
+  моделью. При включённом флаге memory-worker проверяет health провайдера и не
+  стартует без доступной модели; включать только после стабильной работы
+  baseline.
+
+Запись памяти требует процесса, который обрабатывает очередь: `make worker` и
+`make memory-worker` (или `make task-worker` с
+`SISYPHUS_UNIFIED_TASK_WORKER=true`, тогда отдельный memory-worker запрещён).
+Run-worker ставит jobs после `completed`, memory-worker их исполняет и
+периодически вызывает `reconcile`; без него jobs остаются `pending`.
+
+Пользовательские подключения (`MCP_*`):
+
+- `MCP_USER_CONNECTORS_ENABLED=true` открывает раздел «Подключения» и
+  пользовательские HTTPS-коннекторы.
+- `MCP_ENABLED=true` относится только к админским серверам из
+  `config/mcp.toml` и раздел не открывает; `default_deny=false` запрещён
+  инвариантом.
+- Пользовательский сервер обязан быть публичным HTTPS; stdio и локальные
+  команды для него запрещены. Discovery выполняет UI-процесс, вызовы
+  инструментов — worker, поэтому сетевой egress нужен обоим.
+- Инструмент активен только после подтверждения; write/destructive требуют
+  HITL на каждый вызов. Ключ живёт в private state сессии и кратковременном
+  снимке запуска, в БД, логи и checkpoint не попадает.
+
+Конфиг кэшируется на процесс: после изменения флагов перезапусти UI, worker и
+memory-worker. Схема `app.memories`/`app.memory_jobs` и `app.mcp_servers`
+уже входит в миграции `080_memory` и `090_mcp`; отдельных миграций для
+включения нет. Проверка: раздел «Память» показывает активные тумблеры и
+кандидатов, раздел «Подключения» — форму добавления; для полного сценария
+нужны `make.exe check-db` и `make.exe test-ui`.
+
+## БД-роли и release
+
+```
+sisyphus_owner   — владелец БД/кластера (bootstrap, только init)
+sisyphus_migrator — DDL, миграции, LangGraph setup, гранты
+sisyphus_user    — runtime: SELECT/INSERT/UPDATE/DELETE, без CREATE
+```
+
+- `deploy/postgres/init/010_roles.sql` создаёт роли на пустом volume.
+- `migrate` использует `DATABASE_URL`/`MIGRATION_DATABASE_URL` migrator-роли.
+- `scripts/db/db_release.py` держит advisory lock `(72401, 30)`, применяет
+  `db_manager.sh setup`, делает `AsyncPostgresSaver/Store.setup()`, проверяет
+  обязательные таблицы и **после этого** выдаёт runtime-роли DML и default
+  privileges на `app`, `langgraph`, `public`.
+- `app.schema_migrations` для runtime read-only: `INSERT/UPDATE/DELETE` отозваны.
+- `RUNTIME_DB_USER` задаёт имя runtime-роли (по умолчанию `sisyphus_user`).
+- Runtime DDL запрещён; проверка: `CREATE TABLE app.*` от `sisyphus_user` должен
+  вернуть `permission denied`.
+
+Для production нужна отдельная release-роль без runtime-прав и отдельный
+migrator-контур; в compose обе роли живут в одном PostgreSQL только для стенда.
+
+## Версия схемы и апгрейд
+
+- Ожидаемая версия — последний по сортировке файл
+  `db/migrations/<NNN_домен>/<NNN_файл>.sql` текущей сборки
+  (`expected_schema_head()`). Ручной константы нет: версия вычисляется из тех
+  же файлов, которые применяет release, поэтому отставший образ не может
+  «заявить» новую схему.
+- Фактическая версия — последняя запись `app.schema_migrations.path`,
+  нормализованная к тому же виду (`<NNN_домен>/<файл>.sql` без префикса
+  `db/migrations/`).
+- `/readyz` отвечает 200 только при живом ping, полном наборе обязательных
+  таблиц и совпадении версий. Расхождение — 503 и ERROR-лог с `expected` и
+  `applied` (без секретов): трафик не должен идти в процесс, код и схема
+  которого разошлись. Отсутствие `db/migrations` в образе — явная ошибка
+  сборки, а не «версия неизвестна».
+- Порядок выкладки: **expand → deploy → contract**. Миграция N добавляет
+  совместимые объекты (новая колонка/таблица/индекс), затем выкладывается код
+  N, и только следующим релизом удаляется старое. Миграция не должна требовать
+  кода N, а код N не должен требовать объектов, которые появятся позже.
+- Апгрейд: release-job применяет миграции, критерий успеха — `applied ==
+  expected`. Откат кода допускается на схеме N (предыдущая сборка обязана
+  работать на новой схеме); откат схемы — восстановление из бэкапа, а не
+  обратная миграция. Поэтому совместимость с N-1 проверяется до релиза.
+- CI job `schema`: пустая одноразовая БД → bootstrap → миграции до
+  предпоследней → строка пользователя/разговора/запуска → последняя
+  миграция → проверка ledger, данных и условий readiness
+  (`scripts/db/db_upgrade_smoke.py`; DSN только из `UPGRADE_SMOKE_DATABASE_URL`,
+  fallback на `DATABASE_URL` запрещён).
+
+## Release с Windows-хоста (через WSL)
+
+На Windows нет POSIX `sh` и `psql`, поэтому `scripts/db/db_release.py` при
+`sys.platform == 'win32'` запускает `db_manager.sh setup` в WSL:
+
+```sh
+wsl.exe -d <дистрибутив> --cd <корень репозитория> -e sh -c '<обёртка>'
+```
+
+Linux и CI идут прежним путём — `sh` и `psql` из `PATH`; менять их не нужно.
+
+- Дистрибутив задаётся явно, по умолчанию `Ubuntu`; переопределение —
+  `SISYPHUS_WSL_DISTRO`. Default-дистрибутив WSL часто `docker-desktop`, где нет
+  ни `psql`, ни Ubuntu-утилит, поэтому на него нельзя полагаться.
+- DSN release-роли передаётся обёртке на stdin, а не через `WSLENV`: `WSLENV`
+  не доходит до `wsl.exe`, запущенного из WSL-interop, а аргумент командной
+  строки с паролем виден в списке процессов. `DATABASE_URL`,
+  `MIGRATION_DATABASE_URL` и `PERSISTENCE_DSN` при этом удаляются из окружения
+  дочернего `wsl.exe` (сравнение без учёта регистра), чтобы пароль не остался в
+  environment block.
+- Обёртка проверяет наличие `psql` и непустой DSN до первого SQL и выходит с
+  кодами 98/97. Потеря DSN или отсутствие клиента — явная ошибка, а не прогон
+  миграций не в той БД и не переход в `compose`-режим. `db_release.py`
+  возвращает тот же код как код выхода процесса, поэтому make и CI различают
+  «нет psql» и «нет DSN».
+- `localhost:5432` из WSL достижим: Docker Desktop проксирует published-порты,
+  поэтому DSN из `environment/.env.local` работает без замены хоста.
+- `--cd` требует WSL 2 с поддержкой флага (WSL ≥ 0.58); на старых сборках
+  release падает с ненулевым кодом.
+
+Провижининг WSL один раз (root в дистрибутиве доступен без пароля):
+
+```sh
+wsl.exe -l -v                                              # default может быть docker-desktop
+wsl.exe -d Ubuntu -u root -e apt-get update
+wsl.exe -d Ubuntu -u root -e apt-get install -y postgresql-client
+wsl.exe -d Ubuntu -e psql --version                        # psql (PostgreSQL) 18.x
+```
+
+Проверка доступа к dev-БД из WSL:
+
+```sh
+wsl.exe -d Ubuntu -e sh -c "psql '<DATABASE_URL из environment/.env.local>' -tAc 'SELECT 1'"
+```
+
+Запуск: `make.exe db-release` из `cmd.exe` (в WSL-bash `uv`/`make` — с суффиксом
+`.exe`). Ограничения Windows-контура: release-роль и пароль должны быть
+доступны из WSL по DSN `localhost`; клиентские сертификаты и переменные
+Windows-окружения в WSL не наследуются; репозиторий должен лежать на диске,
+смонтированном в WSL (`/mnt/...`).
+
+## Резервные копии и restore drill
+
+`db-backup` снимает `pg_dump --format=custom` и `.sha256` в `backups/`
+(gitignored); `db-restore` проверяет checksum и восстанавливает дамп. Режимы
+запуска и ограничения Windows/WSL — в разделе «Два контура».
+
+### Политика хранения и целевые показатели
+
+- **Retention.** `SISYPHUS_BACKUP_RETENTION_DAYS` (по умолчанию 30) — срок
+  хранения копий в `BACKUP_DIR`. После успешного `db-backup` prune-шаг удаляет
+  только `sisyphus_*.dump` и парные `sisyphus_*.dump.sha256` старше срока;
+  свежие копии и файлы с другим именем остаются. `0` отключает удаление.
+  Отдельный запуск — `make.exe db-backup-prune`. Отрицательное или нечисловое
+  значение — явная ошибка, а не молчаливое удаление.
+- **RPO** — интервал между копиями. Цель стенда — не более 24 часов при
+  ежедневном `db-backup`; планировщик (cron) задаёт оператор установки, при
+  более редком запуске RPO равен фактическому интервалу.
+- **RTO** — время от начала drill до готовности восстановленной БД к
+  проверкам. Цель для текущего объёма стенда — не более 1 часа; фактическое
+  значение измеряет drill и записывает в таблицу ниже.
+
+### Drill в отдельную БД
+
+Drill выполняется только в отдельную базу: рабочая БД и БД стенда не
+затрагиваются. Шаги выполняются в WSL-сессии (`wsl.exe -d Ubuntu --cd
+<репозиторий>`), где есть `psql`, `pg_restore` и `sh`. На Windows без `sh`
+`make.exe db-restore` делегирует скрипт в WSL, но `DB_MODE` и
+`RESTORE_DATABASE_URL` через `wsl.exe` не наследуются: без них скрипт
+останется в compose-режиме и перезапишет БД стенда. Direct-режим без
+`RESTORE_DATABASE_URL` скрипт отклоняет.
+
+```sh
+# 1. Отдельная пустая БД (не рабочая и не БД стенда); владелец — DDL-роль.
+psql "<admin-dsn>" -c "CREATE DATABASE sisyphus_restore OWNER <restore-role>"
+
+# 2. Восстановление в неё: checksum проверяется до pg_restore.
+export RESTORE_DATABASE_URL="postgresql://<restore-role>:<пароль>@localhost:5432/sisyphus_restore"
+DB_MODE=direct SISYPHUS_RESTORE_CONFIRM=YES \
+  sh scripts/db/db_restore.sh "backups/sisyphus_<stamp>.dump"
+```
+
+`<restore-role>` — owner или migrator: `pg_restore --no-owner` создаёт объекты
+от имени подключающейся роли, поэтому runtime-роль без DDL не подойдёт. На
+Linux/macOS или в WSL с установленным `make` та же операция:
+`DB_MODE=direct RESTORE_DATABASE_URL=… SISYPHUS_RESTORE_CONFIRM=YES make
+db-restore FILE=backups/sisyphus_<stamp>.dump`.
+
+Проверки после restore (DSN `sisyphus_restore` уже в
+`RESTORE_DATABASE_URL`):
+
+```sh
+psql "$RESTORE_DATABASE_URL" -c "SELECT count(*) FROM app.schema_migrations"
+psql "$RESTORE_DATABASE_URL" -c "SELECT count(*) FROM app.runs"
+psql "$RESTORE_DATABASE_URL" -c "SELECT count(*) FROM app.conversations"
+psql "$RESTORE_DATABASE_URL" -c "SELECT count(*) FROM langgraph.checkpoints"
+psql "$RESTORE_DATABASE_URL" -c "SELECT to_regclass('public.checkpoints')"  # NULL — копии в public нет
+# если предыдущий запрос вернул не NULL:
+psql "$RESTORE_DATABASE_URL" -c "SELECT count(*) FROM public.checkpoints"
+psql "$RESTORE_DATABASE_URL" -c "SELECT id, version, updated_at FROM app.cvs LIMIT 1"
+psql "$RESTORE_DATABASE_URL" -c \
+  "SELECT id, conversation_id, created_at FROM app.messages ORDER BY created_at DESC LIMIT 1"
+```
+
+Ожидание: ledger миграций читается, counts не нулевые для непустой установки,
+checkpoints есть в `langgraph` и (если схема существует) в `public`,
+последнее сообщение читается. Нулевой count допустим только для пустой
+установки — это фиксируется в результате drill.
+
+Объекты S3 в дамп не входят: drill проверяет только PostgreSQL. После restore
+`app.resume_documents.content` может быть `NULL`, а исходный файл отсутствовать —
+это ожидаемое состояние, а не повреждение БД. Проверить распределение можно
+запросом `SELECT count(*) FILTER (WHERE content IS NULL) AS without_bytes,
+count(*) AS total FROM app.resume_documents`. Возврат исходника требует повторной
+загрузки; резервная копия бакета — отдельное решение установки.
+
+Клиент и сервер PostgreSQL должны совпадать по мажорной версии. Клиент новее
+сервера (в WSL — `pg_dump`/`pg_restore` 18.6 против сервера 16.15) пишет в дамп
+`SET transaction_timeout`, которого сервер не знает: ручной `pg_restore` ещё
+отделывается предупреждением, но автоматический drill на ненулевом коде
+останавливается — `scripts/db/db_restore.sh` работает под `set -eu`, а
+`restore_drill.py` считает exit≠0 провалом шага. Данные при этом не теряются:
+восстанавливаемый дамп уже создан, падает проверка, а не резервная копия.
+Поэтому на хосте с клиентом другой мажорной версии задайте контейнер с нужным
+клиентом (`SISYPHUS_PG_CLIENT_CONTAINER=<db-container>`) или используйте
+бинарник той же версии, что сервер.
+
+```sh
+# 3. Удалить временную БД после проверок.
+psql "<admin-dsn>" -c "DROP DATABASE sisyphus_restore"
+```
+
+### Автоматический drill
+
+`make.exe db-restore-drill` (или `uv run python scripts/db/restore_drill.py`)
+проходит весь контур без ручных `psql`:
+
+```sh
+RESTORE_DRILL_SOURCE_DATABASE_URL=postgresql://.../sisyphus_drill_src \
+RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_drill_tgt \
+  uv run python scripts/db/restore_drill.py --rows 500
+```
+
+- Обе БД создаёт и удаляет вызывающая сторона; target обязан быть пустым.
+- `--rows N` сеет `N` A/B-наборов (users/conversations/runs/messages/
+  run_events). Первый пользователь — victim: его tombstone пишется во временный
+  реестр, после restore replay обязан его удалить; остальные — sentinel и должны
+  пережить restore. `--rows 0` не сеет данные и проверяет только ledger/таблицы.
+- Скрипт вызывает продуктовые `db_backup.sh`/`db_restore.sh`, затем
+  `replay_deletions.py`, `db_release.py` и проверяет ledger, обязательные
+  таблицы, sentinel-строки и отсутствие victim.
+- В JSON — `dump_bytes`, `database_bytes` (source/target), `checks` и `timings`;
+  `rto_seconds` считается от начала restore до конца проверок. DSN и пароли в
+  отчёт не попадают.
+- Для prod-like оценки используйте `--rows` (например, `--rows 20000` или
+  `--rows 100000`). Synthetic-прогоны 2026-11-12: 160k строк — dump 1.29 МБ,
+  RTO 10.74 с; 800k строк — dump 5.88 МБ, RTO 23.34 с. Это синтетика на
+  локальном Docker, не production-данные. `source_bytes` — размер всей БД до
+  cleanup; source может содержать bloat/dead tuples после seed, target после
+  restore компактен. Для сравнения размеров запускайте drill на свежей source
+  или после `VACUUM (FULL)`.
+- `--keep` оставляет dump и временный каталог `logs/restore-drill-*`; dump
+  содержит данные source, поэтому обращайтесь с ним как с резервной копией и
+  удаляйте после разбора.
+- CI job `restore-drill` прогоняет тот же сценарий на одноразовых БД
+  (`--rows 50`) и удаляет их в `always`.
+- Если клиент `pg_dump`/`pg_restore` отличается по мажорной версии от сервера
+  (WSL PG18 против PG16), без knob автоматический drill падает: `pg_restore`
+  получает от клиента `SET transaction_timeout`, завершается ненулевым кодом, а
+  `db_restore.sh` под `set -eu` прерывает шаг. Задайте контейнер с клиентом той
+  же версии: `SISYPHUS_PG_CLIENT_CONTAINER=sisyphus_postgres`; тогда dump и
+  restore идут через `docker exec`, а dump передаётся в `pg_restore` по stdin.
+  Дамп при этом создаётся — knob нужен для прохождения проверки, не для
+  сохранности данных.
+
+### Апгрейд из дампа N-1
+
+Путь «схема прошлого релиза + данные → dump → restore → release → проверки»
+проверяется тем же drill:
+
+```sh
+# 1. Пустая source-БД: bootstrap, миграции N-1 и seed.
+UPGRADE_SMOKE_DATABASE_URL=postgresql://.../sisyphus_upgrade_src \
+  uv run python scripts/db/db_upgrade_smoke.py --prepare
+
+# 2. dump N-1 → restore в пустую target → replay → release (последняя миграция).
+RESTORE_DRILL_SOURCE_DATABASE_URL=postgresql://.../sisyphus_upgrade_src \
+RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_upgrade_tgt \
+  uv run python scripts/db/restore_drill.py --rows 20
+```
+
+`--prepare` останавливается после bootstrap, миграций N-1 и seed; последнюю
+миграцию применяет `db_release.py` уже на восстановленной target. CI job
+`restore-drill` выполняет этот сценарий вместе с обычным restore drill.
+Остаётся прогнать артефакт именно прошлой сборки (а не N-1, собранный из
+текущих файлов) и production-объём.
+
+### Правила восстановления
+
+- Восстановление **в рабочую БД** — решение владельца установки, а не
+  операция drill. Копия возвращает состояние на момент её создания, поэтому
+  данные, удалённые после этого момента, снова появятся; удаление обязано быть
+  повторено из внешнего реестра (раздел ниже).
+- `db-restore` в compose-режиме перезаписывает БД стенда (`--clean
+  --if-exists`) и для drill не используется; для drill — только
+  `DB_MODE=direct` и отдельная БД.
+- **S3 вне дампа.** Бакет `sisyphus-files` не входит в `pg_dump` и не
+  восстанавливается drill'ом. Удаление объектов после restore выполняется
+  приложением идемпотентно; остаток ограничен lifecycle 3 дня. Если нужна
+  копия исходных файлов, её снимают средствами хранилища отдельно.
+- Факт drill фиксируется в таблице ниже: дата, файл, что проверено, результат,
+  измеренные RPO и RTO. Без строки в таблице восстановление не считается
+  подтверждённым.
+- Числа ledger в таблице — исторические: они относятся к схеме на дату drill'а,
+  а не к текущему дереву. На снимке `60e2605` в `db/migrations` 59 SQL-файлов,
+  ledger этой схемы — 60 (59 миграций + bootstrap); каждая новая миграция
+  сдвигает число.
+
+| Дата | Файл | Проверено | Результат | RPO | RTO |
+|---|---|---|---|---|---|
+| 2026-11-09 | `backups/drill/sisyphus_20261109T144626Z.dump` (315 КБ, `sisyphus_test`) | checksum OK; ledger 46 на дату drill'а; runs 22; conversations 10; cvs 8; messages 10; checkpoints `langgraph` 4 (`public`-копии в тестовой БД нет) | успех; восстановлено бинарником PG16 из контейнера, без предупреждений; временная БД удалена | ≤ 24 ч (цель; бэкап запускается вручную) | ~1 с на тестовом объёме; production-объём не измерен |
+| 2026-11-12 | автоматический `restore_drill.py`, dump 148 188 Б, source `sisyphus_drill_ship_src` | checksum OK; ledger 47 на дату drill'а (46 миграций + bootstrap); 10 A/B-наборов; sentinel users/cv/conversations/runs/messages/run_events сохранены; victim удалён replay во всех таблицах; release идемпотентен | успех; backup 0.47 с, restore 1.52 с, replay 0.82 с, release 4.25 с, RTO 6.65 с; временные БД удалены | ≤ 24 ч (цель) | 6.65 с на 10 наборах; production-объём не измерен |
+| 2026-11-12 | synthetic volume: 20 000 A/B-наборов, dump 1 289 491 Б, source 82 041 879 Б, target 65 109 015 Б | checksum OK; ~160k строк (users/cv/conversations/runs/messages/run_events); ledger 47 на дату drill'а; sentinel сохранены, victim удалён replay; release идемпотентен | успех; backup 0.75 с, restore 4.92 с, replay 0.95 с, release 4.78 с, RTO 10.74 с | ≤ 24 ч (цель) | 10.74 с на 160k строк; production-данные не использовались |
+| 2026-11-12 | synthetic volume: 100 000 A/B-наборов, dump 5 881 337 Б, source 369 744 919 Б, target 280 493 079 Б | checksum OK; ~800k строк; ledger 47 на дату drill'а; 19 проверок OK, sentinel сохранены, victim удалён replay | успех; backup 1.78 с, restore 17.71 с, replay 0.91 с, release 4.57 с, RTO 23.34 с | ≤ 24 ч (цель) | 23.34 с на 800k строк; production-данные не использовались |
+
+### Реестр удалений и replay после restore
+
+Бэкап и PITR возвращают `app.*` и `langgraph.*` на момент копии, поэтому
+аккаунты, удалённые после снятия дампа, снова появляются. Tombstone в
+восстановленной БД не помогает: он тоже из прошлого.
+
+- `DeleteAccountUseCase` пишет строку `{user_id, deleted_at}` во внешний
+  append-only JSONL **до** `DELETE`: `SISYPHUS_DELETION_LEDGER_DIR` (по
+  умолчанию `deletions/`, файл `deletions.jsonl`). Запись подтверждается
+  `fsync` файла и каталога; недоступный реестр — `DeletionLedgerError` и отказ
+  от удаления (fail-closed). Содержимого профиля и секретов в реестре нет.
+- После успешного `db_restore.sh` в `direct`-режиме replay выполняется
+  автоматически: `uv run python scripts/db/replay_deletions.py --dsn "$TARGET"`
+  (в WSL без `uv` скрипт берёт `uv.exe` через interop; явный launcher — `UV=`).
+  Ошибка replay — ненулевой exit: восстановленная БД **не принята**. Без replay
+  удалённые аккаунты остаются в копии и снова обслуживаются приложением.
+- Compose-режим replay не запускает (DSN стенда задаётся внутри compose):
+  скрипт печатает обязательную команду. Ручной запуск:
+  `REPLAY_DELETIONS_DATABASE_URL=... uv run python scripts/db/replay_deletions.py`
+  (DSN только из env/`--dsn`, fallback на `DATABASE_URL` запрещён). `--dry-run`
+  показывает список без БД; коды выхода: 0 — успех, 1 — сбой replay, 2 — нет
+  DSN или реестра.
+- `SISYPHUS_SKIP_DELETION_REPLAY=1` отключает шаг. Это допустимо только для
+  проверки копии без приёмки в эксплуатацию; такая БД не считается принятой.
+- Реестр хранится вне volume БД и не входит в дамп. Срок хранения — не меньше
+  максимального окна, из которого возможен restore (retention бэкапов и PITR
+  при его включении), плюс запас: удалить реестр раньше — значит оставить
+  старые копии без очистки. Права: файл `0600`, каталог доступен только
+  эксплуатационной роли; `db-backup-prune` реестр не трогает.
+- В контейнерном стенде каталог реестра обязан быть общим host-томом UI,
+  worker'ов и оператора restore (`./deletions:/app/deletions`,
+  `SISYPHUS_DELETION_LEDGER_DIR=/app/deletions`). В `compose.prod-like.yml`
+  том смонтирован во все процессы, которые могут писать реестр. Новый стенд
+  без этого тома пишет реестр внутрь контейнера, и replay после restore его
+  не видит.
+- Replay идемпотентен: отсутствие пользователя не ошибка, tombstone
+  записывается, повторный запуск безопасен.
+
+## Checkpoint: замер и пороги
+
+`make.exe db-checkpoint-metrics` (или `uv run python scripts/ops/checkpoint_metrics.py`)
+читает только `langgraph.checkpoints`, `checkpoint_blobs`, `checkpoint_writes` и
+`app.runs`. DSN — `CHECKPOINT_METRICS_DATABASE_URL`, фолбэк `DATABASE_URL`;
+встроенного значения нет, соединение read-only, чтобы замер не попал в рабочую
+БД по ошибке. Make-цель не читает dotenv-файлы: DSN задаётся в окружении явно.
+`--store` добавляет размер `langgraph.store`.
+
+Замер печатает JSON:
+
+- по каждой таблице — `rows`, `sum(pg_column_size(...))` и максимальный размер
+  строки;
+- по каждому треду — разбивку по таблицам, `total_bytes`, число запусков и
+  календарный интервал от первого до последнего запуска;
+- p50/p95/max на тред и на run, top-N самых больших тредов (`--top`);
+- `run`-значение — это полный размер треда на момент замера. Несколько
+  запусков одного разговора делят один тред, поэтому сумма по run не аддитивна.
+
+Пороги: `--fail-if-run-mb` (по умолчанию 5 МиБ) и `--fail-if-thread-mb`
+(по умолчанию 100 МиБ). Превышение — exit 1, ошибка DSN/схемы/БД — exit 2.
+Остановка: при run > 5 МиБ или треде > 100 МиБ windowing/компакция (WP1.2)
+выполняются **до** фазы 1.
+
+Индустриальные ориентиры для сверки, не вместо замера:
+
+- 1–10 КБ сериализованного состояния на один super-step;
+- 30-шаговый run ≈ 0.5–5 МБ;
+- тред без windowing растёт квадратично от числа ходов; windowing ~40 сообщений
+  ≈ 80 КБ;
+- файлы в state — только ссылки, а не байты содержимого.
+
+Замер на тестовом контуре 2026-11-09 (`sisyphus_test`, HEAD `36f64ab`):
+3 треда, 4 checkpoint-строки (20 Б), 2 blob-строки (0 Б), 2 write-строки
+(10 Б), `store` 3 строки (15 Б); p50/p95/max на тред 10/10/10 Б; 25 запусков,
+checkpoint есть у 3, максимум на run 10 Б. Данные синтетические
+(интеграционные фикстуры), поэтому числа не характеризуют реальную нагрузку.
+Для масштаба dev-контур: 2 треда, крупнейший `conv-it-mcp` — 42 checkpoint
+(112 943 Б) + 66 writes (10 411 Б), 123 354 Б, максимальная строка 3 307 Б,
+≈2.5–2.7 КБ на super-step, то есть внутри индустриального диапазона.
+Production-объём и p95 `aget_state` — release gate; сам скрипт p95 `aget_state`
+не измеряет, для этого нужен профиль чтения на production-объёме. Без этих
+данных числа WP1.2 и триггеров фазы 4 не считаются подтверждёнными.
+
+## Мониторинг durability
+
+`make.exe db-health` (или `uv run python scripts/ops/durability_probe.py`) —
+read-only проверка без секретов в выводе. DSN — `DURABILITY_DATABASE_URL`,
+фолбэк `DATABASE_URL`; make-цель не читает dotenv-файлы, DSN задаётся в
+окружении процесса.
+Каталог бэкапов — `BACKUP_DIR` (по умолчанию `backups/`).
+Коды: 0 — норма, 1 — нарушение порога, 2 — нет DSN/прав/БД.
+
+| Сигнал | Источник | Поля JSON | Порог |
+|---|---|---|---|
+| Репликация | `pg_stat_replication` | `replicas`, `streaming`, `max_lag_bytes`, `max_lag_seconds`; на primary без реплик — `null` | `DURABILITY_MAX_LAG_SECONDS` (30); `--require-replica` делает отсутствие реплик нарушением |
+| WAL-архив | `pg_stat_archiver` | `archive_mode`, `last_archived_time`, `last_archive_age_seconds`, `failed_count` | при `archive_mode != off`: `failed_count > 0` или возраст > `SISYPHUS_ARCHIVE_MAX_AGE_SECONDS` (3600) |
+| Бэкап | `BACKUP_DIR`, `sisyphus_*.dump` | `newest`, `age_hours`, `files` | `SISYPHUS_BACKUP_MAX_AGE_HOURS` (24); отсутствие файла — тоже нарушение |
+| Пул и сессии | `pg_stat_activity` | `connections`, `active`, `idle`, `idle_in_transaction`, `longest_query_seconds`, `max_connections`, `pool_utilization` | информационно; соединение самого probe исключено |
+| Autovacuum | `pg_stat_user_tables`, `pg_stat_progress_vacuum` | `max_dead_tuples`, `table`, `oldest_last_autovacuum`, `oldest_autovacuum_age_seconds`, `running_vacuums` | `MAX_DEAD_TUPLES` (100000) |
+
+Алерты и runbook:
+
+- **`backup.age_hours` = null или выше порога.** Планировщик не запускает
+  `db-backup`, изменился `BACKUP_DIR` или prune удалил лишнее. Проверить cron и
+  путь, выполнить `make.exe db-backup`, убедиться, что появился свежий
+  `sisyphus_*.dump` и checksum. Не продлевать порог, пока причина не устранена.
+- **`archiving.*`.** При `archive_mode=on/always` ошибка архивации или старый
+  `last_archived_time` означает проблему `archive_command`, места под WAL или
+  прав. Проверить `pg_stat_archiver`, каталог архива и свободное место; релиз не
+  выпускать до зелёного сигнала. `archive_mode=off` допустим только на
+  локальном/тестовом контуре; для production это failure release gate.
+- **`replication.missing` / `replication.max_lag_seconds`.** На production probe
+  запускается с `--require-replica`. Рост лага — проверить standby, сеть и I/O;
+  при дальнейшем росте остановить запись и действовать по failover-runbook
+  (WP0.1). Порог 30 секунд — стартовое значение, уточняется на production.
+- **Сессии `idle in transaction`.** Найти запрос в `pg_stat_activity`, завершать
+  сессию только с подтверждения владельца. Рост `pool_utilization` и
+  `longest_query_seconds` — сигнал к проверке PgBouncer и блокировок.
+- **`autovacuum.max_dead_tuples`.** Выше `MAX_DEAD_TUPLES` — выполнить
+  `VACUUM (VERBOSE, ANALYZE) <таблица>` и проверить долгие транзакции/старые
+  snapshot'ы; ход процесса виден в `pg_stat_progress_vacuum`.
+- **Exit 2.** Это не алерт о деградации, а ошибка конфигурации: нет DSN, нет
+  прав на статистику или БД недоступна. Чинить доступ, а не порог.
+
+Проверка алертов на тестовом контуре 2026-11-09 (`sisyphus_test`): штатный
+прогон — `status=ok`, exit 0, `replication=null` (реплики нет), `archive_mode=off`,
+свежесть бэкапа ≈4 ч, максимум мёртвых строк 49; для воспроизводимости
+`BACKUP_DIR=backups/drill` (по умолчанию `backups/` может быть пуст без свежего
+дампа, тогда exit 1 по `backup.age_hours`). Сценарии отказа сработали:
+`--backup-max-age-hours 1` → exit 1 (`backup.age_hours`), `--require-replica` →
+exit 1 (`replication.missing`), замер checkpoint с нулевыми порогами → exit 1
+(`run.max_bytes`, `thread.max_bytes`). Эти прогоны доказывают пороговую логику,
+но не production-топологию.
+
+Production release gate: подключение probe к primary с ролью, дающей
+`pg_monitor`/`pg_read_all_stats`; `archive_mode=on` и непрерывный WAL-архив;
+standby с проверенным лагом; `BACKUP_DIR` на durable-хранилище; запуск с
+`--require-replica` и зафиксированный exit 0. Подключение к production-реплике,
+архиву и планировщику бэкапов выполняется вместе с WP0.1/0.2, а не в локальном
+контуре.
+
+## PgBouncer
+
+- transaction mode, `AUTH_TYPE=scram-sha-256`, `MAX_PREPARED_STATEMENTS=100`;
+- `DEFAULT_POOL_SIZE=30`, `MAX_CLIENT_CONN=100`;
+- приложение ходит через PgBouncer, но **session advisory lock** — только по
+  прямому DSN `SISYPHUS_WORKER_LOCK_DSN` (иначе transaction mode ломает lock);
+- `PERSISTENCE_POOL__PREPARED_STATEMENTS=true` должен соответствовать
+  `MAX_PREPARED_STATEMENTS`; при несовместимом PgBouncer ставь `false`.
+  Ключ — `[pool].prepared_statements` (`PersistenceConfig.pool`), env-путь —
+  `PERSISTENCE_POOL__PREPARED_STATEMENTS`;
+- `search_path` передаётся через `options` в DSN и проверяется readiness:
+  полный список обязательных таблиц — `REQUIRED_SCHEMA_TABLES` в
+  `src/agent_core/persistence/checkpointer.py`.
+- `MAX_PREPARED_STATEMENTS=100` — LRU-кэш подготовленных запросов на одно
+  серверное соединение, а не жёсткий лимит: при переполнении PgBouncer вытесняет
+  редкие запросы и готовит их заново. Ручной синтетический прогон на PgBouncer
+  1.26.1 (20 клиентов × 100 уникальных запросов при `pool_size=1`) дал 0 ошибок;
+  это проверка инфраструктурного лимита, а не профиля реального LLM. Больше
+  лимит — меньше переподготовок, но больше памяти и CPU.
+- Пересматривать конфигурацию при первом реальном LLM-прогоне и при появлении
+  `cached plan must not change result type` в логах.
+- При росте CPU/памяти или частых переподготовках: поднять
+  `MAX_PREPARED_STATEMENTS` (кэш занимает память на каждом серверном соединении)
+  либо ограничить клиентский кэш через `prepared_statements=false`; для
+  несовместимой конфигурации PgBouncer остаётся только `false`.
+- После DDL-миграции, меняющей типы колонок, ошибка `cached plan must not change
+  result type` лечится `RECONNECT` на консоли PgBouncer: кэш планов сбрасывается
+  без рестарта приложения.
+
+## TLS к Phoenix
+
+```
+app → https://phoenix-tls:6006 → phoenix:6006
+```
+
+- `phoenix-tls` — NGINX с self-signed сертификатом; SAN включает `phoenix-tls`
+  и `localhost`.
+- App доверяет CA через `PHOENIX_CA_CERTIFICATE` (health-check) и
+  `OTEL_EXPORTER_OTLP_CERTIFICATE` (OTLP-экспортёр). Оба пути должны указывать
+  на один сертификат.
+- Phoenix auth: `PHOENIX_ENABLE_AUTH=true`, `PHOENIX_SECRET` и
+  `PHOENIX_ADMIN_SECRET` (требование Phoenix: ≥32 символа, цифра и строчная
+  буква, значение отличается от `PHOENIX_SECRET`).
+- На стенде admin secret используется и как bearer для OTLP. В production нужен
+  отдельный system API key, а admin secret убирается после провижининга.
+- Если коллектор недоступен, поведение задаёт `required`: prod-профиль и
+  prod-like стенд работают с `required=true` и падают на старте
+  (`CollectorUnavailableError`), а не деградируют молча. Поэтому worker'ы
+  (процессы, которые пишут спаны) ждут `phoenix-tls` со `service_healthy`, а
+  сам прокси — `phoenix` со `service_healthy`; `ui` трейсинг не включает и от
+  коллектора не зависит. `PHOENIX_REQUIRED=false` допустим только в локальном
+  контуре; `scripts/ops/production_preflight.py` блокирует его при включённом
+  трейсинге.
+  `/readyz` проверяет БД, а не коллектор.
+- Битый/отсутствующий CA при `required=false` не роняет процесс: health-check
+  возвращает «недоступен», трейсинг выключается. При `required=true` это
+  ошибка старта, а не тихий пропуск трейсинга.
+
+## Нагрузочный профиль
+
+```sh
+docker compose -f compose.prod-like.yml -f compose.loadtest.yml \
+  up -d --build postgres-app postgres-phoenix pgbouncer migrate
+docker compose -f compose.prod-like.yml -f compose.loadtest.yml \
+  up -d load-worker-1 load-worker-2
+docker compose -f compose.prod-like.yml -f compose.loadtest.yml run --rm loadgen
+```
+
+- `compose.loadtest.yml` скрывает реальные run-worker/memory-worker профилем
+  `loadtest-disabled`, чтобы они не забрали синтетические runs.
+- `scripts/load/load_executor.py` подменяет executor и сужает выборку до
+  `load-user-*`; claim, lease, fencing, finalize и PgBouncer остаются
+  продуктовыми, а reconcile, история и memory jobs осознанно отключены.
+- `scripts/load/load_stand.py` вставляет accepted-runs напрямую, считает queue wait,
+  execution, throughput и overlap, чистит runs/messages/conversations в `finally`.
+- Зафиксированные значения: 2 worker'а × 10 слотов, 10 соединений пула на
+  процесс, PgBouncer 30/100, 5 `running` на пользователя.
+- Измерения 20×5/20×6/20×10: throughput 48.37/51.16/45.25 run/s, p95 queue
+  1.74/1.86/3.95 с, execution p95 304/353/296 мс, max overlap 20; completed
+  100/120/200. Это **queue/DB smoke**, не capacity-решение: нет LLM, HITL,
+  memory extraction и UI; pool wait/SQL latency не выделены.
+- Повторный замер на текущей сборке (20×5/20×6/20×10):
+  throughput 44.4/49.0/52.6–55.1 run/s, p95 queue 1.90/2.03/3.17–3.47 с,
+  execution p50/p95 244/314 мс, max overlap 20, completed 100/120/200.
+  Число зависит от состояния хоста: при нехватке памяти (Docker VM плюс
+  параллельные сборки, ~0.9 ГБ свободных) те же профили дают 25–40 run/s и
+  p95 execution до 0.6 с, поэтому замер валиден только на свободном стенде и
+  без одновременных сборок/тестов. Чужой запуск worker'ов и остатки прошлых
+  прогонов на результат не влияют: `load_stand` чистит свои строки в `finally`.
+- Fencing двух worker'ов отдельно проверяется на живом PostgreSQL:
+  `tests/integration/test_two_worker_fencing.py` — одновременный claim через
+  `asyncio.Barrier` выигрывает ровно один worker, takeover истёкшего lease даёт
+  `attempt+1`, stale event/final отклоняются, терминальное событие одно.
+
+## Приёмка стенда
+
+- `/healthz` → 200; `/readyz` → 200 при живой БД и совпадении версии схемы со
+  сборкой (`expected == applied` в логе readiness); при остановленном PgBouncer
+  или расхождении версий — 503 и восстановление после рестарта/релиза.
+- Логин выдаёт `__Host-sisyphus_sid` с `Secure`: в `x-app-env` зафиксирован
+  `SISYPHUS_SESSION_COOKIE_SECURE=1` (0 — только plain-HTTP локальный стенд).
+- `PHOENIX_REQUIRED=true` исполняется: остановить `phoenix`, затем
+  `docker compose -f compose.prod-like.yml run --rm --no-deps run-worker-1` →
+  процесс завершается с `CollectorUnavailableError` и non-zero кодом (зависимость
+  `service_healthy` при обычном `up` до этой ветки не пускает). Вернуть Phoenix
+  и убедиться, что worker стартует. Это проверка ветки отказа, а не только
+  декларации compose.
+- Оба run-worker'а в multi-режиме; kill одного не останавливает второй.
+- Runtime `CREATE TABLE app.*` → `permission denied`; runtime `INSERT/SELECT`
+  работает; migrator DDL работает.
+- Синтетический OTLP-спан доходит до проекта Phoenix; `/v1/projects` с ключом
+  отвечает.
+- `docker compose ... config` валиден; после проверки стенд гасится
+  (`down`, volumes сохраняются; `down -v` — только осознанно).
+
+## Принятые решения и триггеры пересмотра
+
+| Решение | Причина | Пересмотреть, если |
+|---|---|---|
+| Личный workspace, без `workspace_id` | shared-режима нет; `user_id` — граница | появляются команды/организации |
+| Обрыв worker'а | прогресс терялся, `interrupted` терминален | один checkpoint-resume `astream(None)`, затем `interrupted` |
+| Один memory-worker | extraction должен иметь один порядок записей | extraction перестаёт успевать |
+| Multi run-worker только флагом | нужен rollback и наблюдаемость | замеры подтверждают необходимость |
+| Lock по прямому DSN | session lock несовместим с PgBouncer transaction mode | PgBouncer переходит на session mode |
+| Отдельная release-роль | runtime не должен делать DDL | появляется managed-мигратор |
+| TLS-прокси к Phoenix | prod-профиль запрещает http-коллектор | появляется OTEL collector с TLS |
+
+## Явно вне scope
+
+- managed PostgreSQL, PITR/failover и реальные сетевые политики. Для egress
+  контракт такой: запрет private/loopback/link-local/169.254.169.254 и
+  Pod/Service/Node CIDR для IPv4 и IPv6, проверка адреса после DNS и на каждом
+  redirect, default-deny NetworkPolicy и отдельный namespace для browser; здесь
+  этих границ нет, единственный барьер — SSRF-гард приложения;
+- production-секреты, HSTS/CSP/rate limiting на публичном ingress;
+- HA UI/Redis state, несколько memory-worker'ов;
+- OTEL collector и буферизация при недоступном Phoenix (сейчас экспорт идёт
+  напрямую в TLS-прокси).
+
+
+## UI и PostgreSQL: контракт первого запроса
+
+UI поднимает контейнер в lifespan `rx.App` до `startup.complete`: при
+недоступном PostgreSQL процесс не обслуживает запросы и `/readyz` возвращает
+`503`. Это осознанный fail-closed: in-memory fallback для UI удалён. Для
+деплоя это значит, что порядок «PostgreSQL → миграции → UI/worker» обязателен,
+а readiness-probe не должен считаться успешным до первого bootstrap.
+
+
+## Фаза 4: триггеры по метрикам
+
+Фаза 4 ADR-DB-001 не выполняется по календарю. Read-only отчёт:
+
+```sh
+PHASE4_DATABASE_URL=postgresql://... make phase4-triggers
+```
+
+Метрики, которых нет в схеме БД, передаются файлом:
+
+```json
+{"polling_qps": 1200, "pool_wait_p95_ms": 60, "aget_state_p95_ms": 700, "ui_replicas": 2}
+```
+
+```sh
+PHASE4_DATABASE_URL=postgresql://... \
+  uv run python scripts/ops/phase4_triggers.py --metrics metrics.json
+```
+
+Окно наблюдения меньше суток даёт `insufficient_data` для месячного роста: load-прогон нельзя
+экстраполировать на месяц. Отчёт классифицирует: месячный рост `app.run_events` (>50 ГиБ), dead tuples
+(>100k), размер самого большого checkpoint-треда (>100 МиБ), p95 `aget_state`
+(>500 мс), polling QPS (>1000), p95 ожидания пула (>50 мс) и число UI-процессов
+(>1). Отсутствующие production-метрики помечаются `insufficient_data`, а не
+нулём. Действие для каждого триггера — в JSON-поле `action`. Пока ни один
+триггер не сработал, партиционирование, LISTEN/NOTIFY и внешний UI-state не
+включаются (ADR §Фаза 4).
+
+
+## Pre-production closure: граф, QPS/pool wait, HA/PITR
+
+В Windows-окружении вместо `uv run` используй `uv.exe run`.
+
+```sh
+# Реальный registry-граф с fake-LLM; пишет только свои langgraph thread_id.
+GRAPH_LOAD_DATABASE_URL=postgresql://... \
+  uv run python scripts/load/graph_load.py --threads 3 --turns 60 \
+  --metrics-out /tmp/graph_metrics.json
+
+# Probe polling QPS и ожидания пула (синтетический pre-production сигнал).
+PHASE4_DATABASE_URL=postgresql://... \
+  uv run python scripts/load/phase4_load_probe.py --clients 10 --seconds 3 \
+  --target-qps 600 --pool-size 5 --metrics-out /tmp/probe_metrics.json
+
+# HA/PITR preflight: env + pg_settings + durability_probe, read-only.
+APP_ENV=prod PREFLIGHT_DATABASE_URL=postgresql://... BACKUP_DIR=backups \
+  uv run python scripts/ops/production_preflight.py
+```
+
+Preflight читает те же dotenv-файлы стенда, что и приложение, а в профиле
+`prod` дополнительно требует `environment/.env.prod` (или явный `--env-file`):
+иначе проверка шла бы по неполному набору значений.
+
+`--metrics-out` пишет только ключи, которые принимает
+`phase4_triggers.py --metrics`: `checkpoint_max_thread_bytes`/`aget_state_p95_ms`
+и `polling_qps`/`pool_wait_p95_ms`. Полный JSON остаётся в stdout.
+
+`graph_load` использует продуктовый `AgentRegistry`/middleware и fake-модель,
+поэтому checkpoint-состояние репрезентативно; треды идут последовательно, а
+байты считаются по payload-колонкам (`checkpoint`/`blob`), как в
+`checkpoint_metrics.py`. Метрики помечены `synthetic`, в отчёте есть
+`cleanup.remaining_rows` (после прогона — 0). `phase4_load_probe` — отдельный
+пул `min_size=max_size`, а не пул UI; production pool wait берётся из
+`get_stats()` общего пула приложения. `production_preflight` требует streaming-
+реплику с известным лагом и не заменяет restore drill: свежий дамп не
+доказывает PITR.
+
+Провайдерский smoke (ручной, без записи в репозиторий):
+
+```sh
+uv run python -c "import asyncio,time; from langchain_ollama import ChatOllama; \
+m=ChatOllama(model='qwen3:8b-q4_K_M', base_url='http://localhost:11434', num_predict=16, reasoning=False, timeout=300); \
+t=time.perf_counter(); r=asyncio.run(m.ainvoke('Ответь одним словом: столица Франции')); \
+print(round(time.perf_counter()-t,2), r.content)"
+```

@@ -1,0 +1,190 @@
+{
+  "schema": 1,
+  "root": ".skills",
+  "generated_at": "2026-12-11",
+  "policy": "published with the repository; bump version on behavior change",
+  "skills": {
+    "agent-runtime-engineering": {
+      "path": "agent-runtime-engineering/SKILL.md",
+      "version": "1.4.0",
+      "sha256": "3809ccabe4049de47e813c421f2218f86ebbf9dff58b53885acb125251db223f",
+      "bytes": 9735,
+      "lines": 170
+    },
+    "audit-project": {
+      "path": "audit-project/SKILL.md",
+      "version": "1.1.0",
+      "sha256": "d7e713c84dec3c8f26e1cbca9b1c4660db348cef9e82bc8998a86e46f4a2bf5d",
+      "bytes": 5390,
+      "lines": 85
+    },
+    "context-map": {
+      "path": "context-map/SKILL.md",
+      "version": "1.3.0",
+      "sha256": "4e551447d6b5b182d575bb92712d3d55cc2080606305b4a741b48573a01f4c81",
+      "bytes": 16040,
+      "lines": 319
+    },
+    "context-tree-design": {
+      "path": "context-tree-design/SKILL.md",
+      "version": "1.0.1",
+      "sha256": "222ab984bfbed281d3490dfc817988fa567f8097c40c3b86479b5abcdcf9bc95",
+      "bytes": 15270,
+      "lines": 358
+    },
+    "deep-agents-core": {
+      "path": "deep-agents-core/SKILL.md",
+      "version": "unversioned",
+      "sha256": "e4c209dc51ab539b06139814ae94cd0eb6d9d4359786615ba7e63d536db4db24",
+      "bytes": 12897,
+      "lines": 455
+    },
+    "deep-agents-memory": {
+      "path": "deep-agents-memory/SKILL.md",
+      "version": "unversioned",
+      "sha256": "156bb5c12125335396673c842ba1726966fb9e4d06c70621569112c7caf10942",
+      "bytes": 10575,
+      "lines": 333
+    },
+    "deep-agents-orchestration": {
+      "path": "deep-agents-orchestration/SKILL.md",
+      "version": "unversioned",
+      "sha256": "08e1923e0b53429e71300890abd36b2655f53ac6be9aef92a95795c51a85bbe7",
+      "bytes": 14365,
+      "lines": 506
+    },
+    "personal-agent": {
+      "path": "personal-agent/SKILL.md",
+      "version": "1.4.0",
+      "sha256": "7509feb7c81985c9132010346e71039b0a0b3c2c588374931b68c5926753956c",
+      "bytes": 19851,
+      "lines": 240
+    },
+    "personal-orchestrator": {
+      "path": "personal-orchestrator/SKILL.md",
+      "version": "1.1.0",
+      "sha256": "3234059c2844a685236372ce5757f999e59dbe7735124d14ad461b3dde695b84",
+      "bytes": 17298,
+      "lines": 298
+    },
+    "platform-code-review": {
+      "path": "platform-code-review/SKILL.md",
+      "version": "1.2.0",
+      "sha256": "a694193382601dda6e471ba495f9f8ceb36394b88e386e629f17207c535b3e10",
+      "bytes": 20494,
+      "lines": 271
+    },
+    "platform-db-lifecycle": {
+      "path": "platform-db-lifecycle/SKILL.md",
+      "version": "1.3.0",
+      "sha256": "d3b53fc5ab4855439fe18428afb2e7e19ea3cf595348ccb96d27f85c6be345c3",
+      "bytes": 4837,
+      "lines": 82
+    },
+    "platform-durable-runs": {
+      "path": "platform-durable-runs/SKILL.md",
+      "version": "1.3.0",
+      "sha256": "de51945fe211e8deb76731352478c722d92d98d1bc52575e4deb64d9e5a792ae",
+      "bytes": 5815,
+      "lines": 98
+    },
+    "platform-hitl": {
+      "path": "platform-hitl/SKILL.md",
+      "version": "1.1.0",
+      "sha256": "58b14e14e5e29846b87b00dd4bc92934d1385c66c20a4adee949c03f56f28b1b",
+      "bytes": 4352,
+      "lines": 70
+    },
+    "platform-postgres-runtime": {
+      "path": "platform-postgres-runtime/SKILL.md",
+      "version": "1.2.0",
+      "sha256": "3f0f54f5f5bbe0a7757257bfa0d81797c454b3a4b19683a0bd42478bc740e0cc",
+      "bytes": 4210,
+      "lines": 71
+    },
+    "platform-reflex-ui": {
+      "path": "platform-reflex-ui/SKILL.md",
+      "version": "1.3.0",
+      "sha256": "d7082c28cc17ab1ffe4e705ea3fcdb396627f1a7899421322cfc093393e2fb2e",
+      "bytes": 7750,
+      "lines": 122
+    },
+    "platform-security-boundaries": {
+      "path": "platform-security-boundaries/SKILL.md",
+      "version": "1.1.0",
+      "sha256": "938fb271c637147b0f5e00c1d47a83abab3669e933141a9c55f49d36b1a990d1",
+      "bytes": 3693,
+      "lines": 65
+    },
+    "platform-ui-acceptance": {
+      "path": "platform-ui-acceptance/SKILL.md",
+      "version": "1.3.0",
+      "sha256": "4a187d6af1cde848f241815a7628afc6cc62c743d79c37f82886aeadb7010f38",
+      "bytes": 6629,
+      "lines": 128
+    },
+    "platform-ui-review": {
+      "path": "platform-ui-review/SKILL.md",
+      "version": "1.3.0",
+      "sha256": "5438cfb91b98faad6552fcf6403524c36914c108043c71caa30b966d0954e904",
+      "bytes": 6506,
+      "lines": 113
+    },
+    "platform-ux-spec": {
+      "path": "platform-ux-spec/SKILL.md",
+      "version": "1.1.0",
+      "sha256": "be3265ec13a6574e28bbcb08568548d9f7a18fbc87b7111ce695be348b446e33",
+      "bytes": 7377,
+      "lines": 145
+    },
+    "prompt-and-skill-architect": {
+      "path": "prompt-and-skill-architect/SKILL.md",
+      "version": "1.3.0",
+      "sha256": "d4c67f1c55c29156fdd887317365aca1216e8141b23bb6769303514c1371524b",
+      "bytes": 11497,
+      "lines": 161
+    },
+    "reflex-docs": {
+      "path": "reflex-docs/SKILL.md",
+      "version": "1.1.0",
+      "sha256": "33385b891937e1744fddecda7d627da91dd0d06b8a29b49f179be4f26d8a4ecc",
+      "bytes": 4567,
+      "lines": 86
+    },
+    "reflex-engineering": {
+      "path": "reflex-engineering/SKILL.md",
+      "version": "1.3.0",
+      "sha256": "b1f4cb9e41822c693c38d8b97f0176cabaf1e1d716093df7351dbd23b6add010",
+      "bytes": 4840,
+      "lines": 98
+    },
+    "reflex-process-management": {
+      "path": "reflex-process-management/SKILL.md",
+      "version": "1.2.0",
+      "sha256": "85b6f8d7dafa75e76946004707dfe488a6bd7427e38c1933e8c78b35f7c1c329",
+      "bytes": 4117,
+      "lines": 73
+    },
+    "reflex-setup-python-env": {
+      "path": "reflex-setup-python-env/SKILL.md",
+      "version": "1.2.0",
+      "sha256": "69b9f3d85e900512b102d98eca8abb6cc4f39e44a8486e4de58136552451b9b8",
+      "bytes": 2733,
+      "lines": 52
+    },
+    "skill-engineer": {
+      "path": "skill-engineer/SKILL.md",
+      "version": "1.2.1",
+      "sha256": "a8ba8e222d5b1036eb0224485a130d432e3ed602886c5f11c89ce5cbdbd23945",
+      "bytes": 17383,
+      "lines": 280
+    },
+    "ub-mode": {
+      "path": "ub-mode/SKILL.md",
+      "version": "1.2.0",
+      "sha256": "7cdfdf8560c9bf7bdccdf1596c008011e1103bdc8830d4f158e989940bba0e48",
+      "bytes": 4769,
+      "lines": 157
+    }
+  }
+}

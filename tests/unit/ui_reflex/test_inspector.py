@@ -1,0 +1,143 @@
+"""Контракт правой инспектор-панели и её места в чате.
+
+Проверки не поднимают браузер: они фиксируют DOM-контракт (атрибуты, вкладки,
+точки останова) и токены, по которым панель открывается статично или шторкой.
+"""
+
+from __future__ import annotations
+
+from typing import Any, cast
+
+import reflex as rx
+
+from src.ui_reflex.chat.components import chat_view
+from src.ui_reflex.design.layout import LAYOUT
+from src.ui_reflex.workspace.components.inspector import (
+    inspector_body,
+    inspector_drawer,
+    inspector_panel,
+)
+
+
+def _iter_components(node: Any) -> Any:
+    """Обойти реальное дерево Reflex-компонентов, включая списки детей."""
+    if isinstance(node, rx.Component):
+        yield node
+        for child in getattr(node, 'children', []) or []:
+            yield from _iter_components(child)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            yield from _iter_components(item)
+
+
+def _iter_rendered(node: Any) -> Any:
+    """Обойти сериализованное дерево: `name` и строковые `props` узла."""
+    if isinstance(node, dict):
+        yield node
+        for child in node.get('children', []) or []:
+            yield from _iter_rendered(child)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            yield from _iter_rendered(item)
+
+
+def _find_rendered(root: rx.Component, name: str) -> list[dict[str, Any]]:
+    """Все узлы сериализованного дерева с точным именем компонента."""
+    return [node for node in _iter_rendered(root.render()) if node.get('name') == name]
+
+
+def _find_by_attr(root: rx.Component, attribute: str) -> rx.Component:
+    """Найти компонент по имени в `custom_attrs`; отсутствие — ошибка теста."""
+    for node in _iter_components(root):
+        if attribute in (getattr(node, 'custom_attrs', {}) or {}):
+            return cast('rx.Component', node)
+    raise AssertionError(f'нет компонента с {attribute}')
+
+
+def _style(component: rx.Component, key: str) -> Any:
+    """Сырое значение style-prop: литерал, Var или карта точек останова."""
+    raw = (getattr(component, 'style', {}) or {}).get(key)
+    return getattr(raw, '_var_value', raw)
+
+
+def test_inspector_panel_is_static_column_from_lg() -> None:
+    """Статичная колонка: 320 px, sticky под шапкой, видна только от 1280."""
+    panel = inspector_panel()
+    display = _style(panel, 'display')
+
+    assert _style(panel, 'width') == LAYOUT.inspector_width
+    assert _style(panel, 'position') == 'sticky'
+    assert _style(panel, 'top') == LAYOUT.header_height
+    assert _style(panel, 'height') == f'calc(100dvh - {LAYOUT.header_height})'
+    assert _style(panel, 'flexShrink') == '0'
+    # Порог `lg` в Reflex — 80em (1280 px), как в макете.
+    assert display['80em']._var_value == 'flex'
+    assert display['0px']._var_value == 'none'
+    assert _find_by_attr(panel, 'data-inspector') is not None
+
+
+def test_inspector_body_keeps_active_tab_in_dom() -> None:
+    """Две вкладки с одной активной по умолчанию: серверный раунд не нужен."""
+    roots = _find_rendered(inspector_body(), 'RadixThemesTabs.Root')
+    triggers = _find_rendered(inspector_body(), 'RadixThemesTabs.Trigger')
+    contents = _find_rendered(inspector_body(), 'RadixThemesTabs.Content')
+
+    assert len(roots) == 1
+    assert 'defaultValue:"actions"' in roots[0]['props']
+    assert {value for node in triggers for value in node['props'] if value.startswith('value:')} == {
+        'value:"actions"',
+        'value:"params"',
+    }
+    assert {value for node in contents for value in node['props'] if value.startswith('value:')} == {
+        'value:"actions"',
+        'value:"params"',
+    }
+
+
+def test_inspector_drawer_opens_from_the_right_with_tokens() -> None:
+    """Шторка повторяет тело панели, открывается справа и объявляет `--sis-*`."""
+    drawer = inspector_drawer()
+    roots = _find_rendered(drawer, 'VaulDrawer.Root')
+
+    assert len(roots) == 1
+    assert 'direction:"right"' in roots[0]['props']
+    assert _find_by_attr(drawer, 'data-inspector-trigger') is not None
+    markup = str(drawer.render())
+    assert '--sis-' in markup
+    assert 'aria-label' in markup
+
+
+def test_inspector_drawer_stays_inside_the_chat_band() -> None:
+    """Шторка не заходит выше границы чата и не накрывает поле ввода.
+
+    Верх — шапка приложения, низ — замеренная высота дока композера: окно живёт
+    внутри полосы чата и не перекрывает ввод.
+    """
+    drawer = inspector_drawer()
+    content = _find_by_attr(drawer, 'aria-modal')
+
+    assert _style(content, 'top') == LAYOUT.header_height
+    height = str(_style(content, 'height'))
+    assert '100dvh' in height
+    assert LAYOUT.header_height in height
+    assert '--sis-composer-offset' in height
+    assert _style(content, 'height') != '100%'
+
+
+def test_chat_view_has_inspector_and_history_drawer() -> None:
+    """Чат: лента + инспектор; история больше не занимает постоянную колонку."""
+    view = chat_view()
+    widths = {_style(node, 'width') for node in _iter_components(view) if isinstance(_style(node, 'width'), str)}
+
+    assert _find_by_attr(view, 'data-inspector') is not None
+    assert _find_by_attr(view, 'data-history-trigger') is not None
+    assert LAYOUT.chat_sidebar_width not in widths, 'постоянная колонка истории осталась в композиции'
+
+
+def test_chat_column_squeezes_before_inspector() -> None:
+    """Лента сжимается (`min_width=0`), а не выталкивает инспектор за экран."""
+    panel = _find_by_attr(chat_view(), 'data-chat-panel')
+
+    assert _style(panel, 'flex') == '1'
+    assert _style(panel, 'minWidth') == '0'
+    assert _style(panel, 'maxWidth') == LAYOUT.content_width

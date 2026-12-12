@@ -1,0 +1,328 @@
+"""Сценарии пользовательских LLM-провайдеров.
+
+Границы:
+    * ключ в команды не входит и в БД не пишется;
+    * провайдер виден только владельцу;
+    * URL и совместимость валидируются до сохранения;
+    * лимит провайдеров не даёт превратить настройки в свалку.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from src.application.errors import InvalidCommandError, NotFoundError
+from src.application.llm.dto import (
+    AddUserLLMProviderCommand,
+    DeleteUserLLMProviderCommand,
+    ModelOptionView,
+    ServerProviderView,
+    SetUserLLMProviderEnabledCommand,
+    UserLLMProviderView,
+)
+from src.domain.llm_provider import (
+    UserLLMProvider,
+    normalize_compatibility,
+    validate_user_base_url,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from src.application.llm.ports import UserLLMProbePort, UserLLMProviderRepositoryPort
+    from src.application.llm.server_catalog import ServerProviderCatalog
+
+__all__ = ['UserLLMProviderPolicy', 'UserLLMProviderService']
+
+_log = logging.getLogger(__name__)
+
+#: Максимальная длина названия провайдера.
+_MAX_LABEL_CHARS = 60
+
+#: Максимальное число моделей в ручном списке.
+_MAX_MODELS = 50
+
+#: Максимальная длина идентификатора модели.
+_MAX_MODEL_CHARS = 128
+
+
+@dataclass(frozen=True, slots=True)
+class UserLLMProviderPolicy:
+    """Флаги и лимиты пользовательских провайдеров."""
+
+    enabled: bool = True
+    max_providers_per_user: int = 10
+
+
+class UserLLMProviderService:
+    """Каталог провайдеров пользователя."""
+
+    def __init__(
+        self,
+        *,
+        repository: UserLLMProviderRepositoryPort,
+        policy: UserLLMProviderPolicy | None = None,
+        clock: Callable[[], datetime] | None = None,
+        id_factory: Callable[[], str] | None = None,
+        builtin_models: Mapping[str, str] | None = None,
+        probe: UserLLMProbePort | None = None,
+        invalidate: Callable[[str], None] | None = None,
+        server_catalog: ServerProviderCatalog | None = None,
+    ) -> None:
+        """Собрать сервис.
+
+        Args:
+            repository: Каталог провайдеров пользователя.
+            policy: Флаги и лимиты.
+            clock: Источник времени (тесты).
+            id_factory: Генератор идентификаторов (тесты).
+            builtin_models: Встроенные `provider -> model` для селектора.
+            probe: Адаптер дешёвой проверки ключа.
+            invalidate: Сброс кэша графов пользователя после изменения каталога.
+            server_catalog: Серверный провайдер по умолчанию и его модели.
+        """
+        self._repository = repository
+        self._policy = policy or UserLLMProviderPolicy()
+        self._clock = clock or (lambda: datetime.now(tz=UTC))
+        self._id_factory = id_factory or (lambda: uuid4().hex[:16])
+        self._builtin_models = dict(builtin_models or {})
+        self._probe = probe
+        self._invalidate = invalidate
+        self._server_catalog = server_catalog
+
+    @property
+    def policy(self) -> UserLLMProviderPolicy:
+        """Вернуть действующую политику."""
+        return self._policy
+
+    async def list_providers(self, *, user_id: str) -> list[UserLLMProviderView]:
+        """Вернуть провайдеров пользователя в порядке обновления."""
+        providers = await self._repository.list_for_user(user_id=user_id)
+        return [_view(item) for item in providers]
+
+    async def catalog(self, *, user_id: str) -> list[ModelOptionView]:
+        """Собрать модели для селектора: встроенные, пользовательские и провайдера стенда.
+
+        Выключенная политика убирает пользовательские модели целиком: иначе
+        сохранённый провайдер оставался бы выбираемым при запрете функции.
+        """
+        options = [
+            ModelOptionView(id=f'{name}:{model}', label=f'{name} · {model}')
+            for name, model in self._builtin_models.items()
+        ]
+        if not self._policy.enabled:
+            return options
+        preferred_taken = False
+        for provider in await self._repository.list_for_user(user_id=user_id):
+            if not provider.enabled:
+                continue
+            for model in provider.model_choices():
+                # Основная модель провайдера — подсказка для селектора чата:
+                # явный выбор пользователя в чате её всё равно перекрывает.
+                preferred = not preferred_taken and model == provider.default_model
+                preferred_taken = preferred_taken or preferred
+                options.append(
+                    ModelOptionView(
+                        id=f'{provider.provider_id}:{model}',
+                        label=f'{provider.label} · {model}',
+                        preferred=preferred,
+                    )
+                )
+        if self._server_catalog is not None and self._server_catalog.enabled:
+            server = self._server_catalog
+            taken = {item.id for item in options}
+            for model in await server.models():
+                if f'{server.provider_id}:{model}' in taken:
+                    continue
+                # Модель провайдера стенда доступна всем: id собирается из имени
+                # профиля и модели, иначе чат не соберёт её в рантайме.
+                preferred = not preferred_taken and model == server.default_model
+                preferred_taken = preferred_taken or preferred
+                options.append(
+                    ModelOptionView(
+                        id=f'{server.provider_id}:{model}',
+                        label=f'{server.label} · {model}',
+                        preferred=preferred,
+                    )
+                )
+        return options
+
+    def server_provider(self) -> ServerProviderView | None:
+        """Вернуть серверного провайдера стенда и кэш его моделей.
+
+        Сетевого запроса нет: настройки открываются на том, что уже загружено.
+        """
+        catalog = self._server_catalog
+        if catalog is None or not catalog.enabled:
+            return None
+        return ServerProviderView(
+            provider_id=catalog.provider_id,
+            label=catalog.label,
+            base_url=catalog.base_url,
+            default_model=catalog.default_model,
+            models=catalog.cached(),
+        )
+
+    async def server_models(self, *, refresh: bool = False) -> tuple[str, ...]:
+        """Вернуть модели серверного провайдера; `refresh` идёт в `/models`.
+
+        Raises:
+            SourceUnavailableError: Провайдер недоступен при явном обновлении.
+        """
+        catalog = self._server_catalog
+        if catalog is None or not catalog.enabled:
+            return ()
+        return await (catalog.refresh() if refresh else catalog.models())
+
+    async def probe(self, *, user_id: str, provider_id: str, api_key: str) -> tuple[bool | None, str]:
+        """Проверить ключ провайдера, не раскрывая его наружу.
+
+        Raises:
+            NotFoundError: Провайдер не принадлежит пользователю.
+        """
+        provider = await self._require_owned(user_id, provider_id)
+        if self._probe is None:
+            return None, 'Проверка ключа недоступна в этой конфигурации.'
+        return await self._probe.probe(provider, api_key=api_key)
+
+    async def add(self, command: AddUserLLMProviderCommand) -> UserLLMProviderView:
+        """Проверить и сохранить провайдера.
+
+        Raises:
+            InvalidCommandError: Выключено, невалидные поля или лимит.
+        """
+        self._require_enabled()
+        label = command.label.strip()
+        if not label or len(label) > _MAX_LABEL_CHARS:
+            raise InvalidCommandError(f'Название провайдера: 1–{_MAX_LABEL_CHARS} символов.')
+        try:
+            compatibility = normalize_compatibility(command.compatibility)
+            base_url = validate_user_base_url(command.base_url, allow_private=command.allow_private)
+        except ValueError as exc:
+            raise InvalidCommandError(str(exc)) from exc
+        models = _normalize_models(command.default_model, command.models)
+        if not models:
+            raise InvalidCommandError('Укажите хотя бы одну модель провайдера.')
+        existing = await self._repository.list_for_user(user_id=command.user_id)
+        if len(existing) >= self._policy.max_providers_per_user:
+            raise InvalidCommandError(f'Достигнут лимит провайдеров: {self._policy.max_providers_per_user}.')
+        now = self._clock()
+        provider = UserLLMProvider(
+            provider_id=str(self._id_factory()),
+            user_id=command.user_id,
+            label=label,
+            base_url=base_url,
+            compatibility=compatibility,
+            default_model=models[0],
+            models=models,
+            allow_private=command.allow_private,
+            enabled=True,
+            created_at=now,
+            updated_at=now,
+        )
+        stored = await self._repository.create(provider)
+        _log.info(
+            'пользовательский LLM-провайдер добавлен',
+            extra={
+                'provider_id': stored.provider_id,
+                'compatibility': stored.compatibility.value,
+                'user_id': command.user_id,
+            },
+        )
+        self._invalidate_user(command.user_id)
+        return _view(stored)
+
+    async def set_enabled(self, command: SetUserLLMProviderEnabledCommand) -> UserLLMProviderView:
+        """Включить или выключить провайдера.
+
+        Raises:
+            NotFoundError: Провайдер не принадлежит пользователю.
+        """
+        provider = await self._require_owned(command.user_id, command.provider_id)
+        updated = await self._repository.update(
+            UserLLMProvider(
+                provider_id=provider.provider_id,
+                user_id=provider.user_id,
+                label=provider.label,
+                base_url=provider.base_url,
+                compatibility=provider.compatibility,
+                default_model=provider.default_model,
+                models=provider.models,
+                allow_private=provider.allow_private,
+                enabled=command.enabled,
+                created_at=provider.created_at,
+                updated_at=self._clock(),
+            )
+        )
+        self._invalidate_user(command.user_id)
+        return _view(updated)
+
+    async def delete(self, command: DeleteUserLLMProviderCommand) -> None:
+        """Удалить провайдера.
+
+        Raises:
+            NotFoundError: Провайдер не принадлежит пользователю.
+        """
+        deleted = await self._repository.delete(user_id=command.user_id, provider_id=command.provider_id)
+        if not deleted:
+            raise NotFoundError('Провайдер не найден.')
+        _log.info(
+            'пользовательский LLM-провайдер удалён',
+            extra={'provider_id': command.provider_id, 'user_id': command.user_id},
+        )
+        self._invalidate_user(command.user_id)
+
+    def _invalidate_user(self, user_id: str) -> None:
+        """Сбросить кэш графов после изменения каталога провайдеров."""
+        if self._invalidate is not None:
+            self._invalidate(user_id)
+
+    async def get_owned(self, *, user_id: str, provider_id: str) -> UserLLMProvider | None:
+        """Вернуть провайдера, только если он принадлежит пользователю."""
+        return await self._repository.get(user_id=user_id, provider_id=provider_id)
+
+    async def _require_owned(self, user_id: str, provider_id: str) -> UserLLMProvider:
+        """Найти провайдера или поднять `NotFoundError`."""
+        provider = await self.get_owned(user_id=user_id, provider_id=provider_id)
+        if provider is None:
+            raise NotFoundError('Провайдер не найден.')
+        return provider
+
+    def _require_enabled(self) -> None:
+        """Проверить, что пользовательские провайдеры включены."""
+        if not self._policy.enabled:
+            raise InvalidCommandError('Пользовательские LLM-провайдеры выключены.')
+
+
+def _normalize_models(default_model: str, models: tuple[str, ...]) -> tuple[str, ...]:
+    """Нормализовать список моделей и поставить модель по умолчанию первой."""
+    values = [default_model.strip(), *(item.strip() for item in models)]
+    cleaned = [
+        item
+        for item in dict.fromkeys(values)
+        if item and len(item) <= _MAX_MODEL_CHARS and all(char not in item for char in ' \t\r\n')
+    ]
+    return tuple(cleaned[:_MAX_MODELS])
+
+
+def _view(provider: UserLLMProvider) -> UserLLMProviderView:
+    """Собрать безопасное представление."""
+    return UserLLMProviderView(
+        provider_id=provider.provider_id,
+        label=provider.label,
+        base_url=provider.base_url,
+        compatibility=provider.compatibility.value,
+        default_model=provider.default_model,
+        models=provider.model_choices(),
+        allow_private=provider.allow_private,
+        enabled=provider.enabled,
+        requires_api_key=provider.requires_api_key,
+        created_at=provider.created_at,
+    )
+
+
+__all__ = ['UserLLMProviderPolicy', 'UserLLMProviderService']

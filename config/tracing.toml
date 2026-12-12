@@ -1,0 +1,73 @@
+# Конфигурация трейсинга Phoenix (src/agent_core/agent_tracing/settings.py).
+# Приоритет источников: init kwargs -> env (PHOENIX_*) -> .env -> этот файл -> secrets.
+# Профильный оверлей `config/<name>.<profile>.toml` читается, только если файл существует.
+
+enabled = true
+collector_endpoint = "http://localhost:6006"
+project_name = "sisyphus"
+protocol = "http/protobuf"
+
+# Пути OTLP и health-check. Меняются, только если Phoenix стоит за нестандартным прокси.
+traces_path = "/v1/traces"
+health_path = "/healthz"
+
+# Порт gRPC-коллектора по умолчанию: используется, когда его нет в collector_endpoint.
+default_grpc_port = 4317
+
+# Хосты, которые считаются локальными: для них разрешён autostart.
+local_hosts = ["localhost", "127.0.0.1", "0.0.0.0", "::1"]
+
+# Пакетная отправка спанов: не добавляет latency в горячий путь агента.
+batch = true
+
+# Период фонового экспорта батча (мс): спан появляется в Phoenix не позже этого
+# интервала. 5000 — дефолт OTel SDK. Большее значение отправляет реже и снижает
+# потолок дренажа очереди (2048 спанов / период), но задерживает разбор инцидентов.
+batch_schedule_delay_ms = 5000
+
+# Принудительный flush по таймеру (мс). 0 — выключен: штатный экспорт уже идёт
+# по batch_schedule_delay_ms, а на мёртвом коллекторе один flush занимает ~10 с.
+periodic_flush_interval_ms = 0
+
+# Таймаут дожатия буфера спанов при остановке (миллисекунды).
+flush_timeout_ms = 5000
+
+# Инструментируем LangChain явно; auto_instrument включайте, когда добавите
+# другие OpenInference-пакеты (openai, httpx, mcp и т.п.).
+instrument_langchain = true
+auto_instrument = false
+
+# Коллектора может не быть — проверяем доступность до регистрации провайдера.
+probe = true
+probe_timeout = 2.0
+
+# Число проверок готовности после локального запуска Phoenix, шаг probe_timeout / 2.
+readiness_attempts = 10
+
+# Локальный in-process Phoenix, если контейнер не поднят: нужен отдельно
+# установленный `arize-phoenix` (`uv pip install arize-phoenix==21.0.0`).
+# Трейсы живут в памяти процесса и исчезают вместе с ним.
+autostart = false
+autostart_port = 6006
+
+# Переменная окружения, которой Phoenix задаёт порт при локальном запуске
+# (параметр `port` в `launch_app` объявлен deprecated).
+port_env_var = "PHOENIX_PORT"
+
+# Логгеры OTLP-экспортёра, шумящие при недоступном коллекторе.
+quiet_exporter_logs = true
+exporter_loggers = ["opentelemetry.exporter.otlp", "opentelemetry.sdk.trace.export"]
+exporter_log_level = "WARNING"
+
+# В production ставьте true: лучше упасть на старте, чем молча потерять наблюдаемость.
+required = false
+
+# Тексты промптов и ответов в спанах. Локальный профиль включён для отладки;
+# Локально контент пишется в спаны для отладки; prod-оверлей выключает это.
+capture_content = true
+
+# Локально атрибуты спанов не маскируются: значения вида `__REDACTED__`
+# мешают отладке. Production-профиль возвращает маскирование, а инвариант
+# `PhoenixTracingConfig` не даёт запуститься с `mask_spans=false`.
+mask_spans = false
+

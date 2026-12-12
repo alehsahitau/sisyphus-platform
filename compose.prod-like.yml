@@ -1,0 +1,378 @@
+# Prod-like локальный стенд: PgBouncer, NGINX с self-signed TLS, Phoenix на
+# отдельном PostgreSQL, release-job, два run-worker'а и memory-worker.
+#
+# Это не production-конфиг: пароли — dev-дефолты, TLS самоподписанный,
+# managed PostgreSQL/PITR/egress здесь не воспроизводятся.
+name: sisyphus-prodlike
+
+x-app-env: &app-env
+  APP_ENV: prod
+  DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@pgbouncer:5432/sisyphus_dev
+  # Session advisory lock должен идти мимо PgBouncer transaction mode.
+  SISYPHUS_WORKER_LOCK_DSN: postgresql://sisyphus_user:sisyphus_pass@postgres-app:5432/sisyphus_dev
+  SISYPHUS_RUN_EXECUTION_MODE: worker
+  SISYPHUS_MAX_ACTIVE_RUNS_PER_USER: "5"
+  # Реестр удалений общий для UI и worker'ов: replay после restore читает его
+  # с хоста, поэтому каталог монтируется, а не живёт внутри контейнера.
+  SISYPHUS_DELETION_LEDGER_DIR: /app/deletions
+  # Зафиксировано по нагрузочному профилю 20×5/20×10:
+  # 2 worker'а × 10 слотов, по 10 соединений пула на процесс.
+  SISYPHUS_WORKER_MAX_CONCURRENT_RUNS: "10"
+  PERSISTENCE_POOL__MIN_SIZE: "1"
+  PERSISTENCE_POOL__MAX_SIZE: "10"
+  PERSISTENCE_POOL__PREPARED_STATEMENTS: "true"
+  # TLS-прокси к Phoenix: prod-профиль запрещает http-коллектор.
+  PHOENIX_ENABLED: "true"
+  PHOENIX_COLLECTOR_ENDPOINT: https://phoenix-tls:6006
+  PHOENIX_PROJECT_NAME: sisyphus-prodlike
+  # Локальный stand: admin secret Phoenix используется и как bearer для OTLP.
+  PHOENIX_API_KEY: local-phoenix-admin-0123456789abcdef
+  # required=true: коллектор обязателен для процессов, которые пишут спаны,
+  # поэтому worker'ы ждут healthy `phoenix-tls`, а не стартуют с молча
+  # выключенным трейсингом.
+  PHOENIX_REQUIRED: "true"
+  # Самоподписанный сертификат прокси как CA для OTLP-экспортёра.
+  OTEL_EXPORTER_OTLP_CERTIFICATE: /certs/server.crt
+  PHOENIX_CA_CERTIFICATE: /certs/server.crt
+  # Стенд за TLS-прокси UI: cookie обязана быть Secure. 0 допустим только на
+  # plain-HTTP локальном стенде.
+  SISYPHUS_SESSION_COOKIE_SECURE: "1"
+  # Исходные байты загруженных файлов живут в S3; PostgreSQL хранит только
+  # извлечённый текст. Fail-closed: без доступного S3 профильная запись
+  # не подменяется БД.
+  STORAGE_BACKEND: s3
+  STORAGE_S3__ENDPOINT_URL: http://s3:8333
+  STORAGE_S3__BUCKET: sisyphus-files
+  STORAGE_S3__ACCESS_KEY: ${SISYPHUS_S3_ACCESS_KEY:-sisyphus}
+  STORAGE_S3__SECRET_KEY: ${SISYPHUS_S3_SECRET_KEY:-sisyphus_storage_pass}
+  STORAGE_S3__ADDRESSING_STYLE: path
+  STORAGE_S3__REGION: us-east-1
+  STORAGE_TTL_DAYS: "3"
+  STORAGE_ALLOW_DB_FALLBACK: "false"
+
+services:
+  postgres-app:
+    image: postgres:16@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sisyphus_dev
+      POSTGRES_USER: sisyphus_owner
+      POSTGRES_PASSWORD: sisyphus_owner_pass
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - app_db:/var/lib/postgresql/data
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sisyphus_owner -d sisyphus_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  postgres-phoenix:
+    image: postgres:16@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: phoenix
+      POSTGRES_USER: phoenix
+      POSTGRES_PASSWORD: phoenix
+    volumes:
+      - phoenix_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U phoenix -d phoenix"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  pgbouncer:
+    image: edoburu/pgbouncer@sha256:8638aa563607256d3c7440437534195f1066a92b68015d89ae9d6b935b444a6d
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U sisyphus_user -d sisyphus_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    environment:
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@postgres-app:5432/sisyphus_dev
+      POOL_MODE: transaction
+      MAX_PREPARED_STATEMENTS: "100"
+      AUTH_TYPE: scram-sha-256
+      LISTEN_PORT: "5432"
+      # 2 worker'а × 10 + memory/UI запас; при росте слотов пересчитать.
+      DEFAULT_POOL_SIZE: "30"
+      MAX_CLIENT_CONN: "100"
+    ports:
+      - "127.0.0.1:56432:5432"
+    depends_on:
+      postgres-app:
+        condition: service_healthy
+
+  # S3-совместимое хранилище исходных байтов загруженных файлов. Наружу не
+  # публикуется: приложение ходит только внутри docker-сети. Образ зафиксирован
+  # по digest.
+  s3:
+    image: chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
+    restart: unless-stopped
+    command: server -dir=/data -s3 -s3.port=8333
+    environment:
+      # Fallback admin credentials SeaweedFS: те же значения получает приложение
+      # через STORAGE_S3__ACCESS_KEY/SECRET из x-app-env.
+      AWS_ACCESS_KEY_ID: ${SISYPHUS_S3_ACCESS_KEY:-sisyphus}
+      AWS_SECRET_ACCESS_KEY: ${SISYPHUS_S3_SECRET_KEY:-sisyphus_storage_pass}
+    volumes:
+      - sisyphus_s3_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  # One-shot инициализация бакета и lifecycle. Повторный запуск безопасен:
+  # создание проверяется через head_bucket, правила выставляются идемпотентно.
+  storage-init:
+    image: sisyphus-migrate:prodlike
+    env_file:
+      - ./environment/.env.prod
+    environment:
+      <<: *app-env
+    command: ["python", "-m", "scripts.ops.storage_init"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
+    restart: "no"
+
+  migrate:
+    build:
+      context: .
+      target: migrate
+    image: sisyphus-migrate:prodlike
+    # Несекретная prod-раскладка (DSN-плейсхолдеры, cookie, периметр) — из файла;
+    # реальные секреты приходят окружением стенда. `environment` ниже сильнее.
+    env_file:
+      - ./environment/.env.prod
+    environment:
+      APP_ENV: prod
+      # Release-роль: DDL и LangGraph setup; после release выдаёт DML runtime-роли.
+      DATABASE_URL: postgresql://sisyphus_migrator:sisyphus_migrator_pass@postgres-app:5432/sisyphus_dev
+      MIGRATION_DATABASE_URL: postgresql://sisyphus_migrator:sisyphus_migrator_pass@postgres-app:5432/sisyphus_dev
+      RUNTIME_DB_USER: sisyphus_user
+    depends_on:
+      postgres-app:
+        condition: service_healthy
+    restart: "no"
+
+  ui:
+    build:
+      context: .
+      target: ui
+    image: sisyphus-ui:prodlike
+    restart: unless-stopped
+    env_file:
+      - ./environment/.env.prod
+    environment:
+      <<: *app-env
+      # UI не вызывает setup_tracing и не пишет спаны: PHOENIX_* из env_file
+      # (null снимает значение) и ожидание коллектора ему не нужны.
+      PHOENIX_ENABLED: null
+      PHOENIX_REQUIRED: null
+      PHOENIX_COLLECTOR_ENDPOINT: null
+      PHOENIX_PROJECT_NAME: null
+      PHOENIX_API_KEY: null
+      OTEL_EXPORTER_OTLP_CERTIFICATE: null
+      PHOENIX_CA_CERTIFICATE: null
+      # ~20 чатов × один короткий запрос на тик follower'а. Пул 8 держит вклад UI
+      # малым: суммарный спрос (2×10 worker, 10 memory, 8 UI) намеренно выше
+      # серверного пула PgBouncer (30), и transaction mode выравнивает его очередью.
+      PERSISTENCE_POOL__MAX_SIZE: "8"
+      SISYPHUS_CORS_ALLOWED_ORIGINS: https://localhost:8443
+      SISYPHUS_BACKEND_HOST: 0.0.0.0
+    volumes:
+      - ./deletions:/app/deletions
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      storage-init:
+        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+
+  run-worker-1:
+    build:
+      context: .
+      target: worker
+    image: sisyphus-worker:prodlike
+    restart: unless-stopped
+    env_file:
+      - ./environment/.env.prod
+    environment:
+      <<: *app-env
+      PHOENIX_SERVICE_NAME: sisyphus-worker
+      SISYPHUS_WORKER_ALLOW_MULTIPLE: "true"
+      LLM_OLLAMA__BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - certs:/certs:ro
+      - ./deletions:/app/deletions
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      storage-init:
+        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+      phoenix-tls:
+        condition: service_healthy
+      certs:
+        condition: service_completed_successfully
+
+  run-worker-2:
+    build:
+      context: .
+      target: worker
+    image: sisyphus-worker:prodlike
+    restart: unless-stopped
+    env_file:
+      - ./environment/.env.prod
+    environment:
+      <<: *app-env
+      PHOENIX_SERVICE_NAME: sisyphus-worker
+      SISYPHUS_WORKER_ALLOW_MULTIPLE: "true"
+      LLM_OLLAMA__BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - certs:/certs:ro
+      - ./deletions:/app/deletions
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      storage-init:
+        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+      phoenix-tls:
+        condition: service_healthy
+      certs:
+        condition: service_completed_successfully
+
+  memory-worker:
+    build:
+      context: .
+      target: memory-worker
+    image: sisyphus-memory-worker:prodlike
+    restart: unless-stopped
+    env_file:
+      - ./environment/.env.prod
+    environment:
+      <<: *app-env
+      PHOENIX_SERVICE_NAME: sisyphus-memory-worker
+    volumes:
+      - certs:/certs:ro
+      - ./deletions:/app/deletions
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      phoenix-tls:
+        condition: service_healthy
+      certs:
+        condition: service_completed_successfully
+
+  phoenix:
+    image: arizephoenix/phoenix@sha256:1f9a144a5357b4973e93a15718f050247cb7a4ee7b7c6c06ecb91b5eed3fbaad
+    restart: unless-stopped
+    environment:
+      PHOENIX_WORKING_DIR: /mnt/data
+      PHOENIX_SQL_DATABASE_URL: postgresql://phoenix:phoenix@postgres-phoenix:5432/phoenix
+      PHOENIX_ENABLE_AUTH: "true"
+      PHOENIX_SECRET: local-phoenix-secret-0123456789abcdef
+      PHOENIX_ADMIN_SECRET: local-phoenix-admin-0123456789abcdef
+      PHOENIX_API_KEY: local-phoenix-admin-0123456789abcdef
+      PHOENIX_PORT: "6006"
+    ports:
+      - "127.0.0.1:16006:6006"
+    volumes:
+      - phoenix_data:/mnt/data
+    depends_on:
+      postgres-phoenix:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:6006/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  phoenix-tls:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    restart: unless-stopped
+    volumes:
+      - ./deploy/nginx/phoenix-tls.conf:/etc/nginx/nginx.conf:ro
+      - certs:/etc/nginx/certs:ro
+    depends_on:
+      # App стартует с `PHOENIX_REQUIRED=true`: прокси обязан быть готов, иначе
+      # трейсинг не инициализируется и процесс намеренно падает.
+      phoenix:
+        condition: service_healthy
+      certs:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -qO- https://127.0.0.1:6006/healthz >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  certs:
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    command:
+      - sh
+      - -c
+      - |
+        apk add --no-cache openssl >/dev/null
+        mkdir -p /certs
+        openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
+          -keyout /certs/server.key -out /certs/server.crt \
+          -subj "/CN=localhost" \
+          -addext "subjectAltName=DNS:localhost,DNS:phoenix-tls,IP:127.0.0.1" \
+          -addext "basicConstraints=critical,CA:TRUE"
+    volumes:
+      - certs:/certs
+    restart: "no"
+
+  nginx:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - certs:/etc/nginx/certs:ro
+    depends_on:
+      ui:
+        condition: service_started
+      certs:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -qO- https://127.0.0.1:8443/healthz >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  app_db:
+  phoenix_db:
+  phoenix_data:
+  sisyphus_s3_data:
+  certs:

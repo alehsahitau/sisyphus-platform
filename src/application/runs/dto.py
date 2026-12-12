@@ -1,0 +1,377 @@
+"""DTO запуска и журнала событий для durable run core (этап S3).
+
+Отделено от `EventEnvelope`: конверт описывает доставку UI, а `RunRecord`/`RunEventRecord`
+описывают долговременное состояние (`app.runs` / `app.run_events`). Поля совпадают по смыслу,
+но живут независимо: менять контракт доставки и схему хранения можно раздельно.
+
+Зависимости: стандартная библиотека и `src.application.events` (перечисление статусов/типов).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from src.application.events import EVENT_SCHEMA_VERSION, EventKind, RunStatus, is_terminal_run_status
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from src.application.events import EventEnvelope
+
+
+#: Машинные причины деградации, которые пишут продюсеры рантайма.
+#: Новая причина добавляется здесь, в карте проекции и в обеих локалях.
+DEGRADED_REASONS: frozenset[str] = frozenset(
+    {
+        'budget_finalize',
+        'cost_budget',
+        'history_write_failed',
+        'model_call_limit',
+        'required_tool_unavailable',
+        'step_budget',
+        'stuck_loop',
+        'subagent_step_budget',
+        'time_budget',
+        'token_budget',
+        'tool_call_limit',
+        'tool_error',
+        'unconfirmed_write',
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RunRecord:
+    """Долговременное состояние запуска (`app.runs`).
+
+    Attributes:
+        run_id: Идентификатор запуска (владелец последовательности событий).
+        conversation_id: Пользовательский разговор.
+        thread_id: Контекст исполнения графа LangGraph.
+        user_id: Владелец запуска.
+        agent_id: Разрешённый сервером агент.
+        provider: Выбранный профиль провайдера (пусто — провайдер по умолчанию).
+        model: Выбранная модель (пусто — модель профиля по умолчанию).
+        reasoning: Уровень reasoning из клиентского пикера.
+        goal_id: Цель, в рамках которой выпущен запуск; пусто — обычный ход.
+        execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
+        required_credentials: Несекретные имена ключей, которые клиент должен
+            уметь предъявить на resume (`llm:<provider>`, `mcp:<server>`);
+            значения не хранятся.
+        status: Текущий статус (`RunStatus`).
+        idempotency_key: Ключ повтора команды (уникален в рамках разговора).
+        attempt: Номер попытки исполнения (инкремент при claim).
+        resume_count: Сколько checkpoint-resume попыток уже израсходовано.
+        leased_by: Идентификатор worker'а, удерживающего lease.
+        lease_expires_at: Момент истечения lease.
+        cancel_requested_at: Время запроса отмены (кооперативная остановка).
+        steer_requested_at: Время запроса «доставить очередь сейчас» (прерывание хода).
+        last_seq: Последний сохранённый `seq` журнала (`-1`, если событий нет).
+        resume_payload: Решения HITL для `Command(resume=...)`; `None`, если запуск не возобновляется.
+        error_code: Код типизированной ошибки для терминальных неуспехов.
+        error_message: Безопасное для показа сообщение об ошибке.
+        created_at: Время приёма команды.
+        updated_at: Время последнего изменения записи.
+        started_at: Время фактического старта исполнения.
+        finished_at: Время терминального статуса.
+    """
+
+    run_id: str
+    conversation_id: str
+    thread_id: str
+    user_id: str
+    agent_id: str
+    status: RunStatus = RunStatus.ACCEPTED
+    provider: str = ''
+    model: str = ''
+    reasoning: str = ''
+    goal_id: str = ''
+    execution_class: str = 'interactive'
+    required_credentials: tuple[str, ...] = ()
+    idempotency_key: str | None = None
+    attempt: int = 0
+    resume_count: int = 0
+    leased_by: str | None = None
+    lease_expires_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
+    steer_requested_at: datetime | None = None
+    last_seq: int = -1
+    resume_payload: dict[str, Any] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+    @property
+    def is_terminal(self) -> bool:
+        """Вернуть `True`, если запуск больше не будет выполняться."""
+        return is_terminal_run_status(self.status)
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedRunMessage:
+    """Сообщение пользователя, ждущее доставки в граф активного запуска.
+
+    Attributes:
+        message_id: Идентификатор сообщения; он же id `HumanMessage` в графе,
+            поэтому повторная доставка не создаёт дубль.
+        run_id: Запуск, в контекст которого попадёт сообщение.
+        conversation_id: Разговор (для проверки владельца и истории).
+        user_id: Автор сообщения.
+        content: Текст; PII, в логи не попадает.
+        created_at: Время постановки в очередь.
+    """
+
+    message_id: str
+    run_id: str
+    conversation_id: str
+    user_id: str
+    content: str
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunLease:
+    """Право записи в запуск, выданное `claim`.
+
+    `attempt` отличает текущую попытку исполнения от протухшей: worker, чей
+    `attempt` уже не совпадает, не должен ни писать события, ни финализировать
+    запуск. Без этого lease защищает только от одновременного claim, но не от
+    записей старого процесса после перехвата.
+
+    Attributes:
+        run_id: Запуск, которым владеет попытка.
+        worker_id: Процесс-исполнитель.
+        attempt: Номер попытки из `app.runs.attempt`.
+    """
+
+    run_id: str
+    worker_id: str
+    attempt: int
+
+
+@dataclass(frozen=True, slots=True)
+class RunEventRecord:
+    """Сохранённое application-событие запуска (`app.run_events`).
+
+    Attributes:
+        run_id: Запуск, которому принадлежит событие.
+        seq: Монотонный номер внутри запуска.
+        event_id: Уникальный идентификатор события (дедупликация).
+        kind: Тип события из каталога.
+        payload: Машинный payload (без объектов рантайма и PII).
+        schema_version: Версия схемы конверта.
+    """
+
+    run_id: str
+    seq: int
+    event_id: str
+    kind: EventKind
+    payload: dict[str, Any] = field(default_factory=dict)
+    schema_version: int = EVENT_SCHEMA_VERSION
+
+    @classmethod
+    def from_envelope(cls, envelope: EventEnvelope) -> RunEventRecord:
+        """Собрать запись журнала из конверта доставки.
+
+        Args:
+            envelope: Событие прикладного слоя.
+
+        Returns:
+            Запись для сохранения в журнале запуска.
+        """
+        return cls(
+            run_id=envelope.run_id,
+            seq=envelope.seq,
+            event_id=envelope.event_id,
+            kind=envelope.kind,
+            payload=dict(envelope.payload),
+            schema_version=envelope.schema_version,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ResumePlan:
+    """Решения завершённого HITL-batch'а, готовые к безопасному resume.
+
+    Attributes:
+        run_id: Запуск в `awaiting_decision`.
+        conversation_id: Разговор для перехода в чат после продолжения.
+        decisions: Payload `Command(resume=...)` в порядке `action_index`.
+    """
+
+    run_id: str
+    conversation_id: str
+    decisions: tuple[dict[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RunSnapshot:
+    """Согласованный снимок запуска и его событий.
+
+    Клиент получает `run` + `events` и продолжает чтение с `after_seq=next_seq`, поэтому
+    разрыв между снимком и подпиской не приводит к потере или дублю событий.
+
+    Attributes:
+        run: Актуальное состояние запуска.
+        events: События с `seq > after_seq` (в порядке возрастания).
+        next_seq: Курсор последнего включённого события (`after_seq`, если событий нет).
+    """
+
+    run: RunRecord
+    events: tuple[RunEventRecord, ...]
+    next_seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalRun:
+    """Последний терминальный запуск разговора и его `run.terminal`.
+
+    Статус лежит в `app.runs`, а причина (`error.message`, `degraded_reason`) —
+    только в payload события. Оба источника нужны, чтобы после reload UI
+    показывал фактический исход, а не «простаивает».
+
+    Attributes:
+        run: Запись `app.runs` с терминальным статусом.
+        event: Последнее событие `run.terminal` запуска (`None`, если журнал
+            старше события или очищен retention'ом).
+    """
+
+    run: RunRecord
+    event: RunEventRecord | None
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationRunState:
+    """Состояние запуска разговора для восстановления экрана чата.
+
+    Ровно одно из полей заполнено: активный запуск (replay журнала и follow)
+    либо последний терминальный (статус и причина без повторного ответа).
+
+    Attributes:
+        active: Активный запуск с журналом, если он есть.
+        terminal: Последний терминальный запуск, если активного нет.
+    """
+
+    active: RunSnapshot | None = None
+    terminal: TerminalRun | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunMetrics:
+    """Метрики завершённого запуска (`app.run_metrics`).
+
+    Отделены от `app.runs`: горячая таблица статусов не разрастается, а агрегаты
+    «стоимость на принятый результат» считаются без парсинга JSONB-событий.
+
+    Attributes:
+        run_id: Идентификатор запуска.
+        agent_id: Агент, исполнявший запуск.
+        status: Терминальный статус (`completed`, `degraded`, ...).
+        provider: Провайдер модели (если executor его сообщил).
+        model: Имя модели (если executor его сообщило).
+        input_tokens: Входные токены по usage-метаданным.
+        output_tokens: Выходные токены.
+        total_tokens: Суммарные токены.
+        cost_usd: Стоимость по тарифу `config/llm.toml` (`None`, если тарифа нет).
+        degraded_reason: Машинная причина деградации (`budget_finalize`, ...).
+        queue_wait_ms: Ожидание в очереди от приёма до claim.
+        first_token_ms: Время до первого видимого токена ответа.
+        tool_calls: Число вызовов инструментов за запуск.
+        tool_failures: Число вызовов с исходом `error`.
+    """
+
+    run_id: str
+    agent_id: str
+    status: RunStatus
+    provider: str | None = None
+    model: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float | None = None
+    degraded_reason: str | None = None
+    queue_wait_ms: int = 0
+    first_token_ms: int | None = None
+    tool_calls: int = 0
+    tool_failures: int = 0
+
+    @classmethod
+    def from_terminal_payload(
+        cls,
+        *,
+        run_id: str,
+        agent_id: str,
+        status: RunStatus,
+        payload: dict[str, Any],
+        queue_wait_ms: int = 0,
+    ) -> RunMetrics:
+        """Собрать метрики из `run.terminal` payload (usage/cost/причина/латентность)."""
+        usage = payload.get('usage')
+        usage_map = usage if isinstance(usage, dict) else {}
+        metrics = payload.get('metrics')
+        metrics_map = metrics if isinstance(metrics, dict) else {}
+        cost = usage_map.get('cost_usd')
+        return cls(
+            run_id=run_id,
+            agent_id=agent_id,
+            status=status,
+            provider=_optional_str(payload.get('provider')),
+            model=_optional_str(payload.get('model')),
+            input_tokens=_int(usage_map.get('input_tokens')),
+            output_tokens=_int(usage_map.get('output_tokens')),
+            total_tokens=_int(usage_map.get('total_tokens')),
+            cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
+            degraded_reason=_optional_str(payload.get('degraded_reason')),
+            queue_wait_ms=max(0, queue_wait_ms),
+            first_token_ms=_optional_int(metrics_map.get('first_token_ms')),
+            tool_calls=_int(metrics_map.get('tool_calls')),
+            tool_failures=_int(metrics_map.get('tool_failures')),
+        )
+
+
+def _optional_str(value: object) -> str | None:
+    """Привести необязательное значение к строке, сохранив `None`."""
+    if value is None or value == '':
+        return None
+    return str(value)
+
+
+def _int(value: object) -> int:
+    """Безопасно привести значение к неотрицательному int."""
+    try:
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, (int, float, str)):
+            return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return 0
+
+
+def _optional_int(value: object) -> int | None:
+    """Привести значение к неотрицательному int или вернуть `None`."""
+    if value is None or value == '':
+        return None
+    try:
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, (int, float, str)):
+            return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+__all__ = [
+    'DEGRADED_REASONS',
+    'ResumePlan',
+    'RunEventRecord',
+    'RunLease',
+    'RunMetrics',
+    'RunRecord',
+    'RunSnapshot',
+]

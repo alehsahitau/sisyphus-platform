@@ -1,0 +1,170 @@
+# Поведенческие правила HarnessProfile: только отличия от дефолта класса.
+# Ключ, равный дефолту, замораживает значение и отменяет будущую правку модели.
+# Приоритет: init kwargs -> env (HARNESS_*) -> .env -> этот файл -> secrets.
+
+# 1. Локальный сервинг Ollama (qwen3:8b-q4_K_M под 6GB VRAM): Hermes tool-calling,
+# запрет текстового ReAct и ограниченное контекстное окно.
+[ollama]
+family = "qwen3"
+tool_call_format = "hermes"
+reasoning_mode = "xml_think_tags"
+forbid_react_stopwords = true
+strip_think_tags = true
+preserve_reasoning_content = true
+think_max_calls_per_turn = 3
+think_max_thought_chars = 1200
+system_prompt_suffix = """\
+<tool_calling_contract>
+Используй исключительно нативный JSON-механизм вызова инструментов (Hermes tool-calling). Никогда не выводи текстовые ReAct-маркеры (`Action:`, `Action Input:`, `Observation:`, `Final Answer:`) в обычном тексте ответа.
+</tool_calling_contract>
+
+<context_budget>
+Ты работаешь в ограниченном контекстном окне (4K–8K токенов). Читай файлы порциями с `offset` и `limit`, группируй независимые вызовы инструментов параллельно и не дублируй громоздкие промежуточные данные в ответе.
+</context_budget>
+
+<grounding>
+Опирайся только на проверенные результаты инструментов и предоставленный контекст. Не додумывай содержимое внешних документов или таблиц БД без их чтения.
+</grounding>"""
+
+# 2. Mistral AI (mistral-large-latest): строгая JSON Schema Draft-07, иначе HTTP 400.
+[mistral]
+family = "mistral"
+tool_call_format = "mistral_strict"
+strict_json_schema = true
+system_prompt_suffix = """\
+<tool_calling_contract>
+Передавай аргументы инструментов строго в соответствии со схемой JSON Schema каждого инструмента, без произвольных дополнительных полей. Если несколько вызовов независимы, выполняй их параллельно.
+</tool_calling_contract>
+
+<tool_result_reflection>
+После получения результатов инструментов оцени их полноту. На сложных развилках используй инструмент `think` для краткой фиксации плана перед следующим действием.
+</tool_result_reflection>"""
+
+# Подпрофиль Codestral: модель без tool-calling, инструменты вырезаются из запроса.
+[codestral]
+family = "codestral"
+tool_call_format = "none"
+reasoning_mode = "none"
+supports_tool_calling = false
+strict_json_schema = true
+think_enabled = false
+think_max_calls_per_turn = 0
+think_max_thought_chars = 500
+excluded_tools = ["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute", "task", "think", "write_todos"]
+system_prompt_suffix = """\
+<generation_mode>
+Ты работаешь в режиме прямой генерации кода и текста без вызова внешних инструментов. Давай точные, законченные ответы по предоставленному контексту.
+</generation_mode>"""
+
+# 3. OpenAI (gpt-4.1-mini, gpt-4.1, gpt-4o).
+[openai]
+family = "openai_gpt"
+preserve_reasoning_content = true
+system_prompt_suffix = """\
+<parallel_tool_calls>
+Перед выполнением инструментов определи все необходимые источники и сгруппируй независимые чтения или запросы в параллельные tool-вызовы. Последовательные вызовы используй только тогда, когда аргументы следующего шага зависят от результата предыдущего.
+</parallel_tool_calls>
+
+<plan_hygiene>
+Если ты создавал план через `write_todos`, перед финальным ответом актуализируй статусы всех пунктов плана (`completed` или `cancelled`).
+</plan_hygiene>"""
+
+# Подпрофиль reasoning-моделей OpenAI (gpt-5*, o1*, o3*, o4*): собственный reasoning вместо `think`.
+[openai_reasoning]
+family = "openai_reasoning"
+reasoning_mode = "native_effort"
+preserve_reasoning_content = true
+think_enabled = false
+think_max_calls_per_turn = 0
+think_max_thought_chars = 1000
+excluded_tools = ["execute", "think"]
+system_prompt_suffix = """\
+<parallel_tool_calls>
+Используй параллельные вызовы инструментов для независимых проверок и чтений. Сохраняй лаконичность преамбул перед вызовом инструментов и доводи задачу до проверенного результата.
+</parallel_tool_calls>"""
+
+# 4. DeepSeek (deepseek-chat / DeepSeek-V3).
+[deepseek]
+family = "deepseek_v3"
+strict_json_schema = true
+strip_think_tags = true
+preserve_reasoning_content = true
+system_prompt_suffix = """\
+<tool_calling_contract>
+Формируй вызовы инструментов строго по JSON-схеме. Для независимых операций чтения и поиска вызывай инструменты параллельно, а на развилках используй `think` для сверки промежуточных выводов.
+</tool_calling_contract>"""
+
+# Подпрофиль DeepSeek-R1 (deepseek-reasoner): рассуждения приходят в `reasoning_content`.
+[deepseek_reasoner]
+family = "deepseek_r1"
+reasoning_mode = "reasoning_content"
+strict_json_schema = true
+forbid_react_stopwords = true
+strip_think_tags = true
+preserve_reasoning_content = true
+think_enabled = false
+think_max_calls_per_turn = 0
+think_max_thought_chars = 1000
+excluded_tools = ["execute", "think"]
+system_prompt_suffix = """\
+<reasoning_and_tools>
+Используй встроенную цепочку рассуждений для планирования шагов. Не дублируй сырые теги `<think>` или `<thinking>` в финальном ответе пользователю и не используй текстовые ReAct-стоп-слова.
+</reasoning_and_tools>"""
+
+# 5. Семейства моделей за OpenAI-совместимыми шлюзами (OpenCode, OpenRouter, vLLM).
+# Правила выбираются по идентификатору модели: один шлюз отдаёт Claude, DeepSeek,
+# GLM и Kimi одновременно.
+
+[claude]
+family = "claude"
+tool_call_format = "anthropic_tool_use"
+reasoning_mode = "extended_thinking"
+preserve_reasoning_content = true
+system_prompt_suffix = """\
+<tool_calling_contract>
+На сложных цепочках инструментов используй `think`, чтобы зафиксировать проверку гипотез и следующий шаг. Не выводи служебные рассуждения в финальный ответ.
+</tool_calling_contract>"""
+
+[kimi_k3]
+family = "kimi_k3"
+reasoning_mode = "reasoning_content"
+strip_think_tags = true
+preserve_reasoning_content = true
+think_enabled = false
+think_max_calls_per_turn = 0
+excluded_tools = ["execute", "think"]
+
+[glm_53]
+family = "glm_53"
+reasoning_mode = "reasoning_content"
+strip_think_tags = true
+preserve_reasoning_content = true
+think_enabled = false
+think_max_calls_per_turn = 0
+excluded_tools = ["execute", "think"]
+
+[deepseek_v4]
+family = "deepseek_v4"
+reasoning_mode = "reasoning_content"
+strict_json_schema = true
+forbid_react_stopwords = true
+strip_think_tags = true
+preserve_reasoning_content = true
+think_enabled = false
+think_max_calls_per_turn = 0
+excluded_tools = ["execute", "think"]
+system_prompt_suffix = """\
+<reasoning_and_tools>
+Сохраняй цепочку рассуждений между вызовами инструментов и не дублируй её в финальном ответе. Формируй tool-вызовы строго по JSON-схеме.
+</reasoning_and_tools>"""
+
+# 6. Базовые правила шлюзов, если семейство модели не распознано.
+[openai_compatible]
+strict_json_schema = true
+forbid_react_stopwords = true
+strip_think_tags = true
+preserve_reasoning_content = true
+system_prompt_suffix = """\
+<tool_calling_contract>
+Используй структурированные JSON-вызовы инструментов и группируй независимые запросы параллельно. Проверяй результаты каждого вызова перед формированием итогового ответа.
+</tool_calling_contract>"""

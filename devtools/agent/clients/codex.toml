@@ -1,0 +1,27 @@
+# Codex: MCP-серверы в [mcp_servers.<name>].
+# Основной канал — MCP: devtools, Phoenix и Playwright через общую обёртку.
+
+[mcp_servers.sisyphus]
+command = "uv.exe"
+args = ["run", "--project", "devtools/agent", "--frozen", "python", "-m", "sisyphus_devtools", "mcp"]
+enabled = true
+
+[mcp_servers.playwright]
+command = "uv.exe"
+args = ["run", "--project", "devtools/agent", "--frozen", "python", "-m", "sisyphus_devtools", "ui", "mcp"]
+enabled = true
+
+[mcp_servers.phoenix]
+url = "http://localhost:6006/mcp"
+enabled = true
+
+# Только локальная разработка: Postgres read-only и Docker. Выключены по умолчанию.
+[mcp_servers.postgres]
+command = "uv.exe"
+args = ["run", "--project", "devtools/agent", "--frozen", "python", "-m", "sisyphus_devtools", "external", "postgres"]
+enabled = false
+
+[mcp_servers.docker]
+command = "uv.exe"
+args = ["run", "--project", "devtools/agent", "--frozen", "python", "-m", "sisyphus_devtools", "external", "docker"]
+enabled = false

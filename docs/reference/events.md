@@ -1,0 +1,269 @@
+# Каталог событий запуска (`EventKind`, schema v1)
+
+> Канонический источник: какие события существуют, кто их эмитит, кто читает,
+> что попадает в `payload`, хранится ли событие в `app.run_events` и к какому
+> классу данных относится. Конверт и инварианты доставки (`seq`, `event_id`,
+> разрывы, exactly-once) — в [src_application](../arch/src_application.md).
+> Классы данных и запреты — в [security](../arch/security.md#классы-данных-событий).
+
+Статус `implemented` означает, что событие эмитится продакшн-кодом и читается
+хотя бы одним потребителем. `reserved` — `kind` объявлен в закрытом каталоге,
+но producer/consumer отсутствуют; удалять и переименовывать его нельзя.
+
+`GET /api/v1/runs/{id}/events` и `GET /api/v1/conversations/{id}/snapshot`
+отдают событие формой `EventEnvelope.to_dict()` без переупаковки. Пропуски `seq`
+в журнале — штатный контракт, а не ошибка: дельты удаляются на терминале, клиент
+дедуплицирует по `event_id`/`seq`, а при разрыве перечитывает диапазон или снимок.
+
+## Обзор
+
+| `kind` | Статус | Producer | Consumer | В журнале | Класс данных |
+|---|---|---|---|---|---|
+| `run.accepted` | implemented | `RunWorker` (claim) | UI-проекция статуса, worker-политика | да | телеметрия |
+| `run.status` | implemented | `RunWorker` (resume) | UI-проекция статуса | да | телеметрия |
+| `message.delta` | implemented | `RegistryRunExecutor`, батчи worker'а | UI-проекция чата | только в worker-режиме | содержимое разговора |
+| `message.final` | implemented | `RegistryRunExecutor` | UI-проекция чата | да | содержимое разговора |
+| `tool.start` | implemented | `RegistryRunExecutor` | UI-проекция действий | да | телеметрия (allowlist) |
+| `tool.result` | implemented | `RegistryRunExecutor` | UI-проекция действий | да | телеметрия (allowlist) |
+| `tool.error` | implemented | `RegistryRunExecutor` | UI-проекция действий | да | телеметрия (allowlist) |
+| `tool.detail` | implemented | `RegistryRunExecutor` (не-HITL tools) | раскрываемое превью в чате и «Истории» | да | превью инструмента (маскированное, с лимитами) |
+| `delegation.start` | implemented | `RegistryRunExecutor` (`task`) | UI-проекция действий | да | телеметрия (allowlist) |
+| `delegation.result` | implemented | `RegistryRunExecutor` (`task`) | UI-проекция действий | да | телеметрия (allowlist) |
+| `delegation.delta` | implemented | `RegistryRunExecutor` (стрим субагента) | UI-проекция карточки субагента | да | содержимое разговора |
+| `delegation.reasoning` | implemented | `RegistryRunExecutor` (стрим субагента) | UI-проекция карточки субагента | да | содержимое разговора |
+| `delegation.status` | implemented | `RegistryRunExecutor` (старт, финал, пауза) | UI-проекция карточки субагента | да | телеметрия |
+| `delegation.interrupt` | implemented | обёртка субагента (`subagents.py`) | `RegistryRunExecutor` (владелец HITL-предложения) | нет | телеметрия |
+| `todos.updated` | implemented | `RegistryRunExecutor` | панель плана | да | содержимое разговора |
+| `approval.requested` | implemented | `RegistryRunExecutor` | карточки HITL | да | ссылки на HITL-предложения |
+| `approval.resolved` | reserved | — | — | — | — |
+| `artifact.reference` | reserved | — | — | — | — |
+| `run.terminal` | implemented | executor, `RunWorker`, lifecycle/TTL, `reconcile_stale` | UI-проекция статуса и истории | да | телеметрия + содержимое разговора (`final_text`) |
+
+«В журнале» — запись в `app.run_events`. `message.delta` пишет только worker:
+дельты батчируются и сохраняются одним событием. Флаш срабатывает по порогу
+символов или по интервалу от первого несохранённого фрагмента
+(`SISYPHUS_WORKER_DELTA_FLUSH_MS`, по умолчанию 100 мс; `0` — только порог),
+поэтому потолок частоты — примерно одно событие на запуск за интервал. В
+терминальной транзакции дельты удаляются: финальный текст уже в
+`message.final`/`app.messages`, а `run.terminal` и остальные семантические
+события остаются. Номера `seq` удалённых дельт не переиспользуются: журнал
+завершённого запуска приходит с пропусками, и это контракт, а не потеря.
+Проекция продолжает с фактического номера и не считает такой пропуск ошибкой.
+
+## Payload
+
+Форма payload закреплена `TypedDict` в `src/application/events.py`; семейство
+`tool.*` и `delegation.*` берёт типы из `src/application/tool_events.py`.
+Реестр `PAYLOAD_TYPES` и `payload_type_for(kind)` связывают `EventKind` со
+схемой, а объединение `EventPayload` — общий контракт producer/consumer.
+Конверт остаётся JSON-совместимым словарём: `TypedDict` проверяет код, а не
+сериализацию, поэтому `EventEnvelope.payload` на границе доставки не меняет
+тип. Потребитель обязан сузить payload к схеме своего `kind` до чтения полей;
+ключи проекции проверяет `tests/contract/test_event_payloads.py`, а
+неаннотированный `payload` допускается только явным исключением с причиной.
+
+| `kind` | Тип payload |
+|---|---|
+| `run.accepted` | `RunAcceptedPayload` |
+| `run.status` | `RunStatusPayload` |
+| `message.delta` | `MessageDeltaPayload` |
+| `message.final` | `MessageFinalPayload` |
+| `tool.start` | `ToolStartPayload` |
+| `tool.result`, `tool.error` | `ToolResultPayload` |
+| `tool.detail` | `ToolDetailPayload` |
+| `delegation.start` | `DelegationStartPayload` |
+| `delegation.result` | `DelegationResultPayload` |
+| `delegation.delta` | `DelegationDeltaPayload` |
+| `delegation.reasoning` | `DelegationReasoningPayload` |
+| `delegation.status` | `DelegationStatusPayload` |
+| `delegation.interrupt` | `DelegationInterruptPayload` |
+| `todos.updated` | `TodosUpdatedPayload` |
+| `approval.requested` | `ApprovalRequestedPayload` |
+| `approval.resolved` | `ApprovalResolvedPayload` (полей нет) |
+| `artifact.reference` | `ArtifactReferencePayload` (полей нет) |
+| `run.terminal` | `RunTerminalPayload` |
+
+### `run.accepted`
+
+`status`, `agent_id`. Выбор агента уже проверен сервером, поэтому это
+телеметрия, а не пользовательский ввод. Провайдер, модель и reasoning хранятся
+в `RunRecord` и передаются исполнителю, а не в событии.
+
+### `run.status`
+
+`status`, `resumed` (при продолжении после HITL). Промежуточный статус не
+заменяет `run.terminal`.
+
+Поле `steering: true` в payload означает, что worker прервал текущий шаг ради
+очереди сообщений и продолжит запуск с влитым контекстом; UI сбрасывает
+недописанный ответ и начинает новый блок. Событие пишется только при реальной
+доставке: если очередь уже влита middleware и новых сообщений нет, worker
+снимает флаг и продолжает ход без `steering`, чтобы не сбрасывать ответ.
+
+### `message.delta` / `message.final`
+
+`text` — модельный текст ответа ассистента, а не содержимое карточки
+инструмента. Поток `messages` отдаёт любое сообщение графа, включая
+`ToolMessage`, поэтому исполнитель берёт текст только из AI-сообщений
+(`AIMessage`/`AIMessageChunk`), а вывод инструмента остаётся в
+`tool.result`/`tool.detail`. По той же причине деградация без модельного
+текста не подставляет вывод инструмента в `final_text`.
+
+`message.delta` закрывается по порогу символов или по интервалу ожидания, а
+на остановке (cancel/steer/shutdown) worker дописывает хвост буфера; потеря
+lease и удаление аккаунта хвост не пишут, потому что запись отклонит владение.
+Это содержимое разговора: оно может содержать PII, поэтому не попадает в
+логи и спаны, а журнал ограничен retention.
+
+### `tool.start`
+
+`call_id`, `tool`, `scope`, `attempt`, `affects`, `server_label`: `scope` — `root`
+или идентификатор субагента; `affects` — проверка, которую закрывал инструмент
+(`''` — неизвестно); `server_label` — санитизированное имя MCP-сервера
+(≤ 32 символов, пусто для обычных инструментов). `attempt` в `tool.start` сейчас
+равно `1`; фактическое число попыток подставляется в `tool.result`/`tool.error`.
+
+### `tool.result` / `tool.error`
+
+Поля `tool.start` плюс `outcome` (`ok`, `empty`, `error`, `cancelled`,
+`unknown`), `duration_ms`, `error_code`, `retry` (`none`, `scheduled`,
+`exhausted`). `error_code` приводится к закрытому каталогу; неизвестный код
+становится `internal`. `not_found` передаётся как `outcome=empty`, а не как
+ошибка. `tool.error` — только `outcome=error`.
+
+Аргументы вызова, вывод инструмента, URL и тексты страниц в эти события не
+попадают: это allowlist-поля из `src/application/tool_events.py`. `retry`
+сейчас всегда `none`: политика повторов не публикует своё решение в событии.
+
+### `tool.detail`
+
+`call_id`, `tool`, `args_preview`, `result_preview`, `args_truncated`,
+`result_truncated`, `preview_format` (`json`/`text`). Producer —
+`RegistryRunExecutor` после `tool.result`/`tool.error`; consumer — проекция
+действий чата и «Истории». Аргументы и результат уже замаскированы
+`Masking`-правилами и ограничены (`1200`/`2000` символов). Событие не
+эмитится для HITL-инструментов (`propose_*`, `task`, `write_todos`, `think` и
+все имена из `interrupt_on`, включая MCP write): их аргументы живут в
+`app.proposals` с отдельным ACL. `tool.detail` — best-effort для живого
+стрима: вызовы, завершённые до HITL-interrupt, после resume могут остаться без
+превью.
+
+### `delegation.start` / `delegation.result`
+
+`call_id`, `subagent`, `scope`; у `delegation.result` ещё `outcome`,
+`duration_ms`, `error_code`. Описание задания и ответ субагента не
+передаются: в них может быть текст пользователя. Внутренние вызовы субагента
+в поток родителя не попадают.
+
+### `delegation.delta` / `delegation.reasoning`
+
+`call_id`, `subagent`; у `delegation.delta` ещё `text` и `seq_in_agent`
+(монотонный номер фрагмента внутри одного вызова), у
+`delegation.reasoning` — `text` и `collapsed: true`. В поток идут только
+видимый текст ответа субагента и его thinking-контент: аргументы инструментов
+и вывод `ToolMessage` отбрасываются. `text` обрезается до 2000 символов на
+фрагмент; это содержимое разговора, а не телеметрия.
+
+### `delegation.status`
+
+`call_id`, `subagent`, `status` из каталога `running`, `waiting`, `complete`,
+`error`, `cancelled`. Старт и терминальный статус после `ToolMessage` эмитит
+`RegistryRunExecutor`; `waiting` и `error` — обёртка субагента при
+`GraphBubbleUp` и сбое. Дубликаты одного статуса не публикуются.
+
+### `delegation.interrupt`
+
+`call_id` и `subagent`. Внутреннее событие моста: обёртка субагента
+сообщает, кто инициировал HITL-прерывание, до того как LangGraph отдаст чанк
+`__interrupt__`. `call_id` связывает событие с вызовом субагента;
+`RegistryRunExecutor` выбирает владельца по `subagent` и проставляет
+`app.proposals.origin_subagent`. В `app.run_events` событие не попадает,
+поэтому у него нет UI-consumer'а и записи в журнале.
+
+### `todos.updated`
+
+`todos` — снимок списка `{content, status}`. `content` формулирует модель по
+задаче пользователя, поэтому это содержимое разговора, а не телеметрия.
+
+### `approval.requested`
+
+`proposal_ids` — идентификаторы durable-предложений. `before`/`after` живут в
+`app.proposals` и в событие не копируются; UI читает их отдельным запросом с
+проверкой владельца.
+
+### `run.terminal`
+
+Обязательное `status`. Дополнительно, в зависимости от пути:
+
+- `error: {code, message, details?}` — для `failed`, `cancelled` по причине
+  (`account_deleted`) и `interrupted` с известной причиной (`graph_drained`);
+  `message` не содержит PII, путей и секретов. `details` при срабатывании
+  предохранителя шагов: `recursion_limit`, `model_call_count`,
+  `tool_call_count`, `last_tool`, `last_tool_args_digest` (первые 16 hex),
+  `agent_id`, `subagent`, `duration_ms`;
+- `degraded_reason` — причина `degraded` из машинного реестра продюсеров:
+  `budget_finalize`, `model_call_limit`, `tool_call_limit`, `stuck_loop`,
+  `token_budget`, `time_budget`, `cost_budget`, `required_tool_unavailable`,
+  `unconfirmed_write`, `tool_error`, `step_budget`, `subagent_step_budget`,
+  `history_write_failed`; при `step_budget` в payload есть `diagnostics` с теми
+  же полями, что `error.details`. Это коды, а не текст: UI переводит их своим
+  каталогом;
+- `usage`, `cost_usd`, `provider`, `model` — телеметрия и метрики;
+- `answer_caveat` — оговорка о невыполненной проверке;
+- `final_text` — финальный ответ для восстановления истории (worker и resume);
+  это содержимое разговора;
+- `proposal_ids`, `interrupt_count`, `elapsed_sec` — пауза HITL.
+
+`awaiting_decision` — не терминальный статус запуска, но `run.terminal`
+фиксирует паузу с `proposal_ids` и бюджетом. `reconcile_stale` пишет
+`run.terminal` для `interrupted(lease_expired)` и `failed(input_missing)` в той
+же транзакции, что статус и `app.run_metrics`, поэтому журнал прерванных
+запусков самодостаточен.
+
+Отсутствующий или неизвестный `status` — нарушение контракта события, а не
+успех: worker фиксирует `failed` с `error.code = runtime_contract`, чтобы потеря
+поля не выдавалась за `completed` и не смешивалась с настоящим сбоем рантайма
+(`internal`).
+
+## Условия эмиссии
+
+- Событие начала инструмента берётся из `tool_calls` модели, завершение — из
+  `ToolMessage`; пара склеивается по `call_id`, параллельные вызовы одного
+  инструмента не схлопываются.
+- Внутренние инструменты рантайма (`write_todos`, `think`) не выдаются за
+  действия: у плана собственное событие `todos.updated`. Вызов субагента `task`
+  тоже не `tool.*`, а отдельное семейство `delegation.start/result`.
+- Стрим нативного субагента мостится в общий поток через `ContextVar`:
+  обёртка `CompiledSubAgent` в `src/agent_core/agents/subagents.py` вызывает
+  `astream`, а `RegistryRunExecutor` сводит её фрагменты с графовым стримом.
+  `delegation.status(running)` эмитится вместе с `delegation.start`, финальный
+  статус — перед `delegation.result`; статус из обёртки дедуплицируется по
+  `call_id`, поэтому `complete`/`error` не повторяются.
+- `tool.error` выбирается по `outcome == 'error'`; `unknown` остаётся
+  `tool.result` и даёт оговорку к ответу.
+- При повторном resume история вызовов «праймится» без повторной эмиссии,
+  поэтому `tool.start` не дублируется.
+- `approval.requested` эмитится до `run.terminal{awaiting_decision}`; решения
+  человека не порождают `approval.resolved` (зарезервировано).
+
+## Тесты
+
+- `tests/unit/test_run_executor.py::test_stream_emits_tool_start_and_result` —
+  пара start/result и отсутствие аргументов;
+- `tests/unit/test_run_executor.py::test_stream_maps_tool_error_to_catalog_code` —
+  `tool.error` с кодом каталога и без URL;
+- `tests/unit/test_run_executor.py::test_task_tool_is_reported_as_delegation`,
+  `::test_subagent_delegation_emits_status_events`,
+  `::test_failed_delegation_leaves_caveat` — `delegation.*` вместо `tool.*` и
+  статусы карточки;
+- `tests/unit/test_subagent_streaming.py` — стрим субагента без вывода
+  инструментов;
+- `tests/unit/application/test_tool_events.py` — allowlist и санитизация
+  payload;
+- `tests/contract/test_event_payloads.py` — каждый `kind` есть в
+  `PAYLOAD_TYPES`, а потребитель читает только объявленные поля своей схемы
+  (AST-скан проекции и проверка на вымышленном ключе);
+- `tests/unit/ui_reflex/test_projection_activity.py` — отображение строк
+  действий и субагента;
+- `tests/e2e/test_reflex_worker_acceptance.py::_assert_activity_block` —
+  сквозной путь executor → журнал → UI для `tool.start/result` и `tool.error`.

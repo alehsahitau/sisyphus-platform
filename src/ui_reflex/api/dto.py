@@ -1,0 +1,165 @@
+"""DTO-сериализаторы `/api/v1`: allow-list полей и ISO-время с offset.
+
+Функции не проверяют доступ: владелец уже проверен сценарием/read-моделью.
+`user_id`, `thread_id`, секреты, lease и ключи идемпотентности наружу не идут.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.application.approvals.dto import Proposal
+    from src.application.conversations.dto import (
+        ConversationRecord,
+        ConversationState,
+        ConversationSummary,
+        MessageRecord,
+    )
+    from src.application.runs.dto import RunEventRecord, RunRecord
+    from src.application.shared.dto import AuthenticatedSessionDTO
+
+__all__ = [
+    'serialize_conversation',
+    'serialize_conversation_summary',
+    'serialize_event',
+    'serialize_me',
+    'serialize_message',
+    'serialize_proposal',
+    'serialize_run',
+    'serialize_state',
+]
+
+#: Версия wire-контракта; меняется только вместе с ломающим изменением DTO.
+API_VERSION = 'v1'
+
+
+def _iso(value: datetime | None) -> str | None:
+    """ISO 8601 с offset; naive-время из тестовых адаптеров трактуется как UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.isoformat()
+
+
+def _value(raw: object) -> object:
+    """Развернуть StrEnum в строку, не трогая обычные значения."""
+    return getattr(raw, 'value', raw)
+
+
+def serialize_run(record: RunRecord) -> dict[str, Any]:
+    """Run-объект по allow-list W2/W4/W5."""
+    return {
+        'run_id': record.run_id,
+        'conversation_id': record.conversation_id,
+        'status': _value(record.status),
+        'agent_id': record.agent_id,
+        'provider': record.provider,
+        'model': record.model,
+        'created_at': _iso(record.created_at),
+        'updated_at': _iso(record.updated_at),
+        'started_at': _iso(record.started_at),
+        'finished_at': _iso(record.finished_at),
+        'error_code': record.error_code,
+        'error_message': record.error_message,
+        'cancel_requested_at': _iso(record.cancel_requested_at),
+        'required_credentials': list(record.required_credentials),
+    }
+
+
+def serialize_proposal(proposal: Proposal) -> dict[str, Any]:
+    """Proposal-объект без владельца и служебных полей batch'а."""
+    return {
+        'proposal_id': proposal.proposal_id,
+        'run_id': proposal.run_id,
+        'conversation_id': proposal.conversation_id,
+        'section': proposal.section,
+        'before_text': proposal.before_text,
+        'after_text': proposal.after_text,
+        'rationale': proposal.rationale,
+        'base_version': proposal.base_version,
+        'proposal_hash': proposal.proposal_hash,
+        'status': _value(proposal.status),
+        'origin_subagent': proposal.origin_subagent,
+        'evidence': dict(proposal.evidence),
+    }
+
+
+def serialize_event(record: RunEventRecord, *, conversation_id: str) -> dict[str, Any]:
+    """Событие в форме `EventEnvelope.to_dict` без переупаковки payload."""
+    return {
+        'schema_version': record.schema_version,
+        'event_id': record.event_id,
+        'run_id': record.run_id,
+        'conversation_id': conversation_id,
+        'seq': record.seq,
+        'kind': str(record.kind),
+        'payload': dict(record.payload),
+    }
+
+
+def serialize_message(record: MessageRecord) -> dict[str, Any]:
+    """Message-объект; `conversation_id` задаёт путь запроса, а не тело."""
+    return {
+        'message_id': record.message_id,
+        'run_id': record.run_id,
+        'role': record.role,
+        'content': record.content,
+        'caveat': record.caveat,
+        'seq': record.seq,
+        'created_at': _iso(record.created_at),
+    }
+
+
+def serialize_conversation(record: ConversationRecord) -> dict[str, Any]:
+    """Метаданные разговора без `user_id`, `thread_id` и `deleted_at`."""
+    return {
+        'conversation_id': record.conversation_id,
+        'title': record.title,
+        'agent_id': record.agent_id,
+        'created_at': _iso(record.created_at),
+        'updated_at': _iso(record.updated_at),
+    }
+
+
+def serialize_conversation_summary(summary: ConversationSummary) -> dict[str, Any]:
+    """Строка списка разговоров с позицией истории."""
+    return {
+        'conversation_id': summary.conversation_id,
+        'title': summary.title,
+        'agent_id': summary.agent_id,
+        'created_at': _iso(summary.created_at),
+        'updated_at': _iso(summary.updated_at),
+        'last_message_seq': summary.last_message_seq,
+    }
+
+
+def serialize_state(state: ConversationState) -> dict[str, Any]:
+    """Композитное состояние разговора (контракт W6)."""
+    return {
+        'ok': True,
+        'conversation_id': state.conversation_id,
+        'message_seq': state.message_seq,
+        'updated_at': _iso(state.updated_at),
+        'deleted': state.deleted,
+        'active_run': state.active_run.as_dict() if state.active_run is not None else None,
+        'latest_run': state.latest_run.as_dict() if state.latest_run is not None else None,
+        'pending_proposal_ids': list(state.pending_proposal_ids),
+        'queue_count': state.queue_count,
+    }
+
+
+def serialize_me(principal: AuthenticatedSessionDTO) -> dict[str, Any]:
+    """Профиль проверенного principal без email, пароля и токена сессии."""
+    return {
+        'ok': True,
+        'api_version': API_VERSION,
+        'user_id': principal.user_id,
+        'username': principal.username,
+        'role': principal.role,
+        'onboarding_status': _value(principal.onboarding_status),
+        'locale': principal.locale,
+        'palette': principal.palette,
+    }

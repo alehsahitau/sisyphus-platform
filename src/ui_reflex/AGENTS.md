@@ -1,0 +1,231 @@
+# AGENTS.md — `src/ui_reflex/`
+
+Тонкий Reflex-адаптер: state, components, projection, run/loop. UI не
+содержит бизнес-правил и не пишет события: единственный канал —
+`app.run_events`, исполнение — worker. Контракт `EventEnvelope` и
+инварианты — корневой `AGENTS.md` (§3); здесь — специфика Reflex.
+
+## Перед глубокой правкой
+
+- Вычитай `https://reflex.dev/docs/llms.txt` как карту документации, затем
+  релевантные руководства. Явно ищи **пересечения нескольких документов из
+  разных разделов** (State + Events + Vars, Components + Styling,
+  API Routes + State): нужный ответ часто на стыке, а не в одном гайде.
+  Не проектируй по памяти.
+- Локальные скиллы `reflex-docs`, `reflex-process-management`,
+  `reflex-setup-python-env` — дополнение, а не замена `llms.txt`: версия
+  `reflex` зафиксирована (`pyproject.toml`/`uv.lock`); при расхождении верь
+  установленной версии и официальной документации.
+
+## Контракт UI
+
+- Разделы: workspace, чат, история, память, MCP, HITL, отмена, polling
+  журнала. Шапка держит крошку с текущим разделом, переключатель темы и
+  триггер инспектора; «Документация» и «Настройки» живут в рейле
+  (футер и служебная группа), ровно по одному `data-nav` на раздел — это
+  контракт с `assets/shortcuts.js` и e2e. Инспектор чата: `aside` 320 px от
+  80em, ниже — drawer с той же начинкой; шторка ограничена полосой чата —
+  сверху шапкой, снизу верхней границей дока композера
+  (`design.layout.inspector_drawer_height`, замер `--sis-composer-offset`).
+  История разговоров — drawer на любой ширине, потому что 224 + 320 + 720 не
+  помещаются в 1280.
+- Чат поддержки — отдельное состояние (`chat/support_state.py`), а не режим
+  основного чата: виджет и «Помощь» в рейле открывают `SupportChatState`,
+  поэтому основной разговор и его черновик не сбрасываются и не рендерятся
+  дважды. Общая механика диалога — mixin `ConversationCore`; общий композер
+  принимает состояние параметром (`composer_card(state=...)`). Каждая
+  дополнительная поверхность ленты получает состояние параметром, а не вторую
+  копию разметки на общей `rx.State`: иначе лента и ввод дублируются на двух
+  экранах, а `id`/`aria-controls` становятся неоднозначными.
+- UI-процесс (`make reflex-run`) только принимает запуски; исполняет
+  `make worker`. UI не исполняет граф и не пишет события: единственный
+  канал — `app.run_events`.
+- Общая композиция двух экранов живёт в `blocks/` и не импортирует
+  `ChatState`/`WorkspaceState`: данные, ссылки и `EventHandler` приходят
+  параметрами, привязку делает адаптер раздела. Вторая копия разметки строки
+  или карточки на другом экране запрещена — расходится контракт `data-*`.
+- **Периметр:** `backend_host` — loopback, CORS — явный allowlist из
+  `SISYPHUS_CORS_ALLOWED_ORIGINS` (без `*`), причём effective-значение после
+  `REFLEX_*`-override проверяется повторно; `state_auto_setters` не задаём —
+  в 0.11.0 это дефолт `False`, явная передача deprecated. TLS, HSTS, CSP и
+  лимиты — на reverse proxy; `X-Forwarded-For` учитывается только при
+  `REFLEX_TRUSTED_PROXY_HOPS`. Auth в UI — только с серверной session
+  (`PrincipalState.ensure_valid`), без доверия к клиентским полям.
+
+## Версия и характерные грабли (`reflex==0.11.0`)
+
+- Явные сеттеры (`set_draft`); неявных `set_<var>` нет.
+- Origin-checks в prod: `deploy_url` по умолчанию `None`, backend отвечает CORS
+  только своему origin и `deploy_url`, Socket.IO — same-origin. Single-port и
+  прокси с исходным `Host` не требуют настроек; отдельный frontend/CDN —
+  `REFLEX_DEPLOY_URL`; прокси с переписанным `Host` — `REFLEX_TRUSTED_PROXY_HOPS`.
+  Явный `cors_allowed_origins` заменяет собственный origin: публичный origin
+  стенда обязан быть в списке.
+- `@rx.event` возвращает `EventHandler`, а не функцию: декораторы ставь **под**
+  ним, иначе 0.11 пишет deprecation-warning.
+- `rx.foreach` по элементам с lifecycle-хуками предупреждает при компиляции и
+  после удаления запускает `on_unmount` у последнего элемента — задавай
+  `key` по стабильному id (списки памяти, MCP и провайдеров это делают).
+- `rx.cond(list)` в JS truthy даже для пустого списка — используй явный
+  флаг (`has_approvals`).
+- Форма с `on_submit` для Enter; поле ввода не блокируется: во время `running`
+  рядом «Стоп» и «В очередь» (durable-очередь), в `accepted` — только «Стоп»,
+  на паузе HITL очередь принимается, но «Отправить сейчас» недоступно;
+  `rx.markdown` для ответов.
+- `rx.State` — только JSON-примитивы; скомпилированные агенты и пулы живут
+  в процессе/`AgentRegistry`, не в состоянии сессии.
+- Polling адаптивный: базовый `0.4` с, `0.12` с пока запуск `running`
+  (`SISYPHUS_REFLEX_FOLLOWER__POLL_INTERVAL_ACTIVE_SECONDS`), backoff до `0.8` с
+  на пустых опросах неактивного запуска; stall-notice через 60 с; общий timeout
+  30 мин. После failed/cancelled карточки и `run_id` очищаются.
+- Windows: `src/ui_reflex/run.py` принудительно включает Uvicorn +
+  `SelectorEventLoop`; Granian/Proactor с async `psycopg` несовместим.
+- `rx.moment`: `locale` **только литералом** в каждой ветке `rx.cond` —
+  динамический `Var` тянет `moment/min/locales` (все локали) в бандл; пояс
+  времени — `utc=True`, `tz='UTC'` тянет `moment-timezone`. Компонент общий:
+  `components/time.py::iso_moment`.
+- `rx.container` даёт четыре дискретных Radix-ширины и свой `padding` 16 px:
+  для наших колонок есть `design.layout.narrow_container`, а full-bleed зоны
+  (транскрипт, diff, списки, рейл) в него не оборачиваются.
+- `rx.auto_scroll` — только контейнер: у него **нет** пропа `auto_scroll`,
+  «прижатие на новый ввод» живёт в `assets/transcript.js`, а свой
+  `ResizeObserver` он пересоздаёт на каждый рендер.
+- Поле ввода занимает всю ширину карточки, а действия идут одной строкой под
+  ним: скрепка, «Контекст», «Параметры», микрофон, отправка. Микрофон — левее
+  отправки, основное действие всегда крайнее справа. Ряд не переносится: на
+  390 ширину освобождают подписи чипов (ниже `md` остаются иконки с
+  `aria-label`), а не вторая строка с отправкой. В виджете поддержки (420 px)
+  подписи скрыты всегда (`composer_card(compact=True)`), иначе ряд не
+  помещается и кнопка отправки срезается краем панели.
+- Кольцо фокуса поля снято: Radix рисует его на обёртке `.rt-TextAreaRoot`, и
+  вместе с рамкой карточки получался двойной контур (`composer_field_css`).
+- Голосовой ввод живёт в браузере: `assets/mic.js` пишет webm/opus, шлёт
+  `POST /api/transcribe` с `X-Sisyphus-CSRF` и вставляет текст в поле ввода.
+  Кнопка включается признаком `client_driven`, а не обработчиком: серверного события у
+  микрофона нет. Текст ставится в поле, а не отправляется сразу, — ошибка
+  распознавания остаётся исправимой.
+- Поле ввода чата растёт само до `components.composer_field_max_rows` строк
+  (5), дальше листается внутри; ручной `resize` снят. Высоту считает
+  `assets/composer-autosize.js` по фактическому `line-height`, а программную
+  запись `value` (очистка после отправки) ловит сеттер прототипа: React
+  `input` не порождает, и без этого поле осталось бы высоким.
+- Поток ответа сглаживается **только в DOM** (`assets/transcript.js`): React
+  приносит полный текст, скрипт показывает префикс и дописывает остаток в
+  `requestAnimationFrame`, меняя лишь `nodeValue` (`TreeWalker` + `WeakMap`).
+  Признак потока живёт на конкретном пузыре (`[data-streaming="true"]`), а не
+  глобально; `prefers-reduced-motion: reduce` отключает сглаживание, а терминал,
+  `aria-busy=false` и `pagehide` показывают полный текст сразу. Посимвольный
+  `rx.State` для этого недопустим: это десятки перерисовок в секунду.
+- `rx.script` в `head_components` — это Helmet: тег попадает в документ только
+  после монтирования React. Для кода, который обязан работать в первом кадре
+  (палитра, тема), бери `rx.el.script` — сырой `<script>` в `<head>`.
+- `PrincipalState.authenticated` в пререндере равен `False` для всех: это
+  «сессия не проверена», а не «аноним». Страница выбирается по `auth_checked`
+  (`on_load`/`ensure_valid` ставят его в `finally`), третьим состоянием —
+  `_boot_page()`. Кадр до проверки не несёт `data-palette`.
+- `runtime/static_cache.py` ставит `Cache-Control`: `/assets/<hash8>` —
+  `immutable`, HTML — `must-revalidate`, `/_upload` и `/share` —
+  `private, no-store`, `/auth`, health и `/_event` — `no-store`; существующий
+  заголовок не перезаписывается. Сборка печёт `.br`/`.gz`, nginx не сжимает
+  повторно и включает HTTP/2.
+- `rx.State` хранит готовые строки дат, поэтому клиентский форматтер
+  (`moment`) работает только там, где рядом есть ISO-поле `{field}_iso`.
+- `loading` для скелетона и длительных действий выставляется в событии с
+  промежуточным `yield`: без него дельты уходят клиенту только в конце
+  обработчика. Флаги — `loading` (первичная загрузка), `exporting_format`,
+  `llm_testing`, `uploading`; повторный клик отсекает guard до первого `await`.
+  `rx.button(loading=...)` заменяет children спиннером — оставляй `aria_label`.
+- Нативные контролы вместо самописа: меню профиля — `rx.popover` (не ставь
+  `on_click` на дочерний элемент триггера: обёртка `Flex` перехватит клик),
+  режим исполнения и язык — `rx.segmented_control` (`str | list[str]` в
+  `on_change`), схема MCP — `rx.code_block` с локализованным `copy_button`.
+  Локальные сообщения разделов —
+  `helpers._local_notice` с `*_notice_kind`: `role='alert'` для ошибки,
+  `role='status'` для успеха и информации.
+
+- `theme.radius='full'` — это `--radius-full: 9999px`, то есть пилюли, а не
+  шкала: радиусы контролов и всплывающих поверхностей задаёт
+  `design.theme.radius_style()` (`.rt-Button`, `.rt-Card`, `.rt-Badge`,
+  `.rt-BaseDialogContent`, `.rt-PopoverContent`, `.rt-SelectContent`,
+  `.rt-DropdownMenuContent`, `.rt-HoverCardContent`, `.rt-SegmentedControlRoot`).
+  Radix берёт радиус поповеров и диалогов из `--radius-*` темы, поэтому без
+  этого правила они остаются на `large` = 6 px, пока кнопки уже на 8.
+- Radix `Heading` без `as_` рендерится как `h1`. Заголовки собирай через
+  `design.headings.py` (`eyebrow`/`page_title`/`page_lead`/`section_title`), а
+  срезовый уровень проверяет `tests/unit/ui_reflex/test_design_headings.py`.
+- `rx.button(variant='ghost')` компенсирует свой padding отрицательным
+  `margin: -4px -8px`: внутри сетки карточка становится шире ячейки и
+  перекрывает соседнюю. Для карточки-кнопки ставь `margin='0'`.
+- То же правило для любой ghost-кнопки **внутри скроллящегося контейнера**
+  (лента чата): без `margin='0'` она шире колонки на 8 px и включает
+  горизонтальную прокрутку, которая видна как полоса со стрелками над
+  композером. Проверяется замером `scrollWidth == clientWidth` и «ни один
+  потомок не выходит за правую границу».
+- `rx.segmented_control` держит `min-width: max-content`: длинные подписи не
+  сжимаются, и в узкой колонке переполнение уходит наружу. Дай родителю
+  `minmax(0, 1fr)` и `min_width: 0`, а прокрутку — внутри самого блока.
+- `rx.switch` присылает **новое состояние** («включено»), а не «переключи».
+  Если тумблер собран как `checked=~paused`, обработчик обязан писать
+  `paused = not value`, иначе клик не меняет ничего.
+- `rx.color_mode.button(allow_system=True)` даёт три пункта, но подписывает их
+  по-английски (Light/Dark/System). В русском UI — свой dropdown с
+  `set_color_mode('light'|'dark'|'system')` из `reflex.style`.
+- `rx.link(rx.button(...))` рендерится как `<a><button>`: два tab-stop на одно
+  действие и роль, зависящая от фокуса. Навигация с видом кнопки —
+  `design.links.link_button` (один `<a>`, вид из токенов).
+- Inline `<a>` не применяет `min-height`: строка рейла должна быть
+  `display: flex` + `box-sizing: border-box`, иначе заливка активного пункта
+  выходит за строку и наезжает на соседнюю.
+- Кегль текста берётся только из `TYPE` (`hero` 44, `display` 36, `lead` 15,
+  `body` 14, `body_sm` 13, `meta` 12, `micro` 11). Литеральный `font_size` в
+  компоненте запрещён, а Radix `size='1…9'` — это **другая** шкала: он остаётся
+  у контролов (кнопка, поле) и не должен задавать кегль текста в новой разметке.
+- `t()` бросает `KeyError` при сборке, поэтому ключи каталога добавляются
+  раньше кода; каталог общий на оба языка — паритет обязателен.
+- Видимые даты собираются только через `components/time.py::timestamp`
+  (`TYPE.meta`, `tabular-nums`, `nowrap`, `title` с годом и UTC). Короткий
+  `absolute_title` без года допустим лишь там, где дата не показывается.
+- Рантайм-аннотации (обработчики Reflex и upload, pydantic-модели) не
+  ссылаются на имена из `if TYPE_CHECKING:` — иначе `get_type_hints()` теряет
+  параметры или бросает `NameError`; правило и contract-тест — корневой
+  `AGENTS.md` (слои и границы). Специфика UI:
+  обработчик upload (`upload_files: list[rx.UploadFile]`) не распознаётся
+  (upload → 500), async-генераторы логируют
+  `name 'AsyncIterator' is not defined`; импорт — на
+  уровне модуля (`# noqa: TC003` с причиной).
+- **Mixin-состояние (`mixin=True`) — не самостоятельное состояние.** Наследник,
+  у которого единственная база — mixin, сам становится mixin'ом и не
+  инстанцируется (`ReflexRuntimeError: state mixin`): указывай вторую базу
+  `rx.State` (`class SupportChatState(ConversationCore, rx.State)`). Поля,
+  `@rx.var` и обработчики mixin'а копируются наследникам, поэтому цикл
+  `chat.state -> helper -> chat.state` всё равно запрещён; `yield` чужого
+  обработчика внутри mixin'а берётся как `type(self).handler`, а не как
+  `ChatState.handler`.
+
+## Приёмка
+
+- **Один стенд и один `.web` на прогон.** Два UI-процесса одновременно
+  пересобирают фронтенд друг другу: чужой запуск получает чужой backend-порт
+  и падает не по коду. Компиляцию и браузерные замеры ведёт назначенный турн,
+  остальные проверяют unit-тестами.
+- **Геометрия — замером, а не на глаз.** Матрица «экран × ширина × тема» с
+  `getBoundingClientRect`: `scrollWidth == clientWidth` у документа и у
+  скроллера раздела, ширина колонки, рейла, шапки, инспектора, высота строки
+  рейла и пересечение соседних пунктов. Отчёт без чисел не является приёмкой.
+- **Тултип/поповер: у обёртки `Tooltip.Trigger` `bounding_box` возвращает
+  `None` или нули при видимой кнопке.** Геометрию контрола внутри Radix-обёртки
+  мерь `getBoundingClientRect` через `locator.evaluate`; `locator.bounding_box`
+  даёт ложное падение на раскладке, которой нет.
+- **Визуальные эталоны** обновляются только после того, как код зафиксирован:
+  `SISYPHUS_UPDATE_VISUALS=1` и затем повторный прогон **без** переменной.
+  Через WSL переменная до Windows-`uv` не доходит — запускай
+  `cmd.exe /c "set SISYPHUS_UPDATE_VISUALS=1&& uv run pytest ..."`.
+- `SISYPHUS_TEST_DATABASE_URL` тоже передаётся через `cmd.exe /c "set ...&&"`,
+  иначе `check-db` честно откажется запускать integration.
+- Перед prod — `make.exe reflex-compile`; изменения UI дополнительно
+  проверяй `make.exe test-ui` (PostgreSQL + Chromium).
+- E2E-контракт (независимые сценарии, без `networkidle`, классификация
+  Origin-отказа) — корневой `AGENTS.md` (§6) и
+  `tests/e2e/test_reflex_worker_acceptance.py`.
+- `docs/user/` — продуктовая справка: UI читает эти файлы из рабочего
+  дерева, меняй осторожно и только по фактическим ошибкам.

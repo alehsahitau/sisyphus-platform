@@ -1,0 +1,92 @@
+services:
+  db:
+    image: postgres:16
+    container_name: sisyphus_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sisyphus_dev
+      POSTGRES_USER: sisyphus_user
+      # Дефолт совпадает с environment/.env.local.sample; на общем стенде переопределите.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sisyphus_pass}
+      PGPORT: 5432
+    ports:
+      # Только loopback: БД для локальной разработки не должна светиться в сеть.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - sisyphus_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sisyphus_user -d sisyphus_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # S3-совместимое хранилище исходных байтов загруженных файлов. Профиль
+  # storage: обычный `make reflex-run` работает без S3 (backend=postgres),
+  # `make up` включает профиль и переключает процессы на backend=s3. Образ
+  # зафиксирован по digest.
+  s3:
+    image: chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
+    container_name: sisyphus_s3
+    profiles: ["storage"]
+    restart: unless-stopped
+    command: server -dir=/data -s3 -s3.port=8333
+    environment:
+      # Fallback admin credentials SeaweedFS, когда нет s3.config: приложение
+      # подписывает запросы теми же значениями из STORAGE_S3__ACCESS_KEY/SECRET.
+      AWS_ACCESS_KEY_ID: ${SISYPHUS_S3_ACCESS_KEY:-sisyphus}
+      AWS_SECRET_ACCESS_KEY: ${SISYPHUS_S3_SECRET_KEY:-sisyphus_storage_pass}
+    ports:
+      # Только loopback: dev-креды не должны светиться в сеть.
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - sisyphus_s3_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  # Коллектор и UI трейсов Phoenix. Профиль observability: по умолчанию не поднимается.
+  # `make up` поднимает его вместе со стеком; `make phoenix-up` — отдельно.
+  # UI http://localhost:6006, OTLP/HTTP http://localhost:6006/v1/traces
+  #
+  # Хранилище Phoenix изолировано от БД приложения: по умолчанию SQLite в
+  # собственном volume. Postgres допустим только отдельной БД/инстансом —
+  # совпадение с DATABASE_URL проверяет `scripts/dev/dev_stack.py --check`.
+  # Образ зафиксирован по digest: `latest` делал трейс-бэкенд невоспроизводимым;
+  # обновление — `docker pull` + новый digest (или переопределить PHOENIX_IMAGE).
+  phoenix:
+    image: ${PHOENIX_IMAGE:-arizephoenix/phoenix@sha256:1f9a144a5357b4973e93a15718f050247cb7a4ee7b7c6c06ecb91b5eed3fbaad}
+    container_name: sisyphus_phoenix
+    profiles: ["observability"]
+    restart: unless-stopped
+    environment:
+      PHOENIX_WORKING_DIR: /mnt/data
+      PHOENIX_SQL_DATABASE_URL: ${PHOENIX_SQL_DATABASE_URL:-sqlite:////mnt/data/phoenix.db}
+      # В актуальном Phoenix auth включён по умолчанию, и OTLP-ingestion без
+      # ключа получает 401. Локальный контур работает без auth; в production
+      # включайте auth и выдавайте приложению PHOENIX_API_KEY.
+      PHOENIX_ENABLE_AUTH: ${PHOENIX_ENABLE_AUTH:-false}
+      PHOENIX_PORT: 6006
+      PHOENIX_GRPC_PORT: 4317
+    ports:
+      # Только loopback: auth выключен по умолчанию, UI трейсов и OTLP-приёмник
+      # не должны быть доступны из сети. Внешний доступ — осознанно через proxy.
+      - "127.0.0.1:6006:6006"
+      - "127.0.0.1:4317:4317"
+    volumes:
+      - phoenix_data:/mnt/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:6006/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  sisyphus_pg_data:
+    name: sisyphus-pg-data
+  sisyphus_s3_data:
+    name: sisyphus-s3-data
+  phoenix_data:
+    name: sis-phoenix-data

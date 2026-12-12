@@ -1,0 +1,301 @@
+"""Сопровождение запуска чата: порт `RunFollower` и фоновая петля опроса.
+
+Event-хендлер `follow_run` живёт в `ConversationCore` и наследуется чатом и
+поддержкой; здесь — побочные эффекты цикла: снимок журнала, карточки HITL,
+проверка живой сессии и сброс run при прекращении наблюдения.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Any, cast
+
+from src.application.events import RunStatus
+from src.bootstrap import get_app_container
+from src.infrastructure.logging import get_logger
+from src.ui_reflex.auth.state import PrincipalState, confirm_session
+from src.ui_reflex.chat.follower import FollowStep, RunFollower
+from src.ui_reflex.chat.hitl import approval_ids
+from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.projection import approval_view
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from src.application.runs.dto import RunEventRecord, RunSnapshot
+    from src.infrastructure.config.reflex import FollowerSection
+
+_log = get_logger(__name__)
+
+__all__ = ['BUSY_STATUSES', 'follow_run']
+
+#: Статусы, при которых новый ход запрещён (сервер отказывает, UI показывает подсказку).
+BUSY_STATUSES: frozenset[str] = frozenset(
+    {RunStatus.ACCEPTED.value, RunStatus.RUNNING.value, RunStatus.AWAITING_DECISION.value}
+)
+
+#: Кэш экземпляра `rx.App` для guard'а по `client_token`.
+_APP_INSTANCE: Any = None
+
+
+def _client_alive(token: str) -> bool:
+    """Проверить, что у клиента ещё есть открытая сессия.
+
+    `client_token` должен присутствовать в `app.event_namespace.token_to_sid`:
+    иначе background-задача продолжает читать БД после закрытия вкладки. В
+    тестах/до старта приложения проверка недоступна — не блокируем цикл.
+    """
+    global _APP_INSTANCE  # noqa: PLW0603 - процессный синглтон с reset_* для тестов
+    if not token:
+        return False
+    try:
+        if _APP_INSTANCE is None:
+            from importlib import import_module  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
+
+            from reflex.config import get_config  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
+
+            module = import_module(get_config().module)
+            _APP_INSTANCE = module.app
+        namespace = _APP_INSTANCE.event_namespace
+        if namespace is None:
+            return True
+        return token in namespace.token_to_sid
+    except Exception:  # noqa: BLE001 - guard не должен ломать сценарий
+        return True
+
+
+class _ChatFollowPort:
+    """Адаптер `ChatState` к `RunFollower` (единственное место побочных эффектов)."""
+
+    def __init__(
+        self,
+        state: Any,
+        *,
+        container: Any,
+        run_id: str,
+        token: str,
+        user_id: str,
+        session_token: str,
+        page_size: int,
+        locale: str = DEFAULT_LOCALE,
+    ) -> None:
+        """Сохранить state, контейнер, token клиента, principal и размер страницы.
+
+        `page_size` передаётся явно, а не читается из глобальной политики: иначе
+        `RunFollower` и запрос снимка могли бы разойтись по размеру страницы.
+        """
+        self._state = state
+        self._container = container
+        self._run_id = run_id
+        self._token = token
+        self._user_id = user_id
+        self._session_token = session_token
+        self._page_size = page_size
+        self._locale = locale
+
+    def client_alive(self) -> bool:
+        """Проверить, что клиентский сокет ещё открыт."""
+        return _client_alive(self._token)
+
+    async def expire_session(self) -> None:
+        """Сбросить principal после отзыва сессии, чтобы UI вернулся на вход."""
+        try:
+            principal: Any = await self._state.get_state(PrincipalState)
+            async with principal:
+                principal._clear()
+        except Exception as exc:  # noqa: BLE001 - отображение не должно падать
+            _log.warning('reflex: principal не очищен', extra={'error_type': type(exc).__name__})
+
+    async def session_alive(self) -> bool:
+        """Проверить, что серверная сессия не отозвана (кэш `SESSION_RECHECK_SECONDS`).
+
+        Токен взят из состояния при старте polling: в background-задаче доступ к
+        substate вне event-контекста недоступен, поэтому `get_state` здесь не
+        используется.
+        """
+        try:
+            confirmation = await confirm_session(self._container.auth_service, self._session_token)
+        except Exception as exc:  # noqa: BLE001 - недоступная проверка останавливает polling
+            _log.error(
+                'reflex: сессия не проверена, сопровождение остановлено',
+                extra={'user_id': self._user_id, 'error_type': type(exc).__name__},
+                exc_info=True,
+            )
+            return False
+        if confirmation.status == 'revoked':
+            _log.warning('reflex: сессия отозвана', extra={'user_id': self._user_id})
+            return False
+        if confirmation.user_id:
+            return str(confirmation.user_id) == self._user_id
+        return True
+
+    def clock(self) -> float:
+        """Монотонное время (подменяется в тестах через `RunFollower`)."""
+        import time  # noqa: PLC0415 - минимальный импорт на границе цикла
+
+        return time.monotonic()
+
+    async def sleep(self, seconds: float) -> None:
+        """Подождать между опросами."""
+        await asyncio.sleep(seconds)
+
+    async def is_current(self, run_id: str) -> bool:
+        """Проверить, что пользователь не начал другой run."""
+        async with self._state:
+            return str(self._state._run_id) == run_id
+
+    async def snapshot(self, after_seq: int) -> RunSnapshot:
+        """Прочитать страницу журнала."""
+        return cast(
+            'RunSnapshot',
+            await self._container.get_run_snapshot_query.execute(
+                run_id=self._run_id,
+                actor_user_id=self._user_id,
+                after_seq=after_seq,
+                limit=self._page_size,
+            ),
+        )
+
+    async def cards(self, events: Sequence[RunEventRecord]) -> Mapping[str, dict[str, str]]:
+        """Загрузить карточки HITL для страницы (на пустой странице — без запроса)."""
+        if not events:
+            return {}
+        proposals = await self._container.get_proposals_query.execute(
+            proposal_ids=tuple(approval_ids(list(events))),
+            actor_user_id=self._user_id,
+        )
+        return {proposal.proposal_id: approval_view(proposal, locale=self._locale) for proposal in proposals}
+
+    async def apply(self, snapshot: RunSnapshot, cards: Mapping[str, dict[str, str]]) -> FollowStep:
+        """Применить события страницы к проекции."""
+        async with self._state:
+            if self._state._run_id != self._run_id:
+                return FollowStep(True, self._state.status, self._state._cursor, False)
+            view = self._state._view()
+            for record in snapshot.events:
+                view.apply(
+                    seq=record.seq,
+                    kind=record.kind,
+                    payload=dict(record.payload),
+                    proposals=cards,
+                )
+            if not view.is_stopped:
+                # Снимок и события читаются одним запросом: статус из `app.runs`
+                # знает про claim и терминал раньше, чем страница журнала.
+                view.status = snapshot.run.status.value
+            self._state._sync(view)
+            if (snapshot.events or view.is_stopped) and self._state.notice.startswith('⏳'):
+                self._state.notice = ''
+            stopped = view.is_stopped
+            return FollowStep(
+                stopped=stopped,
+                status=view.status,
+                cursor=view.cursor,
+                refresh_needed=stopped and view.status != RunStatus.AWAITING_DECISION.value,
+            )
+
+    async def notice(self, text: str) -> None:
+        """Показать сообщение пользователю."""
+        async with self._state:
+            self._state.notice = text
+
+    async def clear_run_id(self, run_id: str, *, reason: str) -> None:
+        """Отпустить run и снять блокировку ввода, если наблюдение прекращено.
+
+        `reason` — машинный код выхода цикла (`timeout`, `fetch_failed`,
+        `session_revoked`, `application_error`): без него статус `interrupted`
+        выглядел бы как решение пользователя, а не как неизвестный финал.
+        """
+        async with self._state:
+            if self._state._run_id != run_id:
+                return
+            self._state._run_id = ''
+            if self._state.status in BUSY_STATUSES:
+                # timeout/ошибка чтения/отзыв сессии: наблюдение прекращено.
+                # Статус `interrupted` честно говорит, что финал неизвестен,
+                # и освобождает ввод (иначе UI «залипал» до reload).
+                previous = self._state.status
+                self._state.status = RunStatus.INTERRUPTED.value
+                if not self._state.notice:
+                    self._state.notice = resolve('chat.follow.interrupted', self._locale)
+                _log.warning(
+                    'reflex: наблюдение прекращено без финала, статус interrupted',
+                    extra={
+                        'user_id': self._user_id,
+                        'run_id': run_id,
+                        'previous_status': previous,
+                        'reason': reason,
+                    },
+                )
+
+    async def refresh_history(self) -> None:
+        """Обновить список разговоров после финального статуса.
+
+        Список принадлежит основному чату: у диалога поддержки хук пуст, а
+        основной чат не пересоздаёт строки, пока открыта шторка истории.
+        """
+        await self._state._refresh_history(self._container, user_id=self._user_id)
+
+
+async def follow_run(state: Any, *, policy: FollowerSection) -> None:
+    """Читать журнал текущего запуска до терминального статуса или выхода.
+
+    Повторный вызов для того же run игнорируется: `_following_run_id` держит
+    одного наблюдателя, пока задача жива. Policy берётся из `config/reflex.toml`
+    и покрыта тестами `RunFollower`.
+    """
+    async with state:
+        run_id = state._run_id
+        user_id = state._principal_user_id
+        if not run_id or not user_id or state._following_run_id == run_id:
+            return
+        state._following_run_id = run_id
+        token = state.router.session.client_token
+        session_token = state._session_token()
+        cursor = state._cursor
+        locale = state.locale
+    container = get_app_container()
+    port = _ChatFollowPort(
+        state,
+        container=container,
+        run_id=run_id,
+        token=token,
+        user_id=user_id,
+        session_token=session_token,
+        page_size=policy.event_page_size,
+        locale=locale,
+    )
+    follower = RunFollower(
+        port=port,
+        run_id=run_id,
+        cursor=cursor,
+        page_size=policy.event_page_size,
+        poll_interval=policy.poll_interval_seconds,
+        stall_seconds=policy.stall_seconds,
+        timeout_seconds=policy.follow_timeout_seconds,
+        max_failures=policy.max_fetch_failures,
+        locale=locale,
+        active_poll_interval=policy.poll_interval_active_seconds,
+    )
+    try:
+        outcome = await follower.run()
+        _log.debug(
+            'reflex: цикл сопровождения завершён',
+            extra={
+                'run_id': run_id,
+                'reason': outcome.reason,
+                'cursor': outcome.cursor,
+                'failures': outcome.failures,
+            },
+        )
+    except Exception as exc:  # фоновая задача не должна умирать молча
+        _log.error(
+            'reflex: цикл сопровождения упал',
+            extra={'run_id': run_id, 'error_type': type(exc).__name__},
+            exc_info=True,
+        )
+        raise
+    finally:
+        async with state:
+            if state._following_run_id == run_id:
+                state._following_run_id = ''

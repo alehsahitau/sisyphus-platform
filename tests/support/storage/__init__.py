@@ -1,0 +1,100 @@
+"""Тестовые двойники хранилищ (перенесены из src при WP2.2).
+
+`parity.py` — общая точка сборки для `tests/integration/test_port_parity.py`:
+тот же сценарий получает либо эти двойники, либо PostgreSQL-адаптеры.
+"""
+
+from tests.support.storage.conversations_feedback_store import (
+    InMemoryMessageFeedbackRepository,
+)
+from tests.support.storage.conversations_history_store import (
+    InMemoryConversationRepository,
+)
+from tests.support.storage.conversations_read_model import (
+    InMemoryConversationReadModel,
+)
+from tests.support.storage.conversations_share_store import (
+    InMemoryConversationShareRepository,
+)
+from tests.support.storage.counting_repositories import (
+    CountingProposalRepository,
+    CountingUserMCPRepository,
+)
+from tests.support.storage.goals_store import (
+    InMemoryGoalRepository,
+)
+from tests.support.storage.hitl_hitl_store import (
+    InMemoryProposalDecisionUnitOfWork,
+    InMemoryProposalRepository,
+    InMemoryWriteOperationJournal,
+)
+from tests.support.storage.identity_account_data_store import (
+    InMemoryAccountData,
+)
+from tests.support.storage.identity_repositories import (
+    InMemoryPasswordResetRepository,
+    InMemorySessionRepository,
+    InMemoryUserRepository,
+    LocalPasswordAuthService,
+)
+from tests.support.storage.llm_llm_provider_store import (
+    InMemoryUserLLMProviderRepository,
+)
+from tests.support.storage.mcp_mcp_audit_store import (
+    InMemoryMCPAuditRepository,
+)
+from tests.support.storage.mcp_user_mcp_store import (
+    InMemoryUserMCPRepository,
+)
+from tests.support.storage.memory_store import (
+    InMemoryMemoryJobRepository,
+    InMemoryMemoryRepository,
+)
+from tests.support.storage.notifications_store import (
+    InMemoryNotificationRepository,
+)
+from tests.support.storage.object_store import InMemoryObjectStore
+from tests.support.storage.parity import PARITY_BACKENDS, ParityBackend, parity_storage
+from tests.support.storage.runs_run_store import (
+    InMemoryRunEventStore,
+    InMemoryRunFinalizer,
+    InMemoryRunMessageQueue,
+    InMemoryRunRepository,
+)
+from tests.support.storage.runs_turn_accept import InMemoryTurnAcceptUnitOfWork
+from tests.support.storage.search_web_search_usage_store import (
+    InMemoryWebSearchUsageRepository,
+)
+
+__all__ = [
+    'PARITY_BACKENDS',
+    'CountingProposalRepository',
+    'CountingUserMCPRepository',
+    'InMemoryAccountData',
+    'InMemoryConversationReadModel',
+    'InMemoryConversationRepository',
+    'InMemoryConversationShareRepository',
+    'InMemoryGoalRepository',
+    'InMemoryMCPAuditRepository',
+    'InMemoryMemoryJobRepository',
+    'InMemoryMemoryRepository',
+    'InMemoryMessageFeedbackRepository',
+    'InMemoryNotificationRepository',
+    'InMemoryObjectStore',
+    'InMemoryPasswordResetRepository',
+    'InMemoryProposalDecisionUnitOfWork',
+    'InMemoryProposalRepository',
+    'InMemoryRunEventStore',
+    'InMemoryRunFinalizer',
+    'InMemoryRunMessageQueue',
+    'InMemoryRunRepository',
+    'InMemorySessionRepository',
+    'InMemoryTurnAcceptUnitOfWork',
+    'InMemoryUserLLMProviderRepository',
+    'InMemoryUserMCPRepository',
+    'InMemoryUserRepository',
+    'InMemoryWebSearchUsageRepository',
+    'InMemoryWriteOperationJournal',
+    'LocalPasswordAuthService',
+    'parity_storage',
+]

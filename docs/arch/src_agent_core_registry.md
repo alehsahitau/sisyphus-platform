@@ -1,0 +1,64 @@
+# src/agent_core/registry — реестр агентов
+
+`AgentRegistry` — единственный источник истины для сборки и выбора агентов:
+он регистрирует `AgentSpec`, проверяет дерево саб-агентов, применяет ролевой
+ACL и кэширует скомпилированные `AgentHandle` **на уровне процесса**, а не в
+состоянии UI-сессии (графы `create_deep_agent` не сериализуются в JSON).
+
+```text
+registry/
+├── registry.py   # AgentRegistry, UnknownAgentError, AgentAccessDeniedError
+└── specs.py      # ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC, DEFAULT_PRODUCT_SPECS
+```
+
+## API
+
+| Метод | Назначение |
+|---|---|
+| `register(spec, is_default=False, max_subagent_depth=None)` | Регистрация или замена спеки; handle этого агента сбрасывается |
+| `names()` / `list_specs()` / `get_spec(name)` | Чтение зарегистрированных спек |
+| `allowed_specs(user_role=None)` / `check_access(name, *, user_role=None)` | ACL по `allowed_roles`; роль — keyword-only, чтобы `check_access(None)` не читался как «доступ без роли» |
+| `get_handle(name, ...)` | Ленивая сборка и кэш `AgentHandle` |
+| `warmup(...)` | Прогрев графов (кэш моделей не потокобезопасен по записи) |
+| `bind_persistence(*, checkpointer=None, store=None)` | Привязка общего слоя исполнения |
+| `clear_cache()` / `reset()` | Сброс кэша графов / полная очистка |
+
+## Инварианты
+
+- При регистрации проверяются уникальность `name`, глубина и уникальность
+  `delegation_tool_name` в дереве `subagents`; при `max_subagent_depth=0`
+  делегирование отключено.
+- `bind_persistence` — единственный способ сообщить реестру checkpointer/store;
+  значения подставляются в `build_agent()`, если вызывающий код не передал свои.
+- Повторная привязка **сбрасывает кэш**: скомпилированный граф навсегда
+  захватывает свой checkpointer, поэтому после fallback
+  `AsyncPostgresSaver → InMemorySaver()` кэш обязан быть пустым.
+- Composition root вызывает привязку дважды: при сборке контейнера
+  (`create_in_memory_persistence`) и после `ensure_runtime_ready()`
+  (`init_persistence_with_fallback`).
+
+## Продуктовые спеки
+
+- `assistant` — продуктовый агент базы: планирует работу, читает память и
+  веб-поиск, готовит материалы и подтверждаемые действия; side-effect
+  инструменты попадают в `interrupt_on` composition root'ом (см.
+  [src_agent_core_agents](./src_agent_core_agents.md)).
+- `support_assistant` — агент помощи: читает пользовательскую справку и
+  метаданные последнего запуска, готовит черновик обращения в поддержку
+  (`propose_support_issue`); включается флагом `FeatureConfig.support_assistant`
+  и не входит в `DEFAULT_PRODUCT_SPECS`.
+
+Промпт агента упоминает только инструменты, которые есть в его `BUNDLES`:
+модель не должна обещать действие, недоступное в текущем наборе.
+
+Метаданные `ui_label` / `ui_starter_label` / `ui_starter_message` живут в
+`AgentSpec.metadata` и попадают в метаданные спанов сборки
+(`system_prompt_chars` и соседи); рантаймная UI-проекция их не читает —
+стартеры экрана приветствия задаются i18n-ключами `chat.welcome.starter_*`,
+а `AgentSpecView` наружу отдаёт только `name`/`provider`.
+
+## Тесты
+
+`tests/unit/test_registry_and_ui_orchestration.py`,
+`tests/unit/test_checkpointer_fallback.py`,
+`tests/unit/agent_core/`.

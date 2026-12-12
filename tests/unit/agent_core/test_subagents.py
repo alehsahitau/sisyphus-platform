@@ -1,0 +1,293 @@
+"""Тесты harness/agents (часть старого монолита)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from src.agent_core import (
+    AgentCapabilities,
+    AgentRuntimeConfig,
+    AgentSpec,
+    SubAgentSpec,
+    build_agent,
+)
+from src.agent_core.agents import (
+    MiddlewareDependencies,
+    build_subagent_tools,
+    middleware_names,
+)
+from src.agent_core.agents.subagents import _build_subagent_run_config
+from src.agent_core.registry.specs import DEFAULT_PRODUCT_SPECS
+from tests.unit.agent_core._harness_helpers import (
+    _ToolSupportingFakeModel,
+)
+
+
+def test_subagents_module_has_no_runtime_factory_import() -> None:
+    """Цикл `factory ↔ subagents` разорван: модуль не импортирует фабрику в рантайме."""
+    from src.agent_core.agents import subagents  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
+
+    assert not hasattr(subagents, 'build_agent_at_depth')
+
+
+async def test_subagent_tools_use_injected_agent_builder() -> None:
+    """Инструменты `task_<name>` собираются через внедрённую фабрику, а не ленивый импорт."""
+    calls: list[tuple[str, int]] = []
+
+    async def fake_builder(spec: AgentSpec, **kwargs: Any) -> Any:
+        calls.append((spec.name, int(kwargs['depth'])))
+        return object()
+
+    tools = await build_subagent_tools(
+        [SubAgentSpec(name='reviewer', description='Проверка', system_prompt='Ты ревьюер.')],
+        config=AgentRuntimeConfig.load(),
+        depth=0,
+        build_agent=fake_builder,
+    )
+
+    assert [tool.name for tool in tools] == ['task_reviewer']
+    assert calls == [('reviewer', 1)]
+
+
+async def test_subagent_inherits_parent_middleware_dependencies() -> None:
+    """Субагент получает fallback-модели родителя, а не собирает ограничения с нуля."""
+    captured: dict[str, Any] = {}
+
+    async def fake_builder(spec: AgentSpec, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return object()
+
+    fallback = _ToolSupportingFakeModel(messages=iter([AIMessage(content='fallback')]))
+    deps = MiddlewareDependencies(
+        fallback_models=(fallback,),
+        primary_provider='ollama',
+        fallback_providers=('vllm',),
+        allow_external_fallback=True,
+    )
+
+    await build_subagent_tools(
+        [SubAgentSpec(name='reviewer', description='Проверка', system_prompt='Ты ревьюер.')],
+        config=AgentRuntimeConfig.load(),
+        depth=0,
+        build_agent=fake_builder,
+        deps=deps,
+    )
+
+    assert captured['deps'].fallback_models == deps.fallback_models
+    assert captured['deps'].primary_provider == 'ollama'
+    assert 'ModelFallbackMiddleware' in middleware_names(captured['middlewares'])
+
+
+async def test_build_agent_propagates_soft_budgets_to_handle() -> None:
+    """Мягкие бюджеты из capabilities попадают в `AgentHandle` для executor'а."""
+    model = _ToolSupportingFakeModel(messages=iter([AIMessage(content='ok')]))
+    spec = AgentSpec(
+        name='budget_agent',
+        system_prompt='Ты тестовый агент.',
+        capabilities=AgentCapabilities(max_total_tokens=100, max_wall_clock_sec=5.0),
+    )
+
+    handle = await build_agent(spec, model=model, tracing=False)
+
+    assert handle.max_total_tokens == 100
+    assert handle.max_wall_clock_sec == 5.0
+
+
+async def test_reviewer_inherits_only_read_only_evidence_tool() -> None:
+    """Reviewer получает из инструментов родителя только read-only профиль CV."""
+    captured: dict[str, Any] = {}
+
+    async def fake_builder(spec: AgentSpec, **kwargs: Any) -> Any:
+        captured['spec'] = spec
+        captured.update(kwargs)
+        return object()
+
+    parent_tools = (
+        SimpleNamespace(name='search_memory'),
+        SimpleNamespace(name='propose_cv_patch'),
+        SimpleNamespace(name='search_public_web'),
+    )
+    reviewer = SubAgentSpec(
+        name='reviewer',
+        description='Проверка диффа CV',
+        system_prompt='Ты ревьюер.',
+        inherit_tools=True,
+        inherit_tool_names=('search_memory',),
+    )
+
+    await build_subagent_tools(
+        [reviewer],
+        config=AgentRuntimeConfig.load(),
+        depth=0,
+        build_agent=fake_builder,
+        parent_tools=parent_tools,
+    )
+
+    assert [tool.name for tool in captured['spec'].tools] == ['search_memory']
+
+
+async def test_subagent_resolves_own_fallback_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Собственные fallback-провайдеры субагента превращаются в модели и его primary."""
+    captured: dict[str, Any] = {}
+    fallback = _ToolSupportingFakeModel(messages=iter([AIMessage(content='fallback')]))
+
+    monkeypatch.setattr(
+        'src.agent_core.agents.subagents.get_chat_model',
+        lambda provider, **_kwargs: fallback,
+    )
+
+    async def fake_builder(spec: AgentSpec, **kwargs: Any) -> Any:
+        captured['spec'] = spec
+        captured.update(kwargs)
+        return object()
+
+    spec = SubAgentSpec(
+        name='reviewer',
+        description='Проверка',
+        system_prompt='Ты ревьюер.',
+        provider='mistral',
+        capabilities=AgentCapabilities(
+            fallback_providers=('openai',),
+            allow_external_fallback=True,
+        ),
+    )
+
+    await build_subagent_tools(
+        [spec],
+        config=AgentRuntimeConfig.load(),
+        depth=0,
+        build_agent=fake_builder,
+        deps=MiddlewareDependencies(primary_provider='ollama'),
+    )
+
+    resolved_deps = captured['deps']
+    assert resolved_deps.primary_provider == 'mistral'
+    assert resolved_deps.fallback_providers == ('openai',)
+    assert resolved_deps.fallback_models == (fallback,)
+
+
+async def test_inherit_tools_without_allow_list_inherits_nothing() -> None:
+    """`inherit_tools=True` без allow-list не выдаёт инструменты родителя."""
+    captured: dict[str, Any] = {}
+
+    async def fake_builder(spec: AgentSpec, **kwargs: Any) -> Any:
+        captured['spec'] = spec
+        return object()
+
+    spec = SubAgentSpec(
+        name='worker',
+        description='Воркер',
+        system_prompt='Ты воркер.',
+        inherit_tools=True,
+    )
+
+    await build_subagent_tools(
+        [spec],
+        config=AgentRuntimeConfig.load(),
+        depth=0,
+        build_agent=fake_builder,
+        parent_tools=(SimpleNamespace(name='propose_cv_patch'),),
+    )
+
+    assert captured['spec'].tools == ()
+
+
+def test_reviewer_cannot_inherit_write_tools() -> None:
+    """Allow-list ревьюера не может содержать side-effect инструменты."""
+    with pytest.raises(ValueError, match='write-инструменты'):
+        SubAgentSpec(
+            name='reviewer',
+            description='Проверка',
+            system_prompt='Ты ревьюер.',
+            middleware_profile='reviewer',
+            inherit_tools=True,
+            inherit_tool_names=('propose_cv_patch',),
+            capabilities=AgentCapabilities(side_effect_tools=('propose_cv_patch',)),
+        )
+
+
+async def test_provider_change_resets_inherited_fallbacks() -> None:
+    """При смене провайдера субагент не наследует fallback-модели родителя."""
+    captured: dict[str, Any] = {}
+
+    async def fake_builder(spec: AgentSpec, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return object()
+
+    parent_fallback = _ToolSupportingFakeModel(messages=iter([AIMessage(content='fb')]))
+    parent_deps = MiddlewareDependencies(
+        fallback_models=(parent_fallback,),
+        primary_provider='ollama',
+        fallback_providers=('openai',),
+        allow_external_fallback=True,
+    )
+    spec = SubAgentSpec(
+        name='worker',
+        description='Воркер',
+        system_prompt='Ты воркер.',
+        provider='mistral',
+    )
+
+    await build_subagent_tools(
+        [spec],
+        config=AgentRuntimeConfig.load(),
+        depth=0,
+        build_agent=fake_builder,
+        deps=parent_deps,
+    )
+
+    resolved_deps = captured['deps']
+    assert resolved_deps.primary_provider == 'mistral'
+    assert resolved_deps.fallback_models == ()
+    assert resolved_deps.fallback_providers == ()
+    assert resolved_deps.allow_external_fallback is False
+
+
+def test_subagent_run_config_honours_runtime_recursion_limit() -> None:
+    """`AGENT_SUBAGENT_RECURSION_LIMIT` действует, если спека не задала свой предел."""
+    config = AgentRuntimeConfig.load().model_copy(update={'subagent_recursion_limit': 7})
+    handle = cast('Any', SimpleNamespace(base_metadata={}))
+    spec = SubAgentSpec(name='worker', description='Воркер', system_prompt='Ты воркер.')
+
+    merged, _, _ = _build_subagent_run_config(
+        handle,
+        spec=spec,
+        config=config,
+        tag='subagent',
+        depth=0,
+    )
+
+    assert merged['recursion_limit'] == 7
+    assert merged['configurable']['agent_scope'] == 'subagent:worker'
+
+
+def test_subagent_run_config_keeps_explicit_recursion_limit() -> None:
+    """Явный предел в спеке субагента важнее runtime-дефолта."""
+    config = AgentRuntimeConfig.load().model_copy(update={'subagent_recursion_limit': 7})
+    spec = SubAgentSpec(name='worker', description='Воркер', system_prompt='Ты воркер.', recursion_limit=9)
+
+    merged, _, _ = _build_subagent_run_config(
+        cast('Any', SimpleNamespace(base_metadata={})),
+        spec=spec,
+        config=config,
+        tag='subagent',
+        depth=0,
+    )
+
+    assert merged['recursion_limit'] == 9
+
+
+def test_general_purpose_subagent_is_disabled_by_default() -> None:
+    """`general-purpose` из deepagents наследует все инструменты родителя без `interrupt_on`.
+
+    Пока политика подтверждений для него не спроектирована, дефолт обязан быть
+    выключен, и ни одна продуктовая спека его не включает.
+    """
+    assert AgentCapabilities().general_purpose_subagent is False
+
+    for spec in DEFAULT_PRODUCT_SPECS:
+        assert spec.capabilities.general_purpose_subagent is False

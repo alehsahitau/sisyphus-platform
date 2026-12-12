@@ -1,0 +1,33 @@
+/* Спиннер — единственная анимация в блоке действий. При системной настройке
+   «меньше движения» он заменяется статичной точкой того же размера. */
+.activity-static {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-motion {
+    display: none !important;
+  }
+
+  .activity-static {
+    display: inline-flex !important;
+  }
+
+  /* Ширина сайдбара задаётся inline-стилем компонента, поэтому перебиваем
+     transition только через important. */
+  .sidebar-panel {
+    transition: none !important;
+  }
+
+  /* Входная анимация стартового экрана — декоративная: при «меньше движения»
+     блок появляется сразу, без сдвига и затухания. */
+  .welcome-in {
+    animation: none !important;
+  }
+
+  /* Скелетон загрузки — плейсхолдер, а не индикатор прогресса: пульсация при
+     «меньше движения» выключается, полоса остаётся статичной. */
+  .rt-Skeleton {
+    animation: none !important;
+  }
+}

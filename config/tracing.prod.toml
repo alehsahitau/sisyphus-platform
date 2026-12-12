@@ -1,0 +1,4 @@
+# Production: спаны без контента, атрибуты маскируются, коллектор обязателен.
+capture_content = false
+mask_spans = true
+required = true

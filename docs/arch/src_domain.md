@@ -1,0 +1,45 @@
+# src/domain — домен
+
+> Слой без фреймворков: импорт LangChain/LangGraph/deepagents/psycopg/httpx/Reflex
+> запрещён контрактным тестом. `domain` не знает про UI, БД и LLM.
+
+```text
+src/domain/
+├── entities/       # User
+├── value_objects/  # OnboardingStatus, DiffApprovalStatus
+├── ports/          # UserRepositoryPort, ObjectStorePort (Protocol)
+├── goal.py         # Goal: ограниченный делегированный результат и его артефакт
+├── notification.py # Notification: ссылка на событие без текста и PII
+├── llm_provider.py # пользовательский LLM-провайдер: endpoint, протокол, SSRF-политика
+├── mcp.py          # UserMCPServer/UserMCPTool, риск и SSRF-валидация
+├── net_policy.py   # запрещённые хосты и суффиксы для внешнего I/O
+├── memory.py       # MemoryRecord, SlotRegistry, kind/scope/status
+└── exceptions/     # доменные ошибки (без текстов для UI)
+```
+
+## Инварианты
+
+- **Сетевой запрет — один.** `net_policy.py` держит список loopback/metadata и
+  внутренних зон для провайдера, MCP и SSRF-гарда; имя нормализуется внутри
+  проверки, поэтому `LocalHost.` не обходит запрет. Проверка IP остаётся у
+  потребителя: у провайдера и MCP разные правила reserved/global.
+- **Онбординг — конечный автомат** (`OnboardingStatus`): запрещённые переходы
+  невыразимы.
+- **Решение по предложению — закрытый набор** (`DiffApprovalStatus`):
+  `Literal`/валидируемые значения.
+- **Закрытые наборы:** роль пользователя (`user`/`admin`) — `Literal`/
+  валидируемое значение; `User.role` дополнительно проверяется в
+  `__post_init__`.
+- **Порты — `Protocol`:** домен не импортирует адаптеры; `tests/contract`
+  проверяет `@runtime_checkable` и нулевые внешние импорты.
+
+## Границы
+
+Домен не форматирует сообщения для пользователя и не решает, показывать ли
+ошибку. Это делают `application` (коды) и UI (текст). Доменные исключения
+превращаются в `ApplicationError` на границе use case.
+
+## Тесты
+
+`tests/unit/domain/`,
+`tests/contract/test_clean_architecture_contracts.py`.

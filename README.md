@@ -1,0 +1,225 @@
+# Sisyphus Platform
+
+Базовый agentic workspace: агент принимает задачи в чате, исполняет их как
+durable-запуски в отдельном worker, а любые значимые действия предлагает
+как подтверждения и применяет только после вашего решения.
+
+**Стек:** Python 3.14.10 · `uv` · Reflex 0.11.0 · deepagents (LangChain/LangGraph) ·
+PostgreSQL 16 · Arize Phoenix (опционально).
+**Запуск:** `make.exe up` → <http://localhost:8913> · **Документация:**
+[docs/README.md](docs/README.md)
+
+> **Статус: рабочий вертикальный срез, не production-ready.**
+> **Работает:** workspace, durable runs, HITL-подтверждения, история, память
+> и свои MCP (последние два — opt-in).
+> **Нет:** production-auth (OIDC/BFF), TLS/CSP и multi-tenant — UI не должен быть
+> доступен извне без reverse proxy.
+
+## Что это
+
+Публичная база агентного workspace: движок, который принимает запрос,
+исполняет его переживаемым запуском и останавливается там, где нужно решение
+человека. Центральная идея — не переписка, а контролируемое действие:
+
+- **Подтверждение вместо автономии.** Запись в память, обращение в поддержку
+  или вызов внешнего инструмента приходят как предложение «было → стало» и
+  применяются только после решения пользователя. Рутину (план, промежуточные
+  шаги) агент ведёт сам.
+- **Durable-исполнение.** Запуск живёт в PostgreSQL: lease, журнал событий и
+  финал переживают рестарт worker; честные статусы вместо «починилось само».
+- **Честная неопределённость.** Отсутствие данных — не доказательство
+  отсутствия факта; непроверенный вывод помечается оговоркой.
+- **Приватность по умолчанию.** Пользовательские тексты и ключи не попадают в
+  логи и спаны Phoenix; локальная модель не уходит в облако без явного
+  разрешения.
+
+## Что уже работает
+
+| Возможность | Статус |
+|---|---|
+| Workspace: «Сегодня», чат, история, цели, память, подключения | ✅ |
+| Уведомления владельца и поддержка: справка, диагностика запуска | ✅ |
+| Голосовой ввод: локальный STT на CPU, без внешнего сервиса | ✅ |
+| Чат с восстановлением после reload, остановка запуска, оценки ответа | ✅ |
+| HITL: proposal → diff → approve/reject → durable resume | ✅ |
+| Durable runs: lease, журнал событий, отмена, переживает рестарт | ✅ |
+| Цели: делегированный результат с бюджетом, шагами и проверкой готовности | ✅ |
+| Conversation sharing: read-only ссылка со срезом и отзывом | ✅ |
+| Веб-поиск: один инструмент, Exa/ddgs, квоты | ✅ |
+| Локальная auth: пользователи, opaque-сессии, лимит входа, CSRF | ✅ |
+| Удаление аккаунта, история экспорта | ✅ |
+| Память v1: semantic/episodic/procedural с подтверждением | opt-in |
+| Пользовательские HTTP MCP-коннекторы: гранты, HITL, аудит | opt-in |
+| Наблюдаемость: JSON-логи, Phoenix-трейсы, `app.run_metrics` | ✅ (end-to-end trace и SLO-метрики — в работе) |
+| Production-auth, TLS/CSP, multi-tenant | planned |
+
+`opt-in` — код есть, в дефолтной конфигурации выключено: память требует флагов
+`MEMORY_*` (по умолчанию `false`) и процесса `make.exe memory-worker`, свои MCP —
+`MCP_USER_CONNECTORS_ENABLED`. Phoenix включён по умолчанию: `make.exe up` поднимает
+коллектор профилем `observability`.
+
+## Быстрый старт
+
+Нужны Python 3.14.10 + `uv`, Docker (PostgreSQL и Phoenix) и Chromium только для
+E2E. Если репозиторий на Windows-хосте, а шелл в WSL — вызывайте `uv.exe`,
+`make.exe`, `git.exe`: голые имена там не резолвятся.
+
+```sh
+make.exe env        # environment/.env.local из шаблона (существующий не трогает)
+make.exe deps       # uv sync --locked
+make.exe db-setup   # PostgreSQL и миграции
+make.exe worker     # отдельным терминалом: исполняет запуски
+make.exe reflex-run # UI на http://localhost:8913
+```
+
+Или всё сразу: `make.exe up` (postgres + phoenix + s3 + worker + memory-worker +
+UI). Откройте <http://localhost:8913>; bootstrap-пользователь `admin` создаётся
+только если в `environment/.env.local` заданы `SISYPHUS_BOOTSTRAP_USERNAME` и
+`SISYPHUS_BOOTSTRAP_PASSWORD` — впишите пароль до первого запуска. Полный dev-стенд
+одной командой — `make.exe dev` (env + deps + db-setup + UI; worker — отдельным
+терминалом). Контейнерный стенд prod-like — `make.exe stand`, UI доступен на
+<https://localhost:8443> (self-signed TLS); `make.exe stand-status` и
+`make.exe stand-logs` — состояние и логи.
+
+```sh
+make.exe check     # ruff, format, mypy, policy-линты, unit+contract, coverage ≥ 75%
+make.exe check-db  # integration на живом PostgreSQL, skip = fail
+make.exe test-ui   # Playwright E2E + Chromium-тесты; нужны PostgreSQL и Chromium
+```
+
+Перед пушем — `make.exe check-all` (check → check-db → test-ui).
+CI повторяет это job'ами `gate` и `coverage` (матрица 3.12 + 3.14.10),
+`devtools-agent` (3.12), `coverage-db`, `db-gate`, `schema`, `restore-drill`,
+`browser-acceptance`, `audit`; `ty` — дополнительный non-blocking core-check.
+
+## Как проходит запуск
+
+UI только принимает запуск, исполняет отдельный worker; единственный канал
+между ними — журнал событий `app.run_events`.
+
+```mermaid
+sequenceDiagram
+    participant U as UI
+    participant DB as PostgreSQL
+    participant W as worker
+    U->>DB: accept turn → app.runs (accepted)
+    W->>DB: claim(lease, attempt)
+    W->>W: executor.stream / resume
+    loop пока идёт работа
+        W->>DB: app.run_events (seq++)
+        U->>DB: polling GetRunSnapshotQuery
+    end
+    alt действие требует подтверждения
+        W-->>DB: proposal (before, base_version)
+        U->>DB: approve | reject → resume
+    end
+    W->>DB: терминальный статус + финальный ответ, одной транзакцией
+```
+
+Инварианты, которые нельзя ослабить:
+
+- Запуск durable **до** старта исполнения; владение — пара `(worker_id, attempt)`,
+  поэтому протухшая попытка не дописывает журнал.
+- `degraded` — терминальный и честный статус: лимит, бюджет или неизвестный
+  исход write-инструмента не превращаются в `completed`.
+- Side effect до `interrupt()` не выполняется; клиент присылает `proposal_id`
+  и решение, а не содержимое действия.
+
+Подробно: [src_application_runs](docs/arch/src_application_runs.md),
+[src_application_hitl](docs/arch/src_application_hitl.md),
+[events](docs/reference/events.md).
+
+## Архитектура
+
+Домен и application не знают про UI, БД и LLM-фреймворки; зависимости собираются
+в composition root, направления импортов проверяет контрактный тест.
+
+```text
+src/
+├── domain/          # сущности, value objects, порты; 0 фреймворков
+├── application/     # DTO, use cases, события, ошибки
+├── agent_core/      # deepagents: models, harness, agents, mcp, registry, prompts, persistence
+├── infrastructure/  # config, logging, masking, http, search, llm, mcp, export, security
+├── bootstrap/       # composition root: AppContainer, entrypoints, tools, agents
+└── ui_reflex/       # тонкий Reflex-адаптер: state, components, projection
+```
+
+Три уровня настроек не смешиваются: `AgentSpec` (`config/agents.toml`) —
+продуктовый режим, `ProviderProfile` (`config/llm.toml`) — подключение LLM,
+`HarnessProfile` (`config/harness.toml`) — поведение рантайма под семейство
+моделей; инструменты подключает composition root, а не спека. Карта
+«возможность → модули слоёв» — [capabilities](docs/arch/capabilities.md),
+границы и контракты — [src_agent_core](docs/arch/src_agent_core.md),
+[src_application](docs/arch/src_application.md),
+[src_bootstrap](docs/arch/src_bootstrap.md).
+
+## Данные и приватность
+
+- Два слоя: прикладной `app.*` (runs, conversations, proposals, memories, mcp,
+  goals, notifications, users) и LangGraph в схеме `langgraph`; пул `psycopg`
+  общий. Каталог таблиц с владельцем, PII, retention и путём удаления —
+  `db/catalog.toml`, эксплуатация — `db/AGENTS.md`.
+- Подтверждаемые данные меняются только через approval use case — проверка
+  владельца и optimistic locking по версии.
+- Retention: `app.run_events` — 30 дней, `app.messages` и checkpoints —
+  6 месяцев, `app.run_messages` — сутки после терминала; функции
+  `maintenance.purge_*`. Автозапуск требует `pg_cron`, без него очистка вручную:
+  `make.exe db-cleanup`.
+- Секреты и PII маскируются до записи в лог (`mask=true` по умолчанию). В спанах
+  маскирование атрибутов включает production-профиль (`tracing.prod.toml`), а
+  тексты промптов и ответов пишет только локальный: `capture_content=true` в
+  `config/tracing.toml`, `false` в prod-оверлее.
+- S3 — опциональное хранилище исходных файлов (TTL, fail-closed): без него
+  профильная запись честно отказывает, а не подменяется БД.
+- Периметр: loopback в локальном профиле и `0.0.0.0` в контейнере за reverse
+  proxy; CORS — явный allowlist, TLS/HSTS/CSP — на прокси.
+
+## Конфигурация
+
+Все параметры — в `config/*.toml` и env; секретов в TOML нет. Приоритет
+источников, профили и правила подсистем — [config](docs/arch/config.md);
+`APP_ENV` (`local|test|prod`) задаётся только окружением процесса.
+
+| Файл | Назначение |
+|---|---|
+| `config/agents.toml` | лимиты, retries, capabilities, delegation |
+| `config/llm.toml` | провайдеры, модели, `[pricing]` для `cost_usd` |
+| `config/harness.toml` | правила tool-calling/reasoning под семейство LLM |
+| `config/tracing.toml` | Phoenix: probe/autostart/required, приватность |
+| `config/ui.toml` | тема, токены и геометрия shell |
+
+Полный перечень ключей — `environment/.env.local.sample` (локальный стенд) и `environment/.env.prod` (production).
+
+## Ограничения
+
+- **Auth.** Локальная session выдаёт HttpOnly-cookie, мутации `/auth/*` защищены
+  CSRF и Origin; production-auth не выбран.
+- **Worker.** По умолчанию один run-worker (advisory lock, второй процесс
+  выходит с кодом 4); `SISYPHUS_WORKER_ALLOW_MULTIPLE=true` разрешает несколько,
+  `interrupted` автоматически не повторяется —
+  [worker_instances](docs/arch/worker_instances.md).
+- **Стоимость.** `cost_usd` считается по `[pricing]` в `config/llm.toml`, лимиты
+  задаются в `AgentSpec` и `HarnessProfile`; локальный Ollama дешевле, но
+  медленнее.
+
+Открытые задачи, долги и решения — [docs/plans/plan.md](docs/plans/plan.md).
+
+## Документация
+
+| Кому или что | Куда |
+|---|---|
+| Пользователю интерфейса | [docs/user/README.md](docs/user/README.md) |
+| Разработчику: маршруты по задачам | [docs/README.md](docs/README.md) |
+| Агенту, который правит код | [AGENTS.md](AGENTS.md) → локальные `AGENTS.md` каталогов |
+| Эксплуатация и деплой | [deployment](docs/arch/deployment.md) |
+| Открытые задачи и долги | [docs/plans/plan.md](docs/plans/plan.md) |
+| Dev-toolkit для агента | [devtools/agent/README.md](devtools/agent/README.md) |
+
+Один факт живёт в одном месте, остальные документы ссылаются. Устаревший документ
+удаляется — история остаётся в git.
+
+## Лицензия
+
+Проприетарная: использование, копирование и распространение без отдельного
+письменного соглашения запрещены. Условия — [LICENSE](LICENSE), сторонние
+компоненты — [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,104 @@
+"""Регистрация MCP-инструментов и декорация спек агентов.
+
+Перерегистрация стартует от спеки, уже собранной composition root'ом
+(`registry.get_spec`): монтированный backend, источники скиллов и полный
+bundle инструментов переносятся автоматически, MCP-инструменты дописываются
+к существующему набору. Отдельная выборка bundle здесь не производится —
+composition root уже сделал её, и повторная выборка из неполного каталога
+теряла бы инструменты (например поиск) вместе с монтированным backend'ом.
+Сбой MCP не блокирует чат — инструменты просто не добавляются, причина
+остаётся в логе.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from src.agent_core.mcp import MCPConfig, MCPPolicy, build_mcp_tools, mcp_approval_tools
+from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY
+from src.infrastructure.logging import get_logger
+
+if TYPE_CHECKING:
+    from src.bootstrap.container import AppContainer
+
+_log = get_logger(__name__)
+
+
+def with_mcp_approvals(spec: Any, approvals: tuple[str, ...]) -> Any:
+    """Добавить HITL для write-инструментов административных MCP-серверов.
+
+    Список приходит из `write_tools` конфига: сервер сам не сообщает риск, а
+    молчаливое доверие к его описанию нарушило бы default-deny.
+    """
+    if not approvals:
+        return spec
+    interrupt_on = {**spec.capabilities.interrupt_on, **dict.fromkeys(approvals, True)}
+    capabilities = spec.capabilities.model_copy(update={'interrupt_on': interrupt_on})
+    return spec.model_copy(update={'capabilities': capabilities})
+
+
+def with_required_tools(spec: Any) -> Any:
+    """Добавить в спеку критичность инструментов для честного `degraded`.
+
+    `TOOL_CRITICALITY` живёт в composition root: `agent_core` не должен знать
+    продуктовые имена инструментов. Сбой required-инструмента превращает run в
+    `degraded(required_tool_unavailable)`, сбой optional — нет. Собственный
+    `required_tools` спеки сохраняется, а глобальный каталог добавляет только те
+    имена, которые реально есть в bundle агента: иначе support получил бы
+    обязательным чужой инструмент.
+    """
+    available = {getattr(tool, 'name', '') for tool in spec.tools}
+    required = tuple(
+        dict.fromkeys(
+            (
+                *spec.capabilities.required_tools,
+                *(name for name, kind in TOOL_CRITICALITY.items() if kind == 'required' and name in available),
+            )
+        )
+    )
+    capabilities = spec.capabilities.model_copy(update={'required_tools': required})
+    return spec.model_copy(update={'capabilities': capabilities})
+
+
+async def register_mcp_tools(container: AppContainer) -> None:
+    """Обнаружить MCP-инструменты и перерегистрировать спеки с ними.
+
+    Политика проверяется и при сборке, и при каждом вызове инструмента.
+    """
+    if container.mcp_manager is None:
+        _log.debug('MCP-слой выключен конфигурацией: инструменты не регистрируются')
+        return
+    config = MCPConfig.load()
+    try:
+        tools = await build_mcp_tools(
+            config=config,
+            policy=MCPPolicy.from_config(config),
+            client=container.mcp_manager,
+        )
+    except Exception as exc:  # noqa: BLE001 - MCP не должен блокировать старт
+        _log.warning('MCP-инструменты не подключены', extra={'error_type': type(exc).__name__})
+        return
+    if not tools:
+        _log.warning('MCP включён, но разрешённых инструментов нет: проверьте allow-list')
+        return
+    container.mcp_tools = tools
+    approvals = mcp_approval_tools(config)
+    for name in ('assistant',):
+        registered = container.registry.get_spec(name)
+        container.registry.register(
+            with_required_tools(
+                with_mcp_approvals(
+                    registered.model_copy(update={'tools': (*registered.tools, *tools)}),
+                    approvals,
+                )
+            ),
+            is_default=True,
+        )
+    _log.info('MCP-инструменты подключены', extra={'tools': [tool.name for tool in tools]})
+
+
+__all__ = [
+    'register_mcp_tools',
+    'with_mcp_approvals',
+    'with_required_tools',
+]

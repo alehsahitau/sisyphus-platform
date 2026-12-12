@@ -1,0 +1,21 @@
+/* Иконка темы: день — солнце, ночь (21:00–06:00 по часам устройства) — луна.
+   Тёмная тема всегда показывает луну: состояние важнее часа. */
+[data-theme-icon='moon'] {
+  display: none;
+}
+
+[data-theme-icon='sun'],
+[data-theme-icon='moon'] {
+  align-items: center;
+  line-height: 0;
+}
+
+.radix-themes.dark [data-theme-icon='sun'],
+html[data-night='true'] .radix-themes [data-theme-icon='sun'] {
+  display: none;
+}
+
+.radix-themes.dark [data-theme-icon='moon'],
+html[data-night='true'] .radix-themes [data-theme-icon='moon'] {
+  display: inline-flex;
+}

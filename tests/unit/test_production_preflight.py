@@ -1,0 +1,182 @@
+"""Preflight HA/PITR: чистые проверки env и pg_settings."""
+
+from __future__ import annotations
+
+from scripts._errors import sanitize_error
+from scripts.ops.production_preflight import evaluate_env, evaluate_replication, evaluate_settings
+
+
+def _valid_env() -> dict[str, str]:
+    return {
+        'APP_ENV': 'prod',
+        'SISYPHUS_WORKER_LOCK_DSN': 'postgresql://lock@db:5432/app',
+        'SISYPHUS_SESSION_COOKIE_SECURE': '1',
+    }
+
+
+def _valid_settings() -> dict[str, object]:
+    return {
+        'wal_level': 'replica',
+        'archive_mode': 'on',
+        'archive_command': 'pgbackrest archive-push %p',
+        'synchronous_standby_names': 'standby1',
+        'max_wal_senders': '10',
+        'ssl': 'on',
+    }
+
+
+def test_non_prod_is_blocked() -> None:
+    """На dev/test preflight не может быть ready."""
+    checks = evaluate_env({'APP_ENV': 'local'})
+
+    assert any(item['check'] == 'app_env' and item['status'] == 'blocked' for item in checks)
+
+
+def test_phoenix_requires_key_and_ca() -> None:
+    """Включённый Phoenix без ключа/CA блокирует релиз."""
+    checks = evaluate_env({**_valid_env(), 'PHOENIX_ENABLED': 'true'})
+
+    blocked = {item['check'] for item in checks if item['status'] == 'blocked'}
+    assert {'phoenix_key', 'phoenix_ca'} <= blocked
+
+
+def test_ha_settings_pass_with_sync_standby() -> None:
+    """Полный HA/PITR-набор не содержит blocked."""
+    checks = evaluate_settings(_valid_settings(), in_recovery=False)
+
+    assert all(item['status'] != 'blocked' for item in checks)
+
+
+def test_missing_archive_and_standby_are_blocked() -> None:
+    """Нет WAL-архива или синхронного standby — релиз заблокирован."""
+    settings = _valid_settings()
+    settings['archive_mode'] = 'off'
+    settings['synchronous_standby_names'] = ''
+    checks = evaluate_settings(settings, in_recovery=False)
+
+    blocked = {item['check'] for item in checks if item['status'] == 'blocked'}
+    assert {'archive_mode', 'synchronous_standby_names'} <= blocked
+
+
+def test_standby_and_insecure_tls_are_reported() -> None:
+    """На standby запускать нельзя, TLS без ssl — предупреждение."""
+    checks = evaluate_settings({**_valid_settings(), 'ssl': 'off'}, in_recovery=True)
+
+    statuses = {item['check']: item['status'] for item in checks}
+    assert statuses['primary_role'] == 'blocked'
+    assert statuses['ssl'] == 'warning'
+
+
+def test_replication_requires_streaming_and_known_lag() -> None:
+    """Строка в pg_stat_replication без streaming/лага не даёт ready."""
+    checks = evaluate_replication({'replicas': 1, 'streaming': 0, 'max_lag_seconds': None})
+
+    statuses = {item['check']: item['status'] for item in checks}
+    assert statuses['replication_streaming'] == 'blocked'
+    assert statuses['replication_lag_known'] == 'blocked'
+
+
+def test_missing_replication_is_blocked() -> None:
+    """Пустой pg_stat_replication блокирует preflight."""
+    checks = evaluate_replication(None)
+
+    assert checks[0]['status'] == 'blocked'
+
+
+def test_archive_mode_always_is_accepted() -> None:
+    """archive_mode=always — валидный production-режим."""
+    checks = evaluate_settings({**_valid_settings(), 'archive_mode': 'always'}, in_recovery=False)
+
+    assert all(item['status'] != 'blocked' for item in checks)
+
+
+def test_valid_env_passes_security_controls() -> None:
+    """Production-набор без bootstrap-кредов и с Secure-cookie не блокируется."""
+    checks = evaluate_env(_valid_env())
+
+    assert all(item['status'] != 'blocked' for item in checks)
+
+
+def test_bootstrap_credentials_are_blocked_in_prod() -> None:
+    """Env-bootstrap в production — постоянный пароль в окружении, а не CLI."""
+    checks = evaluate_env({**_valid_env(), 'SISYPHUS_BOOTSTRAP_USERNAME': 'admin'})
+
+    statuses = {item['check']: item['status'] for item in checks}
+    assert statuses['bootstrap_credentials'] == 'blocked'
+
+
+def test_bootstrap_admin_role_is_blocked_without_allow_flag() -> None:
+    """Роль admin (включая дефолт) требует явного allow-флага."""
+    env = {
+        **_valid_env(),
+        'SISYPHUS_BOOTSTRAP_USERNAME': 'admin',
+        'SISYPHUS_BOOTSTRAP_PASSWORD': 'secret',
+    }
+
+    with_default = {item['check']: item['status'] for item in evaluate_env(env)}
+    assert with_default['bootstrap_admin_role'] == 'blocked'
+
+    allowed = {item['check']: item['status'] for item in evaluate_env({**env, 'SISYPHUS_BOOTSTRAP_ALLOW_ADMIN': '1'})}
+    assert allowed['bootstrap_admin_role'] == 'ok'
+
+
+def test_session_cookie_must_be_explicitly_secure() -> None:
+    """Отсутствующий или нулевой переключатель блокирует production-релиз."""
+    for value in (None, '0', 'false'):
+        env = {'APP_ENV': 'prod', 'SISYPHUS_WORKER_LOCK_DSN': 'postgresql://lock@db:5432/app'}
+        if value is not None:
+            env['SISYPHUS_SESSION_COOKIE_SECURE'] = value
+        statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+        assert statuses['session_cookie_secure'] == 'blocked'
+
+
+def test_phoenix_cannot_be_optional_in_prod() -> None:
+    """Явный required=false при включённом Phoenix отключает ветку отказа."""
+    env = {
+        **_valid_env(),
+        'PHOENIX_ENABLED': 'true',
+        'PHOENIX_API_KEY': 'key',
+        'PHOENIX_CA_CERTIFICATE': '/certs/server.crt',
+        'PHOENIX_REQUIRED': 'false',
+    }
+
+    statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+    assert statuses['phoenix_required'] == 'blocked'
+
+
+def test_sanitize_error_hides_dsn_and_password() -> None:
+    """DSN и пароль не попадают в stderr."""
+    dsn = 'postgresql://user:topsecret@db:5432/app'
+    message = sanitize_error(RuntimeError(f'не удалось подключиться к {dsn}'), dsn)
+
+    assert 'topsecret' not in message
+    assert dsn not in message
+
+
+def test_public_registration_in_prod_requires_allow_flag() -> None:
+    """`ENABLED=1` без `ALLOW_PUBLIC=1` — половинчатая настройка, релиз блокируется."""
+    checks = evaluate_env({**_valid_env(), 'SISYPHUS_REGISTRATION_ENABLED': '1'})
+
+    statuses = {item['check']: item['status'] for item in checks}
+    assert statuses['registration_public'] == 'blocked'
+
+
+def test_public_registration_in_prod_passes_with_both_flags() -> None:
+    """Два явных флага открывают регистрацию и не блокируют preflight."""
+    checks = evaluate_env(
+        {
+            **_valid_env(),
+            'SISYPHUS_REGISTRATION_ENABLED': '1',
+            'SISYPHUS_REGISTRATION_ALLOW_PUBLIC': '1',
+        }
+    )
+
+    statuses = {item['check']: item['status'] for item in checks}
+    assert statuses['registration_public'] == 'ok'
+
+
+def test_registration_default_is_closed_in_prod() -> None:
+    """Без явного включения production-preflight не требует публичной регистрации."""
+    statuses = {item['check']: item['status'] for item in evaluate_env(_valid_env())}
+
+    assert statuses['registration_public'] == 'ok'

@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0",
+  "checked_at": "REPLACE_WITH_ACTUAL_DATE",
+  "authoring_runtime": "REPLACE_WITH_ACTUAL_RUNTIME",
+  "human_review_required": true,
+  "target": {
+    "status": "unknown",
+    "summary": "Describe target",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "model": {
+    "status": "unknown",
+    "summary": "Describe model",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "harness": {
+    "status": "unknown",
+    "summary": "Describe harness",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "instruction_hierarchy": {
+    "status": "unknown",
+    "summary": "Describe instruction_hierarchy",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "tools": {
+    "status": "unknown",
+    "summary": "Describe tools",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "constraints": {
+    "status": "unknown",
+    "summary": "Describe constraints",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "existing_artifacts": {
+    "status": "unknown",
+    "summary": "Describe existing_artifacts",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "evaluation": {
+    "status": "unknown",
+    "summary": "Describe evaluation",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "permissions": {
+    "status": "unknown",
+    "summary": "Describe permissions",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "scope": {
+    "status": "unknown",
+    "summary": "Describe scope",
+    "evidence": [],
+    "blocking": true,
+    "reason": "Not inspected yet; replace with actual evidence or explain non-blocking absence."
+  },
+  "blockers": [
+    "Populate required deployment facts before final artifacts."
+  ]
+}

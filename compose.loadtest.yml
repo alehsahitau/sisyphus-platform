@@ -1,0 +1,66 @@
+# Override для нагрузочного профиля: заменяет реальные run-worker'ы на
+# фейковый executor и добавляет генератор очереди. Запускать поверх base:
+#
+#   docker compose -f compose.prod-like.yml -f compose.loadtest.yml \
+#     up -d postgres-app postgres-phoenix pgbouncer migrate
+#   docker compose -f compose.prod-like.yml -f compose.loadtest.yml \
+#     up -d load-worker-1 load-worker-2
+#   docker compose -f compose.prod-like.yml -f compose.loadtest.yml \
+#     run --rm loadgen
+
+services:
+  # Реальные worker'ы не должны стартовать в load-профиле и забирать
+  # синтетические runs; профиль делает их невидимыми для обычного up.
+  run-worker-1:
+    profiles: ["loadtest-disabled"]
+  run-worker-2:
+    profiles: ["loadtest-disabled"]
+  memory-worker:
+    profiles: ["loadtest-disabled"]
+
+  load-worker-1:
+    image: sisyphus-migrate:prodlike
+    command: ["python", "scripts/load/load_executor.py"]
+    environment:
+      APP_ENV: prod
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@pgbouncer:5432/sisyphus_dev
+      SISYPHUS_RUN_EXECUTION_MODE: worker
+      SISYPHUS_WORKER_ALLOW_MULTIPLE: "true"
+      SISYPHUS_WORKER_MAX_CONCURRENT_RUNS: "10"
+      SISYPHUS_MAX_ACTIVE_RUNS_PER_USER: "5"
+      PHOENIX_ENABLED: "false"
+      LOADTEST_LATENCY_SEC: "0.2"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+
+  load-worker-2:
+    image: sisyphus-migrate:prodlike
+    command: ["python", "scripts/load/load_executor.py"]
+    environment:
+      APP_ENV: prod
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@pgbouncer:5432/sisyphus_dev
+      SISYPHUS_RUN_EXECUTION_MODE: worker
+      SISYPHUS_WORKER_ALLOW_MULTIPLE: "true"
+      SISYPHUS_WORKER_MAX_CONCURRENT_RUNS: "10"
+      SISYPHUS_MAX_ACTIVE_RUNS_PER_USER: "5"
+      PHOENIX_ENABLED: "false"
+      LOADTEST_LATENCY_SEC: "0.2"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+
+  loadgen:
+    image: sisyphus-migrate:prodlike
+    command: ["python", "scripts/load/load_stand.py", "--users", "20", "--tasks", "5"]
+    environment:
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@pgbouncer:5432/sisyphus_dev
+    depends_on:
+      load-worker-1:
+        condition: service_started
+      load-worker-2:
+        condition: service_started

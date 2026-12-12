@@ -1,0 +1,13 @@
+# Параметры единственной браузерной сессии для агента.
+# Playwright MCP запускается через обёртку `python -m sisyphus_devtools ui mcp`,
+# которая берёт lock и передаёт эти флаги. E2E-тесты используют тот же порт 8913
+# и headless-контур; базу и seed задаёт сценарий, а не обёртка.
+
+[playwright]
+mcp_package = "@playwright/mcp"
+browser = "chromium"
+viewport = "1280x720"
+headless = true
+isolated = true
+share_browser = true
+output_dir = "logs/devtools/playwright"

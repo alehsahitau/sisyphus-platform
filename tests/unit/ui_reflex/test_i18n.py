@@ -1,0 +1,244 @@
+"""Тесты i18n-ядра: каталоги, `t()`, даты и тексты по кодам ошибок."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import UTC, datetime
+
+import pytest
+import reflex as rx
+
+from src.application.errors import ApplicationError, ForbiddenError
+from src.application.events import EventEnvelope, EventKind
+from src.application.shared.dto import AuthenticatedSessionDTO
+from src.domain.entities.models import (
+    DEFAULT_LOCALE as DOMAIN_DEFAULT_LOCALE,
+    USER_LOCALES,
+)
+from src.domain.value_objects import OnboardingStatus
+from src.ui_reflex.i18n import (
+    CATALOGS,
+    DEFAULT_LOCALE,
+    KEYS,
+    LOCALES,
+    I18nState,
+    catalog_for,
+    format_date,
+    format_datetime,
+    format_short_datetime,
+    plural,
+    resolve,
+    t,
+    translate_error,
+)
+
+_PLACEHOLDER = re.compile(r'\{(\w+)\}')
+_MOMENT = datetime(2026, 11, 14, 13, 30, tzinfo=UTC)
+
+#: Снимок каталогов после переезда в TOML: (число ключей, размер, SHA-256) на
+#: канонический JSON (`sort_keys`, компактные разделители). Меняется только
+#: вместе с осознанной правкой текстов и новыми ключами раздела.
+_SNAPSHOT: dict[str, tuple[int, int, str]] = {
+    'ru': (806, 64_717, '586ad515da1109d290785deb86500443b49385103928990529def1b79da5ec6a'),
+    'en': (806, 46_309, '429332db9e4ab83eb2c43e694dc324e31079ba02a00b3993b21242d5378981c0'),
+}
+
+
+def _error_codes() -> set[str]:
+    """Все машинные коды иерархии `ApplicationError` (включая вложенные классы)."""
+    codes: set[str] = set()
+    pending = [ApplicationError]
+    while pending:
+        current = pending.pop()
+        codes.add(current.code)
+        pending.extend(current.__subclasses__())
+    return codes
+
+
+def test_locales_match_domain_set() -> None:
+    """Набор и порядок локалей не расходится с доменным `USER_LOCALES`."""
+    assert set(LOCALES) == USER_LOCALES
+    assert DEFAULT_LOCALE == DOMAIN_DEFAULT_LOCALE
+    assert LOCALES[0] == DEFAULT_LOCALE
+    assert tuple(CATALOGS) == LOCALES
+
+
+def test_session_dto_defaults_to_default_locale() -> None:
+    """Старые конструкторы без `locale` получают RU — тот же дефолт, что в каталоге."""
+    principal = AuthenticatedSessionDTO(
+        user_id='usr_1',
+        username='alice',
+        role='user',
+        onboarding_status=OnboardingStatus.REGISTERED,
+    )
+    assert principal.locale == DEFAULT_LOCALE
+
+
+def test_catalogs_share_the_same_keys() -> None:
+    """Обе локали описывают одинаковый набор ключей."""
+    assert set(CATALOGS['ru']) == set(CATALOGS['en']) == KEYS
+
+
+def test_catalog_snapshot_did_not_change() -> None:
+    """Тексты и набор ключей не меняются без осознанной правки."""
+    for locale, (count, size, digest) in _SNAPSHOT.items():
+        payload = json.dumps(
+            CATALOGS[locale],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        assert len(CATALOGS[locale]) == count, f'{locale}: изменилось число ключей'
+        assert len(payload) == size, f'{locale}: изменился размер каталога'
+        assert hashlib.sha256(payload).hexdigest() == digest, f'{locale}: тексты каталога изменились'
+
+
+def test_catalog_values_are_filled_and_trimmed() -> None:
+    """Пустая подпись хуже отсутствующей: она выглядит как сломанный UI."""
+    for locale, catalog in CATALOGS.items():
+        for key, value in catalog.items():
+            assert value.strip(), f'{locale}: пустое значение {key!r}'
+            assert value == value.strip(), f'{locale}: пробелы по краям {key!r}'
+
+
+def test_placeholders_match_across_locales() -> None:
+    """Плейсхолдеры совпадают: иначе `format` упадёт или потеряет число."""
+    for key in KEYS:
+        assert set(_PLACEHOLDER.findall(CATALOGS['ru'][key])) == set(_PLACEHOLDER.findall(CATALOGS['en'][key])), (
+            f'плейсхолдеры расходятся: {key}'
+        )
+
+
+def test_every_application_error_code_is_translated() -> None:
+    """Новый код ошибки без подписи ломает тест, а не рендерится пустым."""
+    missing = sorted(code for code in _error_codes() if f'errors.{code}' not in KEYS)
+    assert not missing, f'нет переводов для кодов: {missing}'
+
+
+def test_plural_picks_russian_three_forms_and_english_two() -> None:
+    """RU различает 1/2–4/5+, EN — только 1 и остальное; число подставляется."""
+    assert plural(1, 'chat.activity.attempts', 'ru') == '1 попытка'
+    assert plural(2, 'chat.activity.attempts', 'ru') == '2 попытки'
+    assert plural(5, 'chat.activity.attempts', 'ru') == '5 попыток'
+    # Исключения 11–14 относятся к форме «много», а не к «одна».
+    assert plural(11, 'chat.activity.attempts', 'ru') == '11 попыток'
+    assert plural(21, 'chat.activity.attempts', 'ru') == '21 попытка'
+
+    assert plural(1, 'chat.activity.attempts', 'en') == '1 attempt'
+    assert plural(2, 'chat.activity.attempts', 'en') == '2 attempts'
+    assert plural(0, 'chat.activity.attempts', 'en') == '0 attempts'
+
+
+def test_plural_forms_exist_in_both_locales() -> None:
+    """Формы — обычные ключи каталога, поэтому паритет RU/EN проверяется тем же тестом."""
+    for base in (
+        'chat.activity.attempts',
+        'chat.activity.active_many',
+        'chat.activity.active_many_short',
+        'chat.activity.done_many',
+        'chat.activity.done_many_short',
+        'chat.activity.retry_suffix',
+    ):
+        for suffix in ('one', 'few', 'many'):
+            key = f'{base}.{suffix}'
+            assert key in CATALOGS['ru'], key
+            assert key in CATALOGS['en'], key
+
+
+def test_unknown_key_fails_fast() -> None:
+    """Неизвестный ключ — ошибка программиста, а не пустая строка в UI."""
+    with pytest.raises(KeyError):
+        t('nav.missing')
+    with pytest.raises(KeyError):
+        resolve('nav.missing')
+
+
+def test_translate_error_prefers_code_then_message() -> None:
+    """Известный код переводится, неизвестный отдаёт серверный текст как есть."""
+    assert translate_error('too_many_attempts', 'en') == CATALOGS['en']['errors.too_many_attempts']
+    assert translate_error('too_many_attempts') == CATALOGS['ru']['errors.too_many_attempts']
+    assert translate_error('future_code', 'en', message='Серверное сообщение') == 'Серверное сообщение'
+    assert translate_error('future_code', 'en') == CATALOGS['en']['errors.internal']
+
+
+def test_catalog_for_falls_back_to_default_locale() -> None:
+    """Известная локаль даёт копию своего каталога, неизвестная — RU."""
+    assert catalog_for('en') == CATALOGS['en']
+    assert catalog_for('de') == CATALOGS['ru']
+    copy = catalog_for('ru')
+    copy['nav.today'] = 'изменено'
+    assert CATALOGS['ru']['nav.today'] != 'изменено', 'состояние сессии не должно мутировать общий каталог'
+
+
+def test_format_datetime_uses_explicit_months() -> None:
+    """Названия месяцев не зависят от локали процесса."""
+    assert format_datetime(_MOMENT, 'ru') == '14 ноября, 13:30'
+    assert format_datetime(_MOMENT, 'en') == 'November 14, 13:30'
+    assert format_date(_MOMENT, 'ru') == '14 ноября 2026'
+    assert format_date(_MOMENT, 'en') == 'November 14, 2026'
+    assert format_datetime(None, 'en') == ''
+    assert format_date(None) == ''
+
+
+def test_format_short_datetime_replaces_strftime_drop_in() -> None:
+    """Компактная RU-форма совпадает с текущим `%d.%m %H:%M` без смены вида."""
+    assert format_short_datetime(_MOMENT, 'ru') == _MOMENT.strftime('%d.%m %H:%M')
+    assert format_short_datetime(_MOMENT, 'en') == 'Nov 14, 13:30'
+
+
+def test_state_switches_locale_and_messages() -> None:
+    """Зеркало стартует с RU, переключается на EN и игнорирует неизвестную локаль."""
+    state = I18nState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    assert state.locale == DEFAULT_LOCALE
+    assert state.messages == CATALOGS['ru']
+
+    state.apply_locale('en')
+    assert state.locale == 'en'
+    assert state.messages == CATALOGS['en']
+    assert state.is_english is True
+
+    state.apply_locale('de')
+    assert state.locale == 'en', 'неизвестная локаль не должна менять состояние'
+
+
+def test_messages_is_a_bounded_json_primitive() -> None:
+    """Словарь уходит в состояние сессии: только строки и разумный размер."""
+    payload = json.dumps(CATALOGS['ru'], ensure_ascii=False).encode('utf-8')
+    assert all(isinstance(key, str) and isinstance(value, str) for key, value in CATALOGS['ru'].items())
+    # Бюджет ограничивает объём состояния, а не число экранов: 995 ключей — это
+    # 80.6 КБ. Порог 128 КБ оставляет запас примерно на 500 ключей; когда он
+    # кончится, следующий шаг — деление каталога на группы, а не новый порог.
+    assert len(payload) < 128_000, f'каталог вырос до {len(payload)} байт: делите на группы'
+
+
+def test_t_compiles_to_dictionary_index() -> None:
+    """`t()` — реактивный Var: в JS это обращение к словарю состояния, не константа."""
+    expression = t('nav.today')._js_expr
+    assert 'messages_rx_state_' in expression
+    assert '?.["nav.today"]' in expression
+
+
+def test_locale_options_is_derived_from_catalog() -> None:
+    """Список вариантов — Var-выражение, а не Python-список в props."""
+    assert isinstance(I18nState.locale_options, rx.Var)
+
+
+def test_error_payload_carries_code_without_localized_text() -> None:
+    """Конверт события несёт код и серверное сообщение, но не локализованный текст."""
+    error = ForbiddenError('Серверный текст')
+    payload = error.to_payload()
+    envelope = EventEnvelope(
+        event_id='evt-1',
+        run_id='run-1',
+        conversation_id='conv-1',
+        seq=0,
+        kind=EventKind.TOOL_ERROR,
+        payload=payload,
+    )
+    serialized = json.dumps(envelope.to_dict(), ensure_ascii=False)
+    assert set(payload) == {'code', 'message'}
+    assert payload['code'] == 'forbidden'
+    assert CATALOGS['en']['errors.forbidden'] not in serialized
+    assert 'errors.forbidden' not in serialized

@@ -1,0 +1,154 @@
+"""In-memory read-модель разговора для unit-контейнера и тестов.
+
+Повторяет контракт `ConversationReadModelPort` без SQL: state/snapshot/list
+собираются из тех же in-memory портов, что и запись. Снимок не транзакционен,
+но unit-контур детерминирован и однопоточен; согласованность SQL доказывает
+интеграционный тест.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from src.application.approvals.dto import ProposalStatus
+from src.application.conversations.dto import (
+    ConversationState,
+    ConversationSummary,
+    RunRef,
+)
+from src.application.conversations.read_models import ConversationSnapshot
+
+if TYPE_CHECKING:
+    from src.application.approvals.dto import Proposal
+    from src.application.approvals.ports import ProposalRepositoryPort
+    from src.application.conversations.ports import ConversationRepositoryPort
+    from src.application.runs.dto import RunEventRecord, RunRecord
+    from src.application.runs.ports import RunEventStorePort, RunMessageQueuePort, RunRepositoryPort
+
+__all__ = ['InMemoryConversationReadModel']
+
+
+class InMemoryConversationReadModel:
+    """Read-модель разговора в памяти процесса."""
+
+    def __init__(
+        self,
+        *,
+        conversations: ConversationRepositoryPort,
+        runs: RunRepositoryPort,
+        proposals: ProposalRepositoryPort,
+        events: RunEventStorePort,
+        run_messages: RunMessageQueuePort,
+    ) -> None:
+        """Сохранить порты, из которых собираются части снимка."""
+        self._conversations = conversations
+        self._runs = runs
+        self._proposals = proposals
+        self._events = events
+        self._run_messages = run_messages
+
+    async def list_conversations(self, *, user_id: str, limit: int) -> tuple[ConversationSummary, ...]:
+        """Вернуть строки списка разговоров с `last_message_seq`."""
+        records = await self._conversations.list_for_user(user_id=user_id, limit=limit)
+        summaries: list[ConversationSummary] = []
+        for record in records:
+            summaries.append(
+                ConversationSummary(
+                    conversation_id=record.conversation_id,
+                    title=record.title,
+                    agent_id=record.agent_id,
+                    created_at=record.created_at,
+                    updated_at=record.updated_at,
+                    last_message_seq=await self._conversations.last_message_seq(record.conversation_id),
+                )
+            )
+        return tuple(summaries)
+
+    async def read_state(self, *, conversation_id: str, actor_user_id: str) -> ConversationState | None:
+        """Собрать состояние; чужой/удалённый разговор — `None`."""
+        conversation = await self._conversations.get(conversation_id)
+        if conversation is None or conversation.user_id != actor_user_id:
+            return None
+        active = await self._owned_run(await self._runs.find_active_by_conversation(conversation_id), actor_user_id)
+        latest = await self._owned_run(await self._runs.find_latest_by_conversation(conversation_id), actor_user_id)
+        pending_ids: tuple[str, ...] = ()
+        queue_count = 0
+        if active is not None:
+            pending_ids = await self._pending_ids(active.run_id)
+            queue_count = await self._run_messages.count_pending(active.run_id)
+        return ConversationState(
+            conversation_id=conversation_id,
+            message_seq=await self._conversations.last_message_seq(conversation_id),
+            updated_at=conversation.updated_at,
+            deleted=False,
+            active_run=_run_ref(active),
+            latest_run=_run_ref(latest),
+            pending_proposal_ids=pending_ids,
+            queue_count=queue_count,
+        )
+
+    async def read_snapshot(
+        self,
+        *,
+        conversation_id: str,
+        actor_user_id: str,
+        message_limit: int,
+        event_limit: int,
+        after_seq: int,
+    ) -> ConversationSnapshot | None:
+        """Собрать снимок разговора из in-memory портов."""
+        conversation = await self._conversations.get(conversation_id)
+        if conversation is None or conversation.user_id != actor_user_id:
+            return None
+        message_seq = await self._conversations.last_message_seq(conversation_id)
+        fetched = await self._conversations.list_messages(conversation_id, limit=message_limit + 1)
+        has_more = len(fetched) > message_limit
+        messages = fetched[-message_limit:] if has_more else fetched
+        next_before_seq = messages[0].seq if has_more and messages else None
+        active = await self._owned_run(await self._runs.find_active_by_conversation(conversation_id), actor_user_id)
+        latest = await self._owned_run(await self._runs.find_latest_by_conversation(conversation_id), actor_user_id)
+        events: tuple[RunEventRecord, ...] = ()
+        pending: tuple[Proposal, ...] = ()
+        queue_count = 0
+        if active is not None:
+            events = tuple(await self._events.list_after(run_id=active.run_id, after_seq=after_seq, limit=event_limit))
+            pending = await self._pending(active.run_id)
+            queue_count = await self._run_messages.count_pending(active.run_id)
+        next_seq = events[-1].seq if events else after_seq
+        return ConversationSnapshot(
+            conversation=conversation,
+            messages=tuple(messages),
+            has_more_messages=has_more,
+            next_before_seq=next_before_seq,
+            message_seq=message_seq,
+            active_run=active,
+            latest_run=latest,
+            events=events,
+            next_seq=next_seq,
+            pending_proposals=pending,
+            queue_count=queue_count,
+        )
+
+    async def _owned_run(self, run: RunRecord | None, actor_user_id: str) -> RunRecord | None:
+        """Оставить запуск, только если он принадлежит владельцу разговора."""
+        if run is None or run.user_id != actor_user_id:
+            return None
+        return run
+
+    async def _pending(self, run_id: str) -> tuple[Proposal, ...]:
+        """Pending-предложения запуска в порядке `action_index, proposal_id`."""
+        proposals = await self._proposals.list_by_run(run_id=run_id)
+        pending = [item for item in proposals if item.status is ProposalStatus.PENDING]
+        pending.sort(key=lambda item: (item.action_index, item.proposal_id))
+        return tuple(pending)
+
+    async def _pending_ids(self, run_id: str) -> tuple[str, ...]:
+        """Идентификаторы pending-предложений в том же порядке."""
+        return tuple(item.proposal_id for item in await self._pending(run_id))
+
+
+def _run_ref(run: RunRecord | None) -> RunRef | None:
+    """Свернуть запись запуска в ссылку `run_id + status`."""
+    if run is None:
+        return None
+    return RunRef(run_id=run.run_id, status=run.status)

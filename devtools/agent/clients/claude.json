@@ -1,0 +1,35 @@
+{
+  "mcpServers": {
+    "sisyphus": {
+      "command": "uv.exe",
+      "args": [
+        "run",
+        "--project",
+        "devtools/agent",
+        "--frozen",
+        "python",
+        "-m",
+        "sisyphus_devtools",
+        "mcp"
+      ]
+    },
+    "playwright": {
+      "command": "uv.exe",
+      "args": [
+        "run",
+        "--project",
+        "devtools/agent",
+        "--frozen",
+        "python",
+        "-m",
+        "sisyphus_devtools",
+        "ui",
+        "mcp"
+      ]
+    },
+    "phoenix": {
+      "type": "http",
+      "url": "http://localhost:6006/mcp"
+    }
+  }
+}

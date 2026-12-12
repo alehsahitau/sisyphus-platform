@@ -1,0 +1,644 @@
+"""Проекция действий агента: сводка, статусы, лимит строк и оговорка к ответу."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from src.application.events import EventKind, RunStatus
+from src.ui_reflex.projection import ChatView, run_activity_view
+
+
+def _start(call_id: str = 'c1', tool: str = 'demo_tool', **extra: object) -> dict[str, object]:
+    """Payload начала вызова."""
+    return {'call_id': call_id, 'tool': tool, 'scope': 'root', 'attempt': 1, 'affects': '', **extra}
+
+
+def _result(
+    call_id: str = 'c1',
+    tool: str = 'demo_tool',
+    *,
+    outcome: str = 'ok',
+    error_code: str = '',
+    duration_ms: int = 400,
+    **extra: object,
+) -> dict[str, object]:
+    """Payload завершения вызова."""
+    return {
+        'call_id': call_id,
+        'tool': tool,
+        'scope': 'root',
+        'attempt': 1,
+        'outcome': outcome,
+        'duration_ms': duration_ms,
+        'error_code': error_code,
+        'retry': 'none',
+        'affects': '',
+        **extra,
+    }
+
+
+def _apply_all(view: ChatView, events: list[tuple[EventKind, dict[str, object]]]) -> None:
+    """Применить последовательность событий с нарастающим `seq`."""
+    for index, (kind, payload) in enumerate(events):
+        view.apply(seq=index, kind=kind, payload=payload)
+
+
+def test_running_tool_shows_verb_without_api_name() -> None:
+    """Свёрнутая строка говорит, что агент делает, и не показывает имя инструмента."""
+    view = ChatView()
+    view.start_turn('привет', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start())
+
+    assert view.has_activity is True
+    assert view.activity_severity == 'running'
+    assert 'Выполняю действие' in view.activity_summary
+    assert 'demo_tool' not in view.activity_summary
+    assert view.activity[0]['status'] == 'running'
+
+
+def test_finished_tool_gives_ok_summary_and_duration() -> None:
+    """Завершённый вызов даёт нейтральную сводку с суммарным временем."""
+    view = ChatView()
+    view.start_turn('привет', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start()),
+            (EventKind.TOOL_RESULT, _result(duration_ms=4200)),
+        ],
+    )
+
+    assert view.activity_severity == 'ok'
+    assert view.activity[0]['status'] == 'ok'
+    assert view.activity[0]['duration'] == '4,2 с'
+    assert '4,2 с' in view.activity_summary
+    assert view.answer_caveat == ''
+
+
+def test_tool_detail_is_attached_to_existing_row() -> None:
+    """`tool.detail` не создаёт новую строку, а дополняет вызов превью."""
+    view = ChatView()
+    view.start_turn('привет', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start(tool='demo_tool')),
+            (EventKind.TOOL_RESULT, _result(tool='demo_tool')),
+            (
+                EventKind.TOOL_DETAIL,
+                {
+                    'call_id': 'c1',
+                    'tool': 'demo_tool',
+                    'args_preview': '{"query": "python"}',
+                    'result_preview': 'Найдено 2 источника',
+                    'args_truncated': False,
+                    'result_truncated': True,
+                    'preview_format': 'json',
+                },
+            ),
+        ],
+    )
+
+    assert len(view.activity) == 1
+    assert view.activity[0]['args_preview'] == '{"query": "python"}'
+    assert view.activity[0]['result_preview'] == 'Найдено 2 источника'
+    assert view.activity[0]['result_truncated'] == '1'
+
+
+def test_run_activity_view_includes_tool_detail() -> None:
+    """Лента «Истории» получает тот же detail, что и живой чат."""
+    events = [
+        SimpleNamespace(seq=0, kind=EventKind.TOOL_START, payload=_start(tool='demo_tool')),
+        SimpleNamespace(seq=1, kind=EventKind.TOOL_RESULT, payload=_result(tool='demo_tool')),
+        SimpleNamespace(
+            seq=2,
+            kind=EventKind.TOOL_DETAIL,
+            payload={
+                'call_id': 'c1',
+                'tool': 'demo_tool',
+                'args_preview': '{"query": "цели"}',
+                'result_preview': 'Найдено',
+                'args_truncated': False,
+                'result_truncated': False,
+                'preview_format': 'json',
+            },
+        ),
+    ]
+
+    rows = run_activity_view(events)
+
+    assert len(rows) == 1
+    assert rows[0]['args_preview'] == '{"query": "цели"}'
+
+
+def test_error_is_visible_in_summary_and_marks_answer() -> None:
+    """Сбой виден без раскрытия и оставляет оговорку к ответу."""
+    view = ChatView()
+    view.start_turn('обработай запрос', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start(tool='demo_tool')),
+            (
+                EventKind.TOOL_ERROR,
+                _result(
+                    tool='demo_tool',
+                    outcome='error',
+                    error_code='source_unavailable',
+                    affects='external_service',
+                ),
+            ),
+        ],
+    )
+
+    assert view.activity_severity == 'error'
+    assert 'источник недоступен' in view.activity_summary
+    assert view.activity[0]['is_problem'] == '1'
+    assert view.answer_caveat == 'Не удалось проверить: внешний сервис.'
+
+
+def test_empty_result_is_not_an_error() -> None:
+    """«Ничего не найдено» не красит запуск в ошибку."""
+    view = ChatView()
+    view.start_turn('найди основания', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start(tool='find_candidate_evidence')),
+            (
+                EventKind.TOOL_RESULT,
+                _result(tool='find_candidate_evidence', outcome='empty'),
+            ),
+        ],
+    )
+
+    assert view.activity[0]['status'] == 'empty'
+    assert view.activity_severity == 'ok'
+    assert view.answer_caveat == ''
+
+
+def test_unknown_outcome_is_never_success() -> None:
+    """Неизвестный исход write-инструмента нельзя показывать как успех."""
+    view = ChatView()
+    view.start_turn('подтверди правку', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start(tool='demo_tool')),
+            (
+                EventKind.TOOL_RESULT,
+                _result(tool='demo_tool', outcome='unknown', error_code='unknown_outcome'),
+            ),
+        ],
+    )
+
+    assert view.activity_severity == 'error'
+    assert view.activity[0]['status'] == 'unknown'
+    assert 'результат неизвестен' in view.activity[0]['detail']
+    assert view.answer_caveat == 'Не удалось подтвердить результат действия.'
+
+
+def test_parallel_calls_of_same_tool_stay_separate() -> None:
+    """Сопоставление идёт по `call_id`, а не по имени инструмента."""
+    view = ChatView()
+    view.start_turn('сравни', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1', 'demo_tool')),
+            (EventKind.TOOL_START, _start('c2', 'demo_tool')),
+            (EventKind.TOOL_RESULT, _result('c1', 'demo_tool')),
+            (
+                EventKind.TOOL_ERROR,
+                _result('c2', 'demo_tool', outcome='error', error_code='timeout'),
+            ),
+        ],
+    )
+
+    assert len(view._activity_rows) == 2
+    assert {row['status'] for row in view._activity_rows} == {'ok', 'error'}
+
+
+def test_activity_keeps_problem_rows_above_limit() -> None:
+    """При переполнении в чате остаются проблемы, а не только последние вызовы."""
+    view = ChatView()
+    view.start_turn('много действий', run_id='run-1')
+    events: list[tuple[EventKind, dict[str, object]]] = []
+    for index in range(10):
+        call_id = f'c{index}'
+        events.append((EventKind.TOOL_START, _start(call_id, 'demo_tool')))
+        outcome = 'error' if index == 0 else 'ok'
+        events.append(
+            (
+                EventKind.TOOL_RESULT,
+                _result(call_id, 'demo_tool', outcome=outcome, error_code='timeout' if outcome == 'error' else ''),
+            )
+        )
+    _apply_all(view, events)
+
+    assert len(view.activity) == 8
+    assert view.activity_hidden_count == 2
+    assert any(row['status'] == 'error' for row in view.activity)
+
+
+def test_cancelled_run_marks_unfinished_rows() -> None:
+    """Незавершённая строка получает «прервано» только по терминальному статусу."""
+    view = ChatView()
+    view.start_turn('долго', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'demo_tool'))
+    view.apply(
+        seq=1,
+        kind=EventKind.RUN_TERMINAL,
+        payload={'status': RunStatus.CANCELLED.value},
+    )
+
+    assert view.activity[0]['status'] == 'cancelled'
+    assert view.activity_severity == 'unknown'
+    assert 'отменён' in view.activity_summary
+
+
+def test_new_turn_clears_previous_activity() -> None:
+    """След прошлого запуска не переезжает в новый ход."""
+    view = ChatView()
+    view.start_turn('первый', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start())
+
+    view.start_turn('второй', run_id='run-2')
+
+    assert view.activity == []
+    assert view.has_activity is False
+    assert view.activity_summary == ''
+    assert view.answer_caveat == ''
+
+
+def test_duplicate_seq_is_ignored() -> None:
+    """Повторная доставка события не дублирует строку."""
+    view = ChatView()
+    view.start_turn('привет', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start())
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start())
+
+    assert len(view.activity) == 1
+
+
+def test_payload_secrets_do_not_reach_projection() -> None:
+    """Даже если в payload просочились лишние поля, они не попадают в тексты."""
+    view = ChatView()
+    view.start_turn('привет', run_id='run-1')
+    view.apply(
+        seq=0,
+        kind=EventKind.TOOL_START,
+        payload=_start(args={'url': 'https://example.com/?token=secret'}),
+    )
+
+    rendered = ' '.join([view.activity_summary, view.activity_announce, *(row['label'] for row in view.activity)])
+    assert 'example.com' not in rendered
+    assert 'secret' not in rendered
+
+
+def test_mcp_tool_uses_server_label() -> None:
+    """MCP-инструмент подписан именем сервера, а не сырым именем тула."""
+    view = ChatView()
+    view.start_turn('внешний сервис', run_id='run-1')
+    view.apply(
+        seq=0,
+        kind=EventKind.TOOL_START,
+        payload=_start('c1', 'mcp__My Server__lookup', server_label='My Server'),
+    )
+
+    assert 'My Server' in view.activity_summary
+    assert 'mcp__' not in view.activity_summary
+
+
+def test_terminal_caveat_is_authoritative() -> None:
+    """Серверная оговорка из терминального события перекрывает локальный расчёт."""
+    view = ChatView()
+    view.start_turn('привет', run_id='run-1')
+    view.apply(
+        seq=0,
+        kind=EventKind.TOOL_START,
+        payload=_start('c1', 'demo_tool'),
+    )
+    view.apply(
+        seq=1,
+        kind=EventKind.RUN_TERMINAL,
+        payload={'status': RunStatus.DEGRADED.value, 'answer_caveat': 'Не удалось проверить: внешняя страница.'},
+    )
+
+    assert view.answer_caveat == 'Не удалось проверить: внешняя страница.'
+
+
+class _Record:
+    """Минимальная запись журнала запуска."""
+
+    def __init__(self, seq: int, kind: EventKind, payload: dict[str, object]) -> None:
+        self.seq = seq
+        self.kind = kind
+        self.payload = payload
+
+
+def test_run_activity_view_builds_rows_from_journal() -> None:
+    """Лента в «Истории» строится по тем же правилам, что live-блок."""
+    events = [
+        _Record(0, EventKind.TOOL_START, _start('c1', 'demo_tool')),
+        _Record(1, EventKind.MESSAGE_DELTA, {'text': 'игнорируется'}),
+        _Record(2, EventKind.TOOL_RESULT, _result('c1', 'demo_tool', duration_ms=1400)),
+    ]
+
+    rows = run_activity_view(events)
+
+    assert len(rows) == 1
+    assert rows[0]['status'] == 'ok'
+    assert rows[0]['duration'] == '1,4 с'
+
+
+def test_run_activity_view_is_empty_for_retentioned_run() -> None:
+    """Если журнал вычищен, лента пустая, а не выдуманная."""
+    assert run_activity_view([]) == []
+
+
+def test_run_activity_view_keeps_error_rows() -> None:
+    """Сбой в истории виден так же, как в чате."""
+    events = [
+        _Record(0, EventKind.TOOL_START, _start('c1', 'demo_tool')),
+        _Record(
+            1,
+            EventKind.TOOL_ERROR,
+            _result('c1', 'demo_tool', outcome='error', error_code='source_unavailable'),
+        ),
+    ]
+
+    rows = run_activity_view(events)
+
+    assert rows[0]['status'] == 'error'
+    assert rows[0]['detail'] == 'источник недоступен'
+
+
+def test_delegation_has_own_phrasing_and_scope() -> None:
+    """Субагент показывается как проверка, а не как инструмент."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(
+        seq=0,
+        kind=EventKind.DELEGATION_START,
+        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'scope': 'root'},
+    )
+    view.apply(
+        seq=1,
+        kind=EventKind.DELEGATION_RESULT,
+        payload={
+            'call_id': 'c1',
+            'subagent': 'cv_quality_reviewer',
+            'outcome': 'ok',
+            'duration_ms': 900,
+            'error_code': '',
+            'scope': 'root',
+        },
+    )
+
+    assert view.activity[0]['scope'] == 'delegation'
+    assert view.activity[0]['label'] == 'Проверка завершена'
+    assert view.activity_severity == 'ok'
+
+
+def test_delegation_error_is_visible() -> None:
+    """Сбой проверки виден в сводке и не выдаётся за успех."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(
+        seq=0,
+        kind=EventKind.DELEGATION_START,
+        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'scope': 'root'},
+    )
+    view.apply(
+        seq=1,
+        kind=EventKind.DELEGATION_RESULT,
+        payload={
+            'call_id': 'c1',
+            'subagent': 'cv_quality_reviewer',
+            'outcome': 'error',
+            'duration_ms': 900,
+            'error_code': 'internal',
+            'scope': 'root',
+        },
+    )
+
+    assert view.activity[0]['label'] == 'Проверка не завершена'
+    assert view.activity[0]['is_problem'] == '1'
+
+
+def test_retry_is_visible_in_row_and_summary() -> None:
+    """Повтор виден в строке и в сводке, но не превращается в отдельное действие."""
+    # Arrange: запуск с одним инструментом, который выполнился со второй попытки.
+    view = ChatView()
+    view.start_turn('поищи', run_id='run-1')
+
+    # Act: подать старт и результат с номером попытки 2.
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'demo_tool'))
+    view.apply(
+        seq=1,
+        kind=EventKind.TOOL_RESULT,
+        payload=_result('c1', 'demo_tool', duration_ms=800, attempt=2),
+    )
+
+    # Assert: повтор остаётся свойством строки и одной фразой в сводке.
+    assert view.activity[0]['attempts'] == '2'
+    assert '1 повтор' in view.activity_summary
+
+
+def test_summary_omits_retry_tail_without_retries() -> None:
+    """Первая попытка не даёт хвоста «повтор»: иначе сводка врёт о работе агента."""
+    # Arrange: запуск с одним инструментом без повторов.
+    view = ChatView()
+    view.start_turn('поищи', run_id='run-1')
+
+    # Act: подать старт и результат первой попытки.
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'demo_tool'))
+    view.apply(seq=1, kind=EventKind.TOOL_RESULT, payload=_result('c1', 'demo_tool', duration_ms=800))
+
+    # Assert: хвоста нет ни в русской, ни в английской форме.
+    assert 'повтор' not in view.activity_summary
+    assert 'retry' not in view.activity_summary
+
+
+def _delegation_start(call_id: str = 'c1', subagent: str = 'cv_quality_reviewer') -> dict[str, object]:
+    """Payload начала работы субагента."""
+    return {'call_id': call_id, 'subagent': subagent, 'scope': 'root'}
+
+
+def _delegation_delta(call_id: str = 'c1', text: str = '', seq_in_agent: int = 0) -> dict[str, object]:
+    """Payload фрагмента видимого ответа субагента."""
+    return {'call_id': call_id, 'subagent': 'cv_quality_reviewer', 'text': text, 'seq_in_agent': seq_in_agent}
+
+
+def test_delegation_delta_accumulates_content() -> None:
+    """ChatView накапливает контент субагента из delegation.delta."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.DELEGATION_START, payload=_delegation_start())
+    view.apply(
+        seq=1, kind=EventKind.DELEGATION_DELTA, payload=_delegation_delta(text='Проверил опыт. ', seq_in_agent=0)
+    )
+    view.apply(seq=2, kind=EventKind.DELEGATION_DELTA, payload=_delegation_delta(text='Замечаний нет.', seq_in_agent=1))
+
+    cards = view.subagent_cards
+    assert len(cards) == 1
+    assert cards[0].name == 'cv_quality_reviewer'
+    assert cards[0].content == 'Проверил опыт. Замечаний нет.'
+    assert cards[0].status == 'running'
+    # Строка ленты остаётся одна: карточка обновляется, а не плодит записи.
+    assert len(view.activity) == 1
+
+
+def test_delegation_reasoning_accumulates_separately() -> None:
+    """Reasoning накапливается отдельно от контента."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.DELEGATION_START, payload=_delegation_start())
+    view.apply(seq=1, kind=EventKind.DELEGATION_DELTA, payload=_delegation_delta(text='Ответ субагента.'))
+    view.apply(
+        seq=2,
+        kind=EventKind.DELEGATION_REASONING,
+        payload={
+            'call_id': 'c1',
+            'subagent': 'cv_quality_reviewer',
+            'text': 'Сначала смотрю стек. ',
+            'collapsed': True,
+        },
+    )
+    view.apply(
+        seq=3,
+        kind=EventKind.DELEGATION_REASONING,
+        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'text': 'Потом метрики.', 'collapsed': True},
+    )
+
+    card = view.subagent_cards[0]
+    assert card.content == 'Ответ субагента.'
+    assert card.reasoning == 'Сначала смотрю стек. Потом метрики.'
+    assert card.reasoning_collapsed is True
+
+
+def test_delegation_status_updates_card() -> None:
+    """Статус карточки меняется: running → complete."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.DELEGATION_START, payload=_delegation_start())
+    view.apply(seq=1, kind=EventKind.DELEGATION_DELTA, payload=_delegation_delta(text='Отчёт.'))
+    view.apply(
+        seq=2,
+        kind=EventKind.DELEGATION_STATUS,
+        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'status': 'complete'},
+    )
+
+    card = view.subagent_cards[0]
+    assert card.status == 'complete'
+    assert view.activity[0]['status'] == 'ok'
+    assert view.activity[0]['card_status_label'] == 'готово'
+
+
+def test_delegation_waiting_status_is_visible_as_pause() -> None:
+    """Пауза субагента на HITL видна как ожидание решения."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.DELEGATION_START, payload=_delegation_start())
+    view.apply(
+        seq=1,
+        kind=EventKind.DELEGATION_STATUS,
+        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'status': 'waiting'},
+    )
+
+    assert view.subagent_cards[0].status == 'waiting'
+    assert view.activity[0]['status'] == 'wait'
+    assert 'ждёт подтверждения' in view.activity[0]['card_status_label']
+
+
+def test_delegation_delta_before_start_still_creates_card() -> None:
+    """Стрим, пришедший раньше маркера начала, не теряется."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.DELEGATION_DELTA, payload=_delegation_delta(text='Ранний фрагмент.'))
+
+    card = view.subagent_cards[0]
+    assert card.call_id == 'c1'
+    assert card.name == 'cv_quality_reviewer'
+    assert card.content == 'Ранний фрагмент.'
+    assert view.activity[0]['scope'] == 'delegation'
+
+
+def test_delegation_content_is_capped() -> None:
+    """Накопленный текст ограничен: state-переменная уходит в браузер целиком."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.DELEGATION_START, payload=_delegation_start())
+    view.apply(seq=1, kind=EventKind.DELEGATION_DELTA, payload=_delegation_delta(text='a' * 3000))
+    view.apply(seq=2, kind=EventKind.DELEGATION_DELTA, payload=_delegation_delta(text='b' * 3000))
+
+    content = view.subagent_cards[0].content
+    assert len(content) == 4000
+    assert content.endswith('b' * 100)
+
+
+def test_total_duration_counts_sub_second_calls() -> None:
+    """Сумма считается по миллисекундам: два быстрых вызова дают 0,1 с, а не ноль."""
+    view = ChatView()
+    view.start_turn('привет', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1')),
+            (EventKind.TOOL_RESULT, _result('c1', duration_ms=40)),
+            (EventKind.TOOL_START, _start('c2', tool='demo_tool_two')),
+            (EventKind.TOOL_RESULT, _result('c2', tool='demo_tool_two', duration_ms=60)),
+        ],
+    )
+
+    assert '0,1 с' in view.activity_summary
+
+
+def _approval_card(kind: str) -> dict[str, str]:
+    """Карточка HITL минимального состава для проекции."""
+    return {
+        'proposal_id': 'p1',
+        'kind': kind,
+        'tool': 'send_message' if kind == 'mcp_tool' else '',
+        'section': 'mcp_tool' if kind == 'mcp_tool' else 'legacy',
+        'base_version': 'v1',
+        'rationale': 'причина',
+        'before_text': 'a',
+        'after_text': 'b',
+        'origin_subagent': '',
+    }
+
+
+def test_waiting_summary_distinguishes_tool_from_cv_patch() -> None:
+    """Пауза HITL говорит, что подтверждается внешний вызов инструмента."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(
+        seq=0,
+        kind=EventKind.APPROVAL_REQUESTED,
+        payload={'proposal_ids': ['p1']},
+        proposals={'p1': _approval_card('mcp_tool')},
+    )
+    view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
+
+    assert 'внешнего инструмента' in view.activity_summary
+    assert 'внешнего инструмента' in view.notice
+    assert 'правки' not in view.notice
+
+
+def test_waiting_summary_for_unknown_kind_does_not_claim_external_tool() -> None:
+    """Неизвестный вид предложения не выдаётся за внешний вызов."""
+    view = ChatView()
+    view.start_turn('проверь', run_id='run-1')
+    view.apply(
+        seq=0,
+        kind=EventKind.APPROVAL_REQUESTED,
+        payload={'proposal_ids': ['p1']},
+        proposals={'p1': _approval_card('legacy_kind')},
+    )
+    view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
+
+    assert 'внешнего инструмента' not in view.activity_summary
+    assert 'внешнего инструмента' not in view.notice
+    assert 'ждёт' in view.activity_summary

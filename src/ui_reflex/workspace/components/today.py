@@ -1,0 +1,564 @@
+"""Раздел «Сегодня»: карточки решений, активных запусков и последних результатов.
+
+Зоны — карточки с иконкой статуса, заголовком и счётчиком, а не списки под
+заголовком: пустая зона занимает одну строку, поэтому экран не превращается в
+набор пустых рамок. Строка запуска показывает человекочитаемое имя, время и
+статус; полный `run_id` остаётся в атрибуте `title`, а в тексте он сокращён.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import reflex as rx
+
+from src.ui_reflex.chat.composer import composer_card
+from src.ui_reflex.chat.state import ChatState
+from src.ui_reflex.components import timestamp
+from src.ui_reflex.design.badges import status_badge
+from src.ui_reflex.design.buttons import icon_link
+from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
+from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
+from src.ui_reflex.design.links import link_button
+from src.ui_reflex.design.tiles import icon_tile
+from src.ui_reflex.design.tokens import ELEVATION, TOKENS
+from src.ui_reflex.i18n import t
+from src.ui_reflex.workspace.components.helpers import _empty_or_skeleton, _empty_state, _notice
+from src.ui_reflex.workspace.runs_state import RunsState
+from src.ui_reflex.workspace.state import WorkspaceState
+
+#: Цвет иконки зоны по роли состояния: совпадает с тоном её бейджа-счётчика.
+_ZONE_ICON_COLORS: dict[str, str] = {
+    'accent': TOKENS.accent_text,
+    'warning': TOKENS.warning_text,
+    'success': TOKENS.success_text,
+}
+
+
+def _zone_icon(icon: str, tone: str) -> rx.Component:
+    """Иконка зоны в цвете её состояния."""
+    component: rx.Component = rx.icon(
+        icon,
+        size=ICONS.lg,
+        color=_ZONE_ICON_COLORS.get(tone, TOKENS.text_muted),
+        flex_shrink='0',
+    )
+    return component
+
+
+def _zone_card(
+    *,
+    section: str,
+    icon: str,
+    title: Any,
+    count: Any,
+    tone: str,
+    body: rx.Component,
+) -> rx.Component:
+    """Карточка зоны: иконка статуса, заголовок, счётчик и содержимое.
+
+    Счётчик вынесен в бейдж рядом с заголовком и скрыт на нуле: число меняется
+    от данных, подпись зоны — нет, поэтому в тексте заголовка его быть не должно.
+    """
+    component: rx.Component = rx.card(
+        rx.vstack(
+            rx.hstack(
+                _zone_icon(icon, tone),
+                rx.text(title, size='3', weight='bold'),
+                rx.cond(count > 0, status_badge(count, tone, size='1'), rx.fragment()),
+                spacing='2',
+                align='center',
+                width='100%',
+            ),
+            body,
+            spacing='3',
+            width='100%',
+        ),
+        width='100%',
+        border_radius=RADII.card,
+        box_shadow=ELEVATION.card,
+        padding=SPACE.gap_lg,
+        custom_attrs={'data-today': section},
+    )
+    return component
+
+
+def _zone_empty(icon: str, title: Any, hint: Any) -> rx.Component:
+    """Пустая зона одной строкой: иконка и короткое объяснение без рамки."""
+    component: rx.Component = rx.hstack(
+        rx.icon(icon, size=ICONS.md, color=TOKENS.text_subtle, flex_shrink='0'),
+        rx.text(title, size='2', weight='medium'),
+        rx.text(hint, size='2', color=TOKENS.text_muted),
+        spacing='2',
+        align='center',
+        wrap='wrap',
+        width='100%',
+        padding_y=SPACE.gap_sm,
+    )
+    return component
+
+
+def _today_head() -> rx.Component:
+    """Шапка стартового экрана: надзаголовок, слоган, пояснение и обновление.
+
+    `h1` называет раздел для скринридера («Сегодня»), а видимый слоган — две
+    строки макета с акцентом только на второй. Это семантический заголовок
+    страницы, а не рекламный баннер: крупный кегль относится к разделу, а не к
+    обещанию продукта.
+    """
+    component: rx.Component = rx.hstack(
+        rx.vstack(
+            eyebrow(t('today.eyebrow')),
+            page_title(
+                rx.fragment(
+                    rx.el.span(t('today.hero_title')),
+                    rx.el.br(),
+                    rx.el.span(t('today.hero_accent'), color=TOKENS.accent_text),
+                ),
+                aria_label=t('today.title'),
+                size=TYPE.hero,
+            ),
+            page_lead(t('today.lead'), max_width=LAYOUT.form_width),
+            rx.hstack(
+                status_badge(t('today.context_personal'), 'neutral'),
+                spacing='2',
+                wrap='wrap',
+            ),
+            spacing='3',
+            align_items='start',
+            flex='1',
+            min_width='0',
+        ),
+        # Экран загружает данные на входе и после решения, а не по таймеру:
+        # ручное обновление остаётся единственным способом увидеть чужой
+        # прогресс запуска, не уходя со страницы.
+        rx.tooltip(
+            rx.button(
+                rx.icon('refresh-cw', size=ICONS.md),
+                on_click=WorkspaceState.refresh,
+                variant='ghost',
+                size='2',
+                aria_label=t('today.refresh_aria'),
+                custom_attrs={'data-action': 'refresh-today'},
+            ),
+            content=t('today.refresh_hint'),
+            side='bottom',
+        ),
+        width='100%',
+        align='start',
+        spacing='3',
+    )
+    return component
+
+
+def _continue_row(
+    *,
+    icon: str,
+    title: Any,
+    hint: Any,
+    href: Any,
+    key: str,
+) -> rx.Component:
+    """Строка «Продолжить работу»: иконка, суть и переход, без второй карточки."""
+    component: rx.Component = rx.link(
+        rx.hstack(
+            icon_tile(icon),
+            rx.vstack(
+                rx.text(title, font_size=TYPE.body_sm, weight='bold', color=TOKENS.text_primary),
+                rx.text(hint, font_size=TYPE.meta, color=TOKENS.text_muted),
+                spacing='0',
+                align_items='start',
+                flex='1',
+                min_width='0',
+            ),
+            rx.icon('arrow-right', size=ICONS.md, color=TOKENS.text_muted, flex_shrink='0'),
+            spacing='3',
+            align='center',
+            width='100%',
+            padding_y=SPACE.gap_md,
+            border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        ),
+        href=href,
+        underline='none',
+        custom_attrs={'data-continue': key},
+        width='100%',
+    )
+    return component
+
+
+def _pending_row(item: Any) -> rx.Component:
+    """Ожидающее решение: вид предложения и честная подпись, без diff в строке."""
+    component: rx.Component = _continue_row(
+        icon='file-pen-line',
+        title=item['kind_label'],
+        hint=t('today.continue_proposal'),
+        href=f'/review/{item["proposal_id"]}',
+        key='proposal',
+    )
+    return component
+
+
+def _continue_block() -> rx.Component:
+    """«Продолжить работу»: очередь решений и память, а не три пустые карточки.
+
+    Очередь показывается строками; при пустой очереди остаётся одно пустое
+    состояние с явным следующим шагом. Память — постоянная ссылка-строка: она
+    не грузит записи и не показывает выдуманный счётчик.
+    """
+    component: rx.Component = rx.vstack(
+        rx.hstack(
+            rx.text(
+                t('today.continue_heading'),
+                font_size=TYPE.micro,
+                letter_spacing='0.1em',
+                text_transform='uppercase',
+                color=TOKENS.text_muted,
+            ),
+            rx.cond(
+                RunsState.pending_count > 0,
+                status_badge(RunsState.pending_count, 'warning', size='1'),
+                rx.fragment(),
+            ),
+            spacing='2',
+            align='center',
+            width='100%',
+        ),
+        rx.cond(
+            RunsState.has_pending,
+            rx.vstack(rx.foreach(RunsState.pending, _pending_row), spacing='0', width='100%'),
+            _empty_or_skeleton(
+                _empty_state(
+                    t('today.queue_empty_title'),
+                    t('today.queue_empty_hint'),
+                    icon='inbox',
+                    action=link_button(
+                        'today.continue_start',
+                        href='/chat',
+                        variant='soft',
+                        size='sm',
+                    ),
+                )
+            ),
+        ),
+        _continue_row(
+            icon='brain',
+            title=t('today.continue_memory_title'),
+            hint=t('today.continue_memory_hint'),
+            href='/memory',
+            key='memory',
+        ),
+        spacing='2',
+        width='100%',
+        custom_attrs={'data-today': 'queue'},
+    )
+    return component
+
+
+def _zone_runs(active: bool) -> rx.Component:
+    """Строки запусков одной зоны: источник фильтруется по `is_active` на клиенте.
+
+    Список запусков передаётся в дельте один раз; разделение на активные и
+    терминальные считает компонент, поэтому сервер не шлёт вторую копию окна.
+    """
+    component: rx.Component = rx.vstack(
+        rx.foreach(
+            RunsState.runs,
+            lambda item: rx.cond(
+                (item['is_active'] == '1') if active else (item['is_active'] != '1'),
+                _today_run_row(item),
+                rx.fragment(),
+            ),
+        ),
+        spacing='2',
+        width='100%',
+    )
+    return component
+
+
+def _activity_block() -> rx.Component:
+    """Активность одним компактным блоком: идущие запуски и последние результаты.
+
+    Пустые зоны остаются строками внутри своих карточек: экран не показывает
+    три равноправные пустые рамки. Маркеры `data-today='active'/'finished'`
+    сохраняются на зонах — на них опираются unit-тесты и e2e.
+    """
+    component: rx.Component = rx.vstack(
+        rx.text(
+            t('today.activity_heading'),
+            font_size=TYPE.micro,
+            letter_spacing='0.1em',
+            text_transform='uppercase',
+            color=TOKENS.text_muted,
+        ),
+        _zone_card(
+            section='active',
+            icon='activity',
+            title=t('today.active_heading'),
+            count=RunsState.active_runs_count,
+            tone='accent',
+            body=rx.cond(
+                RunsState.has_active_runs,
+                _zone_runs(active=True),
+                _empty_or_skeleton(
+                    _zone_empty('activity', t('today.active_empty_title'), t('today.active_empty_hint'))
+                ),
+            ),
+        ),
+        _zone_card(
+            section='finished',
+            icon='circle-check',
+            title=t('today.finished_heading'),
+            count=RunsState.finished_runs_count,
+            tone='success',
+            body=rx.cond(
+                RunsState.has_finished_runs,
+                _zone_runs(active=False),
+                _empty_or_skeleton(
+                    _zone_empty('circle-check', t('today.finished_empty_title'), t('today.finished_empty_hint'))
+                ),
+            ),
+        ),
+        spacing='3',
+        width='100%',
+    )
+    return component
+
+
+def _open_review_action(item: Any) -> rx.Component:
+    """Переход на отдельную проверку: diff, область изменения и основание рядом."""
+    component: rx.Component = link_button(
+        'today.open_review',
+        href=f'/review/{item["proposal_id"]}',
+        icon='shield_check',
+        variant='soft',
+        size='sm',
+        data_action='open-review',
+        custom_attrs={'data-proposal': item['proposal_id']},
+    )
+    return component
+
+
+def _open_chat_action(item: Any) -> rx.Component:
+    """Переход в разговор иконкой: подпись не занимает строку результата."""
+    component: rx.Component = icon_link(
+        'arrow-up-right',
+        href=f'/chat/{item["conversation_id"]}',
+        label_key='today.open_chat',
+        color=TOKENS.text_secondary,
+        data_action='open-run',
+        custom_attrs={'data-run': item['run_id']},
+    )
+    return component
+
+
+def _queue_card(item: Any) -> rx.Component:
+    """Карточка решения HITL: внешний вызов или обращение, контекст и действия."""
+    is_tool = item['kind'] == 'mcp_tool'
+    is_support = item['kind'] == 'support_issue'
+    component: rx.Component = rx.card(
+        rx.vstack(
+            rx.hstack(
+                rx.cond(
+                    is_tool,
+                    status_badge(t('today.external_tool'), 'warning'),
+                    rx.badge(
+                        t('chat.approval.support_issue'),
+                        rx.text(item['issue_title'], as_='span', margin_left='0.25em'),
+                    ),
+                ),
+                rx.cond(
+                    (item['kind'] == 'support_issue') & (item['issue_repo'] != ''),
+                    rx.badge(item['issue_repo'], variant='soft'),
+                    rx.fragment(),
+                ),
+                rx.cond(
+                    item['origin_subagent'] != '',
+                    rx.badge(
+                        t('today.subagent_badge'),
+                        rx.text(item['origin_subagent'], as_='span', margin_left='0.25em'),
+                        variant='soft',
+                        color_scheme='violet',
+                    ),
+                    rx.fragment(),
+                ),
+                rx.spacer(),
+                timestamp(item['created_at_iso'], locale_var=WorkspaceState.locale, emphasis='subtle'),
+                width='100%',
+                spacing='2',
+                wrap='wrap',
+            ),
+            rx.text(item['rationale'], size='2', color=TOKENS.text_secondary),
+            rx.cond(
+                is_tool,
+                rx.text(t('today.call_args'), size='2', weight='bold'),
+                rx.cond(
+                    is_support,
+                    rx.text(t('chat.approval.issue_body'), size='2', weight='bold'),
+                    rx.fragment(),
+                ),
+            ),
+            rx.box(
+                rx.text(item['after_text'], size='2', white_space='pre-wrap'),
+                padding='0.5em',
+                background=TOKENS.notice_soft_bg,
+                border_radius=RADII.control,
+                width='100%',
+            ),
+            rx.cond(
+                (item['kind'] == 'support_issue') & (item['issue_labels'] != ''),
+                rx.text(f'{t("chat.approval.issue_labels")}: {item["issue_labels"]}', size='1'),
+                rx.fragment(),
+            ),
+            rx.hstack(
+                rx.button(
+                    rx.cond(is_support, t('chat.approval.send_issue'), t('today.approve')),
+                    on_click=WorkspaceState.decide(item['proposal_id'], 'approve'),
+                    disabled=RunsState.deciding,
+                    background=TOKENS.success_solid,
+                    color=TOKENS.on_success,
+                    _hover={'background': TOKENS.success_solid_hover},
+                ),
+                rx.button(
+                    t('today.reject'),
+                    on_click=WorkspaceState.decide(item['proposal_id'], 'reject'),
+                    disabled=RunsState.deciding,
+                    background=TOKENS.danger_bg,
+                    color=TOKENS.danger_text,
+                    _hover={'background': TOKENS.surface_muted_bg},
+                ),
+                rx.spacer(),
+                _open_review_action(item),
+                _open_chat_action(item),
+                width='100%',
+                spacing='2',
+                align='center',
+            ),
+            spacing='3',
+            width='100%',
+        ),
+        width='100%',
+        border_radius=RADII.card,
+        box_shadow=ELEVATION.card,
+        padding=SPACE.gap_md,
+        custom_attrs={'data-proposal': item['proposal_id']},
+    )
+    return component
+
+
+def _run_title(item: Any) -> Any:
+    """Имя строки: пользовательский заголовок разговора, иначе агент."""
+    return rx.cond(item['conversation_title'] != '', item['conversation_title'], item['agent_id'])
+
+
+def _open_decision_action(item: Any) -> rx.Component:
+    """Переход к решению HITL в разговоре, где запуск ждёт подтверждения.
+
+    `open_run` открывает разговор внутри оболочки: черновик чата и позиция
+    ленты не теряются, в отличие от перехода по ссылке с перезагрузкой.
+    """
+    component: rx.Component = rx.cond(
+        item['is_hitl'] == '1',
+        rx.tooltip(
+            rx.button(
+                rx.icon('hand', size=ICONS.md),
+                on_click=WorkspaceState.open_run(item['conversation_id']),
+                variant='soft',
+                size='1',
+                min_height=SIZES.touch_compact,
+                aria_label=t('today.open_hitl'),
+                custom_attrs={'data-action': 'open-hitl'},
+            ),
+            content=t('today.open_hitl'),
+            side='bottom',
+        ),
+        rx.fragment(),
+    )
+    return component
+
+
+def _today_run_row(item: Any) -> rx.Component:
+    """Строка запуска: имя, короткий id, статус, время и действия на месте."""
+    moment_iso = rx.cond(item['finished_at_iso'] != '', item['finished_at_iso'], item['created_at_iso'])
+    component: rx.Component = rx.hstack(
+        rx.vstack(
+            rx.hstack(
+                rx.text(_run_title(item), size='2', weight='medium', truncate=True, min_width='0'),
+                status_badge(item['status_label'], item['status_tone'], size='1'),
+                spacing='2',
+                align='center',
+                wrap='wrap',
+                min_width='0',
+            ),
+            rx.hstack(
+                rx.text(t('today.run_short'), font_size=TYPE.micro, color=TOKENS.text_subtle),
+                # Полный идентификатор остаётся в подсказке: ссылка на запуск не теряется.
+                rx.text(
+                    item['run_id_short'],
+                    font_size=TYPE.micro,
+                    color=TOKENS.text_subtle,
+                    custom_attrs={'title': item['run_id']},
+                ),
+                spacing='1',
+                align='center',
+            ),
+            # Причина сбоя обязана быть видна: статус без причины бесполезен.
+            rx.cond(
+                item['detail'] != '',
+                rx.text(item['detail'], size='1', color=TOKENS.danger_text, truncate=True),
+                rx.fragment(),
+            ),
+            align_items='start',
+            spacing='0',
+            flex='1',
+            min_width='0',
+        ),
+        timestamp(moment_iso, locale_var=WorkspaceState.locale, emphasis='subtle'),
+        _open_decision_action(item),
+        _open_chat_action(item),
+        width='100%',
+        spacing='2',
+        align='center',
+        # Строка списка внутри карточки: только разделитель снизу, без второй
+        # рамки — иначе карточка читается как набор вложенных плашек.
+        padding_y=SPACE.gap_md,
+        border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+    )
+    return component
+
+
+def _today_content() -> rx.Component:
+    """Стартовый экран: слоган, композер и незавершённая работа.
+
+    Порядок отвечает на вопрос «что делать дальше»: сначала поле ввода, затем
+    очередь и активность. Экран не показывает равноправные пустые карточки:
+    пустая очередь — одно состояние с действием, пустые зоны активности —
+    строки.
+    """
+    component: rx.Component = rx.vstack(
+        _today_head(),
+        _notice(),
+        rx.vstack(
+            composer_card(dock=False),
+            # Подсказка честная: она объясняет границу действия и исчезает,
+            # как только пользователь начал вводить свой запрос.
+            rx.cond(
+                ChatState.draft == '',
+                rx.text(
+                    t('today.composer_hint'),
+                    font_size=TYPE.micro,
+                    line_height=TYPE.line_height,
+                    color=TOKENS.text_muted,
+                    text_align='center',
+                    width='100%',
+                ),
+                rx.fragment(),
+            ),
+            spacing='2',
+            width='100%',
+        ),
+        _continue_block(),
+        _activity_block(),
+        spacing='6',
+        width='100%',
+    )
+    return component

@@ -1,0 +1,138 @@
+[project]
+name = "sisyphus-platform"
+version = "0.1.0"
+description = "Agentic workspace на Reflex + DeepAgents: durable runs, HITL-подтверждения, память, цели и MCP"
+readme = "README.md"
+requires-python = ">=3.12"
+# Проприетарная лицензия. Classifier `Private :: Do Not Upload` запрещает
+# случайную публикацию пакета на PyPI; SPDX-идентификатор — из PEP 639.
+license = "LicenseRef-Proprietary"
+license-files = ["LICENSE"]
+classifiers = [
+    "License :: Other/Proprietary License",
+    "Private :: Do Not Upload",
+]
+dependencies = [
+    "arize-phoenix-otel>=0.17.3",
+    # Шифрование секретов в env-файлах (`src/infrastructure/config/secrets.py`).
+    "cryptography>=50.0.2",
+    "deepagents>=0.7.42",
+    # Linux prod-запуск Reflex (`REFLEX_USE_GRANIAN=false`) использует gunicorn
+    # как launcher для uvicorn-воркеров. На Windows он не нужен и не работает.
+    "gunicorn>=23.0.0; sys_platform == 'linux'",
+    "httpx>=0.29.0",
+    "httpx-retries>=0.6.0",
+    "httpx2>=2.16.2",
+    "langchain>=1.5.2",
+    "langchain-core>=1.8.5",
+    "langchain-deepseek>=1.2.1",
+    "langchain-mistralai>=1.2.0",
+    "langchain-ollama>=1.2.0",
+    "langchain-openai>=1.8.5",
+    "langgraph-checkpoint-postgres>=3.2.1",
+    "mcp>=2.0,<3",
+    "openinference-instrumentation>=0.1.83",
+    "openinference-instrumentation-langchain>=0.1.90",
+    "opentelemetry-instrumentation>=0.66b2",
+    "psycopg[binary]>=3.3.9",
+    "pydantic>=2.14.4",
+    "pydantic-core>=2.50.5",
+    "pydantic-settings>=2.16.3",
+    "playwright>=1.65.2",
+    "reflex==0.11.0",
+    "uvicorn>=0.55.0",
+    "ddgs>=9.16.1",
+    "langchain-anthropic>=1.7.13",
+    "boto3>=1.44.13",
+    # Голосовой ввод: локальный STT на CPU (faster-whisper/ctranslate2, int8),
+    # без внешних сервисов и без ffmpeg — звук декодирует PyAV.
+    "faster-whisper>=1.2.1",
+    # PyAV 19.0.0 убрал `metadata_errors` из `av.open`, который faster-whisper 1.2.1
+    # передаёт при декодировании (17.x/18.x аргумент сохраняют); на 19 запись
+    # падает с TypeError, поэтому верхняя граница — `<19`.
+    "av>=16,<19",
+]
+
+[dependency-groups]
+dev = [
+    "asyncpg>=0.32.0",
+    "cosmic-ray>=8.9.0",
+    "mypy>=2.4.1",
+    "pip-audit>=2.10.1",
+    "pyyaml>=6.0.4",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "pytest-playwright>=0.10.0",
+    "pytest-timeout>=2.4.0",
+    "ruff>=0.17.6",
+    # Type-checker, не заменяет mypy: baseline и отдельный CI-job.
+    "ty==1.2.0",
+    "websockets>=17.4",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# `thread` — единственный метод на Windows (signal недоступен). `timeout_func_only`
+# не учитывает setup: холодный E2E-старт `reflex run` идёт дольше 300 с, а
+# зависший тест всё равно надо обрывать.
+timeout = 300
+timeout_method = "thread"
+timeout_func_only = true
+markers = [
+    "integration: требует PostgreSQL; parity-контур портов и DB-интеграция",
+    "e2e: приёмочные браузерные E2E-тесты Reflex UI на базе Playwright",
+    "visual: визуальный регресс (скриншот против baseline); входит в make test-ui",
+    "live: ручная/CI-проверка живых провайдеров; пропускается без SISYPHUS_LIVE_PROVIDERS=1",
+    "browser: требует Chromium; входит в make test-ui, не в unit-гейт",
+]
+
+[tool.coverage.run]
+source = ["src"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 75
+skip_covered = true
+show_missing = true
+precision = 1
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "tests", "devtools/audit"]
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_return_any = true
+warn_redundant_casts = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+disallow_any_generics = true
+strict_equality = true
+
+[tool.ty]
+# Baseline фиксирует текущие 3.12-diagnostics core-среза; проверяется отдельным
+# non-blocking job, пока долг не сведён. Не заменяет mypy.
+baseline = "ty-baseline.json"
+
+[tool.ty.environment]
+python-version = "3.12"
+
+# Верхние границы мажоров, которые иначе приезжают молча при `uv lock --upgrade`:
+# без них резолвер берёт новый major, снимая кап у родителя, а API пакета
+# меняется несовместимо.
+[tool.uv]
+constraint-dependencies = [
+    # reflex 0.11 разрешает redis-py 8; своего Redis-пути у нас нет, но
+    # верхняя граница фиксирует мажор, чтобы `uv lock --upgrade` не принёс 9.
+    "redis<9",
+    # av 19 убрал `metadata_errors` из `av.open`, а faster-whisper 1.2.1 всё ещё
+    # передаёт его при декодировании записи (`faster_whisper/audio.py`).
+    "av<19",
+    # CVE-2026-126360 (ReDoS в TraceContextTextMapPropagator.extract).
+    "opentelemetry-api>=1.45.2",
+]
+

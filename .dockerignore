@@ -1,0 +1,53 @@
+# Контекст сборки: только то, что реально попадает в образ.
+# Docker сопоставляет шаблоны с полным путём, поэтому вложенные каталоги
+# исключаются через `**` — иначе кэши из src/**/__pycache__ уезжают в контекст.
+
+# --- служебное и локальное ---
+.git
+.github
+.gitignore
+.editorconfig
+.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+.coverage
+logs
+logs/**
+.web
+.bun
+node_modules
+.states
+uploaded_files
+spikes
+.opencode
+.project_docs
+.skills
+
+# --- документация и процессы: в образ не идут ---
+**/AGENTS.md
+docs
+!docs/user
+!docs/user/**
+tests
+devtools
+
+# --- инфраструктура репозитория ---
+Makefile
+compose*.yml
+docker-compose.yml
+Dockerfile
+.dockerignore
+ruff.toml
+opencode.jsonc
+scripts/README.md
+
+# --- секреты ---
+# Dotenv стенда живёт в `environment/`: в контекст сборки попадают только
+# шаблоны, реальные `.env.local`/`.env.prod` остаются на хосте.
+.env
+.env.*
+environment/.env*
+!environment/.env*.sample

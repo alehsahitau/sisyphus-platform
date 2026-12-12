@@ -1,0 +1,813 @@
+"""Локальный стек одной командой: Postgres → Phoenix → worker → UI.
+
+Зачем отдельный скрипт, а не набор целей: `make` в этом окружении работает через
+`cmd.exe` и не умеет держать несколько долгоживущих процессов с корректной
+остановкой. Здесь порядок запуска, проверки готовности и завершение дерева
+процессов описаны в Python и покрыты юнит-тестами.
+
+Границы:
+    * стек локальный (`localhost`), не production-оркестрация;
+    * Phoenix — отдельный контейнер со своим хранилищем (SQLite в volume либо
+      отдельная БД); общая с приложением БД запрещена и проверяется;
+    * worker и UI запускаются дочерними процессами и пишут логи в `logs/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn
+from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+
+__all__ = [
+    'HEALTH_URL',
+    'UI_URL',
+    'StackAlreadyRunningError',
+    'Step',
+    'assert_separate_phoenix_db',
+    'build_plan',
+    'database_identity',
+    'db_setup_command',
+    'memory_worker_command',
+    'ui_command',
+    'worker_already_running',
+    'worker_command',
+]
+
+ROOT = Path(__file__).resolve().parents[2]
+if not (ROOT / 'pyproject.toml').is_file():
+    raise SystemExit(f'не найден корень репозитория: {ROOT}')
+LOGS_DIR = ROOT / 'logs'
+
+#: Хост из того же источника, что читает `rxconfig`: на LAN-стенде сервер
+#: слушает `0.0.0.0`, но probe идёт на loopback — снаружи проверять нечего.
+_BIND_HOST = os.getenv('SISYPHUS_BACKEND_HOST', '127.0.0.1').strip() or '127.0.0.1'
+_PROBE_HOST = '127.0.0.1' if _BIND_HOST in {'0.0.0.0', '::'} else _BIND_HOST  # noqa: S104 - сравнение, не bind
+
+#: UI в прод-сборке Reflex слушает единственный порт.
+UI_URL = f'http://{_PROBE_HOST}:8913/'
+
+#: Health-check коллектора Phoenix.
+HEALTH_URL = 'http://127.0.0.1:6006/healthz'
+
+#: Endpoint dev-хранилища S3. Процессы работают на хосте, поэтому идут в
+#: loopback-порт compose-сервиса `s3`.
+DEFAULT_S3_ENDPOINT = 'http://127.0.0.1:8333'
+
+#: Dev-креды стенда: совпадают с compose-дефолтами SeaweedFS.
+DEFAULT_S3_ACCESS_KEY = 'sisyphus'
+DEFAULT_S3_SECRET_KEY = 'sisyphus_storage_pass'  # noqa: S105 - dev-дефолт стенда
+
+#: Строка, которую worker печатает после готовности контейнера.
+WORKER_READY_LINE = 'durable worker'
+
+#: Строка готовности memory-worker'а.
+MEMORY_WORKER_READY_LINE = 'memory worker'
+
+#: Сколько ждать готовности БД/Phoenix/UI.
+DEFAULT_READY_TIMEOUT = 180.0
+
+#: Границы успешного HTTP-ответа.
+_HTTP_OK_MIN = 200
+_HTTP_OK_MAX = 300
+
+#: Префиксы Postgres-DSN, которые считаются сетевой БД.
+_POSTGRES_PREFIXES = ('postgres://', 'postgresql://', 'postgresql+asyncpg://', 'postgresql+psycopg://')
+
+#: WSL-дистрибутив для POSIX-шагов на Windows-хосте: default-дистрибутивом часто
+#: оказывается `docker-desktop`, где нет ни `sh`, ни утилит Ubuntu.
+_WSL_DISTRO_ENV = 'SISYPHUS_WSL_DISTRO'
+_DEFAULT_WSL_DISTRO = 'Ubuntu'
+
+#: Маркеры падения сборки фронтенда в логе UI. `reflex run --env prod` собирает
+#: фронтенд при каждом старте, поэтому сбой prerender выглядит как падение UI.
+_BUILD_FAILURE_MARKERS = ('Creating Production Build failed', 'Prerender: Request failed')
+
+#: Признаки живого инстанса на той же БД: группа совпадает, когда в логе есть все
+#: её подстроки. Одного `advisory lock` мало — успешный захват пишет ту же фразу.
+_ALREADY_RUNNING_SIGNATURES: tuple[tuple[str, ...], ...] = (
+    ('advisory lock', 'занят'),
+    ('уже запущен другой',),
+)
+
+_UI_URL_PARTS = urlsplit(UI_URL)
+_UI_HOST = _UI_URL_PARTS.hostname or '127.0.0.1'
+_UI_PORT = _UI_URL_PARTS.port or 80
+
+
+@dataclass(frozen=True, slots=True)
+class Step:
+    """Один шаг подготовки (короткоживущая команда)."""
+
+    name: str
+    command: tuple[str, ...]
+
+
+def database_identity(dsn: str) -> tuple[str, str, str] | None:
+    """Нормализовать Postgres-DSN до `(host, port, db)`.
+
+    Креды, драйвер и параметры отбрасываются: для проверки изоляции важно, куда
+    именно идёт запись, а не под каким пользователем.
+
+    Args:
+        dsn: Строка подключения (`postgresql://...`, `postgresql+psycopg://...`).
+
+    Returns:
+        Кортеж идентичности либо `None`, если это не сетевая Postgres-DSN.
+    """
+    value = dsn.strip()
+    if not value.startswith(_POSTGRES_PREFIXES):
+        return None
+    normalized = (
+        value.replace('postgresql+asyncpg://', 'postgresql://')
+        .replace('postgresql+psycopg://', 'postgresql://')
+        .replace('postgres://', 'postgresql://', 1)
+    )
+    parts = urlsplit(normalized)
+    if not parts.hostname:
+        return None
+    return (parts.hostname.lower(), str(parts.port or 5432), (parts.path or '/').lstrip('/'))
+
+
+def assert_separate_phoenix_db(env: Mapping[str, str]) -> None:
+    """Проверить, что Phoenix не пишет в БД приложения.
+
+    SQLite/файловое хранилище изолировано по определению. Если оператор задал
+    Postgres для Phoenix, он обязан быть другим: смешивать наблюдаемость с
+    продуктовыми данными нельзя даже локально.
+
+    Args:
+        env: Окружение, из которого берутся `PHOENIX_SQL_DATABASE_URL` и `DATABASE_URL`.
+
+    Raises:
+        ValueError: Phoenix указывает на ту же БД, что приложение.
+    """
+    phoenix = env.get('PHOENIX_SQL_DATABASE_URL', '').strip()
+    app = env.get('DATABASE_URL', '').strip()
+    phoenix_id = database_identity(phoenix)
+    if phoenix_id is None:
+        return
+    if phoenix_id == database_identity(app):
+        msg = (
+            'PHOENIX_SQL_DATABASE_URL указывает на ту же БД, что DATABASE_URL '
+            f'({phoenix_id[0]}:{phoenix_id[1]}/{phoenix_id[2]}). '
+            'Phoenix должен иметь отдельную БД или SQLite в собственном volume.'
+        )
+        raise ValueError(msg)
+
+
+def _flag(env: Mapping[str, str], name: str, *, default: bool) -> bool:
+    """Разобрать булев флаг окружения."""
+    raw = env.get(name, '').strip().lower()
+    if not raw:
+        return default
+    return raw not in {'0', 'false', 'no', 'off'}
+
+
+def db_setup_command(
+    compose: Sequence[str],
+    *,
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+    root: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Собрать команду применения схемы БД для текущей платформы.
+
+    `scripts/db/db_manager.sh` — POSIX-скрипт, поэтому на Windows без `sh` в PATH
+    шаг выполняется в WSL. Compose внутри WSL задаётся от хоста: интеграция
+    Docker Desktop с дистрибутивом может быть выключена, а `docker.exe` из
+    Windows доступен через interop.
+
+    Args:
+        compose: Команда compose хоста (`docker.exe compose` на Windows).
+        platform: Платформа хоста; по умолчанию `sys.platform`.
+        which: Поиск исполняемых файлов; по умолчанию `shutil.which`.
+        root: Корень репозитория; по умолчанию корень этого скрипта.
+        environ: Окружение процесса; по умолчанию `os.environ`.
+
+    Returns:
+        Готовая команда шага `db-setup`.
+
+    Raises:
+        RuntimeError: На Windows нет ни `sh`, ни `wsl.exe`.
+    """
+    platform = platform or sys.platform
+    which = which or shutil.which
+    root = root or ROOT
+    environ = environ if environ is not None else os.environ
+
+    if platform != 'win32' or which('sh') is not None:
+        return ('sh', 'scripts/db/db_manager.sh', 'setup')
+
+    wsl = which('wsl.exe') or which('wsl')
+    if wsl is None:
+        raise RuntimeError(
+            'Для db-setup на Windows нужен POSIX sh или WSL: ни sh, ни wsl.exe не найдены в PATH. '
+            f'Установите WSL-дистрибутив и задайте {_WSL_DISTRO_ENV}.'
+        )
+    distro = (environ.get(_WSL_DISTRO_ENV) or '').strip() or _DEFAULT_WSL_DISTRO
+    # COMPOSE идёт через `env`, а не через `export` в теле `sh -c`: значение с
+    # пробелами не проходит лишний слой кавычек WSL-интеропа, и docker.exe
+    # получает путь к env-файлу без мусорных символов.
+    return (
+        wsl,
+        '-d',
+        distro,
+        '--cd',
+        str(root),
+        '-e',
+        'env',
+        f'COMPOSE={" ".join(compose)}',
+        'sh',
+        '-c',
+        'exec sh scripts/db/db_manager.sh setup',
+    )
+
+
+def build_plan(
+    *,
+    with_phoenix: bool,
+    skip_setup: bool,
+    compose: Sequence[str],
+    with_s3: bool = True,
+) -> list[Step]:
+    """Собрать порядок подготовки стека.
+
+    Args:
+        with_phoenix: Поднимать ли коллектор трейсов.
+        skip_setup: Пропустить миграции/сидинг (когда схема уже готова).
+        compose: Команда compose (`docker compose` или `docker.exe compose`).
+        with_s3: Поднимать ли S3-хранилище исходных байтов объектов.
+
+    Returns:
+        Шаги в порядке выполнения.
+    """
+    base = tuple(compose)
+    steps = [Step('db', (*base, 'up', '-d', '--wait', 'db'))]
+    if with_phoenix:
+        steps.append(Step('phoenix', (*base, '--profile', 'observability', 'up', '-d', '--wait', 'phoenix')))
+    if with_s3:
+        steps.append(Step('s3', (*base, '--profile', 'storage', 'up', '-d', '--wait', 's3')))
+    if not skip_setup:
+        steps.append(Step('db-setup', db_setup_command(base)))
+    return steps
+
+
+def worker_command() -> tuple[str, ...]:
+    """Команда запуска durable worker'а."""
+    return ('uv', 'run', 'python', '-m', 'src.bootstrap.entrypoints.worker')
+
+
+def memory_worker_command() -> tuple[str, ...]:
+    """Команда запуска отдельного memory-worker'а."""
+    return ('uv', 'run', 'python', '-m', 'src.bootstrap.entrypoints.memory_worker')
+
+
+def ui_command() -> tuple[str, ...]:
+    """Команда запуска Reflex UI (прод-сборка, порт 8913)."""
+    return ('uv', 'run', 'python', '-m', 'src.ui_reflex.run')
+
+
+def _http_ready(url: str, *, timeout: float = 2.0) -> bool:
+    """Проверить HTTP-готовность без исключений."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310 - локальный http-URL
+            status = int(response.status)
+            return _HTTP_OK_MIN <= status < _HTTP_OK_MAX
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def _port_busy(host: str, port: int, *, timeout: float = 0.5) -> bool:
+    """Проверить, принимает ли кто-то соединения на порту."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _assert_ui_port_free() -> None:
+    """Не начинать сборку, если порт занят прежним UI.
+
+    `reflex run --env prod` сначала собирает фронтенд и только потом падает на
+    bind: без проверки оператор ждёт полную сборку и видит непонятную ошибку.
+    """
+    if _port_busy(_UI_HOST, _UI_PORT):
+        raise RuntimeError(f'порт {_UI_PORT} занят: остановите прежний UI или освободите порт')
+
+
+def _ui_build_failed(log_path: Path) -> bool:
+    """Отличить падение сборки фронтенда от других причин завершения UI."""
+    try:
+        text = log_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    return any(marker in text for marker in _BUILD_FAILURE_MARKERS)
+
+
+def worker_already_running(log_path: Path) -> bool:
+    """Определить, что worker завершился из-за занятого advisory lock.
+
+    Второй run-worker на одной БД завершается штатным кодом: lock-слой пишет
+    «advisory lock … занят другим процессом», entrypoint — «уже запущен другой
+    worker». Пунктуация сообщений не контракт, поэтому подстроки ищутся в нижнем
+    регистре. Успешный захват lock (`захвачен`) признаком не является.
+
+    Args:
+        log_path: Лог дочернего процесса.
+
+    Returns:
+        `True`, если в логе есть сообщение о занятом lock или о запущенном дубле.
+    """
+    try:
+        text = log_path.read_text(encoding='utf-8', errors='replace').lower()
+    except OSError:
+        return False
+    return any(all(part in text for part in group) for group in _ALREADY_RUNNING_SIGNATURES)
+
+
+class StackAlreadyRunningError(RuntimeError):
+    """Стек уже поднят другим процессом: свой worker не взял advisory lock.
+
+    Отдельный тип отделяет работающий стек от сбоя запуска: в этом случае чужие
+    процессы не останавливаются, а код выхода — успех, если UI отвечает.
+    """
+
+    def __init__(self, *, ui_url: str, ui_ready: bool, worker_pid: int | None, log_path: Path) -> None:
+        """Собрать сообщение по факту занятого lock и доступности UI.
+
+        Args:
+            ui_url: Адрес UI, который обслуживает уже запущенный стек.
+            ui_ready: Отвечает ли UI по HTTP в момент проверки.
+            worker_pid: PID собственной попытки, отказавшейся стартовать.
+            log_path: Лог попытки — доказательство причины отказа.
+        """
+        self.ui_url = ui_url
+        self.ui_ready = ui_ready
+        self.worker_pid = worker_pid
+        self.log_path = log_path
+        refused = f'свой worker (PID {worker_pid}) отказался стартовать: advisory lock занят'
+        if ui_ready:
+            message = f'стек уже запущен другим процессом: UI {ui_url} отвечает; {refused}; лог: {log_path}'
+        else:
+            message = f'на эту БД уже работает другой worker, но UI {ui_url} не отвечает: {refused}; лог: {log_path}'
+        super().__init__(message)
+
+
+def _child_env(*, with_s3: bool = True) -> dict[str, str]:
+    """Окружение дочерних процессов с UTF-8: иначе кириллица в логах ломается.
+
+    Когда stdout — пайп, Python на Windows берёт locale-кодировку (cp1251), а
+    лог читается как UTF-8, поэтому сообщения превращаются в нечитаемые символы.
+
+    При `with_s3` процессы переключаются на S3-хранилище исходных байтов;
+    endpoint по умолчанию — loopback-порт compose-сервиса `s3`.
+    """
+    env = {
+        **os.environ,
+        'SISYPHUS_RUN_EXECUTION_MODE': 'worker',
+        'PYTHONUNBUFFERED': '1',
+        'PYTHONIOENCODING': 'utf-8',
+        'PYTHONUTF8': '1',
+    }
+    if with_s3:
+        env['STORAGE_BACKEND'] = 's3'
+        env.setdefault('STORAGE_S3__ENDPOINT_URL', DEFAULT_S3_ENDPOINT)
+        # Compose читает SISYPHUS_S3_* для SeaweedFS, приложение — STORAGE_S3__*.
+        # Переносим общие dev-креды, не перекрывая явную настройку приложения.
+        for public, app in (
+            ('SISYPHUS_S3_ACCESS_KEY', 'STORAGE_S3__ACCESS_KEY'),
+            ('SISYPHUS_S3_SECRET_KEY', 'STORAGE_S3__SECRET_KEY'),
+        ):
+            if env.get(public) and not env.get(app):
+                env[app] = env[public]
+        env.setdefault('STORAGE_S3__ACCESS_KEY', DEFAULT_S3_ACCESS_KEY)
+        env.setdefault('STORAGE_S3__SECRET_KEY', DEFAULT_S3_SECRET_KEY)
+    return env
+
+
+def _wait_for(
+    probe: Callable[[], bool],
+    *,
+    timeout: float,
+    interval: float = 1.0,
+    what: str,
+    process: object | None = None,
+    log_path: Path | None = None,
+) -> None:
+    """Дождаться условия, не дожидаясь таймаута при падении процесса.
+
+    Args:
+        probe: Проверка готовности.
+        timeout: Предел ожидания в секундах.
+        interval: Пауза между проверками.
+        what: Имя ожидаемого компонента для сообщения.
+        process: Дочерний процесс (`poll()`), падение которого обрывает ожидание.
+        log_path: Лог процесса для сообщения об ошибке.
+
+    Raises:
+        RuntimeError: Процесс завершился или готовность не наступила за `timeout`.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process is not None and getattr(process, 'poll', lambda: None)() is not None:
+            raise RuntimeError(f'Процесс «{what}» завершился при старте; см. {log_path}')
+        if probe():
+            return
+        time.sleep(interval)
+    suffix = f'; см. {log_path}' if log_path is not None else ''
+    raise RuntimeError(f'Не дождались готовности: {what} (timeout {timeout:.0f}s){suffix}')
+
+
+def _attempt_log_path(name: str) -> Path:
+    """Уникальный путь лога попытки: повтор в ту же секунду не делит файл.
+
+    Метка содержит время и PID оркестратора, счётчик разводит UI и его повтор
+    внутри одного запуска.
+    """
+    stamp = f'{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}'
+    candidate = LOGS_DIR / f'{name}.{stamp}.log'
+    counter = 2
+    while candidate.exists():
+        candidate = LOGS_DIR / f'{name}.{stamp}-{counter}.log'
+        counter += 1
+    return candidate
+
+
+class _Background:
+    """Дочерний долгоживущий процесс с логом и поиском строки готовности.
+
+    Вывод попытки пишется в собственный файл `logs/<name>.<метка>-<pid>.log`, а
+    `logs/<name>.log` — общий хвост всех попыток: он только дописывается, поэтому
+    повторный запуск не стирает лог живого процесса. Логика (готовность,
+    классификация отказа, сбой сборки) читает файл попытки и не видит чужих
+    строк.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        ready_line: str = WORKER_READY_LINE,
+        with_s3: bool = True,
+    ) -> None:
+        """Запустить процесс и начать писать его вывод в лог попытки и общий хвост."""
+        LOGS_DIR.mkdir(exist_ok=True)
+        self.name = name
+        self._ready_line = ready_line
+        self._log_path = _attempt_log_path(name)
+        self._tail_path = LOGS_DIR / f'{name}.log'
+        # `a` вместо `w`: файл попытки уникален, но обрезать чужой лог нельзя
+        # даже при совпадении метки.
+        self._log = self._log_path.open('a', encoding='utf-8')
+        self._tail = self._tail_path.open('a', encoding='utf-8')
+        self.ready = threading.Event()
+        env = _child_env(with_s3=with_s3)
+        self.process = subprocess.Popen(  # noqa: S603 - команды фиксированы скриптом
+            list(command),
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) if os.name == 'nt' else 0,
+            start_new_session=os.name != 'nt',
+        )
+        started = time.strftime('%Y-%m-%d %H:%M:%S')
+        self._tail.write(f'=== запуск {started} (PID {self.process.pid}): {" ".join(command)} ===\n')
+        self._tail.flush()
+        self._pump_thread = threading.Thread(target=self._pump, daemon=True)
+        self._pump_thread.start()
+
+    @property
+    def log_path(self) -> Path:
+        """Путь к логу этой попытки."""
+        return self._log_path
+
+    @property
+    def tail_path(self) -> Path:
+        """Путь к общему хвосту попыток этого процесса."""
+        return self._tail_path
+
+    def finish_log(self, *, timeout: float = 5.0) -> None:
+        """Дождаться, пока поток чтения допишет лог завершившегося процесса.
+
+        Классификатор причины отказа читает файл: без ожидания последние строки
+        остаются в пайпе, и живой стек принимается за сбой запуска.
+        """
+        self._pump_thread.join(timeout)
+
+    def _pump(self) -> None:
+        """Читать вывод процесса, дублировать в логи и ловить маркер готовности."""
+        stream = self.process.stdout
+        if stream is None:
+            return
+        for line in stream:
+            for handle in (self._log, self._tail):
+                handle.write(line)
+                handle.flush()
+            if self._ready_line in line:
+                self.ready.set()
+
+    def stop(self) -> None:
+        """Остановить процесс вместе с дочерними."""
+        if self.process.poll() is None:
+            if os.name == 'nt':
+                subprocess.run(  # noqa: S603 - pid собственного процесса
+                    ['taskkill', '/F', '/T', '/PID', str(self.process.pid)],  # noqa: S607 - системная утилита
+                    capture_output=True,
+                    check=False,
+                )
+            else:
+                self.process.terminate()
+        try:
+            self.process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        self._log.close()
+        self._tail.close()
+
+
+def _compose_command(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Вернуть команду compose с учётом платформы (Windows: `docker.exe`).
+
+    `--env-file` нужен для интерполяции `${POSTGRES_PASSWORD}` и `${PHOENIX_*}`:
+    compose читает `<проект>/.env` автоматически, а файл стенда живёт в
+    `environment/.env.local`. Без файла (первый запуск до `make env`) остаются
+    compose-дефолты, а не ошибка отсутствующего `--env-file`.
+    """
+    raw = env.get('COMPOSE', '').strip()
+    if raw:
+        return tuple(raw.split())
+    if os.name == 'nt' and shutil.which('docker.exe'):
+        return ('docker.exe', 'compose', *_env_file_args())
+    return ('docker', 'compose', *_env_file_args())
+
+
+def _env_file_args() -> tuple[str, ...]:
+    """Вернуть `--env-file environment/.env.local`, если файл существует."""
+    env_file = ROOT / 'environment' / '.env.local'
+    # Путь в прямых слешах: shlex.join иначе берёт его в кавычки, а compose
+    # получает env-файл с литеральными `'` и падает на CreateFile.
+    return ('--env-file', env_file.as_posix()) if env_file.is_file() else ()
+
+
+def _run_step(step: Step) -> None:
+    """Выполнить короткоживущий шаг и упасть с его кодом при ошибке."""
+    print(f'==> {step.name}: {" ".join(step.command)}', flush=True)
+    completed = subprocess.run(step.command, cwd=ROOT, check=False)  # noqa: S603 - команды фиксированы скриптом
+    if completed.returncode != 0:
+        raise SystemExit(f'Шаг «{step.name}» завершился с кодом {completed.returncode}')
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    """Разобрать аргументы CLI."""
+    parser = argparse.ArgumentParser(description='Поднять локальный стек Sisyphus одной командой.')
+    parser.add_argument('--no-phoenix', action='store_true', help='не поднимать коллектор трейсов')
+    parser.add_argument('--no-s3', action='store_true', help='не поднимать S3 и работать с backend=postgres')
+    parser.add_argument('--skip-setup', action='store_true', help='не применять миграции и сидинг')
+    parser.add_argument('--no-worker', action='store_true', help='поднять только UI (без worker)')
+    parser.add_argument('--dry-run', action='store_true', help='показать план и выйти')
+    parser.add_argument('--check', action='store_true', help='проверить изоляцию БД Phoenix и выйти')
+    parser.add_argument('--timeout', type=float, default=DEFAULT_READY_TIMEOUT, help='таймаут готовности, сек')
+    return parser.parse_args(argv)
+
+
+def _wait_ui(ui: _Background, *, timeout: float) -> None:
+    """Ждать HTTP-готовности UI, обрывая ожидание при падении процесса."""
+    _wait_for(
+        lambda: _http_ready(UI_URL),
+        timeout=timeout,
+        what=f'UI {UI_URL}',
+        process=ui.process,
+        log_path=ui.log_path,
+    )
+
+
+def _launch_ui(*, timeout: float, background: list[_Background], with_s3: bool) -> None:
+    """Запустить UI, повторив один раз падение сборки фронтенда.
+
+    `reflex run --env prod` собирает фронтенд при каждом старте. Prerender на
+    Windows иногда рвёт соединение с собственным preview-сервером (`ECONNRESET`),
+    и тогда падает весь стек, хотя повторная сборка проходит. Повторяем только
+    этот класс сбоя, а лог первой попытки сохраняем отдельно, чтобы причина не
+    потерялась.
+    """
+    _assert_ui_port_free()
+    ui = _Background('ui', ui_command(), with_s3=with_s3)
+    background.append(ui)
+    try:
+        _wait_ui(ui, timeout=timeout)
+    except RuntimeError:
+        if ui.process.poll() is None:
+            raise
+        ui.stop()
+        if not _ui_build_failed(ui.log_path):
+            raise
+        failed_log = ui.log_path.with_name(f'{ui.log_path.stem}.build-failure.log')
+        ui.log_path.replace(failed_log)
+        background.remove(ui)
+        print(
+            f'UI: сборка фронтенда упала, повтор; лог первой попытки: {failed_log}',
+            file=sys.stderr,
+            flush=True,
+        )
+        ui = _Background('ui', ui_command(), with_s3=with_s3)
+        background.append(ui)
+        _wait_ui(ui, timeout=timeout)
+    print(f'UI: {UI_URL}', flush=True)
+
+
+def _launch(
+    *,
+    with_phoenix: bool,
+    no_worker: bool,
+    timeout: float,
+    background: list[_Background],
+    with_s3: bool,
+) -> None:
+    """Запустить worker и UI, дождаться готовности каждого.
+
+    Дочерние процессы попадают в `background` сразу после старта: прерывание
+    на любом шаге готовности обязано остановить уже запущенные процессы, иначе
+    worker удерживает advisory lock и следующий запуск падает.
+    """
+    if not no_worker:
+        worker = _Background('worker', worker_command(), with_s3=with_s3)
+        background.append(worker)
+        try:
+            _wait_for(
+                worker.ready.is_set,
+                timeout=timeout,
+                what='worker',
+                process=worker.process,
+                log_path=worker.log_path,
+            )
+        except RuntimeError:
+            if worker.process.poll() is None:
+                raise
+            # Второй worker на живую БД штатно выходит по advisory lock: это
+            # признак работающего стека, поэтому чужие процессы не трогаем.
+            worker.finish_log()
+            if not worker_already_running(worker.log_path):
+                raise
+            already_running = StackAlreadyRunningError(
+                ui_url=UI_URL,
+                ui_ready=_http_ready(UI_URL),
+                worker_pid=worker.process.pid,
+                log_path=worker.log_path,
+            )
+            worker.stop()
+            background.remove(worker)
+            raise already_running from None
+        print(f'worker готов, лог: {worker.log_path}', flush=True)
+
+        memory = _Background(
+            'memory-worker',
+            memory_worker_command(),
+            ready_line=MEMORY_WORKER_READY_LINE,
+            with_s3=with_s3,
+        )
+        background.append(memory)
+        _wait_for(
+            memory.ready.is_set,
+            timeout=timeout,
+            what='memory-worker',
+            process=memory.process,
+            log_path=memory.log_path,
+        )
+        print(f'memory-worker готов, лог: {memory.log_path}', flush=True)
+
+    _launch_ui(timeout=timeout, background=background, with_s3=with_s3)
+
+    if with_phoenix:
+        _wait_for(lambda: _http_ready(HEALTH_URL), timeout=timeout, what='Phoenix')
+        print('Phoenix: http://localhost:6006', flush=True)
+
+
+def _report_already_running(exc: StackAlreadyRunningError) -> int:
+    """Сообщить о живом стеке и вернуть код выхода.
+
+    Успех — только когда UI действительно отвечает: мёртвый UI при занятой БД
+    требует явного отказа, а не «стек уже запущен».
+    """
+    if exc.ui_ready:
+        print(str(exc), flush=True)
+        return 0
+    print(f'[ERROR] стек не поднят: {exc}', file=sys.stderr)
+    return 2
+
+
+def _print_plan(plan: Sequence[Step], *, with_worker: bool) -> None:
+    """Показать план запуска без выполнения (`--dry-run`)."""
+    for step in plan:
+        print(f'{step.name}: {" ".join(step.command)}')
+    if with_worker:
+        print(f'worker: {" ".join(worker_command())}')
+        print(f'memory-worker: {" ".join(memory_worker_command())}')
+    print(f'ui: {" ".join(ui_command())}')
+
+
+def _supervise(background: Sequence[_Background]) -> NoReturn:
+    """Ждать Ctrl+C и падать, если дочерний процесс умер сам."""
+    while True:
+        time.sleep(1.0)
+        for item in background:
+            if item.process.poll() is not None:
+                raise SystemExit(f'Процесс «{item.name}» завершился; см. {item.log_path}')
+
+
+def _serve(
+    plan: Sequence[Step],
+    *,
+    with_phoenix: bool,
+    no_worker: bool,
+    timeout: float,
+    with_s3: bool,
+) -> int:
+    """Выполнить подготовку, запустить процессы и держать их до Ctrl+C."""
+    for step in plan:
+        _run_step(step)
+
+    background: list[_Background] = []
+    try:
+        try:
+            _launch(
+                with_phoenix=with_phoenix,
+                no_worker=no_worker,
+                timeout=timeout,
+                background=background,
+                with_s3=with_s3,
+            )
+        except StackAlreadyRunningError as exc:
+            return _report_already_running(exc)
+        except RuntimeError as exc:
+            print(f'[ERROR] стек не поднят: {exc}', file=sys.stderr)
+            return 2
+        print('Стек запущен. Ctrl+C — остановить.', flush=True)
+        _supervise(background)
+    except KeyboardInterrupt:
+        print('\nОстанавливаю…', flush=True)
+        return 0
+    finally:
+        for item in reversed(background):
+            item.stop()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Точка входа: подготовка, запуск процессов и ожидание Ctrl+C."""
+    args = _parse_args(argv)
+    env = os.environ
+    try:
+        assert_separate_phoenix_db(env)
+    except ValueError as exc:
+        print(f'[ERROR] {exc}', file=sys.stderr)
+        return 2
+    if args.check:
+        print('OK: Phoenix не использует БД приложения')
+        return 0
+
+    with_phoenix = not args.no_phoenix and _flag(env, 'PHOENIX_ENABLED', default=True)
+    with_s3 = not args.no_s3
+    try:
+        plan = build_plan(
+            with_phoenix=with_phoenix,
+            skip_setup=args.skip_setup,
+            compose=_compose_command(env),
+            with_s3=with_s3,
+        )
+    except RuntimeError as exc:
+        print(f'[ERROR] {exc}', file=sys.stderr)
+        return 2
+    if args.dry_run:
+        _print_plan(plan, with_worker=not args.no_worker)
+        return 0
+    return _serve(
+        plan,
+        with_phoenix=with_phoenix,
+        no_worker=args.no_worker,
+        timeout=args.timeout,
+        with_s3=with_s3,
+    )
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

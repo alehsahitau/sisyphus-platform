@@ -1,0 +1,351 @@
+# Прикладная персистентность: identity и история
+
+> PostgreSQL-адаптеры `app.*` (in-memory реализации — только unit/contract-тесты;
+> БД). Два независимых слоя хранения: прикладной (`app.*`) и LangGraph
+> (`langgraph`), см. [persistence](../arch/src_agent_core_persistence.md).
+
+## 1. Identity: пользователи и сессии
+
+| Таблица | Содержимое | Инварианты |
+|---|---|---|
+| `app.users` | `user_id`, нормализованный `username`, `role`, onboarding, scrypt-хеш | UNIQUE username, CHECK роли/статуса |
+| `app.sessions` | SHA-256 opaque-токена, `user_id`, TTL, `revoked_at` | PK session_id, каскад от users |
+| `app.password_reset_tokens` | SHA-256 reset-токена, `user_id`, TTL, `used_at` | PK token_hash, каскад от users, CHECK `expires_at > created_at` |
+
+`PostgresUserRepository` проверяет пароль без раскрытия хеша;
+`PostgresSessionRepository` хранит только хеш токена. scrypt-хеширование
+(`hash_password`, `verify_password`, `dummy_password_hash`) живёт в
+`src/infrastructure/security/passwords.py`; тестовые двойники —
+`tests/support/storage`. Bootstrap-пользователь
+создаётся из `SISYPHUS_BOOTSTRAP_*`; публичной регистрации нет. Cookie выдаёт
+HTTP-роут `auth_routes.py` как HttpOnly; состояние читает её из handshake.
+Production OIDC/BFF не выбран.
+
+## 1a. Внешний реестр удалений
+
+`persistence/identity/deletion_ledger.py` — append-only JSONL
+(`deletions.jsonl`) в `SISYPHUS_DELETION_LEDGER_DIR` (по умолчанию
+`deletions/`). Он нужен потому, что `app.deleted_users` лежит в той же БД, что
+и данные: restore бэкапа или PITR возвращает и PII, и старый tombstone.
+
+- `FileDeletionLedger.append` пишет строку `{"user_id", "deleted_at"}` через
+  `O_APPEND|O_CREAT`, затем `fsync` файла и каталога (каталог — на POSIX);
+  вызов уходит в `asyncio.to_thread`, чтобы не блокировать event loop.
+- Ошибка файловой системы — `DeletionLedgerError`; `DeleteAccountUseCase`
+  отказывает до удаления данных.
+- Повторная запись допустима; `read_deletion_records` разбирает JSONL, а
+  `unique_user_ids` дедуплицирует пользователей для replay.
+- `scripts/db/replay_deletions.py` повторяет удаление через
+  `PostgresAccountData.delete_user_data`; DSN только из `--dsn` или
+  `REPLAY_DELETIONS_DATABASE_URL`. Обязательный шаг runbook restore — в
+  [deployment](./deployment.md#реестр-удалений-и-replay-после-restore).
+
+## 2. История разговоров (S6/Q8)
+
+`db/migrations/050_history/010_conversation_history.sql`:
+
+| Таблица | Роль | Инварианты |
+|---|---|---|
+| `app.conversations` | Разговор: владелец, тред графа, заголовок, активность | `conversation_id` PK; индекс `(user_id, updated_at DESC)` |
+| `app.messages` | Сообщения хода | `message_id` UNIQUE — идемпотентность; у пользователя может быть несколько ходов на run (очередь), у ассистента — один (`messages_run_assistant_uniq`); `seq` — identity; `caveat` — оговорка к ответу; FK с `ON DELETE CASCADE` |
+| `app.run_messages` | Очередь сообщений внутри активного запуска | `state ∈ {queued, delivered, cancelled}`; `(run_id, idempotency_key)` UNIQUE; порядок по `seq`; `redacted_at` — когда текст заменён на `[redacted]`; FK на `app.runs`/`app.conversations` с каскадом |
+
+`redacted_at` и частичный индекс по нему добавляет
+`db/migrations/240_run_message_redaction/010_run_message_redaction.sql`.
+
+`role ∈ {user, assistant}`; текст хранится только здесь. `app.run_events` —
+транспорт доставки: его можно чистить раньше, а история живёт по правилу
+неактивности. Так закрыт Q8: содержимое разговора в событиях ограничено окном
+доставки; классы данных payload —
+[security](./security.md#классы-данных-событий).
+
+`db/migrations/040_runs_lifecycle/020_run_event_retention_index.sql` — частичный индекс
+`app.runs (finished_at) WHERE finished_at IS NOT NULL`.
+
+### Контракт
+
+- `ConversationRepositoryPort` (`application/conversations/ports.py`): `upsert`,
+  `append`, `get`, `list_for_user`, `list_messages`. Запись проверяет владельца
+  (чужой id → `ForbiddenError`).
+- `ConversationHistoryService`: идемпотентная запись «вопрос/финальный ответ»,
+  заголовок из первой непустой строки (≤ 80 символов).
+- `ListConversationsQuery` / `GetConversationPageQuery`: ACL и `NotFoundError`,
+  лимит ≤ 200.
+
+Кто пишет:
+
+| Путь | Вопрос | Ответ |
+|---|---|---|
+| `AcceptTurnUseCase` (worker) | сразу при приёме, до claim | атомарно с терминалом в `RunFinalizerPort.finalize` |
+| `SubmitTurnUseCase` (in-process) | после `accept` | до фиксации терминала, отдельной записью |
+| `ResumeRunUseCase` | вопрос уже записан | до фиксации терминала, отдельной записью |
+
+Порядок важен: вопрос — **до** `app.run_inputs` (иначе worker запишет ответ
+раньше вопроса), ответ — до выдачи терминального конверта клиенту (после reload
+ответ уже есть).
+
+В worker-режиме на PostgreSQL ответ пишется той же транзакцией, что terminal и
+событие (`supports_atomic_final_reply = True`): сбой истории откатывает финал,
+делает один повтор и ставит `degraded(history_write_failed)` без `final_reply`.
+Схема оформления — колонка `app.users.palette` (`NULL` — схема поставки).
+Список допустимых имён живёт в `config/ui.toml`, поэтому CHECK в БД не заводится:
+новая палитра не должна требовать миграции. Значение проверяет
+`SetPaletteUseCase`, запись адресуется владельцу из проверенной сессии.
+
+In-process путь и in-memory финализатор не атомарны: они пишут историю до
+фиксации терминала, а `completed` при неудаче понижается до
+`degraded(history_write_failed)`, чтобы ответ не выглядел восстановимым. Дубли
+исключены по `message_id`. `app.messages` не связан FK с `app.runs`: retention
+истории и журнала независимы.
+
+Та же терминальная транзакция снимает `app.runs.steer_requested_at`: просьбу
+«отправить сейчас» обслуживать уже некому, а отдельный `UPDATE` после финала
+стоил бы лишнего round trip на каждый запуск. In-memory финализатор держит тот
+же контракт, снимая флаг в своём терминальном переходе.
+
+Остаток очереди закрывается там же: `app.run_messages.state = 'queued'` →
+`'cancelled'`, а текст всех сообщений запуска в той же транзакции заменяется на
+`[redacted]` с `redacted_at`. Строка остаётся в таблице — это фиксация «принято,
+но не доставлено», а не удаление, поэтому после reload у завершённого запуска
+нет вечного блока «ждут доставки», а PII после терминала не хранится. Reconcile,
+который закрывает запуск мимо финализатора (`interrupted`,
+`failed(input_missing)`), и `transition` в терминал (удаление разговора)
+применяют то же правило в своей транзакции. In-memory очередь — отдельный адаптер, который
+финализатор не видит, поэтому worker вызывает `cancel_pending` сам, если
+терминальная реализация не объявила `cancels_pending_messages = True`; сбой
+этого вызова остаётся предупреждением и не отменяет уже зафиксированный финал.
+
+Постановка в очередь тоже не создаёт строку у завершённого запуска: после
+поиска по `idempotency_key` адаптер читает `app.runs.status` под `FOR SHARE`.
+Эта блокировка конфликтует с `FOR UPDATE` финала, поэтому сообщение, попавшее в
+окно «сценарий прочитал `running`, финал уже закоммичен», отклоняется
+`InvalidCommandError`, а не оседает `queued`. Повтор ключа до терминала
+проверяется раньше статуса: сообщение, принятое до финала, возвращается
+повторно без ошибки. После redaction повтор ключа отклоняется, а не возвращает
+`[redacted]` как исходный ввод: исходного текста уже нет.
+
+### Приём хода одной транзакцией
+
+`PostgresTurnAcceptUnitOfWork` (`runs/turn_accept_postgres.py`) открывает одно
+соединение и общую транзакцию; внутри неё `PostgresConversationRepository`
+получает тот же `conn`, а run-репозиторий вызывается с `conn`-параметром.
+`accept_with_input` в этом случае открывает `conn.transaction()` как savepoint,
+а без `conn` — собственную транзакцию и коммитит сам. Порядок: advisory-lock
+`user_id` → `conversation_id` → tombstone/цель → `INSERT app.runs` (+колонка
+`required_credentials`) → `INSERT app.run_inputs`, затем upsert разговора и
+`app.messages`. Исключение на любом шаге откатывает всю внешнюю транзакцию,
+поэтому «запуск без хода» и «ход без запуска» не возникают.
+
+### 2a. Ссылки на разговор (read-only)
+
+`db/migrations/050_history/030_conversation_shares.sql`:
+
+| Колонка | Смысл |
+|---|---|
+| `share_id` | PK ссылки (не токен) |
+| `conversation_id` | FK на разговор, `ON DELETE CASCADE` |
+| `owner_user_id` | Владелец для ACL отзыва |
+| `token_hash` | SHA-256 токена, UNIQUE; сырой токен не хранится |
+| `snapshot_seq` | Последний `seq` сообщения на момент создания ссылки |
+| `expires_at` | Конец 24-часового окна доступа |
+| `revoked_at` | Время отзыва; `NULL` — ссылка активна до `expires_at` |
+
+`ConversationShareStorePort` (`application/conversations/ports.py`): `create`,
+`get_by_token_hash`, `list_for_conversation`, `extend`, `revoke_active`.
+Состояние проверяет сценарий: истёкшая ссылка отличается от отозванной и
+неизвестной. Отзыв не удаляет строку (аудит). Удаление разговора или
+пользователя уносит ссылки каскадом.
+
+Срез: `ConversationRepositoryPort.last_message_seq` и `list_messages_until`
+возвращают сообщения до `snapshot_seq` включительно. Поэтому продолжение
+разговора владельцем не меняет то, что видит получатель.
+
+### 2b. Оценки ответов
+
+`db/migrations/050_history/050_message_feedback.sql`:
+
+| Колонка | Смысл |
+|---|---|
+| `conversation_id` | FK на разговор, `ON DELETE CASCADE` |
+| `run_id` | Запуск, породивший финальный ответ |
+| `user_id` | Автор оценки |
+| `rating` | `1` или `-1`; снятие удаляет строку |
+| `created_at`/`updated_at` | Время первой оценки и последнего изменения |
+
+PK `(conversation_id, run_id)`: у запуска ровно один финальный ответ, повторный
+клик меняет оценку. `MessageFeedbackStorePort` (`application/conversations/ports.py`):
+`upsert`, `delete`, `list_for_conversation`. Индекс `(user_id, updated_at DESC)`
+нужен для выборки предпочтений пользователя. Оценки удаляются каскадом вместе с
+разговором.
+
+## 3. Сборка без позднего связывания
+
+`StorageBundle` (`src/bootstrap/factories/storage.py`) содержит все порты и
+выбирает backend до создания контейнера. Production-фабрика
+`build_postgres_storage(pool)` возвращает PostgreSQL-адаптеры; тестовая
+`tests.support.container.build_inmemory_storage()` — двойники. `AppContainer`
+и `RunStackDeps` типизированы портами, прокси и `_proxy_base` удалены.
+`ensure_runtime_ready` не меняет хранилища: он выполняет MCP-discovery,
+bootstrap-пользователя, reconcile/TTL и health-check.
+
+In-memory-реализации доступны только тестам; production-контейнер без
+PostgreSQL не создаётся. Для HITL `PostgresProposalDecisionUnitOfWork`
+открывает одну транзакцию и передаёт connection-bound proposals/journal.
+
+## 4. Миграции и ledger
+
+`scripts/db/db_manager.sh` ведёт `app.schema_migrations (path, checksum, applied_at)`.
+`init` и `migrate` применяют только файлы, которых нет в ledger; уже применённый
+файл сверяется по SHA-256 без учёта CRLF/LF. Изменённый применённый файл
+останавливает `db-setup` — нужна новая миграция, а не правка старой. Ledger также
+падает, если применённый файл исчез с диска или новая миграция вставлена перед
+уже применённой. `maintenance/*.sql` не входит в ledger: функции пересоздаются
+через `CREATE OR REPLACE` при каждом `cron`.
+
+## 4a. Решение: raw SQL и ledger, без ORM и Python-ревизий
+
+Runtime остаётся на `psycopg` и явном SQL, схема — SQL-файлы и ledger. Переезд на
+ORM или Alembic не окупается:
+
+- автогенерация Alembic требует SQLAlchemy `MetaData` — второго описания тех же
+  таблиц рядом с доменными dataclass;
+- `ON CONFLICT`, `RETURNING`, `FOR UPDATE`, advisory locks и connection-bound
+  UoW всё равно остаются ручным SQL (SQLAlchemy их поддерживает, но выгода — в
+  переписывании, а не в возможности);
+- Alembic хранит revision, а не checksum: правку применённого файла он не ловит;
+- `maintenance/*.sql` намеренно переприменяются, и версия для них — отдельная
+  система, а не revision graph;
+- downgrade, за которым обычно идут в Alembic, в проекте не требуется.
+
+Пересмотреть решение, когда появится хотя бы один триггер: несколько сред или
+веток деплоя и нужен единый `current/upgrade`-контракт; требование downgrade или
+expand-contract; параллельные PR стабильно конфликтуют по числовым префиксам;
+нужен in-process bootstrap тестовой БД без `psql`/Docker; нужна автоматическая
+проверка drift между БД и файлами; новый bounded context с действительно
+динамическими запросами, где Core даёт измеримый выигрыш.
+
+Если переезд случится, порядок такой: сначала Alembic-only с raw SQL для `app.*`,
+baseline совпадает с текущим ledger, checksum-проверка остаётся своей,
+`langgraph`/`public` и `maintenance` — вне Alembic. SQLAlchemy Core — отдельным
+пилотом на одном контексте, без big-bang.
+
+Ledger — миграционный журнал, а не schema-management: он не находит drift после
+ручного изменения схемы, не умеет downgrade и baseline существующей БД (первый
+запуск переприменяет все файлы), не версионирует maintenance-функции. Защиту от
+двух одновременных release даёт advisory lock `scripts/db/db_release.py`, а не сам
+ledger. Версионирование maintenance с checksum остаётся открытым решением:
+сейчас функции применяются повторно и без журнала.
+
+## 5. Production-политика
+
+- `config/persistence.prod.toml`: `allow_in_memory_fallback=false`,
+  `auto_setup=false`.
+- В production недоступная БД — ошибка старта/readiness, а не `InMemorySaver`.
+- UI не выполняет reconcile/expiry/memory jobs: `ensure_runtime_ready(...,
+  run_startup_maintenance=False)`. Это делает worker.
+- Схему меняет `make db-release` (`scripts/db/db_release.py`): держит session-level
+  advisory lock `(72401, 30)`, применяет SQL-ledger и вызывает
+  `AsyncPostgresSaver/Store.setup()`. Runtime-роль не должна иметь DDL-прав.
+- `/readyz` проверяет пул (`SELECT 1`), ledger, обязательные таблицы и
+  совпадение версии схемы со сборкой. Список таблиц — `REQUIRED_SCHEMA_TABLES`
+  в `checkpointer.py`: `app.runs`, `app.schema_migrations`,
+  `app.conversations`, `app.memories`, `langgraph.checkpoints`, `langgraph.store`.
+- Backup: `make db-backup` (`pg_dump` custom format + checksum), restore —
+  `make db-restore FILE=...` с отдельным `RESTORE_DATABASE_URL` и явным
+  подтверждением. Restore сверяет `.sha256` перед `pg_restore`; в compose-режиме
+  без `RESTORE_DATABASE_URL` восстанавливает в живую БД стенда, поэтому для
+  drill используйте direct-режим с отдельной базой. Артефакты — в `backups/`
+  (gitignored).
+- Connection budget считается на инсталляцию: `pool.max_size` одного процесса
+  не является лимитом UI + worker + release + maintenance. Перед beta лимит
+  managed PostgreSQL проверяется отдельно.
+- Общий пул создаётся в `src/agent_core/persistence/checkpointer.py` и принадлежит
+  LangGraph-слою; отдельного инфраструктурного владельца lifecycle нет. Поэтому
+  storage выбирается до сборки потребителей (§3). Пересмотреть при упрощении
+  инициализации: backend должен выбираться до сборки runtime.
+- `/readyz` сравнивает последний путь ledger с последним файлом
+  `db/migrations/*/*.sql` сборки (`src/agent_core/persistence/schema_version.py`).
+  Расхождение — 503 и ERROR-лог с `expected`/`applied`: процесс с кодом и схемой
+  разной версии не получает трафик. Порядок выкладки и апгрейд-путь N-1 —
+  `docs/arch/deployment.md`.
+- Restore drill автоматизирован: `scripts/db/restore_drill.py` (seed A/B → backup →
+  restore в отдельную БД → replay → release → проверки ledger/sentinel) и
+  `make db-restore-drill`; upgrade-path — `db_upgrade_smoke.py --prepare` + CI job
+  `restore-drill`. RPO/RTO задаются требованиями стенда и в коде не хранятся.
+
+## 6. Retention
+
+Источник сроков и путей удаления — `db/catalog.toml`. Расхождение каталога и
+этой таблицы валит `uv run python scripts/db/db_catalog.py --check`; contract-тест
+`tests/contract/test_db_catalog.py` проверяет полноту каталога.
+
+| Срок | Таблицы | Механизм |
+|---|---|---|
+| 3 дня | бакет S3 `sisyphus-files` (исходные байты загруженных файлов) | lifecycle `Expiration.Days=3`; приложение удаляет объект при удалении документа/аккаунта |
+| до удаления аккаунта | `app.users`, `app.memories`, `app.memory_user_state`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.goals`, `app.goal_runs`, `langgraph.store` | удаление аккаунта; Store — идемпотентный sweep по префиксу |
+| до удаления разговора | `app.conversation_shares`, `app.message_feedback`, `app.web_search_usage` | FK-каскад от `app.conversations` |
+| до терминала запуска | `app.run_inputs` | worker удаляет вход после финала; каскад от `app.runs` |
+| сутки после терминала запуска | `app.run_messages` | текст обнуляется при терминале, `purge_run_messages(interval '1 day', 5000)` удаляет строку; каскад от `app.runs` |
+| 7 дней после удаления | `app.conversations` | `purge_soft_deleted_conversations(interval '7 days', 500)` — разговор с `deleted_at` старше окна удаляется физически вместе с сообщениями и тредом LangGraph; до этого он скрыт из списка, но восстановим |
+| 6 месяцев | `app.conversations`, `app.messages`, `langgraph.checkpoints`, `langgraph.checkpoint_blobs`, `langgraph.checkpoint_writes` | `purge_inactive_conversations(interval '6 months', 500)` — разговоры без активности, кроме `accepted`/`running`/`awaiting_decision`; сообщения и тред LangGraph уходят вместе с разговором; `purge_old_checkpoints(interval '6 months', 2000)` — целым тредом и без активного запуска |
+| 180 дней | `app.proposals`, `app.decisions`, `app.operations`, `app.runs`, `app.run_metrics`, `app.memory_events` | `purge_terminal_runs(interval '180 days', 500)` (каскад уносит proposals/decisions/operations/metrics), `purge_memory_events` |
+| 30 дней | `app.run_events`, `app.memory_jobs`, `app.deleted_conversations`, `app.notifications` | `purge_terminal_run_events(interval '30 days', 5000)`; `purge_expired_memories` удаляет завершённые jobs; `purge_deleted_conversations(interval '30 days', 5000)` — tombstone после окна «забытой вкладки»; `purge_expired_notifications(interval '30 days', 5000)` — транспорт уведомлений |
+| 90 дней | `app.mcp_call_events` | `purge_mcp_call_events` |
+| сутки после истечения | `app.sessions`, `app.password_reset_tokens` | `purge_expired_sessions(interval '1 day', 5000)` и `purge_expired_password_reset_tokens(interval '1 day', 5000)`, обычный индекс по `expires_at` |
+| до истечения TTL | `app.memory_suppressions` | `purge_expired_memories` удаляет маркеры с `expires_at <= CURRENT_TIMESTAMP` |
+| переживает удаление аккаунта | `app.deleted_users`, `app.deleted_user_threads` | durable tombstone и карта тредов для fencing и повторной очистки |
+| постоянно | `langgraph.checkpoint_migrations`, `langgraph.store_migrations` | версии схемы LangGraph, обновляются апгрейдом библиотеки |
+
+При занятом advisory-lock функции `maintenance/010_retention.sql`,
+`030_versions_checkpoints.sql` и `050_notifications_retention.sql` возвращают
+`NULL` — проход не выполнялся; это отличимо от `0` удалённых строк.
+
+`langgraph.store` строки по префиксу `<user_id>.` — legacy от прежних
+версий приложения; их идемпотентно удаляет sweep аккаунта.
+
+`purge_expired_memories(...)` также удаляет `app.memories` со статусом
+`superseded` старше 180 дней и помеченные удалёнными старше 30 дней;
+`p_limit` ограничивает каждое из трёх удалений отдельным батчем.
+
+`purge_orphan_checkpoint_rows(...)` удаляет `checkpoint_writes`/`blobs` без
+родительского `checkpoints`; отдельный sweep не зависит от удаления старых
+тредов и работает в обеих схемах. `p_limit` — размер батча для каждой таблицы
+в каждой схеме, а не общий потолок за вызов.
+
+`db/maintenance/020_cooling.sql` включает `lz4`-сжатие горячих JSONB/TEXT/BYTEA
+колонок и индексы под предикаты retention. Партиционирование `app.run_events`
+не включено: глобальный `UNIQUE(event_id)` несовместим с разбиением по времени.
+
+Функции идемпотентны; без `pg_cron` доступны для ручного запуска.
+
+Функции возвращают число удалённых строк; возраст самой старой подходящей строки
+(oldest eligible), длительность и отставание cleanup не измеряются. Пока метрики
+нет, «удалили 0» неотличимо от «чистить нечего», а отставание видно только
+косвенно — по объёму таблиц.
+
+## 7. UI
+
+`src/ui_reflex`: `ChatState.conversations` (`ListConversationsQuery`),
+`open_conversation` (`GetConversationPageQuery` + `thread_id` разговора),
+`new_chat` создаёт новые `conversation_id`/`thread_id`.
+
+## Тесты
+
+- `tests/unit/application/test_history.py` — дедупликация, заголовок, ACL,
+  запись из `SubmitTurnUseCase`/`AcceptTurnUseCase`/`RunWorker`;
+- `tests/integration/test_postgres_conversation_store.py` — реальные таблицы,
+  порядок `seq`, дедупликация;
+- `tests/integration/test_port_parity.py` — parity-контур четырёх портов
+  (`RunRepository`, `ConversationRepository`, `MemoryRepository`,
+  `UserMCPRepository`): один сценарий исполняется на InMemory-двойнике и на
+  PostgreSQL с одинаковыми ожиданиями. Проверяется семантика, а не CRUD:
+  порядок и владелец в выборках, идемпотентность, дедупликация журнала и
+  истории, optimistic locking/epoch, границы soft-delete. Это единственный
+  integration-модуль, которому разрешён импорт `tests.support`: предмет
+  проверки — равенство реализаций, поэтому contract-тест архитектуры делает
+  узкое исключение именно для него;
+- `tests/integration/test_postgres_shares.py` — хеш токена, заморозка среза,
+  TTL/продление, отзыв, коллизия токена и каскадное удаление ссылок;
+- `tests/integration/test_postgres_feedback.py` — upsert оценки, снятие и каскад;
+- E2E worker'а собирается с `run_startup_maintenance=False`: глобальный
+  reconcile/TTL не меняет чужие запуски в dev-БД.

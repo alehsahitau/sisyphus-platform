@@ -1,0 +1,60 @@
+"""`AgentRegistry`: смена middleware-зависимостей инвалидирует кэш handle'ов."""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+from src.agent_core.registry import ASSISTANT_ID, AgentRegistry, register_default_specs
+
+
+async def test_middleware_deps_rebinding_does_not_cache_stale_handle() -> None:
+    """Handle, собранный параллельно со сменой middleware-deps, не остаётся в кэше."""
+    # Arrange: привязка меняется прямо во время сборки графа.
+    registry = register_default_specs(AgentRegistry())
+    registry.bind_middleware_deps(object())
+    builds = 0
+
+    async def _fake_build_agent(spec: Any, **kwargs: Any) -> Any:
+        nonlocal builds
+        del kwargs
+        builds += 1
+        registry.bind_middleware_deps(object())
+        handle = MagicMock()
+        handle.name = spec.name
+        return handle
+
+    # Act: два последовательных запроса одного и того же handle.
+    with patch('src.agent_core.registry.registry.build_agent', side_effect=_fake_build_agent):
+        await registry.get_handle(ASSISTANT_ID)
+        await registry.get_handle(ASSISTANT_ID)
+
+    # Assert: stale handle не закэширован, второй запрос собрал граф заново.
+    assert builds == 2
+
+
+async def test_same_middleware_deps_keeps_cached_handle() -> None:
+    """Повторная привязка того же объекта не сбрасывает кэш и не сдвигает поколение."""
+    # Arrange: один и тот же объект зависимостей привязан дважды.
+    registry = register_default_specs(AgentRegistry())
+    deps = object()
+    registry.bind_middleware_deps(deps)
+    builds = 0
+
+    async def _fake_build_agent(spec: Any, **kwargs: Any) -> Any:
+        nonlocal builds
+        del kwargs
+        builds += 1
+        handle = MagicMock()
+        handle.name = spec.name
+        return handle
+
+    # Act: второй запрос после повторной привязки того же объекта.
+    with patch('src.agent_core.registry.registry.build_agent', side_effect=_fake_build_agent):
+        first = await registry.get_handle(ASSISTANT_ID)
+        registry.bind_middleware_deps(deps)
+        second = await registry.get_handle(ASSISTANT_ID)
+
+    # Assert: кэш не тронут, граф собран один раз.
+    assert builds == 1
+    assert first is second

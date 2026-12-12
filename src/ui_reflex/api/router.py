@@ -1,0 +1,71 @@
+"""Сборка ASGI-приложения `/api/v1` и таблица read-маршрутов.
+
+Порядок middleware обязателен: `Starlette.add_middleware()` вставляет в начало
+`user_middleware`, поэтому последний добавленный — самый внешний. Итог:
+response → cookie → rate-limit → body → routes. Cookie-аутентификация снаружи
+лимитера, иначе лимитер не видит principal.
+"""
+
+from __future__ import annotations
+
+from starlette.applications import Starlette
+from starlette.routing import Route
+
+from src.infrastructure.config.api import ApiSettings
+from src.ui_reflex.api.auth import ApiCookieAuthMiddleware
+from src.ui_reflex.api.middleware import ApiBodyLimitMiddleware, ApiResponseMiddleware
+from src.ui_reflex.api.rate_limit import ApiRateLimitMiddleware, InMemoryApiRateLimiter
+from src.ui_reflex.api.reads import (
+    get_conversation_messages,
+    get_conversation_snapshot,
+    get_conversation_state,
+    get_me,
+    get_run,
+    get_run_events,
+    list_conversations,
+    list_runs,
+)
+
+__all__ = ['READ_ROUTES', 'WRITE_ROUTES', 'api_app', 'build_api_app']
+
+
+READ_ROUTES: tuple[Route, ...] = (
+    Route('/me', get_me, methods=['GET']),
+    Route('/conversations', list_conversations, methods=['GET']),
+    Route('/conversations/{conversation_id}/state', get_conversation_state, methods=['GET']),
+    Route('/conversations/{conversation_id}/snapshot', get_conversation_snapshot, methods=['GET']),
+    Route('/conversations/{conversation_id}/messages', get_conversation_messages, methods=['GET']),
+    Route('/runs', list_runs, methods=['GET']),
+    Route('/runs/{run_id}', get_run, methods=['GET']),
+    Route('/runs/{run_id}/events', get_run_events, methods=['GET']),
+)
+
+#: Точка расширения W4: write-маршруты добавляются сюда, роутер read-слоя не
+#: переписывается. В этапе 2 список пуст.
+WRITE_ROUTES: tuple[Route, ...] = ()
+
+
+def build_api_app(settings: ApiSettings | None = None) -> Starlette:
+    """Собрать API-приложение с middleware в фиксированном порядке."""
+    resolved = settings if settings is not None else ApiSettings.load()
+    rate = resolved.rate_limit
+    limiter = InMemoryApiRateLimiter(
+        requests=rate.requests,
+        window_seconds=rate.window_seconds,
+        max_tracked_users=rate.max_tracked_users,
+    )
+    app = Starlette(routes=[*READ_ROUTES, *WRITE_ROUTES])
+    app.add_middleware(ApiBodyLimitMiddleware)
+    app.add_middleware(
+        ApiRateLimitMiddleware,
+        limiter=limiter,
+        enabled=rate.enabled,
+        requests=rate.requests,
+        window_seconds=rate.window_seconds,
+    )
+    app.add_middleware(ApiCookieAuthMiddleware)
+    app.add_middleware(ApiResponseMiddleware)
+    return app
+
+
+api_app = build_api_app(ApiSettings.load())

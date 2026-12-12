@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Tests и инструменты
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+coverage.json
+htmlcov/
+
+# Окружение и секреты: шаблоны стенда и prod-раскладка в git, личные — нет.
+# Корневой `.env` остаётся игнорируемым как legacy-файл (читается только пока
+# в `environment/` нет ни одного файла стенда).
+.env
+.env.*
+environment/.env
+environment/.env.*
+!environment/.env.local.sample
+!environment/.env.prod
+.envrc
+env/
+venv/
+
+# Reflex / frontend
+spikes/
+# Reflex 0.11 сверяет записи буквально и дописывает `.web`/`.states` без слэша.
+.web
+uploaded_files/
+.states
+assets/external/
+node_modules/
+
+# Логи, локальные БД и backup-артефакты
+logs/
+backups/
+# Внешний реестр удалений содержит user_id и не коммитится
+deletions/
+*.log
+*.sqlite3
+*.db
+
+# ОС / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# OpenCode Settings
+opencode.jsonc
+.opencode/
+
+# Context Files
+.project_docs/
+# Скиллы coding-агентов — поставка репозитория (см. `.skills/README.md`);
+# кандидаты и evals — рабочий слой, не поставка.
+.skill-lab/

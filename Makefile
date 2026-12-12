@@ -1,0 +1,388 @@
+.DEFAULT_GOAL := help
+
+UV      ?= uv
+export PYTHONPATH = .
+
+# Рецепты выполняются в cmd.exe на Windows и в sh на Linux/macOS.
+# На Windows без `sh` POSIX-скрипты идут через WSL: в дистрибутиве есть sh,
+# psql и sha256sum, а compose берётся с Windows-хоста — интеграция Docker
+# Desktop с дистрибутивом может быть выключена.
+ifeq ($(OS),Windows_NT)
+# `copy` не перезаписывает существующий файл только под `if not exist`; косые
+# черты внутри кавычек cmd.exe понимает непредсказуемо, поэтому путь переводится
+# в Windows-вид.
+ENV_LOCAL_COPY = if not exist "$(subst /,\,$(ENV_LOCAL))" copy "$(subst /,\,$(ENV_LOCAL_TPL))" "$(subst /,\,$(ENV_LOCAL))"
+ENV_PROD_CHECK = if not exist "$(subst /,\,$(ENV_PROD))" (echo env-prod: $(ENV_PROD) отсутствует, восстановите: git checkout -- $(ENV_PROD) & exit /b 1)
+ifeq ($(strip $(shell where sh 2>NUL)),)
+WSL_DISTRO ?= $(if $(SISYPHUS_WSL_DISTRO),$(SISYPHUS_WSL_DISTRO),Ubuntu)
+COMPOSE    ?= docker.exe compose --env-file $(ENV_LOCAL_DOCKER)
+SH          = wsl.exe -d $(WSL_DISTRO) --cd "$(CURDIR)" -e env COMPOSE="$(COMPOSE)" sh
+else
+COMPOSE    ?= docker compose --env-file $(ENV_LOCAL_DOCKER)
+SH          = sh
+endif
+else
+ENV_LOCAL_COPY = test -f "$(ENV_LOCAL)" || cp "$(ENV_LOCAL_TPL)" "$(ENV_LOCAL)"
+ENV_PROD_CHECK = test -f "$(ENV_PROD)" || { echo "env-prod: $(ENV_PROD) отсутствует, восстановите: git checkout -- $(ENV_PROD)"; exit 1; }
+COMPOSE    ?= docker compose --env-file $(ENV_LOCAL_DOCKER)
+SH          = sh
+endif
+
+# Dotenv стенда живёт в `environment/` (корневой `.env` — только legacy).
+ENV_DIR       = environment
+ENV_LOCAL     = $(ENV_DIR)/.env.local
+ENV_LOCAL_TPL = $(ENV_DIR)/.env.local.sample
+# docker.exe резолвит относительный --env-file от своего cwd, а вызов идёт
+# из WSL-шелла: абсолютный путь снимает зависимость от этого.
+ENV_LOCAL_DOCKER = $(CURDIR)/$(ENV_LOCAL)
+ENV_PROD      = $(ENV_DIR)/.env.prod
+ENV_PROD_DOCKER = $(CURDIR)/$(ENV_PROD)
+
+# Prod-like стенд целиком в Docker: сборка образов приложения + S3/Phoenix/
+# PostgreSQL/nginx. Отдельно от `up`, который держит инфраструктуру в compose,
+# а UI/worker запускает процессами хоста.
+ifeq ($(OS),Windows_NT)
+STAND_COMPOSE ?= docker.exe compose -f compose.prod-like.yml --env-file $(ENV_PROD_DOCKER)
+else
+STAND_COMPOSE ?= docker compose -f compose.prod-like.yml --env-file $(ENV_PROD_DOCKER)
+endif
+#: Реплик `run-worker-2`; всего воркеров `1 + STAND_WORKERS`.
+STAND_WORKERS ?= 1
+
+DB_MGR = $(SH) scripts/db/db_manager.sh
+
+.PHONY: help up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck typecheck-ty test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release
+
+help:
+	@echo Available targets:
+	@echo   up                 весь стек: postgres + phoenix + worker + memory-worker + Reflex UI (Ctrl+C — стоп)
+	@echo   dev                env + deps + db-setup + Reflex UI (worker запускается отдельно)
+	@echo   env                создать environment/.env.local из шаблона, если файла нет
+	@echo   env-prod           проверить наличие environment/.env.prod (несекретная prod-раскладка, в git)
+	@echo   deps               uv sync --frozen
+	@echo   db-up              start postgres container and wait until healthy
+	@echo   db-setup           full DB bootstrap via scripts/db/db_manager.sh (init + migrate + cron + status)
+	@echo   db-init            create data layer + langgraph persistence schema
+	@echo   db-migrate         apply schema migrations
+	@echo   db-cron            register retention functions and pg_cron jobs
+	@echo   db-cleanup         run history/run-journal retention
+	@echo   db-status          show database tables and pg_cron status
+	@echo   db-verify          offline verification of all SQL files in db/
+	@echo   db-reset           drop volume and rebuild full DB schema from scratch
+	@echo   db-release         serialized release: migrations + maintenance + LangGraph setup
+	@echo   db-backup          pg_dump custom-format + checksum (BACKUP_DIR, DATABASE_URL)
+	@echo   db-backup-prune    удалить копии старше SISYPHUS_BACKUP_RETENTION_DAYS (по умолчанию 30; 0 — не удалять)
+	@echo   db-restore         destructive: FILE=backups/...dump, SISYPHUS_RESTORE_CONFIRM=YES; compose-режим перезаписывает БД стенда, для drill — DB_MODE=direct + RESTORE_DATABASE_URL отдельной БД
+	@echo   db-restore-drill   backup -> отдельная БД -> replay -> release -> проверки (RESTORE_DRILL_SOURCE/TARGET_DATABASE_URL)
+	@echo   db-checkpoint-metrics замер checkpoint LangGraph: байты, p50/p95, пороги (CHECKPOINT_METRICS_DATABASE_URL)
+	@echo   db-health          read-only durability: репликация, архив, бэкап, сессии, autovacuum (DURABILITY_DATABASE_URL)
+	@echo   worker             durable run worker (UI принудительно worker-режим)
+	@echo   task-worker        unified run + memory worker (флаг SISYPHUS_UNIFIED_TASK_WORKER)
+	@echo   memory-worker      отдельный extraction worker (durable memory jobs)
+	@echo   reflex-compile     compile Reflex UI (src/ui_reflex)
+	@echo   reflex-run         run Reflex UI in prod mode on :8913
+	@echo   lint               ruff check
+	@echo   fmt                ruff format
+	@echo   typecheck          mypy static type check
+	@echo   test               run pytest suite
+	@echo   test-ui            run Playwright E2E acceptance tests for Reflex UI
+	@echo   playwright-install install Chromium browser for Playwright E2E tests
+	@echo   check              ruff check + format --check + mypy + semantic noise + observability lint + noqa policy + pytest + coverage
+	@echo   policy-check       политика подавлений PLC0415/S608 (scripts/quality/ruff_policy.py)
+	@echo   check-fast         быстрый gate: lint, format, mypy, semantic noise, observability lint, contract tests
+	@echo   check-db           обязательный DB-gate: схема + все integration-тесты, skip без БД = fail
+	@echo   hooks-install      установить git pre-commit хук с check-fast
+	@echo   hooks-check        проверить, установлен ли хук
+	@echo   coverage           pytest with coverage threshold (75%, unit+contract)
+	@echo   coverage-db        coverage 75% на unit+contract+integration с PostgreSQL
+	@echo   audit              deps + deps-all + osv + sbom (артефакты в logs/devtools/audit)
+	@echo   audit-deps         pip-audit: runtime-зависимости
+	@echo   audit-deps-all     pip-audit: все группы, включая dev
+	@echo   audit-osv          OSV: Python (uv.lock) и npm (bun.lock)
+	@echo   audit-sbom         CycloneDX SBOM runtime-зависимостей
+	@echo   audit-perf         performance baseline критических путей
+	@echo   phase4-triggers    read-only триггеры фазы 4 (ADR-DB-001)
+	@echo   audit-mutation     scoped mutation baseline (cosmic-ray)
+	@echo   audit-list         что проверяется и какие нужны предусловия
+	@echo   audit-clean        удалить артефакты аудита
+	@echo   audit-all          pip-audit including dev dependencies
+	@echo   sbom               CycloneDX SBOM of runtime dependencies (logs/devtools/audit)
+	@echo   agent-doctor       read-only окружение, БД, Phoenix, порты (devtools/agent)
+	@echo   agent-check        быстрый контур через dev-toolkit (ruff + mypy + unit/contract)
+	@echo   agent-diagnose     диагностика запуска: make agent-diagnose RUN_ID=run_id
+	@echo   model-capabilities read-only скаутинг reasoning: make model-capabilities ARGS="--provider deepseek"
+	@echo   agent-toolkit-check lint/mypy/pytest самого devtools/agent
+	@echo   agent-mcp          stdio MCP-сервер dev-toolkit (для клиента, не для человека)
+	@echo   agent-ui-status    preflight UI и активная браузерная сессия
+	@echo   agent-ui-release   снять свой lock браузерной сессии
+	@echo   down               stop containers
+	@echo   stand              собрать и поднять весь стек в Docker (s3, phoenix, postgres, UI, workers) на https://localhost:8443
+	@echo   stand-build        только собрать образы prod-like
+	@echo   stand-down         остановить prod-like стенд (volumes сохраняются)
+	@echo   stand-logs         логи prod-like стенда
+	@echo   stand-status       статус контейнеров prod-like
+	@echo   phoenix-up         start Arize Phoenix collector and UI on :6006
+	@echo   phoenix-down       stop Phoenix collector
+	@echo   phoenix-logs       follow Phoenix logs
+	@echo   logs               follow compose logs
+	@echo   clean              compose down -v
+
+up: env
+	$(UV) run python -m scripts.dev.dev_stack
+
+# Полный стек в Docker: образы приложения собираются из текущего дерева.
+# Ollama должен быть доступен хосту (host.docker.internal:11434).
+stand: env-prod
+	$(STAND_COMPOSE) up -d --build --scale run-worker-2=$(STAND_WORKERS)
+	@echo Stand: https://localhost:8443 (self-signed TLS); статус: make stand-status
+
+stand-build: env-prod
+	$(STAND_COMPOSE) build
+
+stand-down:
+	$(STAND_COMPOSE) down
+
+stand-logs:
+	$(STAND_COMPOSE) logs -f --tail=100
+
+stand-status:
+	$(STAND_COMPOSE) ps
+
+# Личный local-профиль: создаётся один раз, дальше правится руками.
+env:
+	@$(ENV_LOCAL_COPY)
+	@echo env: $(ENV_LOCAL) (профиль local; APP_ENV задаёт процесс, не файл)
+
+# Prod-раскладка в git: цель проверяет наличие, а не подменяет файл
+# dev-шаблоном — иначе .env.prod получил бы local-значения (cookie secure=0,
+# DSN dev-БД). Секреты приходят окружением стенда, не файлом.
+env-prod:
+	@$(ENV_PROD_CHECK)
+	@echo env-prod: $(ENV_PROD) — несекретная раскладка; DSN, ключи и CA задаёт стенд
+
+deps:
+	$(UV) sync --locked
+
+db-up: env
+	$(COMPOSE) up -d --wait db
+
+db-verify:
+	$(DB_MGR) verify-sql
+
+db-init: db-up
+	$(DB_MGR) init
+
+db-migrate: db-up
+	$(DB_MGR) migrate
+
+db-cron: db-up
+	$(DB_MGR) cron
+
+db-setup: db-up
+	$(DB_MGR) setup
+
+db-cleanup: db-up
+	$(DB_MGR) cleanup
+
+db-status: db-up
+	$(DB_MGR) status
+
+db-reset: env
+	$(COMPOSE) down -v
+	$(MAKE) db-setup
+
+db-release:
+	$(UV) run python scripts/db/db_release.py
+
+db-backup:
+	$(SH) scripts/db/db_backup.sh
+
+db-backup-prune:
+	$(SH) scripts/db/db_backup_prune.sh
+
+db-restore:
+	$(SH) scripts/db/db_restore.sh "$(FILE)"
+
+db-restore-drill:
+	$(UV) run python scripts/db/restore_drill.py
+
+db-checkpoint-metrics:
+	$(UV) run python scripts/ops/checkpoint_metrics.py
+
+db-health:
+	$(UV) run python scripts/ops/durability_probe.py
+
+worker:
+	$(UV) run python -m src.bootstrap.entrypoints.worker
+
+task-worker:
+	$(UV) run python -m src.bootstrap.entrypoints.task_worker
+
+memory-worker:
+	$(UV) run python -m src.bootstrap.entrypoints.memory_worker
+
+reflex-compile:
+	$(UV) run reflex compile
+
+reflex-run:
+	$(UV) run python -m src.ui_reflex.run
+
+# LAN: 0.0.0.0 + LAN-origin в CORS + Secure-cookie off. Только dev-стенд;
+# периметр держит firewall, адрес печатается в консоль.
+lan-run:
+	$(UV) run python scripts/dev/lan_run.py
+
+dev: env deps db-setup reflex-run
+
+lint:
+	$(UV) run ruff check .
+
+fmt:
+	$(UV) run ruff format .
+
+typecheck:
+	$(UV) run mypy --explicit-package-bases src tests scripts
+
+# Дополнительный type-checker: core-срез и baseline, не заменяет mypy.
+typecheck-ty:
+	$(UV) run ty check src/domain src/application src/agent_core src/infrastructure src/bootstrap
+
+# DB-gate: явная тестовая база. Без переменной — понятная инструкция, а не
+# трейсбек pytest; fallback на dev-DSN запрещён.
+check-db: db-setup
+	$(UV) run python scripts/ops/check_test_dsn.py
+	$(UV) run pytest tests/integration -q --require-db
+
+test:
+	$(UV) run pytest
+
+test-ui:
+	$(UV) run pytest tests/e2e --require-ui
+	$(UV) run pytest tests/unit -m browser --require-ui
+
+playwright-install:
+	$(UV) run playwright install chromium
+
+check-fast:
+	$(SH) scripts/quality/pre_commit.sh
+
+hooks-install:
+	$(UV) run python scripts/quality/install_hooks.py
+
+hooks-check:
+	$(UV) run python scripts/quality/install_hooks.py --check
+
+# Быстрый гейт: статика, unit и contract без PostgreSQL и браузера.
+# Полный контур перед пушем — `make check-all`.
+check: lint typecheck
+	$(UV) run ruff format --check .
+	$(UV) run python scripts/quality/semantic_noise.py
+	$(UV) run python scripts/quality/observability_lint.py
+	$(MAKE) policy-check
+	$(MAKE) coverage
+
+check-all:
+	$(MAKE) check
+	$(MAKE) check-db
+	$(MAKE) test-ui
+
+# Политика подавлений PLC0415/S608 исполняется гейтом, а не только тестом:
+# иначе новый `noqa` без причины проходит `make check` незамеченным.
+policy-check:
+	$(UV) run python scripts/quality/ruff_policy.py
+
+# Быстрый контур без внешних сервисов: Chromium-тесты помечены `browser` и
+# измеряются только в `coverage-db`/`test-ui`, а не пропускаются здесь молча.
+coverage:
+	$(UV) run pytest tests/unit tests/contract -m "not browser" --cov=src --cov-report=term:skip-covered --cov-fail-under=75
+
+# Полный контур покрытия с persistence: unit+contract без БД не измеряют
+# PostgreSQL-адаптеры. Запускается только на явной тестовой БД (`--require-db`),
+# поэтому skip в integration здесь запрещён.
+coverage-db:
+	$(UV) run pytest tests/unit tests/contract tests/integration -m "not browser" --require-db --cov=src --cov-branch --cov-report=term:skip-covered --cov-report=xml:coverage.xml --cov-report=json:coverage.json --cov-fail-under=75
+
+audit:
+	$(UV) run python -m devtools.audit run
+
+audit-deps:
+	$(UV) run python -m devtools.audit deps
+
+audit-deps-all:
+	$(UV) run python -m devtools.audit deps-all
+
+audit-osv:
+	$(UV) run python -m devtools.audit osv
+
+audit-sbom:
+	$(UV) run python -m devtools.audit sbom
+
+audit-perf:
+	$(UV) run python -m devtools.audit perf
+
+phase4-triggers:
+	$(UV) run python scripts/ops/phase4_triggers.py
+
+audit-mutation:
+	$(UV) run python -m devtools.audit mutation
+
+audit-list:
+	$(UV) run python -m devtools.audit list
+
+audit-clean:
+	$(UV) run python -m devtools.audit clean
+
+# Алиасы прежних имён: не ломают документацию и привычные команды.
+audit-all: audit-deps-all
+perf: audit-perf
+mutation: audit-mutation
+sbom: audit-sbom
+
+agent-doctor:
+	$(UV) run --project devtools/agent --frozen python -m sisyphus_devtools doctor
+
+agent-check:
+	$(UV) run --project devtools/agent --frozen python -m sisyphus_devtools check --scope fast
+
+agent-diagnose:
+	$(UV) run --project devtools/agent --frozen python -m sisyphus_devtools run diagnose --run-id "$(RUN_ID)"
+
+model-capabilities:
+	$(UV) run python -m scripts.ops.model_capabilities $(ARGS)
+
+agent-toolkit-check:
+	$(UV) run --directory devtools/agent --frozen ruff check .
+	$(UV) run --directory devtools/agent --frozen ruff format --check .
+	$(UV) run --directory devtools/agent --frozen mypy
+	$(UV) run --directory devtools/agent --frozen pytest
+
+agent-mcp:
+	$(UV) run --project devtools/agent --frozen python -m sisyphus_devtools mcp
+
+agent-ui-status:
+	$(UV) run --project devtools/agent --frozen python -m sisyphus_devtools ui status
+
+agent-ui-release:
+	$(UV) run --project devtools/agent --frozen python -m sisyphus_devtools ui release
+
+down: env
+	$(COMPOSE) --profile app down
+
+phoenix-up: env
+	$(COMPOSE) --profile observability up -d --wait phoenix
+	@echo Phoenix UI: http://localhost:6006
+
+phoenix-down: env
+	$(COMPOSE) --profile observability stop phoenix
+
+phoenix-logs: env
+	$(COMPOSE) --profile observability logs -f --tail=100 phoenix
+
+logs: env
+	$(COMPOSE) logs -f --tail=100
+
+clean: env
+	$(COMPOSE) down
+
+clean-volumes: env
+	$(COMPOSE) down -v

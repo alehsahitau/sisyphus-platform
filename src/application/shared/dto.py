@@ -1,0 +1,207 @@
+"""Общие DTO прикладного слоя: команды, запросы и снимок рантайма.
+
+Назначение:
+    Строго типизированные входные и выходные структуры на границе между
+    презентационным слоем (`src.ui_reflex`) и сценариями: команда хода
+    пользователя, запрос исполнения, параметры выбора агента (`Selection`)
+    и снимок фактического режима исполнения.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+from src.domain.entities.models import DEFAULT_LOCALE
+
+if TYPE_CHECKING:
+    from src.domain.value_objects import OnboardingStatus
+
+
+class SelectionSource(StrEnum):
+    """Источник, из которого был разрешён активный агент (`resolve_selection`).
+
+    Порядок приоритета (от высшего к низшему):
+        `COMMAND -> MODES -> SESSION -> PROFILE -> DEFAULT`.
+    """
+
+    COMMAND = 'command'
+    MODES = 'modes'
+    SESSION = 'session'
+    PROFILE = 'profile'
+    DEFAULT = 'default'
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionRequest:
+    """Входные сигналы клиентского UI для разрешения выбранного агента и режима reasoning.
+
+    Attributes:
+        command: Команда выбора агента (например, `'agent.select.assistant'`).
+        modes: Словарь клиентских пикеров `message.modes` (`{'agent': ..., 'model': ..., 'reasoning': ...}`).
+        session_agent_id: Текущий выбранный агент из UI-сессии.
+        chat_profile: Имя активного профиля чата (если используется).
+        user_role: Роль пользователя для серверной ACL-проверки.
+    """
+
+    command: str | None = None
+    modes: dict[str, str] | None = None
+    session_agent_id: str | None = None
+    chat_profile: str | None = None
+    user_role: str = 'user'
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionResult:
+    """Провалидированный на сервере выбор агента, провайдера и уровня reasoning.
+
+    Attributes:
+        agent_id: Идентификатор разрешённого `AgentSpec` в `AgentRegistry`.
+        provider: Выбранный профиль провайдера (`'ollama'`, `'mistral'`, ...).
+        model: Выбранная модель; пусто — модель профиля по умолчанию.
+        reasoning_effort: Уровень рассуждений (`'auto'`, `'high'`, `'low'`).
+        source: Источник выбора (`SelectionSource`).
+    """
+
+    agent_id: str
+    provider: str = 'ollama'
+    model: str = ''
+    reasoning_effort: str = 'auto'
+    source: SelectionSource = SelectionSource.DEFAULT
+
+
+@dataclass(frozen=True, slots=True)
+class SubmitTurnCommand:
+    """Команда пользовательского хода: выбор агента + запуск исполнения.
+
+    Attributes:
+        user_id: Проверенный на сервере идентификатор пользователя (не из payload).
+        user_role: Роль пользователя для серверной ACL-проверки.
+        conversation_id: Пользовательский разговор (`user_id`-scoped).
+        thread_id: Контекст исполнения графа LangGraph (`configurable.thread_id`).
+        prompt: Текст хода (набранный или подтверждённый после диктовки).
+        command: Команда из `Starter`/сообщения (например, `'agent.select.<id>'`).
+        modes: Клиентские пикеры (`agent`, `model`, `reasoning`) — недоверенный ввод.
+        session_agent_id: Ранее выбранный агент из сессии UI (подсказка, не авторитет).
+        chat_profile: Имя профиля чата, если UI его использует.
+        idempotency_key: Ключ повтора команды (пустой — повтор не поддерживается).
+        run_secrets: Кратковременные ключи MCP из сессии браузера (`server_id -> token`).
+            Не логируются, не входят в события и удаляются worker'ом после claim.
+        goal_id: Цель, в рамках которой выпускается запуск; пусто — обычный ход.
+        execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
+    """
+
+    user_id: str
+    user_role: str
+    conversation_id: str
+    thread_id: str
+    prompt: str
+    command: str | None = None
+    modes: dict[str, str] | None = None
+    session_agent_id: str | None = None
+    chat_profile: str | None = None
+    idempotency_key: str = ''
+    run_secrets: dict[str, str] | None = None
+    goal_id: str = ''
+    execution_class: str = 'interactive'
+
+
+@dataclass(frozen=True, slots=True)
+class RunRequest:
+    """Запрос исполнения хода для `RunExecutorPort` (уже после ACL и валидации).
+
+    Attributes:
+        agent_id: Разрешённый сервером агент (`AgentSpec.name`).
+        prompt: Текст хода.
+        user_id: Владелец запуска.
+        conversation_id: Пользовательский разговор.
+        thread_id: Контекст исполнения графа.
+        run_id: Durable-идентификатор запуска (нужен инструментам и журналу операций).
+        provider: Выбранный профиль провайдера; пусто — по умолчанию.
+        model: Выбранная модель; пусто — модель профиля.
+        reasoning: Уровень reasoning из клиентского пикера.
+        goal_id: Цель, в рамках которой исполняется запуск; пусто — обычный ход.
+        execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
+        provider_api_key: Ключ пользовательского провайдера на время запуска.
+            Не хранится в БД, не попадает в `repr`, логи и события.
+        resume_from_checkpoint: Продолжить граф из последнего checkpoint без
+            нового пользовательского хода; `prompt` при этом пуст.
+    """
+
+    agent_id: str
+    prompt: str
+    user_id: str
+    conversation_id: str
+    thread_id: str
+    run_id: str = ''
+    provider: str = ''
+    model: str = ''
+    reasoning: str = ''
+    goal_id: str = ''
+    execution_class: str = 'interactive'
+    provider_api_key: str = field(default='', repr=False)
+    resume_from_checkpoint: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedSessionDTO:
+    """Данные аутентифицированного пользователя для передачи в Presentation Layer.
+
+    Attributes:
+        user_id: Стабильный внутренний идентификатор (`User.id`).
+        username: Логин пользователя.
+        role: Роль доступа (`'admin'`, `'user'`).
+        onboarding_status: Текущий статус онбординга (`OnboardingStatus`).
+        locale: Язык интерфейса аккаунта (`'ru'`/`'en'`); аноним и старые
+            конструкторы без поля получают RU.
+        palette: Схема оформления профиля; `None` — схема поставки. Имя
+            проверяется конфигурацией UI, а не доменом.
+    """
+
+    user_id: str
+    username: str
+    role: str
+    onboarding_status: OnboardingStatus
+    locale: str = DEFAULT_LOCALE
+    palette: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeStatus:
+    """Диагностический снимок рантайма, безопасный для показа пользователю.
+
+    Attributes:
+        execution_mode: Фактический режим исполнения (`inprocess`/`worker`).
+        persistence_backend: Активный бэкенд LangGraph-персистентности.
+        storage_backend: Активный бэкенд хранилища приложения.
+        proposals_backend: Активный бэкенд предложений HITL.
+        memory_read_enabled: Разрешено ли чтение декларативной памяти.
+        memory_write_enabled: Разрешена ли запись памяти.
+        memory_procedural_enabled: Разрешены ли процедурные правила.
+        mcp_enabled: Включены ли пользовательские MCP-коннекторы.
+        notifications_enabled: Включены ли уведомления в шапке.
+        fallback_reason: Причина деградации исполнения; `None`, если режим поддерживаемый.
+    """
+
+    execution_mode: str
+    persistence_backend: str
+    storage_backend: str
+    proposals_backend: str
+    memory_read_enabled: bool
+    memory_write_enabled: bool
+    memory_procedural_enabled: bool
+    mcp_enabled: bool
+    notifications_enabled: bool = False
+    fallback_reason: str | None = None
+
+
+__all__ = [
+    'AuthenticatedSessionDTO',
+    'RunRequest',
+    'RuntimeStatus',
+    'SelectionRequest',
+    'SelectionResult',
+    'SelectionSource',
+    'SubmitTurnCommand',
+]

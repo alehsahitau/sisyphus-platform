@@ -1,0 +1,402 @@
+/**
+ * Лента чата: прижатие к низу, DOM-сглаживание хвоста ответа и копирование.
+ *
+ * Правило прокрутки: пока пользователь у нижней границы, новые сообщения и шаги
+ * остаются видимыми; как только он отлистал вверх — автоскролл замолкает, иначе
+ * чтение истории выдёргивается вниз на каждой дельте. Возврат к низу (или новый
+ * ввод) снова включает прижатие.
+ *
+ * Сглаживание — только DOM и только `requestAnimationFrame`: сервер пишет
+ * дельту пачками, React приносит полный текст, а скрипт показывает префикс и
+ * дописывает остаток по кадрам, меняя лишь `nodeValue` текстовых узлов.
+ * Структура markdown не пересобирается, состояние живёт на конкретном пузыре
+ * `[data-streaming="true"]`, а `prefers-reduced-motion` отключает сглаживание.
+ *
+ * Копирование читает полный текст: на один такт маска снимается (`restore`),
+ * текст берётся из DOM и префикс возвращается (`paint`) в том же задании.
+ *
+ * Контейнер принадлежит `rx.auto_scroll`: он держит базовое прижатие и свой
+ * `ResizeObserver`, который пересоздаётся на каждый рендер. Поэтому здесь нет
+ * своего наблюдателя за высотой: листенер `scroll` вешается один раз на узел
+ * `[data-transcript="true"]` и снимается при его замене.
+ */
+(() => {
+  const TRANSCRIPT = '[data-transcript="true"]';
+  const STREAMING_TEXT = '[data-message="assistant"][data-streaming="true"] [data-message-text]';
+  const STICK_THRESHOLD_PX = 48;
+  const COPIED_MARK_MS = 1500;
+
+  // Ощущения сглаживания, а не метрики: скорость оценивается по приростам,
+  // держится в разумных пределах и догоняет накопленное отставание.
+  const RATE_MIN = 40;
+  const RATE_MAX = 900;
+  const RATE_GAIN = 0.35;
+  const RATE_WINDOW_S = 0.12;
+  const BUFFER_MS = 220;
+  const CATCHUP_S = 0.8;
+  const MAX_CATCHUP_FACTOR = 4;
+  const MAX_FRAME_S = 0.05;
+
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  // Полный текст на текстовый узел: React приносит его целиком, в DOM виден префикс.
+  const nodeState = new WeakMap();
+  let transcript = null;
+  let pinned = true;
+  let lastScrollHeight = 0;
+  let frame = 0;
+  let streamNodes = [];
+  let streamFrame = 0;
+  // Собственная запись в `nodeValue` не должна запускать маску повторно.
+  let selfWriting = false;
+  let rate = 0;
+  let sampleAt = 0;
+  let sampleTotal = 0;
+  let frameAt = 0;
+
+  function distanceToBottom(element) {
+    return element.scrollHeight - element.scrollTop - element.clientHeight;
+  }
+
+  function jumpToBottom() {
+    if (!transcript) return;
+    lastScrollHeight = transcript.scrollHeight;
+    transcript.scrollTop = lastScrollHeight;
+  }
+
+  // Явное действие пользователя (отправка реплики) прокручивается плавно;
+  // при `prefers-reduced-motion` переход мгновенный — так же, как у потока.
+  function glideToBottom() {
+    if (!transcript) return;
+    if (reducedMotion.matches) {
+      jumpToBottom();
+      return;
+    }
+    // Следующая мутация должна снова подхватить прижатие: плавный переход
+    // не обновляет высоту синхронно.
+    lastScrollHeight = 0;
+    transcript.scrollTo({top: transcript.scrollHeight, behavior: 'smooth'});
+  }
+
+  // Явное действие может прийти раньше гидратации ленты или после смены раздела,
+  // когда прошлый узел уже отцеплен: сначала подхватываем текущий, затем крутим.
+  function pinAndGlide() {
+    sync();
+    pinned = true;
+    glideToBottom();
+  }
+
+  function follow() {
+    if (!transcript || !pinned) return;
+    // Прокрутка только при реальном росте: иначе каждый кадр двигал бы ленту.
+    if (transcript.scrollHeight === lastScrollHeight) return;
+    jumpToBottom();
+  }
+
+  function schedule() {
+    if (selfWriting) {
+      // Собственная запись: маску повторим после сброса флага — в одном батче
+      // с ней мог оказаться и новый полный текст React.
+      queueMicrotask(() => {
+        if (!selfWriting) maskStreaming();
+      });
+    } else {
+      // Маска применяется в microtask наблюдателя: полный текст React не успевает
+      // показаться до того, как префикс восстановлен.
+      if (transcriptIdle()) flush();
+      maskStreaming();
+    }
+    if (frame) return;
+    frame = window.requestAnimationFrame(() => {
+      frame = 0;
+      sync();
+      follow();
+    });
+  }
+
+  function sync() {
+    const next = document.querySelector(TRANSCRIPT);
+    if (next === transcript) return;
+    if (transcript) transcript.removeEventListener('scroll', onScroll);
+    transcript = next;
+    lastScrollHeight = 0;
+    streamNodes = [];
+    if (transcript) {
+      transcript.addEventListener('scroll', onScroll, {passive: true});
+      pinned = true;
+      jumpToBottom();
+    }
+  }
+
+  function onScroll() {
+    if (!transcript) return;
+    pinned = distanceToBottom(transcript) <= STICK_THRESHOLD_PX;
+  }
+
+  function transcriptIdle() {
+    // Лента без узла ещё не смонтирована: сглаживать нечего.
+    if (!transcript) return true;
+    return transcript.getAttribute('aria-busy') !== 'true';
+  }
+
+  function textNodes(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.nodeValue) nodes.push(node);
+    }
+    return nodes;
+  }
+
+  function fullLength(node) {
+    const state = nodeState.get(node);
+    return state ? state.full.length : 0;
+  }
+
+  function shownLength(node) {
+    const state = nodeState.get(node);
+    return state ? state.shown : 0;
+  }
+
+  function total(nodes, measure) {
+    let value = 0;
+    for (const node of nodes) value += measure(node);
+    return value;
+  }
+
+  // Внешняя запись (React) приносит полный текст: запоминаем его, а видимый
+  // префикс оставляем прежним. Новый узел показывается целиком, чтобы пузырь
+  // не появлялся пустым и не мигал при первом рендере.
+  function capture(root) {
+    const nodes = textNodes(root);
+    for (const node of nodes) {
+      const value = node.nodeValue;
+      const state = nodeState.get(node);
+      if (!state) {
+        nodeState.set(node, {full: value, shown: value.length});
+        continue;
+      }
+      // Наш собственный префикс — не новый полный текст: иначе посторонняя
+      // мутация в ленте обрезала бы уже полученный, но ещё не показанный хвост.
+      if (value === state.full.slice(0, state.shown)) continue;
+      state.full = value;
+      if (state.shown > value.length) state.shown = value.length;
+    }
+    return nodes;
+  }
+
+  function write(node, value) {
+    if (node.nodeValue === value) return;
+    selfWriting = true;
+    node.nodeValue = value;
+    // Флаг снимается в microtask после observer-callback'а собственной мутации.
+    queueMicrotask(() => {
+      selfWriting = false;
+    });
+  }
+
+  // Показать префикс заданной длины, не меняя структуру DOM. Идемпотентно:
+  // та же длина не порождает записи и не дёргает наблюдатель.
+  function paint(nodes, limit) {
+    let remaining = limit;
+    for (const node of nodes) {
+      const state = nodeState.get(node);
+      if (!state) continue;
+      const take = Math.max(0, Math.min(state.full.length, remaining));
+      state.shown = take;
+      remaining -= take;
+      write(node, state.full.slice(0, take));
+    }
+  }
+
+  // Полный текст на один такт: копирование и чтение не должны зависеть от маски.
+  function restore(nodes) {
+    for (const node of nodes) {
+      const state = nodeState.get(node);
+      if (state) write(node, state.full);
+    }
+  }
+
+  function resetSampling(now) {
+    sampleAt = now || 0;
+    sampleTotal = total(streamNodes, fullLength);
+    rate = 0;
+    frameAt = 0;
+  }
+
+  function updateRate(now, full) {
+    if (!sampleAt) {
+      sampleAt = now;
+      sampleTotal = full;
+      return;
+    }
+    const elapsed = (now - sampleAt) / 1000;
+    if (elapsed < RATE_WINDOW_S) return;
+    const growth = Math.max(0, full - sampleTotal);
+    // Долгая пауза — не медленная запись: окно начинается заново, оценка
+    // темпа остаётся прежней.
+    if (growth > 0 && elapsed <= CATCHUP_S) {
+      const instant = growth / elapsed;
+      rate = rate ? rate * (1 - RATE_GAIN) + instant * RATE_GAIN : instant;
+      rate = Math.min(RATE_MAX, Math.max(RATE_MIN, rate));
+    }
+    sampleAt = now;
+    sampleTotal = full;
+  }
+
+  function maskStreaming() {
+    if (selfWriting) return;
+    if (reducedMotion.matches) {
+      flush();
+      return;
+    }
+    const body = document.querySelector(STREAMING_TEXT);
+    if (!body) {
+      flush();
+      return;
+    }
+    const nodes = capture(body);
+    const restarted = !streamNodes.length || streamNodes[0] !== nodes[0];
+    streamNodes = nodes;
+    if (restarted) resetSampling(window.performance.now());
+    paint(nodes, total(nodes, shownLength));
+    scheduleStream();
+  }
+
+  function scheduleStream() {
+    if (streamFrame) return;
+    if (!streamNodes.length) return;
+    if (total(streamNodes, fullLength) <= total(streamNodes, shownLength)) return;
+    streamFrame = window.requestAnimationFrame(tick);
+  }
+
+  function tick(now) {
+    streamFrame = 0;
+    if (reducedMotion.matches) {
+      flush();
+      return;
+    }
+    if (!document.querySelector(STREAMING_TEXT)) {
+      flush();
+      return;
+    }
+    const full = total(streamNodes, fullLength);
+    const shown = total(streamNodes, shownLength);
+    updateRate(now, full);
+    const dt = frameAt ? Math.min(MAX_FRAME_S, Math.max(0, now - frameAt) / 1000) : MAX_FRAME_S;
+    frameAt = now;
+    const backlog = full - shown;
+    if (backlog <= 0) return;
+    // Буфер гасит пачки опроса, а накопленное сверх него догоняется быстрее.
+    const keep = rate * (BUFFER_MS / 1000);
+    const surplus = backlog - keep;
+    const cap = Math.max(RATE_MIN, rate) * MAX_CATCHUP_FACTOR;
+    const speed = Math.min(surplus > 0 ? rate + surplus / CATCHUP_S : rate, cap);
+    const advance = Math.max(1, speed * dt);
+    paint(streamNodes, Math.min(full, shown + advance));
+    follow();
+    if (shown + advance < full) scheduleStream();
+  }
+
+  // Терминал, отмена, уход со страницы или reduced-motion: показать всё сразу.
+  // Если React уже записал финальный текст, он авторитетнее нашего буфера.
+  function flush() {
+    if (streamFrame) {
+      window.cancelAnimationFrame(streamFrame);
+      streamFrame = 0;
+    }
+    if (!streamNodes.length) return;
+    for (const node of streamNodes) {
+      const state = nodeState.get(node);
+      if (!state) continue;
+      const visible = state.full.slice(0, state.shown);
+      if (node.nodeValue === visible) write(node, state.full);
+      state.shown = (node.nodeValue || '').length;
+    }
+    streamNodes = [];
+    resetSampling(0);
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(
+        () => true,
+        (error) => copyTextFallback(text, error),
+      );
+    }
+    return Promise.resolve(copyTextFallback(text));
+  }
+
+  function copyTextFallback(text, error) {
+    if (error) console.warn('clipboard: запись недоступна, используем fallback');
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch (fallbackError) {
+      console.warn('clipboard: копирование не выполнено');
+    }
+    area.remove();
+    return copied;
+  }
+
+  function answerText(button) {
+    const bubble = button.closest('[data-message]');
+    const body = bubble ? bubble.querySelector('[data-message-text]') : null;
+    if (!body) return '';
+    const nodes = textNodes(body);
+    // restore → чтение → paint в одном задании: полный текст копируется без
+    // видимого скачка, потому что рендер происходит после возврата префикса.
+    restore(nodes);
+    const text = body.innerText.trim();
+    paint(nodes, total(nodes, shownLength));
+    return text;
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.shiftKey) return;
+    if (event.target instanceof Element && event.target.closest('[data-chat-input]')) {
+      pinAndGlide();
+    }
+  }, true);
+
+  document.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (target.closest('[data-action="send"], [data-action="queue"]')) {
+      pinAndGlide();
+    }
+
+    const copy = target.closest('[data-answer-action="copy"]');
+    if (!copy) return;
+    const text = answerText(copy);
+    if (!text) return;
+    copyText(text).then((copied) => {
+      copy.setAttribute('data-copied', copied ? 'true' : 'false');
+      window.setTimeout(() => copy.removeAttribute('data-copied'), COPIED_MARK_MS);
+    });
+  }, true);
+
+  reducedMotion.addEventListener('change', (event) => {
+    if (event.matches) flush();
+  });
+  window.addEventListener('pagehide', flush);
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', sync, {once: true});
+  } else {
+    sync();
+  }
+  new MutationObserver(schedule).observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ['data-streaming', 'aria-busy'],
+  });
+})();

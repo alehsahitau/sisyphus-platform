@@ -1,0 +1,355 @@
+# Оформление: приоритет init -> env (SISYPHUS_UI_*) -> .env -> файл -> secrets.
+# Палитра — парами "#RRGGBB@#RRGGBB" (светлая@тёмная), тёмная — класс `.dark`.
+
+schema_version = 1
+# Схема поставки: имя блока [palettes.<имя>]. Пользователь может выбрать другую
+# схему в настройках (`app.users.palette`), поэтому все блоки уходят в CSS.
+default_palette = "coral"
+
+[brand]
+# Имя бренда: title страниц и видимые заголовки workspace.
+name = "Sisyphus"
+# Язык документа (`rx.App(html_lang=...)`).
+html_lang = "ru"
+# Короткое описание продукта: meta description и OG на служебных страницах.
+short_description = "Личное рабочее пространство с ассистентом: задачи, память и подтверждаемые действия."
+# Одна OG-карточка продукта (1200×630): файл в assets/, путь от корня сайта.
+og_image = "/og-default.png"
+# Цвет панели браузера: светлая@тёмная. У meta-тега свой потребитель, поэтому
+# значение задаётся явно и держится равным tokens.surface_chrome: панель
+# браузера на мобильном продолжает шапку, а не спорит с ней.
+theme_color = "#F7F8FA@#14171B"
+# Публичный адрес стенда для canonical/og:url. Пусто — теги не рендерятся,
+# а og:image остаётся относительным (ограничение локального стенда).
+public_base_url = ""
+
+[theme]
+# Нативные props `rx.theme`; допустимые значения проверяются в UiConfig.
+# tomato — ближайшая к бренду шкала Radix; slate даёт холодный нейтральный ряд.
+accent_color = "tomato"
+gray_color = "slate"
+# large = 6 px у Radix-компонентов; `full` в Radix Themes означает 9999 px и
+# превращает кнопки в пилюли, поэтому шкалу контролов (8 px) задаёт
+# `design.theme.radius_style` селекторами `.rt-*`, а не тема.
+radius = "large"
+scaling = "100%"
+panel_background = "solid"
+# Radix-фон выключен: холст красит `surface_page` (design.theme.page_background_css),
+# иначе gray-1 Radix перекрывает роль страницы и карточка не отличается от неё.
+has_background = false
+# `inherit` — тёмная тема переключается классом `.dark` на корне документа.
+appearance = "inherit"
+# Значение для `rx.Config(default_color_mode=...)`: по умолчанию как в ОС.
+default_color_mode = "system"
+
+[layout]
+# Геометрия shell. Одноразовые ширины полей и `width='100%'` остаются в коде:
+# это не параметры workspace, а свойство конкретного компонента.
+chat_sidebar_width = "260px"
+chat_sidebar_min_width = "220px"
+nav_width = "224px"
+docs_nav_width = "260px"
+docs_nav_min_width = "220px"
+nav_collapsed_width = "3.5rem"
+header_height = "64px"
+# Единая колонка продукта: лента чата, композер, карточки разделов и пустые
+# состояния стоят на одной оси. 720 px — читательская колонка макета.
+content_width = "720px"
+chat_max_width = "720px"
+# Предел рабочей области: full-bleed зоны (diff, таблицы) шире колонки.
+workspace_max_width = "1280px"
+page_padding = "24px"
+# Правая панель контекста: статична на широком экране, ниже предела — drawer.
+inspector_width = "320px"
+# Высота коробки сообщений read-only просмотра ссылки. Рабочий чат высоту не
+# задаёт: транскрипт растягивается flex-контейнером панели.
+messages_height = "55vh"
+auth_card_width = "360px"
+auth_min_height = "80vh"
+# Композер и welcome-блок стоят в той же колонке, что и лента: ширина не
+# прыгает после первого сообщения.
+composer_max_width = "720px"
+welcome_max_width = "720px"
+# Ширина колонки формы: поле не растягивается на всю область — осознанное
+# исключение из `content_width` для плотных форм.
+form_width = "560px"
+# Карточки разделов и пустые состояния — на той же оси, что лента чата.
+panel_width = "720px"
+# Колонка прозы: справка и вводные тексты. 720 px ≈ 70–80 символов в строке.
+reading_width = "720px"
+# Ширина выезжающей шторки: история чата и мобильное меню.
+drawer_width = "18rem"
+
+[sizes]
+# Плотность интерфейса. touch_min — норма доступности одиночного действия,
+# touch_compact — строка списка, row — пункт меню и шаг действия.
+touch_min = "44px"
+touch_compact = "32px"
+row = "40px"
+# Минимальная высота композера: одна строка поля плюс ряд действий.
+composer_height = "64px"
+
+[icons]
+# Глифы `rx.icon(size=...)`: целые px без единиц. sm — метка в строке,
+# md — действие в строке, lg — пункт меню, xl — знак бренда.
+sm = 14
+md = 16
+lg = 18
+xl = 20
+
+[borders]
+# Толщина без цвета: цвет приходит из токенов border_*. hairline — разделитель,
+# focus — кольцо keyboard-focus, accent — полоса diff/notice/blockquote.
+hairline = "1px"
+focus = "2px"
+accent = "3px"
+
+[layers]
+# Порядок наложения: больше — выше, и это отношение и есть инвариант.
+# critical — skip-link: он обязан быть выше любой панели.
+header = 10
+sidebar = 20
+drawer = 30
+popover = 100
+critical = 1000
+
+[motion]
+# fast — отклик hover, base — анимация панели, slow — вход стартового экрана;
+# 400 ms — предел: дольше переход попал бы в снимок кадра.
+fast = "120ms"
+base = "180ms"
+slow = "400ms"
+easing = "cubic-bezier(0.16, 1, 0.3, 1)"
+
+[radii]
+# Theme radius управляет только Radix-компонентами; собственные `rx.box` берут
+# значения отсюда. Одна шкала 8/16/24: control — контролы и бейджи, surface —
+# мелкие плоскости, card — карточки, panel — панели, pill — круглые таргеты.
+control = "8px"
+surface = "8px"
+card = "16px"
+panel = "24px"
+compact = "4px"
+pill = "999px"
+
+[typography]
+# Шкала кеглей (rem): body — базовый UI, display — заголовок экрана, hero —
+# стартовый заголовок, markdown_font_size — ответ ассистента. Плотные Radix-строки
+# остаются на `size='2'` (14 px): это интерфейсный слой.
+body = "0.875rem"
+display = "2.25rem"
+hero = "2.75rem"
+lead = "0.9375rem"
+body_sm = "0.8125rem"
+meta = "0.75rem"
+micro = "0.6875rem"
+# Ответы читаются отдельной шкалой: свой кегль и воздушный интерлиньяж, иначе
+# плотный интерфейс задаёт ритм длинному тексту.
+markdown_font_size = "0.9375rem"
+line_height = 1.6
+markdown_line_height = 1.75
+paragraph_spacing = "0.6em"
+# Размер inline-кода и блоков кода.
+code_font_size = "0.875em"
+
+[spacing]
+# Сетка внутренних отступов собственных поверхностей: кратна 4 px, чтобы
+# поля, карточки и композер стояли на одной оси.
+gap_xs = "4px"
+gap_sm = "8px"
+gap_md = "16px"
+gap_lg = "24px"
+
+[shadows]
+# Возвышение: `card` — волосок под плоскостью, `raised` — мягкая тень слоя над
+# карточкой (композер, поповер). В светлой теме `raised` совпадает с карточкой по
+# тону, поэтому границу держат `border_control` и тень. Форма проверяется валидатором.
+card = "0 1px 2px rgba(16, 20, 28, 0.03)"
+raised = "0 12px 36px rgba(39, 49, 62, 0.04)"
+
+[datetime]
+# Форматы клиентского момента. Локали — отдельные поля, потому что ветки
+# `rx.cond` литеральные: динамическая локаль тянет в бандл все локали moment.
+# `short_*` повторяет серверный `format_short_datetime`, `title` даёт год и пояс.
+short_ru = "DD.MM HH:mm"
+short_en = "MMM D, HH:mm"
+title = "D MMMM YYYY, HH:mm [UTC]"
+
+[components]
+# Геометрия общих блоков, повторяющаяся больше одного раза. Одноразовые ширины
+# полей и вёрстка конкретного экрана остаются в коде.
+icon_tile = "36px"
+empty_icon = 32
+welcome_motif = 32
+tile_min_height = "7rem"
+approvals_max_height = "40vh"
+bubble_max_width = "90%"
+composer_field_max_rows = 5
+
+# Семантические токены: "<палитра>.<оттенок Radix, 1..12>" следует за темой,
+# "#RRGGBB@#RRGGBB" — бренд-цвет светлая@тёмная (одиночный HEX только при light).
+# Произвольный CSS не принимается; `src/ui_reflex/design/theme.py` даёт `--sis-*`.
+
+# Схема поставки: полный набор ролей. Новая схема задаёт только отличия.
+[palettes.coral.tokens]
+# Три уровня текста + метаданные: иерархия держится размером и весом
+# (typography.*), а оттенок обязан проходить 4.5:1 на любой из поверхностей.
+text_primary = "#293039@#E9EBED"
+text_secondary = "#48505A@#C3C9D1"
+# Радикс-шаги 9–10 — solid-фоны, а не текст; для мелких подписей нужен 4.5:1.
+text_muted = "#5F6873@#A5ADB8"
+# Четвёртый уровень: только на карточке и холсте; на залитой плашке — muted.
+text_subtle = "#626B76@#98A2AE"
+# Placeholder поля ввода: отдельная роль, потому что Radix-серый (3.80:1)
+# не добирает AA на приподнятой поверхности.
+text_placeholder = "#6B7280@#9BA3AC"
+
+border_default = "#E2E6EB@#30363F"
+border_strong = "#7A828B@#7A828B"
+# Граница поля ввода: единственный признак контрола, поэтому обязана давать 3:1.
+border_control = "#7A828B@#7B8593"
+# Кольцо keyboard-focus: графитовое, а не акцентное — фокус не должен читаться
+# как действие. Геометрию держит `design/focus.py` (2 px + 2 px offset).
+focus_ring = "#3E4552@#C3CAD4"
+
+# Лестница поверхностей: холст темнее хрома, карточка — самая светлая плоскость,
+# raised отделяется от неё границей и тенью. В тёмной теме порядок тот же.
+surface_page = "#F3F5F8@#0B0D10"
+surface_card = "#FFFFFF@#171A1F"
+surface_sunken = "#EDF0F4@#0F1215"
+surface_raised = "#FFFFFF@#1E2228"
+# Хром оболочки: шапка, рейл, drawer. Светлее холста, чтобы каркас читался
+# отдельной плоскостью, а не провалом в контент.
+surface_chrome = "#F7F8FA@#14171B"
+# Активный пункт навигации: своя заливка и свой текст, не совпадающие ни с
+# выделением текста, ни с пузырём пользователя.
+nav_active_bg = "#FFF1ED@#3A2019"
+nav_active_text = "#C6331B@#FF8975"
+
+message_user_bg = "#E9EDF4@#20262E"
+message_assistant_bg = "#FFFFFF@#171A1F"
+# Заливка hover и «колодцев» внутри контента: отдельная роль, не хром.
+surface_muted_bg = "#EDF0F4@#20252C"
+# Единственная Radix-ссылка: панель идёт за оттенком темы.
+surface_panel_bg = "gray.1"
+selection_bg = "#DCE3EC@#2B3139"
+selection_text = "#293039@#E9EBED"
+accent_text = "#C6331B@#FF8975"
+
+# Две роли коралла: бренд-знак (`accent_brand`) и действие (`accent_solid`,
+# `accent_text`). Знак проходит порог графики 3:1 на карточке, текст на знаке
+# читается через `on_brand`; ссылки и заливка действия держат AA как текст.
+accent_brand = "#FA573E@#FF7A61"
+on_brand = "#20262D@#1B1F24"
+accent_solid = "#C6331B@#FF7A61"
+accent_solid_hover = "#A82A15@#FF9480"
+accent_subtle_bg = "#FFF1ED@#3A2019"
+accent_subtle_border = "#F2C6BB@#995B49"
+on_accent = "#FFFFFF@#1B1F24"
+on_danger = "#FFFFFF@#1B1F24"
+danger_solid = "#A7241B@#FFAAA3"
+danger_solid_hover = "#8F1D15@#FFBDB8"
+
+notice_bg = "#FFF4D6@#3A2C12"
+notice_soft_bg = "#FFFAEB@#2F2410"
+warning_text = "#865000@#F3C477"
+
+success_bg = "#EDF6EF@#1D2C22"
+success_text = "#286A43@#94D5A6"
+# Заливка подтверждающего действия: Radix green-9 под белым текстом даёт 3.2:1.
+success_solid = "#286A43@#94D5A6"
+success_solid_hover = "#1F5A37@#A6E4B7"
+on_success = "#FFFFFF@#1B1F24"
+danger_bg = "#FDECEA@#2E1D1C"
+danger_text = "#A7241B@#FFAAA3"
+
+diff_added_bg = "#EDF6EF@#1D2C22"
+diff_removed_bg = "#FDECEA@#2E1D1C"
+diff_added_text = "#286A43@#94D5A6"
+diff_removed_text = "#A7241B@#FFAAA3"
+
+# Плюс/минус: цвет и знак всегда вместе, иначе зелёный и красный неразличимы
+# в градациях серого.
+kpi_up_bg = "#EDF6EF@#1D2C22"
+kpi_up_text = "#286A43@#94D5A6"
+kpi_down_bg = "#FDECEA@#2E1D1C"
+kpi_down_text = "#A7241B@#FFAAA3"
+# Выделение «лучший вариант»: жёлтая плашка с тёмным текстом (9.92:1).
+highlight_bg = "#FFDD2D@#FFDD2D"
+highlight_text = "#293039@#293039"
+
+# Вторая схема поставки: графитовая мастерская. Синий — действие, коралл — только
+# фирменный знак. Схема полная: недостающие роли иначе пришли бы из коралловой
+# палитры и дали гибрид. Radix-акцент свой, иначе soft-варианты остались бы на tomato.
+[palettes.graphite]
+accent_color = "blue"
+gray_color = "gray"
+
+[palettes.graphite.tokens]
+text_primary = "#1F1F1F@#D4D4D4"
+text_secondary = "#454545@#BFBFBF"
+text_muted = "#5F6368@#A6A6A6"
+text_subtle = "#666666@#969696"
+text_placeholder = "#6B6B6B@#9A9A9A"
+
+border_default = "#D4D4D4@#3C3C3C"
+border_strong = "#7A7A7A@#858585"
+border_control = "#7A7A7A@#858585"
+# Кольцо фокуса остаётся графитовым: с синим действием акцентный фокус снова
+# читался бы как действие, а это дефект, зафиксированный в документации.
+focus_ring = "#3E4552@#C3CAD4"
+
+surface_page = "#F3F3F3@#181818"
+surface_card = "#FFFFFF@#202020"
+surface_sunken = "#ECECEC@#141414"
+surface_raised = "#FFFFFF@#252526"
+surface_chrome = "#F8F8F8@#1F1F1F"
+surface_muted_bg = "#E8E8E8@#2A2D2E"
+surface_panel_bg = "gray.1"
+
+nav_active_bg = "#D8E2EE@#243244"
+nav_active_text = "#1F1F1F@#FFFFFF"
+selection_bg = "#CFE5FA@#264F78"
+selection_text = "#1F1F1F@#FFFFFF"
+message_user_bg = "#E8EDF2@#292D32"
+message_assistant_bg = "#FFFFFF@#202020"
+
+accent_text = "#005FB8@#75BEFF"
+accent_brand = "#C6331B@#FF8A75"
+on_brand = "#FFFFFF@#1F1F1F"
+# Тёмная заливка на шаг темнее предложенной: #0078D4 с белым текстом даёт 4.53,
+# то есть проходит AA на 0.03 — любой сдвиг оттенка ломает порог.
+accent_solid = "#005FB8@#0068B8"
+accent_solid_hover = "#004F9A@#005A9E"
+accent_subtle_bg = "#E8F2FC@#182F45"
+accent_subtle_border = "#7FB2E5@#2F5C86"
+on_accent = "#FFFFFF@#FFFFFF"
+
+notice_bg = "#FFF4D6@#382D16"
+notice_soft_bg = "#FFF9E8@#2E2511"
+warning_text = "#805700@#E5C07B"
+
+success_bg = "#EAF6EC@#193323"
+success_text = "#216E39@#89D185"
+success_solid = "#216E39@#2E7D46"
+success_solid_hover = "#1B5A2F@#34804A"
+on_success = "#FFFFFF@#FFFFFF"
+
+danger_bg = "#FDECEC@#3B2023"
+danger_text = "#A1262C@#F48771"
+danger_solid = "#A1262C@#B3333A"
+danger_solid_hover = "#8A1E24@#C24047"
+on_danger = "#FFFFFF@#FFFFFF"
+
+diff_added_bg = "#EAF6EC@#1E3328"
+diff_removed_bg = "#FDECEC@#3B2528"
+diff_added_text = "#216E39@#A3D9A5"
+diff_removed_text = "#A1262C@#F2A8A8"
+
+kpi_up_bg = "#EAF6EC@#193323"
+kpi_up_text = "#216E39@#89D185"
+kpi_down_bg = "#FDECEC@#3B2023"
+kpi_down_text = "#A1262C@#F48771"
+
+highlight_bg = "#FFDD2D@#FFDD2D"
+highlight_text = "#1F1F1F@#1F1F1F"

@@ -1,0 +1,333 @@
+"""Решение человека по HITL-предложению: approve/reject в одной транзакции.
+
+Батчевый HITL: `Command(resume=...)` принимает решения позиционно, поэтому resume
+данных выдаются только когда решены все предложения batch'а. Проверка владельца
+и запись решения идут под lock'ом proposal+run, чтобы решение и состояние
+запуска не разошлись. Подтверждение не мутирует пользовательские данные: оно
+разрешает side effect (внешний вызов, обращение) при продолжении запуска.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from src.application.approvals.dto import ApprovalResult, Decision, Proposal, ProposalStatus
+from src.application.approvals.proposal_service import SUPPORT_ISSUE_SECTION, proposal_kind
+from src.application.errors import (
+    AlreadyResolvedError,
+    ApplicationError,
+    ForbiddenError,
+    InternalApplicationError,
+    InvalidCommandError,
+)
+from src.application.events import RunStatus
+from src.application.shared.time_limits import ONE_DAY_TTL
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from src.application.approvals.ports import (
+        ProposalDecisionContext,
+        ProposalDecisionUnitOfWorkPort,
+        ProposalRepositoryPort,
+    )
+# Прикладной слой не импортирует infrastructure: namespace `src.*` подключён в setup_logging.
+_log = logging.getLogger(__name__)
+
+
+class ResolveApprovalUseCase:
+    """Обработать решение человека по предложению (approve/reject) идемпотентно.
+
+    Батчевый HITL: один interrupt может содержать несколько `action_requests`.
+    `Command(resume=...)` принимает решения позиционно, поэтому resume запускается
+    только когда решены **все** предложения batch'а, и решения идут в порядке
+    `action_index`. До этого `resume_decisions` пуст, а UI ждёт остальные карточки.
+
+    Вся проверка и запись идут в одной транзакции (`ProposalDecisionUnitOfWorkPort`):
+    proposal и run читаются `FOR UPDATE`, поэтому approve/reject не гоняются.
+    """
+
+    def __init__(
+        self,
+        *,
+        uow: ProposalDecisionUnitOfWorkPort,
+        clock: Callable[[], datetime] | None = None,
+        id_factory: Callable[[], str] | None = None,
+        approval_ttl: timedelta = ONE_DAY_TTL,
+    ) -> None:
+        """Собрать сценарий.
+
+        Args:
+            uow: Единица работы с lock'ом proposal+run и транзакционными портами.
+            clock: Источник времени.
+            id_factory: Генератор идентификаторов решений.
+            approval_ttl: Срок жизни pending-предложения.
+        """
+        self._uow = uow
+        self._clock = clock or (lambda: datetime.now(tz=UTC))
+        self._id_factory = id_factory or (lambda: uuid4().hex)
+        self._approval_ttl = approval_ttl
+
+    async def execute(
+        self,
+        *,
+        actor_user_id: str,
+        proposal_id: str,
+        decision: str,
+        comment: str = '',
+    ) -> ApprovalResult:
+        """Применить решение пользователя.
+
+        Args:
+            actor_user_id: Проверенный principal (не из payload).
+            proposal_id: Предложение.
+            decision: `approve` или `reject`.
+            comment: Причина отклонения (для журнала решений).
+
+        Returns:
+            `ApprovalResult`; `resume_decisions` пуст, пока не решены все предложения batch'а.
+
+        Raises:
+            InvalidCommandError: Некорректное решение.
+            ForbiddenError: Решение принимает не владелец предложения.
+            AlreadyResolvedError: Предложение уже решено/истекло, запуск не ждёт решения.
+        """
+        if decision not in {'approve', 'reject'}:
+            raise InvalidCommandError('Решение должно быть approve или reject.', details={'decision': decision})
+
+        async with self._uow.begin(proposal_id=proposal_id) as context:
+            return await self._resolve_locked(
+                context,
+                actor_user_id=actor_user_id,
+                decision=decision,
+                comment=comment,
+            )
+
+    async def _resolve_locked(
+        self,
+        context: ProposalDecisionContext,
+        *,
+        actor_user_id: str,
+        decision: str,
+        comment: str,
+    ) -> ApprovalResult:
+        """Выполнить решение внутри уже открытой транзакции."""
+        proposal = context.proposal
+        if proposal.user_id != actor_user_id:
+            _log.warning(
+                'решение HITL отклонено: действует не владелец',
+                extra={
+                    'proposal_id': proposal.proposal_id,
+                    'run_id': proposal.run_id,
+                    'actor_user_id': actor_user_id,
+                    'owner_user_id': proposal.user_id,
+                },
+            )
+            raise ForbiddenError('Решение по предложению может принять только его владелец.')
+
+        existing = await context.proposals.get_decision(proposal.proposal_id)
+        if existing is not None:
+            _log.debug(
+                'решение уже записано, возвращён сохранённый результат',
+                extra={'proposal_id': proposal.proposal_id, 'decision': existing.decision},
+            )
+            return await self._existing_result(proposal, existing, context.proposals)
+
+        self._require_pending(proposal)
+        self._require_awaiting_decision(proposal, context.run_status)
+        now = self._clock()
+        self._require_not_expired(proposal, now)
+
+        recorded = Decision(
+            decision_id=f'dec_{self._id_factory()[:16]}',
+            proposal_id=proposal.proposal_id,
+            actor_id=actor_user_id,
+            decision='approve' if decision == 'approve' else 'reject',
+            comment=comment,
+            created_at=now,
+        )
+        updated = await context.proposals.decide(decision=recorded, now=now)
+        conflict = await self._concurrent_conflict(proposal, recorded, context.proposals)
+        if conflict is not None:
+            return conflict
+        if updated is None:
+            # Конкурентное решение: если оно совпадает — идемпотентный ответ, иначе конфликт.
+            concurrent = await context.proposals.get_decision(proposal.proposal_id)
+            if concurrent is not None:
+                return await self._existing_result(proposal, concurrent, context.proposals)
+            raise AlreadyResolvedError(
+                'Предложение уже обработано.',
+                details={'proposal_id': proposal.proposal_id},
+            )
+
+        applied = decision == 'approve'
+        _log.info(
+            'решение по предложению записано',
+            extra={
+                'proposal_id': updated.proposal_id,
+                'run_id': updated.run_id,
+                'decision': recorded.decision,
+                'section': updated.section,
+                'applied': applied,
+            },
+        )
+        resume_decisions = await self._batch_decisions(updated, context.proposals)
+        status_message = _decision_status_message(updated, applied=applied)
+        if not resume_decisions:
+            status_message += ' Ожидайте решения по остальным карточкам.'
+        return ApprovalResult(
+            proposal=updated,
+            decision=recorded,
+            applied=applied,
+            status_message=status_message,
+            resume_decisions=resume_decisions,
+        )
+
+    @staticmethod
+    def _require_pending(proposal: Proposal) -> None:
+        """Отказать в решении по истёкшему или уже вытесненному предложению."""
+        if proposal.status is ProposalStatus.PENDING:
+            return
+        # Истёкшее предложение нельзя подтверждать: side effect выполнялся бы без
+        # действующего права пользователя на это решение (TTL/терминальный run
+        # уже закрыли карточку).
+        raise AlreadyResolvedError(
+            'Предложение больше не ожидает решения.',
+            details={'proposal_id': proposal.proposal_id, 'status': proposal.status.value},
+        )
+
+    @staticmethod
+    def _require_awaiting_decision(proposal: Proposal, run_status: RunStatus | None) -> None:
+        """Решение принимается только пока запуск ждёт HITL."""
+        if run_status is RunStatus.AWAITING_DECISION:
+            return
+        raise AlreadyResolvedError(
+            'Запуск больше не ожидает решения.',
+            details={
+                'proposal_id': proposal.proposal_id,
+                'run_id': proposal.run_id,
+                'run_status': run_status.value if run_status is not None else None,
+            },
+        )
+
+    def _require_not_expired(self, proposal: Proposal, now: datetime) -> None:
+        """Отказать, если предложение старше TTL (даже если TTL-политика ещё не сработала)."""
+        created_at = proposal.created_at or now
+        if now - created_at <= self._approval_ttl:
+            return
+        raise AlreadyResolvedError(
+            'Срок подтверждения истёк. Повторите запрос.',
+            details={'proposal_id': proposal.proposal_id},
+        )
+
+    async def _concurrent_conflict(
+        self,
+        proposal: Proposal,
+        recorded: Decision,
+        proposals: ProposalRepositoryPort,
+    ) -> ApprovalResult | None:
+        """Вернуть ответ по чужому решению, если конкурентный клик успел первым."""
+        stored = await proposals.get_decision(proposal.proposal_id)
+        if stored is None or stored.decision_id == recorded.decision_id:
+            return None
+        updated = await proposals.get(proposal.proposal_id) or proposal
+        return await self._existing_result(updated, stored, proposals)
+
+    async def _batch_decisions(
+        self,
+        proposal: Proposal,
+        proposals: ProposalRepositoryPort,
+    ) -> tuple[dict[str, str], ...]:
+        """Собрать решения batch'а в порядке `action_index`; пусто, если решены не все."""
+        # Предложения с пустым batch_id (до миграции batch) не склеиваются в один batch.
+        batch = (
+            (proposal,)
+            if proposal.batch_id == ''
+            else await proposals.list_by_batch(run_id=proposal.run_id, batch_id=proposal.batch_id)
+        )
+        decisions: list[dict[str, str]] = []
+        stored = await proposals.get_decisions([item.proposal_id for item in batch])
+        for item in batch:
+            decision = stored.get(item.proposal_id)
+            if decision is None:
+                return ()
+            decisions.append({'type': decision.decision})
+        return tuple(decisions)
+
+    async def _existing_result(
+        self,
+        proposal: Proposal,
+        decision: Decision,
+        proposals: ProposalRepositoryPort,
+    ) -> ApprovalResult:
+        """Идемпотентный ответ для уже принятого решения."""
+        applied = decision.decision == 'approve' and proposal.status is ProposalStatus.APPROVED
+        resume_decisions = await self._batch_decisions(proposal, proposals)
+        status_message = _existing_status_message(proposal, applied=applied)
+        if not resume_decisions:
+            status_message += ' Ожидайте решения по остальным карточкам.'
+        return ApprovalResult(
+            proposal=proposal,
+            decision=decision,
+            applied=applied,
+            status_message=status_message,
+            resume_decisions=resume_decisions,
+        )
+
+
+def _decision_status_message(proposal: Proposal, *, applied: bool) -> str:
+    """Текст статуса для UI: зависит от вида предложения, а не только от решения."""
+    kind = proposal_kind(proposal)
+    if kind == SUPPORT_ISSUE_SECTION:
+        return 'Обращение в поддержку подтверждено.' if applied else 'Обращение в поддержку отклонено.'
+    return 'Вызов внешнего инструмента подтверждён.' if applied else 'Вызов внешнего инструмента отклонён.'
+
+
+def _existing_status_message(proposal: Proposal, *, applied: bool) -> str:
+    """Идемпотентный текст для уже принятого решения."""
+    kind = proposal_kind(proposal)
+    if kind == SUPPORT_ISSUE_SECTION:
+        return (
+            'Решение уже принято: обращение подтверждено.' if applied else 'Решение уже принято: обращение отклонено.'
+        )
+    return 'Решение уже принято: внешний вызов подтверждён.' if applied else 'Решение уже принято: вызов отклонён.'
+
+
+#: Код envelope операции → типизированная ошибка прикладного слоя. Неизвестный
+#: код — `internal`, а не ошибка ввода: незапланированный исход нельзя выдавать
+#: за 422 и подсказывать пользователю «исправьте ввод».
+_ERROR_BY_CODE: dict[str, type[ApplicationError]] = {
+    'forbidden': ForbiddenError,
+    'invalid_argument': InvalidCommandError,
+    'internal': InternalApplicationError,
+}
+
+
+def code_for(source: Exception | str, *, message: str, proposal_id: str) -> ApplicationError:
+    """Перевести исключение действия или код envelope в типизированную ошибку.
+
+    Args:
+        source: Исключение из write-операции либо `error_code` её envelope.
+        message: Безопасный текст для пользователя.
+        proposal_id: Предложение, к которому относится решение (без PII).
+
+    Returns:
+        Типизированная `ApplicationError`.
+    """
+    details = {'proposal_id': proposal_id}
+    if isinstance(source, str):
+        error_type = _ERROR_BY_CODE.get(source, InternalApplicationError)
+        if error_type is InternalApplicationError:
+            message = 'Внутренняя ошибка при обработке решения. Повторите попытку.'
+        return error_type(message, details=details)
+    if isinstance(source, ApplicationError):
+        return source
+    if isinstance(source, ValueError):
+        return InvalidCommandError(message, details=details)
+    return InternalApplicationError('Внутренняя ошибка при обработке решения. Повторите попытку.', details=details)
+
+
+__all__ = ['ResolveApprovalUseCase', 'code_for']

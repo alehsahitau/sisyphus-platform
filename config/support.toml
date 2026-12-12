@@ -1,0 +1,7 @@
+# Единственная внешняя запись поддержки: обращение в GitHub после HITL.
+# Токен здесь не хранится: SUPPORT_GITHUB__TOKEN из environment/.env.local или
+# secrets. Без токена агент поддержки работает read-only, инструмент не создаётся.
+[github]
+enabled = true
+repo = "alehsahitau/sisyphus"
+labels = []

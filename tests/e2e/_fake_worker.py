@@ -1,0 +1,270 @@
+"""Детерминированный worker для E2E: тот же durable-контур, но без LLM.
+
+Запускается отдельным процессом (`python -m tests.e2e._fake_worker`), чтобы E2E
+проверял реальную границу worker'а: UI принимает запуск, worker захватывает его по
+lease, пишет события в `app.run_events`, а UI читает журнал по курсору.
+
+Этот модуль — тестовая инфраструктура, а не продуктовый код: он не входит в `src/`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+from typing import TYPE_CHECKING
+
+from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
+from src.application.events import EventKind, RunStatus, RuntimeEvent
+from src.application.runs.worker import RunWorker
+from src.bootstrap import bootstrap_app_container
+from src.infrastructure.config.env import load_env_file
+from src.infrastructure.runtime import run_compatible
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from src.application.approvals.proposal_service import ProposalService
+    from src.application.shared.dto import RunRequest
+    from src.application.shared.ports import ResumeRequest
+
+#: Владелец, чьи запуски обслуживает фейковый worker (не трогаем чужие runs).
+_E2E_USER = os.getenv('SISYPHUS_REFLEX_USER_ID', 'e2e-reflex-user')
+
+#: Префикс медленного запуска: он остаётся живым, пока UI проверяет reload и отмену.
+_SLOW_PREFIX = 'slow:'
+
+#: Префикс HITL-запуска: worker создаёт durable-предложение и паркует run в
+#: `awaiting_decision`, чтобы E2E проверял карточку и решение без LLM.
+_HITL_PREFIX = 'hitl:'
+
+#: Префикс сбоя: терминальный `failed` с безопасной причиной. Нужен reload-сценарию:
+#: после перезагрузки UI обязан восстановить статус и текст причины из журнала.
+_FAIL_PREFIX = 'fail:'
+_FAIL_MESSAGE = 'E2E: провайдер недоступен.'
+
+#: Нейтральное имя инструмента и аргументы: ProposalService создаёт
+#: `mcp_tool`-предложение без профиля, цитат и внешних зависимостей.
+_HITL_TOOL = 'mcp__e2e_demo_tool'
+_HITL_ARG_VALUE = 'e2e-подтверждение'
+
+#: Финал продолжения после решения: UI должен увидеть, что журнал пошёл дальше.
+_HITL_CONTINUED = 'e2e-hitl: продолжение завершено'
+
+#: Сколько секунд медленный запуск удерживается в `running`.
+_SLOW_SECONDS = float(os.getenv('SISYPHUS_E2E_SLOW_SECONDS', '15'))
+
+#: Дельта длиннее порога батчирования worker'а (`delta_flush_chars` = 64), чтобы
+#: частичный ответ попал в журнал до reload, а не остался в буфере до финала.
+_SLOW_DELTA = 'e2e-медленный ответ: работа ещё идёт, пожалуйста, дождитесь финального результата. '
+
+
+class FakeExecutor:
+    """Сценарий успешного хода: дельты, финал и терминальный `completed`.
+
+    `slow:` держит запуск живым заданное время — на нём E2E проверяет reload
+    посреди исполнения и кооперативную отмену. `hitl:` создаёт durable-предложение
+    и переводит запуск в `awaiting_decision`: карточка и решение проверяются без
+    LLM, но через настоящую БД и worker-границу. Модель не вызывается.
+    """
+
+    def __init__(self, *, proposals: ProposalService) -> None:
+        """Сохранить серверный сервис предложений для HITL-сценария."""
+        self._proposals = proposals
+
+    async def stream(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+        """Отдать события с небольшой паузой (UI должен увидеть поток)."""
+        if request.prompt.startswith(_HITL_PREFIX):
+            async for event in self._hitl_events(request):
+                yield event
+            return
+        if request.prompt.startswith(_SLOW_PREFIX):
+            yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': _SLOW_DELTA})
+            await asyncio.sleep(_SLOW_SECONDS)
+            yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'e2e-ответ: {request.prompt}'})
+            yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+            return
+        if request.prompt.startswith(_FAIL_PREFIX):
+            yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'e2e-сбой: '})
+            yield RuntimeEvent(
+                EventKind.RUN_TERMINAL,
+                {
+                    'status': RunStatus.FAILED.value,
+                    'error': {'code': 'internal', 'message': _FAIL_MESSAGE},
+                },
+            )
+            return
+        if request.prompt.startswith(('tool:', 'tool-error:')):
+            failed = request.prompt.startswith('tool-error:')
+            call_id = 'e2e-tool-1'
+            yield RuntimeEvent(
+                EventKind.TOOL_START,
+                {'call_id': call_id, 'tool': 'search_memory', 'scope': 'root', 'attempt': 1, 'affects': 'memory'},
+            )
+            await asyncio.sleep(0.05)
+            if failed:
+                yield RuntimeEvent(
+                    EventKind.TOOL_ERROR,
+                    {
+                        'call_id': call_id,
+                        'tool': 'search_memory',
+                        'scope': 'root',
+                        'attempt': 1,
+                        'outcome': 'error',
+                        'duration_ms': 50,
+                        'error_code': 'source_unavailable',
+                        'retry': 'none',
+                        'affects': 'memory',
+                    },
+                )
+                result_preview = 'Источник недоступен.'
+            else:
+                yield RuntimeEvent(
+                    EventKind.TOOL_RESULT,
+                    {
+                        'call_id': call_id,
+                        'tool': 'search_memory',
+                        'scope': 'root',
+                        'attempt': 2,
+                        'outcome': 'ok',
+                        'duration_ms': 50,
+                        'error_code': '',
+                        'retry': 'none',
+                        'affects': 'memory',
+                    },
+                )
+                result_preview = 'Найдено 2 подтверждённые записи.'
+            yield RuntimeEvent(
+                EventKind.TOOL_DETAIL,
+                {
+                    'call_id': call_id,
+                    'tool': 'search_memory',
+                    'args_preview': '{"query": "проверка действий"}',
+                    'result_preview': result_preview,
+                    'args_truncated': False,
+                    'result_truncated': False,
+                    'preview_format': 'json',
+                },
+            )
+        yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'e2e-'})
+        await asyncio.sleep(0.05)
+        yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'ответ'})
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'e2e-ответ: {request.prompt}'})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+    async def _hitl_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+        """Создать предложение вызова внешнего инструмента и остановить запуск."""
+        proposal = await self._proposals.create_from_action(
+            run_id=request.run_id,
+            conversation_id=request.conversation_id,
+            user_id=request.user_id,
+            action={
+                'id': 'e2e-hitl-call',
+                'name': _HITL_TOOL,
+                'args': {'query': 'e2e-подтверждение'},
+            },
+            batch_id=f'e2e-{request.run_id}',
+            action_index=0,
+        )
+        if proposal is None:
+            # Карточки нет — запуск не должен «висеть» в ожидании:
+            # честный типизированный сбой.
+            yield RuntimeEvent(
+                EventKind.RUN_TERMINAL,
+                {
+                    'status': RunStatus.FAILED.value,
+                    'error': {'code': 'hitl_seed_failed', 'message': 'Не удалось создать предложение E2E.'},
+                },
+            )
+            return
+        yield RuntimeEvent(EventKind.APPROVAL_REQUESTED, {'proposal_ids': [proposal.proposal_id]})
+        yield RuntimeEvent(
+            EventKind.RUN_TERMINAL,
+            {
+                'status': RunStatus.AWAITING_DECISION.value,
+                'interrupt_count': 1,
+                'proposal_ids': [proposal.proposal_id],
+            },
+        )
+
+
+class ScopedWorker(RunWorker):
+    """Worker, который забирает только запуски E2E-пользователя.
+
+    Общая dev-БД может содержать чужие запуски; без фильтра фейковый исполнитель
+    «съел» бы их и записал фиктивный ответ в чужую историю. `reconcile_stale()`
+    тоже глобален, поэтому здесь он отключён: E2E не должен менять чужие runs.
+    """
+
+    async def _reconcile_if_due(self) -> None:
+        """Не трогать чужие запуски: глобальный reconcile в тесте недопустим."""
+
+    async def _claim_candidates(self, limit: int) -> list[str]:
+        """Вернуть только запуски `_E2E_USER` (чужие runs не трогаем)."""
+        if limit <= 0:
+            return []
+        # Фильтр по владельцу применяется после SQL `LIMIT`, поэтому берём с запасом:
+        # иначе старые чужие `accepted`-runs могли бы навсегда занять батч.
+        candidates = await self._runs.claimable(
+            limit=500,
+            max_active_per_user=self._max_active_runs_per_user,
+        )
+        selected: list[str] = []
+        for run_id in candidates:
+            record = await self._runs.get(run_id)
+            if record is None or record.user_id != _E2E_USER:
+                continue
+            selected.append(run_id)
+            if len(selected) >= limit:
+                break
+        return selected
+
+
+class FakeResumer:
+    """Продолжение после HITL: финал по решениям без модели и сети.
+
+    Решение уже durable (`ResolveApprovalUseCase`), поэтому здесь важно только
+    провести журнал до терминала: без этого UI остался бы в `accepted` и не
+    показал, что запуск продолжился.
+    """
+
+    async def resume(self, request: ResumeRequest) -> AsyncIterator[RuntimeEvent]:
+        """Завершить запуск успешным продолжением с отметкой о решении."""
+        decision = request.decisions[0].get('type', '') if request.decisions else ''
+        note = f'{_HITL_CONTINUED}: {decision}' if decision else _HITL_CONTINUED
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': note})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+
+async def _main() -> int:
+    """Собрать контейнер и крутить worker до сигнала остановки."""
+    load_env_file()
+    # Без startup-maintenance: reconcile/TTL глобальны и не должны трогать чужие runs.
+    container = await bootstrap_app_container()
+    await setup_tracing()
+    worker = ScopedWorker(
+        runs=container.run_coordinator,
+        executor=FakeExecutor(proposals=container.proposal_service),
+        resumer=FakeResumer(),
+        worker_id=f'e2e-{os.getpid()}',
+        max_active_runs_per_user=container.run_execution_config.worker_max_active_runs_per_user,
+        history=container.history,
+        poll_interval=0.2,
+    )
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
+        except (ValueError, OSError):
+            continue
+    try:
+        await worker.run_forever(stop)
+    finally:
+        await shutdown_tracing()
+        await container.aclose()
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(run_compatible(_main()))

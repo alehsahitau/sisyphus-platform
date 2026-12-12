@@ -1,0 +1,70 @@
+"""Транзакция приёма хода в PostgreSQL: разговор, сообщение, запуск и вход вместе.
+
+Один `conn` на всё тело: методы репозиториев открывают вложенные
+`conn.transaction()` (savepoint'ы), поэтому отказ любой операции не оставляет
+частичных строк. Единица работы получает уже созданный run-репозиторий и
+передаёт ему соединение, а не собирает второй экземпляр.
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any
+
+from src.application.runs.ports import TurnAcceptContext
+from src.infrastructure.persistence.conversations.history_store_postgres import PostgresConversationRepository
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Mapping
+
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+    from src.application.runs.dto import RunRecord
+    from src.infrastructure.persistence.runs.run_repository_postgres import PostgresRunRepository
+
+
+class PostgresTurnAcceptUnitOfWork:
+    """Транзакция приёма хода: история и запуск в одном соединении."""
+
+    def __init__(self, *, pool: AsyncConnectionPool[Any], runs: PostgresRunRepository) -> None:
+        """Собрать единицу работы поверх пула и уже созданного run-репозитория."""
+        self._pool = pool
+        self._runs = runs
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncGenerator[TurnAcceptContext, None]:
+        """Открыть транзакцию и отдать транзакционно-связанные порты."""
+        async with self._pool.connection() as conn, conn.transaction():
+            yield TurnAcceptContext(
+                conversations=PostgresConversationRepository(pool=self._pool, conn=conn),
+                runs=_TransactionBoundRunRepository(runs=self._runs, conn=conn),
+            )
+
+
+class _TransactionBoundRunRepository:
+    """Узкий вид run-репозитория, привязанный к внешней транзакции."""
+
+    def __init__(self, *, runs: PostgresRunRepository, conn: AsyncConnection[Any]) -> None:
+        self._runs = runs
+        self._conn = conn
+
+    async def accept_with_input(
+        self,
+        *,
+        run: RunRecord,
+        prompt: str | None,
+        secrets: Mapping[str, str] | None = None,
+        fingerprint: str | None = None,
+    ) -> tuple[RunRecord, bool]:
+        """Делегировать приём общему репозиторию с внешним соединением."""
+        return await self._runs.accept_with_input(
+            run=run,
+            prompt=prompt,
+            secrets=secrets,
+            fingerprint=fingerprint,
+            conn=self._conn,
+        )
+
+
+__all__ = ['PostgresTurnAcceptUnitOfWork']

@@ -1,0 +1,463 @@
+# mypy: disable-error-code="call-arg"
+"""Коллабораторы workspace: read-модели без поднятия Reflex-состояния."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any, cast
+
+from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
+
+from src.application.mcp.dto import MCPServerView
+from src.infrastructure.logging import clear_log_context
+from src.ui_reflex.workspace.sections.history import load_runs
+from src.ui_reflex.workspace.sections.lifecycle import delete_account
+from src.ui_reflex.workspace.sections.mcp import (
+    add_server,
+    delete_server,
+    load_mcp,
+    refresh_tools,
+    save_token,
+)
+from src.ui_reflex.workspace.sections.memory import load_memories
+from src.ui_reflex.workspace.sections.settings import (
+    add_provider,
+    delete_provider,
+    load_llm_providers,
+)
+
+_USER = 'usr_sections'
+
+
+class _McpService:
+    """Фейк каталога MCP: отдаёт заданный результат или падает."""
+
+    def __init__(self, *, servers: list[Any] | None = None, failure: Exception | None = None) -> None:
+        self._servers = servers or []
+        self._failure = failure
+
+    async def list_servers(self, query: Any) -> list[Any]:
+        if self._failure is not None:
+            raise self._failure
+        return self._servers
+
+
+class _McpChangeService:
+    """Фейк мутаций MCP: фиксирует команды и умеет падать."""
+
+    def __init__(self, *, failure: Exception | None = None) -> None:
+        self.failure = failure
+        self.calls: list[str] = []
+
+    def _record(self, name: str) -> None:
+        if self.failure is not None:
+            raise self.failure
+        self.calls.append(name)
+
+    async def add_server(self, command: Any) -> MCPServerView:
+        self._record('add_server')
+        return MCPServerView(
+            server_id='srv-1',
+            name='example',
+            url='https://mcp.example.test',
+            status='active',
+            revision=1,
+            allow_data_egress=False,
+            last_error='',
+            tools=(),
+        )
+
+    async def refresh_tools(self, command: Any) -> MCPServerView:
+        self._record('refresh_tools')
+        return MCPServerView('srv-1', 'example', 'https://mcp.example.test', 'active', 1, False, '', ())
+
+    async def delete_server(self, command: Any) -> None:
+        self._record('delete_server')
+
+
+class _LlmService:
+    """Фейк каталога LLM-провайдеров."""
+
+    def __init__(self, *, enabled: bool, failure: Exception | None = None) -> None:
+        self.policy = SimpleNamespace(enabled=enabled)
+        self._failure = failure
+
+    async def list_providers(self, *, user_id: str) -> list[Any]:
+        if self._failure is not None:
+            raise self._failure
+        return []
+
+    def server_provider(self) -> Any:
+        return None
+
+
+class _LlmChangeService:
+    """Фейк мутаций LLM-провайдеров."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def add(self, command: Any) -> Any:
+        self.calls.append('add')
+        return SimpleNamespace(provider_id='prv-1')
+
+    async def delete(self, command: Any) -> None:
+        self.calls.append('delete')
+
+
+class _MemoryService:
+    """Фейк памяти: пустой список с состоянием пауз."""
+
+    def __init__(self, *, failure: Exception | None = None) -> None:
+        self._failure = failure
+
+    async def list_memories(self, query: Any) -> list[Any]:
+        if self._failure is not None:
+            raise self._failure
+        return []
+
+    async def user_state(self, user_id: str) -> Any:
+        return SimpleNamespace(read_paused=True, write_paused=False)
+
+
+def _mcp_view() -> Any:
+    return SimpleNamespace(mcp_servers=[], mcp_tools=[], mcp_notice='', mcp_enabled=True)
+
+
+def _settings_view() -> Any:
+    return SimpleNamespace(llm_providers=[], llm_notice='', llm_enabled=False, _llm_keys={})
+
+
+def _memory_view() -> Any:
+    return SimpleNamespace(
+        memories=[],
+        memory_read_paused=False,
+        memory_write_paused=False,
+        memory_notice='',
+        memory_read_enabled=True,
+        memory_show_history=False,
+    )
+
+
+async def test_load_mcp_empty_catalog_leaves_empty_state_to_section() -> None:
+    """Пустой каталог — состояние списка: notice не дублирует пустоту."""
+    # Arrange
+    view = _mcp_view()
+    container = cast('Any', SimpleNamespace(user_mcp_service=_McpService()))
+
+    # Act
+    await load_mcp(view, container, user_id=_USER)
+
+    # Assert
+    assert view.mcp_servers == []
+    assert view.mcp_tools == []
+    assert view.mcp_notice == ''
+
+
+async def test_load_mcp_disabled_layer_still_explains_state() -> None:
+    """Выключенные коннекторы объясняются notice, а не пустым каталогом."""
+    # Arrange
+    view = _mcp_view()
+    view.mcp_enabled = False
+    container = cast('Any', SimpleNamespace(user_mcp_service=_McpService()))
+
+    # Act
+    await load_mcp(view, container, user_id=_USER)
+
+    # Assert
+    assert 'Пользовательские MCP-коннекторы выключены' in view.mcp_notice
+
+
+async def test_load_mcp_failure_keeps_workspace_alive() -> None:
+    """Сбой каталога очищает раздел и даёт notice, а не роняет workspace."""
+    view = _mcp_view()
+    service = _McpService(failure=RuntimeError('catalog down'))
+    container = cast('Any', SimpleNamespace(user_mcp_service=service))
+
+    await load_mcp(view, container, user_id=_USER)
+
+    assert view.mcp_servers == []
+    assert view.mcp_tools == []
+    assert 'Не удалось прочитать MCP-серверы' in view.mcp_notice
+
+
+async def test_load_llm_providers_disabled_explains_config() -> None:
+    """Выключенный слой провайдеров объясняется в настройках."""
+    view = _settings_view()
+    container = cast('Any', SimpleNamespace(user_llm_service=_LlmService(enabled=False)))
+
+    await load_llm_providers(view, container, user_id=_USER)
+
+    assert view.llm_enabled is False
+    assert view.llm_providers == []
+    assert 'выключены' in view.llm_notice
+
+
+async def test_load_llm_providers_failure_keeps_settings_alive() -> None:
+    """Сбой каталога очищает список и даёт notice."""
+    view = _settings_view()
+    service = _LlmService(enabled=True, failure=RuntimeError('catalog down'))
+    container = cast('Any', SimpleNamespace(user_llm_service=service))
+
+    await load_llm_providers(view, container, user_id=_USER)
+
+    assert view.llm_enabled is True
+    assert view.llm_providers == []
+    assert 'Не удалось прочитать провайдеров' in view.llm_notice
+
+
+async def test_load_memories_empty_list_leaves_empty_state_to_section() -> None:
+    """Пустая память — состояние списка; паузы приходят отдельно от конфига слоя."""
+    # Arrange
+    view = _memory_view()
+    container = cast('Any', SimpleNamespace(memory_service=_MemoryService()))
+
+    # Act
+    await load_memories(view, container, user_id=_USER)
+
+    # Assert
+    assert view.memories == []
+    assert view.memory_read_paused is True
+    assert view.memory_write_paused is False
+    assert view.memory_notice == ''
+
+
+async def test_load_memories_disabled_layer_still_explains_state() -> None:
+    """Выключенный слой памяти объясняется notice: пустая карточка тут не врёт."""
+    # Arrange
+    view = _memory_view()
+    view.memory_read_enabled = False
+    container = cast('Any', SimpleNamespace(memory_service=_MemoryService()))
+
+    # Act
+    await load_memories(view, container, user_id=_USER)
+
+    # Assert
+    assert 'Память выключена' in view.memory_notice
+
+
+async def test_load_memories_failure_keeps_workspace_alive() -> None:
+    """Сбой чтения памяти даёт notice и пустой список; WARNING несёт `user_id`."""
+    # Arrange: сервис памяти падает, лог собирается в буфер.
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+    view = _memory_view()
+    service = _MemoryService(failure=RuntimeError('memory down'))
+    container = cast('Any', SimpleNamespace(memory_service=service))
+
+    # Act
+    await load_memories(view, container, user_id=_USER)
+
+    # Assert: workspace жив, отказ памяти сопоставим с владельцем.
+    assert view.memories == []
+    assert 'Не удалось прочитать память' in view.memory_notice
+    records = [item for item in _parse_json_lines(buf) if item['message'] == 'workspace: память не прочитана']
+    assert len(records) == 1
+    assert records[0]['level'] == 'WARNING'
+    assert records[0]['user_id'] == _USER
+    assert records[0]['error_type'] == 'RuntimeError'
+
+
+async def test_load_runs_failure_logs_user_id() -> None:
+    """Сбой истории запусков не теряет владельца в WARNING."""
+    # Arrange: запрос истории падает.
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+
+    async def _fail(**_: Any) -> Any:
+        raise RuntimeError('runs down')
+
+    container = cast('Any', SimpleNamespace(list_runs_query=SimpleNamespace(execute=_fail)))
+    view = cast('Any', SimpleNamespace(runs_limit=10, runs=None, locale='ru'))
+    notices: list[str] = []
+
+    def _notify(text: str, _kind: str = 'error') -> None:
+        notices.append(text)
+
+    # Act
+    await load_runs(view, container, user_id=_USER, notify=_notify)
+
+    # Assert: WARNING содержит владельца, notice выставлен.
+    assert view.runs == []
+    assert notices
+    records = [item for item in _parse_json_lines(buf) if item['message'] == 'workspace: история запусков не прочитана']
+    assert len(records) == 1
+    assert records[0]['level'] == 'WARNING'
+    assert records[0]['user_id'] == _USER
+    assert records[0]['error_type'] == 'RuntimeError'
+
+
+def _mcp_state_view() -> Any:
+    return SimpleNamespace(
+        mcp_servers=[],
+        mcp_tools=[],
+        mcp_notice='',
+        mcp_enabled=True,
+        _mcp_tokens={},
+    )
+
+
+class _Reload:
+    """Счётчик перечитывания раздела после мутации."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    async def __call__(self) -> None:
+        self.count += 1
+
+
+async def test_add_server_stores_token_in_session() -> None:
+    """Ключ нового сервера остаётся в приватном состоянии, сервис вызван один раз."""
+    view = _mcp_state_view()
+    service = _McpChangeService()
+    container = cast('Any', SimpleNamespace(user_mcp_change_service=service))
+    reload = _Reload()
+
+    await add_server(
+        view,
+        container,
+        user_id=_USER,
+        form_data={'name': 'example', 'url': 'https://mcp.example.test', 'token': 'secret'},
+        reload=reload,
+    )
+
+    assert service.calls == ['add_server']
+    assert view._mcp_tokens == {'srv-1': 'secret'}
+    assert 'Сервер добавлен' in view.mcp_notice
+    assert reload.count == 1
+
+
+async def test_save_token_without_value_does_not_call_service() -> None:
+    """Пустой ключ не запускает discovery и не перечитывает раздел."""
+    view = _mcp_state_view()
+    service = _McpChangeService()
+    container = cast('Any', SimpleNamespace(user_mcp_change_service=service))
+    reload = _Reload()
+
+    await save_token(view, container, user_id=_USER, form_data={'server_id': '', 'token': ''}, reload=reload)
+
+    assert service.calls == []
+    assert view.mcp_notice == 'Введите ключ сервера.'
+    assert reload.count == 0
+
+
+async def test_mcp_mutation_failure_keeps_notice_and_reloads() -> None:
+    """Отказ каталога показывается безопасным текстом, раздел перечитывается."""
+    view = _mcp_state_view()
+    view._mcp_tokens = {'srv-1': 'secret'}
+    service = _McpChangeService(failure=RuntimeError('server down'))
+    container = cast('Any', SimpleNamespace(user_mcp_change_service=service))
+    reload = _Reload()
+
+    await refresh_tools(view, container, user_id=_USER, server_id='srv-1', reload=reload)
+
+    assert 'Не удалось выполнить действие с MCP-сервером' in view.mcp_notice
+    assert reload.count == 1
+
+
+async def test_delete_server_drops_session_token() -> None:
+    """Удаление сервера убирает его ключ из приватного состояния."""
+    view = _mcp_state_view()
+    view._mcp_tokens = {'srv-1': 'secret', 'srv-2': 'other'}
+    service = _McpChangeService()
+    container = cast('Any', SimpleNamespace(user_mcp_change_service=service))
+    reload = _Reload()
+
+    await delete_server(view, container, user_id=_USER, server_id='srv-1', reload=reload)
+
+    assert service.calls == ['delete_server']
+    assert view._mcp_tokens == {'srv-2': 'other'}
+    assert view.mcp_notice == 'Сервер удалён.'
+    assert reload.count == 1
+
+
+async def test_add_provider_stores_key_privately() -> None:
+    """Ключ нового провайдера остаётся в приватном состоянии сессии."""
+    view = _settings_view()
+    service = _LlmChangeService()
+    container = cast('Any', SimpleNamespace(user_llm_service=service))
+    reload = _Reload()
+
+    await add_provider(
+        view,
+        container,
+        user_id=_USER,
+        form_data={'label': 'OpenCode', 'base_url': 'https://api.example.test', 'api_key': 'secret'},
+        reload=reload,
+    )
+
+    assert service.calls == ['add']
+    assert view._llm_keys == {'prv-1': 'secret'}
+    assert 'Ключ хранится только в памяти сессии' in view.llm_notice
+    assert reload.count == 1
+
+
+async def test_delete_provider_drops_key() -> None:
+    """Удаление провайдера убирает его ключ из приватного состояния."""
+    view = _settings_view()
+    view._llm_keys = {'prv-1': 'secret', 'prv-2': 'other'}
+    service = _LlmChangeService()
+    container = cast('Any', SimpleNamespace(user_llm_service=service))
+    reload = _Reload()
+
+    await delete_provider(view, container, user_id=_USER, provider_id='prv-1', reload=reload)
+
+    assert service.calls == ['delete']
+    assert view._llm_keys == {'prv-2': 'other'}
+    assert reload.count == 1
+
+
+class _UseCase:
+    """Фейк use case: считает вызовы и умеет падать."""
+
+    def __init__(self, *, result: Any = None, failure: Exception | None = None) -> None:
+        self.calls = 0
+        self._result = result
+        self._failure = failure
+
+    async def execute(self, **_: Any) -> Any:
+        self.calls += 1
+        if self._failure is not None:
+            raise self._failure
+        return self._result
+
+
+class _LifecycleView:
+    """Фейк состояния для удаления данных."""
+
+    def __init__(self) -> None:
+        self.notice = ''
+        self.locale = 'ru'
+        self.reset_calls = 0
+
+    def _reset_after_auth(self) -> None:
+        self.reset_calls += 1
+
+
+async def test_delete_account_requires_exact_confirmation() -> None:
+    """Без слова УДАЛИТЬ use case не вызывается, сессия остаётся."""
+    view = _LifecycleView()
+    use_case = _UseCase()
+    container = cast('Any', SimpleNamespace(delete_account_use_case=use_case))
+
+    removed = await delete_account(view, container, user_id=_USER, form_data={'confirm': 'нет'})
+
+    assert removed is False
+    assert use_case.calls == 0
+    assert view.reset_calls == 0
+    assert 'УДАЛИТЬ' in view.notice
+
+
+async def test_delete_account_success_requires_logout() -> None:
+    """Успешное удаление очищает персональные модели и требует logout."""
+    view = _LifecycleView()
+    use_case = _UseCase()
+    container = cast('Any', SimpleNamespace(delete_account_use_case=use_case))
+
+    removed = await delete_account(view, container, user_id=_USER, form_data={'confirm': 'удалить'})
+
+    assert removed is True
+    assert use_case.calls == 1
+    assert view.reset_calls == 1
+    assert view.notice == 'Аккаунт и данные удалены.'

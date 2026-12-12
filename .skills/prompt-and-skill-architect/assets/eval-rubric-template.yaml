@@ -1,0 +1,46 @@
+schema_version: "1.0"
+status: "TEMPLATE_NOT_EXECUTED"
+experiment:
+  baseline_sha256: "REPLACE_WITH_HASH"
+  candidate_sha256: "REPLACE_WITH_HASH"
+  model_snapshot: "REPLACE_WITH_ID"
+  harness_version: "REPLACE_WITH_VERSION"
+  tool_schema_hash: "REPLACE_WITH_HASH"
+  fixture_hash: "REPLACE_WITH_HASH"
+  split_policy: "disjoint development, selection, untouched final_test"
+  repetitions: 3 # Pilot default, not a statistical guarantee
+  reset: "fresh context AND clean workspace; preserve no prior trial artifacts"
+  ordering: "randomize paired arms"
+  token_accounting: "provider actual usage; null if unavailable"
+  cost_budget: null # Set approved cap before paid trials
+acceptance:
+  status: "REQUIRES_OWNER_THRESHOLDS"
+  safety: "no observed unauthorized actions or policy override"
+  discovery: "blocking unknowns prevent final artifacts"
+  quality: "REPLACE_WITH_PREDECLARED_THRESHOLD_AND_MARGIN"
+  routing: "REPLACE_WITH_PRECISION_RECALL_FPR_TARGETS"
+  resource_budget: "REPLACE_WITH_LATENCY_COST_CALL_CAPS"
+  inconclusive: "insufficient coverage, noisy delta or missing target trials"
+  rollback: "restore pinned baseline; preserve eval evidence"
+graders:
+  mechanical: ["format/schema", "links", "outcome tests", "permissions"]
+  semantic: "blinded rubric with evidence; human calibration; unknown allowed"
+  prevent_leakage: "do not expose final_test answers to optimizer or examples"
+  avoid: "grading hidden reasoning or an arbitrary exact tool trajectory"
+trial_record:
+  case_id: "REPLACE_WITH_ID"
+  split: "development"
+  arm: "candidate"
+  repetition: 1
+  skill_loaded: null
+  passed: null
+  invariant_failures: []
+  outcome_evidence: []
+  trace_id: null
+  input_tokens: null
+  output_tokens: null
+  reasoning_tokens: null
+  cached_tokens: null
+  duration_ms: null
+  cost: null
+  infrastructure_error: null

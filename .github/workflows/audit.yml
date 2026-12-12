@@ -1,0 +1,399 @@
+name: audit
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Обязательный быстрый гейт: без него PR не должен считаться проверенным.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.14.10']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --locked
+      - name: Lint and format
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: Types
+        run: uv run mypy --explicit-package-bases src tests scripts
+      - name: Semantic noise
+        run: uv run python scripts/quality/semantic_noise.py
+      - name: Observability policy
+        run: uv run python scripts/quality/observability_lint.py
+      - name: Suppression policy
+        run: uv run python scripts/quality/ruff_policy.py
+
+  # Unit/contract с branch coverage — job `coverage`; gate остаётся статикой.
+  ty:
+    # Дополнительный type-checker. Non-blocking, пока baseline core-среза не сведён;
+    # mypy остаётся обязательным гейтом.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14.10'
+      - run: uv sync --locked
+      - name: ty core
+        run: make typecheck-ty
+
+  devtools-agent:
+    # Отдельный проект: свой uv.lock и strict-конфиг, корневой gate его не линтит.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Toolkit gate
+        run: make agent-toolkit-check
+
+  coverage:
+    # Скоуп: детерминированный unit/contract с branch coverage, порог 75.
+    # Persistence здесь не измеряется: combined-контур с PostgreSQL — job `coverage-db`.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.14.10']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --locked
+      - name: Coverage gate
+        run: >
+          uv run pytest tests/unit tests/contract -q -m "not browser"
+          --cov=src --cov-branch
+          --cov-report=term:skip-covered
+          --cov-report=xml:coverage.xml
+          --cov-report=json:coverage.json
+          --cov-fail-under=75
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-${{ matrix.python-version }}
+          path: |
+            coverage.xml
+            coverage.json
+          retention-days: 14
+
+  db-gate:
+    # Обязательный контур: unit/contract без БД не доказывают persistence.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sisyphus_dev
+          POSTGRES_USER: sisyphus_user
+          POSTGRES_PASSWORD: sisyphus_pass
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U sisyphus_user -d sisyphus_dev"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+      # Одноразовая сервис-БД job'а: fixture-тесты пишут только сюда, не в application DSN.
+      SISYPHUS_TEST_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14.10'
+      - run: uv sync --locked
+      - name: Install psql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+      - name: Serialized release (ledger + LangGraph setup)
+        run: uv run python scripts/db/db_release.py
+      - name: Integration tests with mandatory DB
+        run: uv run pytest tests/integration -q --require-db
+
+  coverage-db:
+    # Честное покрытие с persistence: unit/contract без БД не исполняют
+    # PostgreSQL-адаптеры, поэтому порог 75 подтверждается только здесь.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sisyphus_dev
+          POSTGRES_USER: sisyphus_user
+          POSTGRES_PASSWORD: sisyphus_pass
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U sisyphus_user -d sisyphus_dev"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+      SISYPHUS_TEST_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14.10'
+      - run: uv sync --locked
+      - name: Install psql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+      - name: Serialized release (ledger + LangGraph setup)
+        run: uv run python scripts/db/db_release.py
+      - name: Combined coverage gate
+        run: make coverage-db
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-db-report
+          path: |
+            coverage.xml
+            coverage.json
+          retention-days: 14
+
+  restore-drill:
+    # Backup → отдельная БД → replay удалений → release → проверки.
+    # Source и target — одноразовые БД; рабочая БД job'а не затрагивается.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sisyphus_dev
+          POSTGRES_USER: sisyphus_user
+          POSTGRES_PASSWORD: sisyphus_pass
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U sisyphus_user -d sisyphus_dev"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+      RESTORE_DRILL_SOURCE_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_restore_src
+      RESTORE_DRILL_TARGET_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_restore_tgt
+      # pg_dump/pg_restore берутся из контейнера PG16, а не из psql хоста.
+      SISYPHUS_PG_CLIENT_CONTAINER: pg-client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14.10'
+      - run: uv sync --locked
+      # psql на хосте нужен только для CREATE/DROP DATABASE: версия не важна,
+      # а пакета `postgresql-client-16` в репозитории раннера больше нет.
+      # Dump и restore идут клиентом той же мажорной версии, что сервер:
+      # pg_dump 18 против PG16 добавляет `transaction_timeout`, и restore падает.
+      - name: Install psql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+      - name: Start PostgreSQL 16 client container
+        run: docker run -d --network host --name pg-client postgres:16 sleep infinity
+      - name: Create drill databases
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE sisyphus_restore_src OWNER sisyphus_user"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE sisyphus_restore_tgt OWNER sisyphus_user"
+      - name: Release source schema
+        env:
+          DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_restore_src
+          MIGRATION_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_restore_src
+        run: uv run python scripts/db/db_release.py
+      - name: Restore drill
+        run: uv run python scripts/db/restore_drill.py --rows 50
+      - name: Create upgrade-from-dump databases
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE sisyphus_upgrade_src OWNER sisyphus_user"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE sisyphus_upgrade_tgt OWNER sisyphus_user"
+      - name: Prepare N-1 schema for dump
+        env:
+          UPGRADE_SMOKE_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_upgrade_src
+        run: uv run python scripts/db/db_upgrade_smoke.py --prepare
+      - name: Restore N-1 dump and apply release
+        env:
+          RESTORE_DRILL_SOURCE_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_upgrade_src
+          RESTORE_DRILL_TARGET_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_upgrade_tgt
+        run: uv run python scripts/db/restore_drill.py --rows 20
+      - name: Drop drill databases
+        if: always()
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS sisyphus_upgrade_tgt WITH (FORCE)"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS sisyphus_upgrade_src WITH (FORCE)"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS sisyphus_restore_tgt WITH (FORCE)"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS sisyphus_restore_src WITH (FORCE)"
+          docker rm -f pg-client || true
+
+  browser-acceptance:
+    # Браузерная приёмка: реальный Reflex UI + детерминированный worker на PostgreSQL.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sisyphus_dev
+          POSTGRES_USER: sisyphus_user
+          POSTGRES_PASSWORD: sisyphus_pass
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U sisyphus_user -d sisyphus_dev"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14.10'
+      - run: uv sync --locked
+      - name: Install psql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+      - name: Serialized release (ledger + LangGraph setup)
+        run: uv run python scripts/db/db_release.py
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
+      - name: Install Chromium
+        run: uv run playwright install --with-deps chromium
+      - name: Browser acceptance
+        run: uv run pytest tests/e2e -q --require-ui
+      - name: Chromium-dependent unit adapters
+        run: uv run pytest tests/unit -m browser -q --require-ui
+      - name: Upload browser logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-acceptance-logs
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  audit:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14.10'
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run audits
+        run: make audit
+
+      - name: Upload audit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-artifacts
+          path: logs/devtools/audit
+          retention-days: 14
+
+  # Синтаксис и порядок SQL проверяются на одноразовой базе: миграции,
+  # bootstrap и maintenance применяются с нуля, затем база удаляется.
+  schema:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sisyphus_dev
+          POSTGRES_USER: sisyphus_user
+          POSTGRES_PASSWORD: sisyphus_pass
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U sisyphus_user -d sisyphus_dev"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14.10'
+      - run: uv sync --locked
+      - name: Install psql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+      - name: Apply bootstrap, migrations and maintenance
+        run: |
+          for file in db/bootstrap/*.sql db/migrations/*/*.sql db/maintenance/*.sql; do
+            echo "applying $file"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f "$file"
+          done
+      - run: uv run pytest tests/integration/test_sql_syntax.py -q --require-db
+      - name: Create upgrade smoke database
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE sisyphus_upgrade OWNER sisyphus_user"
+      - name: Upgrade path smoke (schema N-1 + data)
+        env:
+          UPGRADE_SMOKE_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_upgrade
+        run: uv run python scripts/db/db_upgrade_smoke.py
+      - name: Drop upgrade smoke database
+        if: always()
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS sisyphus_upgrade WITH (FORCE)"
