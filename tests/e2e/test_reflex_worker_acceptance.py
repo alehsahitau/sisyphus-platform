@@ -993,7 +993,9 @@ def _assert_activity_block(page: Page) -> None:
     expect(details.locator('[data-step]')).to_have_count(1)
     # Строка действия видна и в ленте, и в панели: сверяем по контейнеру
     # ленты сообщений, иначе strict-mode видит два совпадения.
-    expect(page.get_by_role('log', name='Сообщения').get_by_text('Поиск в памяти завершён', exact=False)).to_be_visible()
+    expect(
+        page.get_by_role('log', name='Сообщения').get_by_text('Поиск в памяти завершён', exact=False)
+    ).to_be_visible()
     details.get_by_text('Поиск в памяти завершён', exact=False).first.click()
     expect(details.get_by_text('проверка действий', exact=False).first).to_be_visible()
     expect(details.get_by_text('Найдено 2 подтверждённые записи.', exact=False).first).to_be_visible()
