@@ -343,6 +343,10 @@ jobs:
             ${{ runner.os }}-playwright-
       - name: Install Chromium
         run: uv run playwright install --with-deps chromium
+      # Холодный первый старт `reflex run --env prod` иногда отдаёт
+      # SPA-fallback вместо пререндера (канон — AGENTS.md): прогреваем сборку.
+      - name: Warm frontend build
+        run: uv run reflex compile
       - name: Browser acceptance
         run: uv run pytest tests/e2e -q --require-ui
       - name: Chromium-dependent unit adapters

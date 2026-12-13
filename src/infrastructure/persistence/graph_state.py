@@ -65,11 +65,16 @@ async def delete_thread_state(cur: Any, thread_ids: Sequence[str]) -> int:
 
 
 async def delete_store_prefix(cur: Any, prefix: str) -> int:
-    """Удалить записи Store под общим префиксом во всех схемах.
+    """Удалить записи Store под префиксом во всех схемах.
+
+    Сравнение `starts_with`, а не равенство: у пользователя может быть
+    несколько подпрефиксов (`<user_id>.profile`, `<user_id>.memory`), и
+    удаление аккаунта обязано снять их все. Подстановочные символы не
+    расширяют выборку: аргумент приходит из проверенного `user_id`.
 
     Args:
         cur: Курсор внутри уже открытой транзакции.
-        prefix: Точный префикс записи (`<user_id>.profile`, legacy `<user_id>.`).
+        prefix: Префикс записей (`<user_id>.`).
 
     Returns:
         Число удалённых строк.
@@ -79,7 +84,7 @@ async def delete_store_prefix(cur: Any, prefix: str) -> int:
         if not await table_exists(cur, f'{schema}.store'):
             continue
         await cur.execute(
-            f'DELETE FROM {schema}.store WHERE prefix = %s',  # noqa: S608 - схема из статического кортежа
+            f'DELETE FROM {schema}.store WHERE starts_with(prefix, %s)',  # noqa: S608 - схема из статического кортежа
             (prefix,),
         )
         removed += max(cur.rowcount, 0)

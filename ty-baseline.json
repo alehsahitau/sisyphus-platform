@@ -103,6 +103,14 @@
         "lineCount": 1
       }
     ],
+    "src/infrastructure/config/api.py": [
+      {
+        "rule": "incompatible-mutable-override",
+        "startColumn": 4,
+        "endColumn": 16,
+        "lineCount": 1
+      }
+    ],
     "src/infrastructure/config/app_config.py": [
       {
         "rule": "invalid-explicit-return",
@@ -344,14 +352,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 68,
         "endColumn": 88,
-        "lineCount": 1
-      }
-    ],
-    "src/infrastructure/persistence/vacancies/vacancy_postgres.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 8,
-        "endColumn": 43,
         "lineCount": 1
       }
     ],

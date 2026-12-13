@@ -65,6 +65,10 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-playwright>=0.10.0",
     "pytest-timeout>=2.4.0",
+    # Пиксельное сравнение визуальных baseline (`tests/support/visual_baseline.py`).
+    # Раньше приезжал транзитивно через pypdf; после выпила карьерных
+    # потребителей объявлен явно.
+    "pillow>=11.3.0",
     "ruff>=0.17.6",
     # Type-checker, не заменяет mypy: baseline и отдельный CI-job.
     "ty==1.2.0",

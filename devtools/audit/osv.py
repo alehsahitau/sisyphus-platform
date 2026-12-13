@@ -34,7 +34,23 @@ OSV_BATCH = 'https://api.osv.dev/v1/querybatch'
 #: Принятые риски: только build-time пакеты, где обновление ломает сборку.
 #: minimatch 10.2.6: fs-routes пиннит `^10.2.5`, фиксы только в 11.0.8, а override
 #: ломает route config; риск — DoS по glob при статической генерации маршрутов.
-OSV_IGNORED = frozenset({'GHSA-c859-jr93-m5j4', 'GHSA-g3hv-75wg-m249'})
+#:
+#: orjson 3.13.0 (транзитивная зависимость `langgraph-checkpoint-postgres`,
+#: 2026-12-12): патченного релиза не существует (Trail of Bits, CVE-2026-111182/
+#: 111186 и CERT-пара; публикация 2026-12-10). Оба вектора требуют попадания
+#: атакующих JSON-байтов в `loads`/`dumps` нашего процесса; здесь orjson
+#: обрабатывает только чекпоинты, записанные этим же приложением в собственную
+#: БД. Пересмотр при выходе фикса в orjson либо смене сериализатора langgraph.
+OSV_IGNORED = frozenset(
+    {
+        'GHSA-c859-jr93-m5j4',
+        'GHSA-g3hv-75wg-m249',
+        'PYSEC-2026-4403',
+        'PYSEC-2026-4404',
+        'PYSEC-2026-4405',
+        'PYSEC-2026-4406',
+    }
+)
 
 #: Lock-файлы обоих проектов: приложение и devtools/agent (свой uv/bun).
 PYTHON_LOCKS = (ROOT / 'uv.lock', ROOT / 'devtools' / 'agent' / 'uv.lock')
