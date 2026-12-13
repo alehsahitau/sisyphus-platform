@@ -18,11 +18,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-try:  # Pillow — транзитивная зависимость окружения, объявлять её ради теста не нужно
-    from PIL import Image, ImageChops
-except ImportError:  # pragma: no cover - окружение без Pillow
-    Image = None
-    ImageChops = None
+# Pillow — объявленная dev-зависимость (`pillow` в pyproject): пиксельное
+# сравнение visual-гейта без неё не существует, guard на отсутствие не нужен.
+from PIL import Image, ImageChops
 
 if TYPE_CHECKING:
     from playwright.sync_api import Page, ViewportSize
@@ -54,13 +52,7 @@ def _diff_share(expected: Path, actual: Path) -> tuple[float, tuple[int, int] | 
 
     Returns:
         Пару «доля отличий, размеры baseline/снимка или None».
-
-    Raises:
-        pytest.skip: Pillow недоступен — сравнивать пиксели нечем.
     """
-    if Image is None or ImageChops is None:  # pragma: no cover - зависит от окружения
-        pytest.skip('Pillow недоступен: пиксельное сравнение не выполняется')
-
     with Image.open(expected) as expected_image, Image.open(actual) as actual_image:
         expected_rgb = expected_image.convert('RGB')
         actual_rgb = actual_image.convert('RGB')
