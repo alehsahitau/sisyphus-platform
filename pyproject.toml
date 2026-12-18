@@ -16,33 +16,36 @@ dependencies = [
     "arize-phoenix-otel>=0.17.3",
     # Шифрование секретов в env-файлах (`src/infrastructure/config/secrets.py`).
     "cryptography>=50.0.2",
-    "deepagents>=0.7.42",
+    "deepagents>=0.7.49",
     # Linux prod-запуск Reflex (`REFLEX_USE_GRANIAN=false`) использует gunicorn
     # как launcher для uvicorn-воркеров. На Windows он не нужен и не работает.
     "gunicorn>=23.0.0; sys_platform == 'linux'",
     "httpx>=0.29.0",
     "httpx-retries>=0.6.0",
     "httpx2>=2.16.2",
-    "langchain>=1.5.2",
-    "langchain-core>=1.8.5",
+    "langchain>=1.6.0",
+    "langchain-core>=1.9.4",
     "langchain-deepseek>=1.2.1",
-    "langchain-mistralai>=1.2.0",
+    "langchain-mistralai>=1.2.1",
     "langchain-ollama>=1.2.0",
-    "langchain-openai>=1.8.5",
-    "langgraph-checkpoint-postgres>=3.2.1",
+    "langchain-openai>=1.8.9",
+    "langgraph-checkpoint-postgres>=3.3.0",
     "mcp>=2.0,<3",
-    "openinference-instrumentation>=0.1.83",
-    "openinference-instrumentation-langchain>=0.1.90",
+    "openinference-instrumentation>=0.1.86",
+    "openinference-instrumentation-langchain>=0.1.93",
     "opentelemetry-instrumentation>=0.66b2",
     "psycopg[binary]>=3.3.9",
     "pydantic>=2.14.4",
     "pydantic-core>=2.50.5",
     "pydantic-settings>=2.16.3",
     "playwright>=1.65.2",
-    "reflex==0.11.0",
+    "reflex==0.12.0",
+    # ASGI-примитивы импортируются напрямую в `src/ui_reflex/{api,auth,runtime}`;
+    # это прямая зависимость адаптера, а не транзитивная через Reflex.
+    "starlette>=1.10.0",
     "uvicorn>=0.55.0",
     "ddgs>=9.16.1",
-    "langchain-anthropic>=1.7.13",
+    "langchain-anthropic>=1.9.1",
     "boto3>=1.44.13",
     # Голосовой ввод: локальный STT на CPU (faster-whisper/ctranslate2, int8),
     # без внешних сервисов и без ffmpeg — звук декодирует PyAV.
@@ -66,8 +69,6 @@ dev = [
     "pytest-playwright>=0.10.0",
     "pytest-timeout>=2.4.0",
     # Пиксельное сравнение визуальных baseline (`tests/support/visual_baseline.py`).
-    # Раньше приезжал транзитивно через pypdf; после выпила карьерных
-    # потребителей объявлен явно.
     "pillow>=11.3.0",
     "ruff>=0.17.6",
     # Type-checker, не заменяет mypy: baseline и отдельный CI-job.
@@ -107,6 +108,8 @@ precision = 1
 [tool.mypy]
 python_version = "3.12"
 files = ["src", "tests", "devtools/audit"]
+# Локальные стабы-тени для upstream-дефектов типизации (см. typings/).
+mypy_path = ["typings"]
 ignore_missing_imports = true
 check_untyped_defs = true
 warn_unused_ignores = true
@@ -116,6 +119,20 @@ disallow_untyped_defs = true
 disallow_incomplete_defs = true
 disallow_any_generics = true
 strict_equality = true
+
+# Ослабление strict-режима для vendored-стабов из typings/: содержимое
+# site-packages mypy не проверяет, поэтому послабление фактически действует
+# только на тенях, а не на коде проекта.
+[[tool.mypy.overrides]]
+module = [
+    "reflex_components_lucide",
+    "reflex_components_moment",
+    "reflex_components_core",
+]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_any_generics = false
+warn_return_any = false
 
 [tool.ty]
 # Baseline фиксирует текущие 3.12-diagnostics core-среза; проверяется отдельным
@@ -130,7 +147,7 @@ python-version = "3.12"
 # меняется несовместимо.
 [tool.uv]
 constraint-dependencies = [
-    # reflex 0.11 разрешает redis-py 8; своего Redis-пути у нас нет, но
+    # reflex 0.12 сам требует redis>=6.4,<9; своего Redis-пути у нас нет, но
     # верхняя граница фиксирует мажор, чтобы `uv lock --upgrade` не принёс 9.
     "redis<9",
     # av 19 убрал `metadata_errors` из `av.open`, а faster-whisper 1.2.1 всё ещё

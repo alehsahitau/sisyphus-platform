@@ -51,7 +51,7 @@ STAND_WORKERS ?= 1
 
 DB_MGR = $(SH) scripts/db/db_manager.sh
 
-.PHONY: help up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck typecheck-ty test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release
+.PHONY: help up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck typecheck-ty test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import
 
 help:
 	@echo Available targets:
@@ -124,6 +124,16 @@ help:
 	@echo   phoenix-up         start Arize Phoenix collector and UI on :6006
 	@echo   phoenix-down       stop Phoenix collector
 	@echo   phoenix-logs       follow Phoenix logs
+	@echo   sandbox-up         собрать образ sandbox и проверить провайдер (нужен SANDBOX_ENABLED=true для включения)
+	@echo   sandbox-prune      удалить управляемые sandbox-контейнеры/volume-ы (деструктивно)
+	@echo   bench-pull         стянуть GAIA2/PinchBench/tau2 в .bench (Hermes Bench остаётся blocked)
+	@echo   bench-report       пересобрать .bench/reports: statistics.json, report.md, index.html
+	@echo   bench-ui           алиас bench-report: локальный статический dev-UI .bench/reports/index.html
+	@echo   bench-phoenix-sync отправить импортированные прогоны в Phoenix (OTLP, явно)
+	@echo   bench-dev-ui       отдельный Reflex dev-UI бенчмарков (:8914, Phoenix datasets, запуск, чат, HTML)
+	@echo   bench-phoenix-datasets перегрузить .bench/datasets в Phoenix datasets
+	@echo   bench-phoenix-experiments пересобрать Phoenix experiments из локальных прогонов
+	@echo   bench-phoenix-import datasets + experiments из локальной папки в Phoenix
 	@echo   logs               follow compose logs
 	@echo   clean              compose down -v
 
@@ -294,13 +304,15 @@ policy-check:
 # Быстрый контур без внешних сервисов: Chromium-тесты помечены `browser` и
 # измеряются только в `coverage-db`/`test-ui`, а не пропускаются здесь молча.
 coverage:
-	$(UV) run pytest tests/unit tests/contract -m "not browser" --cov=src --cov-report=term:skip-covered --cov-fail-under=75
+	$(UV) run pytest tests/unit tests/contract -m "not browser" --cov=src --cov-report=term:skip-covered --cov-report=json:coverage.json --cov-fail-under=75
+	$(UV) run python scripts/quality/coverage_floors.py coverage.json
 
 # Полный контур покрытия с persistence: unit+contract без БД не измеряют
 # PostgreSQL-адаптеры. Запускается только на явной тестовой БД (`--require-db`),
 # поэтому skip в integration здесь запрещён.
 coverage-db:
 	$(UV) run pytest tests/unit tests/contract tests/integration -m "not browser" --require-db --cov=src --cov-branch --cov-report=term:skip-covered --cov-report=xml:coverage.xml --cov-report=json:coverage.json --cov-fail-under=75
+	$(UV) run python scripts/quality/coverage_floors.py coverage.json
 
 audit:
 	$(UV) run python -m devtools.audit run
@@ -364,6 +376,35 @@ agent-ui-status:
 
 agent-ui-release:
 	$(UV) run --project devtools/agent --frozen python -m sisyphus_devtools ui release
+
+sandbox-up: env
+	$(UV) run python -m scripts.dev.sandbox_ctl prepare
+
+bench-pull:
+	$(UV) run python -m devtools.bench pull
+
+bench-report:
+	$(UV) run python -m devtools.bench report
+
+bench-ui: bench-report
+
+bench-phoenix-sync:
+	$(UV) run python -m devtools.bench phoenix-sync
+
+bench-dev-ui:
+	$(UV) run python scripts/dev/bench_dev_ui.py
+
+bench-phoenix-datasets:
+	$(UV) run python -m devtools.bench phoenix-datasets
+
+bench-phoenix-experiments:
+	$(UV) run python -m devtools.bench phoenix-experiments
+
+bench-phoenix-import:
+	$(UV) run python -m devtools.bench phoenix-import
+
+sandbox-prune: env
+	$(UV) run python -m scripts.dev.sandbox_ctl prune
 
 down: env
 	$(COMPOSE) --profile app down

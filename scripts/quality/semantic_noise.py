@@ -47,7 +47,9 @@ if TYPE_CHECKING:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if not (REPO_ROOT / 'pyproject.toml').is_file():
     raise SystemExit(f'не найден корень репозитория: {REPO_ROOT}')
-EXCLUDED_DIRS = frozenset({'.git', '.venv', '.web', 'node_modules', '__pycache__', '.ruff_cache', 'worktrees', 'logs'})
+EXCLUDED_DIRS = frozenset(
+    {'.git', '.venv', '.web', 'node_modules', '__pycache__', '.ruff_cache', 'worktrees', 'logs', '.bench'}
+)
 #: `devtools/agent` — отдельный проект со своим gate; `devtools/audit` проверяется.
 EXCLUDED_PREFIXES = ('devtools/agent/',)
 RUN_WARN_LINES = 3

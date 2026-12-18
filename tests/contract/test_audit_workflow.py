@@ -1,0 +1,103 @@
+"""Контракт CI-workflow: состав job'ов и место unit/contract-прогона.
+
+`gate` обязан исполнять unit/contract вместе со статикой, а не оставлять их
+только в `coverage`; при этом контуры покрытия, БД, браузера, схемы и аудита
+не должны исчезать из workflow.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+_WORKFLOW = Path(__file__).resolve().parents[2] / '.github' / 'workflows' / 'audit.yml'
+_REQUIRED_JOBS = frozenset(
+    {
+        'gate',
+        'coverage',
+        'db-gate',
+        'coverage-db',
+        'restore-drill',
+        'browser-acceptance',
+        'audit',
+        'schema',
+        'devtools-agent',
+        'ty',
+    }
+)
+
+
+def _workflow() -> dict[str, Any]:
+    """Разобрать YAML workflow без обхода комментариев вне YAML."""
+    data: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text(encoding='utf-8'))
+    assert isinstance(data, dict)
+    return data
+
+
+def _run_commands(job: dict[str, Any]) -> list[str]:
+    """Тексты всех `run:`-шагов job'а."""
+    steps = job.get('steps') or []
+    return [str(step['run']) for step in steps if isinstance(step, dict) and isinstance(step.get('run'), str)]
+
+
+def test_required_ci_jobs_are_preserved() -> None:
+    """Ни один обязательный контур CI не удалён при правке gate."""
+    jobs = _workflow()['jobs']
+
+    assert set(jobs) >= _REQUIRED_JOBS
+
+
+def test_gate_runs_unit_and_contract_tests() -> None:
+    """`gate` исполняет unit/contract, как заявлено в AGENTS.md."""
+    commands = _run_commands(_workflow()['jobs']['gate'])
+    pattern = re.compile(r'\bpytest\s+tests/unit\s+tests/contract\b')
+
+    assert any(pattern.search(command) for command in commands), commands
+
+
+def test_coverage_job_keeps_branch_gate() -> None:
+    """Coverage-контур сохраняет unit/contract и порог 75."""
+    commands = _run_commands(_workflow()['jobs']['coverage'])
+    combined = '\n'.join(commands)
+    pattern = re.compile(r'\bpytest\s+tests/unit\s+tests/contract\b')
+
+    assert any(pattern.search(command) for command in commands)
+    assert '--cov-fail-under=75' in combined
+
+
+def test_coverage_job_runs_package_floors_after_pytest() -> None:
+    """Coverage job проверяет package floors по coverage.json после pytest."""
+    commands = _run_commands(_workflow()['jobs']['coverage'])
+    pytest_pattern = re.compile(r'\bpytest\s+tests/unit\s+tests/contract\b')
+    floors_pattern = re.compile(r'\bpython\s+scripts/quality/coverage_floors\.py\s+coverage\.json\b')
+    pytest_index = next(index for index, command in enumerate(commands) if pytest_pattern.search(command))
+    floors_index = next(index for index, command in enumerate(commands) if floors_pattern.search(command))
+
+    assert '--cov-report=json:coverage.json' in commands[pytest_index]
+    assert floors_index > pytest_index
+
+
+def test_coverage_db_job_runs_make_coverage_db() -> None:
+    """Job coverage-db получает package floors через make coverage-db."""
+    commands = _run_commands(_workflow()['jobs']['coverage-db'])
+    pattern = re.compile(r'\bmake\s+coverage-db\b')
+
+    assert any(pattern.search(command) for command in commands), commands
+
+
+def test_db_browser_and_audit_gates_keep_their_commands() -> None:
+    """БД-gate, браузерная приёмка и аудит остаются на своих командах."""
+    jobs = _workflow()['jobs']
+
+    db_commands = '\n'.join(_run_commands(jobs['db-gate']))
+    browser_commands = '\n'.join(_run_commands(jobs['browser-acceptance']))
+    audit_commands = '\n'.join(_run_commands(jobs['audit']))
+
+    assert 'pytest tests/integration' in db_commands
+    assert '--require-db' in db_commands
+    assert 'pytest tests/e2e' in browser_commands
+    assert '--require-ui' in browser_commands
+    assert 'make audit' in audit_commands

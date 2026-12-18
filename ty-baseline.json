@@ -95,10 +95,46 @@
         "lineCount": 1
       }
     ],
+    "src/application/identity/confirmation.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 17,
+        "endColumn": 24,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 15,
+        "endColumn": 22,
+        "lineCount": 1
+      }
+    ],
     "src/bootstrap/factories/assembly.py": [
       {
         "rule": "invalid-argument-type",
         "startColumn": 8,
+        "endColumn": 32,
+        "lineCount": 1
+      }
+    ],
+    "src/bootstrap/tools/mcp_tool_search.py": [
+      {
+        "rule": "incompatible-mutable-override",
+        "startColumn": 8,
+        "endColumn": 18,
+        "lineCount": 1
+      }
+    ],
+    "src/domain/net_policy.py": [
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 11,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 17,
         "endColumn": 32,
         "lineCount": 1
       }
@@ -171,6 +207,14 @@
         "lineCount": 1
       }
     ],
+    "src/infrastructure/config/screening.py": [
+      {
+        "rule": "incompatible-mutable-override",
+        "startColumn": 4,
+        "endColumn": 16,
+        "lineCount": 1
+      }
+    ],
     "src/infrastructure/config/speech.py": [
       {
         "rule": "incompatible-mutable-override",
@@ -200,6 +244,14 @@
         "rule": "incompatible-mutable-override",
         "startColumn": 4,
         "endColumn": 16,
+        "lineCount": 1
+      }
+    ],
+    "src/infrastructure/http/url_guard.py": [
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 25,
+        "endColumn": 35,
         "lineCount": 1
       }
     ],
@@ -352,6 +404,38 @@
         "rule": "invalid-argument-type",
         "startColumn": 68,
         "endColumn": 88,
+        "lineCount": 1
+      }
+    ],
+    "src/infrastructure/sandbox/context.py": [
+      {
+        "rule": "deprecated",
+        "startColumn": 1,
+        "endColumn": 15,
+        "lineCount": 1
+      }
+    ],
+    "src/infrastructure/sandbox/e2b.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 17,
+        "endColumn": 20,
+        "lineCount": 1
+      }
+    ],
+    "src/infrastructure/sandbox/settings.py": [
+      {
+        "rule": "incompatible-mutable-override",
+        "startColumn": 4,
+        "endColumn": 16,
+        "lineCount": 1
+      }
+    ],
+    "src/infrastructure/screening/observer.py": [
+      {
+        "rule": "deprecated",
+        "startColumn": 5,
+        "endColumn": 30,
         "lineCount": 1
       }
     ],

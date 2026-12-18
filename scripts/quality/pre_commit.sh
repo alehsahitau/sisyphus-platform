@@ -46,6 +46,8 @@ if [ "$mode" = "staged" ]; then
     # в дереве не должна блокировать коммит. Полный прогон — `make check-fast`.
     staged_list="${TMPDIR:-/tmp}/sisyphus-staged.$$"
     trap 'rm -f "$staged_list"' EXIT HUP INT TERM
+    # Отдельный проект со своим гейтом не проверяется корневыми конфигами
+    # инструментов: devtools/agent — make agent-toolkit-check.
     git diff --cached --name-only --diff-filter=ACM -- '*.py' | grep -v '^devtools/agent/' > "$staged_list" || true
     if [ ! -s "$staged_list" ]; then
         echo "Python-файлов в индексе нет: проверки пропущены"

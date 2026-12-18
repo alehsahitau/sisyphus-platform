@@ -52,8 +52,6 @@ FATAL_ALLOWED = frozenset(
 )
 LOG_METHODS = frozenset({'debug', 'info', 'warning', 'error', 'exception', 'critical', 'fatal'})
 LOG_OWNERS = frozenset({'_log', 'log', 'logger', 'self._log', 'self.logger'})
-#: Вызовы, которые сообщают об ошибке пользователю/модели, но не эксплуатации.
-SILENT_CALLS = frozenset({'_fail', '_error', '_memory_error', '_mcp_error', '_decision_error', 'notice'})
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,15 +105,18 @@ def _line_has_noqa(source_lines: list[str], line: int) -> bool:
 
 
 def _silent_handler(handler: ast.ExceptHandler, source_lines: list[str]) -> bool:
-    """Проглатывает ли обработчик ошибку без следа для эксплуатации."""
+    """Проглатывает ли обработчик ошибку без следа для эксплуатации.
+
+    Любой `except` без логгера, `raise` и `noqa` теряет причину инцидента,
+    независимо от состава вызовов в теле: уведомление пользователя или
+    очистка ресурса не заменяют запись для эксплуатации.
+    """
     if _line_has_noqa(source_lines, handler.lineno):
         return False
     calls = [node for node in ast.walk(handler) if isinstance(node, ast.Call)]
     if any(_is_log_call(node) or _is_logger_call(node) for node in calls):
         return False
-    if any(isinstance(node, ast.Raise) for node in ast.walk(handler)):
-        return False
-    return all(_owner_name(node.func).split('.')[-1] in SILENT_CALLS for node in calls)
+    return not any(isinstance(node, ast.Raise) for node in ast.walk(handler))
 
 
 def _fatal_calls(tree: ast.AST, source_lines: list[str]) -> Iterator[int]:

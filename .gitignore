@@ -37,6 +37,9 @@ uploaded_files/
 assets/external/
 node_modules/
 
+# Локальные benchmark-данные, отчёты, статистика и dev-UI: не коммитятся
+.bench/
+
 # Логи, локальные БД и backup-артефакты
 logs/
 backups/
