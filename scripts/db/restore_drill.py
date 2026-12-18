@@ -1,10 +1,11 @@
-"""Restore drill: backup → отдельная БД → replay удалений → release → проверки.
+"""Restore drill: backup → отдельная БД → release → replay удалений → проверки.
 
 Drill не трогает рабочую БД: source и target задаются двумя разными DSN, target
 обязан быть пустым. Скрипт сеет данные с уникальным префиксом, снимает копию
 через `db_backup.sh`, восстанавливает через `db_restore.sh` в direct-режиме,
-повторяет удаления из временного реестра, прогоняет release и проверяет
-ledger, обязательные таблицы и сохранность sentinel-данных.
+прогоняет release (приводит схему к head, включая N-1 дампы), повторяет
+удаления из временного реестра и проверяет ledger, обязательные таблицы и
+сохранность sentinel-данных.
 
     RESTORE_DRILL_SOURCE_DATABASE_URL=postgresql://.../sisyphus_src \
     RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_restore \
@@ -525,7 +526,7 @@ def _build_report(
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Разобрать параметры drill."""
-    parser = argparse.ArgumentParser(description='Restore drill: backup → отдельная БД → replay → release')
+    parser = argparse.ArgumentParser(description='Restore drill: backup → отдельная БД → release → replay')
     parser.add_argument('--rows', type=int, default=0, help='сколько A/B-наборов засеять в source (0 — не сеять)')
     parser.add_argument('--keep', action='store_true', help='оставить dump и временный каталог')
     parser.add_argument('--dump', type=Path, default=None, help='готовый dump вместо нового backup')
@@ -571,20 +572,22 @@ def _run(args: argparse.Namespace) -> dict[str, object]:
         restore_started = time.perf_counter()
         _restore(target, dump, ledger_dir=ledger_dir)
         restored = time.perf_counter()
+        # Release до replay: N-1 дамп ещё не содержит новых таблиц, а replay
+        # удаляет пользователя по полному реестру текущей схемы.
+        _release(target)
+        released = time.perf_counter()
         if args.rows:
             _replay(target, ledger_dir)
         replayed = time.perf_counter()
-        _release(target)
-        released = time.perf_counter()
         checks = _verify(target, prefix=prefix, rows=args.rows)
         verified = time.perf_counter()
         target_bytes = _database_size(target)
         timings = _Timings(
             backup=backup_done - started,
             restore=restored - restore_started,
-            replay=replayed - restored,
-            release=released - replayed,
-            verify=verified - released,
+            replay=replayed - released,
+            release=released - restored,
+            verify=verified - replayed,
             rto=verified - restore_started,
         )
     finally:

@@ -21,7 +21,7 @@
 | `db/` | `db_backup_prune.sh` | Retention копий по `SISYPHUS_BACKUP_RETENTION_DAYS` | `Makefile db-backup-prune`, `db_backup.sh` |
 | `db/` | `db_restore.sh` | `pg_restore` + обязательный replay удалений; без парного `<dump>.sha256` отказывает (opt-in `SISYPHUS_ALLOW_UNVERIFIED_RESTORE=1`) | `Makefile db-restore`, `restore_drill.py` |
 | `db/` | `replay_deletions.py` | Повтор удалений из внешнего `deletions.jsonl` после restore/PITR | `db_restore.sh`, `restore_drill.py` |
-| `db/` | `restore_drill.py` | Drill: seed A/B → backup → restore → replay → release → проверки | `Makefile db-restore-drill`, CI (`restore-drill`) |
+| `db/` | `restore_drill.py` | Drill: seed A/B → backup → restore → release → replay → проверки | `Makefile db-restore-drill`, CI (`restore-drill`) |
 | `ops/` | `secrets.py` | Шифрование секретов env-файлов (`enc:`): статус, encrypt, decrypt; значения не печатаются | оператор, CI (`status`) |
 | `ops/` | `checkpoint_metrics.py` | Read-only замер checkpoint LangGraph: строки, байты, p50/p95 | `Makefile db-checkpoint-metrics` |
 | `ops/` | `model_capabilities.py` | Read-only скаутинг reasoning: `/models`, `/api/show`, `model.profile`, ручные `[capabilities.*]` | `Makefile model-capabilities` |

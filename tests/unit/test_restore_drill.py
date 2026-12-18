@@ -5,8 +5,10 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from scripts.db import restore_drill as rd
 from scripts.db.restore_drill import (
     ROOT,
     DrillConfigError,
@@ -142,3 +144,41 @@ def test_build_report_includes_database_bytes() -> None:
     )
 
     assert report['database_bytes'] == {'source': 10, 'target': 9}
+
+
+def test_release_runs_before_replay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Release приводит N-1 схему к head до replay удалений (есть app.research_tasks)."""
+    dump = tmp_path / 'restore-drill.dump'
+    dump.write_bytes(b'dump')
+    order: list[str] = []
+
+    class _Conn:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(rd, 'ROOT', tmp_path)
+    monkeypatch.setenv(rd._SOURCE_ENV, _SOURCE)
+    monkeypatch.setenv(rd._TARGET_ENV, _TARGET)
+    monkeypatch.setattr(rd, '_require_distinct_databases', lambda source, target: None)
+    monkeypatch.setattr(rd, '_ensure_source_ready', lambda source: None)
+    monkeypatch.setattr(rd, '_ensure_target_empty', lambda target: None)
+    monkeypatch.setattr(rd, 'psycopg', SimpleNamespace(connect=lambda source: _Conn()))
+    monkeypatch.setattr(rd, '_seed', lambda conn, prefix, rows: None)
+    monkeypatch.setattr(rd, '_write_deletion_ledger', lambda path, victim: None)
+    monkeypatch.setattr(rd, '_backup', lambda source, backup_dir: dump)
+    monkeypatch.setattr(rd, '_database_size', lambda dsn: 10)
+    monkeypatch.setattr(rd, '_cleanup_source', lambda conn, prefix: None)
+    monkeypatch.setattr(rd, '_restore', lambda target, dump, *, ledger_dir: order.append('restore'))
+    monkeypatch.setattr(rd, '_release', lambda target: order.append('release'))
+    monkeypatch.setattr(rd, '_replay', lambda target, ledger_dir: order.append('replay'))
+
+    def _verify(target: str, *, prefix: str, rows: int) -> list[dict[str, object]]:
+        order.append('verify')
+        return []
+
+    monkeypatch.setattr(rd, '_verify', _verify)
+    monkeypatch.setattr(rd, '_build_report', lambda **kwargs: {'ok': True})
+
+    rd._run(rd._parse_args(['--rows', '1']))
+
+    assert order == ['restore', 'release', 'replay', 'verify']

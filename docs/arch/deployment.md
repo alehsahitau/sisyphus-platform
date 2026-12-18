@@ -480,7 +480,7 @@ RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_drill_tgt \
   реестр, после restore replay обязан его удалить; остальные — sentinel и должны
   пережить restore. `--rows 0` не сеет данные и проверяет только ledger/таблицы.
 - Скрипт вызывает продуктовые `db_backup.sh`/`db_restore.sh`, затем
-  `replay_deletions.py`, `db_release.py` и проверяет ledger, обязательные
+  `db_release.py`, `replay_deletions.py` и проверяет ledger, обязательные
   таблицы, sentinel-строки и отсутствие victim.
 - В JSON — `dump_bytes`, `database_bytes` (source/target), `checks` и `timings`;
   `rto_seconds` считается от начала restore до конца проверок. DSN и пароли в
@@ -516,7 +516,7 @@ RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_drill_tgt \
 UPGRADE_SMOKE_DATABASE_URL=postgresql://.../sisyphus_upgrade_src \
   uv run python scripts/db/db_upgrade_smoke.py --prepare
 
-# 2. dump N-1 → restore в пустую target → replay → release (последняя миграция).
+# 2. dump N-1 → restore в пустую target → release → replay удалений.
 RESTORE_DRILL_SOURCE_DATABASE_URL=postgresql://.../sisyphus_upgrade_src \
 RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_upgrade_tgt \
   uv run python scripts/db/restore_drill.py --rows 20

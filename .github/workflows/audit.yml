@@ -219,7 +219,7 @@ jobs:
           retention-days: 14
 
   restore-drill:
-    # Backup → отдельная БД → replay удалений → release → проверки.
+    # Backup → отдельная БД → release → replay удалений → проверки.
     # Source и target — одноразовые БД; рабочая БД job'а не затрагивается.
     runs-on: ubuntu-latest
     timeout-minutes: 20

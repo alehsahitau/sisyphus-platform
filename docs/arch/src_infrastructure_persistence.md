@@ -295,7 +295,7 @@ ledger. Версионирование maintenance с checksum остаётся 
   разной версии не получает трафик. Порядок выкладки и апгрейд-путь N-1 —
   `docs/arch/deployment.md`.
 - Restore drill автоматизирован: `scripts/db/restore_drill.py` (seed A/B → backup →
-  restore в отдельную БД → replay → release → проверки ledger/sentinel) и
+  restore в отдельную БД → release → replay → проверки ledger/sentinel) и
   `make db-restore-drill`; upgrade-path — `db_upgrade_smoke.py --prepare` + CI job
   `restore-drill`. RPO/RTO задаются требованиями стенда и в коде не хранятся.
 

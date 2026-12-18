@@ -82,7 +82,7 @@ worker'ом, а без PostgreSQL ход отклоняется fail-closed (т�
 - **A3-9.** Retention бэкапов (30 дней, `SISYPHUS_BACKUP_RETENTION_DAYS`),
   runbook и исполненный restore drill зафиксированы в
   [deployment](../arch/deployment.md). Drill 2026-12-06 (аудит качества):
-  seed 50 → backup → restore → replay → release → проверки — PASS, RTO
+  seed 50 → backup → restore → release → replay → проверки — PASS, RTO
   9.46 с; локально обязателен `SISYPHUS_PG_CLIENT_CONTAINER` (WSL-клиент
   новее сервера; формулировка deployment.md уточнена, `132b013` — drill без
   knob падает, а не «шумит»). Осталось: повтор на реальном
@@ -321,13 +321,13 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
   (RPO ≤ 24 ч при ежедневном бэкапе, RTO ≤ 1 ч) и исполненные замеры (drill
   2026-11-12 и synthetic volume) — в [deployment](../arch/deployment.md). Drill
   автоматизирован: `scripts/db/restore_drill.py` (seed A/B → backup → restore в
-  отдельную БД → replay → release → проверки), CI job `restore-drill` на
+  отдельную БД → release → replay → проверки), CI job `restore-drill` на
   одноразовых БД. Осталось повторить на реальных production-данных и отдельном
   хосте — DoD релиза; без записи production-drill «backup есть» не равно
   «восстановление проверено».
 - **Апгрейд-путь БД в CI.** Путь «схема N-1 + данные → последняя миграция»
   покрыт `scripts/db/db_upgrade_smoke.py` в job `schema`. Путь «N-1 + данные →
-  dump → restore → replay → release → smoke» покрыт job `restore-drill`
+  dump → restore → release → replay → smoke» покрыт job `restore-drill`
   (`--prepare` + `restore_drill.py`): локально 45 миграций N-1, dump 130 КБ,
   RTO 7.07 с. Осталось: прогнать артефакт именно прошлой сборки (а не N-1,
   собранный из текущих файлов) и проверить ломающую миграцию на production-
