@@ -16,14 +16,16 @@ prompts/
 └── system/        # md-шаблоны системных промптов (источник текста)
     ├── assistant.md
     ├── support_assistant.md
-    └── research_assistant.md
+    ├── research_assistant.md
+    └── subagents/workers/{code_worker,data_analyst,doc_analyst,integration_worker}.md
 ```
 
 ## Md-шаблоны системных промптов
 
 Текст системного промпта продуктового агента живёт в
 `system/<stem>.md` (субагент — `system/subagents/<parent>/<stem>.md`) и
-загружается при импорте `registry/specs.py`: `AgentSpec.system_prompt` и
+загружается при импорте `registry/specs.py` (продуктовые агенты) и
+`registry/workers.py` (sandbox-воркеры): `AgentSpec.system_prompt` и
 `SubAgentSpec.system_prompt` — результат `load_system_prompt(...)`.
 
 Контракт шаблона (fail-closed на сборке, как опечатка ключа в
@@ -51,9 +53,10 @@ md-файла с поднятием `version` в frontmatter.
 
 ## Промпты субагентов
 
-Дефолт субагента — `SubAgentSpec.system_prompt`; в текущей поставке
-субагентов с md-файлами нет (при появлении шаблон живёт в
-`system/subagents/<parent>/<stem>.md`). Переопределение задаётся в
+Дефолт субагента — `SubAgentSpec.system_prompt`. Sandbox-воркеры
+(`registry/workers.py`) держат шаблоны в `system/subagents/workers/<stem>.md`;
+остальные субагенты задают промпт в декларации спеки (при появлении шаблон
+живёт в `system/subagents/<parent>/<stem>.md`). Переопределение задаётся в
 `[subagent_prompts]` (`config/agents.toml`) по ключу `<agent>/<subagent>` и
 регистрируется в тот же `PromptRegistry` (`register_subagent_prompt` /
 `subagent_prompt`). `register_default_specs` загружает конфигурацию и

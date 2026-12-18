@@ -857,6 +857,23 @@ genesis-раздел `CHANGELOG.md`. Сохранены платформенны
 системный `research_assistant`) и 6 видимых секций навигации с добавленной
 секцией `research`.
 
+### Догон 2026-12-18 (7 коммитов `sisyphus@e8f381b..977243c`)
+
+Синхронизированы новые коммиты источника после снапшота `e8f381b`
+(`977243c9bcfee548619848d312014c7d05eb402a`). Перенесено: sandbox-воркеры
+`code_worker`, `data_analyst`, `doc_analyst`, benchmark-only
+`integration_worker` и их typed-tools (`run_playwright`, data/doc tools,
+base64 runner), проброс `allow_shell_execute` субагента в tool policy;
+фабрика `web_access.py`, generic `web_search`/`fetch_page`, PinchBench
+wrapper v2, адаптеры GAIA2/tau2, CLI-шимы `gws`/`gh`, dev-UI bench;
+Dockerfile sandbox и документация (`docs/arch`). Локальные адаптации:
+`PublicWebPort`/DTO из `application/search`, `tool_catalog.py` (каталог инструментов
+платформы), спеки `assistant`/`research_assistant` в тестах,
+нейтральный текст tracing-теста. Исключено: прикладные домены источника, не
+входящие в платформу, и его незакоммиченный WIP (capabilities/selection/queue
+и др.). Статус — завершён 2026-12-18: локальные гейты (`make check`,
+integration, E2E, визуальный эталон), независимые ревью и CI 12/12 зелёные.
+
 ### Промпты и разделения агентов (сверка 2026-11-24, HEAD 981a661)
 
 Системные промпты живут в `src/agent_core/prompts/system/*.md`

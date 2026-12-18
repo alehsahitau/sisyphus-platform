@@ -119,10 +119,13 @@ OpenTelemetry-контексте (`contextvars`). Вход и выход дол�
 - `capture_content=False` (production-профиль) разворачивается в
   `TraceConfig(hide_inputs=True, hide_outputs=True, hide_input_messages=True,
   hide_output_messages=True)`. Локальный профиль включает `capture_content=True`
-  для отладки, поэтому вход и выход видны в Phoenix.
-- В спаны запрещено передавать открытые PII или секреты — только технические
-  идентификаторы (`session_id`, хэшированный `user.id`, `agent`, `provider`,
-  `model`, `system_prompt_chars`, `run_id`).
+  и `mask_spans=False`: в разработке OTLP-спаны Phoenix намеренно содержат
+  промпты, ответы и PII (email, телефон, ключи) для отладки; regression-тест —
+  `tests/unit/infrastructure/test_tracing_local_content.py`.
+- В production в спаны запрещено передавать открытые PII или секреты — только
+  технические идентификаторы (`session_id`, хэшированный `user.id`, `agent`,
+  `provider`, `model`, `system_prompt_chars`, `run_id`); `MaskingSpanExporter`
+  маскирует атрибуты, события и статус.
 - `verbose=False`: стандартный вывод Phoenix печатает конфигурацию без
   маскирования; логирование идёт через `MaskingFilter`.
 
@@ -202,6 +205,7 @@ TLS и проксирует OTLP в `phoenix:6006` (топология — [depl
 ## Тесты
 
 `tests/unit/infrastructure/test_observability.py`,
+`test_tracing_local_content.py` (локальный профиль сохраняет prompt/output/PII в OTLP-спанах),
 `test_tracing_flush.py` (период батча, неблокирующий flush, таймер),
 `test_phoenix_annotations.py` (payload/trace lookup/fail-open),
 `test_middleware_logging.py`, `test_logging.py`,

@@ -75,3 +75,26 @@
 - Skills: удалены `personal-agent`, `personal-orchestrator`, `ub-mode`,
   `context-tree-design`, `skill-engineer`; утилиты валидации перенесены в
   `.skills/tools/`; обновлены `AGENTS.md`, `context-map`, README и lock (21 skill).
+
+## 2026-12-18 — Догон Sisyphus `e8f381b..977243c` (7 коммитов)
+
+- Движок синхронизирован с `sisyphus@977243c9bcfee548619848d312014c7d05eb402a`
+  (7 коммитов после `e8f381b`); прикладные домены источника, не входящие в
+  платформу, не переносились, платформенные переименования сохранены.
+- Sandbox-воркеры: декларативные `code_worker`, `data_analyst`, `doc_analyst`
+  и benchmark-only `integration_worker` (`src/agent_core/registry/workers.py`,
+  промпты `prompts/system/subagents/workers/*.md`), подключение к продуктовым
+  спекам при активном sandbox (`build_agent_stack` → `sandbox_workers.py`),
+  проброс `AgentCapabilities.allow_shell_execute` в `AgentToolPolicyMiddleware`
+  субагента; typed-tools `run_playwright`, `inspect_dataset`/`query_dataset`/
+  `render_chart`/`export_table`, `extract_document_text`/`search_document` с
+  base64-runner и path guard (`sandbox_runner.py`), provenance
+  `untrusted_data`; критичность/HITL-исключения в `tool_catalog.py`.
+- Веб и benchmark-контур: фабрика `web_access.py` (поиск и SSRF-safe чтение
+  страниц), generic `web_search`/`fetch_page` (`web_tools.py`), алиасы имени
+  поискового инструмента, PinchBench wrapper v2, адаптеры/окружения GAIA2 и
+  tau2, CLI-шимы `gws`/`gh`, dev-UI на одном порту; sandbox-образ получил
+  Chromium/Node/Git и data/doc-пакеты.
+- Документация (`docs/arch`) и тесты обновлены;
+  `tests/unit/infrastructure/test_tracing_local_content.py` проверяет
+  локальный профиль Phoenix.

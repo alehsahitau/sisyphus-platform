@@ -278,6 +278,10 @@ metadata не читает — он приходит только через `tr
   `inherit_tools=True`. Пустой кортеж означает «не наследовать ничего»;
   `reviewer` не может наследовать side-effect/`execute` (валидатор):
   наследование — только allow-list ∩ read-only.
+- `AgentCapabilities.allow_shell_execute` субагента передаётся в его
+  `AgentToolPolicyMiddleware`: `False` скрывает `execute` даже при shell-бэкенде,
+  `True` оставляет инструмент; `filesystem_mode` фильтрует ФС-инструменты
+  независимо от shell.
 - `_resolve_subagent_deps` строит fallback-модели из собственных
   `capabilities.fallback_providers` субагента и выставляет его `provider` как
   `primary_provider`. При смене провайдера чужие fallback-модели родителя не

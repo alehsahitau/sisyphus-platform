@@ -43,6 +43,36 @@ sandbox composition root расширяет capabilities продуктовых 
 `/workspace` и передаёт тот же backend саб-агентам, сохраняя их собственные
 ограничения (ревьюер остаётся read-only).
 
+## Data-пакеты, документы, web и sandbox-воркеры
+
+Образ `deploy/sandbox/Dockerfile` ставит pinned data/document/browser-пакеты
+(`pandas`, `numpy`, `pyarrow`, `openpyxl`, `duckdb`, `matplotlib`, `pypdf`,
+`PyYAML`, `requests`, `pytest`, `playwright`) и системные `git`, `nodejs`, `npm`,
+`libatomic1`; Chromium ставится через `playwright install --with-deps chromium`
+в `/opt/playwright` (`PLAYWRIGHT_BROWSERS_PATH`). Контейнер работает с сетью
+`none`, поэтому доустановка в рантайме невозможна, а браузерные e2e-тесты
+запускаются только против локальных файлов/фикстур.
+
+При активном sandbox composition root подключает subagent-only воркеров к
+продуктовым спекам и передаёт им тот же backend: `code_worker` получает
+`filesystem_mode='all'`, `allow_shell_execute=True` и инструмент
+`run_playwright` (запуск локальных Playwright/pytest-скриптов с Chromium);
+`data_analyst` и `doc_analyst` — `filesystem_mode='all'` (пишут отчёт в
+`/workspace`) без shell. `integration_worker` с shell и benchmark-only CLI-шимами
+`gws`/`gh` подключается только benchmark-wrapper-ом и не попадает в продуктовые
+спеки. Data-инструменты (`inspect_dataset`, `query_dataset`, `render_chart`,
+`export_table`) привязаны только к `data_analyst`; doc-инструменты
+(`extract_document_text`, `search_document`) — только к `doc_analyst`; основные
+агенты этих инструментов не получают и делегируют через `task_data_analyst` /
+`task_doc_analyst` / `task_integration_worker`. Runner data-инструмента исполняет фиксированный Python-скрипт
+в sandbox: читает только файлы `/workspace`, SQL — только `SELECT/WITH` через
+DuckDB, пишет только в `/workspace`. Runner doc-инструмента извлекает PDF, DOCX,
+PPTX, HTML и текстовые файлы (логи, MD, JSON, YAML, код) и ищет фрагменты с
+локаторами `page/line/paragraph/slide`, читая только `/workspace`. Успешные
+envelope обоих toolset-ов несут `provenance.trust_level='untrusted_data'`;
+`render_chart`/`export_table` классифицированы как `side-effect`, но исключены
+из HITL как запись только в sandbox, а не в канонические данные.
+
 ## Локальный запуск и эксплуатация
 
 - `make sandbox-up` — собрать `deploy/sandbox/Dockerfile` в

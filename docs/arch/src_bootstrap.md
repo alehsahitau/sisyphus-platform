@@ -18,6 +18,8 @@ src/bootstrap/
 │   ├── research.py   # build_research_services/build_research_progress: фоновые исследования
 │   ├── screening.py  # build_screening: определения задач и wiring middleware
 │   ├── speech.py     # create_transcription_service: локальный STT
+│   ├── sandbox_workers.py # сборка code_worker/data/doc-analyst и with_sandbox_workers
+│   ├── web_access.py # build_public_web и build_web_search_service для web-tools/benchmark
 │   ├── storage.py    # StorageBundle и сборка PostgreSQL-хранилищ
 │   ├── persistence.py # PostgreSQL-привязка, bootstrap-пользователь, maintenance-хуки
 │   ├── runs.py       # RunStackDeps/RunStack и build_run_stack для обоих этапов
@@ -36,6 +38,11 @@ src/bootstrap/
 │   ├── search_tools.py # веб-поиск за одним инструментом
 │   ├── support_tools.py # read-only справка и диагностика запуска для агента поддержки
 │   ├── user_mcp_tools.py # инструменты пользовательских MCP-серверов
+│   ├── browser_tools.py # sandbox-only run_playwright для code_worker
+│   ├── data_tools.py # sandbox-only inspect_dataset/query_dataset/render_chart/export_table
+│   ├── doc_tools.py # sandbox-only extract_document_text/search_document
+│   ├── sandbox_runner.py # общий base64-runner и path guard для sandbox-tools
+│   ├── web_tools.py # generic web_search/fetch_page для benchmark-сборки
 │   ├── tool_bundles.py # именованные наборы инструментов по агентам
 │   └── tool_envelope.py # ok/fail envelope для tool call
 ├── support/
@@ -121,6 +128,15 @@ handle не PostgreSQL: in-memory пользователь не пережива
 - Один run-worker по умолчанию (multi — по флагу) и отдельный memory-worker —
   [worker_instances](./worker_instances.md).
 - Инструменты подключаются здесь, спеки остаются декларативными.
+- При активном sandbox `build_agent_stack` через `sandbox_workers.py`
+  добавляет к продуктовым спекам `code_worker`, `data_analyst` и
+  `doc_analyst`; data/doc-пакеты собираются с привязкой к sandbox backend и
+  попадают только в `SubAgentSpec.tools` своих аналитиков, а не в основной
+  bundle. `integration_worker` с benchmark-only CLI-шимами `gws`/`gh`
+  добавляется только wrapper-ом (`include_integration=True`).
+  `web_access.py` собирает общий поисковый сервис и SSRF-safe чтение страниц;
+  его переиспользуют composition root и benchmark-wrapper для generic
+  `web_search`/`fetch_page`.
 - Read-only агент поддержки регистрируется условно: после сборки
   `RunRepositoryPort`/`RunEventStorePort` и только при
   `FeatureConfig.support_assistant is FeatureState.ON`. Инструменты

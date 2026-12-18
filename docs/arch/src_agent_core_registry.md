@@ -8,8 +8,10 @@ ACL и кэширует скомпилированные `AgentHandle` **на у
 ```text
 registry/
 ├── registry.py   # AgentRegistry, UnknownAgentError, AgentAccessDeniedError
-└── specs.py      # ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC, RESEARCH_ASSISTANT_SPEC,
-                  # DEFAULT_PRODUCT_SPECS, RESEARCH_SYSTEM_SPECS
+├── specs.py      # ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC, RESEARCH_ASSISTANT_SPEC,
+│                 # DEFAULT_PRODUCT_SPECS, RESEARCH_SYSTEM_SPECS
+└── workers.py    # CODE_WORKER_SUBAGENT, DATA_ANALYST_SUBAGENT,
+                  # DOC_ANALYST_SUBAGENT, INTEGRATION_WORKER_SUBAGENT (sandbox-only)
 ```
 
 ## API
@@ -41,6 +43,20 @@ registry/
   2026-12-14): правки редкие и атомарные, а распил на facade/cache/ACL создал
   бы три единицы стыков вместо одной. Пересечения параллельных workstream'ов
   снимаются динамическим владением, а не дроблением.
+
+## Sandbox-воркеры
+
+`workers.py` объявляет декларативные `CODE_WORKER_SUBAGENT` (`code_worker`:
+`filesystem_mode='all'`, `allow_shell_execute=True`, tool `run_playwright`),
+`DATA_ANALYST_SUBAGENT` (`data_analyst`), `DOC_ANALYST_SUBAGENT` (`doc_analyst`) и
+`INTEGRATION_WORKER_SUBAGENT` (`integration_worker`: shell для benchmark-only
+CLI `gws`/`gh`): аналитики имеют `filesystem_mode='all'`,
+`allow_shell_execute=False`. Они не входят в `DEFAULT_PRODUCT_SPECS` и не несут
+инструментов в декларации: `DATA_ANALYST_SUBAGENT.tools` и
+`DOC_ANALYST_SUBAGENT.tools` пусты, а data/doc-tools и `integration_worker`
+подключает composition root/benchmark-wrapper только при активном sandbox (и
+только своим аналитикам; `integration_worker` — лишь по флагу wrapper-а).
+Промпты загружаются из `prompts/system/subagents/workers/`.
 
 ## Продуктовые спеки
 
