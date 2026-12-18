@@ -441,17 +441,22 @@ def _history_content() -> rx.Component:
         _notice(),
         rx.cond(
             RunsState.history_search_open,
-            rx.input(
-                id='history-search',
-                value=RunsState.history_query,
-                on_change=RunsState.set_history_query,
-                placeholder=t('workspace.history.search_placeholder'),
-                aria_label=t('workspace.history.search_placeholder'),
-                size='2',
-                variant='soft',
-                width='100%',
-                max_width=LAYOUT.form_width,
-                custom_attrs={'data-history-search': 'true'},
+            # Debounce на клиенте: ввод не ждёт серверного round-trip, а
+            # запоздалый таймер не оставляет фильтр после сворачивания поля.
+            rx.debounce_input(
+                rx.input(
+                    id='history-search',
+                    value=RunsState.history_query,
+                    on_change=RunsState.set_history_query,
+                    placeholder=t('workspace.history.search_placeholder'),
+                    aria_label=t('workspace.history.search_placeholder'),
+                    size='2',
+                    variant='soft',
+                    width='100%',
+                    max_width=LAYOUT.form_width,
+                    custom_attrs={'data-history-search': 'true'},
+                ),
+                debounce_timeout=300,
             ),
         ),
         rx.cond(

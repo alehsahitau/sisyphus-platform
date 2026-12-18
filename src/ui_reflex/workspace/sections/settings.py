@@ -230,6 +230,25 @@ async def clear_key(
         await reload()
 
 
+_PROBE_REASON_KEYS: dict[str, str] = {
+    'missing_key': 'workspace.settings.probe_missing_key',
+    'connection_failed': 'workspace.settings.probe_connection_failed',
+    'invalid_key': 'workspace.settings.probe_invalid_key',
+    'request_failed': 'workspace.settings.probe_request_failed',
+}
+
+
+def _probe_detail(ok: bool | None, reason: str, locale: str) -> str:
+    """Локализовать исход проверки ключа по машинной причине."""
+    if ok is True:
+        return resolve('workspace.settings.probe_answered', locale)
+    if ok is False:
+        return resolve(_PROBE_REASON_KEYS.get(reason, 'workspace.settings.notice_probe_failed'), locale)
+    if reason == 'models_unavailable':
+        return resolve('workspace.settings.probe_models_unavailable', locale)
+    return resolve('workspace.settings.probe_unavailable', locale)
+
+
 async def test_key(view: SettingsView, container: AppContainer, *, user_id: str, provider_id: str) -> None:
     """Проверить ключ провайдера дешёвым запросом."""
     key = view._llm_keys.get(provider_id, '')
@@ -241,7 +260,7 @@ async def test_key(view: SettingsView, container: AppContainer, *, user_id: str,
         _notify(view, resolve('workspace.settings.notice_provider_missing', _locale(view)), 'error')
         return
     try:
-        ok, detail = await container.user_llm_service.probe(
+        ok, reason = await container.user_llm_service.probe(
             user_id=user_id,
             provider_id=provider_id,
             api_key=key,
@@ -250,12 +269,14 @@ async def test_key(view: SettingsView, container: AppContainer, *, user_id: str,
         _log.warning('workspace: проверка ключа упала', extra={'error_type': type(exc).__name__})
         _notify(view, resolve('workspace.settings.notice_probe_failed', _locale(view)), 'error')
         return
+    locale = _locale(view)
+    detail = _probe_detail(ok, reason, locale)
     if ok is None:
         _notify(view, detail)
     elif ok:
-        _notify(view, f'{resolve("workspace.settings.notice_key_accepted", _locale(view))} {detail}', 'success')
+        _notify(view, f'{resolve("workspace.settings.notice_key_accepted", locale)} {detail}', 'success')
     else:
-        _notify(view, f'{resolve("workspace.settings.notice_key_rejected", _locale(view))} {detail}', 'error')
+        _notify(view, f'{resolve("workspace.settings.notice_key_rejected", locale)} {detail}', 'error')
 
 
 async def toggle_provider(

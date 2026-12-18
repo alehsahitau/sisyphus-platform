@@ -14,7 +14,7 @@ from src.ui_reflex.projection import ChatView
 if TYPE_CHECKING:
     import pytest
 
-_START = {'call_id': 'c1', 'tool': 'search_memory', 'scope': 'root', 'attempt': 1, 'affects': 'profile'}
+_START = {'call_id': 'c1', 'tool': 'search_memory', 'scope': 'root', 'attempt': 1, 'affects': 'memory'}
 _RESULT = {
     'call_id': 'c1',
     'tool': 'search_memory',
@@ -24,7 +24,7 @@ _RESULT = {
     'duration_ms': 200,
     'error_code': '',
     'retry': 'none',
-    'affects': 'profile',
+    'affects': 'memory',
 }
 
 

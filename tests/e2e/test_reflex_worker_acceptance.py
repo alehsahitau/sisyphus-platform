@@ -189,6 +189,13 @@ def _cleanup_database() -> None:
             await connection.execute('DELETE FROM app.memory_events WHERE user_id = $1', _E2E_USER)
             await connection.execute('DELETE FROM app.memories WHERE user_id = $1', _E2E_USER)
             await connection.execute('DELETE FROM app.memory_user_state WHERE user_id = $1', _E2E_USER)
+            # Настройки профиля переживают сессии: без сброса палитра/локаль
+            # предыдущего теста меняют следующий сценарий и visual-эталон.
+            await connection.execute(
+                'UPDATE app.users SET palette = NULL, locale = $2 WHERE user_id = $1',
+                _E2E_USER,
+                'ru',
+            )
         finally:
             await connection.close()
 
@@ -394,7 +401,7 @@ def _latest_decision() -> dict[str, str]:
 def _seed_foreign_pending_proposal() -> tuple[str, str]:
     """Создать ожидающее предложение другого пользователя для проверки ACL.
 
-    Профиль и запуск здесь не нужны для работы экрана, но `run_id` — внешний
+    Доменные данные и запуск здесь не нужны для работы экрана, но `run_id` — внешний
     ключ: без строки запуска предложение вставить нельзя. Идентификаторы
     уникальны на прогон, поэтому соседние сценарии и общая dev-БД не мешают.
     """
@@ -792,7 +799,11 @@ def _send_message(page: Page, prompt: str) -> None:
 
 def _assert_composer_enter_semantics(page: Page) -> None:
     """Enter отправляет, Shift+Enter переносит строку, после отправки поле пустое."""
-    field = _composer(page)
+    # Переход в чат клиентский: композер «Сегодня» виден до монтирования
+    # маршрута, и ввод в переходную разметку теряется на замене узла. Поэтому
+    # семантику проверяем на поле, которое уже принадлежит панели чата.
+    expect(page).to_have_url(f'{_BASE_URL}/chat')
+    field = page.locator('[data-chat-panel] [data-chat-input]')
     expect(field).to_be_visible()
     expect(field).to_have_attribute('data-chat-input', 'true')
     # Ввод посимвольно и с паузами: `fill` и мгновенный Shift+Enter попадают
@@ -956,7 +967,7 @@ def _assert_cancel_slow_run(page: Page, *, prompt: str) -> None:
     expect(field).to_be_enabled()
 
     _cancel_run(page).click()
-    expect(page.get_by_text('Запуск отменён пользователем.', exact=True)).to_be_visible(timeout=30_000)
+    expect(page.get_by_text('Запуск отменён.', exact=True)).to_be_visible(timeout=30_000)
     expect(field).to_be_enabled()
     expect(page.get_by_text('e2e-ответ: ', exact=False)).to_have_count(0)
 
@@ -969,33 +980,33 @@ def _assert_cancel_slow_run(page: Page, *, prompt: str) -> None:
 def _assert_activity_block(page: Page) -> None:
     """Шаги — часть ленты: до ответа, свёрнуты в строку, раскрытие с клавиатуры.
 
-    Проверяется именно порядок чтения: вопрос пользователя → шаги запуска →
-    ответ этого же запуска. Отдельной панели под лентой больше нет, поэтому
-    группа ищется как потомок `[data-transcript]` и обязана быть единственной.
+    Группа — нативный `<details>`: раскрытие не требует серверного раундтрипа,
+    а каждая группа раскрывается независимо. Проверяется порядок чтения:
+    вопрос пользователя → шаги запуска → ответ этого же запуска.
     """
     page.set_viewport_size({'width': 375, 'height': 820})
+    groups = page.locator('[data-transcript] [data-activity="true"]')
+    # В ленте уже может быть восстановленная группа прошлого хода: считаем шаги
+    # относительно неё, а не абсолютным числом.
+    baseline = groups.count()
     prompt = f'tool: проверка действий {int(time.time())}'
     _send_message(page, prompt)
 
-    expect(page.locator('[data-activity="true"]')).to_have_count(1)
-    bar = page.locator('[data-transcript] [data-activity="true"]')
+    expect(groups).to_have_count(baseline + 1)
+    bar = groups.last
     expect(bar).to_be_visible()
     box = bar.bounding_box()
     assert box is not None
     assert box['height'] <= 52, box
 
-    expect(bar).to_have_attribute('aria-expanded', 'false')
+    run_id = bar.get_attribute('data-run-id')
+    details = page.locator(f'[id="activity-details-{run_id}"]')
+    assert details.evaluate('(el) => el.open') is False
     bar.focus()
     page.keyboard.press('Enter')
-    expect(bar).to_have_attribute('aria-expanded', 'true')
-    details = page.locator('[id^="activity-details-"]')
+    assert details.evaluate('(el) => el.open') is True
     # Раскрытие показывает именно шаги: строка адресуема `data-step`.
     expect(details.locator('[data-step]')).to_have_count(1)
-    # Строка действия видна и в ленте, и в панели: сверяем по контейнеру
-    # ленты сообщений, иначе strict-mode видит два совпадения.
-    expect(
-        page.get_by_role('log', name='Сообщения').get_by_text('Поиск в памяти завершён', exact=False)
-    ).to_be_visible()
     details.get_by_text('Поиск в памяти завершён', exact=False).first.click()
     expect(details.get_by_text('проверка действий', exact=False).first).to_be_visible()
     expect(details.get_by_text('Найдено 2 подтверждённые записи.', exact=False).first).to_be_visible()
@@ -1017,10 +1028,23 @@ def _assert_activity_block(page: Page) -> None:
     ), 'вопрос пользователя должен стоять до шагов'
 
     _send_message(page, f'tool-error: проверка ошибки {int(time.time())}')
-    # Новый ход закрывает прошлую группу: в ленте снова ровно одна.
-    expect(page.locator('[data-activity="true"]')).to_have_count(1)
-    expect(bar.get_by_text('Сбой: источник недоступен', exact=False)).to_be_visible()
-    expect(bar).to_have_attribute('aria-expanded', 'false')
+    # Новый ход не закрывает прошлую группу: шаги первого хода остаются на месте.
+    expect(groups).to_have_count(baseline + 2)
+    first_run_id = groups.nth(baseline).get_attribute('data-run-id')
+    first_details = page.locator(f'[id="activity-details-{first_run_id}"]')
+    expect(groups.nth(baseline)).to_be_visible()
+    expect(first_details.locator('[data-step]')).to_have_count(1)
+    expect(groups.last.get_by_text('Сбой: источник недоступен', exact=False)).to_be_visible()
+
+    # Раскрытие независимо: открытие второй группы не меняет первую.
+    last_run_id = groups.last.get_attribute('data-run-id')
+    last_details = page.locator(f'[id="activity-details-{last_run_id}"]')
+    first_open_before = details.evaluate('(el) => el.open')
+    assert last_details.evaluate('(el) => el.open') is False
+    groups.last.focus()
+    page.keyboard.press('Enter')
+    assert last_details.evaluate('(el) => el.open') is True
+    assert details.evaluate('(el) => el.open') is first_open_before
 
 
 def _nav(page: Page, section: str) -> Locator:
@@ -1634,6 +1658,8 @@ def _assert_hitl_decision(page: Page, *, decision: str) -> None:
     expect(card.get_by_text(f'Инструмент: {_HITL_TOOL}', exact=True)).to_be_visible()
     # Аргументы — данные карточки, а не отдельный diff «Было/Стало».
     expect(card.get_by_text(_HITL_ARG_VALUE, exact=False)).to_be_visible()
+    # Решение показывает единственная поверхность — док карточек, а не артефакт в ленте.
+    expect(page.locator('[data-answer-artifact]')).to_have_count(0)
 
     approved = decision == 'approve'
     action = 'Подтвердить' if approved else 'Отклонить'
@@ -1644,6 +1670,8 @@ def _assert_hitl_decision(page: Page, *, decision: str) -> None:
     expect(dock).to_have_count(0)
     # Журнал продолжается после решения: финал приходит из worker'а, а не из UI.
     expect(page.get_by_text(f'e2e-hitl: продолжение завершено: {decision}', exact=True)).to_be_visible(timeout=60_000)
+    receipt_text = 'Подтверждено' if approved else 'Отклонено'
+    expect(page.locator('[data-approval-receipt]').filter(has_text=receipt_text).first).to_be_visible(timeout=60_000)
 
     proposal = _latest_proposal()
     assert proposal, 'предложение HITL не сохранилось'
@@ -1656,6 +1684,11 @@ def _assert_hitl_decision(page: Page, *, decision: str) -> None:
     assert recorded['proposal_id'] == proposal['proposal_id'], recorded
     assert recorded['actor_id'] == _E2E_USER, recorded
     assert recorded['decision'] == decision, recorded
+
+    conversation_id = _current_conversation_id(page)
+    assert conversation_id, 'разговор HITL не закреплён в URL'
+    page.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
+    expect(page.locator('[data-approval-receipt]').filter(has_text=receipt_text).first).to_be_visible(timeout=60_000)
 
 
 def _assert_color_mode(page: Page, mode: str) -> None:
@@ -1719,6 +1752,26 @@ def _assert_chat_welcome_visual_modes(page: Page) -> None:
     _assert_color_mode(page, 'light')
 
 
+def _open_two_pages(playwright: Any) -> tuple[Any, Page, Page, list[str], list[str]]:
+    """Открыть два независимых контекста: сессии и вкладки не делят состояние."""
+    browser = playwright.chromium.launch()
+    pages: list[Page] = []
+    errors: list[list[str]] = []
+    for _ in range(2):
+        context = browser.new_context()
+        page = context.new_page()
+        page.set_default_timeout(45_000)
+        console_errors: list[str] = []
+        page.on(
+            'console',
+            lambda message, sink=console_errors: sink.append(message.text) if message.type == 'error' else None,
+        )
+        page.on('pageerror', lambda error, sink=console_errors: sink.append(str(error)))
+        pages.append(page)
+        errors.append(console_errors)
+    return browser, pages[0], pages[1], errors[0], errors[1]
+
+
 def _open_page(playwright: Any) -> tuple[Any, Any, Any, list[str]]:
     """Открыть браузер, контекст и страницу с журналом console/page errors."""
     browser = playwright.chromium.launch()
@@ -1772,9 +1825,9 @@ def test_login_theme_shortcuts_and_navigation(stack: subprocess.Popen[str]) -> N
 
 
 def test_worker_mode_streams_answer_and_restores_history(stack: subprocess.Popen[str]) -> None:
-    """Submit → worker → журнал → UI; после reload история читается из `app.messages`."""
+    """Submit → worker → журнал → UI; после reload история и шаги читаются из durable-записей."""
     del stack
-    prompt = f'Покажи профиль e2e-worker-{int(time.time())}'
+    prompt = f'tool: Покажи профиль e2e-worker-{int(time.time())}'
     answer = f'e2e-ответ: {prompt}'
 
     with sync_playwright() as playwright:
@@ -1794,6 +1847,9 @@ def test_worker_mode_streams_answer_and_restores_history(stack: subprocess.Popen
             page.get_by_text(prompt, exact=True).first.click()
             expect(page.get_by_text(prompt, exact=True).first).to_be_visible()
             expect(page.get_by_text(answer, exact=False)).to_be_visible()
+            # Шаги последнего завершённого хода восстанавливаются из журнала
+            # после reload, а не исчезают вместе с live-проекцией.
+            expect(page.locator('[data-transcript] [data-activity="true"]')).to_have_count(1)
 
             _assert_feedback(page)
             _assert_chat_composer_pinned(page)
@@ -1825,22 +1881,212 @@ def test_share_capability_and_chat_deep_link(stack: subprocess.Popen[str]) -> No
             browser.close()
 
 
-async def _socket_handshake(origin: str) -> str:
-    """Открыть Socket.IO-handshake и классифицировать результат.
+def _live_marker(page: Page) -> None:
+    """Поставить JS-маркер: он переживает SPA-дельты, но не перезагрузку страницы."""
+    page.evaluate("window.__sisyphusLiveMarker = 'kept'")
 
-    Возвращает `accepted` либо `rejected` (явный HTTP-отказ 400/403). Транспортные
-    ошибки и неожиданные статусы не маскируются под ожидаемый security outcome.
+
+def _assert_no_reload(page: Page) -> None:
+    """Проверить, что лента обновлялась без перезагрузки документа."""
+    assert page.evaluate('window.__sisyphusLiveMarker') == 'kept'
+
+
+def _login_both(pages: tuple[Page, Page]) -> None:
+    """Войти в обоих контекстах: у каждого своя HttpOnly-сессия."""
+    for page in pages:
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+
+
+def _open_live_pair(playwright: Any, *, prompt: str) -> tuple[Any, Page, Page, list[str], list[str], str]:
+    """Приготовить два окна: B создаёт разговор, A открывает его по URL."""
+    browser, page_b, page_a, errors_b, errors_a = _open_two_pages(playwright)
+    _login_both((page_b, page_a))
+    _nav(page_b, 'chat').click()
+    _send_message(page_b, prompt)
+    expect(page_b.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible(timeout=60_000)
+    conversation_id = _current_conversation_id(page_b)
+    assert conversation_id, 'разговор не закреплён в URL'
+    page_a.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
+    expect(page_a.get_by_text(prompt, exact=True).first).to_be_visible(timeout=60_000)
+    _live_marker(page_a)
+    return browser, page_b, page_a, errors_b, errors_a, conversation_id
+
+
+def test_second_window_turn_and_answer_appear_without_reload(stack: subprocess.Popen[str]) -> None:
+    """Завершённый ход из второго клиента виден первому без reload.
+
+    Evidence LIVE-02: watcher замечает новый `active_run`, перечитывает историю
+    и дочитывает журнал; маркер окна доказывает отсутствие перезагрузки.
+    """
+    del stack
+    first = f'e2e-live-first-{int(time.time())}'
+    second = f'e2e-live-second-{int(time.time())}'
+    answer = f'e2e-ответ: {second}'
+
+    with sync_playwright() as playwright:
+        browser, page_b, page_a, errors_b, errors_a, _conversation_id = _open_live_pair(playwright, prompt=first)
+        try:
+            _send_message(page_b, second)
+
+            expect(page_a.get_by_text(second, exact=True).first).to_be_visible(timeout=60_000)
+            expect(page_a.get_by_text(answer, exact=False)).to_be_visible(timeout=60_000)
+            _assert_no_reload(page_a)
+            expect(page_a.locator('[data-connection-badge]')).to_have_count(0)
+            assert not errors_a, errors_a[:5]
+            assert not errors_b, errors_b[:5]
+        finally:
+            browser.close()
+
+
+def test_second_window_streams_slow_run_without_reload(stack: subprocess.Popen[str]) -> None:
+    """Поток `slow:` из второго клиента виден первому до финала.
+
+    Отдельный сценарий: attach к активному запуску — другая обязанность, чем
+    приём уже завершённого хода. Evidence LIVE-03.
+    """
+    del stack
+    prompt = f'slow: второй клиент {int(time.time())}'
+    answer = f'e2e-ответ: {prompt}'
+
+    with sync_playwright() as playwright:
+        browser, page_b, page_a, errors_b, errors_a, _conversation_id = _open_live_pair(
+            playwright,
+            prompt=f'e2e-live-base-{int(time.time())}',
+        )
+        try:
+            _send_message(page_b, prompt)
+
+            expect(page_a.get_by_text('e2e-медленный ответ', exact=False)).to_be_visible(timeout=60_000)
+            expect(page_a.get_by_text(answer, exact=False)).to_be_visible(timeout=90_000)
+            _assert_no_reload(page_a)
+            assert not errors_a, errors_a[:5]
+            assert not errors_b, errors_b[:5]
+        finally:
+            browser.close()
+
+
+def test_second_window_approve_updates_first_window_card(stack: subprocess.Popen[str]) -> None:
+    """Approve во втором клиенте убирает карточку и показывает продолжение в первом.
+
+    Evidence LIVE-04: A ничего не делает после открытия, поэтому единственный
+    источник правды — state-endpoint и история.
+    """
+    del stack
+    prompt = f'hitl: синхронизация карточки {int(time.time() * 1000)}'
+
+    with sync_playwright() as playwright:
+        browser, page_b, page_a, errors_b, errors_a = _open_two_pages(playwright)
+        try:
+            _login_both((page_b, page_a))
+            _nav(page_b, 'chat').click()
+            _send_message(page_b, prompt)
+            expect(page_b.get_by_text('Требуется подтверждение', exact=True)).to_be_visible(timeout=60_000)
+            conversation_id = _current_conversation_id(page_b)
+            assert conversation_id, 'разговор не закреплён в URL'
+
+            page_a.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
+            dock = page_a.locator('[data-approvals="true"]')
+            expect(dock).to_be_visible(timeout=60_000)
+            expect(dock.get_by_text(_HITL_TOOL, exact=False).first).to_be_visible()
+            expect(dock.get_by_text(_HITL_ARG_VALUE, exact=False)).to_be_visible()
+            _live_marker(page_a)
+
+            page_b.locator('[data-approvals="true"]').get_by_role('button', name='Подтвердить', exact=True).click()
+
+            expect(dock).to_have_count(0, timeout=60_000)
+            expect(
+                page_a.get_by_text('e2e-hitl: продолжение завершено: approve', exact=True),
+            ).to_be_visible(timeout=60_000)
+            expect(page_a.locator('[data-status-badge]').get_by_text('завершён', exact=True)).to_be_visible()
+            _assert_no_reload(page_a)
+
+            proposal = _latest_proposal()
+            assert proposal, 'предложение HITL не сохранилось'
+            assert _proposal_status_by_id(proposal['proposal_id']) == 'approved'
+            assert not errors_a, errors_a[:5]
+            assert not errors_b, errors_b[:5]
+        finally:
+            browser.close()
+
+
+_SOCKET_URL = 'ws://localhost:8913/_event/?EIO=4&transport=websocket'
+_EVENT_NAMESPACE = '/_event'
+_SOCKET_TIMEOUT_SEC = 10.0
+
+
+async def _issue_session(origin: str) -> tuple[str, str]:
+    """Обменять 0.12-сессию до сокета: JSON POST выдаёт cookie и client token.
+
+    Барьер Origin стоит на event-сокете, поэтому POST не является проверкой
+    origin: чужой origin тоже получает сессию, но не может её использовать.
+    """
+    async with httpx.AsyncClient(base_url=_BASE_URL, timeout=10.0) as client:
+        response = await client.post('/_reflex/session', json={}, headers={'Origin': origin})
+    response.raise_for_status()
+    token = response.json().get('client_token')
+    if not isinstance(token, str) or not token:
+        raise AssertionError('session endpoint не вернул client_token')
+    # По plain HTTP сервер ставит и `__Host-`, и запасную cookie; браузер
+    # отбрасывает Secure-вариант, поэтому raw-клиент повторяет именно запасную.
+    pairs = [header.split(';', 1)[0].strip() for header in response.headers.get_list('set-cookie')]
+    cookies = [pair for pair in pairs if pair and not pair.startswith('__Host-')] or pairs
+    if not cookies:
+        raise AssertionError('session endpoint не выдал session cookie')
+    return token, '; '.join(cookies)
+
+
+async def _recv_socketio(socket: Any, prefix: str) -> str:
+    """Дождаться Socket.IO-пакета с префиксом, отвечая на Engine.IO ping.
+
+    Истечение дедлайна — сбой теста, а не исход безопасности: `wait_for` кидает
+    `TimeoutError`, и он перепаковывается в `AssertionError` на месте.
+    """
+    not_received = f'не дождались Socket.IO-пакета {prefix!r}'
+    deadline = time.monotonic() + _SOCKET_TIMEOUT_SEC
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            packet = await asyncio.wait_for(socket.recv(), timeout=remaining)
+        except TimeoutError as exc:
+            raise AssertionError(not_received) from exc
+        text = packet.decode() if isinstance(packet, bytes) else packet
+        if text.startswith(prefix):
+            return text
+        if text == '2':
+            await socket.send('3')
+    raise AssertionError(not_received)
+
+
+async def _socket_handshake(origin: str) -> str:
+    """Полный не-браузерный протокол 0.12 и классификация Origin-барьера.
+
+    `POST /_reflex/session` выдаёт cookie и client token; сокет подключается с
+    namespace `/_event`, auth-payload `{"token": ...}` и cookie, после чего
+    событие `ping` обязано вернуть `pong`. Чужой origin отсекается на handshake
+    (400/403) — это `rejected`; сбой обмена и неожиданный статус — ошибка, а не
+    security outcome.
     """
     import websockets  # noqa: PLC0415 - тестовый клиент, нужен только здесь
     import websockets.exceptions as ws_errors  # noqa: PLC0415 - только для классификации отказа
 
+    token, cookie = await _issue_session(origin)
     try:
         async with websockets.connect(
-            'ws://localhost:8913/_event/?EIO=4&transport=websocket',
-            additional_headers={'Origin': origin},
-            open_timeout=10,
+            _SOCKET_URL,
+            additional_headers={'Origin': origin, 'Cookie': cookie},
+            open_timeout=_SOCKET_TIMEOUT_SEC,
         ) as socket:
-            await asyncio.wait_for(socket.recv(), timeout=10)
+            opening = await asyncio.wait_for(socket.recv(), timeout=_SOCKET_TIMEOUT_SEC)
+            opening_text = opening.decode() if isinstance(opening, bytes) else opening
+            if not opening_text.startswith('0'):
+                raise AssertionError(f'Engine.IO не открыл сессию: {opening!r}')
+            # 0.12: client token уходит в auth-payload namespace, а не в ?token=.
+            await socket.send(f'40{_EVENT_NAMESPACE},{json.dumps({"token": token})}')
+            await _recv_socketio(socket, f'40{_EVENT_NAMESPACE}')
+            await socket.send(f'42{_EVENT_NAMESPACE},["ping"]')
+            pong = await _recv_socketio(socket, f'42{_EVENT_NAMESPACE}')
+            if json.loads(pong.split(',', 1)[1]) != ['ping', 'pong']:
+                raise AssertionError(f'сервер не прислал pong: {pong!r}')
             return 'accepted'
     except ws_errors.InvalidStatus as exc:
         status = int(exc.response.status_code)
@@ -1852,7 +2098,7 @@ async def _socket_handshake(origin: str) -> str:
 
 
 def test_socket_handshake_rejects_foreign_origin(stack: subprocess.Popen[str]) -> None:
-    """Живой Origin-барьер: чужой origin получает явный отказ, разрешённый — соединение."""
+    """Живой Origin-барьер: чужой origin не получает события, разрешённый — получает."""
     del stack
 
     assert _run(_socket_handshake('https://evil.example')) == 'rejected'
@@ -1934,7 +2180,7 @@ def test_failed_run_restores_status_after_reload(stack: subprocess.Popen[str]) -
                 page,
                 prompt=f'fail: проверка восстановления {int(time.time())}',
                 badge='ошибка',
-                notice='E2E: провайдер недоступен.',
+                notice='Провайдер модели недоступен. Проверьте ключ и модель в настройках или выберите другую модель.',
             )
             assert not console_errors, console_errors[:5]
         finally:
@@ -1953,7 +2199,7 @@ def test_cancelled_run_restores_status_after_reload(stack: subprocess.Popen[str]
                 page,
                 prompt=f'slow: отмена перед reload {int(time.time())}',
                 badge='отменён',
-                notice='Запуск отменён пользователем.',
+                notice='Запуск отменён.',
                 cancel=True,
             )
             assert not console_errors, console_errors[:5]
@@ -2704,13 +2950,13 @@ def test_support_widget_does_not_mirror_into_main_chat(stack: subprocess.Popen[s
     with sync_playwright() as playwright:
         browser, _context, page, console_errors = _open_page(playwright)
         try:
-            # Arrange: основной чат и черновик карьерного разговора.
+            # Arrange: основной чат и черновик основного разговора.
             page.goto(_BASE_URL, wait_until='domcontentloaded')
             _login(page)
             page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
             center_field = page.locator('[data-chat-panel] [data-chat-input]')
             expect(center_field).to_be_visible(timeout=20_000)
-            draft = f'карьерный черновик {int(time.time())}'
+            draft = f'черновик основного чата {int(time.time())}'
             _fill_composer(page, draft)
 
             # Act: открыть поддержку круглой кнопкой из раздела «Чат».

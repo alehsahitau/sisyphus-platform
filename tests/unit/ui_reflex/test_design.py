@@ -13,7 +13,7 @@ import subprocess
 import sys
 from dataclasses import fields
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, cast, get_args
 
 import pytest
 import reflex as rx
@@ -67,18 +67,19 @@ def _literal(value: Any) -> Any:
 
 
 @pytest.mark.parametrize('palette', get_args(Palette))
-def test_palette_supported_by_installed_reflex(palette: str) -> None:
+def test_palette_supported_by_installed_reflex(palette: Palette) -> None:
     """Каждая палитра токенов разрешается установленной версией Reflex."""
     for shade in get_args(Shade):
         assert f'{rx.color(palette, shade)}' == f'var(--{palette}-{shade})'
 
 
 @pytest.mark.parametrize('accent', get_args(AccentColor))
-def test_accent_color_supported_by_installed_reflex(accent: str) -> None:
+def test_accent_color_supported_by_installed_reflex(accent: AccentColor) -> None:
     """Список акцентов совпадает с проверяемым Reflex (иначе — TypeError)."""
     theme = rx.theme(accent_color=accent)
 
-    assert _literal(theme.accent_color) == accent
+    # 0.12-стаб `Theme` не объявляет prop `accent_color`, runtime его хранит.
+    assert _literal(cast('Any', theme).accent_color) == accent
 
 
 def test_theme_reflects_config() -> None:
@@ -276,7 +277,11 @@ def test_welcome_starter_cards_share_row_height() -> None:
     # Arrange
     nodes = _rendered_nodes(welcome_block().render())
     grids = [node for node in nodes if node['name'] == 'RadixThemesGrid']
-    cards = [node for node in nodes if node['name'] == '"button"']
+    cards = [
+        node
+        for node in nodes
+        if node['name'] == '"button"' and any('"data-starter":"true"' in prop for prop in node['props'])
+    ]
 
     # Assert
     assert len(grids) == 1
@@ -558,6 +563,21 @@ def test_markdown_style_covers_wide_content() -> None:
     assert style['th']['border'].startswith('1px solid')
     assert style['a']['color'] == TOKENS.accent_text
     assert style['blockquote']['border_left'].startswith('3px solid')
+
+
+def test_markdown_style_normalizes_headings() -> None:
+    """Заголовки ответа компактны: вес 600 и размеры от markdown-текста, не браузерные."""
+    ui = UiConfig()
+    style = markdown_style(ui)
+    body = ui.typography.markdown_font_size
+
+    for tag in ('h1', 'h2', 'h3', 'h4'):
+        heading = style[tag]
+        assert heading['font_weight'] == '600'
+        assert heading['font_size'].startswith(f'calc({body} * ')
+        assert heading['margin_top'] == ui.typography.paragraph_spacing
+        assert heading['margin_bottom'] == '0.3em'
+    assert style['h1']['font_size'] != style['h4']['font_size']
 
 
 def test_markdown_component_map_keeps_code_block() -> None:

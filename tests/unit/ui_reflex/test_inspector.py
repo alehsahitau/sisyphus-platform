@@ -10,8 +10,9 @@ from typing import Any, cast
 
 import reflex as rx
 
-from src.ui_reflex.chat.components import chat_view
+from src.ui_reflex.chat.components import _transcript, chat_view
 from src.ui_reflex.design.layout import LAYOUT
+from src.ui_reflex.i18n import CATALOGS
 from src.ui_reflex.workspace.components.inspector import (
     inspector_body,
     inspector_drawer,
@@ -77,21 +78,64 @@ def test_inspector_panel_is_static_column_from_lg() -> None:
 
 
 def test_inspector_body_keeps_active_tab_in_dom() -> None:
-    """Две вкладки с одной активной по умолчанию: серверный раунд не нужен."""
+    """Три вкладки, активная — «Действия»; переключение не требует сервера."""
     roots = _find_rendered(inspector_body(), 'RadixThemesTabs.Root')
     triggers = _find_rendered(inspector_body(), 'RadixThemesTabs.Trigger')
     contents = _find_rendered(inspector_body(), 'RadixThemesTabs.Content')
+    trigger_values = [value for node in triggers for value in node['props'] if value.startswith('value:')]
 
     assert len(roots) == 1
     assert 'defaultValue:"actions"' in roots[0]['props']
-    assert {value for node in triggers for value in node['props'] if value.startswith('value:')} == {
+    assert trigger_values == [
+        'value:"plan"',
         'value:"actions"',
         'value:"params"',
-    }
+    ]
     assert {value for node in contents for value in node['props'] if value.startswith('value:')} == {
+        'value:"plan"',
         'value:"actions"',
         'value:"params"',
     }
+
+
+def test_transcript_has_no_todos_block() -> None:
+    """Лента чистая: план задачи показывает инспектор, а не потолок скролла."""
+    markup = str(_transcript().render())
+
+    assert 'has_todos' not in markup
+    assert 'todos' not in markup
+
+
+def test_inspector_plan_tab_renders_semantic_status_icons() -> None:
+    """«План» читает план основного чата и различает статусы формой и тоном."""
+    body = inspector_body()
+    markup = str(body.render())
+
+    assert 'chat_state.todos_rx_state_' in markup
+    assert 'support_chat_state' not in markup
+    assert "'name': 'LucideCircleCheck'" in markup
+    assert "'name': 'LucideLoaderCircle'" in markup
+    assert "'name': 'LucideCircle'" in markup
+    assert 'var(--sis-success-text)' in markup
+    assert 'var(--sis-accent-text)' in markup
+    assert 'var(--sis-text-muted)' in markup
+    assert 'chat.activity.todo_completed' in markup
+    assert 'chat.activity.todo_in_progress' in markup
+    assert 'chat.activity.todo_pending' in markup
+
+
+def test_inspector_plan_progress_counts_completed_steps() -> None:
+    """Сводка «N из M» и мини-бар считают готовые шаги из того же `todos`."""
+    markup = str(inspector_body().render())
+
+    assert 'chat.inspector.plan_progress' in markup
+    assert 'todos_rx_state_.filter' in markup
+    assert 'todos_rx_state_.length' in markup
+    assert 'data-plan-progress' in markup
+    ru = CATALOGS['ru']['chat.inspector.plan_progress'].format(done=2, total=5)
+    en = CATALOGS['en']['chat.inspector.plan_progress'].format(done=2, total=5)
+    assert '2 из 5' in ru
+    assert '2 of 5' in en
 
 
 def test_inspector_drawer_opens_from_the_right_with_tokens() -> None:

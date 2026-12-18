@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import json
+
 from src.application.errors import (
     ForbiddenError,
     InvalidCommandError,
     NotFoundError,
 )
-from src.ui_reflex.api.errors import application_error_response, error_response
+from src.ui_reflex.api.errors import application_error_response, error_response, serialize_write_error
+from src.ui_reflex.i18n import CATALOGS
 
 
 def test_application_error_maps_http_status_and_code() -> None:
@@ -33,6 +36,24 @@ def test_error_response_has_no_store() -> None:
     response = error_response(404, 'not_found', 'Не найдено.')
 
     assert response.headers['cache-control'] == 'no-store'
+
+
+def test_application_error_response_localizes_message_by_locale() -> None:
+    """`message` пишется на языке запроса, а не русским серверным текстом."""
+    response = application_error_response(InvalidCommandError('Команда отклонена.'), locale='en')
+
+    assert response.status_code == 422
+    body = json.loads(response.body)
+    assert body['code'] == 'invalid_command'
+    assert body['message'] == CATALOGS['en']['errors.invalid_command']
+
+
+def test_serialize_write_error_accepts_locale() -> None:
+    """Write-слой передаёт язык запроса в тот же сериализатор ошибок."""
+    response = serialize_write_error(NotFoundError('Разговор не найден.'), locale='en')
+
+    assert response.status_code == 404
+    assert json.loads(response.body)['message'] == CATALOGS['en']['errors.not_found']
 
 
 def test_rate_limit_error_keeps_retry_after() -> None:

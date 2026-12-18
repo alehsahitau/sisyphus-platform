@@ -124,6 +124,42 @@ def test_script_copy_reads_full_text_between_restore_and_paint() -> None:
     assert body.index('innerText') < body.index('paint(')
 
 
+def test_script_confirms_copy_with_transient_title_and_state() -> None:
+    """Копирование подтверждается атрибутом, CSS-состоянием и подписью i18n."""
+    blocks = (_ROOT / 'src' / 'ui_reflex' / 'blocks' / 'chat.py').read_text(encoding='utf-8')
+    css = (_ROOT / 'assets' / 'motion.css').read_text(encoding='utf-8')
+
+    assert 'data-copied-label' in blocks
+    assert 'chat.copied' in blocks
+    assert "getAttribute('data-copied-label')" in _SCRIPT
+    assert "setAttribute('title'" in _SCRIPT
+    assert '[data-answer-action="copy"][data-copied="true"]' in css
+
+
+def test_script_restarts_copy_mark_instead_of_racing_timers() -> None:
+    """Повторное копирование снимает прошлый таймер, а не оставляет его гонку."""
+    mark = _function('markCopied')
+    clicks = _SCRIPT[_SCRIPT.index("document.addEventListener('click'") :]
+
+    assert 'node.copyResetTimer' in mark
+    assert mark.index('clearTimeout') < mark.index('setTimeout')
+    assert 'markCopied(copy, copied)' in clicks
+
+
+def test_script_toggles_unpinned_attribute_for_the_bottom_button() -> None:
+    """Откреплённый скролл помечает ленту, а кнопка возвращает прижатие."""
+    scroll = _function('onScroll')
+    clicks = _SCRIPT[_SCRIPT.index("document.addEventListener('click'") :]
+    css = (_ROOT / 'assets' / 'motion.css').read_text(encoding='utf-8')
+
+    assert "setAttribute('data-unpinned', 'true')" in _function('setUnpinned')
+    assert 'setUnpinned(!pinned)' in scroll
+    assert 'data-transcript-action="bottom"' in clicks
+    bottom_branch = clicks[clicks.index('data-transcript-action="bottom"') :]
+    assert 'pinAndGlide()' in bottom_branch
+    assert '[data-transcript][data-unpinned="true"] ~ [data-transcript-action="bottom"]' in css
+
+
 def test_script_has_no_interval_and_plans_frames_only_for_streaming() -> None:
     """Сглаживание — только rAF; без потокового пузыря кадр не планируется."""
     assert 'setInterval' not in _SCRIPT

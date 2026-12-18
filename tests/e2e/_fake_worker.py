@@ -44,7 +44,7 @@ _FAIL_PREFIX = 'fail:'
 _FAIL_MESSAGE = 'E2E: провайдер недоступен.'
 
 #: Нейтральное имя инструмента и аргументы: ProposalService создаёт
-#: `mcp_tool`-предложение без профиля, цитат и внешних зависимостей.
+#: `mcp_tool`-предложение без вложений, цитат и внешних зависимостей.
 _HITL_TOOL = 'mcp__e2e_demo_tool'
 _HITL_ARG_VALUE = 'e2e-подтверждение'
 
@@ -90,7 +90,7 @@ class FakeExecutor:
                 EventKind.RUN_TERMINAL,
                 {
                     'status': RunStatus.FAILED.value,
-                    'error': {'code': 'internal', 'message': _FAIL_MESSAGE},
+                    'error': {'code': 'provider_unavailable', 'message': _FAIL_MESSAGE},
                 },
             )
             return
@@ -248,6 +248,7 @@ async def _main() -> int:
         resumer=FakeResumer(),
         worker_id=f'e2e-{os.getpid()}',
         max_active_runs_per_user=container.run_execution_config.worker_max_active_runs_per_user,
+        proposals=container.proposals,
         history=container.history,
         poll_interval=0.2,
     )

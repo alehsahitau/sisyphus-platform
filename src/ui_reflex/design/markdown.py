@@ -1,4 +1,4 @@
-"""Стили markdown-ответов: отступы, таблицы, код и цитаты.
+"""Стили markdown-ответов: заголовки, отступы, таблицы, код и цитаты.
 
 Ответы ассистента рендерит `rx.markdown`, поэтому настройки `rx.text` их не
 покрывают. Здесь два механизма:
@@ -29,6 +29,17 @@ __all__ = ['MARKDOWN_COMPONENT_MAP', 'MARKDOWN_STYLE', 'markdown_component_map',
 #: Отступ одного пункта списка: меньше, чем между абзацами.
 _LIST_ITEM_SPACING = '0.25em'
 
+#: Кегль заголовков ответа относительно markdown-текста: заголовки размечают
+#: разделы, а не кричат — `display`/`hero` здесь разрывали бы колонку.
+_HEADING_SCALE: dict[str, str] = {
+    'h1': '1.3',
+    'h2': '1.15',
+    'h3': '1.05',
+    'h4': '1.0',
+    'h5': '0.93',
+    'h6': '0.88',
+}
+
 
 def markdown_style(ui: UiConfig) -> dict[str, Any]:
     """Собрать стили для обёртки markdown-блока.
@@ -42,6 +53,18 @@ def markdown_style(ui: UiConfig) -> dict[str, Any]:
     typography = ui.typography
     spacing = typography.paragraph_spacing
     border = f'{BORDERS.hairline} solid {TOKENS.border_default}'
+    # Размеры заголовков — от markdown-текста (TYPE), вес и отступы компактные:
+    # браузерные `h1..h6` приходят с крупным кеглем и разрывают ответ.
+    headings: dict[str, Any] = {
+        tag: {
+            'font_size': f'calc({typography.markdown_font_size} * {factor})',
+            'font_weight': '600',
+            'line_height': '1.3',
+            'margin_top': spacing,
+            'margin_bottom': '0.3em',
+        }
+        for tag, factor in _HEADING_SCALE.items()
+    }
     return {
         'font_size': typography.markdown_font_size,
         # Ответ читается воздушнее интерфейса: интерлиньяж — отдельный токен.
@@ -85,6 +108,7 @@ def markdown_style(ui: UiConfig) -> dict[str, Any]:
             'text_decoration': 'underline',
             'text_underline_offset': '0.15em',
         },
+        **headings,
     }
 
 

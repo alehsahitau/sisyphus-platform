@@ -31,9 +31,14 @@ _GENERIC_RESUME_FAILURE_KEY = 'chat.hitl.resume_failed'
 
 
 class HitlChatView(Protocol):
-    """Поля состояния, которые меняет решение HITL."""
+    """Поля состояния, которые меняет решение HITL.
+
+    Тон пишется вместе с текстом: без него отказ наследует заливку прошлого
+    сообщения (например, зелёную «успех») и выглядит подтверждением.
+    """
 
     notice: str
+    notice_kind: str
 
 
 def approval_ids(records: Sequence[RunEventRecord]) -> set[str]:
@@ -80,6 +85,7 @@ async def apply_decision(
             },
         )
         view.notice = translate_error(exc.code, locale, message=exc.message)
+        view.notice_kind = 'error'
         return None
     except Exception as exc:  # noqa: BLE001 - широкий перехват на границе адаптера
         _log.error(
@@ -87,7 +93,8 @@ async def apply_decision(
             extra={'proposal_id': proposal_id, 'error_type': type(exc).__name__},
             exc_info=True,
         )
-        view.notice = decision_error(exc)
+        view.notice = decision_error(exc, locale)
+        view.notice_kind = 'error'
         return None
 
 
@@ -131,6 +138,7 @@ async def resume_after_decision(
             reply=reply,
             message=translate_error(exc.code, locale, message=exc.message),
         )
+        view.notice_kind = 'error'
         return False
     except Exception as exc:  # noqa: BLE001 - широкий перехват на границе адаптера
         _log.error(
@@ -141,5 +149,6 @@ async def resume_after_decision(
         view.notice = resolve(
             'chat.hitl.resume_error', locale, reply=reply, message=resolve(_GENERIC_RESUME_FAILURE_KEY, locale)
         )
+        view.notice_kind = 'error'
         return False
     return True

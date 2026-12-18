@@ -5,7 +5,7 @@ from __future__ import annotations
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, KEYS, resolve
 from src.ui_reflex.i18n.errors import error_key, translate_error
 
-__all__ = ['decision_error', 'execution_unavailable_notice', 'llm_error', 'memory_error']
+__all__ = ['decision_error', 'execution_unavailable_notice', 'llm_error', 'memory_error', 'token_error']
 
 #: Язык серверных сообщений: причины отказа приходят литералами из application.
 _SERVER_MESSAGE_LOCALE = 'ru'
@@ -50,6 +50,22 @@ def llm_error(exc: Exception, locale: str = DEFAULT_LOCALE) -> str:
     if code and error_key(code) in KEYS:
         return translate_error(code, locale)
     return message or resolve('workspace.settings.error_provider', locale)
+
+
+def token_error(exc: Exception, locale: str = DEFAULT_LOCALE) -> str:
+    """Безопасное сообщение об ошибке CLI-токена (без токена и идентификаторов).
+
+    Причина `invalid_command` (пустое имя, предел активных токенов) приходит
+    русским текстом сервера: без неё пользователь не понимает, что исправить.
+    Показываем дословно только русской локали, как у LLM-провайдеров.
+    """
+    code = str(getattr(exc, 'code', '') or '')
+    message = str(getattr(exc, 'message', '') or '').strip()
+    if code == 'invalid_command' and message and locale == _SERVER_MESSAGE_LOCALE:
+        return message
+    if code and error_key(code) in KEYS:
+        return translate_error(code, locale)
+    return resolve('workspace.settings.error_token', locale)
 
 
 def decision_error(exc: Exception, locale: str = DEFAULT_LOCALE) -> str:

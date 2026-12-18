@@ -103,6 +103,50 @@ async def test_session_error_is_503(make_client, auth_headers) -> None:
     assert response.json()['code'] == 'api_unavailable'
 
 
+async def test_cookie_principal_is_cached_for_recheck_window(make_client, principal, auth_headers, monkeypatch) -> None:
+    """В окне перепроверки повторный запрос не ходит в auth_service.resolve."""
+    # Arrange
+    now = [100.0]
+    monkeypatch.setattr('src.application.identity.auth._monotonic', lambda: now[0])
+    resolver = _Resolver(principal)
+    container = SimpleNamespace(auth_service=SimpleNamespace(resolve=resolver.resolve))
+
+    # Act
+    async with make_client(container) as client:
+        first = await client.get('/me', headers=auth_headers)
+        cached = await client.get('/me', headers=auth_headers)
+        now[0] = 105.1
+        refreshed = await client.get('/me', headers=auth_headers)
+
+    # Assert
+    assert first.status_code == cached.status_code == refreshed.status_code == 200
+    assert resolver.calls == 2
+
+
+async def test_cookie_revocation_visible_after_recheck_window(
+    make_client, principal, auth_headers, monkeypatch
+) -> None:
+    """Отзыв закрывает доступ не позже окна перепроверки, как у UI-сессии."""
+    # Arrange
+    now = [200.0]
+    monkeypatch.setattr('src.application.identity.auth._monotonic', lambda: now[0])
+    resolver = _Resolver(principal)
+    container = SimpleNamespace(auth_service=SimpleNamespace(resolve=resolver.resolve))
+
+    # Act
+    async with make_client(container) as client:
+        allowed = await client.get('/me', headers=auth_headers)
+        resolver._principal = None
+        still_cached = await client.get('/me', headers=auth_headers)
+        now[0] = 205.1
+        after_window = await client.get('/me', headers=auth_headers)
+
+    # Assert
+    assert allowed.status_code == still_cached.status_code == 200
+    assert after_window.status_code == 401
+    assert after_window.json()['code'] == 'unauthenticated'
+
+
 async def test_principal_is_propagated_to_handler(make_client, principal, auth_headers) -> None:
     """Проверенный principal доходит до обработчика."""
     container = SimpleNamespace(auth_service=SimpleNamespace(resolve=auth_service(principal)))

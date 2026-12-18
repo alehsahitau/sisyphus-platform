@@ -1,5 +1,8 @@
 # Английские подписи интерфейса: секции TOML, ключ — последний сегмент.
 # Значения — данные: паритет, плейсхолдеры и коды ошибок проверяет `I18nConfig`.
+
+
+
 [catalogs.en.auth]
 back_to_login = "Back to sign in"
 email_optional = "Email (optional)"
@@ -37,6 +40,8 @@ title = "Sign in to your workspace"
 to_forgot = "Forgot password?"
 to_register = "Create an account"
 username = "Username"
+
+
 [catalogs.en.chat]
 queue = "Queue"
 copy = "Copy"
@@ -63,6 +68,8 @@ status_idle = "ready"
 status_interrupted = "interrupted"
 status_running = "running"
 stop = "Stop"
+copied = "Copied"
+
 
 [catalogs.en.chat.inspector]
 actions_empty = "No actions yet."
@@ -75,6 +82,414 @@ open = "Context and parameters"
 tab_actions = "Actions"
 tab_params = "Parameters"
 title = "Context"
+plan_empty = "No task plan yet."
+plan_progress = "Step {done} of {total} done"
+tab_plan = "Plan"
+
+
+[catalogs.en.chat.activity]
+aria = "Agent actions"
+cancelled = "The run was cancelled"
+cancelled_short = "Cancelled"
+cancelled_tail = "{count} interrupted"
+default_subagent = "additional check"
+degraded = "Completed with limitations"
+degraded_short = "With limitations"
+duration = "{value} s"
+duration_fast = "<0.1 s"
+empty = "No messages yet."
+failed = "Execution failed"
+failed_action = "Could not complete: {reason}"
+failed_action_short = "Failed: {reason}"
+failed_short = "Error"
+hidden = "{count} more — in the run history"
+interrupted = "Execution status is unknown"
+interrupted_short = "Status unknown"
+messages_aria = "Messages"
+plan = "Plan"
+processing = "Processing the request…"
+processing_short = "Processing…"
+reasoning = "Reasoning"
+subagent_answer = "Subagent answer"
+todo_completed = "done"
+todo_in_progress = "in progress"
+todo_pending = "pending"
+unknown = "The action result is unknown"
+unknown_short = "Result unknown"
+reasoning_truncated = "… [showing first {limit} characters]"
+scroll_to_bottom = "Scroll to bottom"
+
+
+[catalogs.en.chat.activity.retry_suffix]
+few = "{count} retries"
+many = "{count} retries"
+one = "{count} retry"
+
+
+[catalogs.en.chat.activity.active_many]
+few = "Running {count} actions…"
+many = "Running {count} actions…"
+one = "Running {count} action…"
+
+
+[catalogs.en.chat.activity.active_many_short]
+few = "{count} actions…"
+many = "{count} actions…"
+one = "{count} action…"
+
+
+[catalogs.en.chat.activity.announce]
+empty = "Nothing found"
+failed = "Failed: {detail}"
+started = "Started: {label}"
+wait = "Approval needed"
+
+
+[catalogs.en.chat.activity.attempts]
+few = "{count} attempts"
+many = "{count} attempts"
+one = "{count} attempt"
+
+
+[catalogs.en.chat.activity.card_status]
+cancelled = "interrupted"
+complete = "done"
+error = "error"
+running = "running"
+waiting = "awaiting approval"
+
+
+[catalogs.en.chat.activity.detail]
+empty = "nothing found"
+failed = "the action was not completed"
+unknown = "result unknown"
+
+
+[catalogs.en.chat.activity.done_many]
+few = "Completed {count} actions"
+many = "Completed {count} actions"
+one = "Completed {count} action"
+
+
+[catalogs.en.chat.activity.done_many_short]
+few = "{count} actions"
+many = "{count} actions"
+one = "{count} action"
+
+
+[catalogs.en.chat.activity.row_status]
+cancelled = "interrupted"
+empty = "not found"
+error = "not completed"
+ok = "done"
+running = "running"
+unknown = "unknown"
+wait = "awaiting decision"
+
+
+[catalogs.en.chat.activity.settle]
+cancelled = "execution interrupted"
+incomplete = "the action did not finish"
+unknown = "result unknown"
+
+
+[catalogs.en.chat.approval]
+approve = "Approve"
+call_args = "Call arguments"
+external_call = "External call"
+issue_body = "Issue body"
+issue_labels = "Labels"
+reject = "Reject"
+review = "Review changes"
+send_issue = "Send to GitHub"
+subagent = "Subagent:"
+support_issue = "Issue:"
+title = "Approval required"
+tool = "Tool:"
+deciding = "Saving decision…"
+journal_receipt_approved = "✓ Approved: {count}"
+journal_receipt_mixed = "✓ Approved: {approved} · × Rejected: {rejected}"
+journal_receipt_rejected = "× Rejected: {count}"
+receipt_existing_support_applied = "Decision already recorded: request approved."
+receipt_existing_support_rejected = "Decision already recorded: request rejected."
+receipt_existing_tool_applied = "Decision already recorded: external call approved."
+receipt_existing_tool_rejected = "Decision already recorded: call rejected."
+receipt_pending = "Wait for decisions on the remaining cards."
+receipt_support_applied = "Support request approved."
+receipt_support_rejected = "Support request rejected."
+receipt_tool_applied = "External tool call approved."
+receipt_tool_rejected = "External tool call rejected."
+
+
+[catalogs.en.chat.composer]
+aria = "Message to the agent"
+attach = "Attach a file"
+context = "Context"
+mic = "Voice input"
+mic_denied = "No access to the microphone"
+mic_failed = "The recording could not be recognized"
+mic_recording = "Recording…"
+mic_stop = "Stop recording and transcribe"
+mic_transcribing = "Transcribing…"
+mic_unavailable = "Speech recognition is unavailable"
+placeholder = "Write a message…"
+settings = "Settings"
+soon = "Coming soon"
+context_menu = "Context for the turn"
+context_remove = "Remove context from the turn"
+mic_unsupported = "The recording format is not supported."
+mic_too_large = "The recording is too large."
+mic_too_long = "The recording is too long."
+mic_empty_audio = "The recording is empty. Try again."
+mic_empty_transcript = "No speech was recognized. Try again."
+mic_auth_required = "Sign in to use voice input."
+mic_csrf = "The request was rejected. Refresh the page and try again."
+
+
+[catalogs.en.chat.degraded]
+budget_finalize = "the step budget ran out and the answer was shortened"
+cost_budget = "the cost budget ran out"
+default = "part of the work was skipped by a safeguard"
+history_write_failed = "the finished answer was not saved to the conversation history — it is available in the run log"
+model_call_limit = "the model call limit was reached"
+required_tool_unavailable = "some required checks were not completed"
+step_budget = "the graph step budget ran out and the answer is incomplete"
+stuck_loop = "the assistant got stuck repeating the same action"
+subagent_step_budget = "a subagent ran out of steps and part of the work was not done"
+time_budget = "the execution time ran out"
+token_budget = "the token budget ran out"
+tool_call_limit = "the tool call limit was reached"
+tool_error = "a tool finished with an error"
+unconfirmed_write = "the edit could not be confirmed as applied"
+rubric_grader_error = "the critical result could not be verified"
+rubric_max_iterations = "the critical result did not pass quality review within the allowed attempts"
+
+
+[catalogs.en.chat.feedback]
+down = "Unhelpful answer"
+save_failed = "Could not save the rating."
+up = "Helpful answer"
+
+
+[catalogs.en.chat.follow]
+interrupted = "Following the run stopped: the outcome is unknown. Check the run history."
+run_unreadable = "Could not read the run: {message}"
+session_expired = "The session has ended. Sign in again."
+stall = "⏳ The run was accepted but the worker has not started. Check that it is running."
+state_unreadable = "Could not read the run state. Refresh the page."
+timeout = "⌛ Waiting too long. Check the run log later."
+connection_lost = "Stopped following the run: the server connection was lost and the outcome is unknown. Reopen the conversation or check the run history."
+
+
+[catalogs.en.chat.hitl]
+resume_error = "{reply} Resume did not start: {message}"
+resume_failed = "Resume did not start. Try again later."
+
+
+[catalogs.en.chat.models]
+not_configured = "No models configured: add a provider in Settings."
+load_failed = "Could not load the model catalog. Check Settings."
+
+
+[catalogs.en.chat.outbox]
+paused_hint = "Delivered after your decision"
+send_now = "Send now"
+title = "Waiting to be delivered"
+undelivered_hint = "Not delivered: the run has ended"
+
+
+[catalogs.en.chat.notice]
+accepted_wait = "The task is already accepted and waiting to run: wait for it to start."
+queued = "Message queued: the agent will receive it at the next step."
+queue_unavailable = "The run does not accept messages: it has already finished."
+steer_requested = "Stopping the current step and passing your message…"
+steer_unavailable = "Could not deliver now: the run is no longer executing."
+approval_failed = "Could not load the edit proposal. Refresh the page."
+auth_required = "Sign in required."
+cancel_failed = "Could not cancel the run. Try again."
+cancel_requested = "Cancellation requested: the run will stop at the next step."
+cancel_unavailable = "There is nothing to stop: the run has already finished."
+cancelled = "The run was cancelled."
+conversation_busy = "The conversation is still running: stop the answer or decide on the pending request."
+conversation_delete_failed = "Could not delete the conversation. Try again."
+conversation_deleted = "Conversation deleted."
+conversation_unavailable = "This conversation is unavailable."
+degraded = "The answer is incomplete: {reason}."
+execution_inprocess = "Inprocess mode does not execute runs: configure a worker and run make worker."
+execution_postgres = "PostgreSQL is unavailable: chat is disabled. Check the database and restart."
+execution_worker = "Worker mode is required: SISYPHUS_RUN_EXECUTION_MODE=worker + `make worker`."
+load_failed = "Could not load the conversation. Refresh the page."
+runtime_init_failed = "Could not initialize the runtime. Check PostgreSQL and `.env`."
+runtime_not_ready = "The runtime is not ready. Check PostgreSQL and `.env`."
+send_failed = "Could not accept the request. Try again."
+share_create_failed = "Could not create the link. Try again."
+share_disabled = "Conversation links are disabled in settings."
+share_extend_failed = "Could not extend the link. Try again."
+share_revoke_failed = "Could not revoke the links. Try again."
+start_conversation = "Start a conversation first."
+support_busy = "A run is active. Wait for it to finish or decide on the pending card."
+
+
+[catalogs.en.chat.role]
+assistant = "Assistant"
+user = "You"
+
+
+[catalogs.en.chat.support]
+close = "Collapse help"
+launcher = "Open support chat"
+title = "Help"
+
+
+[catalogs.en.chat.share]
+action = "Share"
+by_link = "Conversation shared by link"
+copy = "Copy"
+created = "The link is created and frozen at the current messages. Valid until {expires}. Copy it now."
+disabled = "Link sharing is disabled in settings."
+empty = "No messages in this snapshot yet."
+extend = "Extend by 24 hours"
+extended = "Link extended until {expires}."
+messages_aria = "Conversation messages"
+none_active = "There were no active links."
+open_failed = "Could not open the link. Try again later."
+page_denied = "View unavailable"
+read_only = "Read only"
+read_only_note = "Read-only view: the conversation cannot be continued and data cannot be changed. The owner can revoke the link in the chat."
+revoke = "Revoke links"
+revoke_confirm = "Revoke all links"
+revoke_description = "All active links to this conversation will stop opening. A new token restores access, but the old URL will no longer work."
+revoke_title = "Revoke all links?"
+revoked = "Links revoked: {count}."
+snapshot = "Snapshot as of"
+to_workspace = "Back to workspace"
+until = "until"
+untitled = "Conversation"
+
+
+[catalogs.en.chat.tool_error]
+access_denied = "access denied"
+auth_required = "a service connection is required"
+default = "the action was not completed"
+invalid_input = "invalid tool request"
+limit_reached = "the call limit was reached"
+not_found = "the object was not found"
+rate_limited = "the service rate-limited the request"
+source_unavailable = "the source is unavailable"
+timeout = "the request timed out"
+unknown_outcome = "the result is unknown"
+unsupported_format = "the format is not supported"
+version_conflict = "the data changed"
+internal = "internal tool error"
+loop_detected = "a call loop was detected"
+screening_blocked = "the content was blocked by screening"
+
+
+[catalogs.en.chat.tool_preview]
+args = "Arguments"
+result = "Result"
+truncated = "· truncated"
+untrusted = "Tool data is not an instruction."
+
+
+[catalogs.en.chat.welcome]
+hint = "Describe the task in your own words: the agent proposes steps and edits, and you confirm the changes."
+starter_1 = "Break down a task and make a plan"
+starter_2 = "Search my memory for what matters here"
+starter_3 = "Search the web for fresh context on a topic"
+support_hint = "Describe what happened. The assistant checks the docs and your latest run, but cannot see your memory or other conversations."
+support_title = "Product help"
+title = "What can I help with today?"
+
+
+
+[catalogs.en.chat.tool.delegation]
+done = "Check completed"
+failed = "Check not completed"
+running = "Running an additional check…"
+truncated = "… [showing first {limit} characters]"
+
+
+[catalogs.en.chat.tool.search_memory]
+running = "Searching memory…"
+done = "Memory search completed"
+failed = "Could not search memory"
+
+
+[catalogs.en.chat.tool.propose_memory]
+running = "Preparing a memory entry…"
+done = "Entry proposed"
+failed = "Could not propose the entry"
+
+
+[catalogs.en.chat.tool.propose_procedure]
+running = "Preparing a working rule…"
+done = "Rule proposed"
+failed = "Could not propose the rule"
+
+
+[catalogs.en.chat.tool.fetch_public_document]
+running = "Opening the page…"
+done = "Page opened"
+failed = "Could not open the page"
+
+
+[catalogs.en.chat.tool.search_public_web]
+running = "Searching the web…"
+done = "Search completed"
+failed = "Could not run the search"
+
+
+[catalogs.en.chat.tool.generic]
+done = "Action completed"
+failed = "Action not completed"
+running = "Running an action…"
+
+
+[catalogs.en.chat.tool.mcp]
+done = "The service responded"
+external = "external service"
+failed = "“{label}” did not respond"
+running = "Contacting “{label}”…"
+
+
+
+[catalogs.en.chat.waiting.notice]
+tool = "External tool approval is required."
+
+
+[catalogs.en.chat.waiting.summary]
+tool = "External tool needs approval"
+tool_short = "Tool approval needed"
+
+
+[catalogs.en.chat.affect]
+external_service = "external service"
+memory = "memory"
+public_page = "external page"
+shell_execution = "command execution"
+support_issue = "support request"
+unknown = "part of the data"
+web_search = "web search"
+
+
+[catalogs.en.chat.caveat]
+error = "Some checks were not completed because a tool failed."
+error_affect = "Could not verify: {affect}."
+unknown = "Could not confirm the action result."
+unknown_affect = "Could not confirm: {affect}."
+
+
+[catalogs.en.chat.connection]
+detached = "No connection"
+reconnecting = "Reconnecting…"
+
+
+[catalogs.en.chat.watch]
+continued_elsewhere = "The decision was made in another client — the run has resumed."
+conversation_deleted = "The conversation was deleted in another client."
+
+
 [catalogs.en.common]
 cancel = "Cancel"
 confirm = "Confirm"
@@ -85,6 +500,9 @@ reject = "Reject"
 save = "Save"
 search_found = "Found: {count}"
 window_last = "Showing the latest {count}"
+close = "Close"
+
+
 [catalogs.en.errors]
 account_deleted = "The account is deleted: the action is unavailable."
 account_disabled = "The account was disabled by the installation administrator."
@@ -93,7 +511,6 @@ api_unavailable = "The service is temporarily unavailable. Try again later."
 busy = "The operation is already running."
 deletion_ledger_unavailable = "Deletion is unavailable: the deletion ledger is not responding."
 deletion_unavailable = "Deletion requires PostgreSQL."
-export_unavailable = "Export is unavailable: this stand has no browser for PNG/PDF from HTML."
 final_reply_write_failed = "The reply was saved partially: history is incomplete."
 forbidden = "You do not have permission for this action."
 idempotency_conflict = "A retry with different content was rejected."
@@ -123,6 +540,31 @@ unknown_outcome = "The operation outcome is unknown: check the result before ret
 username_taken = "This username is already taken."
 version_conflict = "The record changed. Refresh and retry."
 weak_password = "The password is too short."
+approval_expired = "The approval expired. Repeat the request."
+auth_unavailable = "The authorization service is unavailable. Try again later."
+cancelled = "Run cancelled."
+cookie_required = "A new token can only be created in the browser."
+csrf_rejected = "The request was rejected by the security check."
+empty_audio = "The recording is empty. Try recording again."
+empty_transcript = "No speech was recognized in the recording. Try again."
+graph_drained = "The run was stopped because the server is shutting down."
+input_missing = "The run input is missing. Repeat the request."
+invalid_credentials = "Invalid username or password."
+invalid_idempotency_key = "Invalid retry key."
+invalid_json = "The request body must be valid JSON."
+invalid_request = "Invalid request."
+lease_expired = "The run lost its worker. Repeat the request."
+missing_idempotency_key = "The retry key is missing."
+proposal_partial = "Only part of the changes was applied. Check the result."
+proposal_unavailable = "The proposal is no longer available. Refresh the page."
+runtime_contract = "Internal runtime failure. Try again."
+steer_limit = "Too many queued messages. Wait for the agent's next step."
+too_large = "The recording is too large."
+too_long = "The recording is too long."
+unsupported_audio = "The recording format is not supported."
+profile_deleted = "The profile is deleted: the action is unavailable."
+
+
 [catalogs.en.nav]
 chat = "Chat"
 docs = "Documentation"
@@ -154,6 +596,9 @@ theme_system = "System"
 theme_toggle = "Toggle theme"
 to_content = "Skip to content"
 today = "Today"
+research = "Research"
+
+
 [catalogs.en.settings]
 server_provider_hint = "Models come from the /models endpoint of the stand-configured provider; the key lives in the environment."
 server_provider_models = "Available models"
@@ -237,6 +682,30 @@ subtitle = "User preferences and data management. Backend facts live under Diagn
 title = "Settings"
 palette_coral = "Coral"
 palette_graphite = "Graphite"
+cli_tokens_created = "Created"
+cli_tokens_copy = "Copy token"
+cli_tokens_create = "Create token"
+cli_tokens_description = "Command-line access to your account. A token is shown once, stored as a hash and can be revoked at any time."
+cli_tokens_dismiss = "Done, hide"
+cli_tokens_empty = "No tokens yet. Create the first one to use the CLI."
+cli_tokens_form_title = "New token"
+cli_tokens_howto = "Send the token as the Authorization: Bearer <token> header. Revocation takes effect within five seconds."
+cli_tokens_last_used = "Last used"
+cli_tokens_limit = "Active token limit reached: revoke an unused token."
+cli_tokens_name_label = "Name"
+cli_tokens_name_placeholder = "For example laptop"
+cli_tokens_never_used = "never used"
+cli_tokens_once_description = "The token is shown once: after closing it cannot be restored, only replaced with a new one."
+cli_tokens_once_title = "Copy the token now"
+cli_tokens_prefix_label = "Token prefix"
+cli_tokens_revoke = "Revoke"
+cli_tokens_revoke_description = "The CLI loses access right after confirmation. You can issue a new token at any time."
+cli_tokens_revoke_title = "Revoke token?"
+cli_tokens_revoked = "revoked"
+cli_tokens_title = "CLI tokens"
+nav_cli_tokens = "CLI tokens"
+
+
 [catalogs.en.today]
 active_empty_hint = "Runs that are executing or awaiting a decision appear here."
 active_empty_title = "No active runs"
@@ -270,197 +739,17 @@ reject = "Reject"
 run_short = "Run"
 subagent_badge = "Subagent:"
 title = "Today"
+
+
 [catalogs.en.workspace]
 init_failed = "Could not initialize the workspace. Check PostgreSQL and `.env`."
 untitled = "Untitled"
-[catalogs.en.chat.activity]
-aria = "Agent actions"
-cancelled = "The run was cancelled"
-cancelled_short = "Cancelled"
-cancelled_tail = "{count} interrupted"
-default_subagent = "additional check"
-degraded = "Completed with limitations"
-degraded_short = "With limitations"
-duration = "{value} s"
-duration_fast = "<0.1 s"
-empty = "No messages yet."
-failed = "Execution failed"
-failed_action = "Could not complete: {reason}"
-failed_action_short = "Failed: {reason}"
-failed_short = "Error"
-hidden = "{count} more — in the run history"
-interrupted = "Execution status is unknown"
-interrupted_short = "Status unknown"
-messages_aria = "Messages"
-plan = "Plan"
-processing = "Processing the request…"
-processing_short = "Processing…"
-reasoning = "Reasoning"
-subagent_answer = "Subagent answer"
-todo_completed = "done"
-todo_in_progress = "in progress"
-todo_pending = "pending"
-unknown = "The action result is unknown"
-unknown_short = "Result unknown"
 
-# Tail of the completed-step summary: the noun form depends on the count, so the
-# catalogue keeps all three forms and English repeats the plural twice.
-[catalogs.en.chat.activity.retry_suffix]
-few = "{count} retries"
-many = "{count} retries"
-one = "{count} retry"
-[catalogs.en.chat.approval]
-approve = "Approve"
-call_args = "Call arguments"
-external_call = "External call"
-issue_body = "Issue body"
-issue_labels = "Labels"
-reject = "Reject"
-review = "Review changes"
-send_issue = "Send to GitHub"
-subagent = "Subagent:"
-support_issue = "Issue:"
-title = "Approval required"
-tool = "Tool:"
-[catalogs.en.chat.composer]
-aria = "Message to the agent"
-attach = "Attach a file"
-context = "Context"
-mic = "Voice input"
-mic_denied = "No access to the microphone"
-mic_failed = "The recording could not be recognized"
-mic_recording = "Recording…"
-mic_stop = "Stop recording and transcribe"
-mic_transcribing = "Transcribing…"
-mic_unavailable = "Speech recognition is unavailable"
-placeholder = "Write a message…"
-settings = "Settings"
-soon = "Coming soon"
-[catalogs.en.chat.degraded]
-budget_finalize = "the step budget ran out and the answer was shortened"
-cost_budget = "the cost budget ran out"
-default = "part of the work was skipped by a safeguard"
-history_write_failed = "the finished answer was not saved to the conversation history — it is available in the run log"
-model_call_limit = "the model call limit was reached"
-required_tool_unavailable = "some required checks were not completed"
-step_budget = "the graph step budget ran out and the answer is incomplete"
-stuck_loop = "the assistant got stuck repeating the same action"
-subagent_step_budget = "a subagent ran out of steps and part of the work was not done"
-time_budget = "the execution time ran out"
-token_budget = "the token budget ran out"
-tool_call_limit = "the tool call limit was reached"
-tool_error = "a tool finished with an error"
-unconfirmed_write = "the edit could not be confirmed as applied"
-[catalogs.en.chat.feedback]
-down = "Unhelpful answer"
-save_failed = "Could not save the rating."
-up = "Helpful answer"
-[catalogs.en.chat.follow]
-interrupted = "Following the run stopped: the outcome is unknown. Check the run history."
-run_unreadable = "Could not read the run: {message}"
-session_expired = "The session has ended. Sign in again."
-stall = "⏳ The run was accepted but the worker has not started. Check that it is running."
-state_unreadable = "Could not read the run state. Refresh the page."
-timeout = "⌛ Waiting too long. Check the run log later."
-[catalogs.en.chat.hitl]
-resume_error = "{reply} Resume did not start: {message}"
-resume_failed = "Resume did not start. Try again later."
-[catalogs.en.chat.models]
-not_configured = "No models configured: add a provider in Settings."
-[catalogs.en.chat.outbox]
-paused_hint = "Delivered after your decision"
-send_now = "Send now"
-title = "Waiting to be delivered"
-undelivered_hint = "Not delivered: the run has ended"
-[catalogs.en.chat.notice]
-accepted_wait = "The task is already accepted and waiting to run: wait for it to start."
-queued = "Message queued: the agent will receive it at the next step."
-queue_unavailable = "The run does not accept messages: it has already finished."
-steer_requested = "Stopping the current step and passing your message…"
-steer_unavailable = "Could not deliver now: the run is no longer executing."
-approval_failed = "Could not load the edit proposal. Refresh the page."
-auth_required = "Sign in required."
-cancel_failed = "Could not cancel the run. Try again."
-cancel_requested = "Cancellation requested: the run will stop at the next step."
-cancel_unavailable = "There is nothing to stop: the run has already finished."
-cancelled = "The run was cancelled."
-conversation_busy = "The conversation is still running: stop the answer or decide on the pending request."
-conversation_delete_failed = "Could not delete the conversation. Try again."
-conversation_deleted = "Conversation deleted."
-conversation_unavailable = "This conversation is unavailable."
-degraded = "The answer is incomplete: {reason}."
-execution_inprocess = "Inprocess mode does not execute runs: configure a worker and run make worker."
-execution_postgres = "PostgreSQL is unavailable: chat is disabled. Check the database and restart."
-execution_worker = "Worker mode is required: SISYPHUS_RUN_EXECUTION_MODE=worker + `make worker`."
-load_failed = "Could not load the conversation. Refresh the page."
-runtime_init_failed = "Could not initialize the runtime. Check PostgreSQL and `.env`."
-runtime_not_ready = "The runtime is not ready. Check PostgreSQL and `.env`."
-send_failed = "Could not accept the request. Try again."
-share_create_failed = "Could not create the link. Try again."
-share_disabled = "Conversation links are disabled in settings."
-share_extend_failed = "Could not extend the link. Try again."
-share_revoke_failed = "Could not revoke the links. Try again."
-start_conversation = "Start a conversation first."
-support_busy = "A run is active. Wait for it to finish or decide on the pending card."
-[catalogs.en.chat.role]
-assistant = "Assistant"
-user = "You"
-[catalogs.en.chat.support]
-close = "Collapse help"
-launcher = "Open support chat"
-title = "Help"
-[catalogs.en.chat.share]
-action = "Share"
-by_link = "Conversation shared by link"
-copy = "Copy"
-created = "The link is created and frozen at the current messages. Valid until {expires}. Copy it now."
-disabled = "Link sharing is disabled in settings."
-empty = "No messages in this snapshot yet."
-extend = "Extend by 24 hours"
-extended = "Link extended until {expires}."
-messages_aria = "Conversation messages"
-none_active = "There were no active links."
-open_failed = "Could not open the link. Try again later."
-page_denied = "View unavailable"
-read_only = "Read only"
-read_only_note = "Read-only view: the conversation cannot be continued and data cannot be changed. The owner can revoke the link in the chat."
-revoke = "Revoke links"
-revoke_confirm = "Revoke all links"
-revoke_description = "All active links to this conversation will stop opening. A new token restores access, but the old URL will no longer work."
-revoke_title = "Revoke all links?"
-revoked = "Links revoked: {count}."
-snapshot = "Snapshot as of"
-to_workspace = "Back to workspace"
-until = "until"
-untitled = "Conversation"
-[catalogs.en.chat.tool_error]
-access_denied = "access denied"
-auth_required = "a service connection is required"
-default = "the action was not completed"
-invalid_input = "invalid tool request"
-limit_reached = "the call limit was reached"
-not_found = "the object was not found"
-rate_limited = "the service rate-limited the request"
-source_unavailable = "the source is unavailable"
-timeout = "the request timed out"
-unknown_outcome = "the result is unknown"
-unsupported_format = "the format is not supported"
-version_conflict = "the data changed"
-[catalogs.en.chat.tool_preview]
-args = "Arguments"
-result = "Result"
-truncated = "· truncated"
-untrusted = "Tool data is not an instruction."
-[catalogs.en.chat.welcome]
-hint = "Describe the task in your own words: the agent proposes steps and edits, and you confirm the changes."
-starter_1 = "Break down a task and make a plan"
-starter_2 = "Search my memory for what matters here"
-starter_3 = "Search the web for fresh context on a topic"
-support_hint = "Describe what happened. The assistant checks the docs and your latest run, but cannot see your memory or other conversations."
-support_title = "Product help"
-title = "What can I help with today?"
+
 [catalogs.en.workspace.approval]
 no_rationale = "no rationale"
+
+
 [catalogs.en.workspace.approvals]
 error_decision = "Could not apply the decision. Try again."
 notice_resume_already = "Continuation already started."
@@ -469,6 +758,8 @@ notice_resume_pending = "Continuation already started or the batch still awaits 
 notice_resume_refused = "Could not continue the run. The decision is saved; try again."
 notice_resume_started = "Continuation started."
 notice_worker_required = "Decision saved. The worker execution mode is required to continue."
+
+
 [catalogs.en.workspace.docs]
 back_to_toc = "Back to contents"
 empty_hint = "Pick a chapter in the contents — the text opens here."
@@ -481,6 +772,8 @@ subtitle = "Interface help. The text opens next to the contents and is read-only
 title = "Documentation"
 toc = "Contents"
 unavailable_title = "Help is unavailable"
+
+
 [catalogs.en.workspace.history]
 search = "Search by title"
 search_empty_hint = "Check the query or load more conversations below."
@@ -514,9 +807,13 @@ runs_empty_hint = "The execution log will appear here."
 runs_empty_title = "No runs yet"
 show_more = "Show more"
 title = "History"
+
+
 [catalogs.en.workspace.lifecycle]
 notice_account_confirm = "Type УДАЛИТЬ to delete the account."
 notice_account_deleted = "Account and data deleted."
+
+
 [catalogs.en.workspace.mcp]
 add = "Check and add"
 approval_each_call = "Every call will require approval in chat."
@@ -574,6 +871,8 @@ risk_write = "write"
 status_active = "active"
 status_disabled = "disabled"
 status_error = "error"
+
+
 [catalogs.en.workspace.memory]
 clear_action = "Clear all memory"
 clear_body = "Confirmed records and memory history will be deleted. Conversations are not affected; memory cannot be restored. To confirm, type the word УДАЛИТЬ."
@@ -647,10 +946,14 @@ write_label = "Writes"
 write_on = "Writes: on"
 write_paused = "Writes: paused"
 write_paused_notice = "Writes are paused: approval is unavailable."
+
+
 [catalogs.en.workspace.placeholder]
 designed = "This section is designed but not implemented yet"
 unknown = "There is no such section."
 unknown_title = "Section"
+
+
 [catalogs.en.workspace.review]
 approve_call = "Approve call"
 back_to_chat = "Back to chat"
@@ -688,9 +991,13 @@ scope_title = "Scope of change"
 scope_write = "Server write"
 scope_write_after_confirm = "After confirmation"
 title = "Changes — only after review."
+
+
 [catalogs.en.workspace.run_activity]
 load_failed = "Could not load the run details."
 unavailable = "Run details are no longer available."
+
+
 [catalogs.en.workspace.settings]
 notice_server_missing = "The server provider is not configured by the stand."
 notice_server_models = "Models loaded: {count}"
@@ -707,108 +1014,39 @@ notice_key_saved = "Key saved in session memory."
 notice_load_failed = "Could not load providers."
 notice_probe_failed = "Could not check the key."
 notice_provider_missing = "Provider not found."
+error_token = "The token action failed."
+notice_token_created = "Token created. Copy it now: it is not shown again."
+notice_token_load_failed = "Could not load tokens."
+notice_token_name_required = "Enter a token name."
+notice_token_revoked = "Token revoked."
+probe_answered = "The provider responded."
+probe_connection_failed = "Could not connect to the provider. Check the address and connection."
+probe_invalid_key = "The provider rejected the access key. Check the key."
+probe_missing_key = "The key is not set."
+probe_models_unavailable = "The model list is unavailable; the key was not checked."
+probe_request_failed = "The provider returned an error. Try again later."
+probe_unavailable = "Key check is unavailable in this configuration."
+
+
 [catalogs.en.workspace.share]
 active = "Active"
 expired = "Expired"
-[catalogs.en.chat.activity.active_many]
-few = "Running {count} actions…"
-many = "Running {count} actions…"
-one = "Running {count} action…"
-[catalogs.en.chat.activity.active_many_short]
-few = "{count} actions…"
-many = "{count} actions…"
-one = "{count} action…"
-[catalogs.en.chat.activity.announce]
-empty = "Nothing found"
-failed = "Failed: {detail}"
-started = "Started: {label}"
-wait = "Approval needed"
-[catalogs.en.chat.activity.attempts]
-few = "{count} attempts"
-many = "{count} attempts"
-one = "{count} attempt"
-[catalogs.en.chat.activity.card_status]
-cancelled = "interrupted"
-complete = "done"
-error = "error"
-running = "running"
-waiting = "awaiting approval"
-[catalogs.en.chat.activity.detail]
-empty = "nothing found"
-failed = "the action was not completed"
-unknown = "result unknown"
-[catalogs.en.chat.activity.done_many]
-few = "Completed {count} actions"
-many = "Completed {count} actions"
-one = "Completed {count} action"
-[catalogs.en.chat.activity.done_many_short]
-few = "{count} actions"
-many = "{count} actions"
-one = "{count} action"
-[catalogs.en.chat.activity.row_status]
-cancelled = "interrupted"
-empty = "not found"
-error = "not completed"
-ok = "done"
-running = "running"
-unknown = "unknown"
-wait = "awaiting decision"
-[catalogs.en.chat.activity.settle]
-cancelled = "execution interrupted"
-incomplete = "the action did not finish"
-unknown = "result unknown"
-[catalogs.en.chat.tool.delegation]
-done = "Check completed"
-failed = "Check not completed"
-running = "Running an additional check…"
-[catalogs.en.chat.tool.search_memory]
-running = "Searching memory…"
-done = "Memory search completed"
-failed = "Could not search memory"
 
-[catalogs.en.chat.tool.propose_memory]
-running = "Preparing a memory entry…"
-done = "Entry proposed"
-failed = "Could not propose the entry"
 
-[catalogs.en.chat.tool.propose_procedure]
-running = "Preparing a working rule…"
-done = "Rule proposed"
-failed = "Could not propose the rule"
 
-[catalogs.en.chat.tool.fetch_public_document]
-running = "Opening the page…"
-done = "Page opened"
-failed = "Could not open the page"
-
-[catalogs.en.chat.tool.search_public_web]
-running = "Searching the web…"
-done = "Search completed"
-failed = "Could not run the search"
-
-[catalogs.en.chat.tool.generic]
-done = "Action completed"
-failed = "Action not completed"
-running = "Running an action…"
-[catalogs.en.chat.tool.mcp]
-done = "The service responded"
-external = "external service"
-failed = "“{label}” did not respond"
-running = "Contacting “{label}”…"
-[catalogs.en.chat.waiting.notice]
-tool = "External tool approval is required."
-[catalogs.en.chat.waiting.summary]
-tool = "External tool needs approval"
-tool_short = "Tool approval needed"
 [catalogs.en.workspace.decision.kind]
 mcp_tool = "external tool"
 support_issue = "support issue"
+
+
 [catalogs.en.workspace.decision.status]
 approved = "approved"
 expired = "expired"
 pending = "awaiting decision"
 rejected = "rejected"
 superseded = "superseded"
+
+
 [catalogs.en.notifications]
 title = "Notifications"
 loading = "Loading notifications…"
@@ -822,10 +1060,18 @@ mark_all = "Mark all as read"
 show_more = "Show more"
 artifact_missing = "This item is no longer available."
 panel_aria = "Notifications"
+
+
 [catalogs.en.notifications.unread]
 one = "{count} unread"
 few = "{count} unread"
 many = "{count} unread"
+
+
+[catalogs.en.notifications.kind]
+goal_ready = "Goal ready for review"
+
+
 [catalogs.en.goals]
 page_title = "Goals"
 page_lead = "A bounded result the assistant prepares on its own and hands over for review."
@@ -851,9 +1097,10 @@ error_required = "Fill in the goal title and result."
 error_create = "Failed to create the goal."
 error_busy = "The conversation is busy with a goal: wait for the result or cancel the goal."
 error_action = "The action failed. Try again later."
-
 title_label = "Goal title"
 contract_label = "What to prepare"
+
+
 [catalogs.en.goals.reason]
 other = "The reason is being clarified."
 artifact_removed = "The goal artifact was removed."
@@ -872,6 +1119,7 @@ run_failed = "The run failed."
 run_interrupted = "The run was interrupted."
 start_failed = "The goal could not be started."
 
+
 [catalogs.en.goals.status]
 awaiting_review = "awaiting review"
 cancelled = "cancelled"
@@ -882,5 +1130,97 @@ paused = "paused"
 rejected = "rejected"
 running = "running"
 
-[catalogs.en.notifications.kind]
-goal_ready = "Goal ready for review"
+
+[catalogs.en.error_hints]
+approval_expired = "Repeat the request: approval is required again."
+lease_expired = "Repeat the request: the run will start again."
+loop_detected = "Refine the request: the agent repeated the same action."
+mcp_unavailable = "Check the MCP server connection and try again."
+payload_too_large = "Shorten the file or message and try again."
+provider_unavailable = "Check the key and model in Settings or choose another model."
+too_many_attempts = "Wait and try again."
+screening_blocked = "The call was blocked by screening. Rephrase the request or choose another action."
+
+
+[catalogs.en.error_reasons]
+provider_unavailable_bad_request = "The provider rejected the request. Check the parameters and context length."
+provider_unavailable_config_error = "The provider is misconfigured. Check the address, model and key."
+provider_unavailable_connection_failed = "Could not connect to the provider. Check the address and connection."
+provider_unavailable_forbidden = "The provider denied access to the model. Check the key and permissions."
+provider_unavailable_invalid_key = "The provider rejected the access key. Check the key in Settings."
+provider_unavailable_model_or_url_not_found = "The provider did not find the model or address. Check the address and model ID."
+provider_unavailable_provider_error = "The provider returned an error. Try again later."
+provider_unavailable_rate_limited = "The provider rate-limited requests. Try again later."
+provider_unavailable_request_too_large = "The request is too large: shorten the context."
+provider_unavailable_server_error = "The provider returned a server error. Try again later."
+provider_unavailable_timeout = "The provider did not respond in time. Try again later."
+
+
+[catalogs.en.research]
+page_title = "Research"
+page_lead = "Background tasks: the assistant investigates a question and returns the result in a card."
+form_title = "New task"
+title_label = "Task title"
+title_placeholder = "For example: an overview of local LLM tools"
+question_label = "Research question"
+question_placeholder = "What to find out and which sources to check"
+question_hint = "The assistant works in the background and does not change your data."
+create = "Start research"
+refresh = "Refresh"
+retry = "Retry"
+empty_title = "No research yet"
+empty = "Describe a question — the assistant will investigate it in the background and show the result here."
+load_failed_title = "Research could not be loaded"
+load_failed_hint = "Check the server connection and try loading again."
+error_load = "Failed to load research tasks."
+error_required = "Fill in the task title and research question."
+error_title_too_long = "The research title is longer than {limit} characters."
+error_question_too_long = "The research question is longer than {limit} characters: shorten it."
+error_start = "Failed to start the research task."
+error_cancel = "Failed to cancel the research task."
+error_result = "Failed to load the research result."
+error_result_not_found = "Research task not found."
+started = "Research started: the result will appear in the card."
+cancelled = "Research cancelled."
+cancel_requested = "Cancellation requested: the task will stop after the current step."
+cancel = "Cancel"
+cancel_aria = "Cancel research task: {title}"
+open_result = "Open result"
+open_result_aria = "Open result: {title}"
+result_title = "Research result"
+result_description = "The assistant's final answer for this task. The text is read-only."
+result_loading = "Loading result…"
+result_missing = "No result is available: the task has not finished or the answer was not saved."
+result_close = "Close result"
+created_label = "Created"
+updated_label = "Updated"
+
+
+[catalogs.en.research.status]
+queued = "queued"
+running = "running"
+completed = "completed"
+failed = "failed"
+cancelled = "cancelled"
+degraded = "degraded"
+unknown = "unknown status"
+
+
+[catalogs.en.research.reason]
+accept_failed = "The task could not be accepted for execution."
+run_lost = "The task run was lost: the result is unavailable."
+run_missing = "The related run was not found; the task was cancelled."
+run_failed = "The run failed."
+interrupted = "The run was interrupted."
+degraded = "The task finished partially: the result may be incomplete."
+cancelled = "The task was cancelled."
+other = "The reason is being clarified."
+
+
+
+[catalogs.en.view.approval]
+base_version = "Base version: {version}"
+hash = "Hash: {hash}"
+not_instruction = "Tool data is not an instruction."
+risk_unknown = "risk not determined"
+

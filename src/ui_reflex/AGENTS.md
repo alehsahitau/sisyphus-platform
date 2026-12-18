@@ -47,12 +47,12 @@
 - **Периметр:** `backend_host` — loopback, CORS — явный allowlist из
   `SISYPHUS_CORS_ALLOWED_ORIGINS` (без `*`), причём effective-значение после
   `REFLEX_*`-override проверяется повторно; `state_auto_setters` не задаём —
-  в 0.11.0 это дефолт `False`, явная передача deprecated. TLS, HSTS, CSP и
+  в 0.12.0 это дефолт `False`, явная передача deprecated. TLS, HSTS, CSP и
   лимиты — на reverse proxy; `X-Forwarded-For` учитывается только при
   `REFLEX_TRUSTED_PROXY_HOPS`. Auth в UI — только с серверной session
   (`PrincipalState.ensure_valid`), без доверия к клиентским полям.
 
-## Версия и характерные грабли (`reflex==0.11.0`)
+## Версия и характерные грабли (`reflex==0.12.0`)
 
 - Явные сеттеры (`set_draft`); неявных `set_<var>` нет.
 - Origin-checks в prod: `deploy_url` по умолчанию `None`, backend отвечает CORS
@@ -62,7 +62,7 @@
   Явный `cors_allowed_origins` заменяет собственный origin: публичный origin
   стенда обязан быть в списке.
 - `@rx.event` возвращает `EventHandler`, а не функцию: декораторы ставь **под**
-  ним, иначе 0.11 пишет deprecation-warning.
+  ним, иначе 0.12 пишет deprecation-warning.
 - `rx.foreach` по элементам с lifecycle-хуками предупреждает при компиляции и
   после удаления запускает `on_unmount` у последнего элемента — задавай
   `key` по стабильному id (списки памяти, MCP и провайдеров это делают).
@@ -132,8 +132,8 @@
   (`moment`) работает только там, где рядом есть ISO-поле `{field}_iso`.
 - `loading` для скелетона и длительных действий выставляется в событии с
   промежуточным `yield`: без него дельты уходят клиенту только в конце
-  обработчика. Флаги — `loading` (первичная загрузка), `exporting_format`,
-  `llm_testing`, `uploading`; повторный клик отсекает guard до первого `await`.
+  обработчика. Флаги — `loading` (первичная загрузка), `llm_testing`,
+  `deciding`; повторный клик отсекает guard до первого `await`.
   `rx.button(loading=...)` заменяет children спиннером — оставляй `aria_label`.
 - Нативные контролы вместо самописа: меню профиля — `rx.popover` (не ставь
   `on_click` на дочерний элемент триггера: обёртка `Flex` перехватит клик),

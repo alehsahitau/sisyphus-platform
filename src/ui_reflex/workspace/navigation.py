@@ -161,6 +161,13 @@ SECTION_REGISTRY: tuple[Section, ...] = (
         group=SectionGroup.FUTURE,
     ),
     Section(
+        key='research',
+        route='/research',
+        icon='search',
+        description='Исследования: фоновые задачи ассистента, статус и готовый результат.',
+        group=SectionGroup.FUTURE,
+    ),
+    Section(
         key='history',
         route='/history',
         icon='history',

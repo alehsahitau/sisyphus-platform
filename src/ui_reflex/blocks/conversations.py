@@ -156,7 +156,7 @@ def conversation_row(
     """
     if variant == 'sidebar':
         link = _sidebar_link(item, locale_var=locale_var, on_open=on_open, active=active)
-        spacing = '1'
+        spacing: Literal['1', '2'] = '1'
         border_bottom = 'none'
     else:
         link = _history_link(item, locale_var=locale_var)

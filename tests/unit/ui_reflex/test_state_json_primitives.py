@@ -35,6 +35,7 @@ _EXPECTED_STATES = frozenset(
     {
         'ActivityUiState',
         'ChatState',
+        'CliTokensState',
         'DocsState',
         'GoalsState',
         'I18nState',
@@ -43,6 +44,7 @@ _EXPECTED_STATES = frozenset(
         'MemoryState',
         'NotificationsState',
         'PrincipalState',
+        'ResearchTasksState',
         'RunsState',
         'SharedChatState',
         'SupportChatState',

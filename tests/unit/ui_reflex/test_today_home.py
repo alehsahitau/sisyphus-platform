@@ -44,6 +44,15 @@ def _markup(component: rx.Component) -> str:
     return _UNICODE_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), '\n'.join(chunks))
 
 
+def test_today_shows_chat_notice_from_composer_actions() -> None:
+    """Отказ отправки из `ChatState` виден на «Сегодня»: панели чата на экране нет."""
+    markup = _markup(_today_content())
+
+    assert 'chat_state.notice_rx_state_' in markup
+    assert 'chat_state.notice_kind_rx_state_' in markup
+    assert 'workspace_state.notice_rx_state_' in markup
+
+
 def test_today_starts_with_page_head_and_composer() -> None:
     """«Сегодня» — слоган, пояснение и композер, а не равноправные пустые зоны."""
     markup = _markup(_today_content())

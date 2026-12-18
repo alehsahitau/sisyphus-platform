@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from src.application.shared.dto import AuthenticatedSessionDTO
 
 __all__ = [
+    'iso_datetime',
     'serialize_conversation',
     'serialize_conversation_summary',
     'serialize_event',
@@ -35,7 +36,7 @@ __all__ = [
 API_VERSION = 'v1'
 
 
-def _iso(value: datetime | None) -> str | None:
+def iso_datetime(value: datetime | None) -> str | None:
     """ISO 8601 с offset; naive-время из тестовых адаптеров трактуется как UTC."""
     if value is None:
         return None
@@ -58,13 +59,13 @@ def serialize_run(record: RunRecord) -> dict[str, Any]:
         'agent_id': record.agent_id,
         'provider': record.provider,
         'model': record.model,
-        'created_at': _iso(record.created_at),
-        'updated_at': _iso(record.updated_at),
-        'started_at': _iso(record.started_at),
-        'finished_at': _iso(record.finished_at),
+        'created_at': iso_datetime(record.created_at),
+        'updated_at': iso_datetime(record.updated_at),
+        'started_at': iso_datetime(record.started_at),
+        'finished_at': iso_datetime(record.finished_at),
         'error_code': record.error_code,
         'error_message': record.error_message,
-        'cancel_requested_at': _iso(record.cancel_requested_at),
+        'cancel_requested_at': iso_datetime(record.cancel_requested_at),
         'required_credentials': list(record.required_credentials),
     }
 
@@ -109,7 +110,7 @@ def serialize_message(record: MessageRecord) -> dict[str, Any]:
         'content': record.content,
         'caveat': record.caveat,
         'seq': record.seq,
-        'created_at': _iso(record.created_at),
+        'created_at': iso_datetime(record.created_at),
     }
 
 
@@ -119,8 +120,8 @@ def serialize_conversation(record: ConversationRecord) -> dict[str, Any]:
         'conversation_id': record.conversation_id,
         'title': record.title,
         'agent_id': record.agent_id,
-        'created_at': _iso(record.created_at),
-        'updated_at': _iso(record.updated_at),
+        'created_at': iso_datetime(record.created_at),
+        'updated_at': iso_datetime(record.updated_at),
     }
 
 
@@ -130,8 +131,8 @@ def serialize_conversation_summary(summary: ConversationSummary) -> dict[str, An
         'conversation_id': summary.conversation_id,
         'title': summary.title,
         'agent_id': summary.agent_id,
-        'created_at': _iso(summary.created_at),
-        'updated_at': _iso(summary.updated_at),
+        'created_at': iso_datetime(summary.created_at),
+        'updated_at': iso_datetime(summary.updated_at),
         'last_message_seq': summary.last_message_seq,
     }
 
@@ -142,7 +143,7 @@ def serialize_state(state: ConversationState) -> dict[str, Any]:
         'ok': True,
         'conversation_id': state.conversation_id,
         'message_seq': state.message_seq,
-        'updated_at': _iso(state.updated_at),
+        'updated_at': iso_datetime(state.updated_at),
         'deleted': state.deleted,
         'active_run': state.active_run.as_dict() if state.active_run is not None else None,
         'latest_run': state.latest_run.as_dict() if state.latest_run is not None else None,

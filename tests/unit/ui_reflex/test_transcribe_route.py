@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
 from src.application.errors import SpeechRejectedError, SpeechUnavailableError
+from src.infrastructure.logging import clear_log_context
 from src.ui_reflex.auth import routes as auth_routes
 from src.ui_reflex.auth.routes import CSRF_HEADER, SESSION_COOKIE, auth_app
 
@@ -132,6 +134,7 @@ async def test_transcribe_rejects_oversized_body_before_inference(monkeypatch: p
     [
         (SpeechRejectedError('unsupported_audio', 'Формат записи не поддерживается.'), 415, 'unsupported_audio'),
         (SpeechRejectedError('too_long', 'Запись слишком длинная.'), 413, 'too_long'),
+        (SpeechRejectedError('empty_audio', 'Запись пустая.'), 422, 'empty_audio'),
         (SpeechRejectedError('empty_transcript', 'В записи не распознано речи.'), 422, 'empty_transcript'),
     ],
 )
@@ -165,3 +168,42 @@ async def test_transcribe_reports_unavailable_model(monkeypatch: pytest.MonkeyPa
 
     assert response.status_code == 503
     assert response.json()['code'] == 'speech_unavailable'
+
+
+async def test_transcribe_resolve_error_returns_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сбой проверки сессии в БД — 503 auth_unavailable с логом, а не 500."""
+
+    async def _resolve(_token: str) -> Any:
+        raise RuntimeError('database unavailable')
+
+    def _deny(*_: Any, **__: Any) -> str:
+        raise AssertionError('транскрайбер не должен вызываться без проверенной сессии')
+
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_deny, resolve=_resolve))
+
+    async for client in _client():
+        response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie()})
+
+    assert response.status_code == 503
+    assert response.json()['code'] == 'auth_unavailable'
+
+
+async def test_transcribe_unexpected_error_returns_503_with_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Неожиданный сбой распознавания логируется и даёт 503, а не 500."""
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+
+    def _transcribe(*_: Any, **__: Any) -> str:
+        raise RuntimeError('model crashed')
+
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe))
+
+    async for client in _client():
+        response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie()})
+
+    assert response.status_code == 503
+    assert response.json()['code'] == 'speech_unavailable'
+    records = [item for item in _parse_json_lines(buf) if item['message'] == 'речь: распознавание не выполнено']
+    assert len(records) == 1
+    assert records[0]['level'] == 'ERROR'
+    assert records[0]['error_type'] == 'RuntimeError'

@@ -1,10 +1,10 @@
 """Сборка Radix-темы и CSS-переменных токенов из `UiConfig`.
 
-Тема передаётся плагину (`RadixThemesPlugin(theme=...)`): в Reflex 0.11.0
+Тема передаётся плагину (`RadixThemesPlugin(theme=...)`): в Reflex 0.12.0
 `rx.App(theme=...)` — deprecated shortcut.
 
 Токены передаются в `rx.App(style=...)`, а не в `style` Theme-компонента:
-`Theme._render` в 0.11.0 перезаписывает `css` своим `theme.styles.global`, из-за
+`Theme._render` в 0.12.0 перезаписывает `css` своим `theme.styles.global`, из-за
 чего пользовательский style молча теряется. `App.style` попадает в
 `theme.styles.global.body`, поэтому `--sis-*` наследуются узлом `.radix-themes`;
 Radix не объявляет эти имена и не перекрывает их. Обратное неверно: переменную,
@@ -90,6 +90,10 @@ def token_value(token: ColorToken) -> str:
         Строка, пригодная как значение CSS custom property.
     """
     if token.palette is None:
+        return str(token.light)
+    # Валидатор `ColorToken` не допускает Radix-токен без оттенка; второе условие
+    # нужно только для сужения типа (в 0.12 `rx.color` не принимает `None`).
+    if token.shade is None:
         return str(token.light)
     return f'{rx.color(token.palette, token.shade)}'
 

@@ -10,8 +10,9 @@ import reflex as rx
 # прежней точки импорта тестов, обратной зависимости от ленты нет.
 from src.ui_reflex.blocks.chat import answer_action, copy_button, message_bubble
 from src.ui_reflex.blocks.conversations import conversation_row
+from src.ui_reflex.chat.activity_state import activity_expanded_by_default
 from src.ui_reflex.chat.composer import _submit_slot, composer_card
-from src.ui_reflex.chat.state import ActivityUiState, ChatState
+from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.chat.support_state import SupportChatState
 from src.ui_reflex.chat.tool_preview import tool_preview_sections
 from src.ui_reflex.chat.welcome import welcome_block
@@ -22,12 +23,17 @@ from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.headings import section_title
 from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYERS, LAYOUT, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.links import link_button
+from src.ui_reflex.design.markdown import MARKDOWN_COMPONENT_MAP, MARKDOWN_STYLE
 from src.ui_reflex.design.notices import notice
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.projection import RUN_STATUS_TONES
 
 __all__ = ['_submit_slot', 'chat_view', 'support_launcher', 'support_widget']
+
+#: Стартовое раскрытие групп шагов из настроек UI-адаптера. Нативные
+#: `<details>` дальше не зависят от сервера: каждая группа раскрывается сама.
+_ACTIVITY_OPEN_DEFAULT = activity_expanded_by_default()
 
 
 def _copy_button() -> rx.Component:
@@ -80,14 +86,24 @@ def _message_bubble(item: Any, *, state: Any = ChatState) -> rx.Component:
     Здесь остаётся только привязка к `ChatState`: публичный просмотр по ссылке
     берёт `message_bubble` напрямую и не тянет приватное состояние. Признак
     потока переводится в `data-streaming` пузыря: DOM-сглаживание адресует
-    ровно один ответ, а не всю ленту.
+    ровно один ответ, а не всю ленту. Рассуждения хода показываются над
+    репликой отдельным сворачиваемым блоком.
     """
-    component: rx.Component = message_bubble(
-        item,
-        feedback=_feedback_row(item, state=state),
-        attrs={'data-streaming': rx.cond(item.get('streaming', '') == '1', 'true', 'false')},
+    attrs = {'data-streaming': rx.cond(item.get('streaming', '') == '1', 'true', 'false')}
+    if isinstance(item, dict):
+        bubble: rx.Component = message_bubble(item, feedback=_feedback_row(item, state=state), attrs=attrs)
+        if not item.get('reasoning'):
+            return bubble
+        component: rx.Component = _with_reasoning(item, bubble)
+        return component
+    return rx.cond(
+        item.get('reasoning', '') != '',
+        _with_reasoning(
+            item,
+            message_bubble(item, feedback=_feedback_row(item, state=state), attrs=attrs),
+        ),
+        message_bubble(item, feedback=_feedback_row(item, state=state), attrs=attrs),
     )
-    return component
 
 
 def _conversation_item(item: Any) -> rx.Component:
@@ -105,28 +121,6 @@ def _conversation_item(item: Any) -> rx.Component:
         variant='sidebar',
         on_open=ChatState.close_history,
         active=ChatState.active_conversation == item['conversation_id'],
-    )
-    return component
-
-
-def _todo_row(item: Any) -> rx.Component:
-    """Строка плана задачи (`todos.updated`)."""
-    component: rx.Component = rx.hstack(
-        rx.badge(
-            rx.match(
-                item['status'],
-                ('pending', t('chat.activity.todo_pending')),
-                ('in_progress', t('chat.activity.todo_in_progress')),
-                ('completed', t('chat.activity.todo_completed')),
-                item['status'],
-            ),
-            variant='soft',
-            size='1',
-        ),
-        rx.text(item['content'], size='2', width='100%'),
-        spacing='2',
-        width='100%',
-        align_items='center',
     )
     return component
 
@@ -248,6 +242,12 @@ def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
                 ),
                 spacing='2',
             ),
+            # Пока решение пишется, все карточки неактивны: подпись объясняет
+            # паузу, а не оставляет кнопки «сломанными».
+            rx.cond(
+                state.deciding,
+                rx.text(t('chat.approval.deciding'), size='1', color=TOKENS.text_muted),
+            ),
             spacing='3',
             width='100%',
         ),
@@ -255,61 +255,25 @@ def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
         border_radius=RADII.card,
         box_shadow=ELEVATION.card,
         padding=SPACE.gap_md,
+        aria_busy=state.deciding,
     )
     return component
 
 
-def _answer_artifact(item: Any) -> rx.Component:
-    """Карточка результата внутри ответа: предложение, ждущее проверки.
-
-    Артефакт — часть ответа, но со своим статусом и своими действиями: решение
-    не смешивается с текстом. Карточка не рендерится без pending-предложения,
-    поэтому пустой заглушки в ленте нет. `item` — строка `ChatState.approvals`:
-    `kind_label` уже локализован, а решение уходит на адресуемую проверку.
-    """
-    component: rx.Component = rx.card(
-        rx.vstack(
-            rx.hstack(
-                rx.icon('file-pen-line', size=ICONS.md, color=TOKENS.text_muted, flex_shrink='0'),
-                rx.text(
-                    item['kind_label'],
-                    font_size=TYPE.body,
-                    weight='medium',
-                    flex='1',
-                    min_width='0',
-                ),
-                # Бейдж — статус объекта, а не действие: тон warning.
-                status_badge(t('chat.status_awaiting_decision'), 'warning', flex_shrink='0'),
-                spacing='2',
-                align='center',
-                width='100%',
-                wrap='wrap',
-            ),
-            rx.text(item['rationale'], font_size=TYPE.body_sm, color=TOKENS.text_secondary),
-            rx.hstack(
-                link_button(
-                    'chat.approval.review',
-                    href=f'/review/{item["proposal_id"]}',
-                    icon='shield_check',
-                    variant='solid',
-                    size='sm',
-                    data_action='open-answer-review',
-                    custom_attrs={'data-proposal': item['proposal_id']},
-                ),
-                spacing='2',
-                wrap='wrap',
-                width='100%',
-            ),
-            spacing='2',
-            width='100%',
-            align_items='start',
-        ),
+def _approval_receipt(item: Any) -> rx.Component:
+    """Компактная строка-квитанция решения HITL из журнала (`approval.resolved`)."""
+    color = rx.cond(
+        item['tone'] == 'rejected',
+        TOKENS.danger_text,
+        rx.cond(item['tone'] == 'approved', TOKENS.success_text, TOKENS.text_secondary),
+    )
+    component: rx.Component = rx.hstack(
+        rx.text(item['label'], font_size=TYPE.meta, color=color),
+        spacing='1',
+        align='center',
         width='100%',
-        max_width=LAYOUT.content_width,
-        border_radius=RADII.card,
-        box_shadow=ELEVATION.card,
-        padding=SPACE.gap_md,
-        custom_attrs={'data-answer-artifact': 'true', 'data-proposal': item['proposal_id']},
+        padding_x='0.25em',
+        custom_attrs={'data-approval-receipt': item['receipt_id']},
     )
     return component
 
@@ -453,7 +417,14 @@ def _activity_row(item: Any) -> rx.Component:
                     rx.text(item['status_label'], size='1', color=TOKENS.text_muted, flex_shrink='0'),
                     rx.cond(
                         item['detail'] != '',
-                        rx.text(item['detail'], size='1', color=TOKENS.text_muted, truncate=True),
+                        # Причина обрезана в заголовке; полный текст — в тултипе.
+                        rx.text(
+                            item['detail'],
+                            size='1',
+                            color=TOKENS.text_muted,
+                            truncate=True,
+                            title=item['detail'],
+                        ),
                     ),
                     spacing='1',
                     align='center',
@@ -516,6 +487,11 @@ def _activity_row(item: Any) -> rx.Component:
                     align='center',
                     wrap='wrap',
                 ),
+                # Заголовок обрезает причину; раскрытая секция показывает её целиком.
+                rx.cond(
+                    item['detail'] != '',
+                    rx.text(item['detail'], size='1', color=TOKENS.text_muted, white_space='normal'),
+                ),
                 tool_preview_sections(item),
                 spacing='1',
                 width='100%',
@@ -560,12 +536,80 @@ def _subagent_badge(item: Any) -> rx.Component:
     return component
 
 
+def _card_markdown(text: Any, *, color: Any) -> rx.Component:
+    """Markdown ответа субагента: та же структура, что у реплики, компактным кеглем.
+
+    Общий `MARKDOWN_STYLE` задаёт базовый кегль ответа (15 px): внутри карточки
+    шага он оказывался крупнее её заголовка, поэтому базовый кегль и цвет
+    переопределены. `use_raw=False` — текст субагента недоверенный, сырой HTML
+    не рендерим.
+    """
+    component: rx.Component = rx.markdown(
+        text,
+        width='100%',
+        use_raw=False,
+        style={
+            **MARKDOWN_STYLE,
+            'font_size': TYPE.body_sm,
+            'line_height': '1.55',
+            'color': color,
+        },
+        component_map=MARKDOWN_COMPONENT_MAP,
+        padding_top='0.35em',
+    )
+    return component
+
+
+def _with_reasoning(item: Any, bubble: rx.Component) -> rx.Component:
+    """Поставить сворачиваемый блок рассуждений над репликой ассистента."""
+    component: rx.Component = rx.vstack(
+        _reasoning_block(item),
+        bubble,
+        spacing='2',
+        width='100%',
+        align_items='start',
+    )
+    return component
+
+
+def _reasoning_block(item: Any) -> rx.Component:
+    """Рассуждения модели: нативный `<details>`, как у карточки субагента.
+
+    `open` переводит серверный признак `reasoning_collapsed`: пока ответ не
+    начался, блок раскрыт, первый токен ответа его сворачивает.
+    """
+    component: rx.Component = rx.el.details(
+        rx.el.summary(
+            rx.text(
+                t('chat.activity.reasoning'),
+                as_='span',
+                size='1',
+                color=TOKENS.text_muted,
+                cursor='pointer',
+            ),
+            list_style='none',
+            cursor='pointer',
+            width='100%',
+        ),
+        rx.box(
+            _card_markdown(item.get('reasoning', ''), color=TOKENS.text_secondary),
+            border_left=f'{BORDERS.accent} solid {TOKENS.border_default}',
+            padding_left='0.75em',
+            width='100%',
+        ),
+        open=item.get('reasoning_collapsed', '1') == '0',
+        width='100%',
+        custom_attrs={'data-reasoning': 'true'},
+    )
+    return component
+
+
 def subagent_card(item: Any) -> rx.Component:
     """Collapsible-карточка субагента: имя, статус, ответ и reasoning.
 
     `item` — строка действия с `is_subagent='1'`. `rx.foreach` отдаёт Var, а не
     Python-объект, поэтому поля читаются из строки напрямую: их состав совпадает
-    с `projection.SubagentCardView`.
+    с `src.ui_reflex.projection.types.SubagentCardView`.
 
     Секции — нативные `<details>`: раскрытие не требует серверного состояния,
     а привязка `open` к статусу автоматически сворачивает ответ завершённой
@@ -601,13 +645,7 @@ def subagent_card(item: Any) -> rx.Component:
                             cursor='pointer',
                         ),
                     ),
-                    rx.text(
-                        item['content'],
-                        size='1',
-                        white_space='pre-wrap',
-                        color=TOKENS.text_secondary,
-                        padding_top='0.35em',
-                    ),
+                    _card_markdown(item['content'], color=TOKENS.text_secondary),
                     open=item['card_status'] == 'running',
                     width='100%',
                 ),
@@ -624,13 +662,7 @@ def subagent_card(item: Any) -> rx.Component:
                             cursor='pointer',
                         ),
                     ),
-                    rx.text(
-                        item['reasoning'],
-                        size='1',
-                        white_space='pre-wrap',
-                        color=TOKENS.text_muted,
-                        padding_top='0.35em',
-                    ),
+                    _card_markdown(item['reasoning'], color=TOKENS.text_muted),
                     open=item['reasoning_collapsed'] == '0',
                     width='100%',
                 ),
@@ -660,28 +692,24 @@ def _activity_item(item: Any) -> rx.Component:
     return component
 
 
-def _activity_details(*, state: Any = ChatState) -> rx.Component:
-    """Раскрытый список шагов: без рамки и без второго скролла.
+def _activity_details(rows: Any, hidden_label: Any) -> rx.Component:
+    """Раскрытый список шагов группы: без рамки и без второго скролла.
 
     Прокрутка принадлежит транскрипту: собственный `overflow` у списка заставлял
-    бы ленту и шаги прокручиваться независимо.
+    бы ленту и шаги прокручиваться независимо. Строки приходят параметром,
+    потому что у каждого хода свой след, а не общий текущий список.
     """
     component: rx.Component = rx.box(
         rx.el.ol(
-            rx.foreach(state.activity, _activity_item),
+            rx.foreach(rows, _activity_item),
             list_style='none',
             padding='0',
             margin='0',
             width='100%',
         ),
         rx.cond(
-            state.activity_hidden_count > 0,
-            rx.text(
-                state.activity_hidden_label,
-                size='1',
-                color=TOKENS.text_muted,
-                padding='0.25em',
-            ),
+            hidden_label != '',
+            rx.text(hidden_label, size='1', color=TOKENS.text_muted, padding='0.25em'),
         ),
         padding_x='0.5em',
         width='100%',
@@ -719,65 +747,66 @@ def _steps_group(item: Any, *, state: Any = ChatState) -> rx.Component:
     `aria-live="off"` на группе оставляет озвучку announcer'у, иначе транскрипт
     читал бы каждый вызов.
 
+    Раскрытие — нативный `<details>`: группы не делят серверное состояние и
+    раскрываются независимо, без раундтрипа. `open` задаёт только стартовое
+    состояние из настройки; после монтирования им владеет браузер.
+
     `item` — элемент ленты вида `{'kind': 'steps', 'run_id', 'summary',
-    'summary_short', 'severity'}`. Раскрытие одно на группу, поэтому id
-    включает `run_id`: шаги живут и в основной ленте, и в ленте виджета
-    поддержки, и фиксированный id давал бы два элемента на документ.
+    'summary_short', 'severity', 'hidden_label', 'active'}`. Строки текущего
+    хода лежат в `state.activity`, завершённых — в `state.activity_groups` по
+    `run_id`. `id` включает `run_id`: шаги живут и в основной ленте, и в ленте
+    виджета поддержки, и фиксированный id давал бы два элемента на документ.
     """
     details_id = f'activity-details-{item["run_id"]}'
+    # `.get(..., [])` — безопасная форма: неактивная ветка `rx.cond` строится,
+    # но для активной группы её ключа в карте нет и без default был бы `undefined`.
+    archived_rows = state.activity_groups.get(item['run_id'], [])
+    rows = rx.cond(item['active'] == '1', state.activity, archived_rows)
+    hidden_label = rx.cond(item['active'] == '1', state.activity_hidden_label, item['hidden_label'])
     component: rx.Component = rx.box(
-        rx.el.button(
-            _activity_icon(item['severity']),
-            rx.text(
-                item['summary'],
-                display=rx.breakpoints(initial='none', md='block'),
-                size='2',
-                truncate=True,
-                flex='1',
-                min_width='0',
+        rx.el.details(
+            rx.el.summary(
+                _activity_icon(item['severity']),
+                rx.text(
+                    item['summary'],
+                    display=rx.breakpoints(initial='none', md='block'),
+                    size='2',
+                    truncate=True,
+                    flex='1',
+                    min_width='0',
+                    text_align='left',
+                    # Обрезанную подпись запуска можно прочитать целиком наведением.
+                    title=item['summary'],
+                ),
+                rx.text(
+                    item['summary_short'],
+                    display=rx.breakpoints(initial='block', md='none'),
+                    size='2',
+                    truncate=True,
+                    flex='1',
+                    min_width='0',
+                    text_align='left',
+                    title=item['summary'],
+                ),
+                rx.icon('chevron-down', size=ICONS.md, flex_shrink='0', class_name='activity-chevron'),
+                aria_label=t('chat.activity.aria'),
+                custom_attrs={'data-activity': 'true', 'data-run-id': item['run_id']},
+                display='flex',
+                align_items='center',
+                gap='0.5em',
+                width='100%',
+                min_height=SIZES.row,
+                padding_x='0.25em',
+                cursor='pointer',
                 text_align='left',
-                # Обрезанную подпись запуска можно прочитать целиком наведением.
-                title=item['summary'],
+                border_radius=RADII.control,
+                list_style='none',
             ),
-            rx.text(
-                item['summary_short'],
-                display=rx.breakpoints(initial='block', md='none'),
-                size='2',
-                truncate=True,
-                flex='1',
-                min_width='0',
-                text_align='left',
-                title=item['summary'],
-            ),
-            rx.icon(
-                rx.cond(ActivityUiState.expanded, 'chevron-up', 'chevron-down'),
-                size=ICONS.md,
-                flex_shrink='0',
-            ),
-            on_click=ActivityUiState.toggle,
-            type='button',
-            aria_expanded=ActivityUiState.expanded,
-            aria_controls=details_id,
-            aria_label=t('chat.activity.aria'),
-            custom_attrs={'data-activity': 'true', 'data-run-id': item['run_id']},
-            display='flex',
-            align_items='center',
-            gap='0.5em',
-            width='100%',
-            min_height=SIZES.row,
-            padding_x='0.25em',
-            background='transparent',
-            border='none',
-            cursor='pointer',
-            text_align='left',
-            border_radius=RADII.control,
-        ),
-        rx.box(
-            # Регион существует всегда (aria-controls должен ссылаться на элемент),
-            # а сворачивание скрывает его целиком, не оставляя пустую область.
-            _activity_details(state=state),
+            _activity_details(rows, hidden_label),
+            aria_live='off',
+            open=_ACTIVITY_OPEN_DEFAULT,
             id=details_id,
-            hidden=~ActivityUiState.expanded,
+            custom_attrs={'data-activity-group': 'true'},
             width='100%',
         ),
         rx.cond(
@@ -801,27 +830,51 @@ def _steps_group(item: Any, *, state: Any = ChatState) -> rx.Component:
     return component
 
 
-def _timeline_item(item: Any, *, state: Any = ChatState) -> rx.Component:
-    """Элемент плоской ленты: сообщение или группа шагов.
+def _steps_group_style() -> rx.Component:
+    """CSS нативного раскрытия: маркер скрыт, шеврон поворачивается при `open`."""
+    return rx.el.style(
+        'details[data-activity-group] > summary{list-style:none;}'
+        'details[data-activity-group] > summary::-webkit-details-marker{display:none;}'
+        'details[data-activity-group] > summary .activity-chevron{transition:transform .15s ease;}'
+        'details[data-activity-group][open] > summary .activity-chevron{transform:rotate(180deg);}'
+    )
 
-    Ключ стабилен внутри элемента (индекс сообщения, id запуска у группы):
-    дельта ответа не должна пересоздавать соседнюю группу шагов и сбрасывать
-    её раскрытие.
+
+def _timeline_item(item: Any, *, state: Any = ChatState) -> rx.Component:
+    """Элемент плоской ленты: сообщение, группа шагов или квитанция HITL.
+
+    Ключ стабилен внутри элемента (индекс сообщения, id запуска у группы,
+    id квитанции): дельта ответа не должна пересоздавать соседнюю группу шагов
+    и сбрасывать её раскрытие.
     """
     # Для обычного словаря ветку выбираем до сборки: `rx.cond` построил бы обе
     # и упал на полях отсутствующего вида.
     if isinstance(item, dict):
-        body: rx.Component = (
-            _steps_group(item, state=state) if item.get('kind') == 'steps' else _message_bubble(item, state=state)
-        )
-        key: Any = item.get('run_id') if item.get('kind') == 'steps' else item.get('index', '')
+        kind = item.get('kind')
+        if kind == 'steps':
+            body: rx.Component = _steps_group(item, state=state)
+            key: Any = item.get('run_id')
+        elif kind == 'receipt':
+            body = _approval_receipt(item)
+            key = item.get('receipt_id', '')
+        else:
+            body = _message_bubble(item, state=state)
+            key = item.get('index', '')
     else:
         body = rx.cond(
             item['kind'] == 'steps',
             _steps_group(item, state=state),
-            _message_bubble(item, state=state),
+            rx.cond(
+                item['kind'] == 'receipt',
+                _approval_receipt(item),
+                _message_bubble(item, state=state),
+            ),
         )
-        key = rx.cond(item['kind'] == 'steps', item['run_id'], item['index'])
+        key = rx.cond(
+            item['kind'] == 'steps',
+            item['run_id'],
+            rx.cond(item['kind'] == 'receipt', item['receipt_id'], item['index']),
+        )
     component: rx.Component = rx.box(body, key=key, width='100%')
     return component
 
@@ -921,6 +974,48 @@ def _status_badge() -> rx.Component:
     return component
 
 
+def _connection_badge() -> rx.Component:
+    """Транспортное состояние наблюдения: текст и точка, без одной лишь заливки.
+
+    Бейдж не заменяет серверный статус запуска: `reconnecting` — временная
+    потеря канала, `detached` — наблюдение остановлено и финал неизвестен.
+    """
+    component: rx.Component = rx.cond(
+        ChatState.connection_status != 'connected',
+        rx.hstack(
+            rx.box(
+                width='0.5rem',
+                height='0.5rem',
+                flex_shrink='0',
+                border_radius=RADII.pill,
+                background=rx.match(
+                    ChatState.connection_status,
+                    ('detached', TOKENS.danger_text),
+                    TOKENS.warning_text,
+                ),
+            ),
+            rx.text(
+                rx.match(
+                    ChatState.connection_status,
+                    ('reconnecting', t('chat.connection.reconnecting')),
+                    ('detached', t('chat.connection.detached')),
+                    t('chat.connection.detached'),
+                ),
+                size='1',
+                color=TOKENS.text_muted,
+                white_space='nowrap',
+            ),
+            spacing='1',
+            align='center',
+            flex_shrink='0',
+            role='status',
+            aria_live='polite',
+            custom_attrs={'data-connection-badge': ChatState.connection_status},
+        ),
+    )
+    return component
+
+
 def _panel_header() -> rx.Component:
     """Шапка панели: тема разговора, статус запуска и действия раздела иконками.
 
@@ -933,8 +1028,9 @@ def _panel_header() -> rx.Component:
     второго места для тех же настроек. Отмена запуска — в композере рядом с
     полем: одно действие — один владелец.
     """
+    topic_text = rx.cond(ChatState.conversation_title != '', ChatState.conversation_title, t('chat.role.assistant'))
     topic: rx.Component = rx.heading(
-        rx.cond(ChatState.conversation_title != '', ChatState.conversation_title, t('chat.role.assistant')),
+        topic_text,
         as_='h1',
         font_size=TYPE.lead,
         weight='medium',
@@ -944,15 +1040,26 @@ def _panel_header() -> rx.Component:
         overflow='hidden',
         text_overflow='ellipsis',
         white_space='nowrap',
+        # Обрезанная тема раскрывается в тултипе, а не теряется в многоточии.
+        title=topic_text,
     )
     component: rx.Component = rx.hstack(
         _status_badge(),
+        _connection_badge(),
         rx.cond(~ChatState.is_welcome, topic, rx.fragment()),
         # Предупреждение о выборе модели остаётся видимым: прятать его в
         # поповер нельзя, иначе ошибка конфигурации не видна до клика.
         rx.cond(
             ChatState.model_notice != '',
-            rx.text(ChatState.model_notice, size='1', color=TOKENS.warning_text, truncate=True, min_width='0'),
+            rx.text(
+                ChatState.model_notice,
+                size='1',
+                color=TOKENS.warning_text,
+                truncate=True,
+                min_width='0',
+                # Полный текст доступен в тултипе: на 390 предупреждение обрезано.
+                title=ChatState.model_notice,
+            ),
             rx.fragment(),
         ),
         rx.spacer(),
@@ -1019,11 +1126,12 @@ def _welcome_area(*, support: bool = False) -> rx.Component:
 
 
 def _transcript(state: Any = ChatState) -> rx.Component:
-    """Единственный скролл-владелец чата: план и плоская лента.
+    """Единственный скролл-владелец чата: плоская лента сообщений и шагов.
 
     Лента — один `rx.foreach` по `ChatState.timeline`: сообщения и группы шагов
     идут в порядке чтения, поэтому шаги стоят перед ответом своего запуска, а не
-    отдельной панелью. Высота не задаётся: `flex=1` забирает остаток панели, а
+    отдельной панелью. План задачи (`todos`) живёт во вкладке инспектора, а не
+    на потолке скролла. Высота не задаётся: `flex=1` забирает остаток панели, а
     композер остаётся в доке и не участвует в прокрутке.
 
     Контейнер даёт `rx.auto_scroll` (`div` с `overflow='auto'` и нативным
@@ -1034,29 +1142,8 @@ def _transcript(state: Any = ChatState) -> rx.Component:
     """
     component: rx.Component = rx.auto_scroll(
         rx.vstack(
-            rx.cond(
-                state.has_todos,
-                rx.box(
-                    rx.vstack(
-                        rx.text(t('chat.activity.plan'), size='2', weight='bold', color=TOKENS.text_muted),
-                        rx.foreach(state.todos, _todo_row),
-                        spacing='1',
-                        width='100%',
-                    ),
-                    padding='0.75em',
-                    border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-                    border_radius=RADII.surface,
-                    width='100%',
-                ),
-            ),
+            _steps_group_style(),
             rx.foreach(state.timeline, lambda item: _timeline_item(item, state=state)),
-            # Артефакт принадлежит последнему ответу: пока предложение ждёт
-            # решения, карточка стоит после ленты. Без предложения её нет —
-            # пустая заглушка в ответе была бы ложью о результате.
-            rx.cond(
-                state.has_approvals & state.has_messages,
-                _answer_artifact(state.approvals[0]),
-            ),
             rx.cond(
                 (~state.has_messages) & (~state.has_activity),
                 rx.text(t('chat.activity.empty'), size='2', color=TOKENS.text_subtle),
@@ -1111,15 +1198,63 @@ def _share_notice() -> rx.Component:
     return component
 
 
+def _panel_notice(state: Any = ChatState) -> rx.Component:
+    """Служебное сообщение панели: роль и live-режим выводятся из тона.
+
+    Ошибка объявляется сразу (`role='alert'`), успех и информация — вежливо.
+    Фиксированный `assertive`/`polite` сделал бы один из исходов либо тихим,
+    либо навязчивым.
+    """
+    component: rx.Component = notice(state.notice, state.notice_kind)
+    return component
+
+
+def _scroll_to_bottom_button() -> rx.Component:
+    """Плавающая кнопка «Вниз»: возврат к низу ленты, когда скролл откреплён.
+
+    Видимость включает CSS по атрибуту `data-unpinned`, который ставит
+    `assets/transcript.js` на узел `[data-transcript]`; поэтому per-render
+    состояния нет. Кнопка вне скроллящегося потока — абсолютно над композером,
+    иначе она сама стала бы частью прокручиваемой ленты.
+    """
+    component: rx.Component = rx.button(
+        rx.icon('arrow-down', size=ICONS.md),
+        aria_label=t('chat.activity.scroll_to_bottom'),
+        variant='ghost',
+        padding='0',
+        # Ghost-кнопка компенсирует padding отрицательным margin: внутри потока
+        # это дало бы +8 px и горизонтальный скролл, поэтому margin обнулён.
+        margin='0',
+        width=COMPONENTS.icon_tile,
+        height=COMPONENTS.icon_tile,
+        min_width=COMPONENTS.icon_tile,
+        min_height=COMPONENTS.icon_tile,
+        border_radius=RADII.pill,
+        background=TOKENS.surface_card,
+        color=TOKENS.text_muted,
+        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        box_shadow=ELEVATION.card,
+        _hover={'background': TOKENS.surface_raised},
+        _focus_visible=focus_outline(),
+        style={
+            'position': 'absolute',
+            'left': '50%',
+            'transform': 'translateX(-50%)',
+            'z_index': LAYERS.header,
+        },
+        custom_attrs={'data-transcript-action': 'bottom'},
+    )
+    return component
+
+
 def _chat_panel() -> rx.Component:
     """Центральная панель чата: шапка, лента, HITL и закреплённый композер."""
     component: rx.Component = rx.flex(
         _panel_header(),
         rx.cond(
             ChatState.notice != '',
-            # Панель объявляет состояние вежливо: очередь HITL и лента уже
-            # сообщают о смене статуса, а резкий перехват здесь мешал бы чтению.
-            notice(ChatState.notice, ChatState.notice_kind, live='polite'),
+            # Тон задаёт режим объявления: ошибка — сразу, статус — вежливо.
+            _panel_notice(ChatState),
         ),
         rx.cond(
             ChatState.show_share_panel,
@@ -1189,6 +1324,9 @@ def _chat_panel() -> rx.Component:
             ),
         ),
         rx.cond(ChatState.is_welcome, _welcome_area(), _transcript()),
+        # Кнопка должна стоять после ленты в DOM: CSS-сосед выбирает её по
+        # `data-unpinned` на узле транскрипта.
+        _scroll_to_bottom_button(),
         rx.cond(ChatState.has_approvals, _approvals_dock()),
         composer_card(dock=True),
         rx.text(
@@ -1208,6 +1346,8 @@ def _chat_panel() -> rx.Component:
         width='100%',
         max_width=LAYOUT.content_width,
         margin='0 auto',
+        # Кнопка «Вниз» позиционируется абсолютно относительно панели.
+        position='relative',
         custom_attrs={'data-chat-panel': 'true'},
     )
     return component
@@ -1315,7 +1455,7 @@ def support_widget() -> rx.Component:
                 ),
                 rx.cond(
                     SupportChatState.notice != '',
-                    notice(SupportChatState.notice, SupportChatState.notice_kind, live='polite'),
+                    _panel_notice(SupportChatState),
                 ),
                 rx.cond(
                     SupportChatState.is_welcome,

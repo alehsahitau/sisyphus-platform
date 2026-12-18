@@ -17,6 +17,8 @@ from src.application.events import RunStatus
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 from src.ui_reflex.i18n.dates import format_short_datetime
+from src.ui_reflex.i18n.errors import translate_error
+from src.ui_reflex.projection.status import RUN_STATUS_TONES, run_status_label
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -39,33 +41,6 @@ __all__ = [
     'run_view',
     'share_link_view',
 ]
-
-#: Человекочитаемые статусы запуска (общие для чата и workspace).
-_RUN_STATUS_KEYS: dict[str, str] = {
-    'idle': 'chat.status_idle',
-    RunStatus.ACCEPTED.value: 'chat.status_accepted',
-    RunStatus.RUNNING.value: 'chat.status_running',
-    RunStatus.AWAITING_DECISION.value: 'chat.status_awaiting_decision',
-    RunStatus.COMPLETED.value: 'chat.status_completed',
-    RunStatus.DEGRADED.value: 'chat.status_degraded',
-    RunStatus.FAILED.value: 'chat.status_failed',
-    RunStatus.CANCELLED.value: 'chat.status_cancelled',
-    RunStatus.INTERRUPTED.value: 'chat.status_interrupted',
-}
-
-
-#: Тон статуса запуска — единственный источник для бейджа и точки в чате.
-#: Расхождение копий давало `cancelled` то нейтральным, то опасным.
-RUN_STATUS_TONES: dict[str, str] = {
-    RunStatus.ACCEPTED.value: 'neutral',
-    RunStatus.RUNNING.value: 'accent',
-    RunStatus.AWAITING_DECISION.value: 'warning',
-    RunStatus.COMPLETED.value: 'success',
-    RunStatus.DEGRADED.value: 'warning',
-    RunStatus.FAILED.value: 'danger',
-    RunStatus.CANCELLED.value: 'neutral',
-    RunStatus.INTERRUPTED.value: 'danger',
-}
 
 #: Длина префикса `run_id` в строке списка; полный id остаётся в подсказке.
 _SHORT_ID_LENGTH = 8
@@ -94,13 +69,6 @@ def _short_run_id(run_id: str) -> str:
     """
     value = run_id.strip()
     return f'{value[:_SHORT_ID_LENGTH]}…' if len(value) > _SHORT_ID_LENGTH else value
-
-
-def run_status_label(status: str | RunStatus, locale: str = DEFAULT_LOCALE) -> str:
-    """Вернуть человекочитаемый статус запуска на языке интерфейса."""
-    value = status.value if isinstance(status, RunStatus) else str(status)
-    key = _RUN_STATUS_KEYS.get(value)
-    return resolve(key, locale) if key is not None else value
 
 
 def share_link_view(record: ConversationShareRecord, *, now: datetime, locale: str = DEFAULT_LOCALE) -> dict[str, str]:
@@ -160,7 +128,7 @@ def mcp_server_view(item: Any, *, locale: str = DEFAULT_LOCALE) -> dict[str, str
         'status_label': resolve(f'workspace.mcp.status_{status_key}', locale) if status_key else item.status,
         'revision': str(item.revision),
         'allow_data_egress': '1' if item.allow_data_egress else '0',
-        'last_error': item.last_error,
+        'last_error': translate_error('mcp_unavailable', locale) if item.last_error else '',
     }
 
 
@@ -322,5 +290,5 @@ def run_view(
         'is_active': '1' if run.status in ACTIVE_RUN_STATUSES else '0',
         'needs_resume': '1' if needs_resume else '0',
         'is_hitl': '1' if needs_resume or run.status is RunStatus.AWAITING_DECISION else '0',
-        'detail': run.error_message or '',
+        'detail': (translate_error(str(run.error_code or ''), locale) if (run.error_code or run.error_message) else ''),
     }

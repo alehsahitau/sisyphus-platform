@@ -16,7 +16,7 @@ from src.application.runs.lifecycle import CancelRunCommand
 from src.ui_reflex.i18n import resolve, translate_error
 
 if TYPE_CHECKING:
-    from src.bootstrap.container import AppContainer
+    from src.bootstrap import AppContainer
 
 __all__ = ['create_goal', 'decide_goal', 'load_goals', 'start_goal', 'stop_goal']
 

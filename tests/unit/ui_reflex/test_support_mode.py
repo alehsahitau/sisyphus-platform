@@ -1,7 +1,7 @@
 """Чат поддержки: отдельное состояние, закреплённый агент и плавающее окно.
 
 Поддержка не режим основного чата: у неё собственный диалог, поэтому открытие
-виджета не сбрасывает карьерный разговор, а лента и черновик не дублируются.
+виджета не сбрасывает основной разговор, а лента и черновик не дублируются.
 """
 
 from __future__ import annotations
@@ -47,10 +47,10 @@ async def test_start_support_opens_widget_with_pinned_agent(monkeypatch: pytest.
 
 
 async def test_start_support_leaves_main_chat_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Открытие поддержки не трогает карьерный разговор и черновик основного чата."""
+    """Открытие поддержки не трогает основной разговор и черновик основного чата."""
     # Arrange
     chat = _chat()
-    chat.draft = 'Что улучшить в резюме?'
+    chat.draft = 'Что улучшить в плане?'
     chat._conversation_id = 'support-conv'
     chat.active_conversation = 'support-conv'
     chat.selected_agent_id = 'assistant'
@@ -66,7 +66,7 @@ async def test_start_support_leaves_main_chat_untouched(monkeypatch: pytest.Monk
     await support.start_support()
 
     # Assert
-    assert chat.draft == 'Что улучшить в резюме?'
+    assert chat.draft == 'Что улучшить в плане?'
     assert chat._conversation_id == 'support-conv'
     assert chat.active_conversation == 'support-conv'
     assert chat.selected_agent_id == 'assistant'
@@ -173,11 +173,11 @@ async def test_support_widget_moves_focus(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_turn_modes_carries_agent_and_model() -> None:
-    """Агент уходит в `modes` всегда, модель — только когда выбрана."""
+    """Агент, reasoning и выбранная модель уходят в `modes` по своим правилам."""
     state = _support()
     state.selected_agent_id = SUPPORT_AGENT_ID
 
-    assert state._turn_modes() == {'agent': SUPPORT_AGENT_ID}
+    assert state._turn_modes() == {'agent': SUPPORT_AGENT_ID, 'reasoning': 'auto'}
 
     state.selected_model = 'ollama:qwen3'
     state.selected_reasoning = 'low'
@@ -187,6 +187,14 @@ def test_turn_modes_carries_agent_and_model() -> None:
         'model': 'ollama:qwen3',
         'reasoning': 'low',
     }
+
+
+def test_turn_modes_keeps_reasoning_without_selected_model() -> None:
+    """Выбранный reasoning уходит в `modes` даже при пустой модели."""
+    state = _support()
+    state.selected_reasoning = 'low'
+
+    assert state._turn_modes()['reasoning'] == 'low'
 
 
 def test_main_chat_has_no_support_mode() -> None:

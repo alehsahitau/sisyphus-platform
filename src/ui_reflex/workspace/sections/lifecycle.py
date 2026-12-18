@@ -34,10 +34,12 @@ def _locale(view: LifecycleStateView) -> str:
 
 _RESET_HOOKS = (
     'reset_goals_state',
+    'reset_research_state',
     'reset_notifications_state',
     'reset_memory_state',
     'reset_mcp_state',
     'reset_llm_state',
+    'reset_cli_tokens_state',
     'reset_runs_state',
     'reset_docs_state',
 )

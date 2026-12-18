@@ -16,33 +16,39 @@ from src.ui_reflex.api.auth import ApiCookieAuthMiddleware
 from src.ui_reflex.api.middleware import ApiBodyLimitMiddleware, ApiResponseMiddleware
 from src.ui_reflex.api.rate_limit import ApiRateLimitMiddleware, InMemoryApiRateLimiter
 from src.ui_reflex.api.reads import (
+    get_capabilities,
     get_conversation_messages,
     get_conversation_snapshot,
     get_conversation_state,
+    get_conversation_view,
     get_me,
     get_run,
     get_run_events,
     list_conversations,
     list_runs,
 )
+from src.ui_reflex.api.tokens_routes import token_routes
+from src.ui_reflex.api.writes import write_routes
 
 __all__ = ['READ_ROUTES', 'WRITE_ROUTES', 'api_app', 'build_api_app']
 
 
 READ_ROUTES: tuple[Route, ...] = (
+    Route('/capabilities', get_capabilities, methods=['GET']),
     Route('/me', get_me, methods=['GET']),
     Route('/conversations', list_conversations, methods=['GET']),
     Route('/conversations/{conversation_id}/state', get_conversation_state, methods=['GET']),
     Route('/conversations/{conversation_id}/snapshot', get_conversation_snapshot, methods=['GET']),
     Route('/conversations/{conversation_id}/messages', get_conversation_messages, methods=['GET']),
+    Route('/conversations/{conversation_id}/view', get_conversation_view, methods=['GET']),
     Route('/runs', list_runs, methods=['GET']),
     Route('/runs/{run_id}', get_run, methods=['GET']),
     Route('/runs/{run_id}/events', get_run_events, methods=['GET']),
 )
 
-#: Точка расширения W4: write-маршруты добавляются сюда, роутер read-слоя не
-#: переписывается. В этапе 2 список пуст.
-WRITE_ROUTES: tuple[Route, ...] = ()
+#: Точка расширения write-слоя: здесь маршруты, которые пишут состояние.
+#: CLI-токены и диалоговые маршруты (`writes`) живут в одном приложении.
+WRITE_ROUTES: tuple[Route, ...] = (*token_routes, *write_routes)
 
 
 def build_api_app(settings: ApiSettings | None = None) -> Starlette:

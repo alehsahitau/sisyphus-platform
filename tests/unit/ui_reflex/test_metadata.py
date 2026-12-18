@@ -119,7 +119,7 @@ def test_page_meta_skips_canonical_without_base_url() -> None:
 def test_page_meta_skips_canonical_for_dynamic_route() -> None:
     """Без раздела canonical не ставится: адрес документа не подменяется списком."""
     ui = UiConfig(brand=BrandSection(public_base_url='https://example.com'))
-    meta = _props(page_meta(ui, title='Резюме — Sisyphus', description='Вариант.', section=None, robots=False))
+    meta = _props(page_meta(ui, title='Обзор — Sisyphus', description='Вариант.', section=None, robots=False))
 
     assert _with(meta, rel='canonical') == []
 

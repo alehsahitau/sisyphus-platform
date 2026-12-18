@@ -24,6 +24,7 @@ from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.chat.support_state import SupportChatState
 from src.ui_reflex.i18n import resolve, translate_error
 from src.ui_reflex.i18n.state import I18nState
+from src.ui_reflex.workspace.cli_tokens_state import CliTokensState
 from src.ui_reflex.workspace.docs_state import DocsState
 from src.ui_reflex.workspace.goals_state import GoalsState
 from src.ui_reflex.workspace.llm_state import LlmSettingsState
@@ -36,6 +37,7 @@ from src.ui_reflex.workspace.navigation import (
     section_from_path,
 )
 from src.ui_reflex.workspace.notifications_state import NotificationsState
+from src.ui_reflex.workspace.research_state import ResearchTasksState
 from src.ui_reflex.workspace.runs_state import RunsState
 from src.ui_reflex.workspace.sections import (
     approvals as approvals_section,
@@ -55,6 +57,7 @@ _NOTICE_SUBSTATES: dict[str, type[rx.State]] = {
     'memory': MemoryState,
     'mcp': McpState,
     'settings': LlmSettingsState,
+    'research': ResearchTasksState,
 }
 
 _StateT = TypeVar('_StateT', bound=rx.State)
@@ -146,10 +149,12 @@ class WorkspaceState(rx.State):
         if user_id is None:
             self._reset_after_auth()
             await self._reset_goals_state()
+            await self._reset_research_state()
             await self._reset_notifications_state()
             await self._reset_memory_state()
             await self._reset_mcp_state()
             await self._reset_llm_state()
+            await self._reset_cli_tokens_state()
             await self._reset_runs_state()
             await self._reset_docs_state()
             return
@@ -286,6 +291,7 @@ class WorkspaceState(rx.State):
         i18n.apply_locale(candidate)
         for state_cls in (
             GoalsState,
+            ResearchTasksState,
             NotificationsState,
             MemoryState,
             McpState,
@@ -568,16 +574,22 @@ class WorkspaceState(rx.State):
         """Очистить read-модели при смене пользователя."""
         self._reset_after_auth()
         await self._reset_goals_state()
+        await self._reset_research_state()
         await self._reset_notifications_state()
         await self._reset_memory_state()
         await self._reset_mcp_state()
         await self._reset_llm_state()
+        await self._reset_cli_tokens_state()
         await self._reset_runs_state()
         await self._reset_docs_state()
 
     async def reset_goals_state(self) -> None:
         """Публичный сброс `GoalsState` для lifecycle удаления аккаунта."""
         await self._reset_goals_state()
+
+    async def reset_research_state(self) -> None:
+        """Публичный сброс `ResearchTasksState` для lifecycle удаления аккаунта."""
+        await self._reset_research_state()
 
     async def reset_notifications_state(self) -> None:
         """Публичный сброс `NotificationsState` для lifecycle удаления аккаунта."""
@@ -590,6 +602,12 @@ class WorkspaceState(rx.State):
         except Exception:  # noqa: BLE001 - вне event-контекста дерева нет
             return
         goals.reset_content()
+
+    async def _reset_research_state(self) -> None:
+        """Сбросить соседний `ResearchTasksState` при утрате/смене principal."""
+        research = await self._research_state()
+        if research is not None:
+            research.reset_content()
 
     async def _reset_notifications_state(self) -> None:
         """Сбросить соседний `NotificationsState` при утрате/смене principal."""
@@ -628,6 +646,16 @@ class WorkspaceState(rx.State):
             runs = await self._runs_state()
             if runs is not None:
                 runs._clear_run_activity()
+        elif previous == 'settings':
+            # У настроек два локальных сообщения — модели и CLI-токены. Уход из
+            # раздела гасит и одноразовый показ токена: credential не должен
+            # оставаться в состоянии вкладки.
+            llm = await self._llm_state()
+            if llm is not None:
+                llm.clear_notice()
+            tokens = await self._cli_tokens_state()
+            if tokens is not None:
+                tokens.clear_notice()
         elif (substate := _NOTICE_SUBSTATES.get(previous)) is not None:
             neighbour: Any = await self._neighbour_state(substate)
             if neighbour is not None:
@@ -679,13 +707,18 @@ class WorkspaceState(rx.State):
             ),
             # Шторка истории живёт в `ChatState.conversations`, «История» — отдельный
             # экран; второй запрос списка на `/chat` был дублем.
-            'settings': (self._load_llm_providers,),
+            'settings': (self._load_llm_providers, self._load_cli_tokens),
         }
         for loader in loaders.get(self.section, ()):
             await loader(container, user_id=user_id)
         if self.section == 'goals':
             goals = await self.get_state(GoalsState)
             await goals.load_section_data(container, user_id=user_id)
+        if self.section == 'research':
+            research = await self._research_state()
+            if research is not None:
+                research.locale = self.locale
+                await research.load_section_data(container, user_id=user_id)
 
     def _route_proposal_id(self) -> str:
         """Предложение из текущего URL; пусто — экран показывает всю очередь."""
@@ -726,6 +759,14 @@ class WorkspaceState(rx.State):
         llm.locale = self.locale
         await llm.load_section_data(container, user_id=user_id, keep_notice=keep_notice)
 
+    async def _load_cli_tokens(self, container: AppContainer, *, user_id: str, keep_notice: bool = False) -> None:
+        """Прочитать токены CLI в `CliTokensState`: сырое значение здесь не выдаётся."""
+        tokens = await self._cli_tokens_state()
+        if tokens is None:
+            return
+        tokens.locale = self.locale
+        await tokens.load_section_data(container, user_id=user_id, keep_notice=keep_notice)
+
     async def _docs_state(self) -> DocsState | None:
         """Соседний `DocsState`; вне event-контекста дерева нет."""
         return await self._neighbour_state(DocsState)
@@ -741,6 +782,10 @@ class WorkspaceState(rx.State):
         docs = await self._docs_state()
         if docs is not None:
             docs.reset_content()
+
+    async def _research_state(self) -> ResearchTasksState | None:
+        """Соседний `ResearchTasksState`; вне event-контекста дерева нет."""
+        return await self._neighbour_state(ResearchTasksState)
 
     async def _runs_state(self) -> RunsState | None:
         """Соседний `RunsState`; вне event-контекста дерева нет."""
@@ -766,6 +811,10 @@ class WorkspaceState(rx.State):
         """Соседний `LlmSettingsState`; вне event-контекста дерева нет."""
         return await self._neighbour_state(LlmSettingsState)
 
+    async def _cli_tokens_state(self) -> CliTokensState | None:
+        """Соседний `CliTokensState`; вне event-контекста дерева нет."""
+        return await self._neighbour_state(CliTokensState)
+
     async def reset_mcp_state(self) -> None:
         """Публичный сброс `McpState` для lifecycle удаления аккаунта."""
         mcp = await self._mcp_state()
@@ -777,6 +826,18 @@ class WorkspaceState(rx.State):
         llm = await self._llm_state()
         if llm is not None:
             llm.reset_content()
+
+    async def reset_cli_tokens_state(self) -> None:
+        """Публичный сброс `CliTokensState` для lifecycle удаления аккаунта."""
+        tokens = await self._cli_tokens_state()
+        if tokens is not None:
+            tokens.reset_content()
+
+    async def _reset_cli_tokens_state(self) -> None:
+        """Сбросить соседний `CliTokensState` при утрате/смене principal."""
+        tokens = await self._cli_tokens_state()
+        if tokens is not None:
+            tokens.reset_content()
 
     async def _reset_mcp_state(self) -> None:
         """Сбросить соседний `McpState` при утрате/смене principal."""

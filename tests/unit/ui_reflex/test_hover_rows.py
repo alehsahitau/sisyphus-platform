@@ -15,7 +15,7 @@ from src.ui_reflex.workspace.components.memory import _memory_card
 
 _CONVERSATION = {
     'conversation_id': 'conv-1',
-    'title': 'Разбор резюме',
+    'title': 'Разбор задачи',
     'updated_at': '15.11 11:30',
     'updated_at_iso': '2026-11-15T11:30:00+00:00',
 }

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from src.application.identity.auth import reset_session_checks
 from src.application.shared.dto import AuthenticatedSessionDTO
 from src.domain.value_objects import OnboardingStatus
 from src.infrastructure.config.api import ApiRateLimitSection, ApiSettings
@@ -28,6 +29,12 @@ TOKEN = 'sid-token-' + 'x' * 32
 def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     """Разрешить тестовый origin в CSRF-проверке."""
     monkeypatch.setattr('src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS', ('https://app.example',))
+
+
+@pytest.fixture(autouse=True)
+def _reset_session_cache() -> None:
+    """Кэш подтверждения сессии модульный: изолируем тесты API друг от друга."""
+    reset_session_checks()
 
 
 @pytest.fixture
@@ -49,7 +56,7 @@ def auth_headers() -> dict[str, str]:
     return {
         'origin': 'https://app.example',
         'x-sisyphus-csrf': '1',
-        'cookie': f'sisyphus_sid={TOKEN}',
+        'cookie': f'__Host-sisyphus_sid={TOKEN}',
     }
 
 
@@ -60,6 +67,7 @@ def make_client(monkeypatch: pytest.MonkeyPatch) -> Callable[..., AsyncClient]:
     def _make(container: Any, *, settings: ApiSettings | None = None) -> AsyncClient:
         monkeypatch.setattr('src.ui_reflex.api.auth.get_app_container', lambda: container)
         monkeypatch.setattr('src.ui_reflex.api.reads.get_app_container', lambda: container)
+        monkeypatch.setattr('src.ui_reflex.api.writes.common.get_app_container', lambda: container)
         app = build_api_app(settings or ApiSettings.load(rate_limit=ApiRateLimitSection(enabled=False)))
         return AsyncClient(transport=ASGITransport(app=app), base_url='https://app.example')
 

@@ -160,7 +160,7 @@ def _container() -> Any:
         list_pending_proposals_query=_Query([_proposal('p1'), _proposal('p2')]),
         list_runs_query=_Query([_run('run-active', RunStatus.RUNNING), _run('run-done', RunStatus.COMPLETED)]),
         list_conversations_query=_Query(
-            [_conversation('conv-1', 'Разбор резюме'), _conversation('conv-2', 'План развития')]
+            [_conversation('conv-1', 'Разбор задачи'), _conversation('conv-2', 'План развития')]
         ),
         memory_service=_MemoryService(
             [
@@ -245,7 +245,7 @@ async def test_conversation_projection_folds_title_for_client_search() -> None:
     runs = RunsState(_reflex_internal_init=True, init_substates=False)
     runs.locale = 'ru'
     container: Any = SimpleNamespace(
-        list_conversations_query=_Query([_conversation('conv-1', '  Разбор РЕЗЮМЕ '), _conversation('conv-2', '')])
+        list_conversations_query=_Query([_conversation('conv-1', '  Разбор ЗАДАЧИ '), _conversation('conv-2', '')])
     )
 
     # Act
@@ -253,7 +253,7 @@ async def test_conversation_projection_folds_title_for_client_search() -> None:
 
     # Assert
     rows = runs.conversations
-    assert rows[0]['title_folded'] == 'разбор резюме'
+    assert rows[0]['title_folded'] == 'разбор задачи'
     assert rows[1]['title_folded'] == rows[1]['title'].casefold()
     assert rows[1]['title']
 

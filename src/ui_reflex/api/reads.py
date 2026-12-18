@@ -8,9 +8,10 @@ unexpected-сбой логируется ERROR и не раскрывает де
 from __future__ import annotations
 
 import functools
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from src.application.errors import ApplicationError, InvalidCommandError
 from src.bootstrap import get_app_container
@@ -26,20 +27,22 @@ from src.ui_reflex.api.dto import (
     serialize_run,
     serialize_state,
 )
-from src.ui_reflex.api.errors import application_error_response
+from src.ui_reflex.api.errors import application_error_response, request_locale
 from src.ui_reflex.api.limits import DEFAULT_CONVERSATION_PAGE, DEFAULT_EVENT_PAGE, DEFAULT_RUN_PAGE
+from src.ui_reflex.api.view import build_view, capabilities_payload, etag_value, view_locale
 from src.ui_reflex.auth.http import error_response
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from starlette.requests import Request
-    from starlette.responses import Response
 
 __all__ = [
+    'get_capabilities',
     'get_conversation_messages',
     'get_conversation_snapshot',
     'get_conversation_state',
+    'get_conversation_view',
     'get_me',
     'get_run',
     'get_run_events',
@@ -92,7 +95,7 @@ def _read(handler: Callable[[Request], Awaitable[Response]]) -> Callable[[Reques
                     'api: запрос отклонён',
                     extra={'code': exc.code, 'http_status': exc.http_status, **_log_context(request)},
                 )
-            return application_error_response(exc)
+            return application_error_response(exc, locale=request_locale(request))
         except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
             _log.error(
                 'api: непредвиденный сбой',
@@ -136,6 +139,42 @@ def _optional_int_param(request: Request, name: str) -> int | None:
 async def get_me(request: Request) -> Response:
     """`GET /me`: поля проверенного principal."""
     return JSONResponse(serialize_me(principal(request)))
+
+
+@_read
+async def get_capabilities(request: Request) -> Response:
+    """`GET /capabilities`: версии, лимиты и фичи машинного контракта."""
+    principal(request)
+    return JSONResponse(capabilities_payload())
+
+
+@_read
+async def get_conversation_view(request: Request) -> Response:
+    """`GET /conversations/{id}/view`: готовое к отображению состояние разговора.
+
+    `ETag` равен `view_cursor` в кавычках; совпавший `If-None-Match` даёт `304`
+    без тела, поэтому поллинг без изменений не собирает ленту заново.
+    """
+    conversation_id = request.path_params.get('conversation_id', '')
+    actor = principal(request)
+    locale = view_locale(request.query_params.get('locale'), actor.locale)
+    message_limit = _int_param(request, 'message_limit', DEFAULT_CONVERSATION_PAGE)
+    container = get_app_container()
+    result = await build_view(
+        conversation_id=conversation_id,
+        actor_user_id=actor.user_id,
+        locale=locale,
+        message_limit=message_limit,
+        if_none_match=request.headers.get('if-none-match', ''),
+        state_query=container.get_conversation_state_query,
+        snapshot_query=container.get_conversation_snapshot_query,
+        run_query=container.get_conversation_run_query,
+        run_snapshot_query=container.get_run_snapshot_query,
+    )
+    headers = {'ETag': etag_value(result.cursor)}
+    if result.status == HTTPStatus.NOT_MODIFIED or result.body is None:
+        return Response(status_code=HTTPStatus.NOT_MODIFIED, headers=headers)
+    return JSONResponse(result.body, headers=headers)
 
 
 @_read

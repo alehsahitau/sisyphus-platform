@@ -25,15 +25,25 @@ _SAVE_FAILED_KEY = 'chat.feedback.save_failed'
 
 
 class FeedbackView(Protocol):
-    """Поля состояния, которые меняет оценка ответа."""
+    """Поля состояния, которые меняет оценка ответа.
+
+    Тон пишется вместе с текстом: иначе отказ сохранения наследует заливку
+    прошлой плашки (например, зелёную «успех») и выглядит подтверждением.
+    """
 
     _messages: list[dict[str, str]]
     notice: str
+    notice_kind: str
+
+
+def _is_assistant_for_run(item: dict[str, str], run_id: str) -> bool:
+    """Оценка относится только к ответу ассистента, а не к вопросу того же запуска."""
+    return item.get('role') == 'assistant' and item.get('run_id') == run_id
 
 
 def current_rating(messages: list[dict[str, str]], run_id: str) -> str:
     """Текущая оценка ответа запуска; `0` — оценки нет."""
-    return next((item.get('rating', '0') for item in messages if item.get('run_id') == run_id), '0')
+    return next((item.get('rating', '0') for item in messages if _is_assistant_for_run(item, run_id)), '0')
 
 
 def rating_target(messages: list[dict[str, str]], *, run_id: str, rating: str) -> int | None:
@@ -49,7 +59,7 @@ def rating_target(messages: list[dict[str, str]], *, run_id: str, rating: str) -
 
 def with_rating(messages: list[dict[str, str]], *, run_id: str, effective: int) -> list[dict[str, str]]:
     """Проекция сообщений с оценкой, которую подтвердил сервер."""
-    return [{**item, 'rating': str(effective)} if item.get('run_id') == run_id else item for item in messages]
+    return [{**item, 'rating': str(effective)} if _is_assistant_for_run(item, run_id) else item for item in messages]
 
 
 async def rate_message(
@@ -79,10 +89,12 @@ async def rate_message(
         )
     except ApplicationError as exc:
         view.notice = translate_error(exc.code, locale, message=exc.message)
+        view.notice_kind = 'error'
         return
     except Exception as exc:  # noqa: BLE001 - граница адаптера
         _log.warning('reflex: оценка не сохранена', extra={'error_type': type(exc).__name__})
         view.notice = resolve(_SAVE_FAILED_KEY, locale)
+        view.notice_kind = 'error'
         return
     view._messages = with_rating(view._messages, run_id=run_id, effective=effective)
 

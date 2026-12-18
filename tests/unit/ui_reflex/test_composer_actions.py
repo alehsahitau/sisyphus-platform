@@ -103,7 +103,7 @@ def test_composer_controls_share_one_row_below_the_field() -> None:
     footer = footer[: footer.index('def _outbox(')]
     order = [
         footer.index("composer_action('attach')"),
-        footer.index('_context_chip(compact=compact)'),
+        footer.index('_context_chip(compact=compact, state=state)'),
         footer.index('_mode_menu(show_label=not compact, state=state)'),
         footer.index("composer_action('mic')"),
         footer.index('_submit_slot(state=state)'),

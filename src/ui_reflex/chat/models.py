@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Protocol
 
+from src.application.identity.selection import ALLOWED_REASONING_EFFORTS
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 
@@ -33,9 +34,8 @@ __all__ = [
 _log = get_logger(__name__)
 
 #: Допустимые уровни reasoning; остальное значение сводится к `auto`.
-#: Набор совпадает с серверным `ALLOWED_REASONING_EFFORTS`: UI не предлагает
-#: значение, которое запуск отклонит.
-REASONING_LEVELS: frozenset[str] = frozenset({'auto', 'low', 'high'})
+#: Алиас серверного набора: UI не предлагает значение, которое запуск отклонит.
+REASONING_LEVELS: frozenset[str] = ALLOWED_REASONING_EFFORTS
 
 #: Порядок вариантов в селекторе: от дешёвого к глубокому.
 REASONING_ORDER: tuple[str, ...] = ('auto', 'low', 'high')
@@ -69,6 +69,7 @@ async def load_model_options(
     Сбой каталога не ломает чат: селектор пуст, причина видна в `model_notice`.
     """
     options: list[dict[str, str]] = []
+    loaded = True
     service = getattr(container, 'user_llm_service', None)
     if service is not None:
         try:
@@ -76,6 +77,7 @@ async def load_model_options(
         except Exception as exc:  # noqa: BLE001 - селектор не должен ломать чат
             _log.warning('reflex: модели провайдеров не прочитаны', extra={'error_type': type(exc).__name__})
             catalog = []
+            loaded = False
         # `true`/пусто вместо bool: состояние Reflex хранит JSON-примитивы, а
         # флаг читается в селекторе как строка.
         options = [
@@ -83,7 +85,10 @@ async def load_model_options(
         ]
     view.model_options = options
     if not options:
+        notice_key = _NO_MODELS_NOTICE_KEY if loaded else 'chat.models.load_failed'
+        view.model_notice = resolve(notice_key, locale)
         return
+    view.model_notice = ''
     # Основная модель пользователя — из профиля; явный выбор в чате сильнее её.
     preferred = next((item['id'] for item in options if item.get('preferred') == 'true'), '')
     if not view.model_manual and preferred:
@@ -94,7 +99,6 @@ async def load_model_options(
     if not any(item['id'] == view.selected_model for item in options):
         # Выбранная модель исчезла из каталога — та же замена.
         view.selected_model = preferred or options[0]['id']
-    view.model_notice = '' if options else resolve(_NO_MODELS_NOTICE_KEY, locale)
 
 
 def model_labels(options: list[dict[str, str]]) -> list[str]:

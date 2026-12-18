@@ -7,7 +7,7 @@ Radix держит открытие диалога на клиенте: обра
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import reflex as rx
 
@@ -27,8 +27,8 @@ def confirm_dialog(
     description: Any,
     on_confirm: Any,
     confirm_label: Any = _DEFAULT_CONFIRM_LABEL,
-    confirm_attrs: dict[str, str] | None = None,
-    confirm_color_scheme: str = 'red',
+    confirm_attrs: dict[str, Any] | None = None,
+    confirm_color_scheme: Literal['red', 'gray'] = 'red',
 ) -> rx.Component:
     """Обернуть кнопку-триггер диалогом подтверждения.
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
 
+from src.application.approvals.dto import approval_status_text
 from src.application.approvals.resume_run import ResumeCommand
 from src.application.events import RunStatus
 from src.infrastructure.logging import get_logger
@@ -106,7 +107,12 @@ async def decide(
         await after()
         return None
 
-    view.notice = result.status_message
+    view.notice = approval_status_text(
+        str(getattr(result, 'status_message', '') or ''),
+        getattr(result, 'status_params', None),
+        pending=not result.resume_decisions,
+        locale=_locale(view),
+    )
     await after()
     view.section = 'chat'
     conversation_id = result.proposal.conversation_id

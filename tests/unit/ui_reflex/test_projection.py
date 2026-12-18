@@ -7,9 +7,10 @@ from datetime import UTC, datetime
 
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
-from src.application.approvals.dto import Proposal
+from src.application.approvals.dto import Proposal, approval_status_text
 from src.application.events import EventKind, RunStatus
 from src.infrastructure.logging import clear_log_context
+from src.ui_reflex.i18n import CATALOGS
 from src.ui_reflex.projection import (
     ChatView,
     approval_view,
@@ -72,6 +73,27 @@ def test_deltas_accumulate_and_final_replaces_draft() -> None:
     assert view.cursor == 2
 
 
+def test_reasoning_delta_accumulates_and_collapses_on_answer() -> None:
+    """Рассуждения копятся в ходе, видны до ответа и сворачиваются первым токеном."""
+    view = ChatView()
+    view.start_turn('вопрос', run_id='run-1')
+
+    view.apply(seq=0, kind=EventKind.REASONING_DELTA, payload={'text': 'думаю'})
+    view.apply(seq=1, kind=EventKind.REASONING_DELTA, payload={'text': ' дальше'})
+
+    assistant = next(message for message in view.messages if message['role'] == 'assistant')
+    thinking = next(item for item in view.timeline if item.get('role') == 'assistant')
+    assert assistant['reasoning'] == 'думаю дальше'
+    assert thinking['reasoning'] == 'думаю дальше'
+    assert thinking['reasoning_collapsed'] == '0'
+
+    view.apply(seq=2, kind=EventKind.MESSAGE_DELTA, payload={'text': 'Ответ'})
+
+    answered = next(item for item in view.timeline if item.get('role') == 'assistant')
+    assert answered['reasoning'] == 'думаю дальше'
+    assert answered['reasoning_collapsed'] == '1'
+
+
 def test_cursor_is_monotonic() -> None:
     """Повторное/старое событие не откатывает курсор."""
     view = ChatView()
@@ -80,6 +102,101 @@ def test_cursor_is_monotonic() -> None:
     view.apply(seq=3, kind=EventKind.RUN_STATUS, payload={'status': 'running'})
 
     assert view.cursor == 5
+
+
+def test_approval_resolved_renders_receipt_and_clears_cards() -> None:
+    """`approval.resolved` снимает решённые карточки и даёт строку-квитанцию в ленте."""
+    # Arrange
+    view = ChatView(locale='ru')
+    cards = {'prop-1': approval_view(_proposal())}
+    view.apply(seq=0, kind=EventKind.APPROVAL_REQUESTED, payload={'proposal_ids': ['prop-1']}, proposals=cards)
+
+    # Act
+    view.apply(
+        seq=1,
+        kind=EventKind.APPROVAL_RESOLVED,
+        payload={
+            'proposal_ids': ['prop-1'],
+            'decisions': {'prop-1': 'approve'},
+            'agent_id': 'assistant',
+        },
+    )
+
+    # Assert
+    assert view.approvals == []
+    receipts = [item for item in view.timeline if item['kind'] == 'receipt']
+    assert len(receipts) == 1
+    assert receipts[0]['tone'] == 'approved'
+    assert 'Подтверждено: 1' in receipts[0]['label']
+
+
+def test_approval_resolved_receipt_is_localized_in_english() -> None:
+    """Английская локаль показывает английскую квитанцию и смешанный batch."""
+    view = ChatView(locale='en')
+    view.run_id = 'run-1'
+
+    view.apply(
+        seq=0,
+        kind=EventKind.APPROVAL_RESOLVED,
+        payload={
+            'proposal_ids': ['prop-1', 'prop-2'],
+            'decisions': {'prop-1': 'approve', 'prop-2': 'reject'},
+            'agent_id': 'assistant',
+        },
+    )
+
+    receipt = next(item for item in view.timeline if item['kind'] == 'receipt')
+    assert 'Approved: 1' in receipt['label']
+    assert 'Rejected: 1' in receipt['label']
+    assert 'Подтверждено' not in receipt['label']
+
+
+def test_approval_resolved_receipt_is_deduplicated() -> None:
+    """Повтор квитанции того же batch'а (checkpoint resume) не дублирует строку."""
+    view = ChatView()
+    view.run_id = 'run-1'
+    payload = {
+        'proposal_ids': ['prop-1'],
+        'decisions': {'prop-1': 'reject'},
+        'agent_id': 'assistant',
+    }
+
+    view.apply(seq=0, kind=EventKind.APPROVAL_RESOLVED, payload=payload)
+    view.apply(seq=1, kind=EventKind.APPROVAL_RESOLVED, payload=payload)
+
+    assert len([item for item in view.timeline if item['kind'] == 'receipt']) == 1
+
+
+def test_approval_receipts_from_events_restore_journal_rows() -> None:
+    """Гидратация после reload восстанавливает семантические квитанции из журнала."""
+    from src.application.runs.dto import RunEventRecord  # noqa: PLC0415 - ленивый импорт DTO журнала
+    from src.ui_reflex.projection.chat import approval_receipts_from_events  # noqa: PLC0415 - публичная функция
+
+    events = [
+        RunEventRecord(
+            run_id='run-1',
+            seq=4,
+            event_id='e4',
+            kind=EventKind.APPROVAL_RESOLVED,
+            payload={
+                'proposal_ids': ['prop-1'],
+                'decisions': {'prop-1': 'approve'},
+                'agent_id': 'assistant',
+            },
+        )
+    ]
+
+    receipts = approval_receipts_from_events(events, run_id='run-1', locale='en')
+
+    assert receipts == [
+        {
+            'receipt_id': 'run-1:prop-1',
+            'run_id': 'run-1',
+            'agent_id': 'assistant',
+            'approved': '1',
+            'rejected': '0',
+        }
+    ]
 
 
 def test_approval_cards_are_deduplicated_and_removed() -> None:
@@ -115,7 +232,8 @@ def test_terminal_states_map_to_stop_and_notice() -> None:
         payload={'status': RunStatus.FAILED.value, 'error': {'code': 'x', 'message': 'Сбой провайдера'}},
     )
     assert view.status == RunStatus.FAILED.value
-    assert view.notice == 'Сбой провайдера'
+    assert view.notice == CATALOGS['ru']['errors.internal']
+    assert 'Сбой провайдера' not in view.notice
     assert view.is_stopped is True
 
     view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.CANCELLED.value})
@@ -125,6 +243,60 @@ def test_terminal_states_map_to_stop_and_notice() -> None:
     view.apply(seq=2, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
     assert view.is_stopped is True
     assert 'подтвержден' in view.notice.lower()
+
+
+def test_terminal_error_localizes_code_reason_and_hides_server_message() -> None:
+    """Ошибка терминала: локализованный код + подсказка по причине, без сырого текста."""
+    provider = ChatView(locale='ru')
+    provider.apply(
+        seq=0,
+        kind=EventKind.RUN_TERMINAL,
+        payload={
+            'status': RunStatus.FAILED.value,
+            'error': {
+                'code': 'provider_unavailable',
+                'message': 'Провайдер недоступен',
+                'details': {'reason': 'invalid_key'},
+            },
+        },
+    )
+    assert provider.notice == (
+        f'{CATALOGS["ru"]["errors.provider_unavailable"]} '
+        f'{CATALOGS["ru"]["error_reasons.provider_unavailable_invalid_key"]}'
+    )
+    assert 'Провайдер недоступен' not in provider.notice
+
+    expired = ChatView(locale='en')
+    expired.apply(
+        seq=0,
+        kind=EventKind.RUN_TERMINAL,
+        payload={'status': RunStatus.FAILED.value, 'error': {'code': 'approval_expired', 'message': 'Истекло'}},
+    )
+    assert expired.notice == (
+        f'{CATALOGS["en"]["errors.approval_expired"]} {CATALOGS["en"]["error_hints.approval_expired"]}'
+    )
+
+    cancelled = ChatView(locale='en')
+    cancelled.apply(
+        seq=0,
+        kind=EventKind.RUN_TERMINAL,
+        payload={'status': RunStatus.FAILED.value, 'error': {'code': 'cancelled', 'message': 'Отменён'}},
+    )
+    assert cancelled.notice == CATALOGS['en']['errors.cancelled']
+
+
+def test_terminal_error_without_code_falls_back_to_generic() -> None:
+    """Ошибка без машинного кода не показывает произвольный серверный текст."""
+    view = ChatView(locale='en')
+
+    view.apply(
+        seq=0,
+        kind=EventKind.RUN_TERMINAL,
+        payload={'status': RunStatus.FAILED.value, 'error': {'message': 'Серверный текст'}},
+    )
+
+    assert view.notice == CATALOGS['en']['errors.internal']
+    assert 'Серверный текст' not in view.notice
 
 
 def test_terminal_final_text_is_rendered() -> None:
@@ -144,6 +316,31 @@ def test_terminal_final_text_is_rendered() -> None:
         'run_id': '',
         'rating': '0',
     }
+
+
+def test_approval_status_text_localizes_receipt_and_pending_tail() -> None:
+    """Квитанция решения локализуется на UI: русский, английский и хвост ожидания."""
+    assert (
+        approval_status_text(
+            'chat.approval.receipt_tool_applied',
+            locale='ru',
+        )
+        == 'Вызов внешнего инструмента подтверждён.'
+    )
+    assert (
+        approval_status_text(
+            'chat.approval.receipt_tool_applied',
+            locale='en',
+        )
+        == 'External tool call approved.'
+    )
+    english = approval_status_text(
+        'chat.approval.receipt_tool_rejected',
+        pending=True,
+        locale='en',
+    )
+    assert 'отклонён' not in english
+    assert english.endswith('Wait for decisions on the remaining cards.')
 
 
 def test_approval_view_contains_server_side_values() -> None:
@@ -315,6 +512,7 @@ def test_run_view_marks_active_and_terminal_runs() -> None:
             status=RunStatus.FAILED,
             created_at=created,
             finished_at=created,
+            error_code='provider_unavailable',
             error_message='Сбой провайдера',
         )
     )
@@ -325,8 +523,24 @@ def test_run_view_marks_active_and_terminal_runs() -> None:
     assert failed['is_active'] == '0'
     assert failed['status_label'] == 'ошибка'
     assert failed['needs_resume'] == '0'
-    assert failed['detail'] == 'Сбой провайдера'
+    assert failed['detail'] == CATALOGS['ru']['errors.provider_unavailable']
+    assert 'Сбой провайдера' not in failed['detail']
     assert failed['finished_at'] == '28.10 12:00'
+    legacy = run_view(
+        RunRecord(
+            run_id='run-legacy',
+            conversation_id='conv-4',
+            thread_id='conv-4',
+            user_id=_USER,
+            agent_id='agent',
+            status=RunStatus.FAILED,
+            created_at=created,
+            error_message='Старый серверный текст',
+        ),
+        locale='en',
+    )
+    assert legacy['detail'] == CATALOGS['en']['errors.internal']
+    assert 'Старый серверный текст' not in legacy['detail']
     assert (
         run_view(
             RunRecord(
@@ -359,7 +573,7 @@ def test_run_view_shortens_run_id_and_marks_pending_decision() -> None:
         created_at=created,
     )
 
-    row = run_view(record, conversation_title='Разбор резюме')
+    row = run_view(record, conversation_title='Разбор задачи')
 
     assert row['run_id'] == 'e08f5c96a2f04dc39623e615e2bfab96'
     assert row['run_id_short'] == 'e08f5c96…'
@@ -469,7 +683,7 @@ def test_pruned_deltas_do_not_look_like_a_lost_event() -> None:
 
 
 def test_support_issue_card_keeps_server_title_body_and_repo() -> None:
-    """Карточка обращения не превращается в CV diff и показывает реальный issue."""
+    """Карточка обращения не превращается в diff документа и показывает реальный issue."""
     proposal = replace(
         _proposal(),
         section='support_issue',

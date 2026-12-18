@@ -14,7 +14,8 @@ from src.application.mcp.dto import (
     UserMCPServersQuery,
 )
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, KEYS, resolve
+from src.ui_reflex.i18n.errors import error_key, translate_error
 from src.ui_reflex.projection import mcp_server_view, mcp_tool_view
 from src.ui_reflex.workspace.sections.notices import settle_load_notice
 
@@ -108,8 +109,10 @@ async def load_mcp(
 
 def _mcp_error(exc: Exception, locale: str = DEFAULT_LOCALE) -> str:
     """Безопасное сообщение об ошибке MCP для UI (без URL и токена)."""
-    message = str(getattr(exc, 'message', '') or '').strip()
-    return message or resolve('workspace.mcp.notice_action_failed', locale)
+    code = str(getattr(exc, 'code', '') or '')
+    if code and error_key(code) in KEYS:
+        return translate_error(code, locale)
+    return resolve('workspace.mcp.notice_action_failed', locale)
 
 
 async def _apply(

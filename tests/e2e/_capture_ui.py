@@ -133,12 +133,16 @@ def _capture_chat_states(page: Page) -> str:
     expect(page.locator('[data-status-badge]')).to_contain_text('выполняется')
     _shot(page, 'chat_running')
     e2e._cancel_run(page).click()
-    expect(page.get_by_text('Запуск отменён пользователем.', exact=True)).to_be_visible(timeout=30_000)
+    expect(page.get_by_text('Запуск отменён.', exact=True)).to_be_visible(timeout=30_000)
     expect(page.locator('[data-status-badge]')).to_contain_text('отменён')
     _shot(page, 'chat_cancelled')
 
     e2e._send_message(page, f'fail: снимок ошибки {int(time.time())}')
-    expect(page.get_by_text('E2E: провайдер недоступен.', exact=True)).to_be_visible(timeout=30_000)
+    expect(
+        page.get_by_text(
+            'Провайдер модели недоступен. Проверьте ключ и модель в настройках или выберите другую модель.', exact=True
+        )
+    ).to_be_visible(timeout=30_000)
     expect(page.locator('[data-status-badge]')).to_contain_text('ошибка')
     _shot(page, 'chat_error')
 
@@ -192,7 +196,7 @@ def _capture_history_states(page: Page) -> None:
     page.goto(f'{e2e._BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
     expect(page.get_by_text('работа ещё идёт', exact=False).first).to_be_visible(timeout=30_000)
     e2e._cancel_run(page).click()
-    expect(page.get_by_text('Запуск отменён пользователем.', exact=True)).to_be_visible(timeout=30_000)
+    expect(page.get_by_text('Запуск отменён.', exact=True)).to_be_visible(timeout=30_000)
     page.set_viewport_size({'width': 1440, 'height': 900})
 
 

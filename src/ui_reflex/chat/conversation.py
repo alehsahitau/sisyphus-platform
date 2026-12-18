@@ -17,11 +17,12 @@ from uuid import uuid4
 
 import reflex as rx
 
+from src.application.approvals.dto import approval_status_text
 from src.application.errors import ApplicationError
-from src.application.events import RunStatus
+from src.application.events import RunStatus, is_terminal_run_status
 from src.application.identity.user_locale import DEFAULT_LOCALE, normalize_locale
 from src.application.runs.lifecycle import CancelRunCommand
-from src.application.runs.queue import EnqueueRunMessageCommand, RequestSteerCommand
+from src.application.runs.queue import _QUEUEABLE_STATUSES, EnqueueRunMessageCommand, RequestSteerCommand
 from src.application.shared.dto import SubmitTurnCommand
 from src.bootstrap import get_app_container
 from src.infrastructure.config.reflex import ReflexSettings
@@ -33,36 +34,43 @@ from src.ui_reflex.chat import (
     follow as chat_follow,
     hitl as chat_hitl,
     models as chat_models,
+    watch as chat_watch,
+    watch_state as chat_watch_state,
 )
-from src.ui_reflex.chat.activity_state import ActivityUiState
+from src.ui_reflex.chat.composer_actions import ComposerContextState
 from src.ui_reflex.chat.follow import BUSY_STATUSES
+from src.ui_reflex.chat.watch_state import AttachOutcome, merge_history_rows
+from src.ui_reflex.chat.watcher import CONNECTED
 from src.ui_reflex.i18n import resolve, translate_error
-from src.ui_reflex.projection import STOP_STATUSES, ChatView, terminal_notice
+from src.ui_reflex.projection import STOP_STATUSES, ChatView, terminal_restore_notice
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from src.application.runs.dto import RunSnapshot, TerminalRun
 
 _log = get_logger(__name__)
 
-__all__ = ['BUSY_STATUSES', 'FOLLOW_POLICY', 'ConversationCore']
+__all__ = ['BUSY_STATUSES', 'FOLLOW_POLICY', 'WATCH_POLICY', 'ConversationCore', 'merge_history_rows']
 
 #: Политика сопровождения запуска: интервал, страница, stall, timeout и лимит ошибок.
 FOLLOW_POLICY = ReflexSettings.load().follower
 
-
-#: Терминальные статусы: очередь после них доставлять некуда.
-_TERMINAL_STATUS_VALUES = frozenset({'completed', 'degraded', 'failed', 'cancelled', 'interrupted'})
+#: Политика наблюдения за открытым разговором: интервал state-endpoint и backoff.
+WATCH_POLICY = ReflexSettings.load().watcher
 
 #: Статусы, в которых сервер принимает сообщение в очередь запуска.
-_QUEUEABLE_STATUSES = frozenset({RunStatus.RUNNING.value, RunStatus.AWAITING_DECISION.value})
+_QUEUEABLE_STATUS_VALUES: frozenset[str] = frozenset(status.value for status in _QUEUEABLE_STATUSES)
 
 
-class ConversationCore(rx.State, mixin=True):
+class ConversationCore(ComposerContextState, rx.State, mixin=True):
     """Один диалог: проекция ленты, приём хода, HITL, очередь и отмена."""
 
     #: Сообщения для оценок и очереди: backend-only, в браузер не уходит.
     #: Клиент рендерит `timeline`, иначе один текст уходил бы дважды.
     _messages: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
+    #: Журнальные квитанции HITL: переживают ходы и пересобирают timeline.
+    _receipts: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
     #: Сообщения, ждущие доставки в активный запуск (порядок очереди).
     outbox: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     #: Плоская лента сообщений и групп шагов: шаги идут перед ответом своего запуска.
@@ -76,6 +84,8 @@ class ConversationCore(rx.State, mixin=True):
     #: Тон сообщения: `error`, `success` или `info`. Заливку выбирает компонент.
     notice_kind: str = 'info'
     activity: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    #: Строки завершённых групп шагов по `run_id`: клиент рисует их в ленте.
+    activity_groups: dict[str, list[dict[str, str]]] = {}  # noqa: RUF012 - class-level state Reflex
     activity_summary: str = ''
     activity_summary_short: str = ''
     activity_severity: str = 'idle'
@@ -106,11 +116,29 @@ class ConversationCore(rx.State, mixin=True):
     _thread_id: str = ''
     _activity_rows: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
     _activity_calls: dict[str, dict[str, Any]] = {}  # noqa: RUF012 - backend-переменная
+    #: Заголовки завершённых групп шагов: строки лежат в `activity_groups`.
+    _step_groups: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
     _principal_user_id: str = ''
     #: Opaque-токен из handshake-cookie; backend-only, в браузер не публикуется.
     _token: str = ''
     #: Ключ идемпотентности текущей попытки: переиспользуется при повторе доставки.
     _pending_turn_key: str = ''
+    #: Транспортное состояние наблюдения: не заменяет серверный статус запуска.
+    connection_status: str = CONNECTED
+    #: Разговор, за которым следит активная задача watcher'а (`''` — не следит).
+    _watch_conversation_id: str = ''
+    #: Guard повторного запуска: разговор, за которым уже следит задача.
+    _watching_conversation_id: str = ''
+    #: Поколение наблюдения: смена разговора/маршрута отсекает запоздалые тики.
+    _watch_generation: int = 0
+    #: Последний обработанный `seq` истории.
+    _watch_message_seq: int = -1
+    #: Последний обработанный терминальный запуск.
+    _watch_latest: str = ''
+    #: Эпизоды наблюдения: `run_id` → статус на момент подключения.
+    _watch_attached: dict[str, str] = {}  # noqa: RUF012 - backend-переменная
+    #: Последний notice — «финал неизвестен»; снимается успешным attach.
+    _detached_notice: bool = False
 
     @rx.var
     def is_busy(self) -> bool:
@@ -167,7 +195,7 @@ class ConversationCore(rx.State, mixin=True):
         Набор статусов совпадает с серверным: `accepted` ещё не исполняется,
         поэтому ввод не превращается в обещание очереди.
         """
-        return bool(self._run_id) and self.status in _QUEUEABLE_STATUSES
+        return bool(self._run_id) and self.status in _QUEUEABLE_STATUS_VALUES
 
     @rx.var
     def outbox_hint(self) -> str:
@@ -244,7 +272,7 @@ class ConversationCore(rx.State, mixin=True):
         return merged or None
 
     @rx.event
-    async def send(  # noqa: C901, PLR0911 - ветки очередь/новый ход
+    async def send(  # noqa: C901, PLR0911, PLR0915 - ветки очередь/новый ход
         self, form_data: dict[str, str] | None = None
     ) -> Any:
         """Принять ход durable-запуском и начать чтение журнала."""
@@ -256,7 +284,7 @@ class ConversationCore(rx.State, mixin=True):
             self._notify(resolve('chat.notice.auth_required', self.locale), 'error')
             return
         self._principal_user_id = user_id
-        if self.status in _QUEUEABLE_STATUSES:
+        if self.status in _QUEUEABLE_STATUS_VALUES:
             # Чат не блокируем: сообщение встаёт в durable-очередь запуска.
             await self._enqueue_message(prompt, user_id)
             return
@@ -306,6 +334,11 @@ class ConversationCore(rx.State, mixin=True):
                     'error_type': type(exc).__name__,
                 },
             )
+            if exc.code == 'busy':
+                # После detach ввод свободен, но серверный запуск всё ещё
+                # владеет Q1: «разговор занят» честнее общего отказа.
+                self._notify(resolve('chat.notice.conversation_busy', self.locale), 'info')
+                return
             self._notify(translate_error(exc.code, self.locale, message=exc.message), 'error')
             return
         except Exception as exc:  # noqa: BLE001 - широкий перехват на границе адаптера
@@ -327,12 +360,12 @@ class ConversationCore(rx.State, mixin=True):
         view = self._view()
         view.start_turn(prompt, run_id=record.run_id)
         self._sync(view)
+        # Новый запуск этого клиента снова подтверждает наблюдение.
+        self.connection_status = CONNECTED
+        self._detached_notice = False
         self.draft = ''
         await self._after_turn_accepted(container, user_id=user_id)
         _log.info('reflex: ход принят', extra={'run_id': record.run_id})
-        # Новый запуск начинается со свёрнутого блока: раскрытие прошлого хода
-        # не должно увеличивать высоту и путать с новыми действиями.
-        yield ActivityUiState.collapse
         yield type(self).follow_run
         redirect = self._post_turn_redirect(self._conversation_id)
         if redirect is not None:
@@ -378,7 +411,12 @@ class ConversationCore(rx.State, mixin=True):
         )
         if result is None:
             return
-        reply = result.status_message
+        reply = approval_status_text(
+            str(getattr(result, 'status_message', '') or ''),
+            getattr(result, 'status_params', None),
+            pending=not result.resume_decisions,
+            locale=self.locale,
+        )
         view = self._view()
         view.remove_approval(proposal_id)
         view.notice = reply
@@ -402,6 +440,9 @@ class ConversationCore(rx.State, mixin=True):
         view.run_id = result.proposal.run_id
         view.status = RunStatus.ACCEPTED.value
         self._sync(view)
+        # Продолжение решения — живой поток: «нет связи» больше не правда.
+        self.connection_status = CONNECTED
+        self._detached_notice = False
         yield type(self).follow_run
         redirect = self._post_turn_redirect(str(result.proposal.conversation_id or self._conversation_id))
         if redirect is not None:
@@ -591,6 +632,11 @@ class ConversationCore(rx.State, mixin=True):
         """Читать журнал запуска через `RunFollower` (policy вынесена и покрыта тестами)."""
         await chat_follow.follow_run(self, policy=FOLLOW_POLICY)
 
+    @rx.event(background=True)
+    async def watch_conversation(self) -> None:
+        """Следить за открытым разговором через state-endpoint (пока follower молчит)."""
+        await chat_watch.watch_conversation(self, policy=WATCH_POLICY, follower_policy=FOLLOW_POLICY)
+
     async def _mcp_secrets(self, container: Any, *, user_id: str) -> dict[str, str] | None:
         """Токены активных MCP-серверов с включёнными инструментами.
 
@@ -652,19 +698,55 @@ class ConversationCore(rx.State, mixin=True):
             self._thread_id = self._conversation_id
 
     def _turn_modes(self) -> dict[str, str]:
-        """Собрать `modes` хода: агент разговора и выбранная модель.
+        """Собрать `modes` хода: агент разговора, выбранная модель и reasoning.
 
         Агент передаётся всегда, когда известен: иначе второй ход в разговоре
         поддержки ушёл бы в дефолтного агента, потому что серверный выбор не
-        хранит агента разговора между запросами.
+        хранит агента разговора между запросами. Reasoning уходит независимо от
+        модели: иначе выбор глубины при дефолтной модели терялся.
         """
         modes: dict[str, str] = {}
         if self.selected_agent_id:
             modes['agent'] = self.selected_agent_id
         if self.selected_model:
             modes['model'] = self.selected_model
+        if self.selected_reasoning:
             modes['reasoning'] = self.selected_reasoning
         return modes
+
+    async def _cards_for_events(
+        self, container: Any, *, user_id: str, events: Sequence[Any]
+    ) -> dict[str, dict[str, str]]:
+        """Загрузить карточки HITL для событий страницы; сбой не рвёт чат."""
+        return await chat_watch_state.cards_for_events(self, container, user_id=user_id, events=events)
+
+    async def _reload_history_messages(self, container: Any, *, user_id: str) -> bool:
+        """Перечитать историю и слить её с уже показанной лентой."""
+        return await chat_watch_state.reload_history_messages(self, container, user_id=user_id)
+
+    async def _sync_pending_cards(self, container: Any, *, user_id: str, pending_ids: Sequence[str]) -> None:
+        """Привести набор карточек HITL к серверному `pending_proposal_ids`."""
+        await chat_watch_state.sync_pending_cards(self, container, user_id=user_id, pending_ids=pending_ids)
+
+    def _restart_stream(self, run_id: str) -> None:
+        """Сбросить потоковый слой, не трогая историю и карточки."""
+        chat_watch_state.restart_stream(self, run_id)
+
+    def _resume_stream(self, run_id: str, status: str) -> None:
+        """Продолжить поток того же запуска, сохранив курсор и текст."""
+        chat_watch_state.resume_stream(self, run_id, status)
+
+    async def _watch_attach_run(self, container: Any, *, user_id: str, run_id: str) -> AttachOutcome:
+        """Подключиться к запуску, о котором узнал watcher."""
+        return await chat_watch_state.attach_run(self, container, user_id=user_id, run_id=run_id)
+
+    async def _watch_restore_terminal(self, container: Any, *, user_id: str) -> bool:
+        """Восстановить терминальный исход после исчезновения активного запуска."""
+        return await chat_watch_state.restore_terminal(self, container, user_id=user_id)
+
+    def _stop_watcher(self) -> None:
+        """Остановить наблюдение за разговором и забыть его эпизод."""
+        chat_watch_state.stop_watcher(self)
 
     async def _read_run_state(self, container: Any, *, user_id: str) -> Any:
         """Прочитать состояние запуска разговора; `None` — если чтение сорвалось.
@@ -710,6 +792,10 @@ class ConversationCore(rx.State, mixin=True):
         # Запуск известен до replay: дельты и строки действий получают его id и
         # остаются привязанными к своему ответу в плоской ленте.
         view.run_id = snapshot.run.run_id
+        # Снимок активного запуска — серверный факт: без сброса терминальный
+        # статус прошлого хода остановил бы только что подключённый follower
+        # на пустой первой странице журнала.
+        view.status = snapshot.run.status.value
         for record in snapshot.events:
             view.apply(seq=record.seq, kind=record.kind, payload=dict(record.payload), proposals=cards)
         for message in view.messages:
@@ -724,19 +810,21 @@ class ConversationCore(rx.State, mixin=True):
     def _restore_terminal(self, terminal: TerminalRun) -> None:
         """Вернуть исход разговора из durable-записей после reload.
 
-        Статус читается из `app.runs`, причина — из payload `run.terminal`
-        (`error.message` или `degraded_reason`). Ответ не переигрывается: он уже
-        лежит в `app.messages` вместе со своей оговоркой, а повтор добавил бы
-        второй пузырь. Статус не «улучшается»: `failed`/`cancelled`/`degraded`
-        остаются собой, даже если финального текста нет.
+        Статус читается из `app.runs`, причина — из кода payload `run.terminal`
+        или кода записи запуска; сырой серверный текст не показывается. Ответ не
+        переигрывается: он уже в `app.messages` с оговоркой. Статус не
+        «улучшается»: `failed`/`cancelled`/`degraded` остаются собой.
         """
         run = terminal.run
         payload: dict[str, Any] = dict(terminal.event.payload) if terminal.event is not None else {}
         self.status = run.status.value
         self._run_id = run.run_id
-        text, kind = terminal_notice(self.status, payload, self.locale)
-        if not text and run.error_message:
-            text, kind = run.error_message, 'error'
+        # Терминальный запуск не имеет ожидающих решений: карточка, решённая
+        # другим клиентом, не должна остаться кликабельной.
+        self.approvals = []
+        text, kind = terminal_restore_notice(
+            self.status, payload, run.error_code or '', run.error_message or '', self.locale
+        )
         if text:
             self._notify(text, kind)
         self._sync(self._view())
@@ -769,6 +857,10 @@ class ConversationCore(rx.State, mixin=True):
 
     def _view(self) -> ChatView:
         """Собрать проекцию из текущих state-переменных."""
+        groups = [
+            {**header, 'rows': [dict(row) for row in self.activity_groups.get(header['run_id'], [])]}
+            for header in self._step_groups
+        ]
         return ChatView(
             messages=[dict(item) for item in self._messages],
             approvals=[dict(item) for item in self.approvals],
@@ -784,11 +876,14 @@ class ConversationCore(rx.State, mixin=True):
             activity_announce=self.activity_announce,
             activity_hidden_count=self.activity_hidden_count,
             answer_caveat=self.answer_caveat,
+            receipts=[dict(item) for item in self._receipts],
             _activity_rows=[dict(item) for item in self._activity_rows],
             _activity_calls={key: dict(value) for key, value in self._activity_calls.items()},
+            _archived_groups=groups,
             cursor=self._cursor,
             run_id=self._run_id,
             assistant_index=self._assistant_index,
+            logger=_log,
         )
 
     def _sync(self, view: ChatView) -> None:
@@ -797,13 +892,24 @@ class ConversationCore(rx.State, mixin=True):
         Присваивание помечает переменную изменённой и отправляет дельту клиенту,
         поэтому значения сравниваются: холостой опрос не должен гнать весь чат.
         """
-        self._sync_lists(view)
         self._sync_text(view)
+        # Строки групп публикуются раньше `timeline`: лента ссылается на
+        # `activity_groups[run_id]`, и клиент не должен увидеть группу без строк.
+        step_groups = view.group_headers()
+        if step_groups != self._step_groups:
+            self._step_groups = step_groups
+        group_rows = view.group_rows()
+        if group_rows != self.activity_groups:
+            self.activity_groups = group_rows
+        self._sync_lists(view)
+        receipts = [dict(item) for item in view.receipts]
+        if receipts != self._receipts:
+            self._receipts = receipts
         self._activity_rows = [dict(item) for item in view._activity_rows]
         self._activity_calls = {key: dict(value) for key, value in view._activity_calls.items()}
         self._cursor = view.cursor
         self._run_id = view.run_id
-        if view.status in _TERMINAL_STATUS_VALUES:
+        if is_terminal_run_status(view.status):
             self.outbox = []
         self._assistant_index = view.assistant_index
 
@@ -855,11 +961,13 @@ class ConversationCore(rx.State, mixin=True):
     def _reset_view(self) -> None:
         """Очистить проекцию перед новым/загруженным разговором."""
         self._messages = []
+        self._receipts = []
         self.timeline = []
         self.outbox = []
         self.approvals = []
         self.todos = []
         self.activity = []
+        self.activity_groups = {}
         self.activity_summary = ''
         self.activity_summary_short = ''
         self.activity_severity = 'idle'
@@ -869,6 +977,7 @@ class ConversationCore(rx.State, mixin=True):
         self.answer_caveat = ''
         self._activity_rows = []
         self._activity_calls = {}
+        self._step_groups = []
         self.status = 'idle'
         self._notify('', 'info')
         self._cursor = -1
@@ -878,6 +987,10 @@ class ConversationCore(rx.State, mixin=True):
         self._conversation_id = ''
         self._thread_id = ''
         self.selected_agent_id = ''
+        self.reset_composer_context()
         self._principal_user_id = ''
         self._pending_turn_key = ''
         self.deciding = False
+        self._stop_watcher()
+        self.connection_status = CONNECTED
+        self._detached_notice = False

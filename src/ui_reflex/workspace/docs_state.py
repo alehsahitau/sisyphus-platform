@@ -1,8 +1,8 @@
 """Состояние раздела «Документация»: навигация и чтение справки.
 
 Функции `sections/docs.py` меняют только поля этого состояния; маршрут и
-общий интерфейс остаются у `WorkspaceState`. Текст справки — данные поставки,
-поэтому здесь нет обращений к контейнеру.
+общий интерфейс остаются у `WorkspaceState`. Справку отдаёт прикладной сервис
+из контейнера, поэтому state не знает путь и файловый адаптер.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import reflex as rx
 
 from src.application.identity.user_locale import DEFAULT_LOCALE
+from src.bootstrap import get_app_container
 from src.ui_reflex.workspace.sections.docs import (
     close_document,
     open_document,
@@ -43,12 +44,12 @@ class DocsState(rx.State):
 
     async def load_documents(self) -> None:
         """Перечитать навигацию по справке без блокировки event loop."""
-        await refresh_documents(self)
+        await refresh_documents(self, get_app_container().user_docs_service)
 
     @rx.event
     async def open_doc(self, path: str) -> None:
         """Открыть документ реестра по относительному пути."""
-        await open_document(self, path)
+        await open_document(self, get_app_container().user_docs_service, path)
 
     def clear_document(self) -> None:
         """Сбросить выбранный документ без event-обёртки."""

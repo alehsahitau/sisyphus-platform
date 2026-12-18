@@ -1,9 +1,14 @@
-"""Стартовый экран пустого чата: мотив, заголовок и подсказки-чипы.
+"""Стартовый экран пустого чата: мотив, заголовок, выбор агента и подсказки.
 
 Чипы — константы UI: клик заполняет черновик, но не отправляет ход. Автозапуск
 создавал бы платный запуск без явного действия пользователя. Тексты подсказок
 живут в каталоге i18n: ключи передаются в `t()`, а не держат русские литералы,
 потому что стартовый экран тоже переключается вместе с языком.
+
+Переключатель агентов читает каталог из application (`ChatState.agent_options`):
+UI не импортирует `agent_core` и не держит вторую копию подписей. Карточка
+выбирает своего агента, иначе первый же ход ушёл бы в дефолтного, пока текст
+описывает другую роль.
 
 Глиф мотива — нейтральный `text_primary`: коралл закреплён за действием, а
 стартовый экран не должен выглядеть предупреждением.
@@ -17,7 +22,8 @@ import reflex as rx
 
 from src.ui_reflex.blocks.starters import starter_tile
 from src.ui_reflex.chat.state import ChatState
-from src.ui_reflex.design.layout import COMPONENTS, LAYOUT, TYPE
+from src.ui_reflex.design.focus import focus_outline
+from src.ui_reflex.design.layout import BORDERS, COMPONENTS, LAYOUT, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 
@@ -26,19 +32,18 @@ __all__ = ['WELCOME_STARTERS', 'WELCOME_TITLE', 'welcome_block']
 #: Ключ заголовка стартового экрана: одна крупная строка вместо дублирующего «Ассистент».
 WELCOME_TITLE = 'chat.welcome.title'
 
-#: Ключи подсказок под заголовком. Клик только заполняет поле ввода.
-WELCOME_STARTERS: tuple[str, ...] = (
-    'chat.welcome.starter_1',
-    'chat.welcome.starter_2',
-    'chat.welcome.starter_3',
+#: Карточки подсказок: глиф, агент, ключ заголовка. Идентификатор агента —
+#: продуктовый ключ платформы: карточка выбирает своего агента до загрузки
+#: каталога и заполняет черновик текстом подсказки.
+WELCOME_STARTERS: tuple[tuple[str, str, str], ...] = (
+    ('list-todo', 'assistant', 'chat.welcome.starter_1'),
+    ('brain', 'assistant', 'chat.welcome.starter_2'),
+    ('globe', 'assistant', 'chat.welcome.starter_3'),
 )
 
 #: Знак продукта на стартовом экране: глиф без плитки — акцент не должен
 #: становиться самым громким объектом пустого экрана.
 _MOTIF_GLYPH_SIZE = COMPONENTS.welcome_motif
-
-#: Глифы подсказок в порядке `WELCOME_STARTERS`: план, память, веб.
-_STARTER_ICONS: tuple[str, ...] = ('list-todo', 'brain', 'globe')
 
 #: Класс входной анимации (`assets/motion.css`); reduced-motion её выключает.
 _WELCOME_ANIMATION = 'welcome-in'
@@ -50,33 +55,84 @@ def _motif() -> rx.Component:
     return component
 
 
-def _starter_chip(icon: str, text: Any) -> rx.Component:
+def _agent_pill(option: Any) -> rx.Component:
+    """Пилюля выбора агента: активный подсвечен, подпись из каталога application."""
+    selected = ChatState.effective_agent_id == option['agent_id']
+    component: rx.Component = rx.el.button(
+        option['label'],
+        type='button',
+        on_click=ChatState.select_agent(option['agent_id']),
+        cursor='pointer',
+        font_family='inherit',
+        font_size=TYPE.meta,
+        line_height=TYPE.line_height,
+        padding=f'{SPACE.gap_xs} {SPACE.gap_md}',
+        min_height=SIZES.touch_compact,
+        border_radius=RADII.pill,
+        border=rx.cond(
+            selected,
+            f'{BORDERS.hairline} solid {TOKENS.selection_text}',
+            f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        ),
+        background=rx.cond(selected, TOKENS.selection_bg, TOKENS.surface_card),
+        color=rx.cond(selected, TOKENS.selection_text, TOKENS.text_muted),
+        custom_attrs={
+            'data-agent-pill': option['agent_id'],
+            'data-selected': rx.cond(selected, 'true', 'false'),
+            'aria-pressed': rx.cond(selected, 'true', 'false'),
+            'title': option['starter_label'],
+        },
+        _hover={'border_color': TOKENS.accent_solid},
+        _focus_visible=focus_outline(),
+    )
+    return component
+
+
+def _agent_switcher() -> rx.Component:
+    """Компактный переключатель агентов: подписи и дефолт приходят из application."""
+    component: rx.Component = rx.flex(
+        rx.foreach(ChatState.agent_options, _agent_pill),
+        wrap='wrap',
+        justify='center',
+        align='center',
+        spacing='2',
+        width='100%',
+        max_width='100%',
+        min_width='0',
+        custom_attrs={'data-agent-switcher': 'true'},
+    )
+    return component
+
+
+def _starter_chip(icon: str, agent_id: str, title: Any) -> rx.Component:
     """Подсказка стартового экрана: та же плитка, что на «Сегодня», но кнопкой.
 
-    Клик только заполняет черновик — платный запуск без явного действия
-    пользователя не создаётся. Вид приходит из `blocks.starters.starter_tile`,
-    поэтому карточка выглядит одинаково на обоих экранах.
+    Клик выбирает агента карточки и заполняет черновик текстом подсказки —
+    платный запуск без явного действия пользователя не создаётся. Вид приходит
+    из `blocks.starters.starter_tile`, поэтому карточка выглядит одинаково на
+    обоих экранах.
     """
     component: rx.Component = starter_tile(
         icon,
-        title=text,
-        on_click=ChatState.use_starter(text),
-        custom_attrs={'data-starter': 'true'},
+        title=title,
+        on_click=ChatState.use_starter(agent_id, title),
+        custom_attrs={'data-starter': 'true', 'data-starter-agent': agent_id},
     )
     return component
 
 
 def welcome_block(*, support: bool = False) -> rx.Component:
-    """Стартовый экран: знак, заголовок и карточки-подсказки в одной оси с композером.
+    """Стартовый экран: знак, заголовок, выбор агента и карточки в оси композера.
 
     `support=True` — стартовый экран чата поддержки: свои тексты и без
-    подсказок основного чата, которые переключили бы разговор на другого агента.
+    подсказок основного чата и переключателя, которые переключили бы разговор
+    на другого агента.
     """
     starters: rx.Component = (
         rx.fragment()
         if support
         else rx.grid(
-            *[_starter_chip(icon, t(key)) for icon, key in zip(_STARTER_ICONS, WELCOME_STARTERS, strict=True)],
+            *[_starter_chip(icon, agent_id, t(title_key)) for icon, agent_id, title_key in WELCOME_STARTERS],
             columns=rx.breakpoints(initial='1', md='3'),
             spacing='3',
             width='100%',
@@ -101,6 +157,7 @@ def welcome_block(*, support: bool = False) -> rx.Component:
             color=TOKENS.text_muted,
             text_align='center',
         ),
+        rx.fragment() if support else _agent_switcher(),
         starters,
         spacing='4',
         align='center',

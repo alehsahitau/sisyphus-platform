@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.application.errors import NotFoundError
 from src.application.events import RunStatus
+from src.ui_reflex.chat import follow
 from src.ui_reflex.chat.follower import FollowOutcome, FollowStep, RunFollower
+
+if TYPE_CHECKING:
+    import pytest
 
 
 def _snapshot(status: RunStatus, *, events: int = 0) -> Any:
@@ -38,10 +43,12 @@ class _Port:
         self.now = 0.0
         self.applied: list[Any] = []
         self.notices: list[str] = []
+        self.notice_kinds: list[str] = []
         self.cleared: list[str] = []
         self.refreshed = 0
         self.sleeps: list[float] = []
         self.session_expired = False
+        self.connections: list[str] = []
 
     def client_alive(self) -> bool:
         return self._alive
@@ -58,6 +65,10 @@ class _Port:
     async def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now += seconds
+
+    async def connection(self, status: str, *, reason: str = '') -> None:
+        del reason
+        self.connections.append(status)
 
     async def is_current(self, run_id: str) -> bool:
         del run_id
@@ -85,8 +96,9 @@ class _Port:
             refresh_needed=self._refresh,
         )
 
-    async def notice(self, text: str) -> None:
+    async def notice(self, text: str, kind: str = 'info') -> None:
         self.notices.append(text)
+        self.notice_kinds.append(kind)
 
     async def clear_run_id(self, run_id: str, *, reason: str) -> None:
         del reason
@@ -165,6 +177,7 @@ async def test_revoked_session_stops_polling_and_releases_run() -> None:
     assert port.applied == []
     assert port.cleared == ['run-1']
     assert port.notices == ['Сессия завершена. Войдите заново.']
+    assert port.notice_kinds == ['error']
     assert port.session_expired is True
 
 
@@ -176,6 +189,7 @@ async def test_application_error_notifies_and_clears_run() -> None:
 
     assert outcome.reason == 'application_error'
     assert port.notices
+    assert port.notice_kinds == ['error']
     assert port.cleared == ['run-1']
 
 
@@ -187,7 +201,29 @@ async def test_fetch_failures_are_bounded() -> None:
 
     assert outcome.reason == 'fetch_failed'
     assert outcome.failures == 2
+    assert port.notice_kinds == ['error']
     assert port.cleared == ['run-1']
+
+
+async def test_follower_reports_reconnecting_before_backoff() -> None:
+    """Транзиентный сбой помечает канал до паузы, а не после неё."""
+    port = _Port([], error=RuntimeError('db down'))
+
+    await _follower(port).run()
+
+    assert port.connections == ['reconnecting']
+
+
+async def test_follower_reports_connected_after_page() -> None:
+    """Успешный снимок подтверждает связь и снимает reconnecting."""
+    port = _Port(
+        [_snapshot(RunStatus.RUNNING, events=1), _snapshot(RunStatus.COMPLETED)],
+        stopped=[False, True],
+    )
+
+    await _follower(port).run()
+
+    assert port.connections == ['connected', 'connected']
 
 
 async def test_stall_notice_is_emitted_once() -> None:
@@ -202,6 +238,7 @@ async def test_stall_notice_is_emitted_once() -> None:
     await follower.run()
 
     assert any('worker не приступил' in text for text in port.notices)
+    assert port.notice_kinds == ['info']
 
 
 async def test_timeout_clears_run() -> None:
@@ -212,6 +249,7 @@ async def test_timeout_clears_run() -> None:
     outcome = await follower.run()
 
     assert outcome.reason == 'timeout'
+    assert port.notice_kinds == ['error']
     assert port.cleared == ['run-1']
 
 
@@ -320,3 +358,33 @@ async def test_default_active_interval_keeps_previous_cadence() -> None:
     await _follower(port).run()
 
     assert port.sleeps == [BASE_INTERVAL]
+
+
+def test_client_guard_reports_unavailable_namespace(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Недоступный `event_namespace` не блокирует цикл, но оставляет предупреждение."""
+    monkeypatch.setattr(follow, '_APP_INSTANCE', SimpleNamespace(event_namespace=None))
+    monkeypatch.setattr(follow, '_GUARD_INACTIVE_LOGGED', False)
+
+    with caplog.at_level(logging.WARNING, logger=follow._log.name):
+        assert follow._client_alive('client-1') is True
+
+    warnings = [
+        record for record in caplog.records if record.name == follow._log.name and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert getattr(warnings[0], 'error_type', None) == 'namespace_unavailable'
+
+
+def test_client_guard_checks_token_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Открытый сокет подтверждает token; отсутствие в mapping — закрытую вкладку."""
+    monkeypatch.setattr(
+        follow,
+        '_APP_INSTANCE',
+        SimpleNamespace(event_namespace=SimpleNamespace(token_to_sid={'live': 'sid-1'})),
+    )
+    monkeypatch.setattr(follow, '_GUARD_INACTIVE_LOGGED', False)
+
+    assert follow._client_alive('live') is True
+    assert follow._client_alive('gone') is False

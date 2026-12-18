@@ -10,6 +10,7 @@ from src.application.conversations.dto import ConversationRecord, MessageRecord
 from src.application.events import EventEnvelope, EventKind, RunStatus
 from src.application.runs.dto import RunEventRecord, RunRecord
 from src.ui_reflex.api.dto import (
+    iso_datetime,
     serialize_conversation,
     serialize_event,
     serialize_message,
@@ -143,3 +144,9 @@ def test_naive_datetime_is_serialized_as_utc() -> None:
     payload = serialize_run(_run(created_at=datetime(2026, 12, 10, 9, 0)))  # noqa: DTZ001 - тест naive-времени
 
     assert payload['created_at'] == '2026-12-10T09:00:00+00:00'
+
+
+def test_public_iso_datetime_helper_handles_none_and_aware_values() -> None:
+    """Единый публичный helper сохраняет `None` и offset осознанного времени."""
+    assert iso_datetime(None) is None
+    assert iso_datetime(datetime(2026, 12, 10, 9, 0, tzinfo=UTC)) == '2026-12-10T09:00:00+00:00'

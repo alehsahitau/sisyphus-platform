@@ -40,8 +40,18 @@ _ICON_CACHE = 'public, max-age=3600'
 _NO_STORE = 'no-store'
 _PRIVATE_NO_STORE = 'private, no-store'
 
-#: Префиксы, которые не отдают HTML-страницу и не являются корневыми файлами.
-_NON_PAGE_PREFIXES = ('/assets', '/auth/', '/share/', '/_upload/', '/_event', '/socket.io')
+#: Префиксы, не отдающие HTML и не являющиеся корневыми файлами; `/_reflex` и
+#: его подпути — служебные маршруты backend (`/session`, `/cookies/sync`).
+_NON_PAGE_PREFIXES = (
+    '/assets',
+    '/auth/',
+    '/share/',
+    '/_upload/',
+    '/_event',
+    '/_reflex',
+    '/_reflex/',
+    '/socket.io',
+)
 
 
 class StaticCacheMiddleware:
@@ -120,8 +130,15 @@ def _is_private(path: str) -> bool:
 
 
 def _is_no_store(path: str) -> bool:
-    """Сессия, health-пробы и polling-канал не должны попадать в кэш."""
-    return path in {'/auth', '/healthz', '/readyz', '/_event'} or path.startswith(('/auth/', '/_event/'))
+    """Сессия, health-пробы, polling-канал и обмен сессией Reflex не кэшируются.
+
+    `/_reflex/session` — JSON `POST`, который браузер шлёт для получения
+    сессионной cookie; `/_reflex/` покрывает и этот путь, и служебные подпути,
+    которые иначе получили бы HTML-политику.
+    """
+    return path in {'/auth', '/healthz', '/readyz', '/_event', '/_reflex'} or path.startswith(
+        ('/auth/', '/_event/', '/_reflex/')
+    )
 
 
 def _is_icon(path: str) -> bool:

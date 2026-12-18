@@ -117,6 +117,7 @@ def test_script_contract_matches_the_state_attribute() -> None:
     assert 'sis-palette' in _SCRIPT
     assert 'data-accent-color' in _SCRIPT
     assert 'document.body' in _SCRIPT
+    assert 'getItem(STORAGE_KEY) === value' in _SCRIPT
 
 
 def test_palette_head_tags_are_raw_scripts_in_the_first_frame() -> None:

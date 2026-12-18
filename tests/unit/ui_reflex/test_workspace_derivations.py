@@ -36,14 +36,14 @@ def _run(run_id: str, *, active: bool) -> dict[str, str]:
 
 def test_fold_text_trims_and_casefolds() -> None:
     """Поиск не зависит от регистра и пробелов по краям."""
-    assert fold_text('  РЕЗЮМЕ ') == 'резюме'
+    assert fold_text('  ЗАДАЧИ ') == 'задачи'
     assert fold_text(' План ') == 'план'
 
 
 def test_empty_query_returns_a_copy_of_the_window() -> None:
     """Пустой запрос показывает всё окно, но результат — новый список."""
     # Arrange
-    items = [_conversation('Разбор резюме'), _conversation('Вакансии')]
+    items = [_conversation('Разбор задачи'), _conversation('Исследования')]
 
     # Act
     filtered = filter_conversations(items, '')
@@ -56,26 +56,26 @@ def test_empty_query_returns_a_copy_of_the_window() -> None:
 def test_query_matches_title_case_insensitive() -> None:
     """Подстрока ищется по названию без учёта регистра."""
     # Arrange
-    items = [_conversation('Разбор резюме'), _conversation('План развития')]
+    items = [_conversation('Разбор задачи'), _conversation('План развития')]
 
     # Act
-    filtered = filter_conversations(items, '  РЕЗЮМЕ ')
+    filtered = filter_conversations(items, '  ЗАДАЧИ ')
 
     # Assert
-    assert [item['title'] for item in filtered] == ['Разбор резюме']
+    assert [item['title'] for item in filtered] == ['Разбор задачи']
 
 
 def test_conversation_filter_does_not_mutate_source() -> None:
     """Фильтр возвращает копию: изменение результата не трогает окно."""
     # Arrange
-    items = [_conversation('Разбор резюме')]
+    items = [_conversation('Разбор задачи')]
 
     # Act
     filtered = filter_conversations(items, '')
     filtered.append(_conversation('чужой'))
 
     # Assert
-    assert [item['title'] for item in items] == ['Разбор резюме']
+    assert [item['title'] for item in items] == ['Разбор задачи']
 
 
 def test_all_filter_keeps_candidates_confirmed_and_history() -> None:

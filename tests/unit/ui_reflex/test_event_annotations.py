@@ -22,6 +22,7 @@ from src.ui_reflex.workspace.llm_state import LlmSettingsState
 from src.ui_reflex.workspace.mcp_state import McpState
 from src.ui_reflex.workspace.memory_state import MemoryState
 from src.ui_reflex.workspace.notifications_state import NotificationsState
+from src.ui_reflex.workspace.research_state import ResearchTasksState
 from src.ui_reflex.workspace.runs_state import RunsState
 from src.ui_reflex.workspace.state import WorkspaceState
 
@@ -32,6 +33,7 @@ _HANDLERS: dict[str, EventHandler] = {
     for state in (
         WorkspaceState,
         GoalsState,
+        ResearchTasksState,
         NotificationsState,
         MemoryState,
         McpState,

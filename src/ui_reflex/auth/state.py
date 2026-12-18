@@ -10,14 +10,19 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import reflex as rx
 
+from src.application.identity.auth import (
+    SESSION_RECHECK_SECONDS,
+    SESSION_STALE_LIMIT_SECONDS,
+    SessionConfirmation,
+    confirm_session,
+    forget_session_confirmation,
+    reset_session_checks,
+)
 from src.application.identity.password_reset import safe_next_path
 from src.application.identity.user_locale import DEFAULT_LOCALE, normalize_locale
 from src.bootstrap import get_app_container
@@ -31,21 +36,6 @@ if TYPE_CHECKING:
     from src.application.shared.dto import AuthenticatedSessionDTO
 
 _log = get_logger(__name__)
-
-#: Окно, в котором сессия считается подтверждённой без обращения к БД.
-#: Оно же — гарантированная задержка отзыва: logout в другой вкладке
-#: перестаёт давать доступ к данным не позже чем через это время.
-SESSION_RECHECK_SECONDS = 5.0
-
-#: Сколько терпим недоступную БД, прежде чем закрыть доступ (fail-closed).
-SESSION_STALE_LIMIT_SECONDS = 60.0
-
-#: Верхняя граница кэша подтверждённых сессий (защита от роста памяти).
-_MAX_CHECK_ENTRIES = 1024
-
-#: Последнее успешное подтверждение: `sha256(token) -> (monotonic, user_id)`.
-#: Ключ — хеш, а не сам токен: модульный кэш не должен хранить credential.
-_SESSION_CHECKS: dict[str, tuple[float, str]] = {}
 
 #: Вход выполняет HTTP-роут: пароль уходит в JSON-body, токен возвращается только
 #: заголовком `Set-Cookie`. Ошибку показываем в узле `#login-error`, чтобы не
@@ -232,90 +222,14 @@ _LOGOUT_SCRIPT = """
 AUTH_MODES: frozenset[str] = frozenset({'login', 'register', 'forgot', 'reset'})
 
 
-def reset_session_checks() -> None:
-    """Очистить кэш подтверждений (тесты и смена конфигурации)."""
-    _SESSION_CHECKS.clear()
-
-
-def _token_key(token: str) -> str:
-    """Хеш opaque-токена для ключа кэша."""
-    return hashlib.sha256(token.encode('utf-8')).hexdigest()
-
-
-def _monotonic() -> float:
-    """Монотонное время (подменяется в тестах, чтобы не трогать `time` глобально)."""
-    return time.monotonic()
-
-
-def _prune_checks(now: float) -> None:
-    """Не дать кэшу расти неограниченно при массовых сессиях."""
-    if len(_SESSION_CHECKS) <= _MAX_CHECK_ENTRIES:
-        return
-    stale = [key for key, (checked, _) in _SESSION_CHECKS.items() if now - checked > SESSION_STALE_LIMIT_SECONDS]
-    for key in stale:
-        _SESSION_CHECKS.pop(key, None)
-    if len(_SESSION_CHECKS) > _MAX_CHECK_ENTRIES:
-        _SESSION_CHECKS.clear()
-
-
-@dataclass(frozen=True, slots=True)
-class SessionConfirmation:
-    """Итог подтверждения сессии на сервере.
-
-    Attributes:
-        status: `ok` — сессия действительна; `revoked` — отозвана/истекла либо
-            подтвердить не удаётся дольше `SESSION_STALE_LIMIT_SECONDS`;
-            `unverified` — БД недоступна, но последнее подтверждение свежее.
-        user_id: Подтверждённый владелец (пусто, если подтвердить не удалось).
-        principal: Свежий DTO при реальном обращении к БД; `None` при попадании в кэш.
-    """
-
-    status: str
-    user_id: str = ''
-    principal: AuthenticatedSessionDTO | None = None
-
-
-async def confirm_session(auth_service: Any, token: str) -> SessionConfirmation:
-    """Подтвердить opaque-токен с кэшем на `SESSION_RECHECK_SECONDS`.
-
-    Функция не трогает состояние Reflex: ею пользуются и event-обработчики
-    (`PrincipalState.ensure_valid`), и background-polling журнала
-    (`chat.follow._ChatFollowPort`), где доступ к substate вне event-контекста
-    недоступен.
-
-    Args:
-        auth_service: Сервис сессий (`SessionAuthService`).
-        token: Opaque-токен из cookie.
-
-    Returns:
-        `SessionConfirmation` с одним из статусов `ok` / `revoked` / `unverified`.
-    """
-    if not token:
-        return SessionConfirmation('revoked')
-    key = _token_key(token)
-    now = _monotonic()
-    cached = _SESSION_CHECKS.get(key)
-    if cached is not None and now - cached[0] < SESSION_RECHECK_SECONDS:
-        return SessionConfirmation('ok', user_id=cached[1])
-    try:
-        principal = await auth_service.resolve(token)
-    except Exception as exc:  # noqa: BLE001 - сбой БД не равен отзыву сессии
-        _log.warning('auth: сессия не перепроверена', extra={'error_type': type(exc).__name__})
-        # Не подтверждать вечно: после stale-limit доступ закрывается, иначе
-        # недоступная БД стала бы бессрочным допуском.
-        if cached is not None and now - cached[0] < SESSION_STALE_LIMIT_SECONDS:
-            return SessionConfirmation('unverified', user_id=cached[1])
-        if _SESSION_CHECKS.get(key) is cached:
-            # Не удалять запись, которую параллельная проверка уже обновила.
-            _SESSION_CHECKS.pop(key, None)
-        return SessionConfirmation('revoked')
-    if principal is None:
-        if _SESSION_CHECKS.get(key) is cached:
-            _SESSION_CHECKS.pop(key, None)
-        return SessionConfirmation('revoked')
-    _SESSION_CHECKS[key] = (now, principal.user_id)
-    _prune_checks(now)
-    return SessionConfirmation('ok', user_id=principal.user_id, principal=principal)
+# Ре-экспорт из application-слоя: единый кэш подтверждения сессии для UI и HTTP API.
+__all__ = [
+    'SESSION_RECHECK_SECONDS',
+    'SESSION_STALE_LIMIT_SECONDS',
+    'SessionConfirmation',
+    'confirm_session',
+    'reset_session_checks',
+]
 
 
 def _error_texts(locale: str) -> str:
@@ -451,6 +365,11 @@ class PrincipalState(rx.State):
                 return ''
             confirmation = await confirm_session(get_app_container().auth_service, token)
             if confirmation.principal is not None:
+                if self.authenticated and self.user_id and confirmation.principal.user_id != self.user_id:
+                    # Токен принадлежит другому пользователю (смена логина в браузере).
+                    self._clear()
+                    await self._sync_locale()
+                    return ''
                 self._apply(confirmation.principal)
                 await self._sync_locale()
                 return confirmation.principal.user_id
@@ -652,7 +571,7 @@ class PrincipalState(rx.State):
     def _clear(self) -> None:
         """Сбросить principal, право доступа и серверный токен."""
         if self._token:
-            _SESSION_CHECKS.pop(_token_key(self._token), None)
+            forget_session_confirmation(self._token)
         self._token = ''
         self.user_id = ''
         self.username = ''

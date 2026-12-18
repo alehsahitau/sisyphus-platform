@@ -207,7 +207,9 @@ async def test_on_load_keeps_live_run_when_address_already_open(monkeypatch: pyt
 
     events = [event async for event in state.on_load()]
 
-    assert events == []
+    # Лента не перечитывается, но наблюдение за разговором продолжается.
+    assert len(events) == 1
+    assert 'watch_conversation' in str(events[0])
     assert calls == []
     assert state._messages == [{'role': 'user', 'text': 'живая лента'}]
     assert state._run_id == 'r1'

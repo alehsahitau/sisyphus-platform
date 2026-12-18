@@ -14,10 +14,16 @@ from typing import Any, cast
 
 import pytest
 
-from src.application.errors import ApplicationError, ProviderUnavailableError, VersionConflictError
+from src.application.errors import (
+    ApplicationError,
+    InvalidCommandError,
+    MCPUnavailableError,
+    ProviderUnavailableError,
+    VersionConflictError,
+)
 from src.application.mcp.dto import MCPServerView
 from src.ui_reflex.chat.state import ChatState
-from src.ui_reflex.i18n.catalog import resolve
+from src.ui_reflex.i18n.catalog import CATALOGS, resolve
 from src.ui_reflex.workspace.components.helpers import _local_notice
 from src.ui_reflex.workspace.components.mcp import _mcp_content
 from src.ui_reflex.workspace.components.memory import _memory_content
@@ -245,21 +251,31 @@ def _mcp_state(monkeypatch: pytest.MonkeyPatch, change: Any) -> McpState:
 
 
 @pytest.mark.parametrize(
-    'reason',
+    ('failure', 'expected'),
     [
-        'MCP-сервер недоступен.',
-        'Пользовательский MCP-сервер должен использовать HTTPS.',
-        'Укажите URL MCP-сервера.',
+        (
+            MCPUnavailableError('MCP-сервер недоступен: проверьте URL и ключ доступа.'),
+            CATALOGS['ru']['errors.mcp_unavailable'],
+        ),
+        (
+            InvalidCommandError('Пользовательский MCP-сервер должен использовать HTTPS.'),
+            CATALOGS['ru']['errors.invalid_command'],
+        ),
+        (RuntimeError('down'), resolve('workspace.mcp.notice_action_failed')),
     ],
 )
-async def test_failed_add_server_reason_survives_reload(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+async def test_failed_add_server_reason_survives_reload(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    expected: str,
+) -> None:
     """Отказ добавления виден пользователю после перечитывания раздела.
 
     Перечитывание каталога — часть самого действия: если оно стирает сообщение,
     причина отказа остаётся только в логе сервера.
     """
     # Arrange: сообщение прошлого успеха не должно пережить новый отказ.
-    state = _mcp_state(monkeypatch, _McpChangeService(failure=ApplicationError(reason)))
+    state = _mcp_state(monkeypatch, _McpChangeService(failure=failure))
     state.mcp_notice = 'Сервер добавлен. Подтвердите нужные инструменты.'
     state.mcp_notice_kind = 'success'
 
@@ -267,7 +283,7 @@ async def test_failed_add_server_reason_survives_reload(monkeypatch: pytest.Monk
     await state.add_mcp_server({'name': 'example', 'url': 'http://mcp.example.test'})
 
     # Assert
-    assert state.mcp_notice == reason
+    assert state.mcp_notice == expected
     assert state.mcp_notice_kind == 'error'
 
 
@@ -294,7 +310,8 @@ async def test_failed_action_on_disabled_layer_keeps_refusal(monkeypatch: pytest
     await state.add_mcp_server({'name': 'example', 'url': 'https://mcp.example.test'})
 
     # Assert
-    assert state.mcp_notice == 'MCP-сервер недоступен.'
+    assert state.mcp_notice == CATALOGS['ru']['errors.internal']
+    assert 'MCP-сервер недоступен.' not in state.mcp_notice
     assert state.mcp_notice_kind == 'error'
 
 
@@ -319,7 +336,7 @@ async def test_mcp_notice_resets_when_section_changes(monkeypatch: pytest.Monkey
     # Arrange: сообщение родилось в действии собственного состояния раздела.
     mcp = _mcp_state(monkeypatch, _McpChangeService(failure=ApplicationError('MCP-сервер недоступен.')))
     await mcp.add_mcp_server({'name': 'example', 'url': 'https://mcp.example.test'})
-    assert mcp.mcp_notice == 'MCP-сервер недоступен.'
+    assert mcp.mcp_notice == CATALOGS['ru']['errors.internal']
 
     state = WorkspaceState(_reflex_internal_init=True, init_substates=False)
     state.section = 'mcp'
@@ -749,7 +766,7 @@ async def test_settings_key_saved_and_probe_rejected_get_different_tones() -> No
 
         async def probe(self, *, user_id: str, provider_id: str, api_key: str) -> tuple[bool | None, str]:
             del user_id, provider_id, api_key
-            return False, 'invalid key'
+            return False, 'invalid_key'
 
     # Arrange
     view = SimpleNamespace(llm_providers=[], llm_notice='', llm_notice_kind='info', llm_enabled=True, _llm_keys={})
@@ -767,18 +784,64 @@ async def test_settings_key_saved_and_probe_rejected_get_different_tones() -> No
     # Assert
     assert saved_kind == 'success'
     assert view.llm_notice_kind == 'error'
+    assert CATALOGS['ru']['workspace.settings.probe_invalid_key'] in view.llm_notice
 
 
-async def test_docs_missing_document_is_an_error_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ('ok', 'reason', 'locale', 'expected_key'),
+    [
+        (True, 'answered', 'ru', 'workspace.settings.probe_answered'),
+        (None, 'models_unavailable', 'en', 'workspace.settings.probe_models_unavailable'),
+        (None, 'Проверка недоступна', 'en', 'workspace.settings.probe_unavailable'),
+        (False, 'connection_failed', 'en', 'workspace.settings.probe_connection_failed'),
+    ],
+)
+async def test_probe_reason_is_localized(
+    ok: bool | None,
+    reason: str,
+    locale: str,
+    expected_key: str,
+) -> None:
+    """Причина probe — машинный код; на экран выходит текст на языке аккаунта."""
+
+    class _LlmService:
+        async def get_owned(self, *, user_id: str, provider_id: str) -> Any:
+            del user_id, provider_id
+            return object()
+
+        async def probe(self, *, user_id: str, provider_id: str, api_key: str) -> tuple[bool | None, str]:
+            del user_id, provider_id, api_key
+            return ok, reason
+
+    view = SimpleNamespace(
+        llm_providers=[],
+        llm_notice='',
+        llm_notice_kind='info',
+        llm_enabled=True,
+        _llm_keys={'p1': 'sk-test'},
+        locale=locale,
+    )
+
+    await settings_section.test_key(
+        view,
+        cast('Any', SimpleNamespace(user_llm_service=_LlmService())),
+        user_id=_USER,
+        provider_id='p1',
+    )
+
+    assert CATALOGS[locale][expected_key] in view.llm_notice
+
+
+async def test_docs_missing_document_is_an_error_notice() -> None:
     """Ненайденный документ объявляется как отказ, а не как нейтральная заметка."""
     # Arrange
     view = SimpleNamespace(
         docs=[], docs_selected='', docs_title='', docs_body='', docs_notice='', docs_notice_kind='info'
     )
-    monkeypatch.setattr(docs_section, 'read_document', lambda *_: None)
+    service = SimpleNamespace(read_document=lambda _relative: None)
 
     # Act
-    await docs_section.open_document(view, 'missing.md')
+    await docs_section.open_document(view, cast('Any', service), 'missing.md')
 
     # Assert
     assert view.docs_notice_kind == 'error'

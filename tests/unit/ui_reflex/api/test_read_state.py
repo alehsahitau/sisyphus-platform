@@ -59,8 +59,8 @@ async def test_state_shape_matches_w6_contract(make_client, principal, auth_head
         'message_seq': 12,
         'updated_at': '2026-12-10T10:00:00+00:00',
         'deleted': False,
-        'active_run': {'run_id': 'r-1', 'status': 'awaiting_decision'},
-        'latest_run': {'run_id': 'r-1', 'status': 'awaiting_decision'},
+        'active_run': {'run_id': 'r-1', 'status': 'awaiting_decision', 'last_seq': -1},
+        'latest_run': {'run_id': 'r-1', 'status': 'awaiting_decision', 'last_seq': -1},
         'pending_proposal_ids': ['p-1', 'p-2'],
         'queue_count': 1,
     }
@@ -83,7 +83,7 @@ async def test_state_latest_run_present_without_active(make_client, principal, a
 
     body = response.json()
     assert body['active_run'] is None
-    assert body['latest_run'] == {'run_id': 'r-9', 'status': 'completed'}
+    assert body['latest_run'] == {'run_id': 'r-9', 'status': 'completed', 'last_seq': -1}
 
 
 async def test_state_pending_ids_and_queue_count(make_client, principal, auth_headers) -> None:

@@ -15,7 +15,7 @@ from src.application.notifications.dto import NotificationCursor
 from src.ui_reflex.i18n import format_short_datetime, plural, resolve
 
 if TYPE_CHECKING:
-    from src.bootstrap.container import AppContainer
+    from src.bootstrap import AppContainer
 
 __all__ = ['load_notifications', 'mark_all_read', 'open_notification', 'refresh_counter']
 

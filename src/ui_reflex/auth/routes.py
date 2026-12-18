@@ -39,6 +39,8 @@ from src.application.identity.password_reset import safe_next_path
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.api import api_app
+from src.ui_reflex.auth.bearer import ApiTokenAuthMiddleware
+from src.ui_reflex.auth.body_limit import AuthBodyLimitMiddleware
 from src.ui_reflex.auth.http import (
     CSRF_HEADER,
     SESSION_COOKIE,
@@ -51,6 +53,7 @@ from src.ui_reflex.auth.http import (
     same_origin,
     session_cookie_name,
 )
+from src.ui_reflex.runtime.framework_config import allowed_origins
 from src.ui_reflex.runtime.static_cache import StaticCacheMiddleware
 from src.ui_reflex.runtime.upload_guard import UploadSizeLimitMiddleware
 
@@ -169,11 +172,33 @@ async def _register(request: Request) -> Response:  # noqa: PLR0911 - грани
     return response
 
 
-async def _request_password_reset(request: Request) -> Response:
+def _canonical_reset_base_url(request: Request) -> str | None:
+    """Канонический origin для reset-ссылки, не зависящий от заголовка Host.
+
+    Приоритет — настроенный `UiConfig.brand.public_base_url`. Без него
+    принимается только origin запроса, входящий в effective CORS/CSRF
+    allowlist: подмена `Host` иначе увела бы ссылку восстановления на чужой
+    домен.
+    """
+    from src.infrastructure.config.ui import UiConfig  # noqa: PLC0415 - конфиг читается на границе запроса
+
+    public = UiConfig.load().brand.public_base_url.strip()
+    if public:
+        return public
+    url = request.url
+    candidate = f'{url.scheme}://{url.netloc}'
+    return candidate if candidate in allowed_origins() else None
+
+
+async def _request_password_reset(request: Request) -> Response:  # noqa: PLR0911 - граница HTTP: свой ответ на каждый отказ
     """Запросить ссылку восстановления с единым ответом для любого аккаунта."""
     if not _same_origin(request):
         _log.warning('auth: запрос восстановления отклонён CSRF-барьером')
         return _error(403, 'csrf_rejected', 'Запрос отклонён.')
+    base_url = _canonical_reset_base_url(request)
+    if base_url is None:
+        _log.warning('auth: запрос восстановления отклонён: origin вне allowlist')
+        return _error(400, 'invalid_request', 'Некорректный адрес приложения.')
     body = await _json_body(request)
     identifier = str(body.get('identifier') or '').strip()
     next_path = safe_next_path(str(body.get('next') or ''))
@@ -185,7 +210,7 @@ async def _request_password_reset(request: Request) -> Response:
         return _error(503, 'mail_not_configured', 'Отправка писем не настроена. Обратитесь к администратору.')
     try:
         await container.ensure_runtime_ready(check_llm_provider=False, run_startup_maintenance=False)
-        result = await use_case.execute(identifier, base_url=str(request.base_url), next_path=next_path)
+        result = await use_case.execute(identifier, base_url=base_url, next_path=next_path)
     except TooManyAttemptsError as exc:
         return _error(429, exc.code, exc.message, retry_after=_retry_after(exc))
     except MailNotConfiguredError as exc:
@@ -395,7 +420,7 @@ async def _read_audio_body(request: Request, limit: int) -> bytes:
     return b''.join(chunks)
 
 
-async def _transcribe(request: Request) -> Response:
+async def _transcribe(request: Request) -> Response:  # noqa: PLR0911 - граница HTTP: свой ответ на каждый класс отказа
     """Распознать голосовую запись владельца сессии и вернуть текст.
 
     Роут только читает запись и ничего не пишет: аудио живёт в памяти одного
@@ -407,7 +432,11 @@ async def _transcribe(request: Request) -> Response:
         return _error(403, 'csrf_rejected', 'Запрос отклонён.')
     container = get_app_container()
     token = read_session_cookie(request.headers.get('cookie') or '')
-    principal = await container.auth_service.resolve(token) if token else None
+    try:
+        principal = await container.auth_service.resolve(token) if token else None
+    except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
+        _log.warning('речь: сессия не проверена', extra={'error_type': type(exc).__name__})
+        return _error(503, 'auth_unavailable', 'Сервис авторизации недоступен. Попробуйте позже.')
     if principal is None:
         _log.warning('речь: запрос без действующей сессии')
         return _error(401, 'unauthenticated', 'Войдите, чтобы использовать голосовой ввод.')
@@ -419,6 +448,7 @@ async def _transcribe(request: Request) -> Response:
             functools.partial(transcriber.transcribe, audio, content_type=request.headers.get('content-type') or '')
         )
     except SpeechUnavailableError:
+        _log.warning('речь: распознавание недоступно')
         return _error(503, 'speech_unavailable', 'Распознавание речи недоступно.')
     except SpeechRejectedError as exc:
         status = {'unsupported_audio': 415, 'too_large': 413, 'too_long': 413}.get(exc.code, exc.http_status)
@@ -426,6 +456,9 @@ async def _transcribe(request: Request) -> Response:
             'речь: запись отклонена', extra={'code': exc.code, 'content_type': request.headers.get('content-type', '')}
         )
         return _error(status, exc.code, exc.message)
+    except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
+        _log.error('речь: распознавание не выполнено', extra={'error_type': type(exc).__name__}, exc_info=True)
+        return _error(503, 'speech_unavailable', 'Распознавание речи недоступно.')
     response = JSONResponse({'ok': True, 'text': text})
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -449,8 +482,15 @@ auth_app = Starlette(
         Route('/readyz', _readyz, methods=['GET']),
     ],
 )
+# JSON-тела `/auth/*` ограничиваются отдельным middleware: они маленькие, и
+# потоковый лимит не должен зависеть от `_json_body`/обработчиков.
+auth_app.add_middleware(AuthBodyLimitMiddleware)
 # Лимит тела действует на смонтированный Reflex-backend, включая `/_upload`.
 auth_app.add_middleware(UploadSizeLimitMiddleware)
 # Политика кэша внешняя по отношению к лимиту: отказ 413 тоже должен уйти
 # `no-store`, иначе прокси закрепит негативный ответ загрузки.
 auth_app.add_middleware(StaticCacheMiddleware)
+# Bearer для `/api/v1` подтверждается до cookie-барьера и до обработчиков:
+# при наличии `Authorization` cookie не рассматривается, а отказ ставит
+# `no-store`/`WWW-Authenticate` сам — политика кэша ниже уже не выполнится.
+auth_app.add_middleware(ApiTokenAuthMiddleware)

@@ -51,7 +51,7 @@ def _headers(token: str) -> dict[str, str]:
     return {
         'origin': 'https://app.example',
         'x-sisyphus-csrf': '1',
-        'cookie': f'sisyphus_sid={token}',
+        'cookie': f'__Host-sisyphus_sid={token}',
     }
 
 

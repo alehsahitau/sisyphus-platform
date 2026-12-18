@@ -13,6 +13,7 @@ import reflex as rx
 from src.application.conversations.dto import ConversationPage, ConversationRecord, MessageRecord
 from src.application.runs.dto import ConversationRunState
 from src.ui_reflex.chat.components import _copy_button, _feedback_button, _message_bubble
+from src.ui_reflex.chat.feedback import current_rating, rating_target, with_rating
 from src.ui_reflex.chat.state import ChatState
 
 if TYPE_CHECKING:
@@ -94,6 +95,40 @@ async def test_open_conversation_merges_saved_feedback(monkeypatch: pytest.Monke
 
     assert state._messages[-1]['run_id'] == 'run-1'
     assert state._messages[-1]['rating'] == '-1'
+
+
+def test_current_rating_ignores_user_message_of_same_run() -> None:
+    """Оценка запуска читается с ответа ассистента, а не с вопроса пользователя."""
+    messages = [
+        {'role': 'user', 'text': 'Вопрос', 'caveat': '', 'run_id': 'run-1', 'rating': '1'},
+        {'role': 'assistant', 'text': 'Ответ', 'caveat': '', 'run_id': 'run-1', 'rating': '-1'},
+    ]
+
+    assert current_rating(messages, 'run-1') == '-1'
+    assert rating_target(messages, run_id='run-1', rating='-1') == 0
+    assert rating_target(messages, run_id='run-1', rating='1') == 1
+
+
+def test_with_rating_updates_only_assistant_message() -> None:
+    """Подтверждённая сервером оценка не пишется в строку вопроса с тем же run_id."""
+    messages = [
+        {'role': 'user', 'text': 'Вопрос', 'caveat': '', 'run_id': 'run-1', 'rating': '0'},
+        {'role': 'assistant', 'text': 'Ответ', 'caveat': '', 'run_id': 'run-1', 'rating': '0'},
+    ]
+
+    updated = with_rating(messages, run_id='run-1', effective=1)
+
+    assert [item.get('rating') for item in updated] == ['0', '1']
+    assert updated[0] is messages[0]
+
+
+def test_user_only_message_is_not_a_rating_target() -> None:
+    """Если ответа ассистента нет, оценка остаётся нулевой."""
+    messages = [{'role': 'user', 'text': 'Вопрос', 'caveat': '', 'run_id': 'run-1', 'rating': '1'}]
+
+    assert current_rating(messages, 'run-1') == '0'
+    assert rating_target(messages, run_id='run-1', rating='1') == 1
+    assert with_rating(messages, run_id='run-1', effective=-1)[0]['rating'] == '1'
 
 
 async def test_rate_message_sets_and_toggles_feedback(monkeypatch: pytest.MonkeyPatch) -> None:

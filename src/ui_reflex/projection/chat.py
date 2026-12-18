@@ -1,28 +1,33 @@
 """Редуктор чата: события запуска → сообщения, HITL-карточки и действия агента.
 
 Правила отображения (дельты, финал, карточки подтверждения, отмена) живут здесь
-как чистые функции и не импортируют Reflex, поэтому `state.py` только
-синхронизирует результат с `rx.State`. Адаптеры рабочей области — в
-`projection.workspace`; общие структуры данных — в `projection.types`.
+как чистые функции и не импортируют UI-фреймворки, поэтому state только
+синхронизирует результат с `rx.State`, а серверный view переиспользует те же
+структуры.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, cast
 
 from src.application.events import (
+    TERMINAL_RUN_STATUSES,
     ApprovalRequestedPayload,
+    ApprovalResolvedPayload,
     EventKind,
     MessageDeltaPayload,
     MessageFinalPayload,
+    ReasoningDeltaPayload,
     RunStatus,
     RunStatusPayload,
     RunTerminalPayload,
     TodosUpdatedPayload,
 )
+from src.application.i18n import DEFAULT_LOCALE, resolve
 from src.application.tool_events import (
     DelegationDeltaPayload,
     DelegationReasoningPayload,
@@ -33,19 +38,22 @@ from src.application.tool_events import (
     ToolResultPayload,
     ToolStartPayload,
     answer_caveat as _caveat_text,
+    normalize_error_code as _normalize_error_code,
 )
-from src.infrastructure.logging import get_logger
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.errors import error_hint, translate_error
 from src.ui_reflex.i18n.plural import plural
 from src.ui_reflex.projection.types import SubagentCardView
 
-_log = get_logger(__name__)
-
 __all__ = [
+    'ACTIVITY_LIMIT',
+    'MAX_CARD_TEXT',
     'STOP_STATUSES',
     'ChatView',
+    'activity_group_from_events',
+    'approval_receipts_from_events',
     'run_activity_view',
     'terminal_notice',
+    'terminal_restore_notice',
 ]
 
 #: Причина деградации → ключ каталога (машинные коды не показываем).
@@ -59,6 +67,8 @@ _DEGRADED_REASON_KEYS: dict[str, str] = {
     'cost_budget': 'chat.degraded.cost_budget',
     'history_write_failed': 'chat.degraded.history_write_failed',
     'required_tool_unavailable': 'chat.degraded.required_tool_unavailable',
+    'rubric_grader_error': 'chat.degraded.rubric_grader_error',
+    'rubric_max_iterations': 'chat.degraded.rubric_max_iterations',
     'unconfirmed_write': 'chat.degraded.unconfirmed_write',
     'tool_error': 'chat.degraded.tool_error',
     'step_budget': 'chat.degraded.step_budget',
@@ -68,15 +78,9 @@ _DEGRADED_DEFAULT_KEY = 'chat.degraded.default'
 
 
 #: Статусы, после которых polling прекращается (`awaiting_decision` — пауза).
-STOP_STATUSES: frozenset[str] = frozenset(
-    {
-        RunStatus.AWAITING_DECISION.value,
-        RunStatus.COMPLETED.value,
-        RunStatus.DEGRADED.value,
-        RunStatus.FAILED.value,
-        RunStatus.CANCELLED.value,
-        RunStatus.INTERRUPTED.value,
-    }
+#: Терминальный набор берётся у прикладного каталога, чтобы UI не расходился с ним.
+STOP_STATUSES: frozenset[str] = frozenset(status.value for status in TERMINAL_RUN_STATUSES) | frozenset(
+    {RunStatus.AWAITING_DECISION.value}
 )
 
 
@@ -113,15 +117,37 @@ _ERROR_KEYS: dict[str, str] = {
     'invalid_input': 'chat.tool_error.invalid_input',
     'unknown_outcome': 'chat.tool_error.unknown_outcome',
     'limit_reached': 'chat.tool_error.limit_reached',
+    'internal': 'chat.tool_error.internal',
+    'loop_detected': 'chat.tool_error.loop_detected',
+    'screening_blocked': 'chat.tool_error.screening_blocked',
 }
 _ERROR_DEFAULT_KEY = 'chat.tool_error.default'
 
 #: Сколько строк действия держим в чате; остальное уходит в историю запуска.
-_ACTIVITY_LIMIT = 8
+#: Публичное имя: capabilities и view берут лимит у владельца значения.
+ACTIVITY_LIMIT = 8
 
-#: Виды элементов плоской ленты: сообщение и группа шагов запуска.
+#: Виды элементов плоской ленты: сообщение, группа шагов и квитанция HITL.
 _TIMELINE_MESSAGE = 'message'
 _TIMELINE_STEPS = 'steps'
+_TIMELINE_RECEIPT = 'receipt'
+
+#: События журнала, из которых собирается след шагов одного запуска.
+#: `delegation.interrupt` сюда не входит: он не публикуется в `app.run_events`.
+_ACTIVITY_EVENTS: frozenset[EventKind] = frozenset(
+    {
+        EventKind.TOOL_START,
+        EventKind.TOOL_RESULT,
+        EventKind.TOOL_ERROR,
+        EventKind.TOOL_DETAIL,
+        EventKind.DELEGATION_START,
+        EventKind.DELEGATION_DELTA,
+        EventKind.DELEGATION_REASONING,
+        EventKind.DELEGATION_STATUS,
+        EventKind.DELEGATION_RESULT,
+        EventKind.REASONING_DELTA,
+    }
+)
 
 #: Границы округления длительности: быстрее — «<0,1 с», дольше — целые секунды.
 _FAST_MS = 100
@@ -154,9 +180,9 @@ _CARD_FINAL_STATUSES: dict[str, str] = {
     _ROW_UNKNOWN: 'error',
 }
 
-#: Предел накопленного текста карточки: state-переменная уходит в браузер
-#: целиком на каждой дельте, поэтому держим хвост, а не всю историю.
-_MAX_CARD_TEXT = 4000
+#: Предел накопленного текста карточки: состояние уходит в браузер целиком,
+#: поэтому показываем голову отчёта, а продолжение заменяем маркером усечения.
+MAX_CARD_TEXT = 4000
 
 
 def _t(key: str, locale: str, **values: object) -> str:
@@ -195,6 +221,10 @@ def _card_fields(*, is_subagent: bool, subagent: str, locale: str) -> dict[str, 
     }
 
 
+#: Логгер, который принимает редуктор: stdlib или прикладной адаптер контекста.
+ReducerLogger = logging.Logger | logging.LoggerAdapter[Any]
+
+
 @dataclass(slots=True)
 class ChatView:
     """Проекция одного разговора: сообщения, карточки, статус и курсор.
@@ -217,13 +247,15 @@ class ChatView:
         activity_hidden_count: Сколько строк скрыто сверх лимита.
         answer_caveat: Системная оговорка к ответу, если проверка не выполнена.
         subagent_cards: Карточки субагентов, собранные из строк действий.
-        timeline: Плоская лента сообщений и групп шагов в порядке чтения.
+        timeline: Плоская лента сообщений, групп шагов и квитанций HITL.
+        receipts: Журнальные квитанции решений HITL (`approved`/`rejected` по batch'у).
         locale: Язык интерфейса аккаунта для серверных текстов проекции.
     """
 
     messages: list[dict[str, str]] = field(default_factory=list)
     approvals: list[dict[str, str]] = field(default_factory=list)
     todos: list[dict[str, str]] = field(default_factory=list)
+    receipts: list[dict[str, str]] = field(default_factory=list)
     status: str = 'idle'
     notice: str = ''
     notice_kind: str = 'info'
@@ -240,6 +272,14 @@ class ChatView:
     answer_caveat: str = ''
     _activity_rows: list[dict[str, str]] = field(default_factory=list, repr=False, compare=False)
     _activity_calls: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
+    #: Завершённые группы шагов: их строки и сводки переживают следующий ход.
+    _archived_groups: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
+    logger: ReducerLogger = field(
+        # По умолчанию stdlib: пакет не знает о форматтерах приложения.
+        default_factory=lambda: logging.getLogger('src.ui_reflex.projection.chat'),
+        repr=False,
+        compare=False,
+    )
 
     @property
     def has_activity(self) -> bool:
@@ -253,24 +293,48 @@ class ChatView:
 
     @property
     def timeline(self) -> list[dict[str, str]]:
-        """Плоская лента разговора: сообщения и группа шагов в порядке чтения.
+        """Плоская лента разговора: сообщения, группы шагов и квитанции HITL.
 
-        Шаги запуска стоят перед ответом того же запуска: читатель видит, что
-        агент проверял, до вывода. Пока ответа нет, группа замыкает ленту, а не
-        висит отдельной панелью. Группа одна, потому что `start_turn` закрывает
-        прошлый запуск; шаги прошлых ходов в ленту не возвращаются.
+        Каждый ход несёт собственную группу шагов и журнальные квитанции
+        решений: они стоят перед ответом того же запуска, а завершённые ходы не
+        теряют след при отправке следующего сообщения. Группа без ответа
+        (текущий ход) замыкает ленту.
         """
-        steps = self._steps_item()
-        steps_run_id = steps['run_id'] if steps is not None else ''
+        slots: dict[int, list[dict[str, str]]] = {}
+        for group in self._group_headers():
+            slots.setdefault(_group_anchor(self.messages, group['run_id']), []).append(group)
+        receipts: dict[int, list[dict[str, str]]] = {}
+        for receipt in self.receipts:
+            receipts.setdefault(_group_anchor(self.messages, receipt['run_id']), []).append(
+                _receipt_item(receipt, self.locale)
+            )
+        archived_reasoning = {
+            str(group.get('run_id') or ''): str(group.get('reasoning') or '')
+            for group in self._archived_groups
+            if group.get('reasoning')
+        }
         items: list[dict[str, str]] = []
-        placed = False
         for index, message in enumerate(self.messages):
-            if steps is not None and not placed and _anchors_answer(message, steps_run_id):
-                items.append(steps)
-                placed = True
-            items.append(_message_item(index, message, streaming=self._streams(message)))
-        if steps is not None and not placed:
-            items.append(steps)
+            items.extend(slots.pop(index, []))
+            items.extend(receipts.pop(index, []))
+            reasoning = str(message.get('reasoning') or '')
+            collapsed = str(message.get('reasoning_collapsed') or '1') == '1'
+            if not reasoning and message.get('role') == 'assistant':
+                fallback = archived_reasoning.get(str(message.get('run_id') or ''))
+                if fallback:
+                    reasoning = fallback
+                    collapsed = True
+            items.append(
+                _message_item(
+                    index,
+                    message,
+                    streaming=self._streams(message),
+                    reasoning=reasoning,
+                    reasoning_collapsed=collapsed,
+                )
+            )
+        items.extend(slots.pop(len(self.messages), []))
+        items.extend(receipts.pop(len(self.messages), []))
         return items
 
     def _streams(self, message: Mapping[str, str]) -> bool:
@@ -289,8 +353,20 @@ class ChatView:
             and not self.is_stopped
         )
 
-    def _steps_item(self) -> dict[str, str] | None:
-        """Группа шагов текущего запуска или `None`, если действий не было."""
+    def _group_headers(self) -> list[dict[str, str]]:
+        """Заголовки групп: завершённые ходы, затем текущий.
+
+        Группа-носитель рассуждений без строк шагов в ленту не выводится:
+        её текст показывается блоком самого сообщения.
+        """
+        headers = [self._group_header(group) for group in self._archived_groups if group.get('rows')]
+        current = self._current_group()
+        if current is not None:
+            headers.append(self._group_header(current))
+        return headers
+
+    def _current_group(self) -> dict[str, Any] | None:
+        """Группа шагов текущего запуска вместе со строками и признаком активности."""
         if not self.activity:
             return None
         return {
@@ -299,7 +375,48 @@ class ChatView:
             'summary': self.activity_summary,
             'summary_short': self.activity_summary_short,
             'severity': self.activity_severity,
+            'hidden_label': self._hidden_label(),
+            'active': '1',
+            'rows': [dict(row) for row in self.activity],
         }
+
+    def _hidden_label(self) -> str:
+        """Подпись о скрытых сверх лимита строках группы."""
+        if self.activity_hidden_count <= 0:
+            return ''
+        return _t('chat.activity.hidden', self.locale, count=self.activity_hidden_count)
+
+    def _group_header(self, group: Mapping[str, Any]) -> dict[str, str]:
+        """Поля группы для клиента: строки передаются отдельной картой."""
+        return {
+            'kind': _TIMELINE_STEPS,
+            'run_id': str(group.get('run_id') or ''),
+            'summary': str(group.get('summary') or ''),
+            'summary_short': str(group.get('summary_short') or ''),
+            'severity': str(group.get('severity') or ''),
+            'hidden_label': str(group.get('hidden_label') or ''),
+            'active': str(group.get('active') or '0'),
+            'reasoning': str(group.get('reasoning') or ''),
+        }
+
+    def group_headers(self) -> list[dict[str, str]]:
+        """Заголовки завершённых групп для хранения в state."""
+        return [self._group_header(group) for group in self._archived_groups]
+
+    def group_rows(self) -> dict[str, list[dict[str, str]]]:
+        """Строки завершённых групп по `run_id` для отрисовки в ленте."""
+        return {
+            str(group.get('run_id') or ''): [dict(row) for row in group.get('rows') or []]
+            for group in self._archived_groups
+        }
+
+    def _archive_current_group(self) -> None:
+        """Закрепить группу текущего хода перед началом следующего запуска."""
+        group = self._current_group()
+        if group is None:
+            return
+        group['active'] = '0'
+        self._archived_groups.append(group)
 
     def _steps_run_id(self) -> str:
         """Запуск, которому принадлежат строки действий.
@@ -341,13 +458,14 @@ class ChatView:
 
     def _warn_unknown_status(self, raw_status: str) -> None:
         """Сообщить о статусе вне каталога: молчаливое «готов» скрывает сбой."""
-        _log.warning(
+        self.logger.warning(
             'проекция: неизвестный статус запуска',
             extra={'run_id': self.run_id, 'raw_status': raw_status[:64]},
         )
 
     def start_turn(self, prompt: str, *, run_id: str) -> None:
         """Начать новый пользовательский ход (историю сообщений не стираем)."""
+        self._archive_current_group()
         self.messages.append({'role': 'user', 'text': prompt, 'caveat': '', 'run_id': run_id, 'rating': '0'})
         self.approvals = []
         # План прошлого хода не должен «залипать» до первого todos.updated нового.
@@ -360,6 +478,25 @@ class ChatView:
         # Новый run начинает свою последовательность seq с 0: старый курсор
         # иначе пропустит начало (run.accepted/дельты/карточку).
         self.cursor = -1
+
+    def restart_stream(self, run_id: str) -> None:
+        """Начать чтение чужого/потерянного запуска с чистого потокового слоя.
+
+        Снимок нового запуска нумерует `seq` с нуля, поэтому старый курсор
+        отбросил бы начало. История и карточки не трогаются: удаляется только
+        незавершённый ответ этого запуска, а финал приходит из истории.
+        """
+        self._archive_current_group()
+        self.messages = [
+            message
+            for message in self.messages
+            if not (message.get('role') == 'assistant' and message.get('run_id') == run_id)
+        ]
+        self.run_id = run_id
+        self.cursor = -1
+        self.assistant_index = -1
+        self.todos = []
+        self._reset_activity()
 
     def apply(  # noqa: C901, PLR0912 - плоский диспетчер каталога событий
         self,
@@ -380,13 +517,13 @@ class ChatView:
         if seq <= self.cursor:
             # Событие уже применено: контракт `EventEnvelope` требует дедупа,
             # иначе при «дочитать диапазон» дельты удвоятся.
-            _log.debug('проекция: событие уже применено', extra={'seq': seq, 'cursor': self.cursor})
+            self.logger.debug('проекция: событие уже применено', extra={'seq': seq, 'cursor': self.cursor})
             return
         if self.cursor >= 0 and seq != self.cursor + 1:
             # Дельты расходуют `seq`, но удаляются при терминале, поэтому
             # журнал завершённого запуска идёт с пропусками. Это контракт, а не
             # ошибка: WARNING срабатывал бы на каждом стриминговом запуске.
-            _log.debug(
+            self.logger.debug(
                 'проекция: пропуск в нумерации событий',
                 extra={
                     'expected_seq': self.cursor + 1,
@@ -402,6 +539,8 @@ class ChatView:
             self._run_status(cast('RunStatusPayload', payload))
         elif kind is EventKind.MESSAGE_DELTA:
             self._delta(cast('MessageDeltaPayload', payload))
+        elif kind is EventKind.REASONING_DELTA:
+            self._reasoning(cast('ReasoningDeltaPayload', payload))
         elif kind is EventKind.MESSAGE_FINAL:
             self._final(cast('MessageFinalPayload', payload))
         elif kind is EventKind.TODOS_UPDATED:
@@ -409,6 +548,8 @@ class ChatView:
         elif kind is EventKind.APPROVAL_REQUESTED:
             self._add_approvals(cast('ApprovalRequestedPayload', payload), proposals or {})
             self._activity_wait()
+        elif kind is EventKind.APPROVAL_RESOLVED:
+            self._approval_resolved(cast('ApprovalResolvedPayload', payload))
         elif kind is EventKind.TOOL_START:
             self._tool_start(cast('ToolStartPayload', payload))
         elif kind in {EventKind.TOOL_RESULT, EventKind.TOOL_ERROR}:
@@ -428,7 +569,7 @@ class ChatView:
         elif kind is EventKind.RUN_TERMINAL:
             self._terminal(cast('RunTerminalPayload', payload))
         else:
-            _log.debug(
+            self.logger.debug(
                 'проекция: тип события не обработан',
                 extra={'event_kind': str(kind), 'seq': seq, 'run_id': self.run_id},
             )
@@ -453,6 +594,10 @@ class ChatView:
     def _delta(self, payload: MessageDeltaPayload) -> None:
         """Дописать фрагмент модельного ответа."""
         self._append_delta(str(payload.get('text') or ''))
+
+    def _reasoning(self, payload: ReasoningDeltaPayload) -> None:
+        """Дописать фрагмент рассуждений в текущий ответ хода."""
+        self._append_reasoning(str(payload.get('text') or ''))
 
     def _final(self, payload: MessageFinalPayload) -> None:
         """Заменить текст ответа финальным."""
@@ -502,13 +647,45 @@ class ChatView:
         """Дописать дельту в потоковое сообщение ассистента."""
         if not delta:
             return
-        self.messages[self._assistant_slot()]['text'] += delta
+        message = self.messages[self._assistant_slot()]
+        message['text'] += delta
+        if message.get('reasoning'):
+            # Первый токен ответа закрывает рассуждения: подробности прячутся
+            # до клика, а ответ остаётся главным в ленте.
+            message['reasoning_collapsed'] = '1'
+
+    def _append_reasoning(self, delta: str) -> None:
+        """Дописать фрагмент рассуждений; хвост сверх лимита заменяется маркером."""
+        if not delta:
+            return
+        message = self.messages[self._assistant_slot()]
+        existing = str(message.get('reasoning') or '')
+        if len(existing) > MAX_CARD_TEXT:
+            return
+        combined = existing + delta
+        if len(combined) <= MAX_CARD_TEXT:
+            message['reasoning'] = combined
+        else:
+            marker = _t('chat.activity.reasoning_truncated', self.locale, limit=MAX_CARD_TEXT)
+            message['reasoning'] = combined[:MAX_CARD_TEXT] + marker
+        if 'reasoning_collapsed' not in message:
+            message['reasoning_collapsed'] = '1' if str(message.get('text') or '') else '0'
+
+    def reasoning_for_run(self, run_id: str) -> str:
+        """Вернуть накопленные рассуждения ответа указанного запуска."""
+        for message in reversed(self.messages):
+            if message.get('role') == 'assistant' and str(message.get('run_id') or '') == run_id:
+                return str(message.get('reasoning') or '')
+        return ''
 
     def _set_text(self, text: str) -> None:
         """Заменить текст сообщения ассистента (финал может быть короче черновика)."""
         if not text:
             return
-        self.messages[self._assistant_slot()]['text'] = text
+        message = self.messages[self._assistant_slot()]
+        message['text'] = text
+        if message.get('reasoning'):
+            message['reasoning_collapsed'] = '1'
 
     def _add_approvals(
         self,
@@ -523,7 +700,7 @@ class ChatView:
                 continue
             card = proposals.get(key)
             if card is None:
-                _log.warning(
+                self.logger.warning(
                     'проекция: карточка HITL не загружена',
                     extra={'proposal_id': key, 'run_id': self.run_id},
                 )
@@ -532,6 +709,42 @@ class ChatView:
                 continue
             self.approvals.append(dict(card))
             known.add(key)
+
+    def _approval_resolved(self, payload: ApprovalResolvedPayload) -> None:
+        """Снять решённые карточки и добавить журнальную квитанцию batch'а."""
+        raw_ids = payload.get('proposal_ids')
+        proposal_ids = [str(item) for item in raw_ids if str(item)] if isinstance(raw_ids, (list, tuple)) else []
+        raw_decisions = payload.get('decisions')
+        decisions = raw_decisions if isinstance(raw_decisions, Mapping) else {}
+        for proposal_id in proposal_ids:
+            self.remove_approval(proposal_id)
+        if not proposal_ids:
+            return
+        approved = sum(1 for proposal_id in proposal_ids if str(decisions.get(proposal_id) or '') == 'approve')
+        rejected = sum(1 for proposal_id in proposal_ids if str(decisions.get(proposal_id) or '') == 'reject')
+        if approved + rejected != len(proposal_ids) or approved + rejected == 0:
+            self.logger.warning(
+                'проекция: approval.resolved без полного набора решений',
+                extra={
+                    'run_id': self.run_id,
+                    'proposals': len(proposal_ids),
+                    'decided': approved + rejected,
+                },
+            )
+            self._refresh_activity()
+            return
+        receipt_id = f'{self.run_id}:{",".join(proposal_ids)}'
+        if not any(item['receipt_id'] == receipt_id for item in self.receipts):
+            self.receipts.append(
+                {
+                    'receipt_id': receipt_id,
+                    'run_id': self.run_id,
+                    'agent_id': str(payload.get('agent_id') or ''),
+                    'approved': str(approved),
+                    'rejected': str(rejected),
+                }
+            )
+        self._refresh_activity()
 
     def _terminal(self, payload: RunTerminalPayload) -> None:
         """Зафиксировать терминальный статус, финальный текст и сообщение."""
@@ -544,7 +757,7 @@ class ChatView:
             if raw_status:
                 self._warn_unknown_status(str(raw_status))
             else:
-                _log.warning('проекция: run.terminal без статуса', extra={'run_id': self.run_id})
+                self.logger.warning('проекция: run.terminal без статуса', extra={'run_id': self.run_id})
             self.status = RunStatus.FAILED.value
         text, kind = _terminal_notice(self.status, payload, self.locale)
         if not text and self.status == RunStatus.AWAITING_DECISION.value:
@@ -634,6 +847,7 @@ class ChatView:
                 'row_id': call_id,
                 'run_id': self.run_id,
                 **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
+                'tool': tool,
                 'label': _action_label(tool, 'running', self.locale, changes['server_label']),
                 'status': _ROW_RUNNING,
                 'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
@@ -645,10 +859,12 @@ class ChatView:
                 'scope': scope,
                 'is_problem': '0',
                 'affects': changes['affects'],
+                'server_label': changes['server_label'],
                 'args_preview': '',
                 'result_preview': '',
                 'args_truncated': '0',
                 'result_truncated': '0',
+                'preview_format': 'text',
             }
             self._activity_rows.append(row)
         else:
@@ -727,6 +943,7 @@ class ChatView:
                 'row_id': call_id,
                 'run_id': self.run_id,
                 **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
+                'tool': tool,
                 'label': _action_label(tool, 'running', self.locale, server_label),
                 'status': _ROW_RUNNING,
                 'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
@@ -738,10 +955,12 @@ class ChatView:
                 'scope': scope,
                 'is_problem': '0',
                 'affects': affects,
+                'server_label': server_label,
                 'args_preview': '',
                 'result_preview': '',
                 'args_truncated': '0',
                 'result_truncated': '0',
+                'preview_format': 'text',
             }
             self._activity_rows.append(row)
 
@@ -791,6 +1010,7 @@ class ChatView:
                 'result_preview': str(payload.get('result_preview') or ''),
                 'args_truncated': '1' if payload.get('args_truncated') else '0',
                 'result_truncated': '1' if payload.get('result_truncated') else '0',
+                'preview_format': str(payload.get('preview_format') or 'text'),
             }
         )
         self._refresh_activity()
@@ -812,7 +1032,7 @@ class ChatView:
         row = self._row(call_id)
         if row is not None:
             if row.get('is_subagent') != '1':
-                _log.warning(
+                self.logger.warning(
                     'проекция: событие субагента пришло на строку инструмента',
                     extra={'call_id': call_id, 'run_id': self.run_id},
                 )
@@ -832,6 +1052,7 @@ class ChatView:
             'row_id': call_id,
             'run_id': self.run_id,
             **_card_fields(is_subagent=True, subagent=str(payload.get('subagent') or ''), locale=self.locale),
+            'tool': _DELEGATION_TOOL,
             'label': _action_label(_DELEGATION_TOOL, 'running', self.locale),
             'status': _ROW_RUNNING,
             'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
@@ -843,6 +1064,12 @@ class ChatView:
             'scope': 'delegation',
             'is_problem': '0',
             'affects': '',
+            'server_label': '',
+            'args_preview': '',
+            'result_preview': '',
+            'args_truncated': '0',
+            'result_truncated': '0',
+            'preview_format': 'text',
         }
         self._activity_rows.append(row)
         return row
@@ -855,6 +1082,9 @@ class ChatView:
     ) -> None:
         """Дописать фрагмент потока субагента в свою секцию карточки.
 
+        Голова сохраняется: заголовок и главный вердикт идут первыми, а
+        продолжение сверх `MAX_CARD_TEXT` заменяется маркером усечения.
+
         Args:
             payload: Payload `delegation.delta` или `delegation.reasoning`.
             field: `content` для видимого ответа, `reasoning` для thinking:
@@ -866,7 +1096,16 @@ class ChatView:
         row = self._delegation_row(payload)
         if row is None:
             return
-        row[field] = (row.get(field, '') + text)[-_MAX_CARD_TEXT:]
+        existing = row.get(field, '')
+        if len(existing) > MAX_CARD_TEXT:
+            # Голова уже заполнена: дальнейшие дельты её не меняют.
+            return
+        combined = existing + text
+        if len(combined) <= MAX_CARD_TEXT:
+            row[field] = combined
+        else:
+            marker = _t('chat.tool.delegation.truncated', self.locale, limit=MAX_CARD_TEXT)
+            row[field] = combined[:MAX_CARD_TEXT] + marker
         self._refresh_activity()
 
     def _delegation_status(self, payload: DelegationStatusPayload) -> None:
@@ -942,19 +1181,72 @@ class ChatView:
         self.activity_summary = summary
         self.activity_summary_short = short
         self.activity_severity = severity
-        self.answer_caveat = _answer_caveat(self._activity_rows)
+        self.answer_caveat = _answer_caveat(self._activity_rows, self.locale)
 
 
-def _anchors_answer(message: Mapping[str, str], run_id: str) -> bool:
-    """Вернуть `True`, если сообщение — ответ того же запуска, что и шаги."""
-    return bool(run_id) and message.get('role') == 'assistant' and message.get('run_id') == run_id
+def _group_anchor(messages: list[dict[str, str]], run_id: str) -> int:
+    """Позиция группы в ленте: перед ответом хода, иначе в конце.
+
+    У завершённого хода есть ответ, и шаги читаются до него. Если ответа ещё
+    нет (активный или прерванный ход), группа замыкает ленту — тот же порядок,
+    что и у прежней единственной группы.
+    """
+    for index, message in enumerate(messages):
+        if message.get('role') == 'assistant' and str(message.get('run_id') or '') == run_id:
+            return index
+    return len(messages)
 
 
-def _message_item(index: int, message: Mapping[str, str], *, streaming: bool = False) -> dict[str, str]:
+def _receipt_tone(approved: int, rejected: int) -> str:
+    """Тон строки-квитанции: подтверждение, отказ или смешанный batch."""
+    if rejected and not approved:
+        return 'rejected'
+    if approved and not rejected:
+        return 'approved'
+    return 'mixed'
+
+
+def _receipt_item(receipt: Mapping[str, str], locale: str) -> dict[str, str]:
+    """Реактивный элемент ленты для журнальной квитанции решения HITL."""
+    approved = _safe_int(receipt.get('approved'))
+    rejected = _safe_int(receipt.get('rejected'))
+    if approved and rejected:
+        label = _t('chat.approval.journal_receipt_mixed', locale, approved=approved, rejected=rejected)
+    elif approved:
+        label = _t('chat.approval.journal_receipt_approved', locale, count=approved)
+    else:
+        label = _t('chat.approval.journal_receipt_rejected', locale, count=rejected)
+    return {
+        'kind': _TIMELINE_RECEIPT,
+        'receipt_id': str(receipt.get('receipt_id') or ''),
+        'run_id': str(receipt.get('run_id') or ''),
+        'index': '',
+        'label': label,
+        'tone': _receipt_tone(approved, rejected),
+    }
+
+
+def _safe_int(raw: object) -> int:
+    """Неотрицательное целое из строки счётчика (битое значение — ноль)."""
+    try:
+        return max(0, int(str(raw)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _message_item(
+    index: int,
+    message: Mapping[str, str],
+    *,
+    streaming: bool = False,
+    reasoning: str = '',
+    reasoning_collapsed: bool = True,
+) -> dict[str, str]:
     """Элемент ленты для сообщения: поля пузыря переносятся без потерь.
 
     `streaming` — признак текущего потока: `'1'` только у ответа, который ещё
     дописывается. Компонент переводит его в `data-streaming` пузыря.
+    `reasoning` — рассуждения хода, `reasoning_collapsed` — раскрыт ли блок.
     """
     return {
         'kind': _TIMELINE_MESSAGE,
@@ -965,6 +1257,8 @@ def _message_item(index: int, message: Mapping[str, str], *, streaming: bool = F
         'caveat': str(message.get('caveat') or ''),
         'rating': str(message.get('rating') or '0'),
         'streaming': '1' if streaming else '',
+        'reasoning': reasoning,
+        'reasoning_collapsed': '1' if reasoning_collapsed else '0',
     }
 
 
@@ -1043,7 +1337,7 @@ def _outcome_detail(outcome: str, error_code: str, locale: str = DEFAULT_LOCALE)
         return _t('chat.activity.detail.unknown', locale)
     if outcome != 'error':
         return ''
-    return _t(_ERROR_KEYS.get(error_code, _ERROR_DEFAULT_KEY), locale)
+    return _t(_ERROR_KEYS.get(_normalize_error_code(error_code), _ERROR_DEFAULT_KEY), locale)
 
 
 def _settle_detail(row_status: str, locale: str = DEFAULT_LOCALE) -> str:
@@ -1072,14 +1366,14 @@ def _announce_text(label: str) -> str:
 
 def _visible_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     """Выбрать до лимита строк: сначала проблемы и ожидание, затем последние."""
-    if len(rows) <= _ACTIVITY_LIMIT:
+    if len(rows) <= ACTIVITY_LIMIT:
         return [dict(row) for row in rows]
     indexed = list(enumerate(rows))
     priority = [item for item in indexed if item[1]['is_problem'] == '1' or item[1]['status'] == _ROW_WAIT]
     # Свежие проблемы важнее старых: при потоке сбоев нужен последний.
-    chosen = {index for index, _ in priority[-_ACTIVITY_LIMIT:]}
+    chosen = {index for index, _ in priority[-ACTIVITY_LIMIT:]}
     for index, _ in reversed(indexed):
-        if len(chosen) >= _ACTIVITY_LIMIT:
+        if len(chosen) >= ACTIVITY_LIMIT:
             break
         chosen.add(index)
     return [dict(rows[index]) for index in sorted(chosen)]
@@ -1115,6 +1409,32 @@ def terminal_notice(status: str, payload: Mapping[str, Any], locale: str = DEFAU
     return _terminal_notice(status, cast('RunTerminalPayload', payload), locale)
 
 
+def terminal_restore_notice(
+    status: str,
+    payload: Mapping[str, Any],
+    error_code: str = '',
+    error_message: str = '',
+    locale: str = DEFAULT_LOCALE,
+) -> tuple[str, str]:
+    """Сообщение терминального исхода с фолбэком на код записи запуска.
+
+    Событие `run.terminal` могло не сохраниться; тогда причина есть только в
+    `app.runs`. Сырой серверный текст не показывается: при отсутствии кода
+    пользователь получает общее сообщение на своём языке.
+
+    Returns:
+        Пару `(текст, тон)`; пустой текст — сообщать нечего.
+    """
+    text, kind = terminal_notice(status, payload, locale)
+    if text:
+        return text, kind
+    if error_code or error_message:
+        hint = error_hint(str(error_code or ''), locale)
+        base = translate_error(str(error_code or ''), locale)
+        return f'{base} {hint}'.strip(), 'error'
+    return '', kind
+
+
 def _terminal_notice(
     status: str,
     payload: RunTerminalPayload,
@@ -1122,8 +1442,15 @@ def _terminal_notice(
 ) -> tuple[str, str]:
     """Собрать сообщение терминального исхода из объявленных полей payload."""
     error = payload.get('error')
-    if isinstance(error, Mapping) and error.get('message'):
-        return str(error['message']), 'error'
+    if error:
+        if not isinstance(error, Mapping):
+            return translate_error('', locale), 'error'
+        code = str(error.get('code') or '')
+        details = error.get('details')
+        reason = str(details.get('reason') or '') if isinstance(details, Mapping) else ''
+        text = translate_error(code, locale)
+        hint = error_hint(code, locale, reason=reason) if code else ''
+        return f'{text} {hint}'.strip(), 'error'
     if status == RunStatus.DEGRADED.value:
         reason = str(payload.get('degraded_reason') or '')
         text = _t(_DEGRADED_REASON_KEYS.get(reason, _DEGRADED_DEFAULT_KEY), locale)
@@ -1231,28 +1558,101 @@ def _total_duration(rows: list[dict[str, str]], locale: str = DEFAULT_LOCALE) ->
     return _format_duration(total, locale) if total else ''
 
 
-def _answer_caveat(rows: list[dict[str, str]]) -> str:
+def _answer_caveat(rows: list[dict[str, str]], locale: str = DEFAULT_LOCALE) -> str:
     """Сформулировать оговорку к ответу по незавершённым проверкам."""
     return _caveat_text(
-        [(row['status'] if row['status'] in {_ROW_ERROR, _ROW_UNKNOWN} else '', row.get('affects', '')) for row in rows]
+        [
+            (row['status'] if row['status'] in {_ROW_ERROR, _ROW_UNKNOWN} else '', row.get('affects', ''))
+            for row in rows
+        ],
+        locale=locale,
     )
 
 
-def run_activity_view(events: Iterable[Any], *, locale: str = DEFAULT_LOCALE) -> list[dict[str, str]]:
+def _replay_activity(view: ChatView, events: Iterable[Any]) -> None:
+    """Переиграть в проекцию только события шагов; остальная лента живёт отдельно."""
+    for record in events:
+        kind = getattr(record, 'kind', None)
+        if kind not in _ACTIVITY_EVENTS:
+            continue
+        view.apply(seq=int(getattr(record, 'seq', 0)), kind=kind, payload=dict(record.payload))
+
+
+def _activity_logger(logger: ReducerLogger | None) -> ReducerLogger:
+    """Логгер проекции: stdlib-дефолт пакета, если сервер свой не передал."""
+    return logger or logging.getLogger('src.ui_reflex.projection.chat')
+
+
+def run_activity_view(
+    events: Iterable[Any],
+    *,
+    locale: str = DEFAULT_LOCALE,
+    logger: ReducerLogger | None = None,
+) -> list[dict[str, str]]:
     """Собрать строки действий по журналу запуска.
 
     Журнал хранит только безопасные payload, поэтому лента в «Истории»
-    строится по тем же правилам, что и live-блок в чате.
+    строится по тем же правилам, что и live-блок в чате, включая карточки
+    субагентов (`delegation.*`). `logger=None` — stdlib-дефолт пакета;
+    сервер передаёт прикладной логгер.
     """
-    view = ChatView(locale=locale)
-    for record in events:
-        kind = getattr(record, 'kind', None)
-        if kind not in {
-            EventKind.TOOL_START,
-            EventKind.TOOL_RESULT,
-            EventKind.TOOL_ERROR,
-            EventKind.TOOL_DETAIL,
-        }:
-            continue
-        view.apply(seq=int(getattr(record, 'seq', 0)), kind=kind, payload=dict(record.payload))
+    view = ChatView(locale=locale, logger=_activity_logger(logger))
+    _replay_activity(view, events)
     return view.activity
+
+
+def approval_receipts_from_events(
+    events: Iterable[Any],
+    *,
+    run_id: str = '',
+    locale: str = DEFAULT_LOCALE,
+    logger: ReducerLogger | None = None,
+) -> list[dict[str, str]]:
+    """Собрать журнальные квитанции HITL для восстановления ленты после reload."""
+    view = ChatView(locale=locale, logger=_activity_logger(logger))
+    view.run_id = run_id
+    for record in events:
+        if getattr(record, 'kind', None) is not EventKind.APPROVAL_RESOLVED:
+            continue
+        view.apply(seq=int(getattr(record, 'seq', 0)), kind=EventKind.APPROVAL_RESOLVED, payload=dict(record.payload))
+    return [dict(item) for item in view.receipts]
+
+
+def activity_group_from_events(
+    events: Iterable[Any],
+    *,
+    run_id: str,
+    locale: str = DEFAULT_LOCALE,
+    logger: ReducerLogger | None = None,
+) -> dict[str, Any] | None:
+    """Собрать группу шагов завершённого запуска по его журналу.
+
+    Восстанавливает след одного хода после reload: читаются только события
+    этого `run_id`, поэтому история целиком в состояние не выгружается.
+    Возвращает `None`, если у запуска не было шагов.
+    """
+    view = ChatView(locale=locale, logger=_activity_logger(logger))
+    view.run_id = run_id
+    _replay_activity(view, events)
+    reasoning = view.reasoning_for_run(run_id)
+    group = view._current_group()
+    if group is None:
+        if not reasoning:
+            return None
+        # Группа без строк шагов нужна только как носитель рассуждений хода:
+        # заголовок сохраняет текст в состоянии, а лента не рисует пустую группу.
+        group = {
+            'kind': _TIMELINE_STEPS,
+            'run_id': run_id,
+            'summary': '',
+            'summary_short': '',
+            'severity': '',
+            'hidden_label': '',
+            'active': '0',
+            'rows': [],
+        }
+    else:
+        group = dict(group)
+    group['active'] = '0'
+    group['reasoning'] = reasoning
+    return group

@@ -14,7 +14,7 @@ from src.infrastructure.logging import get_logger
 
 _log = get_logger(__name__)
 
-__all__ = ['ActivityUiState']
+__all__ = ['ActivityUiState', 'activity_expanded_by_default']
 
 
 def _activity_expanded_default() -> bool:
@@ -32,6 +32,11 @@ def _activity_expanded_default() -> bool:
             extra={'error_type': type(exc).__name__},
         )
         return False
+
+
+def activity_expanded_by_default() -> bool:
+    """Стартовое раскрытие групп шагов из настройки UI-адаптера."""
+    return _activity_expanded_default()
 
 
 class ActivityUiState(rx.State):

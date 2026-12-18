@@ -1,6 +1,7 @@
-/* Появление стартового экрана: единственная входная анимация приложения.
-   Длительность и кривая приходят из `[motion]` (`--sis-motion-*`), при
-   «меньше движения» анимация выключается в reduced-motion.css. */
+/* Появление стартового экрана и отклик действий ленты: входная анимация
+   приложения и короткое подтверждение нажатия. Длительность и кривая приходят
+   из `[motion]` (`--sis-motion-*`), при «меньше движения» анимация выключается
+   в reduced-motion.css. */
 @keyframes welcome-in {
   from {
     opacity: 0;
@@ -15,4 +16,41 @@
 
 .welcome-in {
   animation: welcome-in var(--sis-motion-slow) var(--sis-motion-easing) both;
+}
+
+/* Копирование ответа: `transcript.js` ставит `data-copied="true"` на 1500 ms.
+   Без реакции на атрибут нажатие выглядело неработавшим. */
+[data-answer-action="copy"] {
+  transition:
+    background-color var(--sis-motion-fast) var(--sis-motion-easing),
+    color var(--sis-motion-fast) var(--sis-motion-easing);
+}
+
+[data-answer-action="copy"][data-copied="true"] {
+  color: var(--sis-success-text);
+  background: var(--sis-success-bg);
+}
+
+/* Кнопка «Вниз»: `transcript.js` ставит `data-unpinned` на узел
+   `[data-transcript]`, а кнопка-сосед показывает себя по общему селектору.
+   Скрытая кнопка не ловит клик и не попадает в tab-порядок. */
+[data-transcript-action="bottom"] {
+  /* Док публикует расстояние от низа окна: кнопка встаёт над ним. */
+  bottom: calc(var(--sis-composer-offset, 64px) + 8px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity var(--sis-motion-fast) var(--sis-motion-easing);
+}
+
+[data-transcript][data-unpinned="true"] ~ [data-transcript-action="bottom"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-transcript-action="bottom"] {
+    transition: none;
+  }
 }

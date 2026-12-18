@@ -23,7 +23,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 #: Строка разговора: минимальный набор полей проекции.
 _CONVERSATION: dict[str, str] = {
     'conversation_id': 'c1',
-    'title': 'Разбор резюме',
+    'title': 'Разбор задачи',
     'updated_at': '',
     'updated_at_iso': '',
 }

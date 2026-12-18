@@ -28,6 +28,7 @@ from src.ui_reflex.workspace.components.memory import (
     _memory_card,
     _memory_content,
 )
+from src.ui_reflex.workspace.components.research import research_content
 from src.ui_reflex.workspace.components.review import _review_content
 from src.ui_reflex.workspace.components.settings import (
     _doc_row,
@@ -85,5 +86,6 @@ __all__ = [
     '_settings_content',
     '_sidebar',
     '_today_content',
+    'research_content',
     'workspace_page',
 ]

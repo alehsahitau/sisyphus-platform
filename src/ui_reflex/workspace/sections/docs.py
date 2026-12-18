@@ -1,7 +1,8 @@
 """Справка workspace: навигация и чтение без импорта Reflex-состояния.
 
 Функции меняют только переданное представление, поэтому проверяются без
-поднятия `WorkspaceState`; сам state остаётся тонким фасадом.
+поднятия `WorkspaceState`; сам state остаётся тонким фасадом. Доступ к
+справке идёт через прикладной сервис из контейнера, а не через файловый I/O.
 """
 
 from __future__ import annotations
@@ -9,11 +10,10 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Protocol
 
-from src.application.support.docs import docs_root, load_documents, read_document
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from src.application.support.docs import UserDocsService
 
 __all__ = ['DocsView', 'close_document', 'open_document', 'refresh_documents']
 
@@ -41,20 +41,19 @@ def _notify(view: DocsView, text: str, kind: str = 'info') -> None:
     view.docs_notice_kind = kind
 
 
-async def refresh_documents(view: DocsView) -> None:
+async def refresh_documents(view: DocsView, service: UserDocsService) -> None:
     """Перечитать навигацию по справке без блокировки event loop."""
-    root: Path = docs_root()
-    view.docs = await asyncio.to_thread(load_documents, root)
+    view.docs = await asyncio.to_thread(service.load_documents)
     _notify(view, '' if view.docs else resolve('workspace.docs.notice_unavailable', _locale(view)))
 
 
-async def open_document(view: DocsView, path: str) -> None:
+async def open_document(view: DocsView, service: UserDocsService, path: str) -> None:
     """Открыть документ реестра по относительному пути.
 
-    Путь не доверенный: `read_document` не выпускает за пределы каталога справки
+    Путь не доверенный: сервис не выпускает за пределы каталога справки
     и не читает не-markdown файлы.
     """
-    document = await asyncio.to_thread(read_document, docs_root(), path)
+    document = await asyncio.to_thread(service.read_document, path)
     if document is None:
         view.docs_selected = ''
         view.docs_title = ''

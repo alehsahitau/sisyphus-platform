@@ -12,7 +12,7 @@ workspace, а `?next=` должен работать во всех режима�
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import reflex as rx
 
@@ -64,7 +64,9 @@ def _state_error() -> rx.Component:
     return component
 
 
-def _field(name: str, label: Any, *, kind: str = 'text', autocomplete: str = '') -> rx.Component:
+def _field(
+    name: str, label: Any, *, kind: Literal['text', 'password', 'email'] = 'text', autocomplete: str = ''
+) -> rx.Component:
     """Поле формы с постоянной подписью и примером в placeholder'е.
 
     Placeholder сохраняет текущий текст: на него опираются E2E-сценарии входа, а

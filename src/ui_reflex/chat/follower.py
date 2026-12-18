@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Protocol
 
 from src.application.errors import ApplicationError
 from src.application.events import RunStatus
+from src.infrastructure.config.reflex import MAX_IDLE_POLL_INTERVAL_SECONDS, FollowerPolicy
 from src.infrastructure.logging import get_logger
+from src.ui_reflex.chat.watcher import CONNECTED, RECONNECTING
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 from src.ui_reflex.i18n.errors import translate_error
 
@@ -33,9 +35,6 @@ _log = get_logger(__name__)
 
 #: Статус, при котором показывается предупреждение «worker не приступил».
 _STALL_STATUS = RunStatus.ACCEPTED.value
-
-#: Потолок backoff на пустых опросах неактивного запуска.
-MAX_IDLE_POLL_INTERVAL_SECONDS = 0.8
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +79,10 @@ class FollowPort(Protocol):
         """Подождать между опросами."""
         ...
 
+    async def connection(self, status: str, *, reason: str = '') -> None:
+        """Записать транспортное состояние наблюдения."""
+        ...
+
     async def is_current(self, run_id: str) -> bool:
         """Всё ещё сопровождается ли этот run (пользователь не начал новый)."""
         ...
@@ -100,8 +103,8 @@ class FollowPort(Protocol):
         """Применить события к проекции и вернуть её состояние."""
         ...
 
-    async def notice(self, text: str) -> None:
-        """Показать служебное сообщение."""
+    async def notice(self, text: str, kind: str = 'info') -> None:
+        """Показать служебное сообщение; тон пишется вместе с текстом."""
         ...
 
     async def clear_run_id(self, run_id: str, *, reason: str) -> None:
@@ -140,33 +143,22 @@ class RunFollower:
         self._run_id = run_id
         self._cursor = cursor
         self._page_size = page_size
-        self._base_poll_interval = poll_interval
-        self._active_poll_interval = poll_interval if active_poll_interval is None else active_poll_interval
-        # Базовый интервал выше потолка не должен ускоряться backoff'ом.
-        self._idle_poll_cap = max(poll_interval, MAX_IDLE_POLL_INTERVAL_SECONDS)
-        self._idle_polls = 0
+        self._policy = FollowerPolicy(
+            poll_interval=poll_interval,
+            active_poll_interval=poll_interval if active_poll_interval is None else active_poll_interval,
+            page_size=page_size,
+            stall_seconds=stall_seconds,
+            timeout_seconds=timeout_seconds,
+            max_fetch_failures=max_failures,
+        )
         self._stall_seconds = stall_seconds
         self._timeout_seconds = timeout_seconds
         self._max_failures = max_failures
         self._locale = locale
 
     def next_poll_interval(self, *, status: str, has_events: bool) -> float:
-        """Выбрать паузу до следующего опроса по странице журнала.
-
-        Журнал читается с разной частотой: активный поток — чаще, чтобы дельты
-        не собирались в пачки; готовый к исполнению запуск и пауза HITL — базовый
-        интервал; пустые опросы неактивного запуска растягиваются до потолка,
-        чтобы не молотить вхолостую. Любое новое событие сбрасывает backoff.
-        """
-        if status == RunStatus.RUNNING.value:
-            self._idle_polls = 0
-            return self._active_poll_interval
-        if has_events:
-            self._idle_polls = 0
-            return self._base_poll_interval
-        self._idle_polls += 1
-        backoff = self._base_poll_interval * 2.0 ** (self._idle_polls - 1)
-        return min(backoff, self._idle_poll_cap)
+        """Выбрать паузу до следующего опроса; правило — в `FollowerPolicy`."""
+        return self._policy.next_poll_interval(status=status, has_events=has_events)
 
     async def run(self) -> FollowOutcome:  # noqa: C901, PLR0911, PLR0912, PLR0915 - policy-цикл, ветки покрыты тестами
         """Выполнять цикл до завершения; вернуть причину выхода."""
@@ -191,7 +183,9 @@ class RunFollower:
                     'сопровождение остановлено: сессия отозвана',
                     extra={'run_id': self._run_id, 'cursor': self._cursor},
                 )
-                await self._port.notice(resolve('chat.follow.session_expired', self._locale))
+                # Отозванная сессия обрывает сценарий: плашка не должна
+                # выглядеть нейтральной подсказкой.
+                await self._port.notice(resolve('chat.follow.session_expired', self._locale), 'error')
                 await self._port.expire_session()
                 await self._port.clear_run_id(self._run_id, reason='session_revoked')
                 return FollowOutcome('session_revoked', self._cursor, failures)
@@ -208,7 +202,8 @@ class RunFollower:
                         'chat.follow.run_unreadable',
                         self._locale,
                         message=translate_error(exc.code, self._locale, message=exc.message),
-                    )
+                    ),
+                    'error',
                 )
                 await self._port.clear_run_id(self._run_id, reason='application_error')
                 return FollowOutcome('application_error', self._cursor, failures)
@@ -229,12 +224,14 @@ class RunFollower:
                         'сопровождение остановлено: журнал недоступен',
                         extra={'run_id': self._run_id, 'failures': failures},
                     )
-                    await self._port.notice(resolve('chat.follow.state_unreadable', self._locale))
+                    await self._port.notice(resolve('chat.follow.state_unreadable', self._locale), 'error')
                     await self._port.clear_run_id(self._run_id, reason='fetch_failed')
                     return FollowOutcome('fetch_failed', self._cursor, failures)
+                await self._port.connection(RECONNECTING, reason=type(exc).__name__)
                 await self._port.sleep(1.0)
                 continue
             failures = 0
+            await self._port.connection(CONNECTED)
 
             if not await self._port.is_current(self._run_id):
                 _log.debug('сопровождение остановлено: запуск сменён', extra={'run_id': self._run_id})
@@ -285,7 +282,8 @@ class RunFollower:
                         'cursor': self._cursor,
                     },
                 )
-                await self._port.notice(resolve('chat.follow.timeout', self._locale))
+                # Таймаут — обрыв сценария с неизвестным исходом, а не подсказка.
+                await self._port.notice(resolve('chat.follow.timeout', self._locale), 'error')
                 await self._port.clear_run_id(self._run_id, reason='timeout')
                 return FollowOutcome('timeout', self._cursor, failures)
 

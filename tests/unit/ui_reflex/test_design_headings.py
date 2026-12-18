@@ -49,7 +49,7 @@ def test_eyebrow_is_uppercase_and_micro() -> None:
 
 def test_page_title_is_h1_with_display_scale() -> None:
     """`h1` — ровно один на экран, 36 px, доступное имя отдельно от слогана."""
-    props = _props(page_title('Один опыт. Разные способы представить.', aria_label='Резюме'))
+    props = _props(page_title('Один опыт. Разные способы представить.', aria_label='Обзор'))
 
     assert '"as":"h1"' in props or 'as:"h1"' in props
     assert f'["fontSize"] : "{TYPE.display}"' in props

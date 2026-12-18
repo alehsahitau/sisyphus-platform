@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final
 
 from starlette.responses import JSONResponse
 
+from src.application.identity.api_tokens import MAX_API_TOKEN_LENGTH, MIN_API_TOKEN_LENGTH
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.runtime.framework_config import allowed_origins
 
@@ -45,9 +46,9 @@ SESSION_COOKIE_INSECURE: Final = 'sisyphus_sid'
 #: Срок жизни cookie совпадает с TTL сессии (7 дней).
 SESSION_MAX_AGE: Final = 7 * 24 * 60 * 60
 
-#: Границы длины opaque-токена (токен — `token_urlsafe(32)`, то есть ~43 символа).
-_MIN_TOKEN_LEN: Final = 32
-_MAX_TOKEN_LEN: Final = 512
+#: Границы длины opaque-токена: один источник с прикладным сервисом.
+_MIN_TOKEN_LEN: Final = MIN_API_TOKEN_LENGTH
+_MAX_TOKEN_LEN: Final = MAX_API_TOKEN_LENGTH
 
 #: Кастомный заголовок CSRF: кросс-сайтовый браузер не отправит его без preflight.
 CSRF_HEADER: Final = 'x-sisyphus-csrf'
@@ -75,6 +76,11 @@ def session_cookie_name() -> str:
 def read_session_cookie(cookie_header: str) -> str:
     """Извлечь opaque-токен из заголовка `Cookie`.
 
+    Имя зависит от транспортной политики: в защищённом режиме принимается
+    только `__Host-` cookie, legacy-имя без префикса — только на plain-HTTP
+    стенде, иначе cookie без `Secure`/`__Host-` можно было бы подсунуть в
+    production.
+
     Args:
         cookie_header: Сырой заголовок из handshake (`self.router.headers.cookie`).
 
@@ -93,7 +99,8 @@ def read_session_cookie(cookie_header: str) -> str:
             extra={'error_type': type(exc).__name__, 'header_len': len(cookie_header)},
         )
         return ''
-    for name in (SESSION_COOKIE, SESSION_COOKIE_INSECURE):
+    names = (SESSION_COOKIE,) if cookie_secure() else (SESSION_COOKIE, SESSION_COOKIE_INSECURE)
+    for name in names:
         item = jar.get(name)
         if item is None:
             continue

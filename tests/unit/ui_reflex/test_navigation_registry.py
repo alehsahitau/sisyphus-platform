@@ -68,7 +68,7 @@ def test_menu_groups_partition_registry() -> None:
     groups = Counter(spec.menu for spec in SECTION_REGISTRY)
     assert set(groups) <= {Menu.PRIMARY, Menu.SECONDARY, Menu.UTILITY, Menu.HIDDEN}
     assert sum(groups.values()) == len(SECTION_REGISTRY)
-    assert sections_in(Menu.PRIMARY) == ('today', 'chat', 'memory', 'mcp', 'goals')
+    assert sections_in(Menu.PRIMARY) == ('today', 'chat', 'memory', 'mcp', 'goals', 'research')
     assert sections_in(Menu.SECONDARY) == ('history',)
     assert sections_in(Menu.UTILITY) == ('docs', 'settings')
     assert sections_in(Menu.HIDDEN) == ('review',)
@@ -83,10 +83,22 @@ def test_rail_groups_cover_primary_sections_once() -> None:
     ]
     assert sections_of_group(SectionGroup.MAIN) == ('today', 'chat')
     assert sections_of_group(SectionGroup.CONTEXT) == ('memory', 'mcp')
-    assert sections_of_group(SectionGroup.FUTURE) == ('goals',)
+    assert sections_of_group(SectionGroup.FUTURE) == ('goals', 'research')
     # Скрытые и служебные разделы в группы рабочего рейла не попадают.
     assert 'docs' not in sections_of_group(SectionGroup.MAIN)
     assert 'goals' not in sections_of_group(SectionGroup.MAIN)
+
+
+def test_research_section_is_primary_without_shortcut() -> None:
+    """«Исследования» — рабочий раздел в FUTURE, без горячей клавиши."""
+    spec = section_spec('research')
+
+    assert spec.route == '/research'
+    assert spec.icon == 'search'
+    assert spec.menu is Menu.PRIMARY
+    assert spec.group is SectionGroup.FUTURE
+    assert spec.shortcut is None
+    assert spec.description.strip()
 
 
 def test_shortcuts_are_digits_and_sorted() -> None:

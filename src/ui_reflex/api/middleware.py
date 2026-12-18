@@ -55,10 +55,6 @@ class ApiBodyLimitMiddleware:
             if message['type'] == 'http.request':
                 received += len(message.get('body', b''))
                 if received > self._max_bytes:
-                    _log.warning(
-                        'api: тело отклонено по размеру',
-                        extra={'code': 'payload_too_large', 'stage': 'stream', 'size_bytes': received},
-                    )
                     raise _PayloadTooLargeError
             return message
 
@@ -71,8 +67,20 @@ class ApiBodyLimitMiddleware:
         try:
             await self._app(scope, limited_receive, tracked_send)
         except _PayloadTooLargeError:
-            if not response_started:
-                await _reject(send)
+            _log.warning(
+                'api: тело отклонено по размеру',
+                extra={
+                    'code': 'payload_too_large',
+                    'stage': 'stream',
+                    'size_bytes': received,
+                    'response_started': response_started,
+                },
+            )
+            if response_started:
+                # 413 поверх начатого ответа невозможен: пробрасываем ошибку серверу,
+                # чтобы он оборвал соединение, а не оставил поток висеть.
+                raise
+            await _reject(send)
 
 
 class ApiResponseMiddleware:

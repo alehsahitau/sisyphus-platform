@@ -248,8 +248,12 @@ def _primary(label: Any, **props: Any) -> rx.Component:
     return component
 
 
-def _list_row(*children: Any) -> rx.Component:
-    """Плотная строка списка с разделителем снизу вместо отдельной карточки."""
+def _list_row(*children: Any, key: Any = None) -> rx.Component:
+    """Плотная строка списка с разделителем снизу вместо отдельной карточки.
+
+    `key` — стабильный идентификатор элемента `rx.foreach`: без него после
+    удаления строки её хуки выполняются для последнего элемента списка.
+    """
     component: rx.Component = rx.hstack(
         *children,
         spacing='3',
@@ -257,6 +261,7 @@ def _list_row(*children: Any) -> rx.Component:
         width='100%',
         padding_y=SPACE.gap_sm,
         border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        key=key,
     )
     return component
 

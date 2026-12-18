@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from src.application.events import EventKind, RunStatus
-from src.ui_reflex.projection import ChatView
+from src.ui_reflex.projection import ChatView, activity_group_from_events
 
 
 def _start(call_id: str = 'c1', tool: str = 'demo_tool') -> dict[str, object]:
@@ -91,7 +93,7 @@ def test_answer_without_tools_has_no_steps_item() -> None:
 
 
 def test_two_runs_keep_each_group_next_to_its_answer() -> None:
-    """Второй ход не смешивает шаги: группа стоит только перед своим ответом."""
+    """Второй ход не стирает шаги первого: у каждого хода своя группа."""
     view = ChatView()
     view.start_turn('первый', run_id='run-1')
     view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1'))
@@ -104,11 +106,14 @@ def test_two_runs_keep_each_group_next_to_its_answer() -> None:
     _answer(view, 'Ответ на второй.', seq=2)
 
     timeline = view.timeline
-    assert [item['kind'] for item in timeline] == ['message', 'message', 'message', 'steps', 'message']
-    assert [item['run_id'] for item in timeline] == ['run-1', 'run-1', 'run-2', 'run-2', 'run-2']
-    assert timeline[3]['run_id'] == 'run-2'
-    # Шаги первого запуска закрыты новым ходом: их группа не вернулась в ленту.
-    assert sum(1 for item in timeline if item['kind'] == 'steps') == 1
+    assert [item['kind'] for item in timeline] == ['message', 'steps', 'message', 'message', 'steps', 'message']
+    assert [item['run_id'] for item in timeline] == ['run-1', 'run-1', 'run-1', 'run-2', 'run-2', 'run-2']
+    groups = [item for item in timeline if item['kind'] == 'steps']
+    assert [item['run_id'] for item in groups] == ['run-1', 'run-2']
+    # Строки завершённого хода хранятся отдельно, а текущий ход — в `activity`.
+    assert view.group_rows()['run-1'][0]['row_id'] == 'c1'
+    assert view.activity[0]['row_id'] == 'c2'
+    assert [item['active'] for item in groups] == ['0', '1']
 
 
 def test_cancelled_answer_keeps_its_steps_group() -> None:
@@ -228,6 +233,30 @@ def test_history_and_previous_turns_are_not_streaming() -> None:
         ('user', 'run-2', ''),
         ('assistant', 'run-2', '1'),
     ]
+
+
+def test_hydrated_reasoning_restores_block_without_empty_steps_group() -> None:
+    """После reload рассуждения последнего хода берутся из журнала, пустой группы нет."""
+    events = [
+        SimpleNamespace(kind=EventKind.REASONING_DELTA, seq=0, payload={'text': 'думаю'}),
+        SimpleNamespace(kind=EventKind.MESSAGE_FINAL, seq=1, payload={'text': 'ответ'}),
+    ]
+    group = activity_group_from_events(events, run_id='run-1')
+    view = ChatView(
+        messages=[
+            {'role': 'user', 'text': 'вопрос', 'caveat': '', 'run_id': 'run-1', 'rating': '0'},
+            {'role': 'assistant', 'text': 'ответ', 'caveat': '', 'run_id': 'run-1', 'rating': '0'},
+        ],
+        _archived_groups=[group] if group is not None else [],
+    )
+
+    timeline = view.timeline
+    answer = next(item for item in timeline if item.get('role') == 'assistant')
+    assert group is not None
+    assert group['reasoning'] == 'думаю'
+    assert [item['kind'] for item in timeline] == ['message', 'message']
+    assert answer['reasoning'] == 'думаю'
+    assert answer['reasoning_collapsed'] == '1'
 
 
 def test_steering_resets_partial_answer_before_continuation() -> None:

@@ -25,6 +25,7 @@ from src.ui_reflex.i18n import (
     LOCALES,
     I18nState,
     catalog_for,
+    error_hint,
     format_date,
     format_datetime,
     format_short_datetime,
@@ -41,8 +42,8 @@ _MOMENT = datetime(2026, 11, 14, 13, 30, tzinfo=UTC)
 #: канонический JSON (`sort_keys`, компактные разделители). Меняется только
 #: вместе с осознанной правкой текстов и новыми ключами раздела.
 _SNAPSHOT: dict[str, tuple[int, int, str]] = {
-    'ru': (806, 64_717, '586ad515da1109d290785deb86500443b49385103928990529def1b79da5ec6a'),
-    'en': (806, 46_309, '429332db9e4ab83eb2c43e694dc324e31079ba02a00b3993b21242d5378981c0'),
+    'ru': (990, 82_734, '8ae4be55201214b8e79da742ee5b124ac440ff83a67be3e455fca21d2b05b1d0'),
+    'en': (990, 58_843, '2a5e0c71c139085ada5f1cad19b087059495e989be7623e579e55bd98d7d34e4'),
 }
 
 
@@ -155,12 +156,26 @@ def test_unknown_key_fails_fast() -> None:
         resolve('nav.missing')
 
 
-def test_translate_error_prefers_code_then_message() -> None:
-    """Известный код переводится, неизвестный отдаёт серверный текст как есть."""
+def test_translate_error_hides_unknown_server_message() -> None:
+    """Известный код переводится, неизвестный — общее сообщение, а не серверный текст."""
     assert translate_error('too_many_attempts', 'en') == CATALOGS['en']['errors.too_many_attempts']
     assert translate_error('too_many_attempts') == CATALOGS['ru']['errors.too_many_attempts']
-    assert translate_error('future_code', 'en', message='Серверное сообщение') == 'Серверное сообщение'
+    assert translate_error('future_code', 'en', message='Серверное сообщение') == CATALOGS['en']['errors.internal']
+    assert translate_error('', 'ru', message='Серверное сообщение') == CATALOGS['ru']['errors.internal']
     assert translate_error('future_code', 'en') == CATALOGS['en']['errors.internal']
+
+
+def test_error_hint_prefers_reason_then_code_then_empty() -> None:
+    """Подсказка конкретизирует причину, иначе даёт совет по коду, иначе молчит."""
+    assert (
+        error_hint('provider_unavailable', 'en', reason='invalid_key')
+        == CATALOGS['en']['error_reasons.provider_unavailable_invalid_key']
+    )
+    assert (
+        error_hint('provider_unavailable', 'ru', reason='unknown') == CATALOGS['ru']['error_hints.provider_unavailable']
+    )
+    assert error_hint('too_many_attempts', 'ru') == CATALOGS['ru']['error_hints.too_many_attempts']
+    assert error_hint('future_code', 'ru') == ''
 
 
 def test_catalog_for_falls_back_to_default_locale() -> None:
@@ -207,9 +222,8 @@ def test_messages_is_a_bounded_json_primitive() -> None:
     """Словарь уходит в состояние сессии: только строки и разумный размер."""
     payload = json.dumps(CATALOGS['ru'], ensure_ascii=False).encode('utf-8')
     assert all(isinstance(key, str) and isinstance(value, str) for key, value in CATALOGS['ru'].items())
-    # Бюджет ограничивает объём состояния, а не число экранов: 995 ключей — это
-    # 80.6 КБ. Порог 128 КБ оставляет запас примерно на 500 ключей; когда он
-    # кончится, следующий шаг — деление каталога на группы, а не новый порог.
+    # Бюджет ограничивает объём состояния: 1195 ключей — это 95.1 КБ при пороге
+    # 128 КБ. Когда запас кончится, каталог делим на группы, а не поднимаем порог.
     assert len(payload) < 128_000, f'каталог вырос до {len(payload)} байт: делите на группы'
 
 

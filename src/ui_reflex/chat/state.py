@@ -22,21 +22,26 @@ Reuse-слой: `src.application` use cases и `src.bootstrap` container. UI н�
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import reflex as rx
 
 from src.application.errors import ApplicationError, BusyError
 from src.application.identity.user_locale import DEFAULT_LOCALE
+from src.application.shared.query_limits import MAX_EVENT_PAGE
 from src.bootstrap import get_app_container
 from src.infrastructure.config.reflex import ReflexSettings
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.chat import feedback as chat_feedback, hitl as chat_hitl, models as chat_models
+from src.ui_reflex.chat import agents as chat_agents, feedback as chat_feedback, models as chat_models
 from src.ui_reflex.chat.activity_state import ActivityUiState
 from src.ui_reflex.chat.conversation import BUSY_STATUSES, FOLLOW_POLICY, ConversationCore
 from src.ui_reflex.i18n import format_short_datetime, resolve, translate_error
-from src.ui_reflex.projection import STOP_STATUSES, ChatView, approval_view, share_link_view
+from src.ui_reflex.projection import STOP_STATUSES, ChatView, activity_group_from_events, share_link_view
+from src.ui_reflex.projection.chat import approval_receipts_from_events
 from src.ui_reflex.workspace.sections.errors import execution_unavailable_notice
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _log = get_logger(__name__)
 
@@ -70,6 +75,40 @@ def _share_expiry_label(value: datetime | None, locale: str = DEFAULT_LOCALE) ->
     return format_short_datetime(value, locale) if value is not None else '—'
 
 
+def _last_completed_run_id(messages: Sequence[Any], *, active_run_id: str) -> str:
+    """Запуск последнего завершённого хода: ответ, не принадлежащий активному run.
+
+    Активный запуск переигрывается из журнала целиком, поэтому его группа шагов
+    восстанавливается отдельно; восстановление последнего завершённого хода не
+    должно перехватить его `run_id`.
+    """
+    for message in reversed(messages):
+        run_id = str(getattr(message, 'run_id', '') or '')
+        if getattr(message, 'role', '') == 'assistant' and run_id and run_id != active_run_id:
+            return run_id
+    return ''
+
+
+#: Сколько страниц журнала дочитывать при восстановлении шагов после reload.
+#: Предел ограничивает объём чтения: старые ходы остаются за «Историей».
+_HYDRATION_MAX_PAGES = 5
+
+
+async def _run_activity_events(query: Any, *, run_id: str, user_id: str) -> list[Any]:
+    """Дочитать журнал одного запуска постранично, не выгружая всю историю."""
+    events: list[Any] = []
+    cursor = -1
+    for _ in range(_HYDRATION_MAX_PAGES):
+        page = await query.execute(run_id=run_id, actor_user_id=user_id, after_seq=cursor, limit=MAX_EVENT_PAGE)
+        events.extend(page.events)
+        if not page.events or page.next_seq <= cursor:
+            break
+        cursor = page.next_seq
+        if cursor >= page.run.last_seq:
+            break
+    return events
+
+
 def _sharing_enabled() -> bool:
     """Вернуть, разрешены ли ссылки на разговор.
 
@@ -90,6 +129,8 @@ class ChatState(ConversationCore, rx.State):
     """Основной чат: проекция, история разговоров и ссылки на них."""
 
     conversations: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    #: Каталог агентов для переключателя welcome: метаданные из application.
+    agent_options: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     active_conversation: str = ''
     #: Ссылка на read-only просмотр создаётся только владельцем разговора.
     share_enabled: bool = True
@@ -105,6 +146,21 @@ class ChatState(ConversationCore, rx.State):
     def has_conversations(self) -> bool:
         """Есть ли сохранённые разговоры в истории."""
         return bool(self.conversations)
+
+    @rx.var
+    def effective_agent_id(self) -> str:
+        """Агент, который уйдёт в ход: явный выбор либо серверный дефолт.
+
+        Пустой `selected_agent_id` не заменяется здесь на имя агента в
+        `modes`: серверный fallback остаётся источником истины, а подсветка
+        переключателя показывает дефолтного агента каталога.
+        """
+        if self.selected_agent_id:
+            return self.selected_agent_id
+        return next(
+            (item['agent_id'] for item in self.agent_options if item.get('is_default') == 'true'),
+            '',
+        )
 
     @rx.var
     def conversation_title(self) -> str:
@@ -140,11 +196,27 @@ class ChatState(ConversationCore, rx.State):
         return self.share_notice != '' or bool(self.share_links)
 
     @rx.event
-    def use_starter(self, text: str) -> Any:
-        """Подставить подсказку в черновик и вернуть фокус полю, не отправляя ход."""
-        self.selected_agent_id = ''
-        self.draft = text
+    def use_starter(self, agent_id: str, message: str = '') -> Any:
+        """Выбрать агента стартовой карточки и заполнить черновик, не отправляя ход.
+
+        Подсказка принадлежит конкретному агенту: иначе первый же ход ушёл бы в
+        дефолтного агента, а текст описывал бы другую роль. Если карточка
+        передала свой текст, черновик получает его; иначе берётся готовый запрос
+        из метаданных application. Фокус переводится в поле, отправку делает
+        пользователь.
+        """
+        option = next((item for item in self.agent_options if item['agent_id'] == agent_id), None)
+        self.selected_agent_id = agent_id
+        if str(message or '').strip():
+            self.draft = message
+        elif option is not None:
+            self.draft = option['starter_message']
         return rx.call_script("document.querySelector('[data-chat-input]')?.focus()")
+
+    @rx.event
+    def select_agent(self, agent_id: str) -> None:
+        """Выбрать агента для следующих ходов, не трогая черновик и ленту."""
+        self.selected_agent_id = agent_id
 
     @rx.event
     def set_history_open(self, value: bool) -> None:
@@ -167,6 +239,10 @@ class ChatState(ConversationCore, rx.State):
         self._principal_user_id = user_id
         conversation_id = str(dict(self.router.page.params or {}).get('conversation_id') or '')
         route_is_chat = self._on_chat_route()
+        if not route_is_chat:
+            # Уход с маршрута чата останавливает наблюдение: открытого разговора
+            # на экране больше нет, а фоновая петля продолжила бы читать БД.
+            self._stop_watcher()
         # Композер живёт и на стартовом экране: без каталога его селектор
         # моделей пуст, хотя это тот же компонент, что в чате.
         route_has_composer = route_is_chat or self._on_today_route()
@@ -175,6 +251,8 @@ class ChatState(ConversationCore, rx.State):
             # не перечитывает ленту: follower продолжает с текущего курсора.
             # Каталог моделей — исключение: провайдера могли добавить в настройках.
             await chat_models.load_model_options(self, get_app_container(), user_id=user_id, locale=self.locale)
+            await chat_agents.load_agent_options(self, get_app_container())
+            yield type(self).watch_conversation
             return
         try:
             container = get_app_container()
@@ -190,6 +268,7 @@ class ChatState(ConversationCore, rx.State):
         # на `/docs`, `/history` это лишние чтения провайдеров и таблицы чатов.
         if route_has_composer:
             await chat_models.load_model_options(self, container, user_id=user_id, locale=self.locale)
+            await chat_agents.load_agent_options(self, container)
         if route_is_chat:
             loaded = await self._load_conversations(container, user_id=user_id)
             if loaded is not None:
@@ -443,6 +522,41 @@ class ChatState(ConversationCore, rx.State):
         if redirect is not None:
             yield redirect
 
+    async def _hydrate_last_turn(
+        self, container: Any, *, user_id: str, run_id: str
+    ) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+        """Восстановить группу шагов и журнальные квитанции HITL последнего хода.
+
+        Читается только журнал указанного запуска: полная история шагов после
+        reload не нужна, старые ходы остаются за ленивой «Историей».
+        """
+        query = getattr(container, 'get_run_snapshot_query', None)
+        if query is None or not run_id:
+            return None, []
+        try:
+            events = await _run_activity_events(query, run_id=run_id, user_id=user_id)
+            group = activity_group_from_events(events, run_id=run_id, locale=self.locale, logger=_log)
+            receipts = approval_receipts_from_events(events, run_id=run_id, locale=self.locale, logger=_log)
+            return group, receipts
+        except ApplicationError as exc:
+            _log.warning(
+                'reflex: шаги завершённого хода не прочитаны',
+                extra={'conversation_id': self._conversation_id, 'run_id': run_id, 'code': exc.code},
+            )
+            return None, []
+        except Exception as exc:  # noqa: BLE001 - восстановление шагов не ломает открытие чата
+            # Сбой проекционной сборки деградирует до пустой группы, а не роняет чат.
+            _log.warning(
+                'reflex: шаги завершённого хода не восстановлены',
+                extra={'conversation_id': self._conversation_id, 'run_id': run_id, 'error_type': type(exc).__name__},
+            )
+            return None, []
+
+    async def _hydrate_step_group(self, container: Any, *, user_id: str, run_id: str) -> dict[str, Any] | None:
+        """Восстановить только группу шагов завершённого хода (обёртка для совместимости)."""
+        group, _receipts = await self._hydrate_last_turn(container, user_id=user_id, run_id=run_id)
+        return group
+
     async def _open_conversation(self, conversation_id: str, *, force: bool) -> Any:  # noqa: PLR0911 - линейные отказы
         """Загрузить разговор и, если есть активный run, начать его чтение."""
         if (self.status in BUSY_STATUSES and not force) or not conversation_id:
@@ -500,14 +614,32 @@ class ChatState(ConversationCore, rx.State):
             }
             for item in page.messages
         ]
-        # История приходит без журнала шагов: лента строится только из сообщений,
-        # иначе после reload пузыри не отрисуются (timeline — источник рендера).
-        history_view = ChatView()
-        history_view.messages = [dict(item) for item in self._messages]
-        self.timeline = [dict(item) for item in history_view.timeline]
+        # Позиция истории — база для триггера «появились новые сообщения».
+        self._watch_message_seq = page.messages[-1].seq if page.messages else 0
         self._notify('', 'info')
         await self._load_share_links()
         run_state = await self._read_run_state(container, user_id=user_id)
+        active_run_id = run_state.active.run.run_id if run_state is not None and run_state.active is not None else ''
+        step_group, receipts = await self._hydrate_last_turn(
+            container,
+            user_id=user_id,
+            run_id=_last_completed_run_id(page.messages, active_run_id=active_run_id),
+        )
+        # История приходит без журнала шагов: лента строится из сообщений, одной
+        # восстановленной группы последнего хода и его квитанций HITL; старые
+        # ходы — за «Историей».
+        history_view = ChatView(
+            messages=[dict(item) for item in self._messages],
+            _archived_groups=[step_group] if step_group is not None else [],
+            receipts=[dict(item) for item in receipts],
+            locale=self.locale,
+        )
+        # `_sync` публикует карту раньше ленты: `timeline` ссылается на
+        # `activity_groups[run_id]`, поэтому тот же порядок держим и здесь.
+        self._step_groups = history_view.group_headers()
+        self.activity_groups = history_view.group_rows()
+        self._receipts = [dict(item) for item in history_view.receipts]
+        self.timeline = [dict(item) for item in history_view.timeline]
         if run_state is None:
             return
         if run_state.active is None:
@@ -515,33 +647,25 @@ class ChatState(ConversationCore, rx.State):
             # после reload экран показывал бы «готов» и терял причину исхода.
             if run_state.terminal is not None:
                 self._restore_terminal(run_state.terminal)
+                # Восстановленный терминал уже сверен с историей. Активный
+                # запуск сюда не пишется: после его завершения watcher один раз
+                # перечитает историю и восстановит исход.
+                self._watch_latest = run_state.terminal.run.run_id
             # Очередь принадлежит конкретному запуску: после смены разговора
             # показываем только то, что сервер отдаёт для восстановленного run.
             await self._load_outbox(user_id)
+            yield type(self).watch_conversation
             return
         snapshot = run_state.active
-        try:
-            proposals = await container.get_proposals_query.execute(
-                proposal_ids=tuple(chat_hitl.approval_ids(list(snapshot.events))),
-                actor_user_id=user_id,
-            )
-        except Exception as exc:  # noqa: BLE001 - карточки не должны рвать открытие чата
-            _log.error(
-                'reflex: карточки HITL не загружены',
-                extra={
-                    'conversation_id': self._conversation_id,
-                    'proposal_ids': chat_hitl.approval_ids(list(snapshot.events)),
-                    'error_type': type(exc).__name__,
-                },
-                exc_info=True,
-            )
-            proposals = ()
-        cards = {proposal.proposal_id: approval_view(proposal, locale=self.locale) for proposal in proposals}
+        cards = await self._cards_for_events(container, user_id=user_id, events=snapshot.events)
         self._apply_snapshot(snapshot, cards)
+        self._watch_attached[snapshot.run.run_id] = snapshot.run.status.value
         await self._load_outbox(user_id)
         if self.status in STOP_STATUSES:
+            yield type(self).watch_conversation
             return
         yield type(self).follow_run
+        yield type(self).watch_conversation
 
     def _on_chat_route(self) -> bool:
         """Текущий маршрут — чат: `/chat` или `/chat/<id>`.

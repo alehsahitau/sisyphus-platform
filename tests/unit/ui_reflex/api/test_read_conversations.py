@@ -28,7 +28,7 @@ class _ReadModel:
 def _summary() -> ConversationSummary:
     return ConversationSummary(
         conversation_id='c-1',
-        title='Подготовка резюме',
+        title='Подготовка плана',
         agent_id='assistant',
         created_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
         updated_at=datetime(2026, 12, 10, 10, 0, tzinfo=UTC),

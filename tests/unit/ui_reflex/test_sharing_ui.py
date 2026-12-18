@@ -34,7 +34,7 @@ def _page() -> SharedConversationPage:
         conversation_id='conv-1',
         user_id=_USER,
         thread_id='conv-1',
-        title='Разбор резюме',
+        title='Разбор задачи',
         created_at=_NOW,
         updated_at=_NOW,
     )
@@ -47,7 +47,7 @@ def _page() -> SharedConversationPage:
                 message_id='m1',
                 run_id='r1',
                 role='user',
-                content='Разбери резюме',
+                content='Разбери задачу',
             ),
             MessageRecord(
                 conversation_id='conv-1',
@@ -115,8 +115,8 @@ async def test_shared_state_loads_frozen_page(monkeypatch: pytest.MonkeyPatch) -
 
     assert state.loaded is True
     assert state.notice == ''
-    assert state.conversation_title == 'Разбор резюме'
-    assert [item['text'] for item in state.messages] == ['Разбери резюме', 'Готово']
+    assert state.conversation_title == 'Разбор задачи'
+    assert [item['text'] for item in state.messages] == ['Разбери задачу', 'Готово']
     assert state.messages[1]['caveat'] == 'проверка не выполнена'
     assert state.shared_at_label == '02.11.2026 12:00'
     assert state.has_messages is True
@@ -177,8 +177,8 @@ async def test_shared_state_loads_without_login(monkeypatch: pytest.MonkeyPatch)
 
     assert state.has_error is False
     assert state.notice == ''
-    assert state.conversation_title == 'Разбор резюме'
-    assert [item['text'] for item in state.messages] == ['Разбери резюме', 'Готово']
+    assert state.conversation_title == 'Разбор задачи'
+    assert [item['text'] for item in state.messages] == ['Разбери задачу', 'Готово']
 
 
 async def test_shared_state_honours_disabled_setting(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -10,6 +10,8 @@ from tests.unit.infrastructure._observability_helpers import _capture_json_logs,
 
 from src.application.mcp.dto import MCPServerView
 from src.infrastructure.logging import clear_log_context
+from src.ui_reflex.i18n import CATALOGS
+from src.ui_reflex.projection import mcp_server_view
 from src.ui_reflex.workspace.sections.history import load_runs
 from src.ui_reflex.workspace.sections.lifecycle import delete_account
 from src.ui_reflex.workspace.sections.mcp import (
@@ -179,6 +181,25 @@ async def test_load_mcp_failure_keeps_workspace_alive() -> None:
     assert view.mcp_servers == []
     assert view.mcp_tools == []
     assert 'Не удалось прочитать MCP-серверы' in view.mcp_notice
+
+
+def test_mcp_server_view_localizes_stored_last_error() -> None:
+    """Сырой серверный `last_error` не показывается в EN-интерфейсе как есть."""
+    server = SimpleNamespace(
+        server_id='srv-1',
+        name='example',
+        url='https://mcp.example.test',
+        status='error',
+        revision=2,
+        allow_data_egress=False,
+        last_error='MCP-сервер недоступен: проверьте URL и ключ доступа.',
+        tools=(),
+    )
+
+    view = mcp_server_view(server, locale='en')
+
+    assert view['last_error'] == CATALOGS['en']['errors.mcp_unavailable']
+    assert 'проверьте' not in view['last_error']
 
 
 async def test_load_llm_providers_disabled_explains_config() -> None:

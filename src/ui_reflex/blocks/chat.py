@@ -68,8 +68,16 @@ def answer_action(
 
 
 def copy_button() -> rx.Component:
-    """Копировать ответ: текст берёт клиентский обработчик из DOM сообщения."""
-    return answer_action('copy', label=t('chat.copy'), attrs={'data-answer-action': 'copy'})
+    """Копировать ответ: текст берёт клиентский обработчик из DOM сообщения.
+
+    `data-copied-label` несёт локализованное «Скопировано»: `transcript.js`
+    ставит его в `title` на время отметки, не читая каталог i18n сам.
+    """
+    return answer_action(
+        'copy',
+        label=t('chat.copy'),
+        attrs={'data-answer-action': 'copy', 'data-copied-label': t('chat.copied')},
+    )
 
 
 def message_bubble(item: Any, **options: Any) -> rx.Component:

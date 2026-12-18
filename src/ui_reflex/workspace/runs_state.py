@@ -72,6 +72,8 @@ class RunsState(rx.State):
     conversations: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     #: Поиск по названию разговора: поле раскрывается кнопкой с лупой.
     history_search_open: bool = False
+    #: Поиск был свёрнут: запоздалое событие поля не должно вернуть фильтр.
+    history_search_closed: bool = False
     history_query: str = ''
     #: Свёрнутый запрос для клиентской фильтрации: списки разговоров идут в
     #: дельте один раз, а совпадение считается по нормализованному полю строки.
@@ -225,13 +227,16 @@ class RunsState(rx.State):
     def toggle_history_search(self) -> None:
         """Раскрыть или свернуть поиск; при сворачивании запрос сбрасывается."""
         self.history_search_open = not self.history_search_open
+        self.history_search_closed = not self.history_search_open
         if not self.history_search_open:
             self.history_query = ''
             self.history_query_folded = ''
 
     @rx.event
     def set_history_query(self, value: str) -> None:
-        """Обновить строку поиска и её свёрнутую форму (явный сеттер в 0.11.0)."""
+        """Обновить строку поиска и её свёрнутую форму."""
+        if self.history_search_closed:
+            return
         self.history_query = value
         self.history_query_folded = fold_text(value)
 
@@ -303,6 +308,7 @@ class RunsState(rx.State):
         self.runs = []
         self.conversations = []
         self.history_search_open = False
+        self.history_search_closed = False
         self.history_query = ''
         self.history_query_folded = ''
         self.runs_limit = RUN_LIMIT

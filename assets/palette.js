@@ -38,12 +38,15 @@
 
   function apply(value) {
     if (!value) return;
-    document.documentElement.setAttribute('data-sis-palette', value);
+    if (document.documentElement.getAttribute('data-sis-palette') !== value) {
+      document.documentElement.setAttribute('data-sis-palette', value);
+    }
     applyAccent(value);
   }
 
   function remember(value) {
     try {
+      if (localStorage.getItem(STORAGE_KEY) === value) return;
       localStorage.setItem(STORAGE_KEY, value);
     } catch (error) {
       /* приватный режим: подсказка не сохранится, выбор из профиля работает */

@@ -29,6 +29,7 @@ _SETTINGS_ANCHORS: tuple[str, ...] = (
     'settings-appearance',
     'settings-language',
     'settings-models',
+    'settings-cli-tokens',
     'settings-shortcuts',
     'settings-data',
     'settings-diagnostics',
@@ -166,7 +167,7 @@ def test_account_deletion_needs_typed_confirmation() -> None:
     assert 'settings.data_title' in markup
     assert 'name:"confirm"' in markup
     assert 'settings.confirm_placeholder' in markup
-    assert '"data-action":"delete-cv-confirm"' not in markup
+    assert '"data-action":"delete-account-confirm"' not in markup
 
 
 def test_docs_is_two_panel_with_active_item_and_back_link() -> None:
@@ -205,6 +206,12 @@ def test_new_section_keys_exist_in_both_locales() -> None:
         'settings.nav_appearance',
         'settings.nav_language',
         'settings.nav_models',
+        'settings.nav_cli_tokens',
+        'settings.cli_tokens_title',
+        'settings.cli_tokens_copy',
+        'settings.cli_tokens_once_title',
+        'settings.cli_tokens_revoke_title',
+        'settings.cli_tokens_limit',
         'settings.nav_shortcuts',
         'settings.nav_data',
         'settings.nav_diagnostics',
@@ -233,8 +240,8 @@ def _heading_counts(component: rx.Component) -> tuple[int, int]:
     return markup.count('as:"h1"'), markup.count('as:"h2"')
 
 
-def test_settings_has_one_page_title_and_six_section_headings() -> None:
-    """Заголовок экрана один, а секции (оформление, язык, модели и т. д.) — второй уровень."""
+def test_settings_has_one_page_title_and_seven_section_headings() -> None:
+    """Заголовок экрана один, а секции (оформление, язык, модели, токены и т. д.) — второй уровень."""
     # Arrange
     component = _settings_content()
 
@@ -242,7 +249,7 @@ def test_settings_has_one_page_title_and_six_section_headings() -> None:
     h1_count, h2_count = _heading_counts(component)
 
     # Assert
-    assert (h1_count, h2_count) == (1, 6)
+    assert (h1_count, h2_count) == (1, 7)
 
 
 def test_language_section_title_is_a_section_heading() -> None:

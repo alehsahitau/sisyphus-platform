@@ -26,10 +26,8 @@ def _workspace() -> NotificationsState:
 def _notification(
     notification_id: str = 'ntf_1', *, kind: NotificationKind = NotificationKind.GOAL_READY
 ) -> Notification:
-    """Уведомление цели или цикла для проверок."""
-    artifact = (
-        NotificationArtifactType.GOAL if kind is NotificationKind.GOAL_READY else NotificationArtifactType.WATCH_CYCLE
-    )
+    """Уведомление цели для проверок."""
+    artifact = NotificationArtifactType.GOAL
     return Notification(
         notification_id=notification_id,
         user_id='user-a',

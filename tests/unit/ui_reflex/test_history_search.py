@@ -32,7 +32,7 @@ def test_empty_query_returns_every_conversation() -> None:
     """Пустой запрос показывает всё загруженное окно и не меняет источник."""
     # Arrange
     state = _runs()
-    state.conversations = [_conversation('Разбор резюме'), _conversation('Вакансии')]
+    state.conversations = [_conversation('Разбор задачи'), _conversation('Исследования')]
 
     # Act
     filtered = state.filtered_conversations
@@ -46,14 +46,14 @@ def test_query_filters_by_title_case_insensitive() -> None:
     """Поиск ищет подстроку в названии без учёта регистра и пробелов по краям."""
     # Arrange
     state = _runs()
-    state.conversations = [_conversation('Разбор резюме'), _conversation('План развития')]
-    state.set_history_query('  РЕЗЮМЕ ')
+    state.conversations = [_conversation('Разбор задачи'), _conversation('План развития')]
+    state.set_history_query('  ЗАДАЧИ ')
 
     # Act
     filtered = state.filtered_conversations
 
     # Assert
-    assert [item['title'] for item in filtered] == ['Разбор резюме']
+    assert [item['title'] for item in filtered] == ['Разбор задачи']
     assert state.has_filtered_conversations is True
 
 
@@ -61,8 +61,8 @@ def test_query_without_matches_reports_empty_result() -> None:
     """Нет совпадений — пустой список и честный флаг для пустого состояния."""
     # Arrange
     state = _runs()
-    state.conversations = [_conversation('Разбор резюме')]
-    state.set_history_query('вакансия')
+    state.conversations = [_conversation('Разбор задачи')]
+    state.set_history_query('несуществующее')
 
     # Act / Assert
     assert state.filtered_conversations == []
@@ -73,8 +73,8 @@ def test_closing_search_resets_query() -> None:
     """Сворачивание поля сбрасывает запрос: старый фильтр не прячет список."""
     # Arrange
     state = _runs()
-    state.history_search_open = True
-    state.set_history_query('резюме')
+    state.toggle_history_search()
+    state.set_history_query('задачи')
 
     # Act
     state.toggle_history_search()
@@ -82,6 +82,25 @@ def test_closing_search_resets_query() -> None:
     # Assert
     assert state.history_search_open is False
     assert state.history_query == ''
+    assert state.history_query_folded == ''
+
+
+def test_stale_query_after_close_cannot_refilter() -> None:
+    """Запоздалое событие поля после сворачивания не возвращает фильтр."""
+    # Arrange
+    state = _runs()
+    state.conversations = [_conversation('Разбор задачи'), _conversation('План развития')]
+    state.toggle_history_search()
+    state.set_history_query('задачи')
+    state.toggle_history_search()
+
+    # Act
+    state.set_history_query('задачи')
+
+    # Assert
+    assert state.history_query == ''
+    assert state.history_query_folded == ''
+    assert state.filtered_conversations == state.conversations
 
 
 def test_history_screen_has_search_control() -> None:
@@ -93,6 +112,33 @@ def test_history_screen_has_search_control() -> None:
     assert 'set_history_query' in markup
 
 
+def test_history_query_debounce_lives_on_client() -> None:
+    """Ввод буферизует DebounceInput на клиенте, а не серверное событие."""
+    # Arrange
+    handler = vars(RunsState)['set_history_query']
+
+    # Act
+    markup = _markup(_history_content())
+
+    # Assert
+    assert 'debounce' not in handler.event_actions
+    assert 'DebounceInput' in markup
+    assert 'debounceTimeout:300' in markup
+    assert '["debounce"]' not in markup
+
+
+def test_closing_search_is_not_debounced() -> None:
+    """Сворачивание поля сбрасывает запрос сразу, без паузы debounce."""
+    # Arrange
+    toggle = vars(RunsState)['toggle_history_search']
+
+    # Act
+    actions = toggle.event_actions
+
+    # Assert
+    assert 'debounce' not in actions
+
+
 def test_search_button_is_linked_to_the_field() -> None:
     """Кнопка сообщает состояние раскрытия и связана с полем по `id`."""
     markup = _markup(_history_content())
@@ -100,3 +146,5 @@ def test_search_button_is_linked_to_the_field() -> None:
     assert '"aria-controls":"history-search"' in markup
     assert '"aria-expanded"' in markup
     assert 'id:"history-search"' in markup
+    assert '"aria-label"' in markup
+    assert '"data-history-search":"true"' in markup

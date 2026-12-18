@@ -122,6 +122,20 @@ async def test_service_routes_are_no_store() -> None:
         assert _cache_control(messages) == 'no-store', path
 
 
+async def test_reflex_service_routes_are_no_store() -> None:
+    """Обмен сессией и служебные подпути `/_reflex/` не кэшируются как HTML.
+
+    `/_reflex/session` — JSON `POST`, который браузер шлёт для получения
+    сессионной cookie; ответ не должен попадать в кэш. `/_reflex/cookies/sync`
+    — служебный подпуть, и раньше он получал HTML-политику `must-revalidate`,
+    потому что префикс не был исключён из страниц.
+    """
+    for path, method in (('/_reflex/session', 'POST'), ('/_reflex/cookies/sync', 'GET')):
+        messages, _ = await _run(path, method=method)
+
+        assert _cache_control(messages) == 'no-store', path
+
+
 async def test_root_files_must_revalidate_and_icons_are_cached() -> None:
     """Корневые файлы ревалидируются, иконки получают ограниченный час."""
     for path in ('/shortcuts.js', '/palette.js', '/motion.css', '/manifest.json', '/favicon.ico'):

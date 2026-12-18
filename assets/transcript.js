@@ -57,6 +57,14 @@
     return element.scrollHeight - element.scrollTop - element.clientHeight;
   }
 
+  // Кнопка «Вниз» включается атрибутом, а не отдельным рендером: CSS-сосед
+  // показывает её, пока лента откреплена от низа.
+  function setUnpinned(unpinned) {
+    if (!transcript) return;
+    if (unpinned) transcript.setAttribute('data-unpinned', 'true');
+    else transcript.removeAttribute('data-unpinned');
+  }
+
   function jumpToBottom() {
     if (!transcript) return;
     lastScrollHeight = transcript.scrollHeight;
@@ -82,6 +90,7 @@
   function pinAndGlide() {
     sync();
     pinned = true;
+    setUnpinned(false);
     glideToBottom();
   }
 
@@ -123,6 +132,7 @@
     if (transcript) {
       transcript.addEventListener('scroll', onScroll, {passive: true});
       pinned = true;
+      setUnpinned(false);
       jumpToBottom();
     }
   }
@@ -130,6 +140,7 @@
   function onScroll() {
     if (!transcript) return;
     pinned = distanceToBottom(transcript) <= STICK_THRESHOLD_PX;
+    setUnpinned(!pinned);
   }
 
   function transcriptIdle() {
@@ -358,6 +369,21 @@
     return text;
   }
 
+  // Повторное копирование на той же кнопке перезапускает отметку: прежний
+  // таймер снял бы её раньше нового. Идентификатор живёт на узле кнопки.
+  function markCopied(node, copied) {
+    node.setAttribute('data-copied', copied ? 'true' : 'false');
+    // Подпись «Скопировано» приходит из каталога i18n (`data-copied-label`):
+    // нативный title заменяет подсказку на время отметки, не читая локаль.
+    const copiedLabel = node.getAttribute('data-copied-label');
+    if (copied && copiedLabel) node.setAttribute('title', copiedLabel);
+    window.clearTimeout(node.copyResetTimer);
+    node.copyResetTimer = window.setTimeout(() => {
+      node.removeAttribute('data-copied');
+      node.removeAttribute('title');
+    }, COPIED_MARK_MS);
+  }
+
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' || event.shiftKey) return;
     if (event.target instanceof Element && event.target.closest('[data-chat-input]')) {
@@ -372,13 +398,19 @@
       pinAndGlide();
     }
 
+    const bottom = target.closest('[data-transcript-action="bottom"]');
+    if (bottom) {
+      event.preventDefault();
+      pinAndGlide();
+      return;
+    }
+
     const copy = target.closest('[data-answer-action="copy"]');
     if (!copy) return;
     const text = answerText(copy);
     if (!text) return;
     copyText(text).then((copied) => {
-      copy.setAttribute('data-copied', copied ? 'true' : 'false');
-      window.setTimeout(() => copy.removeAttribute('data-copied'), COPIED_MARK_MS);
+      markCopied(copy, copied);
     });
   }, true);
 

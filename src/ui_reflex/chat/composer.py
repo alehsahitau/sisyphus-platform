@@ -8,8 +8,10 @@
 смешивается с основным разговором.
 
 Модель и глубина остаются в поповере `Параметры`: в поле ввода нет второй
-строки настроек, поэтому на узком экране композер не растёт. `data-model-select`
-и `data-reasoning-select` живут на элементах выбора, как и раньше.
+строки настроек, поэтому на узком экране композер не растёт. Выбранные значения
+показывает триггер — на широком экране текстом, ниже `md` остаётся иконка.
+`data-model-select` и `data-reasoning-select` живут на элементах выбора, как и
+раньше.
 """
 
 from __future__ import annotations
@@ -21,12 +23,35 @@ import reflex as rx
 from src.ui_reflex.chat.composer_actions import composer_action, mic_status
 from src.ui_reflex.chat.models import REASONING_ORDER
 from src.ui_reflex.chat.state import ChatState
+from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
-from src.ui_reflex.design.links import link_button
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
 
 __all__ = ['composer_card']
+
+#: Ширина меню контекста: длинные названия объектов переносятся.
+_CONTEXT_PANEL_WIDTH = '22rem'
+_CONTEXT_PANEL_MAX_HEIGHT = '26rem'
+
+#: Строка меню контекста: та же геометрия, что у пунктов меню списков.
+_CONTEXT_OPTION_ROW: dict[str, Any] = {
+    'display': 'flex',
+    'align_items': 'center',
+    'justify_content': 'start',
+    'width': '100%',
+    'box_sizing': 'border-box',
+    'min_height': SIZES.touch_compact,
+    'padding': f'{SPACE.gap_xs} {SPACE.gap_sm}',
+    'border': 'none',
+    'border_radius': RADII.control,
+    'background': 'transparent',
+    'color': TOKENS.text_primary,
+    'cursor': 'pointer',
+    'font_family': 'inherit',
+    'font_size': TYPE.body_sm,
+    'text_align': 'left',
+}
 
 
 def _mode_chip(
@@ -64,9 +89,9 @@ def _mode_chip(
 def _mode_menu(*, show_label: bool = False, state: Any = ChatState) -> rx.Component:
     """Параметры ответа: модель и глубина — в поповере, а не в строке ввода.
 
-    `show_label` включает видимую подпись «Параметры» для композера-карточки;
-    в шапке панели чата остаётся иконка с `aria-label`, чтобы строка состояния
-    не конкурировала с действиями раздела.
+    `show_label` включает видимую подпись «Параметры» и живые значения выбора
+    для композера-карточки; в шапке панели чата остаётся иконка с `aria-label`,
+    чтобы строка состояния не конкурировала с действиями раздела.
     """
     trigger: list[Any] = [rx.icon('sliders-horizontal', size=ICONS.md)]
     if show_label:
@@ -77,11 +102,31 @@ def _mode_menu(*, show_label: bool = False, state: Any = ChatState) -> rx.Compon
                 display=rx.breakpoints(initial='none', md='inline'),
             )
         )
+        # Живая подпись выбора видна без поповера; ниже `md` и в виджете
+        # поддержки остаётся иконка — там ширины хватает только на неё.
+        trigger.append(
+            rx.cond(
+                state.selected_model_label != '',
+                rx.text(
+                    state.selected_model_label + ' · ' + state.selected_reasoning,
+                    font_size='inherit',
+                    color=TOKENS.text_muted,
+                    truncate=True,
+                    max_width='10rem',
+                    min_width='0',
+                    display=rx.breakpoints(initial='none', md='inline'),
+                ),
+                rx.fragment(),
+            )
+        )
     component: rx.Component = rx.popover.root(
         rx.popover.trigger(
             rx.button(
                 *trigger,
+                # Нейтральный серый, как у чипов: коралловый акцент значит
+                # «основное действие», а не «настройки ответа».
                 variant='soft',
+                color_scheme='gray',
                 size='1',
                 min_height=SIZES.touch_compact,
                 gap=SPACE.gap_xs,
@@ -128,26 +173,214 @@ def _mode_menu(*, show_label: bool = False, state: Any = ChatState) -> rx.Compon
     return component
 
 
-def _context_chip(*, compact: bool = False) -> rx.Component:
-    """Чип «Контекст»: ссылка на память — подтверждённые данные ассистента.
+def _context_option(
+    *,
+    kind: str,
+    item_id: Any,
+    label: Any,
+    icon: str,
+    meta: Any,
+    state: Any,
+) -> rx.Component:
+    """Строка меню контекста: клик прикрепляет объект и закрывает поповер."""
+    component: rx.Component = rx.popover.close(
+        rx.el.button(
+            rx.hstack(
+                rx.icon(icon, size=ICONS.md, flex_shrink='0'),
+                rx.vstack(
+                    rx.text(
+                        label,
+                        font_size=TYPE.body_sm,
+                        color=TOKENS.text_primary,
+                        truncate=True,
+                        width='100%',
+                    ),
+                    rx.cond(
+                        meta != '',
+                        rx.text(
+                            meta,
+                            font_size=TYPE.micro,
+                            color=TOKENS.text_muted,
+                            truncate=True,
+                            width='100%',
+                        ),
+                        rx.fragment(),
+                    ),
+                    spacing='0',
+                    align_items='start',
+                    flex='1',
+                    min_width='0',
+                ),
+                spacing='2',
+                align='center',
+                width='100%',
+            ),
+            type='button',
+            on_click=state.attach_context(kind, item_id, label),
+            custom_attrs={'data-context-option': kind, 'data-context-id': item_id},
+            _hover={'background': TOKENS.surface_muted_bg},
+            _focus_visible=focus_outline(),
+            **_CONTEXT_OPTION_ROW,
+        )
+    )
+    return component
 
-    Поповер с неподтверждёнными полями был бы ложью о контексте, поэтому ссылка
-    честно ведёт в раздел, где данные живут и проверяются. Оформление — кнопка,
-    узел — один `<a>`: кнопка внутри ссылки давала бы два tab-stop на одно
-    действие. `compact` — только иконка: в виджете поддержки ширины на подписи
-    чипов не хватает, имя остаётся в `aria-label`.
+
+def _context_object_option(item: Any, *, state: Any) -> rx.Component:
+    """Подтверждённый объект платформы с нейтральной ссылкой `context_ref`."""
+    component: rx.Component = _context_option(
+        kind='goal',
+        item_id=item['context_ref'],
+        label=item['title'],
+        icon='target',
+        meta=item['context_ref'],
+        state=state,
+    )
+    return component
+
+
+def _context_empty(key: str) -> rx.Component:
+    """Честное пустое состояние меню контекста."""
+    component: rx.Component = rx.text(
+        t(key),
+        font_size=TYPE.body_sm,
+        color=TOKENS.text_muted,
+        white_space='normal',
+    )
+    return component
+
+
+def _context_panel(*, state: Any) -> rx.Component:
+    """Меню контекста: подтверждённые объекты платформы через `context_ref`."""
+    component: rx.Component = rx.popover.content(
+        rx.vstack(
+            rx.text(
+                t('chat.composer.context_menu'),
+                font_size=TYPE.meta,
+                weight='medium',
+                color=TOKENS.text_muted,
+            ),
+            rx.cond(
+                state.has_context_options,
+                rx.vstack(
+                    rx.foreach(state.context_options, lambda item: _context_object_option(item, state=state)),
+                    spacing='1',
+                    width='100%',
+                ),
+                _context_empty('common.empty_state'),
+            ),
+            spacing='2',
+            align_items='start',
+            width='100%',
+        ),
+        side='top',
+        align='start',
+        width=_CONTEXT_PANEL_WIDTH,
+        max_height=_CONTEXT_PANEL_MAX_HEIGHT,
+        overflow_y='auto',
+        padding=SPACE.gap_sm,
+        background=TOKENS.surface_card,
+        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        border_radius=RADII.card,
+        box_shadow=ELEVATION.card,
+        custom_attrs={'data-context-menu': 'true', 'aria-label': t('chat.composer.context_menu')},
+    )
+    return component
+
+
+def _context_trigger(*, compact: bool) -> rx.Component:
+    """Триггер меню контекста: кнопка, а не ссылка — клик не уводит с чата."""
+    children: list[Any] = [rx.icon('circle-user', size=ICONS.md, flex_shrink='0')]
+    if not compact:
+        children.append(
+            rx.text(
+                t('chat.composer.context'),
+                font_size='inherit',
+                display=rx.breakpoints(initial='none', md='inline'),
+            )
+        )
+    component: rx.Component = rx.popover.trigger(
+        rx.button(
+            *children,
+            type='button',
+            variant='soft',
+            color_scheme='gray',
+            size='1',
+            min_height=SIZES.touch_compact,
+            padding_x=SPACE.gap_sm,
+            gap=SPACE.gap_xs,
+            flex_shrink='0',
+            border_radius=RADII.control,
+            aria_label=t('chat.composer.context'),
+            custom_attrs={'data-composer-context': 'true'},
+        )
+    )
+    return component
+
+
+def _context_chip(*, compact: bool = False, state: Any = ChatState) -> rx.Component:
+    """Чип «Контекст»: поповер подтверждённых объектов без ухода с чата.
+
+    Список показывает только подтверждённые объекты платформы с нейтральной
+    ссылкой `context_ref`. Пустое меню честно говорит об отсутствии объектов.
+    `compact` — только иконка: в виджете поддержки ширины на подписи чипов не
+    хватает, имя остаётся в `aria-label`.
     """
-    component: rx.Component = link_button(
-        'chat.composer.context',
-        href='/memory',
-        icon='brain',
-        variant='soft',
-        size='sm',
-        custom_attrs={'data-composer-context': 'true'},
-        # На 390 подписи чипов не помещаются вместе с отправкой и микрофоном:
-        # иконка сохраняет действие, `aria-label` — его имя.
-        responsive_label=not compact,
-        icon_only=compact,
+    component: rx.Component = rx.popover.root(
+        _context_trigger(compact=compact),
+        _context_panel(state=state),
+        on_open_change=state.refresh_context_options,
+    )
+    return component
+
+
+def _context_attachment_chip(*, state: Any = ChatState) -> rx.Component:
+    """Чип прикреплённого объекта над полем: иконка, имя и снятие.
+
+    Серверного поля прикрепления в команде хода нет, поэтому чип остаётся
+    подсказкой черновика: текст хода не меняется. Кнопка снятия — `type='button'`,
+    иначе внутри формы она отправила бы сообщение вместо снятия.
+    """
+    icon = rx.match(
+        state.attached_context_kind,
+        ('goal', rx.icon('target', size=ICONS.sm)),
+        rx.icon('paperclip', size=ICONS.sm),
+    )
+    component: rx.Component = rx.hstack(
+        icon,
+        rx.text(
+            state.attached_context_label,
+            font_size=TYPE.meta,
+            color=TOKENS.text_primary,
+            truncate=True,
+            max_width='100%',
+            min_width='0',
+        ),
+        rx.button(
+            rx.icon('x', size=ICONS.sm),
+            type='button',
+            on_click=state.clear_context,
+            variant='ghost',
+            size='1',
+            aria_label=t('chat.composer.context_remove'),
+            title=t('chat.composer.context_remove'),
+            custom_attrs={'data-context-remove': 'true'},
+            margin='0',
+            padding='0',
+            min_width=SIZES.touch_compact,
+            min_height=SIZES.touch_compact,
+            flex_shrink='0',
+        ),
+        spacing='1',
+        align='center',
+        width='fit-content',
+        max_width='100%',
+        min_width='0',
+        padding=f'{SPACE.gap_xs} {SPACE.gap_sm}',
+        background=TOKENS.surface_muted_bg,
+        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        border_radius=RADII.pill,
+        custom_attrs={'data-context-chip': 'true'},
     )
     return component
 
@@ -266,7 +499,7 @@ def _composer_footer(*, state: Any = ChatState, compact: bool = False) -> rx.Com
     """
     component: rx.Component = rx.hstack(
         composer_action('attach'),
-        _context_chip(compact=compact),
+        _context_chip(compact=compact, state=state),
         _mode_menu(show_label=not compact, state=state),
         rx.spacer(),
         mic_status(),
@@ -370,13 +603,14 @@ def composer_card(*, dock: bool, state: Any = ChatState, compact: bool = False) 
                 'padding_right': f'max({SPACE.gap_md}, env(safe-area-inset-right))',
             }
         )
-    attrs: dict[str, str] = {'data-composer-card': 'true'}
+    attrs: dict[str, Any] = {'data-composer-card': 'true'}
     if dock:
         attrs['data-composer-dock'] = 'true'
     component: rx.Component = rx.box(
         rx.form(
             rx.vstack(
                 rx.cond(state.has_outbox, _outbox(state=state)),
+                rx.cond(state.has_context_attachment, _context_attachment_chip(state=state)),
                 _composer_field(state=state),
                 _composer_footer(state=state, compact=compact),
                 spacing='2',

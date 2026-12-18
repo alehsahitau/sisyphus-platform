@@ -8,14 +8,16 @@ Bearer-запросы разрешает внешняя middleware W3 и кла�
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, cast
 
 from starlette.requests import Request
 
 from src.application.errors import UnauthenticatedError
+from src.application.identity.auth import confirm_session
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.auth.http import error_response, read_session_cookie, same_origin
+from src.ui_reflex.auth.principal_scope import PRINCIPAL_SCOPE_KEY
 
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, Receive, Scope, Send
@@ -25,10 +27,6 @@ if TYPE_CHECKING:
 __all__ = ['PRINCIPAL_SCOPE_KEY', 'ApiCookieAuthMiddleware', 'principal']
 
 _log = get_logger(__name__)
-
-#: Единственная точка стыка с W3: проверенный principal в ASGI scope.
-#: Namespaced-ключ исключает коллизию с полями cookie-мидлвари.
-PRINCIPAL_SCOPE_KEY: Final = 'sisyphus.api_principal'
 
 
 def _headers(scope: Scope) -> dict[str, str]:
@@ -90,19 +88,27 @@ class ApiCookieAuthMiddleware:
             return
         container = get_app_container()
         token = read_session_cookie(_headers(scope).get('cookie', ''))
-        try:
-            session = await container.auth_service.resolve(token) if token else None
-        except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
+        confirmation = None
+        error_type = ''
+        if token:
+            try:
+                confirmation = await confirm_session(container.auth_service, token)
+            except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
+                error_type = type(exc).__name__
+        if confirmation is not None and confirmation.infrastructure_error:
+            error_type = confirmation.error_type or 'unknown'
+        if error_type:
             _log.warning(
                 'api: сессия не проверена',
                 extra={
                     'code': 'api_unavailable',
                     'http_status': 503,
-                    'error_type': type(exc).__name__,
+                    'error_type': error_type,
                 },
             )
             await _reject(scope, receive, send, 503, 'api_unavailable', 'Сервис временно недоступен.')
             return
+        session = confirmation.principal if confirmation is not None else None
         if session is None:
             _log.warning(
                 'api: запрос отклонён',

@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from src.application.events import EventKind, RunStatus
-from src.ui_reflex.projection import ChatView, run_activity_view
+from src.ui_reflex.projection import ChatView, activity_group_from_events, run_activity_view
 
 
 def _start(call_id: str = 'c1', tool: str = 'demo_tool', **extra: object) -> dict[str, object]:
@@ -258,7 +258,7 @@ def test_cancelled_run_marks_unfinished_rows() -> None:
 
 
 def test_new_turn_clears_previous_activity() -> None:
-    """След прошлого запуска не переезжает в новый ход."""
+    """Текущий блок очищается, но шаги прошлого хода остаются в ленте."""
     view = ChatView()
     view.start_turn('первый', run_id='run-1')
     view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start())
@@ -269,6 +269,10 @@ def test_new_turn_clears_previous_activity() -> None:
     assert view.has_activity is False
     assert view.activity_summary == ''
     assert view.answer_caveat == ''
+    # Шаги первого хода закреплены за своим сообщением, а не исчезают.
+    steps = [item for item in view.timeline if item['kind'] == 'steps']
+    assert [item['run_id'] for item in steps] == ['run-1']
+    assert view.group_rows()['run-1'][0]['row_id'] == 'c1'
 
 
 def test_duplicate_seq_is_ignored() -> None:
@@ -352,6 +356,28 @@ def test_run_activity_view_builds_rows_from_journal() -> None:
     assert rows[0]['duration'] == '1,4 с'
 
 
+def test_activity_group_from_events_restores_completed_turn() -> None:
+    """Группа завершённого хода собирается из журнала только его `run_id`."""
+    events = [
+        _Record(0, EventKind.TOOL_START, _start('c1', 'search_memory')),
+        _Record(1, EventKind.TOOL_RESULT, _result('c1', 'search_memory', duration_ms=1400)),
+    ]
+
+    group = activity_group_from_events(events, run_id='run-9')
+
+    assert group is not None
+    assert group['run_id'] == 'run-9'
+    assert group['active'] == '0'
+    assert group['rows'][0]['row_id'] == 'c1'
+    assert group['rows'][0]['run_id'] == 'run-9'
+    assert group['summary']
+
+
+def test_activity_group_from_events_is_none_without_steps() -> None:
+    """Запуск без шагов не получает пустую группу в ленте."""
+    assert activity_group_from_events([], run_id='run-9') is None
+
+
 def test_run_activity_view_is_empty_for_retentioned_run() -> None:
     """Если журнал вычищен, лента пустая, а не выдуманная."""
     assert run_activity_view([]) == []
@@ -374,6 +400,61 @@ def test_run_activity_view_keeps_error_rows() -> None:
     assert rows[0]['detail'] == 'источник недоступен'
 
 
+def test_run_activity_view_normalizes_alias_error_code_for_detail() -> None:
+    """Строка действия берёт подпись нормализованного кода, а не общий default."""
+    events = [
+        _Record(0, EventKind.TOOL_START, _start('c1', 'propose_memory')),
+        _Record(
+            1,
+            EventKind.TOOL_ERROR,
+            _result('c1', 'propose_memory', outcome='error', error_code='approval_pending'),
+        ),
+    ]
+
+    rows = run_activity_view(events)
+
+    assert rows[0]['status'] == 'error'
+    assert rows[0]['detail'] == 'данные изменились'
+
+
+def test_run_activity_view_includes_delegation_card() -> None:
+    """«История» показывает карточку субагента, а не теряет `delegation.*`.
+
+    Журнал хранит пять видов `delegation.*` (без `interrupt`), поэтому лента
+    завершённого запуска обязана собрать из них ту же карточку, что и живой
+    чат.
+    """
+    events = [
+        _Record(0, EventKind.DELEGATION_START, _delegation_start()),
+        _Record(1, EventKind.DELEGATION_DELTA, _delegation_delta(text='Проверил опыт. ')),
+        _Record(
+            2,
+            EventKind.DELEGATION_STATUS,
+            {'call_id': 'c1', 'subagent': 'quality_reviewer', 'status': 'complete'},
+        ),
+        _Record(
+            3,
+            EventKind.DELEGATION_RESULT,
+            {
+                'call_id': 'c1',
+                'subagent': 'quality_reviewer',
+                'outcome': 'ok',
+                'duration_ms': 900,
+                'error_code': '',
+                'scope': 'root',
+            },
+        ),
+    ]
+
+    rows = run_activity_view(events)
+
+    assert len(rows) == 1
+    assert rows[0]['is_subagent'] == '1'
+    assert rows[0]['subagent'] == 'quality_reviewer'
+    assert rows[0]['content'] == 'Проверил опыт. '
+    assert rows[0]['card_status'] == 'complete'
+
+
 def test_delegation_has_own_phrasing_and_scope() -> None:
     """Субагент показывается как проверка, а не как инструмент."""
     view = ChatView()
@@ -381,14 +462,14 @@ def test_delegation_has_own_phrasing_and_scope() -> None:
     view.apply(
         seq=0,
         kind=EventKind.DELEGATION_START,
-        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'scope': 'root'},
+        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'scope': 'root'},
     )
     view.apply(
         seq=1,
         kind=EventKind.DELEGATION_RESULT,
         payload={
             'call_id': 'c1',
-            'subagent': 'cv_quality_reviewer',
+            'subagent': 'quality_reviewer',
             'outcome': 'ok',
             'duration_ms': 900,
             'error_code': '',
@@ -408,14 +489,14 @@ def test_delegation_error_is_visible() -> None:
     view.apply(
         seq=0,
         kind=EventKind.DELEGATION_START,
-        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'scope': 'root'},
+        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'scope': 'root'},
     )
     view.apply(
         seq=1,
         kind=EventKind.DELEGATION_RESULT,
         payload={
             'call_id': 'c1',
-            'subagent': 'cv_quality_reviewer',
+            'subagent': 'quality_reviewer',
             'outcome': 'error',
             'duration_ms': 900,
             'error_code': 'internal',
@@ -461,14 +542,14 @@ def test_summary_omits_retry_tail_without_retries() -> None:
     assert 'retry' not in view.activity_summary
 
 
-def _delegation_start(call_id: str = 'c1', subagent: str = 'cv_quality_reviewer') -> dict[str, object]:
+def _delegation_start(call_id: str = 'c1', subagent: str = 'quality_reviewer') -> dict[str, object]:
     """Payload начала работы субагента."""
     return {'call_id': call_id, 'subagent': subagent, 'scope': 'root'}
 
 
 def _delegation_delta(call_id: str = 'c1', text: str = '', seq_in_agent: int = 0) -> dict[str, object]:
     """Payload фрагмента видимого ответа субагента."""
-    return {'call_id': call_id, 'subagent': 'cv_quality_reviewer', 'text': text, 'seq_in_agent': seq_in_agent}
+    return {'call_id': call_id, 'subagent': 'quality_reviewer', 'text': text, 'seq_in_agent': seq_in_agent}
 
 
 def test_delegation_delta_accumulates_content() -> None:
@@ -483,7 +564,7 @@ def test_delegation_delta_accumulates_content() -> None:
 
     cards = view.subagent_cards
     assert len(cards) == 1
-    assert cards[0].name == 'cv_quality_reviewer'
+    assert cards[0].name == 'quality_reviewer'
     assert cards[0].content == 'Проверил опыт. Замечаний нет.'
     assert cards[0].status == 'running'
     # Строка ленты остаётся одна: карточка обновляется, а не плодит записи.
@@ -501,7 +582,7 @@ def test_delegation_reasoning_accumulates_separately() -> None:
         kind=EventKind.DELEGATION_REASONING,
         payload={
             'call_id': 'c1',
-            'subagent': 'cv_quality_reviewer',
+            'subagent': 'quality_reviewer',
             'text': 'Сначала смотрю стек. ',
             'collapsed': True,
         },
@@ -509,7 +590,7 @@ def test_delegation_reasoning_accumulates_separately() -> None:
     view.apply(
         seq=3,
         kind=EventKind.DELEGATION_REASONING,
-        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'text': 'Потом метрики.', 'collapsed': True},
+        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'text': 'Потом метрики.', 'collapsed': True},
     )
 
     card = view.subagent_cards[0]
@@ -527,7 +608,7 @@ def test_delegation_status_updates_card() -> None:
     view.apply(
         seq=2,
         kind=EventKind.DELEGATION_STATUS,
-        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'status': 'complete'},
+        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'status': 'complete'},
     )
 
     card = view.subagent_cards[0]
@@ -544,7 +625,7 @@ def test_delegation_waiting_status_is_visible_as_pause() -> None:
     view.apply(
         seq=1,
         kind=EventKind.DELEGATION_STATUS,
-        payload={'call_id': 'c1', 'subagent': 'cv_quality_reviewer', 'status': 'waiting'},
+        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'status': 'waiting'},
     )
 
     assert view.subagent_cards[0].status == 'waiting'
@@ -560,13 +641,17 @@ def test_delegation_delta_before_start_still_creates_card() -> None:
 
     card = view.subagent_cards[0]
     assert card.call_id == 'c1'
-    assert card.name == 'cv_quality_reviewer'
+    assert card.name == 'quality_reviewer'
     assert card.content == 'Ранний фрагмент.'
     assert view.activity[0]['scope'] == 'delegation'
 
 
-def test_delegation_content_is_capped() -> None:
-    """Накопленный текст ограничен: state-переменная уходит в браузер целиком."""
+def test_delegation_content_keeps_head_and_marks_truncation() -> None:
+    """Голова отчёта (заголовок и вердикт) остаётся, хвост заменён маркером.
+
+    Раньше срез держал хвост, поэтому длинный отчёт терял начало и выглядел
+    оборванной полуфразой — читатель не видел главного вывода проверки.
+    """
     view = ChatView()
     view.start_turn('проверь', run_id='run-1')
     view.apply(seq=0, kind=EventKind.DELEGATION_START, payload=_delegation_start())
@@ -574,8 +659,12 @@ def test_delegation_content_is_capped() -> None:
     view.apply(seq=2, kind=EventKind.DELEGATION_DELTA, payload=_delegation_delta(text='b' * 3000))
 
     content = view.subagent_cards[0].content
-    assert len(content) == 4000
-    assert content.endswith('b' * 100)
+    # Первая дельта несёт заголовок и главный вердикт — она не теряется.
+    assert content.startswith('a' * 3000)
+    # В пределах лимита показаны первые символы второй дельты, а не её хвост.
+    assert content[3000:4000] == 'b' * 1000
+    # Хвост заменён явным маркером: обрыв не выглядит случайным.
+    assert content.endswith('… [показаны первые 4000 символов]')
 
 
 def test_total_duration_counts_sub_second_calls() -> None:
@@ -610,7 +699,7 @@ def _approval_card(kind: str) -> dict[str, str]:
     }
 
 
-def test_waiting_summary_distinguishes_tool_from_cv_patch() -> None:
+def test_waiting_summary_distinguishes_tool_from_side_effect_tool() -> None:
     """Пауза HITL говорит, что подтверждается внешний вызов инструмента."""
     view = ChatView()
     view.start_turn('проверь', run_id='run-1')

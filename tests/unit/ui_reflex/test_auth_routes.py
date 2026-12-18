@@ -307,13 +307,25 @@ async def test_logout_without_csrf_header_is_rejected(monkeypatch: pytest.Monkey
     assert response.status_code == 403
 
 
-def test_read_session_cookie_parses_both_names() -> None:
-    """Cookie читается и с `__Host-`-префиксом, и без него (plain-HTTP деплой)."""
+def test_read_session_cookie_accepts_only_host_cookie_in_secure_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """В защищённом режиме legacy-cookie без `__Host-` отклоняется."""
+    monkeypatch.setenv('SISYPHUS_SESSION_COOKIE_SECURE', '1')
+
     assert read_session_cookie(f'{SESSION_COOKIE}={_TOKEN}') == _TOKEN
-    assert read_session_cookie(f'sisyphus_sid={_TOKEN}') == _TOKEN
+    assert read_session_cookie(f'sisyphus_sid={_TOKEN}') == ''
     assert read_session_cookie('other=1') == ''
     assert read_session_cookie(f'{SESSION_COOKIE}=short') == ''
     assert read_session_cookie('') == ''
+
+
+def test_read_session_cookie_parses_both_names_in_insecure_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """На plain-HTTP стенде legacy-имя остаётся допустимым."""
+    monkeypatch.setenv('SISYPHUS_SESSION_COOKIE_SECURE', '0')
+
+    assert read_session_cookie(f'{SESSION_COOKIE}={_TOKEN}') == _TOKEN
+    assert read_session_cookie(f'sisyphus_sid={_TOKEN}') == _TOKEN
+    assert read_session_cookie('other=1') == ''
+    assert read_session_cookie('sisyphus_sid=short') == ''
 
 
 def test_unusable_cookie_header_is_logged_as_debug() -> None:
@@ -430,3 +442,86 @@ async def test_forgot_response_is_uniform_for_any_identifier(monkeypatch: pytest
 
     assert [response.status_code for response in responses] == [200, 200]
     assert responses[0].json() == responses[1].json() == {'ok': True}
+
+
+def _forgot_container(seen: list[str]) -> Any:
+    """Контейнер с use case восстановления, записывающим base_url."""
+
+    class _UseCase:
+        mail_available = True
+
+        async def execute(self, identifier: str, *, base_url: str, next_path: str = '') -> PasswordResetRequestResult:
+            del identifier, next_path
+            seen.append(base_url)
+            return PasswordResetRequestResult()
+
+    class _Container:
+        request_password_reset_use_case = _UseCase()
+
+        async def ensure_runtime_ready(self, **_: Any) -> None:
+            return None
+
+    return _Container()
+
+
+async def test_forgot_ignores_attacker_host_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Подмена Host не попадает в ссылку восстановления: запрос отклоняется."""
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+    seen: list[str] = []
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
+
+    async for client in _client():
+        response = await client.post(
+            '/auth/forgot',
+            json={'identifier': 'alice'},
+            headers={**_HEADERS, 'host': 'attacker.example'},
+        )
+
+    assert response.status_code == 400
+    assert response.json()['code'] == 'invalid_request'
+    assert seen == []
+    assert 'attacker.example' not in response.text
+    records = [
+        item
+        for item in _parse_json_lines(buf)
+        if item['message'] == 'auth: запрос восстановления отклонён: origin вне allowlist'
+    ]
+    assert len(records) == 1
+    assert records[0]['level'] == 'WARNING'
+    assert 'attacker.example' not in str(records[0])
+
+
+async def test_forgot_uses_allowed_origin_as_reset_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Разрешённый origin запроса становится базой reset-ссылки без Host-инъекции."""
+    seen: list[str] = []
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
+
+    async for client in _client():
+        response = await client.post('/auth/forgot', json={'identifier': 'alice'}, headers=_HEADERS)
+
+    assert response.status_code == 200
+    assert seen == ['https://app.example']
+
+
+async def test_forgot_prefers_configured_public_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Настроенный public_base_url главнее заголовка Host."""
+    seen: list[str] = []
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
+
+    class _FakeUiConfig:
+        @staticmethod
+        def load() -> Any:
+            return SimpleNamespace(brand=SimpleNamespace(public_base_url='https://canonical.example'))
+
+    monkeypatch.setattr('src.infrastructure.config.ui.UiConfig', _FakeUiConfig)
+
+    async for client in _client():
+        response = await client.post(
+            '/auth/forgot',
+            json={'identifier': 'alice'},
+            headers={**_HEADERS, 'host': 'attacker.example'},
+        )
+
+    assert response.status_code == 200
+    assert seen == ['https://canonical.example']

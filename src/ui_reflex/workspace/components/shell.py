@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import reflex as rx
 from reflex.style import set_color_mode
@@ -26,6 +26,7 @@ from src.ui_reflex.workspace.components.inspector import inspector_drawer
 from src.ui_reflex.workspace.components.mcp import _mcp_content
 from src.ui_reflex.workspace.components.memory import _memory_content
 from src.ui_reflex.workspace.components.notifications import notifications_popover
+from src.ui_reflex.workspace.components.research import research_content
 from src.ui_reflex.workspace.components.review import _review_content
 from src.ui_reflex.workspace.components.settings import _docs_content, _settings_content
 from src.ui_reflex.workspace.components.today import _today_content
@@ -47,7 +48,7 @@ _SIDEBAR_TRANSITION = f'width {MOTION.base} {MOTION.easing}'
 SUPPORT_FEATURE = FeatureConfig.load().support_assistant
 
 
-# `md` в Reflex 0.11.0 — 62em, поэтому порог совпадает с `rx.desktop_only`.
+# `md` в Reflex 0.12.0 — 62em, поэтому порог совпадает с `rx.desktop_only`.
 def _sidebar_display() -> Any:
     """Порог постоянного сайдбара: от `md` (62em)."""
     return rx.breakpoints(initial='none', md='flex')
@@ -161,13 +162,10 @@ def _nav_item(
     if not tooltip_when_collapsed:
         return item
     # В схлопнутом виде подпись дублируем тултипом справа — как у Perplexity.
-    return cast(
-        'rx.Component',
-        rx.cond(
-            WorkspaceState.sidebar_open,
-            item,
-            rx.tooltip(item, content=label, side='right'),
-        ),
+    return rx.cond(
+        WorkspaceState.sidebar_open,
+        item,
+        rx.tooltip(item, content=label, side='right'),
     )
 
 
@@ -190,6 +188,7 @@ def _support_nav_item(
     label = t('nav.support')
     active: Any = SupportChatState.support_widget_open
     display = _label_display() if labels_visible is None else labels_visible
+    justify: rx.Var[Literal['start', 'center']] = rx.cond(WorkspaceState.sidebar_open, 'start', 'center')
     inner = rx.hstack(
         rx.icon('life_buoy', size=ICONS.lg, flex_shrink='0'),
         rx.text(
@@ -201,7 +200,7 @@ def _support_nav_item(
             white_space='nowrap',
         ),
         align='center',
-        justify=rx.cond(WorkspaceState.sidebar_open, 'start', 'center'),
+        justify=justify,
         spacing='3',
         width='100%',
     )
@@ -298,12 +297,13 @@ def _brand(*, labels_visible: Any | None = None, center_when_collapsed: bool = T
 
 def _sidebar_toggle() -> rx.Component:
     """Кнопка свернуть/развернуть внизу панели."""
+    justify: rx.Var[Literal['start', 'center']] = rx.cond(WorkspaceState.sidebar_open, 'start', 'center')
     button = rx.button(
         rx.hstack(
             rx.icon('panel-left', size=ICONS.lg, flex_shrink='0'),
             rx.text(t('nav.sidebar_collapse'), size='2', display=_label_display(), white_space='nowrap'),
             align='center',
-            justify=rx.cond(WorkspaceState.sidebar_open, 'start', 'center'),
+            justify=justify,
             spacing='2',
             width='100%',
         ),
@@ -669,10 +669,9 @@ def _theme_toggle() -> rx.Component:
     """Выбор темы: светлая, тёмная или как в системе.
 
     `appearance = "inherit"` в `config/ui.toml` означает, что по умолчанию
-    приложение следует `prefers-color-scheme`. После явного выбора вернуться к
-    системной теме было нечем: прежний тоггл умел только светлая ↔ тёмная.
-    `allow_system` добавляет третий пункт и хранит выбор в `localStorage`
-    браузера — серверное состояние и websocket-раунд по-прежнему не нужны.
+    приложение следует `prefers-color-scheme`. Пункт «Система» возвращает к
+    этому режиму после явного выбора; значение хранится в `localStorage`
+    браузера, поэтому серверное состояние и websocket-раунд не нужны.
     """
     trigger = rx.dropdown_menu.trigger(
         rx.button(
@@ -889,6 +888,7 @@ def _content() -> rx.Component:
         ('docs', _docs_content()),
         ('settings', _settings_content()),
         ('goals', goals_content()),
+        ('research', research_content()),
         ('review', _review_content()),
         _placeholder_content(t('workspace.placeholder.unknown_title'), t('workspace.placeholder.unknown')),
     )

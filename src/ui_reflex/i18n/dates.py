@@ -1,7 +1,7 @@
 """Форматирование дат по локали без зависимости от локали процесса.
 
-`strftime('%b')` берёт названия месяцев из локали ОС, а она в процессе одна и
-не переключается вместе с интерфейсом. Поэтому таблицы месяцев заданы явно, а
+`strftime('%b')` берёт названия месяцев из локали ОС, а она в процессе одна
+и не переключается вместе с интерфейсом. Поэтому таблицы месяцев заданы явно, а
 выбор формы — по локали аккаунта.
 
 Время выводится в той зоне, в которой пришло значение (в приложении — UTC):
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE
+from src.application.i18n import DEFAULT_LOCALE
 
 if TYPE_CHECKING:
     from datetime import datetime

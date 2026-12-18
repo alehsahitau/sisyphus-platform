@@ -12,7 +12,9 @@
   'use strict';
 
   function apply(value) {
-    if (value) document.documentElement.setAttribute('lang', value);
+    if (value && document.documentElement.getAttribute('lang') !== value) {
+      document.documentElement.setAttribute('lang', value);
+    }
   }
 
   function current() {

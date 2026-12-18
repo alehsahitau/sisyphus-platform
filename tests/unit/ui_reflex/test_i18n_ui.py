@@ -164,6 +164,7 @@ def test_document_lang_follows_locale_marker() -> None:
 
     assert 'data-locale' in _render_text(workspace_page())
     assert "document.documentElement.setAttribute('lang'" in script
+    assert "getAttribute('lang') !== value" in script
     assert "'[data-locale]'" in script
 
 

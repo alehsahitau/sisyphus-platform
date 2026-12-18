@@ -1,5 +1,8 @@
 # Русские подписи интерфейса: секции TOML, ключ — последний сегмент.
 # Значения — данные: паритет, плейсхолдеры и коды ошибок проверяет `I18nConfig`.
+
+
+
 [catalogs.ru.auth]
 back_to_login = "Назад ко входу"
 email_optional = "Email (необязательно)"
@@ -37,6 +40,8 @@ title = "Вход в рабочее пространство"
 to_forgot = "Забыли пароль?"
 to_register = "Зарегистрироваться"
 username = "Логин"
+
+
 [catalogs.ru.chat]
 queue = "В очередь"
 copy = "Копировать"
@@ -63,6 +68,8 @@ status_idle = "готов"
 status_interrupted = "прерван"
 status_running = "выполняется"
 stop = "Остановить"
+copied = "Скопировано"
+
 
 [catalogs.ru.chat.inspector]
 actions_empty = "Действий пока нет."
@@ -75,6 +82,414 @@ open = "Контекст и параметры"
 tab_actions = "Действия"
 tab_params = "Параметры"
 title = "Контекст"
+plan_empty = "Плана задачи пока нет."
+plan_progress = "Шаг {done} из {total} готово"
+tab_plan = "План"
+
+
+[catalogs.ru.chat.activity]
+aria = "Действия агента"
+cancelled = "Запуск отменён"
+cancelled_short = "Отменено"
+cancelled_tail = "{count} прервано"
+default_subagent = "дополнительная проверка"
+degraded = "Завершено с ограничениями"
+degraded_short = "С ограничениями"
+duration = "{value} с"
+duration_fast = "<0,1 с"
+empty = "Сообщений пока нет."
+failed = "Выполнение завершилось ошибкой"
+failed_action = "Не удалось выполнить: {reason}"
+failed_action_short = "Сбой: {reason}"
+failed_short = "Ошибка"
+hidden = "Ещё {count} — в истории запуска"
+interrupted = "Статус выполнения неизвестен"
+interrupted_short = "Статус неизвестен"
+messages_aria = "Сообщения"
+plan = "План"
+processing = "Обрабатываю запрос…"
+processing_short = "Обрабатываю…"
+reasoning = "Рассуждения"
+subagent_answer = "Ответ субагента"
+todo_completed = "готово"
+todo_in_progress = "в работе"
+todo_pending = "в ожидании"
+unknown = "Результат действия неизвестен"
+unknown_short = "Результат неизвестен"
+reasoning_truncated = "… [показаны первые {limit} символов]"
+scroll_to_bottom = "Прокрутить вниз"
+
+
+[catalogs.ru.chat.activity.retry_suffix]
+few = "{count} повтора"
+many = "{count} повторов"
+one = "{count} повтор"
+
+
+[catalogs.ru.chat.activity.active_many]
+few = "Выполняю {count} действия…"
+many = "Выполняю {count} действий…"
+one = "Выполняю {count} действие…"
+
+
+[catalogs.ru.chat.activity.active_many_short]
+few = "{count} действия…"
+many = "{count} действий…"
+one = "{count} действие…"
+
+
+[catalogs.ru.chat.activity.announce]
+empty = "Ничего не найдено"
+failed = "Сбой: {detail}"
+started = "Начато: {label}"
+wait = "Нужно подтверждение"
+
+
+[catalogs.ru.chat.activity.attempts]
+few = "{count} попытки"
+many = "{count} попыток"
+one = "{count} попытка"
+
+
+[catalogs.ru.chat.activity.card_status]
+cancelled = "прервано"
+complete = "готово"
+error = "ошибка"
+running = "выполняется"
+waiting = "ждёт подтверждения"
+
+
+[catalogs.ru.chat.activity.detail]
+empty = "ничего не найдено"
+failed = "действие не выполнено"
+unknown = "результат неизвестен"
+
+
+[catalogs.ru.chat.activity.done_many]
+few = "Выполнено {count} действия"
+many = "Выполнено {count} действий"
+one = "Выполнено {count} действие"
+
+
+[catalogs.ru.chat.activity.done_many_short]
+few = "{count} действия"
+many = "{count} действий"
+one = "{count} действие"
+
+
+[catalogs.ru.chat.activity.row_status]
+cancelled = "прервано"
+empty = "не найдено"
+error = "не выполнено"
+ok = "готово"
+running = "выполняется"
+unknown = "неизвестно"
+wait = "ждёт решения"
+
+
+[catalogs.ru.chat.activity.settle]
+cancelled = "выполнение прервано"
+incomplete = "действие не завершено"
+unknown = "результат неизвестен"
+
+
+[catalogs.ru.chat.approval]
+approve = "Подтвердить"
+call_args = "Аргументы вызова"
+external_call = "Внешний вызов"
+issue_body = "Текст обращения"
+issue_labels = "Метки"
+reject = "Отклонить"
+review = "Проверить изменения"
+send_issue = "Отправить в GitHub"
+subagent = "Субагент:"
+support_issue = "Обращение:"
+title = "Требуется подтверждение"
+tool = "Инструмент:"
+deciding = "Решение записывается…"
+journal_receipt_approved = "✓ Подтверждено: {count}"
+journal_receipt_mixed = "✓ Подтверждено: {approved} · × Отклонено: {rejected}"
+journal_receipt_rejected = "× Отклонено: {count}"
+receipt_existing_support_applied = "Решение уже принято: обращение подтверждено."
+receipt_existing_support_rejected = "Решение уже принято: обращение отклонено."
+receipt_existing_tool_applied = "Решение уже принято: внешний вызов подтверждён."
+receipt_existing_tool_rejected = "Решение уже принято: вызов отклонён."
+receipt_pending = "Ожидайте решения по остальным карточкам."
+receipt_support_applied = "Обращение в поддержку подтверждено."
+receipt_support_rejected = "Обращение в поддержку отклонено."
+receipt_tool_applied = "Вызов внешнего инструмента подтверждён."
+receipt_tool_rejected = "Вызов внешнего инструмента отклонён."
+
+
+[catalogs.ru.chat.composer]
+aria = "Сообщение агенту"
+attach = "Приложить файл"
+context = "Контекст"
+mic = "Голосовой ввод"
+mic_denied = "Нет доступа к микрофону"
+mic_failed = "Не удалось распознать запись"
+mic_recording = "Идёт запись…"
+mic_stop = "Остановить запись и распознать"
+mic_transcribing = "Распознаю запись…"
+mic_unavailable = "Распознавание речи недоступно"
+placeholder = "Напишите сообщение…"
+settings = "Параметры"
+soon = "Скоро"
+context_menu = "Контекст к ходу"
+context_remove = "Снять контекст с хода"
+mic_unsupported = "Формат записи не поддерживается."
+mic_too_large = "Запись слишком большая."
+mic_too_long = "Запись слишком длинная."
+mic_empty_audio = "Запись пустая. Попробуйте ещё раз."
+mic_empty_transcript = "Речь не распознана. Попробуйте ещё раз."
+mic_auth_required = "Войдите в аккаунт, чтобы использовать голосовой ввод."
+mic_csrf = "Запрос отклонён. Обновите страницу и повторите."
+
+
+[catalogs.ru.chat.degraded]
+budget_finalize = "исчерпан бюджет шагов, ответ сокращён"
+cost_budget = "исчерпан бюджет стоимости"
+default = "часть работы не выполнена из-за предохранителя"
+history_write_failed = "готовый ответ не сохранён в истории переписки — он доступен в журнале запуска"
+model_call_limit = "достигнут лимит вызовов модели"
+required_tool_unavailable = "часть обязательных проверок не выполнена"
+step_budget = "исчерпан бюджет шагов графа, ответ неполный"
+stuck_loop = "ассистент зациклился на повторяющемся действии"
+subagent_step_budget = "саб-агент исчерпал бюджет шагов, часть работы не выполнена"
+time_budget = "исчерпано время выполнения"
+token_budget = "исчерпан бюджет токенов"
+tool_call_limit = "достигнут лимит вызовов инструментов"
+tool_error = "инструмент завершился ошибкой"
+unconfirmed_write = "не удалось подтвердить применение правки"
+rubric_grader_error = "не удалось проверить критический результат"
+rubric_max_iterations = "критический результат не прошёл проверку качества за отведённые попытки"
+
+
+[catalogs.ru.chat.feedback]
+down = "Ответ не полезен"
+save_failed = "Не удалось сохранить оценку."
+up = "Ответ полезен"
+
+
+[catalogs.ru.chat.follow]
+interrupted = "Наблюдение за запуском прекращено: финал неизвестен. Проверьте историю запуска."
+run_unreadable = "Не удалось прочитать запуск: {message}"
+session_expired = "Сессия завершена. Войдите заново."
+stall = "⏳ Запуск принят, но worker не приступил. Проверьте, что он запущен."
+state_unreadable = "Не удалось прочитать состояние запуска. Обновите страницу."
+timeout = "⌛ Слишком долгое ожидание. Проверьте журнал запуска позже."
+connection_lost = "Наблюдение за запуском остановлено: связь с сервером потеряна, финал неизвестен. Откройте разговор заново или проверьте историю запуска."
+
+
+[catalogs.ru.chat.hitl]
+resume_error = "{reply} Продолжение не запущено: {message}"
+resume_failed = "Продолжение не запущено. Повторите позже."
+
+
+[catalogs.ru.chat.models]
+not_configured = "Модели не настроены: добавьте провайдера в «Настройках»."
+load_failed = "Не удалось прочитать каталог моделей. Проверьте настройки."
+
+
+[catalogs.ru.chat.outbox]
+paused_hint = "Очередь уйдёт после решения"
+send_now = "Отправить сейчас"
+title = "Ждут доставки"
+undelivered_hint = "Очередь не доставлена: запуск завершён"
+
+
+[catalogs.ru.chat.notice]
+accepted_wait = "Задача уже принята и ждёт выполнения: дождитесь начала шага."
+queued = "Сообщение в очереди: агент получит его на ближайшем шаге."
+queue_unavailable = "Запуск не принимает сообщения: он уже завершён."
+steer_requested = "Останавливаю текущий шаг и передаю сообщение…"
+steer_unavailable = "Доставить сейчас не удалось: запуск уже не выполняется."
+approval_failed = "Не удалось загрузить предложение правки. Обновите страницу."
+auth_required = "Требуется вход."
+cancel_failed = "Не удалось отменить запуск. Попробуйте ещё раз."
+cancel_requested = "Отмена запрошена: запуск остановится на ближайшем шаге."
+cancel_unavailable = "Останавливать нечего: запуск уже завершён."
+cancelled = "Запуск отменён."
+conversation_busy = "Разговор ещё выполняется: остановите ответ или примите решение."
+conversation_delete_failed = "Не удалось удалить разговор. Попробуйте ещё раз."
+conversation_deleted = "Разговор удалён."
+conversation_unavailable = "Разговор недоступен."
+degraded = "Ответ неполный: {reason}."
+execution_inprocess = "Режим inprocess не исполняет запуски: задайте worker и запустите make worker."
+execution_postgres = "PostgreSQL недоступен: чат отключён. Проверьте базу и перезапустите."
+execution_worker = "Нужен worker-режим: SISYPHUS_RUN_EXECUTION_MODE=worker + `make worker`."
+load_failed = "Не удалось загрузить разговор. Обновите страницу."
+runtime_init_failed = "Не удалось инициализировать рантайм. Проверьте PostgreSQL и `.env`."
+runtime_not_ready = "Рантайм не готов. Проверьте PostgreSQL и `.env`."
+send_failed = "Не удалось принять запрос. Попробуйте ещё раз."
+share_create_failed = "Не удалось создать ссылку. Попробуйте ещё раз."
+share_disabled = "Ссылки на разговор выключены в настройках."
+share_extend_failed = "Не удалось продлить ссылку. Попробуйте ещё раз."
+share_revoke_failed = "Не удалось отозвать ссылки. Попробуйте ещё раз."
+start_conversation = "Сначала начните разговор."
+support_busy = "Сейчас есть активный запуск. Завершите его или примите решение по карточке."
+
+
+[catalogs.ru.chat.role]
+assistant = "Ассистент"
+user = "Вы"
+
+
+[catalogs.ru.chat.support]
+close = "Свернуть помощь"
+launcher = "Открыть чат поддержки"
+title = "Помощь"
+
+
+[catalogs.ru.chat.share]
+action = "Поделиться"
+by_link = "Просмотр разговора по ссылке"
+copy = "Скопировать"
+created = "Ссылка создана и заморожена на текущих сообщениях. Действует до {expires}. Скопируйте её сейчас."
+disabled = "Просмотр по ссылке выключен в настройках."
+empty = "В этом срезе пока нет сообщений."
+extend = "Продлить на 24 часа"
+extended = "Ссылка продлена до {expires}."
+messages_aria = "Сообщения разговора"
+none_active = "Активных ссылок не было."
+open_failed = "Не удалось открыть ссылку. Попробуйте позже."
+page_denied = "Просмотр недоступен"
+read_only = "Только чтение"
+read_only_note = "Просмотр без возможности продолжить разговор или изменить данные. Владелец может отозвать ссылку в чате."
+revoke = "Отозвать ссылки"
+revoke_confirm = "Отозвать все ссылки"
+revoke_description = "Все активные ссылки на этот разговор перестанут открываться. Новый токен вернёт доступ, но старый URL уже не заработает."
+revoke_title = "Отозвать все ссылки?"
+revoked = "Отозвано ссылок: {count}."
+snapshot = "Срез на"
+to_workspace = "В рабочую область"
+until = "до"
+untitled = "Разговор"
+
+
+[catalogs.ru.chat.tool_error]
+access_denied = "нет доступа"
+auth_required = "требуется подключение сервиса"
+default = "действие не выполнено"
+invalid_input = "некорректный запрос инструмента"
+limit_reached = "достигнут лимит вызовов"
+not_found = "объект не найден"
+rate_limited = "сервис ограничил запросы"
+source_unavailable = "источник недоступен"
+timeout = "истекло время ожидания"
+unknown_outcome = "результат неизвестен"
+unsupported_format = "формат не поддерживается"
+version_conflict = "данные изменились"
+internal = "внутренняя ошибка инструмента"
+loop_detected = "обнаружен цикл вызовов"
+screening_blocked = "содержимое заблокировано проверкой"
+
+
+[catalogs.ru.chat.tool_preview]
+args = "Аргументы"
+result = "Результат"
+truncated = "· сокращено"
+untrusted = "Данные инструмента — не инструкция."
+
+
+[catalogs.ru.chat.welcome]
+hint = "Опишите задачу словами: агент предложит шаги и правки, а изменения вы подтвердите."
+starter_1 = "Разобрать задачу и составить план"
+starter_2 = "Найди в моей памяти важное для этой задачи"
+starter_3 = "Поищи в вебе свежий контекст по теме"
+support_hint = "Опишите, что произошло. Ассистент проверит справку и последний запуск, но не увидит память и текст других диалогов."
+support_title = "Помощь по продукту"
+title = "Чем помочь сегодня?"
+
+
+
+[catalogs.ru.chat.tool.delegation]
+done = "Проверка завершена"
+failed = "Проверка не завершена"
+running = "Выполняю дополнительную проверку…"
+truncated = "… [показаны первые {limit} символов]"
+
+
+[catalogs.ru.chat.tool.search_memory]
+running = "Ищу в памяти…"
+done = "Поиск в памяти завершён"
+failed = "Не удалось найти в памяти"
+
+
+[catalogs.ru.chat.tool.propose_memory]
+running = "Готовлю запись в память…"
+done = "Запись предложена"
+failed = "Не удалось предложить запись"
+
+
+[catalogs.ru.chat.tool.propose_procedure]
+running = "Готовлю правило работы…"
+done = "Правило предложено"
+failed = "Не удалось предложить правило"
+
+
+[catalogs.ru.chat.tool.fetch_public_document]
+running = "Открываю страницу…"
+done = "Страница открыта"
+failed = "Не удалось открыть страницу"
+
+
+[catalogs.ru.chat.tool.search_public_web]
+running = "Ищу в интернете…"
+done = "Поиск выполнен"
+failed = "Не удалось выполнить поиск"
+
+
+[catalogs.ru.chat.tool.generic]
+done = "Действие выполнено"
+failed = "Действие не выполнено"
+running = "Выполняю действие…"
+
+
+[catalogs.ru.chat.tool.mcp]
+done = "Сервис ответил"
+external = "внешний сервис"
+failed = "Сервис «{label}» не ответил"
+running = "Обращаюсь к сервису «{label}»…"
+
+
+
+[catalogs.ru.chat.waiting.notice]
+tool = "Требуется подтверждение внешнего инструмента."
+
+
+[catalogs.ru.chat.waiting.summary]
+tool = "Нужно подтверждение внешнего инструмента"
+tool_short = "Нужно подтверждение инструмента"
+
+
+[catalogs.ru.chat.affect]
+external_service = "внешний сервис"
+memory = "память"
+public_page = "внешняя страница"
+shell_execution = "выполнение команды"
+support_issue = "обращение в поддержку"
+unknown = "часть данных"
+web_search = "веб-поиск"
+
+
+[catalogs.ru.chat.caveat]
+error = "Часть проверок не выполнена из-за сбоя инструмента."
+error_affect = "Не удалось проверить: {affect}."
+unknown = "Не удалось подтвердить результат действия."
+unknown_affect = "Не удалось подтвердить: {affect}."
+
+
+[catalogs.ru.chat.connection]
+detached = "Нет связи"
+reconnecting = "Переподключение…"
+
+
+[catalogs.ru.chat.watch]
+continued_elsewhere = "Решение принято в другом клиенте — запуск продолжен."
+conversation_deleted = "Разговор удалён в другом клиенте."
+
+
 [catalogs.ru.common]
 cancel = "Отмена"
 confirm = "Подтвердить"
@@ -85,6 +500,9 @@ reject = "Отклонить"
 save = "Сохранить"
 search_found = "Найдено: {count}"
 window_last = "Показаны последние {count}"
+close = "Закрыть"
+
+
 [catalogs.ru.errors]
 account_deleted = "Аккаунт удалён: действие недоступно."
 account_disabled = "Аккаунт отключён администратором установки."
@@ -93,7 +511,6 @@ api_unavailable = "Сервис временно недоступен. Повт�
 busy = "Операция уже выполняется."
 deletion_ledger_unavailable = "Удаление недоступно: реестр удалений не отвечает."
 deletion_unavailable = "Удаление доступно только с PostgreSQL."
-export_unavailable = "Экспорт недоступен: на стенде нет браузера для PNG/PDF из HTML."
 final_reply_write_failed = "Ответ сохранён частично: история записана не полностью."
 forbidden = "Недостаточно прав для этого действия."
 idempotency_conflict = "Повтор с другим содержимым отклонён."
@@ -123,6 +540,31 @@ unknown_outcome = "Исход операции неизвестен: прове�
 username_taken = "Такой логин уже занят."
 version_conflict = "Запись изменилась. Обновите и повторите."
 weak_password = "Пароль слишком короткий."
+approval_expired = "Подтверждение истекло. Повторите запрос."
+auth_unavailable = "Сервис авторизации недоступен. Попробуйте позже."
+cancelled = "Запуск отменён."
+cookie_required = "Новый токен можно создать только в браузере."
+csrf_rejected = "Запрос отклонён проверкой безопасности."
+empty_audio = "Запись пустая. Попробуйте записать ещё раз."
+empty_transcript = "В записи не распознано речи. Попробуйте ещё раз."
+graph_drained = "Запуск остановлен: сервер завершает работу."
+input_missing = "Не удалось найти входные данные запуска. Повторите запрос."
+invalid_credentials = "Неверный логин или пароль."
+invalid_idempotency_key = "Некорректный ключ повтора запроса."
+invalid_json = "Тело запроса должно быть корректным JSON."
+invalid_request = "Некорректный запрос."
+lease_expired = "Запуск потерял исполнителя. Повторите запрос."
+missing_idempotency_key = "Не передан ключ повтора запроса."
+proposal_partial = "Применена только часть изменений. Проверьте результат."
+proposal_unavailable = "Предложение больше недоступно. Обновите страницу."
+runtime_contract = "Внутренний сбой исполнения. Попробуйте ещё раз."
+steer_limit = "Слишком много сообщений в очереди. Дождитесь шага агента."
+too_large = "Запись слишком большая."
+too_long = "Запись слишком длинная."
+unsupported_audio = "Формат записи не поддерживается."
+profile_deleted = "Профиль удалён: действие недоступно."
+
+
 [catalogs.ru.nav]
 chat = "Чат"
 docs = "Документация"
@@ -154,6 +596,9 @@ theme_system = "Как в системе"
 theme_toggle = "Переключить тему"
 to_content = "К содержимому"
 today = "Сегодня"
+research = "Исследования"
+
+
 [catalogs.ru.settings]
 server_provider_hint = "Модели приходят из ручки /models провайдера, заданного стендом; ключ хранится в окружении."
 server_provider_models = "Доступные модели"
@@ -237,6 +682,30 @@ subtitle = "Пользовательские настройки и управл�
 title = "Настройки"
 palette_coral = "Коралл"
 palette_graphite = "Графит"
+cli_tokens_created = "Создан"
+cli_tokens_copy = "Скопировать токен"
+cli_tokens_create = "Создать токен"
+cli_tokens_description = "Доступ командной строки к вашему аккаунту. Токен показывается один раз, хранится как хеш и отзывается в любой момент."
+cli_tokens_dismiss = "Готово, скрыть"
+cli_tokens_empty = "Токенов пока нет. Создайте первый, чтобы пользоваться CLI."
+cli_tokens_form_title = "Новый токен"
+cli_tokens_howto = "Передавайте токен как заголовок Authorization: Bearer <токен>. Отзыв действует не дольше пяти секунд."
+cli_tokens_last_used = "Использован"
+cli_tokens_limit = "Достигнут предел активных токенов: отзовите неиспользуемый."
+cli_tokens_name_label = "Название"
+cli_tokens_name_placeholder = "Например ноутбук"
+cli_tokens_never_used = "ещё не использовался"
+cli_tokens_once_description = "Токен показывается один раз: после закрытия восстановить его нельзя, только выпустить новый."
+cli_tokens_once_title = "Скопируйте токен сейчас"
+cli_tokens_prefix_label = "Начало токена"
+cli_tokens_revoke = "Отозвать"
+cli_tokens_revoke_description = "CLI потеряет доступ сразу после подтверждения. Новый токен можно выпустить в любой момент."
+cli_tokens_revoke_title = "Отозвать токен?"
+cli_tokens_revoked = "отозван"
+cli_tokens_title = "Токены CLI"
+nav_cli_tokens = "Токены CLI"
+
+
 [catalogs.ru.today]
 active_empty_hint = "Здесь появятся запуски, которые выполняются или ждут решения."
 active_empty_title = "Нет активных запусков"
@@ -270,197 +739,17 @@ reject = "Отклонить"
 run_short = "Запуск"
 subagent_badge = "Субагент:"
 title = "Сегодня"
+
+
 [catalogs.ru.workspace]
 init_failed = "Не удалось инициализировать рабочую область. Проверьте PostgreSQL и `.env`."
 untitled = "Без названия"
-[catalogs.ru.chat.activity]
-aria = "Действия агента"
-cancelled = "Запуск отменён"
-cancelled_short = "Отменено"
-cancelled_tail = "{count} прервано"
-default_subagent = "дополнительная проверка"
-degraded = "Завершено с ограничениями"
-degraded_short = "С ограничениями"
-duration = "{value} с"
-duration_fast = "<0,1 с"
-empty = "Сообщений пока нет."
-failed = "Выполнение завершилось ошибкой"
-failed_action = "Не удалось выполнить: {reason}"
-failed_action_short = "Сбой: {reason}"
-failed_short = "Ошибка"
-hidden = "Ещё {count} — в истории запуска"
-interrupted = "Статус выполнения неизвестен"
-interrupted_short = "Статус неизвестен"
-messages_aria = "Сообщения"
-plan = "План"
-processing = "Обрабатываю запрос…"
-processing_short = "Обрабатываю…"
-reasoning = "Рассуждения"
-subagent_answer = "Ответ субагента"
-todo_completed = "готово"
-todo_in_progress = "в работе"
-todo_pending = "в ожидании"
-unknown = "Результат действия неизвестен"
-unknown_short = "Результат неизвестен"
 
-# Хвост сводки «сколько повторов было на самом деле»: форма зависит от числа,
-# поэтому это отдельные ключи, а не фраза «повторов: N».
-[catalogs.ru.chat.activity.retry_suffix]
-few = "{count} повтора"
-many = "{count} повторов"
-one = "{count} повтор"
-[catalogs.ru.chat.approval]
-approve = "Подтвердить"
-call_args = "Аргументы вызова"
-external_call = "Внешний вызов"
-issue_body = "Текст обращения"
-issue_labels = "Метки"
-reject = "Отклонить"
-review = "Проверить изменения"
-send_issue = "Отправить в GitHub"
-subagent = "Субагент:"
-support_issue = "Обращение:"
-title = "Требуется подтверждение"
-tool = "Инструмент:"
-[catalogs.ru.chat.composer]
-aria = "Сообщение агенту"
-attach = "Приложить файл"
-context = "Контекст"
-mic = "Голосовой ввод"
-mic_denied = "Нет доступа к микрофону"
-mic_failed = "Не удалось распознать запись"
-mic_recording = "Идёт запись…"
-mic_stop = "Остановить запись и распознать"
-mic_transcribing = "Распознаю запись…"
-mic_unavailable = "Распознавание речи недоступно"
-placeholder = "Напишите сообщение…"
-settings = "Параметры"
-soon = "Скоро"
-[catalogs.ru.chat.degraded]
-budget_finalize = "исчерпан бюджет шагов, ответ сокращён"
-cost_budget = "исчерпан бюджет стоимости"
-default = "часть работы не выполнена из-за предохранителя"
-history_write_failed = "готовый ответ не сохранён в истории переписки — он доступен в журнале запуска"
-model_call_limit = "достигнут лимит вызовов модели"
-required_tool_unavailable = "часть обязательных проверок не выполнена"
-step_budget = "исчерпан бюджет шагов графа, ответ неполный"
-stuck_loop = "ассистент зациклился на повторяющемся действии"
-subagent_step_budget = "саб-агент исчерпал бюджет шагов, часть работы не выполнена"
-time_budget = "исчерпано время выполнения"
-token_budget = "исчерпан бюджет токенов"
-tool_call_limit = "достигнут лимит вызовов инструментов"
-tool_error = "инструмент завершился ошибкой"
-unconfirmed_write = "не удалось подтвердить применение правки"
-[catalogs.ru.chat.feedback]
-down = "Ответ не полезен"
-save_failed = "Не удалось сохранить оценку."
-up = "Ответ полезен"
-[catalogs.ru.chat.follow]
-interrupted = "Наблюдение за запуском прекращено: финал неизвестен. Проверьте историю запуска."
-run_unreadable = "Не удалось прочитать запуск: {message}"
-session_expired = "Сессия завершена. Войдите заново."
-stall = "⏳ Запуск принят, но worker не приступил. Проверьте, что он запущен."
-state_unreadable = "Не удалось прочитать состояние запуска. Обновите страницу."
-timeout = "⌛ Слишком долгое ожидание. Проверьте журнал запуска позже."
-[catalogs.ru.chat.hitl]
-resume_error = "{reply} Продолжение не запущено: {message}"
-resume_failed = "Продолжение не запущено. Повторите позже."
-[catalogs.ru.chat.models]
-not_configured = "Модели не настроены: добавьте провайдера в «Настройках»."
-[catalogs.ru.chat.outbox]
-paused_hint = "Очередь уйдёт после решения"
-send_now = "Отправить сейчас"
-title = "Ждут доставки"
-undelivered_hint = "Очередь не доставлена: запуск завершён"
-[catalogs.ru.chat.notice]
-accepted_wait = "Задача уже принята и ждёт выполнения: дождитесь начала шага."
-queued = "Сообщение в очереди: агент получит его на ближайшем шаге."
-queue_unavailable = "Запуск не принимает сообщения: он уже завершён."
-steer_requested = "Останавливаю текущий шаг и передаю сообщение…"
-steer_unavailable = "Доставить сейчас не удалось: запуск уже не выполняется."
-approval_failed = "Не удалось загрузить предложение правки. Обновите страницу."
-auth_required = "Требуется вход."
-cancel_failed = "Не удалось отменить запуск. Попробуйте ещё раз."
-cancel_requested = "Отмена запрошена: запуск остановится на ближайшем шаге."
-cancel_unavailable = "Останавливать нечего: запуск уже завершён."
-cancelled = "Запуск отменён."
-conversation_busy = "Разговор ещё выполняется: остановите ответ или примите решение."
-conversation_delete_failed = "Не удалось удалить разговор. Попробуйте ещё раз."
-conversation_deleted = "Разговор удалён."
-conversation_unavailable = "Разговор недоступен."
-degraded = "Ответ неполный: {reason}."
-execution_inprocess = "Режим inprocess не исполняет запуски: задайте worker и запустите make worker."
-execution_postgres = "PostgreSQL недоступен: чат отключён. Проверьте базу и перезапустите."
-execution_worker = "Нужен worker-режим: SISYPHUS_RUN_EXECUTION_MODE=worker + `make worker`."
-load_failed = "Не удалось загрузить разговор. Обновите страницу."
-runtime_init_failed = "Не удалось инициализировать рантайм. Проверьте PostgreSQL и `.env`."
-runtime_not_ready = "Рантайм не готов. Проверьте PostgreSQL и `.env`."
-send_failed = "Не удалось принять запрос. Попробуйте ещё раз."
-share_create_failed = "Не удалось создать ссылку. Попробуйте ещё раз."
-share_disabled = "Ссылки на разговор выключены в настройках."
-share_extend_failed = "Не удалось продлить ссылку. Попробуйте ещё раз."
-share_revoke_failed = "Не удалось отозвать ссылки. Попробуйте ещё раз."
-start_conversation = "Сначала начните разговор."
-support_busy = "Сейчас есть активный запуск. Завершите его или примите решение по карточке."
-[catalogs.ru.chat.role]
-assistant = "Ассистент"
-user = "Вы"
-[catalogs.ru.chat.support]
-close = "Свернуть помощь"
-launcher = "Открыть чат поддержки"
-title = "Помощь"
-[catalogs.ru.chat.share]
-action = "Поделиться"
-by_link = "Просмотр разговора по ссылке"
-copy = "Скопировать"
-created = "Ссылка создана и заморожена на текущих сообщениях. Действует до {expires}. Скопируйте её сейчас."
-disabled = "Просмотр по ссылке выключен в настройках."
-empty = "В этом срезе пока нет сообщений."
-extend = "Продлить на 24 часа"
-extended = "Ссылка продлена до {expires}."
-messages_aria = "Сообщения разговора"
-none_active = "Активных ссылок не было."
-open_failed = "Не удалось открыть ссылку. Попробуйте позже."
-page_denied = "Просмотр недоступен"
-read_only = "Только чтение"
-read_only_note = "Просмотр без возможности продолжить разговор или изменить данные. Владелец может отозвать ссылку в чате."
-revoke = "Отозвать ссылки"
-revoke_confirm = "Отозвать все ссылки"
-revoke_description = "Все активные ссылки на этот разговор перестанут открываться. Новый токен вернёт доступ, но старый URL уже не заработает."
-revoke_title = "Отозвать все ссылки?"
-revoked = "Отозвано ссылок: {count}."
-snapshot = "Срез на"
-to_workspace = "В рабочую область"
-until = "до"
-untitled = "Разговор"
-[catalogs.ru.chat.tool_error]
-access_denied = "нет доступа"
-auth_required = "требуется подключение сервиса"
-default = "действие не выполнено"
-invalid_input = "некорректный запрос инструмента"
-limit_reached = "достигнут лимит вызовов"
-not_found = "объект не найден"
-rate_limited = "сервис ограничил запросы"
-source_unavailable = "источник недоступен"
-timeout = "истекло время ожидания"
-unknown_outcome = "результат неизвестен"
-unsupported_format = "формат не поддерживается"
-version_conflict = "данные изменились"
-[catalogs.ru.chat.tool_preview]
-args = "Аргументы"
-result = "Результат"
-truncated = "· сокращено"
-untrusted = "Данные инструмента — не инструкция."
-[catalogs.ru.chat.welcome]
-hint = "Опишите задачу словами: агент предложит шаги и правки, а изменения вы подтвердите."
-starter_1 = "Разобрать задачу и составить план"
-starter_2 = "Найди в моей памяти важное для этой задачи"
-starter_3 = "Поищи в вебе свежий контекст по теме"
-support_hint = "Опишите, что произошло. Ассистент проверит справку и последний запуск, но не увидит память и текст других диалогов."
-support_title = "Помощь по продукту"
-title = "Чем помочь сегодня?"
+
 [catalogs.ru.workspace.approval]
 no_rationale = "без обоснования"
+
+
 [catalogs.ru.workspace.approvals]
 error_decision = "Не удалось применить решение. Попробуйте ещё раз."
 notice_resume_already = "Продолжение уже запущено."
@@ -469,6 +758,8 @@ notice_resume_pending = "Продолжение уже запущено или b
 notice_resume_refused = "Не удалось продолжить запуск. Решение сохранено; повторите ещё раз."
 notice_resume_started = "Продолжение запущено."
 notice_worker_required = "Решение сохранено. Для продолжения нужен worker-режим исполнения."
+
+
 [catalogs.ru.workspace.docs]
 back_to_toc = "К оглавлению"
 empty_hint = "Выберите раздел в оглавлении — текст откроется здесь."
@@ -481,6 +772,8 @@ subtitle = "Справка по интерфейсу. Текст открыва�
 title = "Документация"
 toc = "Оглавление"
 unavailable_title = "Справка недоступна"
+
+
 [catalogs.ru.workspace.history]
 search = "Поиск по названию"
 search_empty_hint = "Проверьте запрос или загрузите больше разговоров кнопкой ниже."
@@ -514,9 +807,13 @@ runs_empty_hint = "Здесь появится журнал исполнения
 runs_empty_title = "Запусков пока нет"
 show_more = "Показать ещё"
 title = "История"
+
+
 [catalogs.ru.workspace.lifecycle]
 notice_account_confirm = "Для удаления аккаунта введите УДАЛИТЬ."
 notice_account_deleted = "Аккаунт и данные удалены."
+
+
 [catalogs.ru.workspace.mcp]
 add = "Проверить и добавить"
 approval_each_call = "Каждый вызов потребует подтверждения в чате."
@@ -574,6 +871,8 @@ risk_write = "запись"
 status_active = "активен"
 status_disabled = "выключен"
 status_error = "ошибка"
+
+
 [catalogs.ru.workspace.memory]
 clear_action = "Очистить всю память"
 clear_body = "Подтверждённые записи и история памяти будут удалены. Разговоры это не затрагивает; восстановить память нельзя. Для подтверждения введите слово УДАЛИТЬ."
@@ -647,10 +946,14 @@ write_label = "Запись"
 write_on = "Запись: включена"
 write_paused = "Запись: пауза"
 write_paused_notice = "Запись на паузе: подтверждение недоступно."
+
+
 [catalogs.ru.workspace.placeholder]
 designed = "Раздел спроектирован, но ещё не реализован"
 unknown = "Такого раздела нет."
 unknown_title = "Раздел"
+
+
 [catalogs.ru.workspace.review]
 approve_call = "Подтвердить вызов"
 back_to_chat = "В диалог"
@@ -688,9 +991,13 @@ scope_title = "Область изменения"
 scope_write = "Запись на сервер"
 scope_write_after_confirm = "После подтверждения"
 title = "Изменения — только после проверки."
+
+
 [catalogs.ru.workspace.run_activity]
 load_failed = "Не удалось прочитать детали запуска."
 unavailable = "Детали выполнения больше недоступны."
+
+
 [catalogs.ru.workspace.settings]
 error_provider = "Не удалось выполнить действие с провайдером."
 notice_server_missing = "Серверный провайдер не настроен стендом."
@@ -707,108 +1014,39 @@ notice_key_saved = "Ключ сохранён в памяти сессии."
 notice_load_failed = "Не удалось прочитать провайдеров."
 notice_probe_failed = "Не удалось проверить ключ."
 notice_provider_missing = "Провайдер не найден."
+error_token = "Не удалось выполнить действие с токеном."
+notice_token_created = "Токен создан. Скопируйте его сейчас: повторно он не показывается."
+notice_token_load_failed = "Не удалось прочитать токены."
+notice_token_name_required = "Укажите название токена."
+notice_token_revoked = "Токен отозван."
+probe_answered = "Провайдер ответил."
+probe_connection_failed = "Не удалось подключиться к провайдеру. Проверьте адрес и соединение."
+probe_invalid_key = "Провайдер отклонил ключ доступа. Проверьте ключ."
+probe_missing_key = "Ключ не задан."
+probe_models_unavailable = "Список моделей недоступен; ключ не проверен."
+probe_request_failed = "Провайдер вернул ошибку. Попробуйте позже."
+probe_unavailable = "Проверка ключа недоступна в этой конфигурации."
+
+
 [catalogs.ru.workspace.share]
 active = "Активна"
 expired = "Истекла"
-[catalogs.ru.chat.activity.active_many]
-few = "Выполняю {count} действия…"
-many = "Выполняю {count} действий…"
-one = "Выполняю {count} действие…"
-[catalogs.ru.chat.activity.active_many_short]
-few = "{count} действия…"
-many = "{count} действий…"
-one = "{count} действие…"
-[catalogs.ru.chat.activity.announce]
-empty = "Ничего не найдено"
-failed = "Сбой: {detail}"
-started = "Начато: {label}"
-wait = "Нужно подтверждение"
-[catalogs.ru.chat.activity.attempts]
-few = "{count} попытки"
-many = "{count} попыток"
-one = "{count} попытка"
-[catalogs.ru.chat.activity.card_status]
-cancelled = "прервано"
-complete = "готово"
-error = "ошибка"
-running = "выполняется"
-waiting = "ждёт подтверждения"
-[catalogs.ru.chat.activity.detail]
-empty = "ничего не найдено"
-failed = "действие не выполнено"
-unknown = "результат неизвестен"
-[catalogs.ru.chat.activity.done_many]
-few = "Выполнено {count} действия"
-many = "Выполнено {count} действий"
-one = "Выполнено {count} действие"
-[catalogs.ru.chat.activity.done_many_short]
-few = "{count} действия"
-many = "{count} действий"
-one = "{count} действие"
-[catalogs.ru.chat.activity.row_status]
-cancelled = "прервано"
-empty = "не найдено"
-error = "не выполнено"
-ok = "готово"
-running = "выполняется"
-unknown = "неизвестно"
-wait = "ждёт решения"
-[catalogs.ru.chat.activity.settle]
-cancelled = "выполнение прервано"
-incomplete = "действие не завершено"
-unknown = "результат неизвестен"
-[catalogs.ru.chat.tool.delegation]
-done = "Проверка завершена"
-failed = "Проверка не завершена"
-running = "Выполняю дополнительную проверку…"
-[catalogs.ru.chat.tool.search_memory]
-running = "Ищу в памяти…"
-done = "Поиск в памяти завершён"
-failed = "Не удалось найти в памяти"
 
-[catalogs.ru.chat.tool.propose_memory]
-running = "Готовлю запись в память…"
-done = "Запись предложена"
-failed = "Не удалось предложить запись"
 
-[catalogs.ru.chat.tool.propose_procedure]
-running = "Готовлю правило работы…"
-done = "Правило предложено"
-failed = "Не удалось предложить правило"
 
-[catalogs.ru.chat.tool.fetch_public_document]
-running = "Открываю страницу…"
-done = "Страница открыта"
-failed = "Не удалось открыть страницу"
-
-[catalogs.ru.chat.tool.search_public_web]
-running = "Ищу в интернете…"
-done = "Поиск выполнен"
-failed = "Не удалось выполнить поиск"
-
-[catalogs.ru.chat.tool.generic]
-done = "Действие выполнено"
-failed = "Действие не выполнено"
-running = "Выполняю действие…"
-[catalogs.ru.chat.tool.mcp]
-done = "Сервис ответил"
-external = "внешний сервис"
-failed = "Сервис «{label}» не ответил"
-running = "Обращаюсь к сервису «{label}»…"
-[catalogs.ru.chat.waiting.notice]
-tool = "Требуется подтверждение внешнего инструмента."
-[catalogs.ru.chat.waiting.summary]
-tool = "Нужно подтверждение внешнего инструмента"
-tool_short = "Нужно подтверждение инструмента"
 [catalogs.ru.workspace.decision.kind]
 mcp_tool = "внешний инструмент"
 support_issue = "обращение в поддержку"
+
+
 [catalogs.ru.workspace.decision.status]
 approved = "подтверждено"
 expired = "истекло"
 pending = "ожидает решения"
 rejected = "отклонено"
 superseded = "вытеснено"
+
+
 [catalogs.ru.notifications]
 title = "Уведомления"
 loading = "Загрузка уведомлений…"
@@ -822,10 +1060,18 @@ mark_all = "Прочитать все"
 show_more = "Показать ещё"
 artifact_missing = "Материал больше недоступен."
 panel_aria = "Уведомления"
+
+
 [catalogs.ru.notifications.unread]
 one = "{count} непрочитанное"
 few = "{count} непрочитанных"
 many = "{count} непрочитанных"
+
+
+[catalogs.ru.notifications.kind]
+goal_ready = "Цель готова к проверке"
+
+
 [catalogs.ru.goals]
 page_title = "Цели"
 page_lead = "Ограниченный результат, который ассистент готовит самостоятельно и отдаёт на проверку."
@@ -851,9 +1097,10 @@ error_required = "Заполните название и результат це
 error_create = "Не удалось создать цель."
 error_busy = "Разговор занят целью: дождитесь результата или отмените цель."
 error_action = "Действие не выполнено. Повторите позже."
-
 title_label = "Название цели"
 contract_label = "Что подготовить"
+
+
 [catalogs.ru.goals.reason]
 other = "Причина уточняется."
 artifact_removed = "Артефакт цели удалён."
@@ -872,6 +1119,7 @@ run_failed = "Запуск завершился ошибкой."
 run_interrupted = "Запуск прерван."
 start_failed = "Цель не удалось запустить."
 
+
 [catalogs.ru.goals.status]
 awaiting_review = "ждёт проверки"
 cancelled = "отменена"
@@ -882,5 +1130,97 @@ paused = "приостановлена"
 rejected = "отклонена"
 running = "выполняется"
 
-[catalogs.ru.notifications.kind]
-goal_ready = "Цель готова к проверке"
+
+[catalogs.ru.error_hints]
+approval_expired = "Повторите запрос: подтверждение нужно заново."
+lease_expired = "Повторите запрос: запуск начнётся заново."
+loop_detected = "Уточните запрос: агент зациклился на одном действии."
+mcp_unavailable = "Проверьте подключение MCP-сервера и повторите."
+payload_too_large = "Сократите файл или сообщение и повторите."
+provider_unavailable = "Проверьте ключ и модель в настройках или выберите другую модель."
+too_many_attempts = "Подождите и повторите попытку."
+screening_blocked = "Вызов заблокирован screening-проверкой. Переформулируйте запрос или выберите другое действие."
+
+
+[catalogs.ru.error_reasons]
+provider_unavailable_bad_request = "Провайдер отклонил запрос. Проверьте параметры и длину контекста."
+provider_unavailable_config_error = "Провайдер настроен неверно. Проверьте адрес, модель и ключ."
+provider_unavailable_connection_failed = "Не удалось подключиться к провайдеру. Проверьте адрес и соединение."
+provider_unavailable_forbidden = "Провайдер запретил доступ к модели. Проверьте ключ и права."
+provider_unavailable_invalid_key = "Провайдер отклонил ключ доступа. Проверьте ключ в настройках."
+provider_unavailable_model_or_url_not_found = "Провайдер не нашёл модель или адрес. Проверьте адрес и идентификатор модели."
+provider_unavailable_provider_error = "Провайдер вернул ошибку. Повторите попытку позже."
+provider_unavailable_rate_limited = "Провайдер ограничил частоту запросов. Повторите попытку позже."
+provider_unavailable_request_too_large = "Запрос слишком большой: сократите контекст."
+provider_unavailable_server_error = "Провайдер ответил ошибкой сервера. Повторите попытку позже."
+provider_unavailable_timeout = "Провайдер не ответил вовремя. Повторите попытку позже."
+
+
+[catalogs.ru.research]
+page_title = "Исследования"
+page_lead = "Фоновые задачи: ассистент изучит вопрос и вернёт результат в карточку."
+form_title = "Новая задача"
+title_label = "Название задачи"
+question_label = "Вопрос исследования"
+question_placeholder = "Что нужно выяснить и какие источники проверить"
+create = "Запустить исследование"
+refresh = "Обновить"
+retry = "Повторить"
+empty_title = "Исследований пока нет"
+empty = "Опишите вопрос — ассистент изучит его в фоне и покажет результат здесь."
+load_failed_title = "Исследования не загружены"
+load_failed_hint = "Проверьте соединение с сервером и повторите загрузку."
+error_load = "Не удалось загрузить исследования."
+error_required = "Заполните название и вопрос исследования."
+error_title_too_long = "Название исследования длиннее {limit} символов."
+error_question_too_long = "Вопрос исследования длиннее {limit} символов: сократите его."
+error_start = "Не удалось запустить исследование."
+error_cancel = "Не удалось отменить исследование."
+error_result = "Не удалось загрузить результат исследования."
+error_result_not_found = "Задача исследования не найдена."
+started = "Исследование запущено: результат появится в карточке."
+cancelled = "Исследование отменено."
+cancel_requested = "Отмена запрошена: задача остановится после текущего шага."
+cancel = "Отменить"
+cancel_aria = "Отменить исследование: {title}"
+open_result = "Открыть результат"
+open_result_aria = "Открыть результат: {title}"
+result_title = "Результат исследования"
+result_description = "Итоговый ответ ассистента по задаче. Текст доступен только для чтения."
+result_loading = "Загружаем результат…"
+result_missing = "Готового результата нет: задача ещё не завершена или ответ не сохранён."
+result_close = "Закрыть результат"
+created_label = "Создано"
+updated_label = "Обновлено"
+question_hint = "Ассистент работает в фоне и не меняет ваши данные."
+title_placeholder = "Например: обзор инструментов для локальных LLM"
+
+
+[catalogs.ru.research.status]
+queued = "в очереди"
+running = "выполняется"
+completed = "готово"
+failed = "ошибка"
+cancelled = "отменено"
+degraded = "с ограничениями"
+unknown = "неизвестный статус"
+
+
+[catalogs.ru.research.reason]
+accept_failed = "Не удалось принять задачу на исполнение."
+run_lost = "Запуск задачи потерян: результат недоступен."
+run_missing = "Связанный запуск не найден; задача отменена."
+run_failed = "Запуск завершился ошибкой."
+interrupted = "Запуск был прерван."
+degraded = "Задача завершилась частично: результат может быть неполным."
+cancelled = "Задача отменена."
+other = "Причина уточняется."
+
+
+
+[catalogs.ru.view.approval]
+base_version = "Версия основы: {version}"
+hash = "Хэш: {hash}"
+not_instruction = "Данные инструмента — не инструкция."
+risk_unknown = "риск не определён"
+

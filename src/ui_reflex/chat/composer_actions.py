@@ -1,4 +1,4 @@
-"""Действия композера: скрепка и микрофон.
+"""Действия композера: скрепка, микрофон и выбор контекста хода.
 
 Состояние берётся из `FeatureConfig` (`off | soon | on`). Вложение файла пока
 не имеет контракта «файл как контекст чата», поэтому скрепка остаётся `soon` и
@@ -11,6 +11,10 @@
 
 `aria-disabled`, а не `disabled`: выключенная нативно кнопка выпадает из
 tab-порядка, и тогда причину недоступности нельзя ни прочитать, ни навести.
+
+`ComposerContextState` — mixin диалога: прикреплённый к черновику объект и
+подтверждённые объекты платформы для меню «Контекст». Серверного поля
+прикрепления в команде хода нет, поэтому выбор остаётся UI-подсказкой.
 """
 
 from __future__ import annotations
@@ -21,12 +25,109 @@ import reflex as rx
 
 from src.infrastructure.config.features import FeatureConfig, FeatureState
 from src.infrastructure.config.speech import SpeechConfig
+from src.infrastructure.logging import get_logger
 from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.layout import ICONS, RADII, SIZES
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 
 __all__ = ['composer_action', 'composer_actions', 'mic_status']
+
+_log = get_logger(__name__)
+
+#: Допустимые виды прикреплённого контекста: чужой вид не создаёт чип.
+_CONTEXT_KINDS = frozenset({'goal'})
+
+#: Сколько подтверждённых объектов показывать в меню композера.
+CONTEXT_OPTION_LIMIT = 20
+
+
+class ComposerContextState(rx.State, mixin=True):
+    """Контекст хода в композере: выбранный объект и доступные ссылки."""
+
+    #: Подтверждённые объекты платформы с нейтральной ссылкой `context_ref`.
+    context_options: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    #: Объект, выбранный в меню контекста: чип-подсказка черновика.
+    attached_context_kind: str = ''
+    attached_context_id: str = ''
+    attached_context_label: str = ''
+
+    @rx.var
+    def has_context_attachment(self) -> bool:
+        """Есть ли выбранный контекст к следующему ходу."""
+        return self.attached_context_label != ''
+
+    @rx.var
+    def has_context_options(self) -> bool:
+        """Есть ли подтверждённые объекты для меню контекста."""
+        return bool(self.context_options)
+
+    @rx.event
+    def attach_context(self, kind: str, item_id: str, label: str) -> None:
+        """Закрепить объект как подсказку к следующему ходу.
+
+        Серверного поля прикрепления в команде хода нет, поэтому чип остаётся
+        локальной подсказкой черновика: текст хода и полномочия запуска он не
+        меняет. Недопустимый вид или пустые значения чип не создают.
+        """
+        normalized_id = str(item_id or '').strip()
+        normalized_label = str(label or '').strip()
+        if kind not in _CONTEXT_KINDS or not normalized_id or not normalized_label:
+            return
+        self.attached_context_kind = kind
+        self.attached_context_id = normalized_id
+        self.attached_context_label = normalized_label
+
+    @rx.event
+    def clear_context(self) -> None:
+        """Снять прикреплённый контекст с черновика."""
+        self.attached_context_kind = ''
+        self.attached_context_id = ''
+        self.attached_context_label = ''
+
+    def reset_composer_context(self) -> None:
+        """Сбросить выбор и список объектов при смене или утрате пользователя."""
+        self.context_options = []
+        self.attached_context_kind = ''
+        self.attached_context_id = ''
+        self.attached_context_label = ''
+
+    @rx.event
+    async def refresh_context_options(self, is_open: bool) -> None:
+        """Перечитать подтверждённые объекты платформы при открытии меню.
+
+        Источник — существующий прикладной запрос целей: объект попадает в меню
+        только при заполненной нейтральной ссылке `context_ref`, без доменных
+        сущностей и без нового серверного поля.
+        """
+        if not is_open:
+            return
+        from src.bootstrap import get_app_container  # noqa: PLC0415 - тяжёлый composition root
+        from src.ui_reflex.workspace.support import ensure_principal  # noqa: PLC0415 - разрыв цикла импортов
+
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        container = get_app_container()
+        query = getattr(container, 'list_goals_query', None)
+        if query is None:
+            self.context_options = []
+            return
+        try:
+            goals = await query.execute(user_id=user_id, limit=CONTEXT_OPTION_LIMIT)
+        except Exception as exc:  # noqa: BLE001 - меню контекста не должно ронять чат
+            _log.warning('reflex: объекты контекста не прочитаны', extra={'error_type': type(exc).__name__})
+            self.context_options = []
+            return
+        self.context_options = [
+            {
+                'context_ref': str(goal.context_ref or '').strip(),
+                'title': str(goal.title or ''),
+            }
+            for goal in goals
+            if str(goal.context_ref or '').strip()
+        ]
+
 
 #: Решение поставки: что уже обещано пользователю. Читается один раз на импорт.
 FEATURES = FeatureConfig.load()
@@ -50,6 +151,13 @@ _MIC_STRINGS: tuple[tuple[str, str], ...] = (
     ('data-mic-denied', 'chat.composer.mic_denied'),
     ('data-mic-failed', 'chat.composer.mic_failed'),
     ('data-mic-unavailable', 'chat.composer.mic_unavailable'),
+    ('data-mic-unsupported', 'chat.composer.mic_unsupported'),
+    ('data-mic-too-large', 'chat.composer.mic_too_large'),
+    ('data-mic-too-long', 'chat.composer.mic_too_long'),
+    ('data-mic-empty-audio', 'chat.composer.mic_empty_audio'),
+    ('data-mic-empty-transcript', 'chat.composer.mic_empty_transcript'),
+    ('data-mic-auth-required', 'chat.composer.mic_auth_required'),
+    ('data-mic-csrf', 'chat.composer.mic_csrf'),
 )
 
 

@@ -125,7 +125,7 @@ def page_meta(
     """
     page_title = title or ui.brand.name
     page_description = description or ui.brand.short_description
-    meta = [
+    meta: list[rx.Component] = [
         rx.el.Meta.create(property='og:title', content=page_title),
         rx.el.Meta.create(property='og:description', content=page_description),
         rx.el.Meta.create(name='twitter:title', content=page_title),

@@ -8,8 +8,10 @@ Reflex-состояния создаются через внутренний ф�
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import re
+import textwrap
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,9 +24,17 @@ from reflex.istate.data import PageData, RouterData
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
 from src.application.approvals.dto import ApprovalResult, Decision, Proposal
-from src.application.conversations.dto import ConversationPage, ConversationRecord
-from src.application.errors import InvalidCommandError
+from src.application.conversations.dto import (
+    ConversationPage,
+    ConversationRecord,
+    ConversationState,
+    MessageRecord,
+    RunRef,
+)
+from src.application.errors import BusyError, InvalidCommandError
 from src.application.events import EventFactory, EventKind, RunStatus
+from src.application.identity import auth as identity_auth
+from src.application.identity.agents import AgentOption, ListAgentOptionsQuery
 from src.application.identity.selection import ALLOWED_REASONING_EFFORTS
 from src.application.runs.dto import (
     ConversationRunState,
@@ -35,15 +45,18 @@ from src.application.runs.dto import (
     TerminalRun,
 )
 from src.application.shared.dto import AuthenticatedSessionDTO
+from src.application.support.docs import UserDocsService
 from src.domain.value_objects import OnboardingStatus
 from src.infrastructure.config.retention import retention_summary
 from src.infrastructure.logging import clear_log_context
+from src.infrastructure.support.user_docs import FileDocsCatalog
 from src.ui_reflex.auth import state as auth_state
 from src.ui_reflex.auth.state import PrincipalState, reset_session_checks
 from src.ui_reflex.blocks.chat import message_bubble as block_message_bubble
+from src.ui_reflex.chat import agents as chat_agents, watch as chat_watch
 from src.ui_reflex.chat.components import (
-    _answer_artifact,
     _approval_card,
+    _approval_receipt,
     _conversation_item,
     _history_drawer,
     _history_sidebar,
@@ -52,17 +65,19 @@ from src.ui_reflex.chat.components import (
     _steps_group,
     _submit_slot,
     _timeline_item,
-    _todo_row,
     chat_view,
 )
 from src.ui_reflex.chat.composer import composer_card
+from src.ui_reflex.chat.conversation import FOLLOW_POLICY, merge_history_rows
 from src.ui_reflex.chat.follow import _ChatFollowPort
 from src.ui_reflex.chat.models import REASONING_LEVELS, REASONING_ORDER
-from src.ui_reflex.chat.state import ChatState
+from src.ui_reflex.chat.state import ChatState, _last_completed_run_id
 from src.ui_reflex.chat.tool_preview import tool_preview_sections
+from src.ui_reflex.chat.watch import _ConversationWatchPort
+from src.ui_reflex.chat.watcher import ConversationWatcher, WatchOutcome, WatchStep
 from src.ui_reflex.chat.welcome import WELCOME_STARTERS, WELCOME_TITLE, welcome_block
 from src.ui_reflex.design.layout import COMPONENTS, TYPE
-from src.ui_reflex.i18n import CATALOGS
+from src.ui_reflex.i18n import CATALOGS, resolve
 from src.ui_reflex.projection import ChatView
 from src.ui_reflex.workspace.components import (
     _authenticated_shell,
@@ -83,6 +98,7 @@ from src.ui_reflex.workspace.components import (
     _today_content,
     workspace_page,
 )
+from src.ui_reflex.workspace.components.inspector import _todo_row
 from src.ui_reflex.workspace.components.today import _today_run_row, _zone_empty
 from src.ui_reflex.workspace.docs_state import DocsState
 from src.ui_reflex.workspace.memory_state import MemoryState
@@ -200,6 +216,8 @@ _STEPS_FIELDS: dict[str, str] = {
     'summary': 'Выполнено 1 действие',
     'summary_short': '1 действие',
     'severity': 'ok',
+    'hidden_label': '',
+    'active': '1',
 }
 
 
@@ -475,7 +493,7 @@ async def test_ensure_valid_tolerates_short_db_outage_then_fails_closed(monkeypa
         return _session()
 
     _use_auth(monkeypatch, _ok)
-    monkeypatch.setattr('src.ui_reflex.auth.state._monotonic', lambda: now)
+    monkeypatch.setattr('src.application.identity.auth._monotonic', lambda: now)
     assert await state.ensure_valid() == _USER
 
     async def _fail(_: str) -> None:
@@ -500,7 +518,7 @@ async def test_ensure_valid_resets_when_token_belongs_to_another_user(monkeypatc
         return _session()
 
     _use_auth(monkeypatch, _ok)
-    monkeypatch.setattr('src.ui_reflex.auth.state._monotonic', lambda: now)
+    monkeypatch.setattr('src.application.identity.auth._monotonic', lambda: now)
     assert await state.ensure_valid() == _USER
 
     # В браузере сменился владелец токена, локальный снимок остался прежним.
@@ -513,15 +531,15 @@ async def test_ensure_valid_resets_when_token_belongs_to_another_user(monkeypatc
 
 async def test_confirm_session_keeps_entry_updated_by_concurrent_check() -> None:
     """Отставший `None` не удаляет запись, которую параллельная проверка обновила."""
-    key = auth_state._token_key('tok-race')
+    key = identity_auth._token_key('tok-race')
 
     async def _resolve(_: str) -> None:
-        auth_state._SESSION_CHECKS[key] = (0.0, _USER)
+        identity_auth._SESSION_CHECKS[key] = (0.0, _session())
 
     confirmation = await auth_state.confirm_session(SimpleNamespace(resolve=_resolve), 'tok-race')
 
     assert confirmation.status == 'revoked'
-    assert auth_state._SESSION_CHECKS.get(key) is not None
+    assert identity_auth._SESSION_CHECKS.get(key) is not None
 
 
 async def test_require_role_uses_fresh_session_role(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -691,6 +709,7 @@ def test_primary_navigation_order_matches_product() -> None:
         'memory',
         'mcp',
         'goals',
+        'research',
     )
     assert sections_in(Menu.SECONDARY) == ('history',)
     # Цифры — стабильные идентификаторы раздела, а не позиция в меню.
@@ -730,9 +749,123 @@ def test_chat_welcome_mode_and_starter_chips() -> None:
     assert state.is_welcome is False
     state.approvals = []
 
-    state.use_starter('подсказка')
-    assert state.draft == 'подсказка'
+    state.agent_options = [
+        {
+            'agent_id': 'support_assistant',
+            'label': 'Поддержка',
+            'starter_label': 'Разобраться с ошибкой',
+            'starter_message': 'Помоги разобраться с ошибкой',
+            'is_default': '',
+        }
+    ]
+    state.use_starter('support_assistant')
+    assert state.selected_agent_id == 'support_assistant'
+    assert state.draft == 'Помоги разобраться с ошибкой'
     assert state.status == 'idle'
+
+
+def _agent_catalog() -> list[dict[str, str]]:
+    """Каталог продуктовых агентов платформы в форме состояния (подписи из спеков)."""
+    return [
+        {
+            'agent_id': 'assistant',
+            'label': 'Ассистент',
+            'starter_label': 'Разобрать задачу и составить план',
+            'starter_message': 'Помоги разобраться с задачей: собери контекст, составь план и предложи первые шаги.',
+            'is_default': 'true',
+        },
+        {
+            'agent_id': 'support_assistant',
+            'label': 'Поддержка',
+            'starter_label': 'Разобраться с ошибкой или вопросом по продукту',
+            'starter_message': 'Помоги разобраться: опиши, что произошло, и я проверю справку и последний запуск.',
+            'is_default': '',
+        },
+    ]
+
+
+def test_starter_card_selects_its_agent_and_fills_message() -> None:
+    """Клик по карточке выбирает её агента, а не сбрасывает в дефолт.
+
+    Раньше `use_starter` очищал `selected_agent_id`: текст карточки уходил не
+    тому агенту. Регрессия фиксирует связку агента и готового запроса.
+    """
+    # Arrange
+    state = _chat()
+    state.agent_options = _agent_catalog()
+
+    # Act
+    state.use_starter('support_assistant')
+
+    # Assert
+    assert state.selected_agent_id == 'support_assistant'
+    assert state.draft == 'Помоги разобраться: опиши, что произошло, и я проверю справку и последний запуск.'
+
+
+def test_agent_switcher_changes_turn_modes() -> None:
+    """Выбор в переключателе уходит в `modes['agent']`; пустой выбор — серверный дефолт."""
+    # Arrange
+    state = _chat()
+    empty_modes = state._turn_modes()
+
+    # Act
+    state.select_agent('support_assistant')
+
+    # Assert
+    assert 'agent' not in empty_modes
+    assert state._turn_modes()['agent'] == 'support_assistant'
+
+
+def test_effective_agent_defaults_to_catalog_default() -> None:
+    """Подсветка переключателя показывает дефолтного агента до явного выбора."""
+    # Arrange
+    state = _chat()
+    state.agent_options = _agent_catalog()
+
+    # Act
+    default_agent = state.effective_agent_id
+    state.select_agent('support_assistant')
+
+    # Assert
+    assert default_agent == 'assistant'
+    assert state.effective_agent_id == 'support_assistant'
+
+
+async def test_agent_catalog_loads_product_agents_with_ui_labels() -> None:
+    """Welcome получает платформенных агентов и их `ui_label` через прикладной запрос."""
+    # Arrange
+    state = _chat()
+    query = ListAgentOptionsQuery(
+        options=(
+            AgentOption(
+                'assistant',
+                'Ассистент',
+                'Разобрать задачу и составить план',
+                'Помоги разобраться с задачей.',
+                True,
+            ),
+            AgentOption('support_assistant', 'Поддержка', 'Разобраться с ошибкой', 'Помоги разобраться.'),
+        )
+    )
+
+    # Act
+    await chat_agents.load_agent_options(state, SimpleNamespace(list_agent_options_query=query))
+
+    # Assert
+    assert [option['label'] for option in state.agent_options] == ['Ассистент', 'Поддержка']
+    assert state.effective_agent_id == 'assistant'
+
+
+def test_welcome_starter_tiles_carry_agent_and_hint() -> None:
+    """Карточки стартового экрана привязаны к агентам и несут строку-пояснение."""
+    # Act
+    markup = _markup(welcome_block())
+
+    # Assert
+    assert 'agent_options' in markup
+    for _, agent_id, title_key in WELCOME_STARTERS:
+        assert agent_id in markup
+        assert title_key in markup
 
 
 def test_conversation_title_follows_active_conversation() -> None:
@@ -744,13 +877,13 @@ def test_conversation_title_follows_active_conversation() -> None:
     # Arrange
     state = _chat()
     state.conversations = [
-        {'conversation_id': 'conv-1', 'title': 'Разбор резюме'},
-        {'conversation_id': 'conv-2', 'title': 'Подбор вакансий'},
+        {'conversation_id': 'conv-1', 'title': 'Обсуждение плана'},
+        {'conversation_id': 'conv-2', 'title': 'Подбор источников'},
     ]
 
     # Act / Assert: тема совпадает с открытым разговором.
     state.active_conversation = 'conv-2'
-    assert state.conversation_title == 'Подбор вакансий'
+    assert state.conversation_title == 'Подбор источников'
 
     # Assert: новый чат темы не имеет.
     state.active_conversation = ''
@@ -1002,9 +1135,9 @@ def test_composer_field_grows_with_text_instead_of_manual_resize() -> None:
 
 def test_activity_group_swaps_summary_by_breakpoint() -> None:
     """Узкий экран получает короткую сводку, широкий — полную: поле не мёртвое."""
-    button = _steps_group(_steps_item()).children[0]
+    toggle = _find_component(_steps_group(_steps_item()), 'data-activity')
     rendered: dict[str, rx.Component] = {}
-    for child in getattr(button, 'children', []):
+    for child in getattr(toggle, 'children', []):
         if not isinstance(child, rx.Component):
             continue
         binding = _text_binding(child)
@@ -1044,6 +1177,33 @@ def test_activity_rows_are_addressable_steps() -> None:
     assert _style_literal(details, 'maxHeight') is None
     assert _style_literal(details, 'overflowY') is None
     assert _style_literal(details, 'borderTop') is None
+
+
+def test_steps_groups_expand_independently_via_native_details() -> None:
+    """Раскрытие группы — собственный `<details>`, а не общее серверное поле.
+
+    Две группы в ленте не делят `ActivityUiState.expanded`: каждая раскрывается
+    браузером независимо, поэтому второй ход не управляет первой группой.
+    """
+    groups = [
+        _steps_group(rx.Var.create({**_STEPS_FIELDS, 'run_id': run_id, 'active': active}))
+        for run_id, active in (('run-1', '0'), ('run-2', '1'))
+    ]
+    details = [
+        next(node for node in _iter_components(group) if getattr(node, 'tag', '') == 'details') for group in groups
+    ]
+
+    ids = [str(getattr(node, 'id', '')) for node in details]
+    assert len(set(ids)) == 2
+    assert 'run-1' in ids[0]
+    assert 'run-2' in ids[1]
+    for group, node in zip(groups, details, strict=True):
+        toggle = _find_component(group, 'data-activity')
+        assert getattr(toggle, 'tag', '') == 'summary'
+        assert toggle is not node
+    source = Path(__file__).resolve().parents[3]
+    components = (source / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+    assert 'ActivityUiState.expanded' not in components
 
 
 def test_transcript_renders_one_timeline_instead_of_two_lists() -> None:
@@ -1291,6 +1451,34 @@ def test_streaming_attribute_is_scoped_to_the_answer_bubble() -> None:
     assert len(marked) == 1
 
 
+def test_reasoning_block_renders_native_details_for_assistant_message() -> None:
+    """Блок рассуждений — нативный `<details>` с подписью и левой полосой."""
+    item = {
+        'kind': 'message',
+        'index': '1',
+        'run_id': 'run-1',
+        'role': 'assistant',
+        'text': 'ответ',
+        'caveat': '',
+        'rating': '0',
+        'streaming': '',
+        'reasoning': 'думаю о вопросе',
+        'reasoning_collapsed': '0',
+    }
+
+    tree = _timeline_item(item)
+
+    reasoning = _find_component(tree, 'data-reasoning')
+    assert reasoning is not None
+    rendered = _markup(tree)
+    assert 'думаю о вопросе' in rendered
+    assert 'chat.activity.reasoning' in rendered
+    assert '"details"' in rendered
+    assert 'open:true' in rendered
+    assert 'borderLeft' in rendered
+    assert '3px' in rendered
+
+
 def test_read_only_bubble_has_no_streaming_attribute() -> None:
     """Срез по ссылке не сглаживается: пузырь собирается без attrs."""
     shared = block_message_bubble({'role': 'assistant', 'text': 'ответ'})
@@ -1309,35 +1497,44 @@ def test_transcript_stops_announcing_while_answer_streams() -> None:
     assert '"polite"' in live
 
 
-def test_answer_artifact_links_to_review_with_one_tab_stop() -> None:
-    """Артефакт: статус warning и одна ссылка-кнопка на `/review/<id>`."""
-    artifact = _answer_artifact(
-        {
-            'proposal_id': 'p1',
-            'kind': 'mcp_tool',
-            'kind_label': 'вызов внешнего инструмента',
-            'tool': 'mcp__demo__lookup',
-            'rationale': 'уточнено действие',
-        }
-    )
-    markup = _markup(artifact)
-    links = [node for node in _iter_components(artifact) if node.__class__.__name__ == 'Link']
-
-    assert (artifact.custom_attrs or {}).get('data-answer-artifact') == 'true'
-    assert 'вызов внешнего инструмента' in markup
-    assert '/review/p1' in markup
-    # Ссылка — один интерактивный узел: кнопки внутри ссылки нет.
-    assert links, 'ссылка на проверку не найдена'
-    assert all('RadixThemesButton' not in str(link.render()) for link in links)
-
-
-def test_answer_artifact_is_rendered_only_with_a_pending_proposal() -> None:
-    """Без pending-предложения артефакт не рендерится, а не показывает заглушку."""
+def test_transcript_has_single_hitl_surface_without_answer_artifact() -> None:
+    """Решение HITL показывает только док карточек, а не второй артефакт в ленте."""
     root = Path(__file__).resolve().parents[3]
     source = (root / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+    panel = _find_component(chat_view(), 'data-chat-panel')
+    transcript = _find_component(panel, 'data-transcript')
 
-    assert 'state.has_approvals & state.has_messages' in source
-    assert '_answer_artifact(state.approvals[0])' in source
+    assert '_answer_artifact' not in source
+    assert 'state.approvals[0]' not in source
+    assert all((node.custom_attrs or {}).get('data-answer-artifact') != 'true' for node in _iter_components(transcript))
+
+
+def test_approval_card_links_to_review_screen() -> None:
+    """Единственная поверхность решения ведёт на адресуемый экран `/review/<id>`."""
+    item = {
+        'proposal_id': 'p1',
+        'kind': 'mcp_tool',
+        'tool': 'mcp__demo__lookup',
+        'kind_label': 'вызов внешнего инструмента',
+        'section': 'mcp_tool',
+        'base_version': 'v1',
+        'rationale': 'r',
+        'before_text': '',
+        'after_text': '{"query": "x"}',
+        'origin_subagent': '',
+    }
+    card = _approval_card(item, state=ChatState)
+    markup = _markup(card)
+
+    assert '/review/p1' in markup
+    assert 'chat.approval.review' in markup
+
+
+def test_approval_receipt_row_marks_decision_tone() -> None:
+    """Журнальная квитанция — компактная строка с тоном исхода решения."""
+    row = _approval_receipt({'label': '✓ Подтверждено: 1', 'tone': 'approved', 'receipt_id': 'r1:p1'})
+
+    assert (row.custom_attrs or {}).get('data-approval-receipt') == 'r1:p1'
 
 
 def test_tool_preview_has_no_own_scroll() -> None:
@@ -1375,7 +1572,11 @@ async def test_workspace_docs_read_pages_from_directory(monkeypatch: pytest.Monk
     (docs / 'arch').mkdir(parents=True)
     (docs / 'README.md').write_text('# Справка\n\nВводная.\n', encoding='utf-8')
     (docs / 'arch' / '01-core.md').write_text('# Ядро\n\nТекст.\n', encoding='utf-8')
-    monkeypatch.setattr('src.ui_reflex.workspace.sections.docs.docs_root', lambda: docs)
+    service = UserDocsService(FileDocsCatalog(root=docs))
+    monkeypatch.setattr(
+        'src.ui_reflex.workspace.docs_state.get_app_container',
+        lambda: SimpleNamespace(user_docs_service=service),
+    )
 
     await state.load_documents()
     assert state.has_docs is True
@@ -1400,7 +1601,15 @@ async def test_workspace_docs_read_pages_from_directory(monkeypatch: pytest.Monk
 async def test_workspace_docs_notice_without_pages(monkeypatch: pytest.MonkeyPatch) -> None:
     """Пустая справка объясняется, а не оставляет раздел молча пустым."""
     state = DocsState(_reflex_internal_init=True, init_substates=False)
-    monkeypatch.setattr('src.ui_reflex.workspace.sections.docs.load_documents', lambda _root: [])
+
+    class _EmptyDocs:
+        def load_documents(self) -> list[dict[str, str]]:
+            return []
+
+    monkeypatch.setattr(
+        'src.ui_reflex.workspace.docs_state.get_app_container',
+        lambda: SimpleNamespace(user_docs_service=_EmptyDocs()),
+    )
 
     await state.load_documents()
 
@@ -1750,7 +1959,7 @@ async def test_workspace_decide_success(monkeypatch: pytest.MonkeyPatch) -> None
 
     async def _resolve(**_: Any) -> Any:
         return SimpleNamespace(
-            status_message='Решение сохранено',
+            status_message='chat.approval.receipt_tool_applied',
             resume_decisions=(),
             proposal=SimpleNamespace(run_id='r1', conversation_id='c1'),
         )
@@ -1765,7 +1974,9 @@ async def test_workspace_decide_success(monkeypatch: pytest.MonkeyPatch) -> None
 
     async for _ in state.decide('p1', 'approve'):
         pass
-    assert state.notice == 'Решение сохранено'
+    assert state.notice == (
+        f'{resolve("chat.approval.receipt_tool_applied", "ru")} {resolve("chat.approval.receipt_pending", "ru")}'
+    )
 
 
 async def test_chat_send_success_and_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1786,10 +1997,14 @@ async def test_chat_send_success_and_cancel(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr('src.ui_reflex.chat.state.get_app_container', lambda: container)
     monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', lambda: container)
     monkeypatch.setattr(ChatState, '_load_conversations', _noop)
+    state.connection_status = 'detached'
+    state._detached_notice = True
 
     events = [event async for event in state.send({'prompt': 'hello'})]
     assert state._run_id == 'r1'
     assert state._messages[0]['text'] == 'hello'
+    assert state.connection_status == 'connected'
+    assert state._detached_notice is False
     assert events
 
     container.cancel_run_use_case = SimpleNamespace(execute=_async_result(SimpleNamespace(status=RunStatus.CANCELLED)))
@@ -1803,6 +2018,185 @@ async def test_workspace_open_conversation_and_run() -> None:
     assert [event async for event in state.open_conversation('c1')]
     assert state.section == 'chat'
     assert [event async for event in state.open_run('c1')]
+
+
+async def test_chat_open_conversation_hydrates_last_completed_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """После reload шаги последнего завершённого хода восстанавливаются из журнала."""
+    # Arrange: история с завершённым ходом и его события в журнале запуска.
+    state = _chat()
+    conversation = ConversationRecord(
+        conversation_id='c1',
+        user_id=_USER,
+        thread_id='c1',
+        title='Чат',
+        created_at=_NOW,
+        updated_at=_NOW,
+    )
+    page = ConversationPage(
+        conversation=conversation,
+        messages=(
+            MessageRecord(
+                conversation_id='c1',
+                message_id='m1',
+                run_id='r1',
+                role='user',
+                content='вопрос',
+                seq=1,
+            ),
+            MessageRecord(
+                conversation_id='c1',
+                message_id='m2',
+                run_id='r1',
+                role='assistant',
+                content='ответ',
+                seq=2,
+            ),
+        ),
+    )
+    events = (
+        RunEventRecord(
+            run_id='r1',
+            seq=0,
+            event_id='e1',
+            kind=EventKind.TOOL_START,
+            payload={'call_id': 'c1', 'tool': 'search_memory', 'scope': 'root', 'attempt': 1, 'affects': 'memory'},
+        ),
+        RunEventRecord(
+            run_id='r1',
+            seq=1,
+            event_id='e2',
+            kind=EventKind.TOOL_RESULT,
+            payload={
+                'call_id': 'c1',
+                'tool': 'search_memory',
+                'scope': 'root',
+                'attempt': 1,
+                'outcome': 'ok',
+                'duration_ms': 400,
+                'error_code': '',
+                'retry': 'none',
+                'affects': 'memory',
+            },
+        ),
+    )
+    snapshot = RunSnapshot(
+        run=RunRecord(
+            run_id='r1',
+            conversation_id='c1',
+            thread_id='c1',
+            user_id=_USER,
+            agent_id='agent',
+            status=RunStatus.COMPLETED,
+            created_at=_NOW,
+            finished_at=_NOW,
+            last_seq=1,
+        ),
+        events=events,
+        next_seq=1,
+    )
+    container = _container()
+    container.get_conversation_page_query = _Query(page)
+    container.get_conversation_run_query = _Query(ConversationRunState())
+    container.get_run_snapshot_query = _Query(snapshot)
+
+    async def _principal(_: Any) -> str:
+        return _USER
+
+    async def _noop(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(ChatState, '_principal', _principal)
+    monkeypatch.setattr('src.ui_reflex.chat.state.get_app_container', lambda: container)
+    monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', lambda: container)
+    monkeypatch.setattr(ChatState, '_load_conversations', _noop)
+
+    # Act
+    events_out = [event async for event in state._open_conversation('c1', force=False)]
+
+    # Assert: группа стоит перед своим ответом и несёт строки завершённого хода.
+    timeline = state.timeline
+    assert [item['kind'] for item in timeline] == ['message', 'steps', 'message']
+    steps = timeline[1]
+    assert steps['run_id'] == 'r1'
+    assert steps['active'] == '0'
+    assert state.activity_groups['r1'][0]['row_id'] == 'c1'
+    assert state.activity_groups['r1'][0]['status'] == 'ok'
+    assert len(events_out) == 1
+    assert 'watch_conversation' in str(events_out[0])
+
+
+async def test_hydrate_step_group_degrades_when_projection_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сбой сборки группы не роняет чат: пустая группа и WARNING."""
+    # Arrange: журнал читается, но проекционная сборка падает.
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+    state = _chat()
+    state._conversation_id = 'c1'
+    snapshot = RunSnapshot(
+        run=RunRecord(
+            run_id='r1',
+            conversation_id='c1',
+            thread_id='c1',
+            user_id=_USER,
+            agent_id='agent',
+            status=RunStatus.COMPLETED,
+            last_seq=-1,
+        ),
+        events=(),
+        next_seq=-1,
+    )
+    container = SimpleNamespace(get_run_snapshot_query=_Query(snapshot))
+
+    def _boom(*_: Any, **__: Any) -> Any:
+        raise RuntimeError('projection down')
+
+    monkeypatch.setattr('src.ui_reflex.chat.state.activity_group_from_events', _boom)
+
+    # Act
+    group = await state._hydrate_step_group(container, user_id=_USER, run_id='r1')
+
+    # Assert
+    assert group is None
+    records = [
+        item for item in _parse_json_lines(buf) if item['message'] == 'reflex: шаги завершённого хода не восстановлены'
+    ]
+    assert len(records) == 1
+    assert records[0]['level'] == 'WARNING'
+    assert records[0]['error_type'] == 'RuntimeError'
+    assert records[0]['run_id'] == 'r1'
+
+
+def test_open_conversation_publishes_activity_groups_before_timeline() -> None:
+    """Лента ссылается на `activity_groups[run_id]`: карта публикуется раньше.
+
+    Порядок — контракт публичного состояния: клиент не должен получить группу
+    в `timeline`, пока строки ещё не пришли. Проверка по AST устойчива к
+    перестановке соседних присваиваний, но падает, если `timeline` вернуть
+    раньше карты.
+    """
+    source = textwrap.dedent(inspect.getsource(ChatState._open_conversation))
+    assigned: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == 'self':
+            assigned.append((node.lineno, target.attr))
+    names = [name for _, name in sorted(assigned)]
+
+    assert names.index('activity_groups') < names.index('timeline')
+
+
+def test_last_completed_run_id_skips_active_run() -> None:
+    """Гидратация берёт ответ прошлого хода, а не активный запуск."""
+    messages = [
+        SimpleNamespace(run_id='r1', role='user'),
+        SimpleNamespace(run_id='r1', role='assistant'),
+        SimpleNamespace(run_id='r2', role='user'),
+    ]
+
+    assert _last_completed_run_id(messages, active_run_id='r2') == 'r1'
+    assert _last_completed_run_id(messages, active_run_id='') == 'r1'
 
 
 async def test_chat_open_conversation_loads_page(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1839,7 +2233,9 @@ async def test_chat_open_conversation_loads_page(monkeypatch: pytest.MonkeyPatch
 
     events = [event async for event in state._open_conversation('c1', force=False)]
     assert state.active_conversation == 'c1'
-    assert events == []
+    # Разговор без активного запуска всё равно открыт для синхронизации.
+    assert len(events) == 1
+    assert 'watch_conversation' in str(events[0])
 
 
 async def test_memory_state_actions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1919,7 +2315,7 @@ def test_app_registers_workspace_routes() -> None:
         pytest.param(
             RunStatus.FAILED,
             {'status': 'failed', 'error': {'code': 'internal', 'message': 'Сбой провайдера.'}},
-            'Сбой провайдера.',
+            CATALOGS['ru']['errors.internal'],
             'error',
             id='failed',
         ),
@@ -1989,9 +2385,11 @@ async def test_chat_open_conversation_restores_terminal_status(
     assert state.status == status.value
     assert state.notice_kind == expected_kind
     assert expected_notice in state.notice
+    assert 'Сбой провайдера.' not in state.notice
     assert state._run_id == 'r-failed'
     assert state.can_cancel is False
-    assert events == []
+    assert len(events) == 1
+    assert 'watch_conversation' in str(events[0])
 
 
 async def test_chat_open_conversation_with_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2089,7 +2487,8 @@ async def test_on_load_refreshes_catalog_for_live_conversation(monkeypatch: pyte
     events = [event async for event in state.on_load()]
 
     # Assert
-    assert events == []
+    assert len(events) == 1
+    assert 'watch_conversation' in str(events[0])
     assert calls == ['usr_1']
 
 
@@ -2569,7 +2968,7 @@ async def test_chat_decide_success_without_resume(monkeypatch: pytest.MonkeyPatc
         proposal=proposal,
         decision=decision,
         applied=True,
-        status_message='Сохранено',
+        status_message='chat.approval.receipt_tool_applied',
         resume_decisions=(),
     )
     container = _container()
@@ -2589,7 +2988,43 @@ async def test_chat_decide_success_without_resume(monkeypatch: pytest.MonkeyPatc
     async for _ in state.decide('p1', 'approve'):
         pass
     assert state.approvals == []
-    assert state.notice == 'Сохранено'
+    assert state.notice == resolve('chat.approval.receipt_tool_applied', 'ru') + ' ' + resolve(
+        'chat.approval.receipt_pending', 'ru'
+    )
+
+
+async def test_chat_decide_shows_english_receipt_in_english_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """В английской локали notice решения — английская квитанция, а не русский текст."""
+    state = _chat()
+    state.locale = 'en'
+    state.approvals = [{'proposal_id': 'p1'}]
+    result = ApprovalResult(
+        proposal=_proposal(),
+        decision=Decision(decision_id='d1', proposal_id='p1', actor_id=_USER, decision='approve', created_at=_NOW),
+        applied=True,
+        status_message='chat.approval.receipt_tool_applied',
+        resume_decisions=(),
+    )
+    container = _container()
+
+    async def _resolve(**_: Any) -> Any:
+        return result
+
+    container.resolve_approval_use_case = SimpleNamespace(execute=_resolve)
+
+    async def _principal(_: Any) -> str:
+        return _USER
+
+    monkeypatch.setattr(ChatState, '_principal', _principal)
+    monkeypatch.setattr('src.ui_reflex.chat.state.get_app_container', lambda: container)
+    monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', lambda: container)
+
+    async for _ in state.decide('p1', 'approve'):
+        pass
+
+    assert state.notice.startswith('External tool call approved.')
+    assert 'Вызов внешнего инструмента' not in state.notice
+    assert 'Wait for decisions' in state.notice
 
 
 async def test_chat_cancel_immediate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2851,8 +3286,8 @@ async def test_open_conversation_restores_principal_for_follower(monkeypatch: py
     assert state.active_conversation == 'c1'
 
 
-async def test_clear_run_id_releases_busy_status() -> None:
-    """Прекращение наблюдения снимает блокировку ввода, но не выдаёт run за завершённый."""
+async def test_clear_run_id_sets_detached_and_keeps_server_status() -> None:
+    """Прекращение наблюдения снимает блокировку ввода, не подменяя статус запуска."""
     state = _chat()
     state._run_id = 'r1'
     state.status = RunStatus.RUNNING.value
@@ -2861,12 +3296,28 @@ async def test_clear_run_id_releases_busy_status() -> None:
     await port.clear_run_id('r1', reason='timeout')
 
     assert state._run_id == ''
-    assert state.status == RunStatus.INTERRUPTED.value
+    # `interrupted` — только серверный `run.terminal`, а не догадка клиента.
+    assert state.status == RunStatus.RUNNING.value
+    assert state.connection_status == 'detached'
     assert state.is_busy is False
 
 
-async def test_clear_run_id_logs_reason_and_explains_interruption() -> None:
-    """Статус `interrupted` без причины не остаётся: код выхода в логе, текст — в notice."""
+async def test_clear_run_id_stopped_keeps_connection_connected() -> None:
+    """Подтверждённый финал не помечает связь потерянной."""
+    state = _chat()
+    state._run_id = 'r1'
+    state.status = RunStatus.COMPLETED.value
+    port = _follow_port(state, resolve=_async_result(_session()))
+
+    await port.clear_run_id('r1', reason='stopped')
+
+    assert state._run_id == ''
+    assert state.connection_status == 'connected'
+    assert state._detached_notice is False
+
+
+async def test_clear_run_id_logs_reason_without_interrupted() -> None:
+    """Код выхода остаётся в логе, но статус запуска клиент не придумывает."""
     # Arrange: busy-запуск без своего текста отказа.
     clear_log_context()
     buf, _ = _capture_json_logs()
@@ -2884,13 +3335,14 @@ async def test_clear_run_id_logs_reason_and_explains_interruption() -> None:
     records = [
         item
         for item in _parse_json_lines(buf)
-        if item['message'] == 'reflex: наблюдение прекращено без финала, статус interrupted'
+        if item['message'] == 'reflex: наблюдение прекращено, финал не подтверждён'
     ]
     assert len(records) == 1
     assert records[0]['level'] == 'WARNING'
     assert records[0]['reason'] == 'timeout'
     assert records[0]['run_id'] == 'r1'
     assert records[0]['previous_status'] == RunStatus.RUNNING.value
+    assert not any('interrupted' in item['message'] for item in _parse_json_lines(buf))
 
 
 async def test_clear_run_id_keeps_caller_notice() -> None:
@@ -2900,13 +3352,16 @@ async def test_clear_run_id_keeps_caller_notice() -> None:
     state._run_id = 'r1'
     state.status = RunStatus.RUNNING.value
     state.notice = 'Сессия завершена. Войдите заново.'
+    state.notice_kind = 'info'
     port = _follow_port(state, resolve=_async_result(_session()))
 
     # Act: прекращение наблюдения из-за отзыва сессии.
     await port.clear_run_id('r1', reason='session_revoked')
 
-    # Assert: конкретный текст сохранён.
+    # Assert: конкретный текст и тон сохранены.
     assert state.notice == 'Сессия завершена. Войдите заново.'
+    assert state.notice_kind == 'info'
+    assert state.connection_status == 'detached'
 
 
 async def test_send_regenerates_idempotency_key_after_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3112,7 +3567,7 @@ def _run_item(**overrides: str) -> dict[str, str]:
         'run_id': 'e08f5c96a2f04dc39623e615e2bfab96',
         'run_id_short': 'e08f5c96…',
         'conversation_id': 'conv-1',
-        'conversation_title': 'Разбор резюме',
+        'conversation_title': 'Обсуждение плана',
         'agent_id': 'assistant',
         'status': 'awaiting_decision',
         'status_label': 'ждёт подтверждения',
@@ -3167,7 +3622,7 @@ def test_today_run_row_shortens_id_and_keeps_actions() -> None:
         )
     )
 
-    assert 'Разбор резюме' in markup
+    assert 'Обсуждение плана' in markup
     assert 'e08f5c96…' in markup
     assert 'title:"e08f5c96a2f04dc39623e615e2bfab96"' in markup
     assert '"data-action":"open-run"' in markup
@@ -3242,3 +3697,664 @@ def test_support_rail_item_follows_feature_state(monkeypatch: pytest.MonkeyPatch
     assert 'aria-disabled' in soon
     assert 'aria-disabled' in enabled
     assert 'support' in enabled
+
+
+# --- Наблюдение за разговором: состояние, поколения и слияние истории --------
+
+
+def _conversation() -> ConversationRecord:
+    return ConversationRecord(
+        conversation_id='c1',
+        user_id=_USER,
+        thread_id='c1',
+        title='Чат',
+        created_at=_NOW,
+        updated_at=_NOW,
+    )
+
+
+def _active_snapshot(
+    status: RunStatus = RunStatus.RUNNING,
+    *,
+    run_id: str = 'r2',
+    events: tuple[RunEventRecord, ...] = (),
+    next_seq: int = -1,
+) -> RunSnapshot:
+    run = RunRecord(
+        run_id=run_id,
+        conversation_id='c1',
+        thread_id='c1',
+        user_id=_USER,
+        agent_id='agent',
+        status=status,
+        created_at=_NOW,
+    )
+    return RunSnapshot(run=run, events=events, next_seq=next_seq)
+
+
+def _watch_container(
+    *,
+    page: ConversationPage | None = None,
+    run_state: ConversationRunState | None = None,
+    proposals: tuple[Any, ...] = (),
+    proposals_error: bool = False,
+) -> Any:
+    container = _container()
+    container.get_conversation_page_query = _Query(page or ConversationPage(conversation=_conversation(), messages=()))
+    container.get_conversation_run_query = _Query(run_state or ConversationRunState())
+    container.get_proposals_query = _RaisingQuery() if proposals_error else _Query(proposals)
+    container.list_message_feedback_query = _Query({})
+    return container
+
+
+def _watch_port(
+    state: ChatState,
+    *,
+    container: Any,
+    generation: int = 0,
+) -> _ConversationWatchPort:
+    return _ConversationWatchPort(
+        state,
+        container=container,
+        conversation_id='c1',
+        generation=generation,
+        token='watch-token',  # noqa: S106 - тестовый токен
+        user_id=_USER,
+        session_token='live-token',  # noqa: S106 - тестовый токен
+        follower_policy=FOLLOW_POLICY,
+    )
+
+
+async def test_restart_stream_resets_cursor_and_partial_answer() -> None:
+    """Чужой запуск начинается с чистого курсора: старый отбросил бы начало."""
+    state = _chat()
+    state._run_id = 'old'
+    state.status = RunStatus.RUNNING.value
+    state._cursor = 7
+    state._assistant_index = 1
+    state._messages = [
+        {'role': 'user', 'text': 'старый вопрос', 'caveat': '', 'run_id': 'old', 'rating': '0'},
+        {'role': 'assistant', 'text': 'старый ответ', 'caveat': '', 'run_id': 'old', 'rating': '1'},
+        {'role': 'assistant', 'text': 'хвост нового', 'caveat': '', 'run_id': 'r2', 'rating': '0'},
+    ]
+    state._activity_rows = [{'row_id': 'call-1', 'run_id': 'old', 'status': 'running', 'is_problem': '0'}]
+    state._activity_calls = {'call-1': {'tool': 'x'}}
+
+    state._restart_stream('r2')
+
+    assert state._run_id == 'r2'
+    assert state._cursor == -1
+    assert state._assistant_index == -1
+    assert state._activity_rows == []
+    assert state._activity_calls == {}
+    # Старые сообщения — история, а не поток: они остаются на месте.
+    assert [item['text'] for item in state._messages] == ['старый вопрос', 'старый ответ']
+
+
+async def test_restart_stream_keeps_history_and_approvals() -> None:
+    """Сброс потока не трогает карточки и чужие ответы."""
+    state = _chat()
+    state._messages = [
+        {'role': 'assistant', 'text': 'ответ прошлого', 'caveat': '', 'run_id': 'old', 'rating': '1'},
+        {'role': 'user', 'text': 'вопрос', 'caveat': '', 'run_id': 'r2', 'rating': '0'},
+    ]
+    state.approvals = [{'proposal_id': 'p1'}]
+
+    state._restart_stream('r2')
+
+    assert state.approvals == [{'proposal_id': 'p1'}]
+    assert state._messages[0]['text'] == 'ответ прошлого'
+
+
+def test_merge_history_rows_keeps_streaming_tail() -> None:
+    """Незавершённый ответ активного запуска остаётся в конце ленты."""
+    page_rows = [
+        {'role': 'user', 'text': 'вопрос', 'caveat': '', 'run_id': 'r2', 'rating': '0'},
+    ]
+    local = [
+        {'role': 'user', 'text': 'вопрос', 'caveat': '', 'run_id': 'r2', 'rating': '0'},
+        {'role': 'assistant', 'text': 'потоковый хвост', 'caveat': '', 'run_id': 'r2', 'rating': '0'},
+    ]
+
+    rows = merge_history_rows(page_rows, local)
+
+    assert rows[-1]['text'] == 'потоковый хвост'
+    assert [row['role'] for row in rows] == ['user', 'assistant']
+
+
+def test_merge_history_rows_keeps_final_after_history_write_failed() -> None:
+    """Финал, не сохранённый в истории, не теряется при перечитывании."""
+    page_rows = [
+        {'role': 'user', 'text': 'вопрос', 'caveat': '', 'run_id': 'r1', 'rating': '0'},
+    ]
+    local = [
+        {'role': 'user', 'text': 'вопрос', 'caveat': '', 'run_id': 'r1', 'rating': '0'},
+        {'role': 'assistant', 'text': 'финал', 'caveat': '', 'run_id': 'r1', 'rating': '0'},
+    ]
+
+    rows = merge_history_rows(page_rows, local)
+
+    assert rows[-1]['text'] == 'финал'
+
+
+def test_merge_history_rows_prefers_page_rows_for_same_run() -> None:
+    """Ответ того же запуска со страницы заменяет локальную строку без дубля."""
+    page_rows = [
+        {'role': 'assistant', 'text': 'сохранённый финал', 'caveat': '', 'run_id': 'r1', 'rating': '1'},
+    ]
+    local = [
+        {'role': 'assistant', 'text': 'черновик', 'caveat': '', 'run_id': 'r1', 'rating': '0'},
+    ]
+
+    rows = merge_history_rows(page_rows, local)
+
+    assert [row['text'] for row in rows] == ['сохранённый финал']
+
+
+async def test_watch_attach_run_replays_snapshot_from_fresh_cursor() -> None:
+    """Чужой запуск перечитывает историю и переигрывает журнал с нуля."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._run_id = 'old'
+    state._cursor = 9
+    event = RunEventRecord(
+        run_id='r2',
+        seq=0,
+        event_id='e-1',
+        kind=EventKind.MESSAGE_DELTA,
+        payload={'text': 'Ответ'},
+    )
+    page = ConversationPage(
+        conversation=_conversation(),
+        messages=(
+            MessageRecord(
+                conversation_id='c1',
+                message_id='m-new',
+                run_id='r2',
+                role='user',
+                content='Новый вопрос',
+                seq=1,
+            ),
+        ),
+    )
+    container = _watch_container(
+        page=page,
+        run_state=ConversationRunState(active=_active_snapshot(events=(event,), next_seq=0)),
+    )
+
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r2')
+
+    assert outcome == 'replay'
+    assert state._run_id == 'r2'
+    assert state._cursor == 0
+    assert [item['role'] for item in state._messages] == ['user', 'assistant']
+
+
+async def test_watch_attach_paused_run_keeps_cursor() -> None:
+    """Продолжение после паузы не переигрывает журнал и не теряет текст."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._run_id = 'r1'
+    state.status = RunStatus.AWAITING_DECISION.value
+    state._cursor = 5
+    state._assistant_index = 1
+    state._messages = [
+        {'role': 'user', 'text': 'вопрос', 'caveat': '', 'run_id': 'r1', 'rating': '0'},
+        {'role': 'assistant', 'text': 'частичный ответ', 'caveat': '', 'run_id': 'r1', 'rating': '0'},
+    ]
+    container = _watch_container(
+        run_state=ConversationRunState(active=_active_snapshot(RunStatus.RUNNING, run_id='r1')),
+    )
+
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r1')
+
+    assert outcome == 'resume'
+    assert state._cursor == 5
+    assert state.status == RunStatus.RUNNING.value
+    assert state._assistant_index == -1
+    assert state._messages[1]['text'] == 'частичный ответ'
+    assert state.notice == CATALOGS['ru']['chat.watch.continued_elsewhere']
+
+
+async def test_watch_attach_paused_status_skips_follower() -> None:
+    """Снимок на паузе не требует follower'а и не теряет карточки."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._run_id = 'r1'
+    state.status = RunStatus.AWAITING_DECISION.value
+    state._cursor = 4
+    state.approvals = [{'proposal_id': 'p1'}]
+    container = _watch_container(
+        run_state=ConversationRunState(active=_active_snapshot(RunStatus.AWAITING_DECISION, run_id='r1')),
+    )
+
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r1')
+
+    assert outcome == 'skip'
+    assert state._cursor == 4
+    assert state.approvals == [{'proposal_id': 'p1'}]
+
+
+async def test_watch_attach_skips_live_follower() -> None:
+    """Переход, уже покрытый живым follower'ом, второй раз не применяется."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._run_id = 'r1'
+    state._following_run_id = 'r1'
+    container = _watch_container()
+
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r1')
+
+    assert outcome == 'skip'
+    assert state._run_id == 'r1'
+
+
+async def test_watch_attach_stale_generation() -> None:
+    """Смена разговора во время чтения отменяет подключение."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._run_id = 'old'
+    state._cursor = 3
+
+    class _SwitchingQuery:
+        async def execute(self, **_: Any) -> Any:
+            state._conversation_id = 'c2'
+            return ConversationRunState(active=_active_snapshot(run_id='r2'))
+
+    container = _watch_container()
+    container.get_conversation_run_query = _SwitchingQuery()
+
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r2')
+
+    assert outcome == 'stale'
+    assert state._run_id == 'old'
+
+
+async def test_sync_pending_cards_adds_missing_and_drops_resolved() -> None:
+    """Сбой загрузки новой карточки не удаляет текущие; успех заменяет набор."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state.approvals = [{'proposal_id': 'p1', 'kind': 'mcp_tool'}]
+    failing = _watch_container(proposals_error=True)
+
+    await state._sync_pending_cards(failing, user_id=_USER, pending_ids=('p1', 'p2'))
+
+    assert [card['proposal_id'] for card in state.approvals] == ['p1']
+
+    resolved = replace(_proposal(), proposal_id='p2')
+    container = _watch_container(proposals=(resolved,))
+    await state._sync_pending_cards(container, user_id=_USER, pending_ids=('p2',))
+
+    assert [card['proposal_id'] for card in state.approvals] == ['p2']
+
+
+async def test_restore_terminal_clears_approvals() -> None:
+    """Терминальный запуск не оставляет кликабельную карточку."""
+    state = _chat()
+    state.approvals = [{'proposal_id': 'p1'}]
+    run = RunRecord(
+        run_id='r1',
+        conversation_id='c1',
+        thread_id='c1',
+        user_id=_USER,
+        agent_id='agent',
+        status=RunStatus.COMPLETED,
+        created_at=_NOW,
+        finished_at=_NOW,
+    )
+
+    state._restore_terminal(TerminalRun(run=run, event=None))
+
+    assert state.approvals == []
+    assert state.status == RunStatus.COMPLETED.value
+
+
+async def test_watch_generation_ignores_stale_result() -> None:
+    """Запоздалый результат старого поколения не пишет состояние."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._watch_conversation_id = 'c1'
+    state._watch_generation = 2
+    state._messages = [{'role': 'user', 'text': 'локальное', 'caveat': '', 'run_id': 'r1', 'rating': '0'}]
+    container = _watch_container()
+    port = _watch_port(state, container=container, generation=1)
+
+    applied = await port.apply(WatchStep(reload_history=True))
+
+    assert applied is False
+    assert state._messages == [{'role': 'user', 'text': 'локальное', 'caveat': '', 'run_id': 'r1', 'rating': '0'}]
+
+
+async def test_connection_status_never_writes_interrupted() -> None:
+    """Потеря наблюдения не превращает статус запуска в `interrupted`."""
+    state = _chat()
+    state._run_id = 'r1'
+    state.status = RunStatus.RUNNING.value
+    port = _follow_port(state, resolve=_async_result(_session()))
+
+    await port.clear_run_id('r1', reason='fetch_failed')
+
+    assert state.status == RunStatus.RUNNING.value
+    assert state.status != RunStatus.INTERRUPTED.value
+    assert state.connection_status == 'detached'
+
+
+async def test_detached_is_sticky_until_attach() -> None:
+    """Успешное чтение state-endpoint не снимает `detached`; снимает attach."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._watch_conversation_id = 'c1'
+    state.connection_status = 'detached'
+    state.notice = 'финал неизвестен'
+    state._detached_notice = True
+    container = _watch_container(
+        page=ConversationPage(conversation=_conversation(), messages=()),
+        run_state=ConversationRunState(active=_active_snapshot(run_id='r2')),
+    )
+    port = _watch_port(state, container=container)
+
+    await port.connection('connected')
+    assert state.connection_status == 'detached'
+
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r2')
+
+    assert outcome == 'replay'
+    assert state.connection_status == 'connected'
+    assert state.notice == ''
+    assert state._detached_notice is False
+
+
+async def test_watcher_restart_allows_one_reattach_after_detach(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Новая задача того же разговора очищает эпизод и делает один attach."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._principal_user_id = _USER
+    state.connection_status = 'detached'
+    state._watch_attached = {'r1': 'running'}
+    state._watch_generation = 3
+    seen: dict[str, Any] = {}
+
+    class _FakeWatcher:
+        def __init__(self, **kwargs: Any) -> None:
+            seen.update(kwargs)
+
+        async def run(self) -> WatchOutcome:
+            seen['attached'] = dict(state._watch_attached)
+            return WatchOutcome('superseded', 1)
+
+    monkeypatch.setattr('src.ui_reflex.chat.watch.ConversationWatcher', _FakeWatcher)
+    monkeypatch.setattr('src.ui_reflex.chat.watch.get_app_container', SimpleNamespace)
+    monkeypatch.setattr(
+        ChatState,
+        'router',
+        property(
+            lambda self: SimpleNamespace(
+                session=SimpleNamespace(client_token='token'),  # noqa: S106 - тестовый токен
+                headers=SimpleNamespace(cookie=''),
+            )
+        ),
+    )
+    policy = SimpleNamespace(poll_interval_seconds=1.0, reconnect_max_interval_seconds=5.0)
+
+    await chat_watch.watch_conversation(state, policy=policy, follower_policy=FOLLOW_POLICY)
+
+    assert seen['attached'] == {}
+    assert state._watching_conversation_id == ''
+    assert state._watch_generation == 3
+
+
+async def test_send_after_detach_maps_busy_to_conversation_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """После detach серверный Q1 отвечает «разговор занят», а не общим отказом."""
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._thread_id = 'c1'
+    state.connection_status = 'detached'
+    container = _container()
+
+    async def _raise_busy(*_: Any, **__: Any) -> Any:
+        raise BusyError('Разговор занят.')
+
+    container.accept_turn_use_case = SimpleNamespace(execute=_raise_busy)
+
+    async def _principal(_: Any) -> str:
+        return _USER
+
+    monkeypatch.setattr(ChatState, '_principal', _principal)
+    monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', lambda: container)
+
+    events = [event async for event in state.send({'prompt': 'новый ход'})]
+
+    assert events == []
+    assert state.notice == resolve('chat.notice.conversation_busy', 'ru')
+    assert state.notice_kind == 'info'
+    assert state._run_id == ''
+
+
+async def test_watch_attach_logs_info_without_message_text() -> None:
+    """Подключение к запуску — INFO с идентификаторами, но без текста диалога."""
+    # Arrange: в истории есть пользовательский текст, который не должен попасть в лог.
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._run_id = 'old'
+    page = ConversationPage(
+        conversation=_conversation(),
+        messages=(
+            MessageRecord(
+                conversation_id='c1',
+                message_id='m-secret',
+                run_id='r2',
+                role='user',
+                content='секретный текст хода',
+                seq=1,
+            ),
+        ),
+    )
+    container = _watch_container(page=page, run_state=ConversationRunState(active=_active_snapshot(run_id='r2')))
+
+    # Act
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r2')
+
+    # Assert
+    assert outcome == 'replay'
+    record = next(item for item in _parse_json_lines(buf) if item['message'] == 'reflex: подключение к запуску')
+    assert record['level'] == 'INFO'
+    assert record['conversation_id'] == 'c1'
+    assert record['run_id'] == 'r2'
+    assert record['user_id'] == _USER
+    assert record['source'] == 'watch'
+    assert 'секретный текст хода' not in json.dumps(record, ensure_ascii=False)
+
+
+async def test_watch_conversation_start_and_stop_are_debug(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Старт и останов петли — DEBUG; смена поколения не шумит WARNING'ом."""
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._principal_user_id = _USER
+    state._watch_generation = 2
+
+    class _FakeWatcher:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        async def run(self) -> WatchOutcome:
+            return WatchOutcome('superseded', 3)
+
+    monkeypatch.setattr('src.ui_reflex.chat.watch.ConversationWatcher', _FakeWatcher)
+    monkeypatch.setattr('src.ui_reflex.chat.watch.get_app_container', SimpleNamespace)
+    monkeypatch.setattr(
+        ChatState,
+        'router',
+        property(
+            lambda self: SimpleNamespace(
+                session=SimpleNamespace(client_token='token'),  # noqa: S106 - тестовый токен
+                headers=SimpleNamespace(cookie=''),
+            )
+        ),
+    )
+    policy = SimpleNamespace(poll_interval_seconds=1.0, reconnect_max_interval_seconds=5.0)
+
+    await chat_watch.watch_conversation(state, policy=policy, follower_policy=FOLLOW_POLICY)
+
+    records = _parse_json_lines(buf)
+    started = next(item for item in records if item['message'] == 'reflex: наблюдение за разговором запущено')
+    stopped = next(item for item in records if item['message'] == 'reflex: наблюдение за разговором остановлено')
+    assert started['level'] == 'DEBUG'
+    assert started['conversation_id'] == 'c1'
+    assert started['generation'] == 2
+    assert stopped['level'] == 'DEBUG'
+    assert stopped['reason'] == 'superseded'
+    assert stopped['ticks'] == 3
+
+
+async def test_terminal_restore_failure_does_not_advance_watch_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Неудачное восстановление терминала не сдвигает `_watch_latest`.
+
+    Иначе условие `latest_run_id != seed.latest` больше не срабатывает, и
+    терминальный исход уже не восстановится: шаг обязан повториться целиком.
+    """
+    # Arrange: снимок терминального исхода и «гонка» на первом восстановлении.
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._watch_conversation_id = 'c1'
+    state._watch_generation = 0
+    state._watch_message_seq = 2
+    state._watch_latest = 'r-old'
+
+    class _StateSequence:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = list(items)
+
+        async def execute(self, **_: Any) -> Any:
+            return self._items.pop(0)
+
+    terminal = ConversationState(
+        conversation_id='c1',
+        message_seq=2,
+        updated_at=None,
+        latest_run=RunRef(run_id='r9', status=RunStatus.COMPLETED),
+    )
+    deleted = ConversationState(conversation_id='c1', message_seq=2, updated_at=None, deleted=True)
+    container = _watch_container()
+    container.get_conversation_state_query = _StateSequence([terminal, terminal, deleted])
+
+    observed: list[str] = []
+    replies = [False, True]
+
+    async def _restore(_self: Any, _container: Any, *, user_id: str) -> bool:
+        del user_id
+        observed.append(state._watch_latest)
+        return replies.pop(0)
+
+    monkeypatch.setattr(ChatState, '_watch_restore_terminal', _restore)
+    # `client_alive` смотрит в `event_namespace` живого приложения: в unit-тесте
+    # сокета нет, но петля должна проверяться отдельно от него.
+    monkeypatch.setattr('src.ui_reflex.chat.follow._client_alive', lambda _token: True)
+
+    async def _session_alive(_self: Any) -> bool:
+        return True
+
+    monkeypatch.setattr('src.ui_reflex.chat.follow._SessionGuardPort.session_alive', _session_alive)
+    port = _watch_port(state, container=container, generation=0)
+    watcher = ConversationWatcher(
+        port=port,
+        conversation_id='c1',
+        generation=0,
+        poll_interval=1.0,
+        reconnect_max_interval=5.0,
+    )
+
+    # Act
+    outcome = await watcher.run()
+
+    # Assert: первый отказ не продвинул память, следующий тик повторил шаг.
+    assert outcome.reason == 'conversation_deleted'
+    assert observed == ['r-old', 'r-old']
+    assert state._watch_latest == 'r9'
+
+
+async def test_watch_attach_resets_terminal_status_for_new_run() -> None:
+    """Attach к активному запуску не наследует терминальный статус прошлого хода.
+
+    Иначе пустая первая страница журнала (worker ещё не записал `run.accepted`)
+    выглядит как завершённый запуск: follower отпускает run и не читает дельты.
+    """
+    # Arrange: локально показан терминал прошлого запуска.
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._run_id = 'r1'
+    state.status = RunStatus.COMPLETED.value
+    state._cursor = 10
+    state._messages = [
+        {'role': 'assistant', 'text': 'прошлый финал', 'caveat': '', 'run_id': 'r1', 'rating': '0'},
+    ]
+    container = _watch_container(
+        run_state=ConversationRunState(active=_active_snapshot(RunStatus.ACCEPTED, run_id='r2')),
+    )
+
+    # Act
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r2')
+
+    # Assert: серверный статус нового запуска заменяет терминал прошлого.
+    assert outcome == 'replay'
+    assert state._run_id == 'r2'
+    assert state.status == RunStatus.ACCEPTED.value
+    assert state._cursor == -1
+    assert state.is_busy is True
+    assert state.can_cancel is True
+
+
+async def test_watch_attach_mutates_state_under_lock() -> None:
+    """Attach из фоновой задачи пишет state только под блокировкой.
+
+    Иначе Reflex бросает `ImmutableStateError` на первом же присваивании: тик
+    повторяется, `_watch_attached` не фиксируется, и дельты чужого запуска не
+    читаются до его завершения.
+    """
+
+    # Arrange: состояние, которое запрещает запись вне `async with`.
+    class _GuardedChat(ChatState):
+        lock_depth: int = 0
+        guard: bool = False
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            internal = name.startswith('_reflex') or name in {'guard', 'lock_depth'}
+            if self.guard and self.lock_depth == 0 and not internal:
+                raise AssertionError(f'запись {name!r} вне блокировки state')
+            object.__setattr__(self, name, value)
+
+        async def __aenter__(self) -> Any:
+            object.__setattr__(self, 'lock_depth', self.lock_depth + 1)
+            return await super().__aenter__()
+
+        async def __aexit__(self, *exc: Any) -> Any:
+            try:
+                return await super().__aexit__(*exc)
+            finally:
+                object.__setattr__(self, 'lock_depth', self.lock_depth - 1)
+
+    state = _GuardedChat(_reflex_internal_init=True, init_substates=False)
+    state._conversation_id = 'c1'
+    state._run_id = 'r1'
+    state.status = RunStatus.COMPLETED.value
+    state._cursor = 10
+    state._watch_conversation_id = 'c1'
+    state._watch_generation = 0
+    state._watch_message_seq = 0
+    object.__setattr__(state, 'guard', True)
+    container = _watch_container(
+        run_state=ConversationRunState(active=_active_snapshot(RunStatus.ACCEPTED, run_id='r2')),
+    )
+
+    # Act
+    outcome = await state._watch_attach_run(container, user_id=_USER, run_id='r2')
+
+    # Assert: переход применился, а не упал на ImmutableStateError.
+    assert outcome == 'replay'
+    assert state.status == RunStatus.ACCEPTED.value
+    assert state._run_id == 'r2'

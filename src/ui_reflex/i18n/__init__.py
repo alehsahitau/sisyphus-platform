@@ -14,7 +14,7 @@
 
 from src.ui_reflex.i18n.catalog import CATALOGS, DEFAULT_LOCALE, KEYS, LOCALES, catalog_for, resolve
 from src.ui_reflex.i18n.dates import format_date, format_datetime, format_short_datetime
-from src.ui_reflex.i18n.errors import error_key, translate_error
+from src.ui_reflex.i18n.errors import error_hint, error_key, translate_error
 from src.ui_reflex.i18n.plural import plural
 from src.ui_reflex.i18n.state import I18nState, t
 
@@ -25,6 +25,7 @@ __all__ = [
     'LOCALES',
     'I18nState',
     'catalog_for',
+    'error_hint',
     'error_key',
     'format_date',
     'format_datetime',

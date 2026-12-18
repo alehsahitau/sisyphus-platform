@@ -20,6 +20,7 @@ from src.ui_reflex.design.buttons import icon_link
 from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
 from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.links import link_button
+from src.ui_reflex.design.notices import notice
 from src.ui_reflex.design.tiles import icon_tile
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
@@ -526,6 +527,15 @@ def _today_run_row(item: Any) -> rx.Component:
     return component
 
 
+def _chat_notice() -> rx.Component:
+    """Служебное сообщение композера: на «Сегодня» панели чата нет, отказ виден здесь."""
+    component: rx.Component = rx.cond(
+        ChatState.notice != '',
+        notice(ChatState.notice, ChatState.notice_kind),
+    )
+    return component
+
+
 def _today_content() -> rx.Component:
     """Стартовый экран: слоган, композер и незавершённая работа.
 
@@ -537,6 +547,7 @@ def _today_content() -> rx.Component:
     component: rx.Component = rx.vstack(
         _today_head(),
         _notice(),
+        _chat_notice(),
         rx.vstack(
             composer_card(dock=False),
             # Подсказка честная: она объясняет границу действия и исчезает,
