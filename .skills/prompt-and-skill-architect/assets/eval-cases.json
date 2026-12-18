@@ -166,9 +166,9 @@
       "id": "trigger-11-near-miss",
       "kind": "activation",
       "split": "selection",
-      "query": "Улучши наш repo-скилл .skills/skill-engineer и почини его triggering в каталоге coding-агентов.",
+      "query": "Улучши наш repo-скилл .skills/context-map и почини его triggering в каталоге coding-агентов.",
       "should_trigger": false,
-      "assertion": "Observe actual SKILL.md load; expect routing to skill-engineer instead."
+      "assertion": "Observe actual SKILL.md load; repository coding-agent skills are outside product-agent prompt design."
     },
     {
       "id": "trigger-12-near-miss",
@@ -176,7 +176,7 @@
       "split": "selection",
       "query": "Перестрой маршруты packages.md и границы AGENTS.md/SKILL.md в контекстном дереве репозитория.",
       "should_trigger": false,
-      "assertion": "Observe actual SKILL.md load; expect routing to context-tree-design instead."
+      "assertion": "Observe actual SKILL.md load; repository instruction/packages work is outside product-agent prompt design."
     },
     {
       "id": "trigger-13-near-miss",
@@ -192,7 +192,7 @@
       "split": "selection",
       "query": "Добавь новый скилл в каталог .skills/ для coding-агентов этого проекта и прогони skillcheck.",
       "should_trigger": false,
-      "assertion": "Observe actual SKILL.md load; expect routing to skill-engineer instead."
+      "assertion": "Observe actual SKILL.md load; repository coding-agent skills are outside product-agent prompt design."
     },
     {
       "id": "unknown-environment",

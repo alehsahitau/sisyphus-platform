@@ -1,12 +1,12 @@
 ---
 name: platform-reflex-ui
 description: >-
-  Реализует утверждённый UX-контракт в Reflex UI Sisyphus Platform 0.11.0:
+  Реализует утверждённый UX-контракт в Reflex UI Sisyphus Platform 0.12.0:
   State, Events, components, run/HITL/history projection, reload, reconnect
   и устаревшие результаты. Используй после согласования поведения. Не
   применяй для переопределения продукта или backend-контракта.
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
   profile: "project-ux"
 ---
 
@@ -26,7 +26,7 @@ metadata:
    контрактом порядок с `https://reflex.dev/docs/llms.txt`.
 4. Для exploratory browser evidence используй Playwright MCP devtools или
    `debug-reflex`; browser-сессия не заменяет версионируемый regression test.
-5. Установи версию Reflex по `pyproject.toml`/`uv.lock` (в проекте 0.11.0).
+5. Установи версию Reflex по `pyproject.toml`/`uv.lock` (в проекте 0.12.0).
 6. Проверь существующие компоненты, state и projection до нового кода.
 
 Не проектируй framework-specific поведение по памяти.
@@ -88,7 +88,7 @@ metadata:
 
 - Сначала переиспользуй компонент или паттерн.
 - Стили и токены — через существующую дизайн-систему.
-- Явные сеттеры (`set_<var>` неявно не существуют в 0.11.0).
+- Явные сеттеры (`set_<var>` неявно не существуют в 0.12.0).
 - Loading выставляй в событии с промежуточным `yield`; guard до первого
   `await` отсекает повторный клик.
 - Не помещай PII, секреты и тексты пользователя в логи и состояние сверх

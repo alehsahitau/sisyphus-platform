@@ -330,4 +330,4 @@ routes = {"/mem/": StoreBackend(rt), "/mem/temp/": StateBackend(rt)}
 ## Source and license
 
 Upstream: [langchain-ai/langchain-skills](https://github.com/langchain-ai/langchain-skills/blob/main/config/skills/deep-agents-memory/SKILL.md) at commit `126c384d8552dcb476b226c244172186cc3f4328`. MIT, Copyright (c) LangChain, Inc.
-Full license text: [LICENSE](LICENSE). Content is kept verbatim; project-specific usage notes live in the `personal-agent` skill.
+Full license text: [LICENSE](LICENSE). Content is kept verbatim; project-specific usage notes live in the repository `AGENTS.md`.

@@ -7,7 +7,7 @@ description: >
   Load when the user is working with Reflex (rx), writing .py files that import reflex,
   or asking about Reflex concepts like State, Vars, EventHandlers, or Components.
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
   profile: "reflex"
 ---
 
@@ -81,6 +81,6 @@ Upstream body is kept verbatim; project-specific additions live only in
 
 ## Project adaptation (Sisyphus Platform)
 
-- Версия Reflex зафиксирована `pyproject.toml`/`uv.lock` (0.11.0); при расхождении с этим файлом верь установленной версии и `https://reflex.dev/docs/llms.txt`.
-- **Сеттеры объявляются на State явно** (`def set_draft(...)`): в 0.11.0 `state_auto_setters` по умолчанию `False`, неявных `set_<var>` нет.
-- Канон проектных правил UI (состояния, события, грабли 0.11.0, приёмка) — `src/ui_reflex/AGENTS.md`; этот файл — только framework-контекст.
+- Версия Reflex зафиксирована `pyproject.toml`/`uv.lock` (0.12.0); при расхождении с этим файлом верь установленной версии и `https://reflex.dev/docs/llms.txt`.
+- **Сеттеры объявляются на State явно** (`def set_draft(...)`): в 0.12.0 `state_auto_setters` по умолчанию `False`, неявных `set_<var>` нет.
+- Канон проектных правил UI (состояния, события, грабли 0.12.0, приёмка) — `src/ui_reflex/AGENTS.md`; этот файл — только framework-контекст.

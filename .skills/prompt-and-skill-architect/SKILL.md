@@ -1,9 +1,9 @@
 ---
 name: prompt-and-skill-architect
-description: Проектирует, аудирует и отлаживает промпты, Agent Skills, описания инструментов и контракты саб-агентов для продуктовых агентов репозитория (deepagents/LangGraph в src/agent_core) под конкретную модель и харнесс. Применяй при сбоях следования инструкциям, триггеринге скиллов, потерях контекста, ошибках tool-вызовов и слабом делегировании; сначала разведка целевой среды, затем минимальный слой изменения, включая исход «новый скилл не нужен». Не применяй к скиллам coding-агентов репозитория, границам AGENTS.md/SKILL.md и маршрутизации .skills/ — это контуры skill-engineer и context-tree-design; не применяй к обычному выполнению задач и редактуре текста.
+description: Проектирует, аудирует и отлаживает промпты, Agent Skills, описания инструментов и контракты саб-агентов для продуктовых агентов репозитория (deepagents/LangGraph в src/agent_core) под конкретную модель и харнесс. Применяй при сбоях следования инструкциям, триггеринге скиллов, потерях контекста, ошибках tool-вызовов и слабом делегировании; сначала разведка целевой среды, затем минимальный слой изменения, включая исход «новый скилл не нужен». Не применяй к скиллам coding-агентов репозитория, границам AGENTS.md/SKILL.md и маршрутизации .skills/; не применяй к обычному выполнению задач и редактуре текста.
 compatibility: Targets the product agents of this repository (deepagents/LangGraph runtime in src/agent_core; platform layer mapping in references/target-runtime-sisyphus.md). Read access or user-supplied environment evidence is needed before final artifacts. Python 3.10+ runs the bundled offline validators; missing checks must be disclosed.
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
   evidence-reviewed: "2026-11-24"
   validation-profile: "portable-ascii-v1"
 ---

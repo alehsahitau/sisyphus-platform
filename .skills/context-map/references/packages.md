@@ -9,48 +9,14 @@
 
 ## Как выбирать
 
-1. Определи область: context, orchestration, runtime, backend, UX, env/ops,
-   audit.
+1. Определи область: runtime, backend, ux, reflex-process, audit.
+   `context-map` — обязательный вход вне пакетов.
 2. Определи фазу: design, build, verify, review.
 3. Возьми ровно один пакет ниже; при смене фазы замени пакет, а не дублируй.
-   Исключение — `orchestration`: он добавляет один пакет ведущей области,
-   но не все доменные пакеты.
 4. Если задача пересекает две области, сначала выполни общий контракт, затем
    загрузи второй пакет и не держи больше 10 skills.
 
 ## Пакеты
-
-### `context-change` — карта и skills
-
-Когда: создание/аудит/рефакторинг skills, маршрутизации, границ
-`AGENTS.md`/`SKILL.md`, устранение дублирования.
-
-- `context-map` (уже загружен; не перечитывай тело)
-- `context-tree-design`
-- `skill-engineer`
-
-Скиллы этого пакета — для coding-агентов репозитория. Промпты, tool-описания,
-контракты саб-агентов и Agent Skills продуктовых агентов — пакет `runtime`
-(`prompt-and-skill-architect`).
-
-### `orchestration` — крупные задачи и subagents
-
-Когда: задача распадается на 2+ независимых кластера, нужен параллельный
-research, несколько worker или независимый review.
-
-- `personal-orchestrator`
-- `verify-change` (devtools; доступен при подключённом toolkit)
-
-Оркестратор не загружает все доменные пакеты. Он берёт этот пакет и один
-пакет ведущей области; остальные кластеры получают контекст через researcher
-и загружают свой пакет в worker'е. Доменный пакет не заменяет
-`personal-orchestrator`, а `personal-orchestrator` не заменяет доменный
-router.
-
-Ведущая область — та, что владеет замороженным общим контрактом или несёт
-наибольший риск. Если неясно, выбери область контракта, а не UI.
-
-`verify-change` лежит в `devtools/agent/skills/`, а не в `.skills/`.
 
 ### `runtime` — агентное ядро
 
@@ -66,7 +32,7 @@ Agent Skills для продуктовых агентов.
   контракты саб-агентов и Agent Skills продуктовых агентов под конкретную
   модель и харнесс; привязка слоёв к этому репозиторию — его
   `references/target-runtime-sisyphus.md`; кандидаты и eval-артефакты —
-  `.skill-lab/<change-id>/`; скиллы coding-агентов — пакет `context-change`)
+  `.skill-lab/<change-id>/`)
 
 Локальный `src/agent_core/AGENTS.md` требует до правки ядра Python-дайджест
 гайдбуков (`agent-runtime-engineering/references/deep-agents-python-digest.md`);
@@ -124,13 +90,13 @@ Devtools skills (`investigate-run`, `debug-reflex`, `verify-change`) досту�
 
 ### Вне пакетов
 
-Это не leaf-скиллы области, а обязательные входы или процедуры по команде:
+Это не leaf-скиллы области, а обязательный вход:
 
-- `personal-agent` — дисциплина работы; грузится до каталога, первым шагом
-  старта (корневой `AGENTS.md`);
-- `ub-mode` — сокращённые принципы правок; включается командой `/ub-mode`
-  или прямым запросом пользователя;
 - `context-map` — bootstrap resolver, уже загружен к моменту выбора пакета.
+
+Правка самих скиллов репозитория (`.skills/`) — не штатный workflow разработки;
+валидация и lock-check выполняются утилитами `.skills/tools/skillcheck.py` и
+`.skills/tools/skill_lock.py`.
 
 `platform-code-review` входит в `audit`, потому что процедура ревью — такой же
 самостоятельный результат, как диагностика: её загружает ревью-саб-агент или

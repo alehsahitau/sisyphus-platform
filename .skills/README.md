@@ -1,14 +1,14 @@
 # Локальные skills
 
 Каталог `.skills/` — проектные Context Files базы Sisyphus Platform: карта
-контекста, routers, гайдбуки фреймворков и рабочие процедуры coding-агентов.
-Skill'ом считается только каталог с `SKILL.md`; исследовательские гайды
-могут лежать рядом, но в routing не попадают.
+контекста, domain routers, гайдбуки фреймворков и рабочие процедуры
+разработчиков. Skill'ом считается только каталог с `SKILL.md`; утилиты
+валидации лежат в `.skills/tools/` и в routing не попадают.
 
 ## Версионирование
 
 `skills.lock.json` — манифест поставки: имя, версия из `metadata.version`,
-SHA-256, размер и число строк. Семантическая версия видна в frontmatter
+SHA-256, размер и число строк. Семантическая версия видна во frontmatter
 (`metadata.version`), а lock фиксирует точный байтовый состав.
 
 Правила:
@@ -17,17 +17,16 @@ SHA-256, размер и число строк. Семантическая ве�
 - после изменения запусти `uv.exe run python .skills/tools/skill_lock.py --write`;
 - перед использованием проверь `uv.exe run python .skills/tools/skill_lock.py --check`;
 - lock — часть поставки репозитория: он доказывает воспроизводимость
-  каталога для любого клона;
-- для полной истории изменений можно отдельно инициализировать локальный
-  git-репозиторий внутри `.skills/`, но это не делается автоматически.
+  каталога для любого клона.
 
 ## Проверка
 
 ```sh
-uv.exe run python .skills/skill-engineer/scripts/skillcheck.py audit . \
+uv.exe run python .skills/tools/skillcheck.py audit . \
   --skills-root .skills --include-ignored
-uv.exe run python .skills/skill-engineer/scripts/skillcheck.py validate .skills/<name>
+uv.exe run python .skills/tools/skillcheck.py validate .skills/<name>
 uv.exe run python .skills/tools/skill_lock.py --check
+uv.exe run pytest .skills/tools/tests -q
 ```
 
 `skillcheck.py` проверяет portable frontmatter, ссылки, symlink'и и размер
@@ -36,25 +35,21 @@ devtools skills живут в отдельном проекте `devtools/agent/
 свой `make.exe agent-toolkit-check`. Ни один из них не доказывает качество
 routing или execution.
 
-## Слои
+## Состав
 
 - `context-map` — bootstrap resolver; пакеты и лимит 10 skills —
   `context-map/references/packages.md`;
 - `agent-runtime-engineering`, `reflex-engineering` — domain routers;
-- `context-tree-design` — изменение карты;
 - `platform-ux-spec`, `platform-reflex-ui`, `platform-ui-review`,
   `platform-ui-acceptance` — UX/UI workflow;
-- `platform-postgres-runtime`, `platform-db-lifecycle`,
-  `platform-durable-runs`, `platform-hitl`,
-  `platform-security-boundaries` — backend workflow;
+- `platform-postgres-runtime`, `platform-db-lifecycle`, `platform-durable-runs`,
+  `platform-hitl`, `platform-security-boundaries` — backend workflow;
 - `platform-code-review` — независимое ревью backend-изменений (leaf пакета
   `audit`);
-- `skill-engineer` — lifecycle одного skill;
 - `prompt-and-skill-architect` — промпты, tool-описания, контракты саб-агентов
   и Agent Skills продуктовых агентов (условный leaf пакета `runtime`);
-- `personal-orchestrator` — крупные задачи и subagent workflow;
-- `personal-agent`, `reflex-*`, `deep-agents-*`, `audit-project`, `ub-mode` —
-  процессные и предметные skills.
+- `reflex-*`, `deep-agents-*`, `audit-project` — предметные skills и
+  справочники фреймворков.
 
 Публичные design-craft/browser/quality/Postgres/Phoenix/LangChain skills не
 вендорены: их применимые методы перенесены в проектные skills и

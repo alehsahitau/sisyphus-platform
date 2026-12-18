@@ -8,7 +8,7 @@ description: >-
   AGENTS.md, domain routers, специализированные skills и канонические
   документы. Не заменяет выполнение самой инженерной задачи.
 metadata:
-  version: "1.3.0"
+  version: "1.5.0"
   profile: "project-router"
 ---
 
@@ -120,25 +120,6 @@ AGENTS.md, даже если текущий клиент не обнаружил
 `platform-db-lifecycle`, `platform-durable-runs`, `platform-hitl`,
 `platform-security-boundaries`; проверки — `verify-change`.
 
-### Изменение контекста
-
-Загрузи соседний пакет `context-tree-design`, если задача включает:
-
-- создание или изменение skills;
-- изменение маршрутизации;
-- проектирование дерева;
-- перенос правил между AGENTS.md, skills и references;
-- устранение дублирования или конфликтов контекста.
-
-Обычная разработка не разрешает автоматически менять инструкции.
-
-### Оркестрация крупной задачи
-
-Загрузи пакет `orchestration`, если задача распадается на 2+ независимых
-кластера, требует параллельного research/нескольких worker или независимого
-review. Не подключай для одной связанной правки и чистого Q&A:
-`personal-orchestrator` — процессный escalation, не замена domain router.
-
 ### Непокрытая область
 
 Если подходящего router нет:
@@ -153,10 +134,7 @@ review. Не подключай для одной связанной правк�
 Соседние router packages находятся в родительском каталоге текущего skill:
 
 - `../agent-runtime-engineering/SKILL.md`;
-- `../reflex-engineering/SKILL.md`;
-- `../context-tree-design/SKILL.md`.
-
-Процессный escalation для крупных задач — `../personal-orchestrator/SKILL.md`.
+- `../reflex-engineering/SKILL.md`.
 
 Backend/storage leaf skills выбираются через
 [packages](references/packages.md), а не как sibling routers.
@@ -192,8 +170,6 @@ Backend/storage leaf skills выбираются через
 Набор для области и фазы выбирай по
 [packages](references/packages.md). Загружай один пакет, не более 10 skills
 одновременно; при смене фазы замени пакет, а не дублируй.
-Для `orchestration` допустим один пакет ведущей области; остальные кластеры
-получают контекст через researcher и worker.
 
 Проверяй visited nodes.
 Если маршрут возвращает к уже активному router, не начинай цикл:

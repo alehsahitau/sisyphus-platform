@@ -1,7 +1,7 @@
 """Unit-тесты read-only помощника `skillcheck.py`.
 
 Запуск:
-    uv.exe run pytest .skills/skill-engineer/tests -q
+    uv.exe run pytest .skills/tools/tests -q
 """
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ import pytest
 
 pytest.importorskip('yaml')
 
-SKILL_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = SKILL_ROOT / 'scripts' / 'skillcheck.py'
-_SPEC = importlib.util.spec_from_file_location('skill_engineer_skillcheck', SCRIPT)
+SKILL_ROOT = Path(__file__).resolve().parents[2] / 'context-map'
+SCRIPT = Path(__file__).resolve().parents[2] / 'tools' / 'skillcheck.py'
+_SPEC = importlib.util.spec_from_file_location('sisyphus_skillcheck', SCRIPT)
 assert _SPEC is not None and _SPEC.loader is not None
 skillcheck = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(skillcheck)
@@ -41,7 +41,7 @@ def test_installed_skill_passes_validation() -> None:
     report = skillcheck.validate(SKILL_ROOT)
 
     assert report['valid'] is True
-    assert report['name'] == 'skill-engineer'
+    assert report['name'] == 'context-map'
     assert report['tokens'] is None
     assert report['profile'] == 'portable-ascii'
     assert report['errors'] == []
