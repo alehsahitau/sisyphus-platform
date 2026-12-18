@@ -42,6 +42,7 @@ _NON_PORT_PROTOCOLS: dict[str, str] = {
     'TraceContextFactory': 'callback-фабрика контекста трассировки',
     'DockerRunner': 'внутренний callback-исполнитель Docker CLI для DI и тестов',
     'WorkspaceProvider': 'контракт провайдера sandbox-workspace вне портов слоёв',
+    '_ExecBackend': 'внутренний helper sandbox-runner-а для data/doc-tools и тестов',
     # TYPE_CHECKING/тестовые хелперы сужают типы на месте объявления.
     '_Fetcher': 'внутренний helper HTTP-рендера (тестовый шов)',
     '_IdentityUserRepository': 'композитный TYPE_CHECKING-тип сборки auth-репозитория',

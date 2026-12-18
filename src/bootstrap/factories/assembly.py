@@ -54,7 +54,6 @@ from src.application.runs.queries import (
     GetRunResumePlanQuery,
     ListRunsQuery,
 )
-from src.application.search.service import SearchPolicy, WebSearchService
 from src.application.support.docs import UserDocsService
 from src.bootstrap.factories.agent_options import product_agent_options
 from src.bootstrap.factories.agent_stack import build_agent_stack
@@ -64,13 +63,11 @@ from src.bootstrap.factories.persistence import resolve_execution_mode
 from src.bootstrap.factories.research import build_research_progress, build_research_services
 from src.bootstrap.factories.runs import RunStackDeps, build_run_stack, memory_context_provider
 from src.bootstrap.factories.speech import create_transcription_service
+from src.bootstrap.factories.web_access import build_public_web, build_web_search_service
 from src.bootstrap.tools.memory_tools import build_memory_tools
 from src.bootstrap.tools.search_tools import build_fetch_document_tool, build_search_tool
 from src.bootstrap.tools.tool_catalog import side_effect_tool_names
 from src.infrastructure.config import MemoryConfig, RunExecutionConfig
-from src.infrastructure.http.public_web import HttpPublicWeb
-from src.infrastructure.http.rendered_web import PlaywrightPublicWeb, RenderedPublicWeb
-from src.infrastructure.http.settings import HttpConfig
 from src.infrastructure.llm.memory_extraction import LLMMemoryExtractor
 from src.infrastructure.logging import get_logger, setup_logging
 from src.infrastructure.mcp import MCPClientManager
@@ -80,9 +77,6 @@ from src.infrastructure.persistence import (
     FileDeletionLedger,
     PostgresStoreCleaner,
 )
-from src.infrastructure.search.ddgs import DdgsSearchProvider
-from src.infrastructure.search.exa import ExaSearchProvider
-from src.infrastructure.search.settings import SearchConfig
 from src.infrastructure.support.user_docs import FileDocsCatalog
 
 if TYPE_CHECKING:
@@ -91,26 +85,6 @@ if TYPE_CHECKING:
     from src.bootstrap.factories.storage import StorageBundle
 
 _log = get_logger(__name__)
-
-
-def _public_web() -> Any:
-    """Собрать адаптер публичного веба: HTTP, при необходимости с браузером.
-
-    Браузер включается только при `[browser].render_js = true`; порог
-    `min_text_chars` отделяет отрисованную страницу от пустого каркаса.
-    """
-    config = HttpConfig.load()
-    http = HttpPublicWeb(timeout_sec=config.timeout)
-    if not config.browser.render_js:
-        return http
-    return RenderedPublicWeb(
-        http=http,
-        browser=PlaywrightPublicWeb(
-            timeout_sec=config.browser.timeout_sec,
-            settle_ms=config.browser.settle_ms,
-        ),
-        min_text_chars=config.browser.min_text_chars,
-    )
 
 
 def _memory_extractor(config: MemoryConfig) -> Any:
@@ -230,46 +204,9 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     reconcile_user_goals = engagement.reconcile_user_goals
     get_goal_query = engagement.get_goal_query
     list_goals_query = engagement.list_goals_query
-    search_config = SearchConfig.load()
     search_usage = storage.search_usage
-    search_providers: dict[str, Any] = {}
-    if search_config.ddg_available:
-        search_providers['ddg'] = DdgsSearchProvider(
-            timeout_sec=search_config.ddg_timeout_sec,
-            attempts=search_config.ddg_attempts,
-            backoff_factor=search_config.ddg_backoff_factor,
-            jitter_factor=search_config.ddg_jitter_factor,
-            region=search_config.ddg_region,
-            safesearch=search_config.ddg_safesearch,
-            backend=search_config.ddg_backend,
-            fallback_backend=search_config.ddg_fallback_backend,
-            wikipedia_region=search_config.ddg_wikipedia_region,
-        )
-    if search_config.exa_available:
-        search_providers['exa'] = ExaSearchProvider(
-            api_key=search_config.exa_api_key_value,
-            base_url=search_config.exa_base_url,
-            timeout_sec=search_config.exa_timeout_sec,
-            attempts=search_config.exa_attempts,
-            backoff_factor=search_config.exa_backoff_factor,
-            jitter_factor=search_config.exa_jitter_factor,
-        )
-    web_search_service = (
-        WebSearchService(
-            providers=search_providers,
-            usage=search_usage,
-            policy=SearchPolicy(
-                exa_calls_per_conversation=search_config.exa_calls_per_conversation,
-                results_per_call=search_config.results_per_call,
-                max_query_chars=search_config.max_query_chars,
-                circuit_failure_threshold=search_config.circuit_failure_threshold,
-                circuit_cooldown_sec=search_config.circuit_cooldown_sec,
-            ),
-        )
-        if search_config.enabled and search_providers
-        else None
-    )
-    fetch_tool = build_fetch_document_tool(web=_public_web())
+    web_search_service = build_web_search_service(usage=search_usage)
+    fetch_tool = build_fetch_document_tool(web=build_public_web())
     tool_map: dict[str, Any] = {
         **{tool.name: tool for tool in memory_tools},
         **({'search_public_web': build_search_tool(web_search_service)} if web_search_service is not None else {}),

@@ -22,6 +22,7 @@ from src.application.mcp.service import UserMCPPolicy, UserMCPService
 from src.bootstrap.agents.user_agents import UserAgentProvider
 from src.bootstrap.factories.mcp import with_required_tools
 from src.bootstrap.factories.sandbox_wiring import with_sandbox_workspace
+from src.bootstrap.factories.sandbox_workers import build_sandbox_worker_subagents, with_sandbox_workers
 from src.bootstrap.factories.screening import (
     ScreeningBundle,
     ScreeningMisconfiguredError,
@@ -40,8 +41,9 @@ from src.infrastructure.mcp import InMemoryMCPCredentialStore, MCPHttpDiscovery
 from src.infrastructure.sandbox import SandboxCleanupService, SandboxConfig, build_sandbox_workspace
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
+    from src.agent_core.agents.settings import SubAgentSpec
     from src.agent_core.mcp import MCPConfig
     from src.agent_core.models.settings import LLMConfig
     from src.agent_core.registry import AgentRegistry
@@ -173,6 +175,13 @@ def build_agent_stack(
     )
     if set_shell_execute_allowed(sandbox_active) != sandbox_active:
         registry.clear_cache()
+    sandbox_workers: tuple[SubAgentSpec, ...] = ()
+    if sandbox_active and sandbox_runtime.backend is not None:
+        sandbox_workers = build_sandbox_worker_subagents(
+            backend=cast('Any', sandbox_runtime.backend),
+            workspace_dir=sandbox_config.workspace_dir,
+            timeout_sec=sandbox_config.command_timeout_sec,
+        )
     runtime = AgentRuntimeConfig.load()
     # Финальная регистрация стартует от уже собранной спеки: `register_default_specs`
     # инъектировал side-effect набор, а `model_copy` от модульной константы его теряет.
@@ -184,6 +193,7 @@ def build_agent_stack(
             agent_backend=agent_backend,
             runtime=runtime,
             sandbox_active=sandbox_active,
+            sandbox_workers=sandbox_workers,
             is_default=(idx == 0),
         )
     for system_spec in RESEARCH_SYSTEM_SPECS:
@@ -215,6 +225,7 @@ def _register_spec(
     agent_backend: Any,
     runtime: AgentRuntimeConfig,
     sandbox_active: bool = False,
+    sandbox_workers: Sequence[SubAgentSpec] = (),
     is_default: bool = False,
 ) -> None:
     """Смонтировать bundle и скиллы, затем вычислить required-инструменты.
@@ -226,6 +237,8 @@ def _register_spec(
     bundle = select_bundle(tool_map, spec.name)
     mounted = spec.model_copy(update={'tools': bundle, 'backend': agent_backend})
     if sandbox_active:
+        if sandbox_workers:
+            mounted = with_sandbox_workers(mounted, sandbox_workers)
         mounted = with_sandbox_workspace(mounted, agent_backend)
     enabled = mounted.capabilities.resolve_with_runtime(runtime).skill_tool_disclosure
     mounted = with_skill_tool_disclosure(mounted, bundle=bundle, enabled=enabled)

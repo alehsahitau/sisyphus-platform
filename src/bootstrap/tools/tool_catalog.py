@@ -36,6 +36,17 @@ TOOL_CRITICALITY: dict[str, ToolCriticality] = {
     # Справка и диагностика обязательны для цели поддержки; обращение — write.
     'search_product_docs': 'required',
     'get_run_diagnostics': 'required',
+    # Sandbox-аналитики: чтение — optional, артефакты в /workspace — side-effect.
+    'inspect_dataset': 'optional',
+    'query_dataset': 'optional',
+    'render_chart': 'side-effect',
+    'export_table': 'side-effect',
+    'run_playwright': 'optional',
+    'extract_document_text': 'optional',
+    'search_document': 'optional',
+    # Generic web benchmark-сборки — read-only.
+    'web_search': 'optional',
+    'fetch_page': 'optional',
     # Обращение поддержки создаёт внешнюю запись только после HITL.
     'propose_support_issue': 'side-effect',
 }
@@ -58,6 +69,8 @@ HITL_EXEMPT_SIDE_EFFECTS: dict[str, str] = {
     'propose_memory': 'кандидат памяти, активируется подтверждением',
     'propose_procedure': 'кандидат procedural-правила',
     'propose_support_issue': 'HITL добавляется только при включённом publisher',
+    'render_chart': 'пишет график только в sandbox /workspace, не канонические данные',
+    'export_table': 'пишет артефакт только в sandbox /workspace, не канонические данные',
     'execute': 'встроенный shell, выключен allow_shell_execute и вне bundle',
 }
 

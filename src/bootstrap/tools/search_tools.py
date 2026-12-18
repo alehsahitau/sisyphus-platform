@@ -131,8 +131,17 @@ def _identity(config: RunnableConfig) -> tuple[str, str, str]:
     return user_id, conversation_id, run_id
 
 
-def build_search_tool(service: WebSearchService) -> StructuredTool:
-    """Собрать `StructuredTool` поверх сервиса поиска."""
+def build_search_tool(
+    service: WebSearchService,
+    *,
+    name: str = 'search_public_web',
+    description: str | None = None,
+) -> StructuredTool:
+    """Собрать `StructuredTool` поверх сервиса поиска.
+
+    `name`/`description` переопределяют продуктовый алиас для benchmark-сборки
+    (`web_search`), сохраняя тот же контракт envelope и provenance.
+    """
 
     async def search_public_web(  # noqa: PLR0911 - каждый отказ маппится в отдельный envelope
         config: RunnableConfig,
@@ -231,8 +240,9 @@ def build_search_tool(service: WebSearchService) -> StructuredTool:
 
     return StructuredTool.from_function(
         coroutine=search_public_web,
-        name='search_public_web',
-        description=(
+        name=name,
+        description=description
+        or (
             'Найти публичные страницы в интернете: темы, компании, документацию, факты. '
             'search_type=wikipedia ищет только в энциклопедии, web — по обычному вебу. '
             'Возвращает заголовки, URL и короткие сниппеты; полный текст не включает. '

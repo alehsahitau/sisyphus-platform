@@ -486,6 +486,7 @@ def build_subagent_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
     side_effect_tools: Sequence[str] = (),
     think: bool = False,
     filesystem_mode: FilesystemToolsMode = 'read_only',
+    allow_shell_execute: bool = False,
     deps: MiddlewareDependencies | None = None,
     extra_middleware: Sequence[AgentMiddleware[Any, Any, Any]] = (),
     budget_warn_fraction: float = 0.75,
@@ -523,7 +524,7 @@ def build_subagent_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
     )
     tool_policy = create_agent_tool_policy_middleware(
         filesystem_mode=filesystem_mode,
-        allow_shell_execute=False,
+        allow_shell_execute=allow_shell_execute,
     )
     if tool_policy is not None:
         stack.append(tool_policy)
@@ -618,6 +619,7 @@ def build_middlewares_for_subagent_spec(
         side_effect_tools=_resolved_side_effect_tools(caps),
         think=bool(caps.think) if caps.think is not None else False,
         filesystem_mode=caps.filesystem_mode,
+        allow_shell_execute=caps.allow_shell_execute,
         deps=deps,
         extra_middleware=caps.extra_middleware,
         budget_warn_fraction=caps.budget_warn_fraction,
