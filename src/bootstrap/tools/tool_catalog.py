@@ -71,7 +71,7 @@ HITL_EXEMPT_SIDE_EFFECTS: dict[str, str] = {
     'propose_support_issue': 'HITL добавляется только при включённом publisher',
     'render_chart': 'пишет график только в sandbox /workspace, не канонические данные',
     'export_table': 'пишет артефакт только в sandbox /workspace, не канонические данные',
-    'execute': 'встроенный shell, выключен allow_shell_execute и вне bundle',
+    'execute': 'встроенный shell в изолированном sandbox: вне продуктовых bundle, у sandbox-воркеров без HITL',
 }
 
 __all__ = [

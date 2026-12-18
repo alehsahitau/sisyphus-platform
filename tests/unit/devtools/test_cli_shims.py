@@ -133,7 +133,7 @@ def test_wrapper_uploads_cli_shims_and_profile_into_sandbox() -> None:
         '/workspace/.bench_bin/gh',
         '/workspace/.profile',
     ]
-    assert b'.bench_bin' in files[2][1]
+    assert files[2][1] == b'export PATH=/workspace/.bench_bin:$PATH\n'
     assert 'chmod +x /workspace/.bench_bin/gws /workspace/.bench_bin/gh' in calls[1][1][0]
 
 

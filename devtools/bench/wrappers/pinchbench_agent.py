@@ -358,10 +358,11 @@ def _upload_workspace_to_sandbox(routing: Any, workspace: Path, workspace_dir: s
 
 def _upload_benchmark_cli_shims(routing: Any, workspace_dir: str, timeout_sec: int) -> None:
     """Загрузить benchmark-only CLI-шимы gws/gh и PATH в sandbox workspace."""
+    profile_line = f'export PATH={shlex.quote(f"{workspace_dir}/.bench_bin")}:$PATH\n'
     files = [
         (f'{workspace_dir}/.bench_bin/gws', (_SHIM_DIR / 'gws').read_bytes()),
         (f'{workspace_dir}/.bench_bin/gh', (_SHIM_DIR / 'gh').read_bytes()),
-        (f'{workspace_dir}/.profile', f'export PATH="{workspace_dir}/.bench_bin:$PATH"\n'.encode()),
+        (f'{workspace_dir}/.profile', profile_line.encode()),
     ]
     responses = routing.upload_files(files)
     errors = [item for item in responses if getattr(item, 'error', None)]
