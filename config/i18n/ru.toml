@@ -83,7 +83,7 @@ tab_actions = "Действия"
 tab_params = "Параметры"
 title = "Контекст"
 plan_empty = "Плана задачи пока нет."
-plan_progress = "Шаг {done} из {total} готово"
+plan_progress = "Готово {done} из {total} шагов"
 tab_plan = "План"
 
 

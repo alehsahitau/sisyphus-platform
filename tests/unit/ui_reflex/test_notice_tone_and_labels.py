@@ -295,3 +295,8 @@ def test_mode_menu_is_neutral_and_shows_live_values() -> None:
     assert 'color:"gray"' in labelled
     assert 'selected_model_label_rx_state_+"' in labelled
     assert 'selected_model_label_rx_state_+"' not in compact
+    # Живая подпись не переносится: многоточие задаётся явными CSS-полями.
+    assert '["whiteSpace"] : "nowrap"' in labelled
+    assert '["textOverflow"] : "ellipsis"' in labelled
+    assert '["overflow"] : "hidden"' in labelled
+    assert '["display"] : "inline-block"' in labelled
