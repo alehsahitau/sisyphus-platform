@@ -29,6 +29,38 @@ skills/
 4. Субагенты скиллов не наследуют и источников
    не получают — их контракт целиком в системном промпте.
 
+## Раскрытие action-инструментов по скиллу
+
+Скилл может скрывать свои action-инструменты до прочтения: имена перечисляются
+в `metadata.include_tools` frontmatter (space-separated строка, не YAML-список).
+deepagents `SkillsMiddleware` показывает такой инструмент модели только после
+успешного `read_file` этого `SKILL.md`; вызов до чтения отклоняется как
+неизвестный. Структурные read/статичные инструменты не скрываются — они нужны
+до выбора процедуры.
+
+Узкую связь задаёт composition root
+(`src/bootstrap/tools/skill_tool_disclosure.py`), а не `agent_core`; в текущей
+платформенной поставке allow-list раскрываемых инструментов пуст — ни один
+продуктовый скилл не скрывает action-инструменты, и все инструменты агента
+остаются видимыми. Механизм готов для будущих скиллов: пара «агент → skill →
+`include_tools`» объявляется в composition root, а не в `agent_core`.
+
+`bootstrap/factories/agent_stack.py` до `with_required_tools` делит выбранный
+bundle на видимые и раскрываемые инструменты, снимает прежний
+`SkillsMiddleware` из `extra_middleware` (MCP `ToolSearchMiddleware` и прочие
+записи сохраняются) и ставит ровно один кастомный `SkillsMiddleware` с тем же
+backend'ом и источниками. `create_deep_agent` по-прежнему получает `skills=`,
+поэтому кастомный middleware заменяет встроенный по `.name`.
+`interrupt_on`, `side_effect_tools`, `backend` и порядок инструментов не
+меняются.
+
+Выключатель — `AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE=false` (поле
+`AgentCapabilities.skill_tool_disclosure`, дефолт `true`, в
+`config/agents.toml` не дублируется). В выключенном режиме все инструменты
+снова видимы, а кастомный `SkillsMiddleware` удаляется: работает встроенный
+каталог скиллов без раскрытия. `true` в спеке — явное переопределение
+runtime-дефолта.
+
 ## Контракты
 
 - `PackagedSkillsBackend` — read-only: `ls`/`read`/`grep`/`glob`/
@@ -57,9 +89,9 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
 
 ## Набор скиллов (v1)
 
-| Скилл | Агенты | Назначение |
-|---|---|---|
-| `structured-plan` | assistant | структурированный план многошаговой задачи: наблюдаемые шаги, критерии готовности, честные статусы |
+| Скилл | Агенты | Назначение | `include_tools` |
+|---|---|---|---|
+| `structured-plan` | assistant | структурированный план многошаговой задачи: наблюдаемые шаги, критерии готовности, честные статусы | — |
 
 Каждый скилл сверен с bundle агента: контракт-тест запрещает упоминать
 инструмент, недоступный загрузившему скилл агенту. Поведенческая
@@ -82,5 +114,9 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
 - `tests/unit/agent_core/test_skills_backend.py` — контракт backend'а,
   маршрутизация композита, POSIX-валидация источников, сквозная сборка
   (секция скиллов в системном промпте первого вызова модели).
+- `tests/unit/bootstrap/test_skill_tool_disclosure.py` — mapping action-tools,
+  runtime-флаг и откат, отсутствие дубля middleware, скрытый вызов до чтения
+  и успешный recovery после `read_file`.
 - `tests/contract/test_product_skills.py` — формат SKILL.md, layout ↔
-  источники без сирот, упомянутые инструменты ⊆ bundle агента.
+  источники без сирот, `metadata.include_tools` ⊆ bundle агента, упомянутые
+  инструменты ⊆ bundle агента.

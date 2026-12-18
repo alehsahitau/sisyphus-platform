@@ -11,17 +11,26 @@ config/i18n/
 ├── ru.toml            # "[catalogs.ru.<section>]" + ключ = последний сегмент
 └── en.toml            # тот же набор ключей по-английски
 
+src/application/i18n.py  # реестр: CATALOGS/KEYS, install_catalogs, resolve(), validate_catalogs
+
 src/ui_reflex/i18n/
 ├── __init__.py        # публичная поверхность: t, resolve, translate_error, format_datetime, I18nState
 ├── catalog/
-│   └── __init__.py    # LOCALES, CATALOGS, KEYS, catalog_for(), resolve() поверх I18nConfig
+│   └── __init__.py    # адаптер: I18nConfig → install_catalogs, затем KEYS/LOCALES
 ├── state.py           # I18nState: зеркало локали и словарь подписей для рендера
 ├── dates.py           # format_date / format_datetime / format_short_datetime
 ├── plural.py          # plural(): RU три формы, EN две
-└── errors.py          # translate_error(code, locale) поверх errors.<code>
+└── errors.py          # translate_error(code, locale) и error_hint(code, locale, reason)
 
 src/infrastructure/config/i18n.py   # I18nConfig: чтение, паритет, плейсхолдеры, коды ошибок
 ```
+
+Реестр каталога живёт в `src/application/i18n.py`, потому что тексты нужны не
+только UI: оговорку к ответу (`answer_caveat`) формирует и worker-процесс,
+которому запрещено импортировать `ui_reflex`. Сервер остаётся авторитетом:
+`I18nConfig` валидирует канон, а `install_catalogs` заменяет каталог процесса.
+Если каталог не установлен (worker), реестр лениво читает `config/i18n/*.toml`;
+отдельной bundled-копии нет — канон один.
 
 ## Хранение
 
@@ -38,9 +47,11 @@ src/infrastructure/config/i18n.py   # I18nConfig: чтение, паритет, 
 - Оба файла обязательны. Отсутствующий файл — `FileNotFoundError` с путём;
   битый TOML или рассинхрон ключей/плейсхолдеров/кодов ошибок —
   `I18nCatalogError` на старте, а не пустая подпись.
-- Загрузка идёт один раз при импорте `src.ui_reflex.i18n.catalog`; значение
-  кэшируется на классе `I18nConfig`, тесты сбрасывают его
-  `clear_config_cache()`. Горячей перезагрузки текстов в процессе нет.
+- Загрузка канона идёт один раз при импорте `src.ui_reflex.i18n.catalog`;
+  `install_catalogs` передаёт валидированный набор реестру
+  `src.application.i18n`, значение канона кэшируется на классе `I18nConfig`,
+  тесты сбрасывают его `clear_config_cache()`. Горячей перезагрузки текстов в
+  процессе нет.
 
 ## Ключи
 
@@ -50,15 +61,15 @@ src/infrastructure/config/i18n.py   # I18nConfig: чтение, паритет, 
 решения, жизненный цикл, справка, заглушки), `goals.*` (51 ключ), `notifications.*`
 (19 ключей), `common.*` и `errors.*` (машинные коды `ApplicationError`). Точка
 внутри ключа — часть имени (`chat.composer.placeholder`); вложенных словарей нет,
-потому что компонент обращается к словарю по строке. Актуальный объём — **1116
-leaf-ключей на локаль**; сериализованный словарь состояния занимает 88 276 байт
-(RU) и 64 195 байт (EN) при пороге 128 КБ.
+потому что компонент обращается к словарю по строке. Актуальный объём — около
+1300 leaf-ключей на локаль; сериализованный словарь состояния занимает ~106 КБ
+(RU) и ~77 КБ (EN) при пороге 128 КБ.
 
 
 Проекции рабочей области генерируют подписи на сервере: `mcp_server_view`,
-`mcp_tool_view`, `memory_view`, `profile_view`, `profile_sections`,
-`variant_summary_view`, `variant_header_view`, `decision_history_view` и
-`run_view` принимают `locale` и форматируют даты тем же языком. Разделы
+`mcp_tool_view`, `memory_view`, `approval_view`, `proposal_queue_view`,
+`decision_history_view`, `share_link_view` и `run_view` принимают `locale` и
+форматируют даты тем же языком. Разделы
 передают `view.locale`; отсутствие поля у фейка даёт RU-фолбэк, поэтому
 серверный слой не зависит от Reflex-состояния.
 
@@ -142,21 +153,41 @@ RU. Фактический язык переносит `assets/lang.js`: он ч
 
 ## Ошибки
 
-Сервер отдаёт стабильный `ApplicationError.code` и короткое RU-сообщение.
-Интерфейс подставляет `errors.<code>` из каталога; неизвестный код показывает
-серверное сообщение как есть (фолбэк), а не переводит произвольную строку.
-Notice-пути чата (приём хода, HITL, отмена, оценка, шаринг, сопровождение
-запуска) проходят через `translate_error(code, locale, message=...)`, поэтому
-известный код не показывает серверный RU-текст в EN-интерфейсе.
-`EventEnvelope.payload` несёт только код и серверный текст — локализованные
-подписи в конверт не попадают.
+Сервер отдаёт стабильный `ApplicationError.code` и машинные детали
+(`details.reason`). Каталог обязан покрывать объединение закрытых реестров:
+иерархию `ApplicationError`, `SPEECH_REJECTED_CODES`, `RUN_TERMINAL_ERROR_CODES`
+и `API_BOUNDARY_ERROR_CODES`; полноту проверяют `I18nConfig` и
+`tests/contract/test_error_codes_catalog.py`, паритет RU/EN —
+`validate_catalogs`.
+
+Пользовательская ошибка собирается из двух частей: `translate_error(code,
+locale)` даёт текст `errors.<code>`, `error_hint(code, locale, reason=...)` —
+что сделать (`error_reasons.<code>_<reason>`, иначе `error_hints.<code>`, иначе
+пустая строка). Неизвестный или пустой код показывает `errors.internal`;
+сырой серверный `message` пользователю не выводится и остаётся только для
+логов и совместимости вызовов. Технические детали (имена классов, адреса,
+конфиг) в каталог не попадают.
+
+Notice-пути чата, терминальный исход запуска (payload `run.terminal` или код
+`app.runs`) и строка истории запусков используют общий
+`terminal_restore_notice`/`translate_error`: `error.message` в UI не
+показывается, причина берётся из `error.details.reason`. Проверка ключа
+провайдера (`probe_user_provider`) возвращает машинные причины, а экран
+настроек переводит их через `workspace.settings.probe_*`. Локальные сообщения
+разделов и чата следуют тому же правилу: код и причина вместо сырого текста.
+`EventEnvelope.payload` несёт только код, серверный текст и машинные детали —
+локализованные подписи в конверт не попадают.
 
 ## Проверки
 
-`tests/unit/ui_reflex/test_i18n.py` — паритет ключей и плейсхолдеров, полнота
-кодов ошибок, снимок «тексты не изменились», `t()` как Var-выражение, даты,
-числовые формы, размер словаря, отсутствие локализованного текста в конверте
-события.
+`tests/unit/ui_reflex/test_i18n.py` — паритет ключей и плейсхолдеров, снимок
+«тексты не изменились», `translate_error`/`error_hint`, `t()` как Var-выражение,
+даты, числовые формы, размер словаря, отсутствие локализованного текста в
+конверте события.
+`tests/contract/test_error_codes_catalog.py` — покрытие `errors.<code>` всех
+реестров (запуск, API, речь, `ApplicationError`), `chat.tool_error.<code>` для
+`ERROR_CODES`, `error_reasons.provider_unavailable_<reason>` для всех причин и
+инварианты `I18nConfig`.
 `tests/unit/infrastructure/test_i18n_config.py` — загрузка двух файлов, отказ
 при отсутствующем файле, паритет, плейсхолдеры, коды ошибок, игнорирование env и
 профильного оверлея, изоляция кэша конфига.
@@ -164,8 +195,8 @@ Notice-пути чата (приём хода, HITL, отмена, оценка,
 оболочки, чата, «Сегодня» и всех разделов рабочей области без кириллицы,
 единственный переключатель в Settings, маркер `data-locale` и контракт
 `assets/lang.js` для `<html lang>`.
-`tests/unit/ui_reflex/test_projection.py` — подписи секций профиля и даты
-проекций на языке аккаунта.
+`tests/unit/ui_reflex/test_projection.py` — подписи проекций чата/решений и даты
+на языке аккаунта.
 `tests/unit/application/test_user_locale.py` — владелец, допустимые значения,
 неизменность чужого профиля.
 `tests/integration/test_postgres_identity.py` — запись/чтение `locale` на живом

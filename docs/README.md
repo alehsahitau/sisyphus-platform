@@ -5,7 +5,7 @@
 [README](../README.md); правила разработки, инварианты и гейты — в
 [AGENTS.md](../AGENTS.md) и локальных `AGENTS.md` каталогов.
 
-> Актуализировано: 2026-12-11.
+> Актуализировано: 2026-12-17.
 
 ## С чего начать
 
@@ -25,6 +25,7 @@
 | Веб-поиск и провайдеры поиска | [src_infrastructure_search](arch/src_infrastructure_search.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) |
 | Голосовой ввод в чате | [src_infrastructure_speech](arch/src_infrastructure_speech.md) → [src_ui_reflex](arch/src_ui_reflex.md) → `SPEECH_*` |
 | Изменить БД, миграции, retention | `db/AGENTS.md` → `db/catalog.toml` (владелец, tier, PII, retention, удаление) → [src_agent_core_persistence](arch/src_agent_core_persistence.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) |
+| Терминальный клиент (CLI/TUI) | [sisyphus-cli](https://github.com/alehsahitau/sisyphus-cli) (отдельный репозиторий) → [view-API](arch/src_ui_reflex.md) |
 | UI: устройство адаптера | [src_ui_reflex](arch/src_ui_reflex.md) + `src/ui_reflex/AGENTS.md` |
 | Спроектировать или изменить UX/UI | [agentic_ux](reference/agentic_ux.md) — состояния операции, HITL, evidence, a11y и performance |
 | Безопасность и приватность | [security](arch/security.md) → [src_agent_core_mcp](arch/src_agent_core_mcp.md) → [src_application_user_mcp](arch/src_application_user_mcp.md) |
@@ -32,7 +33,7 @@
 | Скрипты и операторские команды | `scripts/README.md` (группа, назначение, кто вызывает) → [deployment](arch/deployment.md) |
 | Пользовательская справка | [user/README](user/README.md) — это поставка внутри образа UI |
 | Помощь и диагностика запуска | [src_application_support](arch/src_application_support.md) → [src_bootstrap](arch/src_bootstrap.md) → [src_agent_core_agents](arch/src_agent_core_agents.md) |
-| Аудиты и статус исправлений | [audit/README](audit/README.md) — индекс текущих и архивных срезов; правило статусов — корневой `AGENTS.md` |
+| Аудиты и статус исправлений | [audit/README](audit/README.md) — индекс текущих срезов, статусов исправлений и истории закрытых аудитов (git); правило статусов — корневой `AGENTS.md` |
 | Что не сделано | [plan](plans/plan.md) |
 | Происхождение базы и дрейф | [ADR-0001](adr/0001-engine-extraction.md) → [CHANGELOG](../CHANGELOG.md) |
 
@@ -43,8 +44,7 @@
 | `docs/arch/` | Как слой устроен и почему: контракты, инварианты, границы | пакет/папка |
 | `docs/reference/` | Канонические сквозные контракты (события): producer, consumer, payload, статус | контракт |
 | `docs/plans/` | Единый план: открытые задачи, долги, тестовый контур, операции и чек-листы | задача |
-| `docs/audit/` | Срез аудита надёжности и границ: находки/подозрения/сомнения с доказательствами | срез |
-| `docs/research/` | Исследования и обоснования продуктовых решений | тема |
+| `docs/audit/` | Срезы аудитов с доказательствами и отдельные remediation-статусы | срез |
 | `docs/user/` | Пользовательская документация: что видно в интерфейсе и как этим пользоваться | раздел UI |
 | `docs/adr/` | Решения об архитектуре базы: границы выноса движка и их последствия | решение |
 
@@ -68,11 +68,8 @@ UI — только Reflex (`src/ui_reflex`).
 
 Пользовательская справка — поставка внутри образа UI. Её карта разделов живёт в
 [user/README](user/README.md): там порядок экранов, описания `01-start` …
-`13-troubleshooting`, FAQ и словарь. Здесь файлы не дублируются, чтобы описания не
-разошлись с картой.
-
-## research
-
+`13-troubleshooting`, FAQ и словарь. Здесь файлы не дублируются, чтобы описания
+не разошлись с картой.
 
 ## reference
 
@@ -102,6 +99,7 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_application_support](arch/src_application_support.md) — поддержка: справка, диагностика запуска, read-only границы.
 - [src_application_notifications](arch/src_application_notifications.md) — уведомления владельца: виды, порт, флаг, retention.
 - [src_application_goals](arch/src_application_goals.md) — цели: статусы, артефакт, бюджет, хранение.
+- [src_application_research_tasks](arch/src_application_research_tasks.md) — фоновые исследования: карточка 1:1 с durable-запуском, скрытый разговор, системный агент.
 - [src_application_runs](arch/src_application_runs.md) — durable run core, worker, отмена, Q1, TTL proposals.
 - [src_application_conversations](arch/src_application_conversations.md) — state/snapshot разговора, курсорная пагинация, read-модель.
 - [src_application_tasks](arch/src_application_tasks.md) — durable task core: claim/lease, два режима владения.
@@ -110,26 +108,26 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_application_memory](arch/src_application_memory.md) — Memory v1: `app.memories`, SlotRegistry, pinned-проекция.
 - [src_application_hitl](arch/src_application_hitl.md) — журнал операций, proposals/decisions, resume.
 - [src_infrastructure_agent_runtime](arch/src_infrastructure_agent_runtime.md) — `RegistryRunExecutor`, бюджеты, goal-predicate.
-- [src_infrastructure](arch/src_infrastructure.md) — `config`, `logging`, `masking`, `http`, `export`, `persistence`.
+- [src_infrastructure](arch/src_infrastructure.md) — `config`, `logging`, `masking`, `http`, `search`, `llm`, `mcp`, `screening`, `sandbox`, `storage`, `support`, `persistence`.
 - [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) — durable-хранилище, история разговоров и retention.
+- [src_infrastructure_sandbox](arch/src_infrastructure_sandbox.md) — опциональный sandbox-workspace (Docker/E2B), VFS fallback и скиллы.
 - [src_infrastructure_storage](arch/src_infrastructure_storage.md) — S3-хранилище исходных файлов: TTL 3 дня, fail-closed, restore.
 - [src_infrastructure_search](arch/src_infrastructure_search.md) — один инструмент веб-поиска, Exa/ddgs, квота.
 - [src_infrastructure_llm](arch/src_infrastructure_llm.md) — пользовательские LLM-провайдеры и ключ сессии.
 - [src_infrastructure_speech](arch/src_infrastructure_speech.md) — локальный STT голосового ввода (faster-whisper, int8 на CPU).
+- [screening](arch/screening.md) — pre-filter вызовов инструментов: порты, режимы `shadow`/`enforce`, egress и фазы.
 - [src_ui_reflex](arch/src_ui_reflex.md) — чат, история, HITL, остановка, guard клиента, запуск UI + worker.
 - [src_ui_reflex_i18n](arch/src_ui_reflex_i18n.md) — локализация RU/EN: каталоги, `t()`, даты, ошибки.
 - [config](arch/config.md) — классы `BaseAppConfig`, файлы `config/*.toml`, приоритет источников.
-- [lint_policy](arch/lint_policy.md) — подавления ruff `PLC0415`/`S608` и область проверки блоков `#`.
+- [lint_policy](arch/lint_policy.md) — подавления ruff `PLC0415`/`S608`, область проверки блоков `#` и политика L2 `observability_lint`.
 - [devtools_agent](arch/devtools_agent.md) — read-only dev-toolkit: `doctor`, `check`, `run diagnose/bundle`.
+- [devtools_bench](arch/devtools_bench.md) — локальный benchmark-контур: загрузка наборов в `.bench/`, отчёты/статистика/dev-UI, Phoenix OTLP-sink.
 
 ## audit
 
-- [audit/README](audit/README.md) — индекс: текущие срезы, статусы исправлений и архив закрытых аудитов.
-- [2026_12_observability_audit](audit/2026_12_observability_audit.md) — текущий срез наблюдаемости: трейсы, метрики, корреляция логов и SLO-пробелы.
-- [2026_12_project_architecture_review](audit/2026_12_project_architecture_review.md) — ревью архитектуры, больших файлов, CI/Docker и оптимизации.
-- [2026_12_python314_migration](audit/2026_12_python314_migration.md) — текущий срез перехода на CPython 3.14.10.
-- [2026_12_trust_audit](audit/2026_12_trust_audit.md) — P0-срез аудита качества: приватность, durable-целостность, достоверность.
-- [2026_12_operations_quality_audit](audit/2026_12_operations_quality_audit.md) — P1-срез аудита качества: эксплуатация, CI, supply chain и контракт поставки.
+Единая точка входа — [audit/README](audit/README.md): индекс текущих срезов,
+статусы исправлений (отдельные `*_remediation.md`) и история закрытых аудитов (git).
+Здесь список не дублируется, чтобы реестр не расходился с `docs/audit/`.
 
 ## plans
 

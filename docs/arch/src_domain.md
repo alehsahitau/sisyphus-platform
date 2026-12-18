@@ -9,6 +9,7 @@ src/domain/
 ├── value_objects/  # OnboardingStatus, DiffApprovalStatus
 ├── ports/          # UserRepositoryPort, ObjectStorePort (Protocol)
 ├── goal.py         # Goal: ограниченный делегированный результат и его артефакт
+├── research_task.py # ResearchTask: фоновая задача 1:1 с durable-запуском
 ├── notification.py # Notification: ссылка на событие без текста и PII
 ├── llm_provider.py # пользовательский LLM-провайдер: endpoint, протокол, SSRF-политика
 ├── mcp.py          # UserMCPServer/UserMCPTool, риск и SSRF-валидация

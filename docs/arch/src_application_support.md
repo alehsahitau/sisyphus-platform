@@ -8,23 +8,34 @@ Read-only контур MLP-1: ответы по пользовательской
 | Модуль | Роль |
 |---|---|
 | `constants.py` | `SUPPORT_AGENT_ID`; совпадение с `AgentSpec.name` проверяет contract-тест |
-| `docs.py` | каталог `docs/user`: навигация, безопасное чтение и полнотекстовый поиск |
+| `docs.py` | `UserDocsService`: навигация, кэш по подписи дерева, безопасное чтение и полнотекстовый поиск через `DocsCatalogPort` |
 | `diagnostics.py` | `SupportDiagnosticsService`: сводка запуска с проверкой владельца |
+| `ports.py` | `DocsCatalogPort`, `SupportProposalGatewayPort`, `IssuePublisherPort`, `IssuePublishError`, `IssueRef` |
 
 ## Справка
 
-`docs_root()` — каталог `docs/user` относительно `src/`. `load_documents`
-строит навигацию обходом и кэширует по подписи дерева (`mtime`/размер).
-`read_document` не выпускает за каталог и читает только markdown;
+`UserDocsService` работает через порт `DocsCatalogPort` (`support/ports.py`):
+`tree_signature()` отдаёт относительный путь, `mtime_ns` и размер, а
+`scan_documents()`/`read_document()` — готовую навигацию и текст. Сервис не
+ходит на диск: `load_documents` кэширует обход по подписи дерева,
+`read_document` кэширует успешное чтение на версию дерева (до 64 страниц),
 `search_documents` ищет токены запроса в заголовке и тексте и возвращает
 сниппет, а не весь документ. Поиск детерминированный: без эмбеддингов и без
 внешних вызовов.
 
-Каталог живёт в `application`, потому что его читают оба потребителя: раздел
-«Документация» в UI и read-only инструмент агента поддержки в worker'е.
-`bootstrap` не может импортировать `ui_reflex`, а `ui_reflex` — произвольный
-`infrastructure`, поэтому общий слой — application. Логирование — stdlib
-`logging`, без импорта infrastructure.
+Файловый адаптер — `FileDocsCatalog` в
+`src/infrastructure/support/user_docs.py`; `default_docs_root()` указывает на
+`docs/user` относительно `src/`, адаптер отвечает за обход, проверку выхода за
+каталог, markdown-расширения, заголовки/группы и лимит `MAX_DOC_CHARS` с
+`TRUNCATED_NOTE`. Композиция передаёт адаптер в `UserDocsService` и публикует
+поле контейнера `user_docs_service`, которым пользуются и раздел
+«Документация» в UI, и read-only инструмент агента поддержки в worker'е.
+Разделение вынужденное: `bootstrap` не может импортировать `ui_reflex`, а
+`ui_reflex` — произвольный `infrastructure`; прикладной сервис общий, а
+дисковый адаптер остаётся в infrastructure. Контракт
+`tests/contract/test_application_no_file_io.py` запрещает файловый I/O в
+`src/application` (единственное исключение — `src/application/i18n.py`).
+Логирование — stdlib `logging`, без импорта infrastructure.
 
 ## Диагностика
 
@@ -55,8 +66,8 @@ Read-only контур MLP-1: ответы по пользовательской
 `required_tools=('search_product_docs', 'get_run_diagnostics')`.
 
 Регистрация условная: `FeatureConfig.support_assistant is FeatureState.ON` в
-`src/bootstrap/factories/assembly.py`, после сборки `RunRepositoryPort` и
-`RunEventStorePort`. При `off`/`soon` агента нет в реестре, инструменты не
+`src/bootstrap/factories/engagement.py` (`build_support`), вызывается из
+`assembly.py` после сборки `RunRepositoryPort` и `RunEventStorePort`. При `off`/`soon` агента нет в реестре, инструменты не
 создаются, а плавающий виджет «Помощь» скрыт или неактивен.
 
 ## Границы
@@ -94,5 +105,5 @@ Read-only контур MLP-1: ответы по пользовательской
 
 `GitHubIssuesClient` (`src/infrastructure/github/issues.py`) ходит только в
 `/repos/{owner}/{name}/issues` и `/search/issues`, не логирует токен и тело.
-Права PAT — только `Issues: write` на один приватный репозиторий. Тексты диалога,
-контактов и сообщений в issue не попадают.
+Права PAT — только `Issues: write` на один приватный репозиторий. Тексты диалога
+и сообщений в issue не попадают.

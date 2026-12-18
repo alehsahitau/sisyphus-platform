@@ -39,3 +39,39 @@
   фикса upstream.
 - Первый пуш базы: история публичного репозитория начинается с этого
   состояния (см. ADR-0001, п.6).
+
+## 2026-12-18 — Синк с Sisyphus `e8f381b` (96 коммитов)
+
+- Движок синхронизирован с `sisyphus@e8f381bb3eacd7a425edef854ad176d23df6bc20`
+  (база выноса `7db5020`); прикладные карьерные домены, их UI/тесты/доки/скиллы
+  не переносились. Платформенные переименования сохранены: `context_ref`,
+  `allow_data_egress`, `product_tools`, `storage_backend`, таксономия памяти
+  `task.*`/`communication.*`, namespace промптов `platform.*`, агенты
+  `assistant`/`support_assistant` (+ системный `research_assistant`).
+- Backend/runtime: API `/api/v1` (view-модели, write-ядро, Bearer-auth, CLI-токены
+  и миграция `250_api_tokens`), фоновые исследования (`270_research_tasks`,
+  системный `research_assistant`, UI-секция `research`), screening v1,
+  context editing/critical rubric/tool search/skill disclosure, закрытые реестры
+  кодов ошибок и локализация, HITL-квитанция `approval.resolved`, security/
+  durability/perf-фиксы, `run_trace_id` (`260_run_trace_id`), graceful
+  degradation entrypoints, sandbox-workspace (`src/infrastructure/sandbox`) и
+  bench-контур (`devtools/bench`), coverage floors.
+- UI: J1–J9 (след делегаций и шагов, markdown-карточка субагента, стриминг
+  рассуждений, HITL-квитанция, вкладка плана todos в инспекторе, welcome с
+  выбором агента из `DEFAULT_PRODUCT_SPECS`, поповер «Контекст» на подтверждённых
+  целях через `context_ref`), live-sync web-клиента, секция `research`,
+  CLI-токены в настройках; welcome visual-эталоны пересняты.
+- Фреймворки (факт из `uv.lock`): Reflex `0.12.0`, deepagents `0.7.53`,
+  langchain `1.7.0`, langchain-core `1.9.5`, langchain-openai `1.8.10`,
+  langchain-anthropic `1.9.1`, langgraph `1.3.4`,
+  langgraph-checkpoint-postgres `3.3.0`, openinference-instrumentation `0.1.86`,
+  openinference-instrumentation-langchain `0.1.94`, `starlette` прямой
+  зависимостью; добавлены `typings/`-тени, `REFLEX_SECRET_KEY`, обновлён
+  `ty-baseline.json`.
+- HR-аудит: код, комментарии, i18n, промпты, тесты, скрипты, конфиги и
+  документация очищены от остатков карьерного домена и удалённых сущностей
+  (`watch.*`/подписки, экспорт документов, legacy-метод Store и т.п.).
+  Исторический провенанс остаётся только в ADR-0001 и genesis-записи выше.
+- Skills: удалены `personal-agent`, `personal-orchestrator`, `ub-mode`,
+  `context-tree-design`, `skill-engineer`; утилиты валидации перенесены в
+  `.skills/tools/`; обновлены `AGENTS.md`, `context-map`, README и lock (21 skill).

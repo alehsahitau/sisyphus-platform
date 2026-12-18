@@ -23,6 +23,9 @@ src/application/conversations/
   состояние содержит и `active_run`/`latest_run`, и позицию истории;
 - `active_run` — `accepted|running|awaiting_decision`; `awaiting_decision` входит
   в активные статусы, иначе паузу HITL нельзя отличить от завершения;
+  `RunRef` содержит `run_id`, `status` и `last_seq` — позицию журнала, нужную
+  дешёвому precheck view-курсора (`updated_at` запуска от дописывания события не
+  меняется);
 - `latest_run` — последний запуск в любом статусе, включая момент, когда
   `active_run is None`;
 - `pending_proposal_ids` — только `pending`-предложения активного запуска в
@@ -71,6 +74,23 @@ PostgreSQL и in-memory двойнике.
 N+1. Список ограничен `MAX_CONVERSATION_PAGE` (200); полная пагинация списка —
 отдельное расширение.
 
+`app.conversations.conversation_kind` отделяет обычный `chat` от скрытого
+`research`. Все пользовательские чтения (`list_for_user`, `get`,
+`list_conversations`, `read_state`, `read_snapshot`), ссылки и удаление
+фильтруют `chat`; скрытый разговор доступен только владельцу задачи через
+`GetResearchTaskResultQuery`.
+
+## Оценки ответов и внешняя аннотация
+
+`RateAssistantMessageUseCase` проверяет владельца разговора и существование
+ответа запуска, затем пишет/снимает оценку. Опциональные `annotator`
+(`FeedbackAnnotationPort`) и `trace_lookup` (`RunTraceLookupPort`) подключает
+composition root только при opt-in конфигурации Phoenix; use case передаёт
+только `trace_id`, `run_id` и `rating` (без текста ответа и `user_id`).
+Ожидание синхронное с коротким таймаутом адаптера — цена ограниченной задержки
+UI вместо фоновой задачи, которая могла бы осиротеть; сбой lookup/аннотации
+логируется `WARNING` и не меняет сохранённую оценку.
+
 ## Тесты
 
 - `tests/unit/application/test_conversation_state.py`;
@@ -79,4 +99,6 @@ N+1. Список ограничен `MAX_CONVERSATION_PAGE` (200); полная
 - `tests/unit/infrastructure/test_conversation_read_model.py` (режим транзакции и
   in-memory семантика);
 - `tests/integration/test_postgres_conversation_read_api.py` (живой PostgreSQL:
-  пагинация, снимок, state, ACL).
+  пагинация, снимок, state, ACL);
+- `tests/unit/application/test_feedback.py` (ACL, best-effort аннотация,
+  allowlist аргументов).

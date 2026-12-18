@@ -66,7 +66,7 @@
 | Сценарий | 3.12, median | 3.14, median | Δ |
 |---|---:|---:|---:|
 | `projection-chat-1k` | 9.83 ms | 10.62 ms | **+8.0%** |
-| `resume-extract-txt+docx` | 28.75 ms | 31.02 ms | **+7.9%** |
+| `doc-extract-txt+docx` | 28.75 ms | 31.02 ms | **+7.9%** |
 | `pg-container-build` | 91.52 ms | 99.46 ms | **+8.7%** |
 | `ui-cold-start` | 6665.80 ms | 6399.72 ms | **−4.0%** |
 | `pg-turn-accept` | 506.57 ms | 536.96 ms | **+6.0%** |

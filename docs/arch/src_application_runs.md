@@ -64,6 +64,30 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 `awaiting_decision` — не терминальный статус: lease снимается, запуск ждёт
 решения. `degraded` — терминальный статус усечённого ответа.
 
+## Требуемые ключи запуска (`required_credentials`)
+
+`RequiredCredentialsResolver` (порт `RequiredCredentialsResolverPort`)
+выводит имена каналов, которым на resume понадобится credential клиента:
+
+- `llm:<provider>` — если серверный резолвер выбрал пользовательского
+  провайдера с `requires_api_key`; серверный профиль стенда и локальный
+  провайдер без ключа в список не входят. Признак `enabled` не учитывается:
+  выбор уже разрешён, а выключенный провайдер — дефект настройки, не повод
+  скрыть требование ключа;
+- `mcp:<server_id>` — для `active`-сервера с хотя бы одним включённым
+  инструментом, если функция MCP включена.
+
+Список сортируется и дедуплицируется, значений ключей не содержит. Сбой одного
+источника даёт WARNING и частичный результат: это метаданные для предупреждения
+клиента, а не условие приёма, поэтому `AcceptTurnUseCase` дополнительно
+оборачивает вызов fail-open. Имена пишутся в `app.runs.required_credentials`
+той же транзакцией, что запуск и вход, и переживают терминальный статус.
+`mcp:<server_id>` означает «запуск настроен использовать этот сервер», а не
+«сервер точно требует токен»: конфигурация MCP не хранит обязательность.
+
+Пространство имён не пересекается с `run_secrets`: там MCP-ключи лежат как
+`<server_id>` без префикса, поэтому список имён нельзя передавать как секреты.
+
 ## Политика `RunCoordinator`
 
 1. **`accept()`** идемпотентен по `(conversation_id, idempotency_key)`: повтор
@@ -127,12 +151,20 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
    (`drop_secrets`); в события, логи и чекпоинт они не попадают.
 10. **`requeue()`** — `awaiting_decision → accepted` с `resume_payload`;
     сбрасывает `resume_count` и снимает устаревший маркер `checkpoint_resume`,
-    чтобы продолжение снова шло через решения HITL.
+    чтобы продолжение снова шло через решения HITL. Переданные `secrets` resume
+    сохраняются в `app.run_inputs` той же транзакцией (in-memory — в том же
+    критическом участке), что и переход: при отказе или проигранной гонке
+    (статус уже не `awaiting_decision`) ключи не остаются в хранилище.
 11. **`request_cancel()`** — durable-флаг; исполнитель останавливается
     кооперативно и фиксирует `cancelled`.
 12. **`record()`** — семантические события. `message.delta` по умолчанию не
     пишется (восстанавливается из `message.final`); worker контейнер включает
-    `persist_deltas=True` и батчирует дельты.
+    `persist_deltas=True` и батчирует дельты. Порт журнала
+    `RunEventStorePort.append(..., lease=..., now=...)` сам обновляет
+    `app.runs.last_seq` и `updated_at` (при переданном `now`) в той же
+    транзакции; `RunCoordinator.record` передаёт `now` и не делает второй
+    `touch_last_seq`. Метод порта `touch_last_seq` остаётся для явных прямых
+    обновлений курсора, но не дублирует путь записи событий.
 
 ## Worker: протокол одного запуска
 
@@ -211,10 +243,21 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 
 ## Сообщения внутри активного запуска
 
-Пока запуск `running` или `awaiting_decision`, пользователь дописывает сообщения:
-`EnqueueRunMessageUseCase` кладёт строку в `app.run_messages` (до трёх на запуск,
-лимит проверяется атомарно со вставкой) и ход в историю с тем же `message_id`,
-поэтому сообщение видно сразу. Дальше есть два пути доставки:
+Пока запуск входит в публичный набор `QUEUEABLE_RUN_STATUSES`
+(`running`/`awaiting_decision` из `application/runs/queue.py`; совместимый алиас
+`_QUEUEABLE_STATUSES` оставлен для UI-адаптера), пользователь дописывает
+сообщения: `EnqueueRunMessageUseCase` кладёт строку в `app.run_messages` (до трёх
+на запуск) и ход в историю с тем же `message_id`, поэтому сообщение видно
+сразу. Постановка сообщения и запись истории — одна операция порта
+(`record_history` получает транзакционно-связанный репозиторий разговоров), а не
+две независимые записи: сбой истории откатывает и строку очереди. В PostgreSQL
+advisory-lock берётся в порядке `run_id` → `user_id` (как у финала), затем
+существующий `idempotency_key` проверяется до статуса и лимита: повтор
+возвращает сохранённое сообщение даже при полной очереди или закрытом запуске,
+тот же ключ с другим текстом (fingerprint нормализованного текста) даёт
+`IdempotencyConflictError`, повтор после redaction — `InvalidCommandError`; затем
+статус читается `FOR SHARE`, проверяется число `queued` и вставляется строка.
+Дальше есть два пути доставки:
 
 - **без остановки** — middleware доставки на каждом вызове модели (в том числе
   у субагента) добавляет `HumanMessage` в `ModelRequest` и возвращает
@@ -286,7 +329,7 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 | Внешняя отмена `process()` | Насос потока отменяется и ожидается; run остаётся `running` |
 | Падение worker'а | Lease истекает → reconcile: одна попытка checkpoint-resume, затем `interrupted`; вход удаляется |
 | Решение HITL после рестарта | Работает без пользовательских ключей: proposal/decision durable, `requeue` → resume. Для runs с user MCP/LLM после рестарта UI нужен повторный ввод ключа (ключи живут только в памяти сессии); автоматические credential grants — открытый пункт [plan](../plans/plan.md) |
-| Модель недоступна на старте | Worker логирует resolved-профиль и выходит с кодом `3` |
+| Модель недоступна на старте | Worker логирует resolved-профиль, пишет `WARNING` и продолжает работу; ошибка провайдера фиксируется в run как `failed(provider_unavailable)` |
 
 В PostgreSQL история (`app.conversations`/`app.messages`) пишется **той же
 транзакцией**, что terminal event, статус, метрики и удаление входа: `final_reply`
@@ -365,7 +408,16 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 `ListRunsQuery` (`list_for_user`) и `ListPendingProposalsQuery`
 (`list_pending_for_user`) отдают только объекты проверенного principal'а и
 ограничены страницей `MAX_WORKSPACE_PAGE`. Это read-модели для «Сегодня» и
-«Истории»; журнал событий они не читают.
+«Истории»; журнал событий они не читают. Запуски с `execution_class='research'`
+исключены из `list_for_user`: их карточки живут в отдельном запросе
+исследовательских задач.
+
+Терминальные реакции подсистем собраны в `CompositeRunTerminalHook`
+(`runs/terminal_hooks.py`): каждый хук (`GoalProgressService`,
+`ResearchProgressService`) вызывается независимо, ошибка одного логируется и
+не отменяет остальные и уже зафиксированный финал. Memory jobs для
+`execution_class='research'` не ставятся ни worker'ом, ни reconcile-выборкой
+`list_completed_without_job`.
 
 `GetRunResumePlanQuery` восстанавливает безопасное продолжение после сбоя
 между записью решений и `resume`: для `awaiting_decision` собирает решения
@@ -415,11 +467,11 @@ capability на чтение; он не даёт доступа к запуск�
 | `claim` | Один `UPDATE ... WHERE status <> ALL(terminal) AND (leased_by IS NULL OR leased_by = $worker OR lease_expires_at <= now) RETURNING`; при лимите — `pg_advisory_xact_lock` по `user_id` до счётчика |
 | `heartbeat` | `UPDATE ... WHERE leased_by = $worker AND status = 'running' AND attempt = $attempt RETURNING` |
 | `transition` | `UPDATE ... WHERE status <> ALL(terminal) AND ($worker IS NULL OR leased_by = $worker) AND ($attempt IS NULL OR attempt = $attempt)`; терминальный переход снимает `steer_requested_at` |
-| `touch_last_seq` | `SET last_seq = GREATEST(last_seq, $seq)` |
+| `touch_last_seq` | `SET last_seq = GREATEST(last_seq, $seq), updated_at = $now` — отдельный метод порта для прямых обновлений; путь `record` курсор не дублирует |
 | `find_latest_by_conversation` | `WHERE conversation_id = $id ORDER BY created_at DESC, run_id DESC LIMIT 1` — последний запуск в любом статусе |
 | `find_last` | `WHERE run_id = $id AND kind = $kind ORDER BY seq DESC LIMIT 1` — причина терминального исхода из журнала |
-| `requeue` | `UPDATE ... SET status='accepted', resume_payload=$json WHERE status='awaiting_decision'` |
-| `append` | `INSERT ... SELECT ... WHERE EXISTS(leased_by, attempt)`; при `ON CONFLICT (event_id)` дубликат пропускается |
+| `requeue` | Одна транзакция: `UPDATE ... SET status='accepted', resume_payload=$json ... WHERE status='awaiting_decision' RETURNING`; только при успешном переходе `UPDATE app.run_inputs SET secrets=$json WHERE run_id=$id` |
+| `append` | Одна транзакция: `SELECT ... FROM app.runs WHERE run_id=$id FOR UPDATE`, проверка `lease`/`attempt`, `INSERT ... ON CONFLICT (event_id) DO NOTHING RETURNING seq` со сдвигом занятого `seq`, затем `UPDATE app.runs SET last_seq=GREATEST(last_seq, $last_seq), updated_at=COALESCE($now, updated_at)` |
 
 Частичный уникальный индекс требует **того же предиката** в `ON CONFLICT`, иначе
 PostgreSQL отвечает `there is no unique or exclusion constraint matching ...`.
@@ -443,7 +495,8 @@ PostgreSQL отвечает `there is no unique or exclusion constraint matching
 
 Запуск: `make worker` (`uv run python -m src.bootstrap.entrypoints.worker`). Entrypoint
 выставляет режим `worker`, логирует resolved provider/model и выходит с кодом
-`2`, если PostgreSQL недоступен, или `3`, если модель недоступна.
+`2`, если PostgreSQL недоступен; недоступная модель (`provider_unavailable` /
+`model_unavailable`) пишется `WARNING` и не останавливает worker.
 
 ## Ограничения
 
@@ -508,6 +561,8 @@ throughput на реальном lease и PostgreSQL.
   атомарность accept + input, fingerprint и идемпотентность;
 - `tests/integration/test_postgres_run_queue.py` — очередь сообщений: лимит,
   доставка, `cancelled` после финала, fencing `clear_steer` и `transition`;
+- `tests/integration/test_postgres_run_requeue_flags.py` — requeue сбрасывает
+  cancel/steer-флаги и пишет секреты resume только при успешном переходе;
 - `tests/integration/test_postgres_run_races.py` — barrier-гонки
   cancel/TTL против claim, HITL-resume после падения и терминал reconcile с
   метрикой;

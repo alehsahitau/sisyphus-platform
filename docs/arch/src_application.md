@@ -1,8 +1,13 @@
 # src/application — контракты: события, статусы и ошибки
 
-> Слой `application`. Зависимости — только стандартная библиотека. Импорт
-> LangChain/LangGraph, `agent_core`, `bootstrap`, `infrastructure` и UI-фреймворков
-> запрещён (`tests/contract`).
+> Слой `application`. Контракт зависимостей — allowlist: разрешены только
+> стандартная библиотека, `src.domain` и `src.application`. Любые внешние
+> пакеты (pydantic, httpx, langchain_core и т. п.) и импорты `agent_core`,
+> `bootstrap`, `infrastructure`, UI-фреймворков запрещены, включая импорты под
+> `TYPE_CHECKING` и динамические `import_module`/`__import__` с константным
+> именем. Проверка —
+> `tests/contract/test_clean_architecture_contracts.py::test_application_layer_imports_only_stdlib_domain_and_application`
+> и `test_layer_allowlist_rejects_pydantic_and_foreign_imports`.
 
 Пакет задаёт единственный стабильный контракт между рантаймом и UI:
 `EventEnvelope` + `EventKind` + `RunStatus` и типизированные `ApplicationError`.
@@ -12,7 +17,8 @@ UI (Reflex) не разбирает `AIMessageChunk`, `state['todos']` или `i
 
 Возможности собираются в самодостаточные пакеты: `memory/`, `runs/`,
 `approvals/`, `conversations/`, `identity/`, `mcp/`, `llm/`, `search/`,
-`goals/`, `notifications/`, `tasks/`, `support/` и `shared/`.
+`goals/`, `notifications/`, `screening/`, `support/`, `tasks/`,
+`research_tasks/` и `shared/`.
 Внутри пакета — `dto.py`, `ports.py` и сценарии; capability-модули
 импортируются напрямую (`src.application.runs.coordinator`,
 `src.application.conversations.queries`). Плоские `dto/`, `ports/` и
@@ -24,6 +30,21 @@ UI (Reflex) не разбирает `AIMessageChunk`, `state['todos']` или `i
 исполнения и кэш графов, `shared/operations.py` — журнал write-операций,
 `shared/query_limits.py` — общие границы страниц. Пакетные `__init__.py`
 capability не тянут реализации, чтобы не создавать циклы.
+
+Два пакета вынесены в отдельные контуры со своими каноническими документами:
+`screening/` (контракт вероятностного pre-filter вызовов, порты и сервис
+воздержания) — [screening](./screening.md); `support/` (справка через
+`DocsCatalogPort`/`UserDocsService` и read-only диагностика запуска) —
+[src_application_support](./src_application_support.md).
+
+Файловый I/O не живёт в `application`: `UserDocsService` (`support/docs.py`)
+работает через порт `DocsCatalogPort`, а дисковый адаптер `FileDocsCatalog`
+находится в `src/infrastructure/support/user_docs.py` и собирается контейнером
+как поле `user_docs_service`. Контракт
+`tests/contract/test_application_no_file_io.py` запрещает в `src/application`
+прямые `open`, `Path.read_text`/`write_text`/`rglob`/`stat` и импорт `tomllib`;
+единственное явное исключение — `src/application/i18n.py` (ленивое чтение
+каталога подписей поставки до установки серверного каталога).
 
 Повторяемые пределы живут рядом с владельцем и объявляются один раз:
 `shared/query_limits.py` — страницы чтения, `approvals/limits.py` — вход
@@ -49,7 +70,8 @@ exactly-once не заявляется — для side effects нужна сер
 
 ## Каталог `EventKind` (v1)
 
-Закрытый каталог объявлен в `src/application/events.py`. Состав, producer,
+Закрытый каталог объявлен в `src/application/events.py`; второй копии схемы
+нет. Состав, producer,
 consumer, payload, условия эмиссии, признак `implemented`/`reserved` и
 privacy-класс для каждого `kind` — в [reference/events](../reference/events.md).
 
@@ -102,18 +124,35 @@ JSON-совместимым словарём; потребитель сужае�
 `message` не содержит PII, путей, SQL и секретов; `details` — машинные данные,
 не текст для человека; traceback остаётся в логах/трейсах.
 
+Закрытые реестры машинных кодов: иерархия `ApplicationError`,
+`SPEECH_REJECTED_CODES` (`unsupported_audio`, `too_large`, `too_long`,
+`empty_audio`, `empty_transcript`), `RUN_TERMINAL_ERROR_CODES`
+(`src/application/events.py`), `API_BOUNDARY_ERROR_CODES` (`src/application/errors.py`),
+`ERROR_CODES`/`TOOL_ERROR_CODE_ALIASES` (`src/application/tool_events.py`).
+Их объединение обязано иметь `errors.<code>` в каталоге i18n; проверяют
+`I18nConfig` и `tests/contract/test_error_codes_catalog.py`. Машинные причины
+`ProviderUnavailableError.details['reason']` задаёт
+`PROVIDER_UNAVAILABLE_REASONS` (`src/infrastructure/agent_runtime/stream_helpers.py`);
+UI переводит их через `error_reasons.provider_unavailable_<reason>`. Проверка
+ключа провайдера (`probe_user_provider`) возвращает машинную причину
+(`answered`, `missing_key`, `invalid_key`, `request_failed`,
+`connection_failed`, `models_unavailable`), а не готовый текст для человека.
+
 ## Очередь сообщений запуска
 
-`EnqueueRunMessageUseCase` принимает сообщение только для активного запуска
-(`running`/`awaiting_decision`), проверяет владельца, лимит трёх сообщений и
-длину текста; строка идёт в `app.run_messages`, а ход — в историю с тем же
-`message_id` (поэтому повтор доставки не создаёт второй пузырь). Лимит
-проверяется в одной операции со вставкой (advisory lock по `run_id`), иначе две
-параллельные постановки проходили бы предел; повтор `idempotency_key` сильнее
-лимита и возвращает уже сохранённое сообщение даже при полной очереди.
-`RequestSteerUseCase` выставляет durable-флаг только для `running`;
-`ListRunQueueQuery` отдаёт очередь владельцу. Доставка в граф, снятие флага и
-поведение на HITL-resume — задача worker'а и middleware; механика —
+`EnqueueRunMessageUseCase` принимает сообщение только для активного запуска из
+публичного набора `QUEUEABLE_RUN_STATUSES` (`running`/`awaiting_decision`),
+проверяет владельца, лимит трёх сообщений и длину текста. Постановка строки в
+`app.run_messages` и запись хода в историю с тем же `message_id` — одна
+операция порта: `fingerprint` нормализованного текста и повтор
+`idempotency_key` проверяются до статуса и лимита, поэтому повтор возвращает уже
+сохранённое сообщение даже при полной очереди или закрытом запуске, а тот же
+ключ с другим текстом даёт `IdempotencyConflictError`. Лимит проверяется в той
+же операции под advisory lock (`run_id`, затем `user_id`), иначе две
+параллельные постановки проходили бы предел; сбой записи истории откатывает и
+сообщение очереди. `RequestSteerUseCase` выставляет durable-флаг только для
+`running`; `ListRunQueueQuery` отдаёт очередь владельцу. Доставка в граф, снятие
+флага и поведение на HITL-resume — задача worker'а и middleware; механика —
 [src_application_runs](./src_application_runs.md).
 
 ## Как формируются
@@ -138,7 +177,7 @@ JSON-совместимым словарём; потребитель сужае�
 |---|---|
 | `RuntimeEvent` | Адаптер рантайма (`RegistryRunExecutor`), ещё без `seq`/`event_id` |
 | `EventEnvelope` | `AcceptTurnUseCase` (приём), worker/executor через `EventFactory`: ids, `seq`, `conversation_id` |
-| Рендер | UI-адаптер (`src/ui_reflex/projection/`) |
+| Рендер | Редуктор `src.ui_reflex.projection.chat`; UI-адаптер (`src/ui_reflex/projection/`) |
 
 ## Удаление данных
 

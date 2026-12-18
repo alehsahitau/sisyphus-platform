@@ -14,7 +14,7 @@ persistence/
 ## Два независимых слоя
 
 1. **Прикладной** (`app.*`): durable запуски, журнал событий, история чата,
-   подтверждённый CV, proposals/decisions.
+   подтверждённые данные, proposals/decisions.
 2. **LangGraph** (схема `langgraph`): `checkpoints`, `checkpoint_blobs`,
    `checkpoint_writes`, `store` — состояние графа по super-step. Только эта
    схема: копии тех же таблиц в `public` запрещены.
@@ -115,13 +115,13 @@ fallback остаётся допустимым и должен включать�
   тред. `store` живёт до удаления аккаунта (TTL-записи чистит сам store).
 - Вокруг `interrupt()` запрещены неидемпотентные мутации: при resume LangGraph
   повторно исполняет узел с начала до точки `interrupt()`.
-- CV меняется только через `ApproveCVDiffUseCase` (владелец + optimistic
-  locking).
+- Подтверждаемые пользовательские данные меняются только через approval use
+  case (владелец + optimistic locking).
 
 ## Типы состояния и checkpoint-сериализация
 
-Версии на проверенном снимке: `langgraph` 1.2.17,
-`langgraph-checkpoint-postgres` 3.2.0. `checkpoints.checkpoint` — JSONB:
+Версии на проверенном снимке: `langgraph` 1.3.4,
+`langgraph-checkpoint-postgres` 3.3.0. `checkpoints.checkpoint` — JSONB:
 в него попадают только примитивные значения каналов и служебные поля. Всё
 остальное уходит в `checkpoint_blobs`/`checkpoint_writes` через
 `JsonPlusSerializer` (msgpack).

@@ -58,8 +58,11 @@
 11. **`allow_data_egress` — декларация намерения, не технический контроль.**
     Флаг показывается в UI и предупреждает о передаче профиля, но не блокирует
     аргументы вызова: DLP-проверка не реализована.
-12. **Namespace.** Инструмент модели — `mcp__user_<server>__<tool>`; префикс не
-   даёт пользовательскому серверу подменить админский или доменный инструмент.
+12. **Namespace и provenance.** Инструмент модели — `mcp__user_<server>__<tool>`;
+   префикс не даёт пользовательскому серверу подменить админский или доменный
+   инструмент. Пользовательский инструмент несёт
+   `metadata['mcp'] = {'server': ...}`: по маркеру его узнают tool search и
+   очистка MCP-набора, а не по имени.
 13. **Чужой сервер невидим.** Все операции проверяют `user_id`; иначе
     `NotFoundError`.
 14. **Изменение каталога синхронизирует рантайм.** `UserMCPChangeService`
@@ -74,6 +77,16 @@
     вызовом, поэтому удаление сервера, выключение инструмента и отзыв гранта
     действуют немедленно, даже если токен ещё лежит в памяти. Durable-маркера
     отзыва нет — это зафиксированное ограничение, а не отложенная очистка.
+15. **Поиск по MCP-инструментам единый.** Per-user граф пересобирает один
+    middleware поиска (plain bind или гибридный native) по объединённым
+    админским и пользовательским инструментам с provenance-маркером
+    `metadata['mcp']`, подчиняясь `MCP_TOOL_SEARCH_ENABLED` и
+    `MCP_TOOL_SEARCH_NATIVE_ENABLED`; второе `tool_search` не создаётся.
+    Native-ветка доступна только для сертифицированной прямой модели и
+    отключается при `capabilities.fallback_providers`; при пользовательском
+    OpenAI-совместимом провайдере запрос остаётся в bind-ветке. Скрытие схемы
+    до поиска — не авторизация: `interrupt_on`, grant-check, проверка ключа и
+    схемы действуют на каждом вызове.
 
 ## Слои
 
@@ -88,7 +101,8 @@
 | Ключи | `src/infrastructure/mcp/credentials.py` | TTL-хранилище в памяти процесса |
 | Аудит | `src/infrastructure/persistence/mcp/mcp_audit_*.py` | метаданные вызовов и reason codes |
 | Инструменты | `src/bootstrap/tools/user_mcp_tools.py` | `StructuredTool`, проверка гранта, ключа и схемы на каждом вызове |
-| Агенты | `src/bootstrap/agents/user_agents.py` | LRU-кэш графов по `(agent_id, user_id, revision)` и `interrupt_on` |
+| Агенты | `src/bootstrap/agents/user_agents.py` | LRU-кэш графов по `(agent_id, user_id, revision)`, `interrupt_on` и общий tool search |
+| Поиск tools | `src/bootstrap/tools/mcp_tool_search.py` | один plain/hybrid middleware по MCP provenance-маркеру, выключатели `tool_search_enabled` и `tool_search_native_enabled` |
 | UI | `src/ui_reflex/workspace/sections/mcp.py`, `src/ui_reflex/workspace/components/mcp.py`, раздел «Подключения» | форма сервера, ключ сессии, подтверждение инструментов; вызывает `UserMCPChangeService` |
 
 ## Поток
@@ -108,7 +122,7 @@ UI (раздел «Подключения»; ключ в private-state, не у�
   → worker claim → secrets → credential store (user, run, server) → app.run_inputs.secrets = NULL
   → executor → UserAgentProvider.resolve(agent_id, user_id)
       → revision token = hash(active servers + enabled tools + schema_hash)
-      → кэш графа (LRU 16) → build_agent(spec + mcp tools + interrupt_on)
+      → кэш графа (LRU 16) → build_agent(spec + mcp tools + interrupt_on + tool search)
   → вызов инструмента
       → ключ из памяти сессии по run_id из ContextVar
       → одноразовый MCP-клиент по HTTPS
@@ -130,6 +144,15 @@ user_timeout_sec = 30.0
 
 `user_connectors_enabled` не зависит от админского `enabled`: пользовательские
 серверы живут в БД, а не в TOML. По умолчанию всё выключено.
+
+`tool_search_enabled` (env `MCP_TOOL_SEARCH_ENABLED`, по умолчанию `true`)
+управляет поиском по MCP-инструментам в обоих графах; `false` убирает
+middleware поиска и оставляет MCP-инструменты видимыми напрямую.
+`tool_search_native_enabled` (env `MCP_TOOL_SEARCH_NATIVE_ENABLED`, по
+умолчанию `false`) включает провайдерский native-поиск только для
+сертифицированной прямой модели и без fallback-провайдеров; при отличии
+модели или provider-профиля запрос уходит в bind-ветку. Native отправляет
+отложенные схемы MCP провайдеру, поэтому включается осознанно.
 
 ## HITL для внешних инструментов
 
@@ -171,7 +194,8 @@ UI показывает аргументы как недоверенные да�
 - `tests/unit/infrastructure/test_run_store_input_immutability.py` — снимок
   ключа при приёме не переписывается сменой ключа в UI; resume задаёт новый.
 - `tests/unit/test_user_agents.py` — HITL только для write/destructive, кэш по
-  ревизии, fallback на базовый агент.
+  ревизии, fallback на базовый агент, единый tool search для админских и
+  пользовательских MCP, native-флаг и fallback-запрет при per-user сборке.
 - `tests/unit/test_hitl_tool_approval.py` — карточка без мутации, approve/reject.
 - `tests/unit/application/test_worker.py` — перенос ключей и очистка секретов.
 - `tests/integration/test_postgres_user_mcp.py` — каталог и секреты на живом

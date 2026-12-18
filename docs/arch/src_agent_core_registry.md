@@ -8,7 +8,8 @@ ACL и кэширует скомпилированные `AgentHandle` **на у
 ```text
 registry/
 ├── registry.py   # AgentRegistry, UnknownAgentError, AgentAccessDeniedError
-└── specs.py      # ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC, DEFAULT_PRODUCT_SPECS
+└── specs.py      # ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC, RESEARCH_ASSISTANT_SPEC,
+                  # DEFAULT_PRODUCT_SPECS, RESEARCH_SYSTEM_SPECS
 ```
 
 ## API
@@ -36,6 +37,10 @@ registry/
 - Composition root вызывает привязку дважды: при сборке контейнера
   (`create_in_memory_persistence`) и после `ensure_runtime_ready()`
   (`init_persistence_with_fallback`).
+- Реестр сознательно остаётся одним классом и одним файлом (решение владельца
+  2026-12-14): правки редкие и атомарные, а распил на facade/cache/ACL создал
+  бы три единицы стыков вместо одной. Пересечения параллельных workstream'ов
+  снимаются динамическим владением, а не дроблением.
 
 ## Продуктовые спеки
 
@@ -47,6 +52,9 @@ registry/
   метаданные последнего запуска, готовит черновик обращения в поддержку
   (`propose_support_issue`); включается флагом `FeatureConfig.support_assistant`
   и не входит в `DEFAULT_PRODUCT_SPECS`.
+- `research_assistant` — системная спека фоновых исследований
+  (`allowed_roles=('system',)`); в `DEFAULT_PRODUCT_SPECS` не входит и
+  регистрируется из `RESEARCH_SYSTEM_SPECS`.
 
 Промпт агента упоминает только инструменты, которые есть в его `BUNDLES`:
 модель не должна обещать действие, недоступное в текущем наборе.

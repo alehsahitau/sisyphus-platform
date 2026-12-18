@@ -8,17 +8,16 @@
 
 Работает: durable run-core (worker, lease/heartbeat, журнал событий, отмена,
 resume после HITL), память v1, пользовательские MCP-коннекторы, workspace
-(«Сегодня», чат, история, цели, память, подключения, настройки), цели,
-уведомления, веб-поиск и голосовой ввод. Карьерный слой исходного продукта
-(CV, вакансии, резюме-варианты, опыт) удалён при выносе движка —
-[ADR-0001](../adr/0001-engine-extraction.md); остатки его документации удалены
+(«Сегодня», чат, история, цели, исследования, память, подключения, настройки),
+цели, уведомления, веб-поиск и голосовой ввод. Прикладные домены исходного
+продукта, не входящие в платформу, удалены при выносе движка —
+[ADR-0001](../adr/0001-engine-extraction.md); остатки их документации удалены
 вместе с кодом.
 
 Контракты и инварианты подсистем — `docs/arch/` (маршруты — `docs/README.md`);
 состав гейтов и команды — `AGENTS.md` §1 и `Makefile`; ниже — только открытые
-задачи, решения и операционные заметки. Аудит качества 2026-12 — срезы
-[trust](../audit/2026_12_trust_audit.md) и
-[operations](../audit/2026_12_operations_quality_audit.md), статус трёх волн
+задачи, решения и операционные заметки. Индекс срезов аудита качества 2026-12
+и remediation-статусов — [audit/README](../audit/README.md), статус трёх волн
 исправлений — [quality_remediation](../audit/2026_12_quality_remediation.md)
 (технические кандидаты исчерпаны, открыты только owner-решения — разделы 7/9
 срезов). Глобальный аудит 2026-11 и его статус — в git (срез закрыт).
@@ -49,10 +48,9 @@ Python 3.14.10: runtime, Docker и CI переключены (2026-12-05), 3.12 
   `false`, а не «модель сказала, что готово». Сейчас частично закрыто
   ревьюером и evidence-цитатами в подтверждаемых инструментах, но механики нет.
 
-### P1 — итоги аудита качества 2026-12 (волна 1 закрыта, сверка 2026-12-07)
+### P1 — итоги аудита качества 2026-12 (волны 1–3 закрыты, сверка 2026-12-15)
 
-Срезы — [trust](../audit/2026_12_trust_audit.md) и
-[operations_quality](../audit/2026_12_operations_quality_audit.md); статусы
+Срезы и remediation-статусы — [audit/README](../audit/README.md), статусы
 исправлений с regression-доказательствами —
 [quality_remediation](../audit/2026_12_quality_remediation.md). Закрыто в
 волне 1 (коммиты `01602a8`, `629b282`, `aadf08f`, `132b013`): journal-окно
@@ -90,7 +88,7 @@ worker'ом, а без PostgreSQL ход отклоняется fail-closed (т�
   knob падает, а не «шумит»). Осталось: повтор на реальном
   production-объёме/отдельном хосте — DoD релиза.
 
-### P1 — наблюдаемость: остаток ревизии 2
+### P1 — наблюдаемость: остаток ревизии 2 (сверка 2026-12-15)
 
 Два независимых read-only аудита от 2026-11-15 сверены с кодом; закрытые пункты
 и снятые предупреждения — в
@@ -111,19 +109,50 @@ worker'ом, а без PostgreSQL ход отклоняется fail-closed (т�
 - **O4 — закрыт (`dadc0c4` + `132b013`, сверка 2026-12-07).** `run.error_code`
   пишется (`stream_helpers.py:213-215,269-284`, вызов `executor.py:941`);
   unit-тест на набор атрибутов — `tests/unit/infrastructure/test_run_span_error.py`.
-- **O5. Владелец запуска в логе падения unified-worker'а — частично закрыт**
-  (сверка 2026-12-07): task/tick-пути входят в `run_scope`
-  (`src/application/tasks/run_handler.py:47-51`,
-  `src/application/runs/worker.py:398,465-499`), спан несёт
-  `run_id`/`worker_id`/`attempt`. Остаток: граничный лог падения
-  `src/application/tasks/loop.py:112-119` — только `task_id`/`error_type`;
-  критерий закрыт после полей в логе и теста на `extra`.
+- **O5 — закрыт (сверка 2026-12-15).** Граничный ERROR падения handler'а в
+  `TaskLoop._run` (`src/application/tasks/loop.py`) несёт `task_id`, `task_type`,
+  `error_type`, `worker_id` и `attempt` из lease, а для `TaskType.AGENT_RUN` —
+  `run_id`; regression —
+  `tests/unit/application/test_task_loop.py::test_handler_error_log_carries_worker_attempt_and_run`.
+  Владелец и попытка также есть в `run_scope` task/tick-пути и спане.
 
-Прочие открытые пункты ревизии 2 (L2-линтер, поля HITL-логов, `fail_envelope`,
-CAS памяти, `user_id` в логах разделов, вход/выход на `INFO`,
-`contextlib.suppress` и дубль reconcile) остаются в таблице «Что осталось
-открытым» [observability_remediation](../audit/observability_remediation.md) и
-здесь не дублируются: у каждого свой срез-владелец.
+Закрыто волной 2 ([quality_remediation](../audit/2026_12_quality_remediation.md),
+`ceac386`; сверка с кодом 2026-12-15):
+
+- `bootstrap/tools/tool_envelope.py::fail_envelope` добавляет в `extra` лога
+  `tool_name` (аргумент или кадр стека) и `run_id` (аргумент или контекст
+  исполнения); regression —
+  `tests/unit/test_observability_regressions.py::test_tool_envelope_log_carries_tool_name_and_run_id`.
+- CAS-отказ `mark_failed` в memory jobs не глотается: `_mark_failed` пишет
+  WARNING `memory job не помечен failed: владение потеряно` с `job_id`,
+  `user_id`, `error_type=cas_conflict`; regression —
+  `tests/unit/test_memory_jobs.py::test_cas_conflict_on_mark_failed_is_logged`.
+- Вход/выход пользователя логируются на `INFO` с `user_id` без username/email:
+  `src/ui_reflex/auth/routes.py::_authenticate_credentials/_register/_logout`;
+  regression — `test_login_info_carries_user_id_without_pii`,
+  `test_logout_info_carries_user_id`.
+
+Открыто (подтверждено по коду 2026-12-15):
+
+- **L2-линтер.** `scripts/quality/observability_lint.py` пока не различает
+  импортированные алиасы логирующих функций и контрольный поток
+  (`CancelledError`/`TimeoutError`/`StopAsyncIteration`), а `contextlib.suppress`
+  не выделен в правило; рекомендация владельцу — отдельное изменение линтера и
+  его тестов.
+- **Поля HITL-логов.** `_interrupt_events` (`src/infrastructure/agent_runtime/executor.py`)
+  и `_batch_failure_events` (`.../stream_helpers.py`) не несут `run_id`/`user_id`
+  в логе паузы HITL.
+- **`user_id`/`action` в логах workspace-разделов — частично.** `history` и
+  часть `memory` несут `user_id`; `mcp._apply`/`add_server`, `memory._apply`
+  его не добавляют, отдельного `action` в логах нет.
+- **CAS-отказ `mark_completed`.** В `memory/jobs.py::_process` результат
+  `mark_completed` по-прежнему возвращается без лога (в отличие от
+  `_mark_failed`); требуется решение по семантике повтора job.
+- **`contextlib.suppress` и дубль reconcile.** `_closing`/`_consume`
+  используют подавление без отдельного правила линтера; дубль WARNING
+  периодического reconcile при старте больше не пишется — `reconcile_runs`
+  логирует восстановление на `DEBUG` (`bootstrap/factories/persistence.py`),
+  поэтому пункт закрыт по факту кода (сверка 2026-12-15).
 
 Срез 2026-12: `RunMetrics` получил `queue_wait_ms`/`first_token_ms`/
 `tool_calls`/`tool_failures`, worker оборачивает claim/execute в
@@ -168,8 +197,8 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
   `devtools/audit/perf.py` на новой сигнатуре. Семантика NotFound/Forbidden
   сохранена (unit + integration по живой PG).
 
-По триггерам, не сейчас: durable-экспорт в worker (нагрузка на экспорты),
-deletion ledger во внешний immutable-контур (multi-node), HA UI
+По триггерам, не сейчас: deletion ledger во внешний immutable-контур
+(multi-node), HA UI
 (масштабирование). Single-replica UI — принятое ограничение, а не P0
 (`docs/arch/worker_instances.md`, Фаза 4 DB-плана).
 
@@ -243,8 +272,8 @@ deletion ledger во внешний immutable-контур (multi-node), HA UI
   без пути («выключены настройкой установки») в коде и обеих локалях, тест не
   находит `config/` в пользовательских текстах MCP и памяти.
 - **Два переключателя `general_purpose_subagent` — формулировка уточнена
-  (сверка 2026-12-07).** deepagents 0.7.43 читает harness-поле
-  (`graph.py:856-874`), поэтому «никто не читает» неверно; риск реален в
+  (сверка 2026-12-14).** deepagents 0.7.49 читает harness-поле
+  (`graph.py:898-916`), поэтому «никто не читает» неверно; риск реален в
   другом: два пути включения дают разные графы (capability — спека с нашими
   middleware, harness — дефолтный стек deepagents), в поставке оба выключены.
   Критерий прежний: один источник истины; harness-поле удалено либо связано
@@ -489,7 +518,7 @@ deletion ledger во внешний immutable-контур (multi-node), HA UI
 - **Уведомления:** канал — колокольчик с выпадающим списком и счётчиком в шапке;
   контракт и критерии приёмки — [notifications](notifications.md). Read-model,
   PostgreSQL-таблица, retention и UI реализованы; событие `goal.ready` уже
-  пишется при готовности цели, остальные производители придут с подписками.
+  пишется при готовности цели, другие производители появятся по мере развития подсистем.
   Почта и push не вводятся.
 - **Прозрачность инструментов:** сделаны контракт payload, эмиссия
   `tool.start/result/error`, проекция, свёрнутая строка и раскрытие в чате,
@@ -512,6 +541,231 @@ deletion ledger во внешний immutable-контур (multi-node), HA UI
 - **Экспорт разговора:** текст и `caveat` по умолчанию, опция «с действиями»
   (подписи, статусы, длительности). Экспорта разговора в продукте нет вообще.
 
+### P2 — U1: апгрейд Reflex 0.11.0 → 0.12.0 (решение владельца, 2026-12-13)
+
+Основа — синтез двух read-only исследований (линза A: инвентаризация кода по
+20 пунктам гайда; линза B: зависимости/риски/план) с ревью code-reviewer
+(Beam `#max`, вердикт `revise` — все findings внесены). Официальный гайд —
+[Upgrading to Reflex 0.12](https://reflex.dev/docs/changelog/upgrading/upgrading-to-0-12/);
+сверка против HEAD `6beacce`.
+Вывод: код приложения уже 0.12-совместим по главным осям (нет server-side
+записи чужого state, StateProxy, `rx.html`, backend vars, mixin-конфликтов;
+фоновые петли пишут под `async with`; iframe-превью через `src_doc`). Конфликтов
+зависимостей нет (транзитивы в lock уже удовлетворяют 0.12). Исполнение —
+worker, приёмка кода — Beam `#max`; запуск после коммита текущего чужого
+WIP (адаптируемый e2e-файл в его владении). **Статус (2026-12-14):** ядро среза закрыто — ревью Beam `accept`,
+коммит `43556d2` (бамп + static_cache + guard + REFLEX_SECRET_KEY +
+typings-тени mypy + Literal-фиксы; `--no-verify` раскрыт в сообщении).
+**Статус (2026-12-14, шаг A):** mypy-baseline из 5 ошибок в
+`chat/composer.py`, `chat/components.py`, `workspace/components/shell.py`
+закрыт типизационными фиксами (файлы осиротели после завершения
+параллельного стрима; контент равен HEAD, EOL-шум индекса не тронут) —
+`make check` зелёный целиком (3856 passed, coverage 78.89), впервые с
+апгрейда; hook должен проходить без обхода. Остались: U1b (e2e
+raw-socket), тяжёлые гейты (check-db/test-ui/visual/stand) — на чистом
+дереве; `audit-osv` исполнен (2026-12-14): новых уязвимостей от бампа
+нет, orjson-волна PYSEC принята с обоснованием и триггером (см.
+[audit/README](../audit/README.md)); снятие теней `typings/` — при релизе
+reflex-components с исправленными стабами.
+**Финал (2026-12-14):** все исполнимые гейты зелёные — `make check`
+(3856/78.89%), `check-db` (236), `test-ui` e2e 35/35 (сырой сокет
+адаптирован под 0.12: session-обмен → namespace+auth → ping/pong;
+единственный ред — флейк гонки навигации React Router 8 — закрыт
+фиксом локатора, `96d00de`), browser unit 4/4, visual-эталоны без
+дрейфа. `make stand` заблокирован предусловием владельца: все процессы
+стенда падают на `LLMConfig` («в production профиль 'mistral' требует
+api_key») — нужен `MISTRAL_API_KEY` (или другой дефолтный провайдер) в
+личном `environment/.env.prod`; после этого приёмка сессий на стенде —
+5 минут (`make stand` → POST /_reflex/session: 200 + `__Host-` Secure
+cookie). Cookie-нюанс: dev-8913 и stand-8443 делят reflex-куку на
+localhost — dev открывать как `127.0.0.1`.
+
+Шаги (гейт → критерий перехода):
+1. Lock: `reflex==0.12.0`; комментарий `redis<9` → «0.12 сам требует
+   redis>=6.4,<9» (логика без изменений); `starlette` объявить прямой
+   зависимостью (19 файлов импортируют без объявления; в lock уже 1.10.0).
+   `uv.exe lock` → diff только reflex-family + hosting-cli; `uv.exe sync
+   --frozen`.
+2. Код: `runtime/static_cache.py` — добавить `/_reflex` И `/_reflex/` в
+   `_NON_PAGE_PREFIXES` и в обе формы `_is_no_store` (точное совпадение и
+   `startswith`) + regression-тест `POST /_reflex/session` → no-store;
+   `chat/follow.py:42-65` — приватный guard `token_to_sid`: проверить на
+   живом 0.12, добавить детектор тишины (лог при недоступности namespace;
+   тест отключения вкладки), при поломке приватного API — адаптировать.
+3. Env/доки: `REFLEX_SECRET_KEY` (≥32 байта) в `environment/.env.prod`,
+   `.env.local.sample`, `compose.prod-like.yml` (сейчас отсутствует везде —
+   без него рестарт сбрасывает state вкладок); `deployment.md` — `/_reflex/`
+   идёт за nginx catch-all (отдельная локация не нужна), HTTPS/Secure,
+   секрет/ротация, LAN-warning для `lan-run`.
+4. Compile: `make.exe reflex-compile` — без `BackendVarFormatError`/
+   `MixinVarNameConflictError`; регенерация `reflex.lock`/`bun.lock`
+   (DOMPurify/rehype-sanitize добавят фронтенд-зависимости) →
+   `make.exe audit-osv`.
+5. Тесты: `pytest tests/unit/ui_reflex` — приватные API
+   (`_reflex_internal_init`, `istate.data`, `reflex_base.event`) править
+   только по факту падений; `make.exe check` (mypy: возможен EventSpec-шум);
+   e2e raw-socket: `socketio_path="/_event"`, `namespaces=["/_event"]`,
+   `auth={"token": client_token}` (из sessionStorage
+   `reflex:<ws-url>:token`) + session-cookie через `POST /_reflex/session`,
+   классификация rejected/accepted сохранена.
+6. Полный контур: `make.exe check-db` → `make.exe test-ui` (порт свободен,
+   worker остановлен) → при CSS-дрейфе radix 0.12 пере-снять 4 baseline'а
+   отдельным прогоном `SISYPHUS_UPDATE_VISUALS=1` (через `cmd.exe /c`).
+7. Stand: `make.exe stand` — login, reload, `POST /_reflex/session` 200,
+   Secure cookies; cookie-collision dev/stand (кука `ui_reflex` игнорирует
+   порты): dev открывать как `127.0.0.1:8913`.
+
+Версионные baseline'ы (отдельным коммитом вместе с шагом 3): README,
+`rxconfig.py:72`, `src/ui_reflex/AGENTS.md:50`, `docs/arch/src_ui_reflex.md`
+(10 мест), `deployment.md:146`, skills `.skills/reflex-docs`/
+`.skills/platform-reflex-ui` (+ `metadata.version` и `skill_lock.py
+--write`), корневой `AGENTS.md` §6a, `.opencode/agents/ui-reviewer.md`.
+
+Явно не применимо (не возвращаться): server-side state/`SharedState`
+(использований нет; live-sync — polling своего endpoint), app-module env
+(`rxconfig.py` грузит dotenv до `rx.Config`; `app.py` выставляет только
+`SISYPHUS_*`), HTTPX2/certifi (httpx объявлен напрямую, certifi не
+импортируется), формы (все контролы `name=`; чекбокс парсит `"on"`),
+`rx.html` (превью — `iframe src_doc`, серверная санитизация уже есть),
+`rx.download` (`data=`, не URL), `use_raw=False` в `rx.markdown` (только
+проверить сохранение пропа), plotly/enterprise/xy/`@rx.dynamic`/
+`_all_routes`/`_ScreenshotPlugin` (нет) — вне scope.
+
+Откат: пин 0.11.0 → `uv.exe lock`/sync → снести `.states/` (dev; state
+store DISK, override `REFLEX_STATES_WORKDIR`) / пересоздать `ui` (stand,
+volume не выделен) → перезагрузить вкладки. `REFLEX_SESSION_TOKEN_MODE=
+warn` НЕ используем: код lock-safe, enforce — дефолт, warn депрекейтится
+к 1.0.
+
+Порядок: **U1 до J2–J9** — baseline'ы пере-снимаются один раз до фич, J3
+строится сразу на 0.12-санитайзе, без двойной UI-приёмки на двух версиях.
+Windows-рантайм (`run.py`: Uvicorn + SelectorEventLoop, `REFLEX_USE_GRANIAN=
+false`) — проверять первым живым прогоном `make.exe reflex-run`; при
+поломке — отдельный срез (не расширять U1 молча). Главный объём с высокой
+дисперсией — тестовая обвязка на приватных API (~30 файлов): править по
+факту падений, не превентивно.
+
+### P2 — UX-доработки чата (решения владельца, 2026-12-12)
+
+Основа — сверка UX-ресерча `.project_docs/ux_ui_sisyphys.md` (снимок
+`fecbfc8`, reflex 0.10.1) против HEAD `7db5020` (reflex 0.11.0) с
+независимым ревью ui-reviewer: 9 находок подтверждены, 3 частично закрыты
+после снимка, 2 оспорены решениями кода. Исполнение — блоками J1–J9, каждый
+с regression-тестом (падает до фикса) и отдельным коммитом; приёмка кода —
+code-reviewer (Beam `#max`), итоговый визуал — ui-reviewer (hy4-flash).
+Очередь: **J1 закрыт (`ae1ca31`); U1 (апгрейд 0.12) — до J2–J9; J2+ —
+после U1 и коммита текущего чужого WIP.** Полные гейты — на чистом дереве.
+
+**Финал (2026-12-15): вся очередь J1–J9 закрыта.** Коммиты: J1
+`ae1ca31`, U1 `43556d2`+`89d4f52`+`8f6f236`+`1a25d65`+`354914b`
+(+ skills `2cc5c78`), mypy-baseline `9797987`, U1b `9770384`,
+e2e-флейк `96d00de`, статус `3ccc1c4`; J2 `7bdde7a`, J2b `a5fd9e8`,
+J3a `3c26c2f`, J3b `3dc0c17`, J4 `23a2e16`, J5 `ea79d2a` (+ visual
+`36b07b9`), J6 `808a745`, J7 `42ebd1c`, J8 `f2a0286`, J9 `fcf354d`.
+Каждый блок: worker (deepseek) → валидация оркестратора → Beam `#max`
+(accept) → hook-коммит. Остатки: stand — предусловие владельца
+(MISTRAL_API_KEY); `_capture_ui.py` — ручной helper отстаёт от
+details-механики.
+
+Решения владельца по оспоренным пунктам: welcome `align='end'` и скрепка
+`SOON` — оставить; слияние шапок — отложено; план `todos` — вкладка
+инспектора; чип «Контекст» — поповер в чате; квитанция HITL — журнальная
+(`approval.resolved`) + локализация текстов.
+
+- **J1 (закрыт: ревью `accept`). Делегации `task_<name>`:** регистрация в проекции
+  только при `name == 'task'` (`projection.py:48,301,414`) — в дефолтном
+  `subagent_mode='tools'` события `delegation.*` не эмитятся и
+  `subagent_card` мёртв. Фикс: префикс `task_`, имя субагента из суффикса;
+  native-режим без изменений; ограничение для кастомных `tool_name`
+  задокументировать.
+- **J2. Честный тон и подписи:** ошибки HITL/resume наследуют прошлый тон
+  (`hitl.py:82-141` без `notice_kind`; `follow.py:197-220`);
+  `notice(..., live='polite')` (`components.py:1242,1438`) даёт
+  `role='status'` ошибкам вопреки контракту `notices.py:63-67`; `title` для
+  обрезанных `model_notice`/`detail`/заголовка разговора; нейтральная
+  пилюля «Параметры» с живой подписью «модель · рассуждения»; видимое
+  состояние `deciding`.
+- **J3 (закрыт частично: J3a, ревью `accept`). Читаемость карточки субагента
+  и тактильность:** срез `[-_MAX_CARD_TEXT:]` отрубал начало отчёта —
+  теперь голова сохраняется с локализованным маркером усечения; `h1–h6`
+  нормализованы в `design/markdown.py`; CSS-отклик `[data-copied]` и
+  тултип «Скопировано» работают (лейбл — data-атрибут из Python, паттерн
+  `mic.js`). **Остаток J3b (владелец — чужой `components.py`):** рендер
+  карточки субагента через `rx.markdown` вместо `pre-wrap`; кнопка «Вниз»
+  при откреплении скролла (монтирование и лейблы в чужом файле);
+  полировка таймера повторного копирования (pre-existing).
+- **J4. Постоянный след шагов по ходам:** `start_turn` сбрасывает
+  активность (`projection/chat.py:372`), reload строит ленту только из
+  сообщений (`state.py:503-507`), «История» теряет `DELEGATION_*` и
+  `DELEGATION_INTERRUPT` (`run_activity_view`, фильтр `TOOL_*`) —
+  включает пункт «След завершённого запуска в чате» выше; раскрытие групп
+  шагов независимо.
+- **J5. Продуктовые агенты в чате:** выбор агента на welcome и привязка
+  стартеров строятся из платформенных `DEFAULT_PRODUCT_SPECS` (`assistant`;
+  `support_assistant` — по флагу) вместо мёртвых `ui_starter_*`; серверный
+  `modes['agent']` готов — сегментированный выбор на welcome + привязка
+  стартеров; вторая строка-пояснение в карточках-стартерах (`hint`).
+- **J6. Одна поверхность решения HITL + журнальная квитанция:** убрать дубли
+  (`_answer_artifact` берёт только `approvals[0]`), эмитить `approval.resolved`
+  (reserved → implemented) как источник постоянной квитанции в ленте,
+  локализовать `status_message` (сейчас только русский в
+  `resolve_approval.py`), единая поверхность решения без второго превью.
+- **J7. Стриминг рассуждений корневого агента:** расширение каталога
+  `reasoning.delta` (вперёд, с `docs/reference/events.md`), извлечение
+  `content_blocks`/`reasoning_content` в `stream_helpers.py`, `think` не
+  глотать (`projection.py:45`), сворачиваемый блок в UI; `_turn_modes` не
+  терять `reasoning` при пустой модели (`conversation.py:663-665`).
+- **J8. «Контекст» — поповер в чате:** прикрепление подтверждённых объектов
+  контекста (`context_ref`) к ходу без ухода с `/chat` (сейчас — ссылка
+  в настройки; решение владельца: заменить на поповер подтверждённых объектов
+  с перечитыванием при открытии и чипом-подсказкой черновика).
+- **J9. План `todos` — вкладка инспектора:** убрать блок с потолка ленты
+  (`components.py:1157-1171`), вкладка «План» рядом с
+  «Контекст/Действия/Параметры», семантические статусы вместо
+  одноцветных бейджей.
+
+Не начинать без отдельного решения владельца: HITL-редактирование аргументов
+и `reject+message` (смена инварианта подтверждения), native-режим субагентов
+(оценка после J1), сворачиваемый инспектор-drawer, perf-фаза (`@rx.memo`/
+client-state/неконтролируемый композер — сначала сверка API reflex 0.12.0 с
+`llms.txt`), LISTEN/NOTIFY.
+
+### Screening v1 (decision-model): решения и техдолг (реализация 2026-12-14, снимок cb6f173)
+
+Jev-подобный вероятностный слой называется `screening`: имя `decision` занято
+HITL (`app.decisions`, `application/approvals/dto.py::Decision`). План фаз 0–2
+сведён 2026-12-14 (worker DeepSeek + независимое ревью Beam Contributor `#max`);
+шаги 1–5 реализованы тем же днём (коммиты `4ffc4b5`, `7557846`, `d853732`,
+`80979ee`, `cb6f173`), ревью `#max` — accept без подтверждённых дефектов,
+полный `make.exe check` зелёный (coverage 79.55%). Канон архитектуры —
+`docs/arch/screening.md`. Открытые пункты:
+
+- **Владение `registry.py` + `assembly.py` — динамическое** (решение
+  владельца 2026-12-14): постоянного владельца нет; перед правкой файл
+  перечитывается, при активной чужой правке — уступить и вернуться позже,
+  свои hunks коммитить точечно (§7 корневого AGENTS.md).
+- **Распил/упрощение исполнено 2026-12-14** (вердикт владельца: A+B+C):
+  `assembly.py` 991 → 629 строк — блоки auth/agent_stack/engagement/
+  screening/research вынесены в `factories/` (коммиты `2a45b10`, `6049135`,
+  `726e05d`, `3f3fd64`, `5a97ce5`; ревью Beam `#max` — accept без
+  дефектов; полный `make.exe check` зелёный, coverage 79.65%). `registry.py`
+  сознательно не дробится (решение — `src_agent_core_registry.md`);
+  канон «фича = фабрика + поле контейнера + одна строка вызова» —
+  `src_bootstrap.md`.
+- **Shadow PoC (шаг 6 плана) отложен** до появления внешнего typesafe
+  endpoint (решение владельца 2026-12-14). Замер `would_block`/латентности
+  без стенда не проводится; `content_mode='text'` дополнительно требует
+  sentinel-тестов и отдельного одобрения. Остаточные ограничения v1 из
+  ревью: нет in-flight дедупа двух конкурентных одинаковых вызовов (только
+  стоимость, решение идемпотентно); LRU бюджета/дедупа деградирует свыше
+  ~512 параллельных runs.
+- **Обновление агентного стэка завершено** (2026-12-14, `a1f2bd9`):
+  deepagents 0.7.49, langchain 1.6.0/core 1.9.4, langgraph 1.3.3,
+  checkpoint-postgres 3.3.0; OSV — 0 блокирующих; ревью `#max` accept,
+  P3-находка (граница `truncated` в grep) закрыта `3343797`. Позиция
+  screening-middleware подтверждена по 0.7.49: `_apply_custom_middleware`
+  graph.py:223-263, вызов :1039, HITL в хвосте :1029.
+
 ### Отложено по решению (feature requests)
 
 Не задача, а зафиксированная идея: возвращаться к ней только вместе с выбором
@@ -532,13 +786,14 @@ deletion ledger во внешний immutable-контур (multi-node), HA UI
 Проверено по коду на момент закрытия; сюда перенесено только то, что осталось
 открытым и не является дефектом.
 
-- **Вложение файла в ход чата.** Кнопки скрепки и микрофона уже стоят в
-  композере и выключены tri-state флагами `FeatureConfig`
-  (`composer_file_attachment`, `composer_voice_input`). Голос включается без
-  backend (Web Speech API). Скрепке нужен продуктовый контракт «файл как
-  контекст хода»: `app.*` не содержит вложений, а загрузка документа —
-  отдельный сценарий с подтверждением. Поэтому `on` одним флагом включать
-  нельзя.
+- **Вложение файла в ход чата.** Кнопки скрепки и микрофона стоят в
+  композере и управляются tri-state флагами `FeatureConfig` (`composer_attach`,
+  `composer_mic`): `composer_mic=on` — голос уже работает локально
+  (`faster-whisper` на CPU, аудио не сохраняется, текст вставляется в поле до
+  отправки), а `composer_attach=soon` — скрепка неактивна. Скрепке нужен
+  продуктовый контракт «файл как контекст хода»: `app.*` не содержит вложений,
+  а загрузка документа меняет пользовательские данные и вложением не является.
+  Поэтому `on` включать нельзя до появления контракта (сверка 2026-12-15).
 - **Модель для целей.** `StartGoalUseCase` принимает только `goal_id`/`prompt`:
   цель всегда идёт на провайдера поставки, выбор модели из чата не
   пробрасывается. Нужно решение: передавать `model`/`provider`/`run_secrets`
@@ -575,14 +830,32 @@ deletion ledger во внешний immutable-контур (multi-node), HA UI
 
 ### Старт линии платформы
 
-Вынос движка из карьерного продукта в публичную базу зафиксирован
+Вынос движка из прикладного продукта в публичную базу зафиксирован
 [ADR-0001](../adr/0001-engine-extraction.md): границы вынесенного, имена
 (`sisyphus-platform`), что осталось за пределами базы и правила дальнейшей
-анонимизации. Карьерные домены (CV, вакансии, резюме-варианты, опыт,
-требования) удалены из домена, application, persistence и UI; база
-поставляет абстрактный agentic workspace — durable runs, HITL, память, цели,
-conversation sharing, пользовательские MCP, веб-поиск, голосовой ввод,
-поддержку и наблюдаемость Phoenix.
+анонимизации. Прикладные домены исходного продукта удалены из домена,
+application, persistence и UI; база поставляет абстрактный agentic workspace —
+durable runs, HITL, память, цели, conversation sharing, пользовательские MCP,
+веб-поиск, голосовой ввод, поддержку и наблюдаемость Phoenix.
+
+### Синк 2026-12-17 (снапшот `sisyphus@e8f381b`)
+
+Перенос движковых изменений источника в платформу (96 коммитов после
+`7db5020`; статус — завершён 2026-12-18: локальные гейты `make check`,
+integration на PostgreSQL и UI-приёмка зелёные; детали — `CHANGELOG.md`).
+Перенесено: движок (API `/api/v1` с Bearer/CLI-токенами, фоновые
+исследования, screening, обновления HITL/квитанции `approval.resolved`,
+reasoning-стриминг, tool search и раскрытие скиллов, graceful degradation,
+миграции `250/260/270`, i18n-ключи, coverage floors), бампы фреймворков
+(Reflex 0.12.0 и агентный стек) и обновлённая документация (`docs/arch`,
+`docs/reference`, `docs/user`, реестр `docs/README.md`). Исключено:
+прикладные домены, спеки, скиллы, UI-секции и документация исходного
+продукта, не входящие в платформу; провенанс — только ADR-0001 и
+genesis-раздел `CHANGELOG.md`. Сохранены платформенные переименования
+(`context_ref`, `allow_data_egress`, `product_tools`, `storage_backend`,
+`task.*`/`communication.*`, агенты `assistant`/`support_assistant` и
+системный `research_assistant`) и 6 видимых секций навигации с добавленной
+секцией `research`.
 
 ### Промпты и разделения агентов (сверка 2026-11-24, HEAD 981a661)
 

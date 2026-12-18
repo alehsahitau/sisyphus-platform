@@ -59,7 +59,7 @@ P1-находок нет. P2 — структурные и эксплуатац�
 | P2 | `workspace/state.py:22`, `chat/state.py:381,1253-1258` | `WorkspaceState` импортирует `ChatState`; чат отвечает ленивым импортом и вызывает приватный `_enabled_mcp_secrets_for_run`; `_principal()` продублирован | Скрытая двусторонняя связь; правило principal/MCP-секретов в двух копиях | Вынести principal и run-secrets в application query/service |
 | P2 | `projection/chat.py:228-246`, `chat/state.py:1379-1417` | `ChatView` (18 полей) копируется в `_view()`, затем в `_sync()` на каждом опросе | Двойной O(N) копий 8 раз/с при активном запуске | Один backend-источник; либо генерация `_view/_sync` из `dataclasses.fields` + contract-тест |
 | P2 | `chat/state.py:59-63`, `follow.py:33-35`, `projection/chat.py:70-78`, `projection/workspace.py:54-78`, `application/runs/queue.py:48` | Одно состояние запуска описано пятью наборами terminal/busy/queueable/stop и двумя картами статус→ключ/тон | Новый статус правится в 5 местах | Методы `RunStatus` + одна карта в projection |
-| P3 | `workspace/sections/{docs,mcp,memory,settings,profile,approvals,lifecycle,resumes}.py` | 8 копий `_locale`, 5 копий `_notify` | Размножение тривиальных правил | `workspace/sections/common.py` |
+| P3 | `workspace/sections/{docs,mcp,memory,settings,approvals,lifecycle,research,tokens}.py` | 8 копий `_locale`, 5 копий `_notify` | Размножение тривиальных правил | `workspace/sections/common.py` |
 | P3 | `chat/components.py:31`, `workspace/components/shell.py:49` | `_desktop_only()` не вызывается; `_sidebar_display()` дублирует breakpoints | Мёртвый код | Удалить/один helper в `design/layout.py` |
 | P3 | `tests/contract/test_clean_architecture_contracts.py:53-61` | Allowlist суффиксов `_service/_query/_use_case` проверяет имя, а не тип; UI ходит в `auth_service` | Будущий адаптер с удачным именем пройдёт гейт | Явный список или проверка application-порта |
 
@@ -165,9 +165,10 @@ P1-находок нет. P2 — структурные и эксплуатац�
 - Contract-test `test_module_size.py`: новый модуль вне allowlist не может
   превысить 1000 строк; текущие god-файлы зафиксированы как долг.
 - `WorkspaceState`: substates `DocsState`, `GoalsState`, `NotificationsState`,
-  `MemoryState`, `McpState`, `LlmSettingsState`, `ProfileState`, `RunsState` и
-  `ResumeState` вынесены в отдельные модули; общие principal/locale-helper'ы —
-  в `workspace/support.py`; компоненты разделов переведены на новые states.
+  `MemoryState`, `McpState`, `LlmSettingsState`, `RunsState`,
+  `ResearchTasksState` и `CliTokensState` вынесены в отдельные модули; общие
+  principal/locale-helper'ы — в `workspace/support.py`; компоненты разделов
+  переведены на новые states.
 
 Осталось: остальные substates `WorkspaceState`, split `assembly`,
 предсборка UI-фронтенда.

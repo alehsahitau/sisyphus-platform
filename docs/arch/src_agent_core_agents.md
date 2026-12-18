@@ -13,7 +13,10 @@ src/agent_core/agents/
 │   ├── attempts.py            # ToolAttemptMiddleware: номер попытки внутри retry
 │   ├── model_retry.py         # ModelRetryMiddleware
 │   ├── model_fallback.py      # ModelFallbackMiddleware (+ validate_fallback_privacy)
-│   ├── summarization.py       # SummarizationMiddleware
+│   ├── summarization.py       # SummarizationMiddleware (deepagents, backend offload)
+│   ├── context_editing.py     # ContextEditingMiddleware (очистка старых ToolMessage)
+│   ├── critical_rubric.py     # CriticalRubricMiddleware: рубрика после критической мутации
+│   ├── tool_screening.py      # ToolScreeningMiddleware: pre-filter вызовов до HITL
 │   ├── human_in_the_loop.py   # HumanInTheLoopMiddleware
 │   ├── model_call_limit.py    # ModelCallLimitMiddleware
 │   ├── budget_finalize.py     # предупреждение + synthesis без tools до лимита
@@ -54,26 +57,105 @@ src/agent_core/agents/
    [src_application_runs](./src_application_runs.md);
 2. `TodoListMiddleware` — модифицирует system prompt и добавляет `write_todos`;
 3. `SummarizationMiddleware` — при `capabilities.summarization=True` заменяет
-   встроенный суммаризатор по `.name`;
-4. `ThinkMiddleware` — при явном `capabilities.think` заменяет профильный,
+   встроенный суммаризатор по `.name` и выгружает историю в общий backend;
+4. `ContextEditingMiddleware` — при `capabilities.context_editing=True` и
+   известном `model.profile['max_input_tokens']` очищает старые результаты
+   инструментов до суммаризации; результаты инструментов из `interrupt_on`
+   исключены;
+5. `ThinkMiddleware` — при явном `capabilities.think` заменяет профильный,
    сохраняя бюджеты текущей секции `config/harness.toml` (флаг меняет только
    включение, а не лимиты вызовов и символов);
-5. кастомный `SubAgentMiddleware` из `deps.custom_subagent_middleware`;
-6. `ModelCallLimitMiddleware` + `BudgetFinalizeMiddleware` +
+6. кастомный `SubAgentMiddleware` из `deps.custom_subagent_middleware`;
+7. `ModelCallLimitMiddleware` + `BudgetFinalizeMiddleware` +
    `ToolCallLimitMiddleware` + `LoopGuardMiddleware` — жёсткие лимиты,
    мягкий synthesis до лимита и защита от циклов;
-7. `ModelFallbackMiddleware` (внешний) + `ModelRetryMiddleware` (внутренний);
-8. `ToolErrorMiddleware` (внешний) + `ToolRetryMiddleware` (внутренний), сразу
+8. `ModelFallbackMiddleware` (внешний) + `ModelRetryMiddleware` (внутренний);
+9. `ToolErrorMiddleware` (внешний) + `ToolRetryMiddleware` (внутренний), сразу
    за ним `ToolAttemptMiddleware` — снаружи видна только последняя попытка;
-9. `HumanInTheLoopMiddleware` — кастомный из `deps` или для инспекции;
-10. `AgentToolPolicyMiddleware` — фильтрация ФС и `execute` по агенту;
-11. `capabilities.extra_middleware`.
+10. `ToolScreeningMiddleware` — при `deps.screening`, до HITL;
+11. `HumanInTheLoopMiddleware` — кастомный из `deps` или для инспекции;
+12. `AgentToolPolicyMiddleware` — фильтрация ФС и `execute` по агенту;
+13. `capabilities.extra_middleware`.
 
 `create_deep_agent` сам включает `FilesystemMiddleware`, `SubAgentMiddleware`,
 `SkillsMiddleware` (при непустом `capabilities.skills`; контент —
 [src_agent_core_skills](src_agent_core_skills.md)), `MemoryMiddleware`,
 `PatchToolCallsMiddleware` и `HumanInTheLoopMiddleware`; сборщики не
 воспроизводят этот стек вручную, а заменяют нужные элементы по `.name`.
+
+### Критическая рубрика применённых критических мутаций
+
+- `CriticalRubricPolicy` (`AgentCapabilities.critical_rubric`) — неизменяемая
+  политика спеки с текстом рубрики, списком триггерных инструментов и
+  `max_iterations` (по умолчанию 2). Политика задаётся спекой агента; в
+  платформенных спеках (`assistant`, `support_assistant`, `research_assistant`)
+  она не включена. Клиент, `RunRequest` и состояние графа текст рубрики не
+  задают.
+- Глобальный выключатель — `AgentRuntimeConfig.critical_rubric_enabled`
+  (дефолт `False`), env-ключ `AGENT_CRITICAL_RUBRIC_ENABLED`; в
+  `config/agents.toml` поле не дублируется, пока равно дефолту. Политика на
+  спеке делает агента кандидатом, флаг включает middleware.
+- `factory.py` добавляет `CriticalRubricMiddleware` после сборки стека
+  middleware и резолва `chat_model`; per-user графы проходят через ту же
+  фабрику, поэтому получают middleware, а субагенты и агенты без политики —
+  нет. `AgentHandle.middleware` показывает
+  `CriticalRubricMiddleware`; при выключенном флаге его нет.
+- `CriticalRubricMiddleware` наследует
+  `deepagents.middleware.rubric.RubricMiddleware` и оценивает ход только в
+  `after_agent`/`aafter_agent`, когда в текущем ходе (сообщения после последнего
+  настоящего `HumanMessage`, не синтетического `rubric_grader`) есть
+  критический вызов из `AIMessage` и его `ToolMessage` с envelope:
+  `status=ok`, `error_code=None`, `data.applied is not False`,
+  `data.status` не `no_change`/`error`. Отклонённые, ожидающие, ошибочные,
+  read-only, прошлые ходы, Q&A и сообщения грейдера не запускают оценку.
+- Перед вызовом базового `after_agent` middleware подставляет фиксированную
+  рубрику в копию состояния, вызывает `_reset_for_new_rubric` (новый проход
+  после терминального исхода) и объединяет служебные поля с результатом.
+  `GraphBubbleUp`/HITL-прерывание пробрасывается без оценки до resume.
+  Грейдер использует модель агента (та же privacy-граница).
+- `max_iterations=2`: первичная оценка, не более одной ревизии и финальная
+  оценка. Терминальный `max_iterations_reached` даёт
+  `degraded(rubric_max_iterations)`, `grader_error` и `failed` —
+  `degraded(rubric_grader_error)`; промежуточный `needs_revision` деградацию не
+  ставит. `unverified` отдельной причины не образует: финальный проход с
+  исчерпанием лимита остаётся `rubric_max_iterations`, промежуточный продолжает
+  ревизию. Исключение грейдера или неподдерживаемый structured output сохраняют
+  финальный ответ; критерии, объяснения и транскрипт в логи и события не
+  попадают.
+- Шаг графа расширяется на `critical_rubric_turns = max_iterations` модели
+  (`step_budget(..., critical_rubric_turns=...)`), чтобы цикл ревизии не упирался
+  в `GraphRecursionError`; `model_call_limit` при этом не повышается.
+
+### Бюджет контекста
+
+- Backend агента выбирается один раз в `build_agent_at_depth`:
+  `spec.backend or StateBackend()`. Тот же объект получают
+  `build_main_middlewares(..., backend=..., model=...)` и
+  `DeepAgentGraphParams.backend`; суммаризатор не создаёт второй `StateBackend`.
+  Прямой вызов builder с `summarization=True` без `backend`/`deps.backend`
+  отклоняется `ValueError`. `_build_optional_kwargs` передаёт `backend=` в
+  `create_deep_agent` из `params.backend`.
+- Суммаризатор — `deepagents.middleware.summarization.SummarizationMiddleware`
+  (`.name == 'SummarizationMiddleware'`), выгружающий вытесненную историю в
+  тот же backend. Если у модели есть `profile['max_input_tokens']`, порог и
+  удержание задаются долями `capabilities.summarization_trigger_fraction`
+  (0.75) и `summarization_keep_fraction` (0.15), а укорачивание аргументов
+  берёт `max_length`/`truncation_text` из `compute_summarization_defaults`,
+  выравнивая свой trigger/keep с этими же долями, чтобы успеть до сжатия, и
+  отключается `summarization_truncate_args=False`. Без профиля остаются
+  сообщения `summarization_trigger`/`summarization_keep`.
+- `build_ollama` выставляет `ChatOllama.profile = {'max_input_tokens': num_ctx}`
+  до кэширования, поэтому локальная модель тоже получает token-aware окно.
+- `create_context_editing_middleware` строит `ContextEditingMiddleware` с
+  `ClearToolUsesEdit`: `trigger = max(1, int(max_input_tokens *
+  context_editing_trigger_fraction))`, `keep = context_editing_keep`,
+  `exclude_tools = tuple(interrupt_on)`, чтобы результаты approve/reject-тулов
+  не очищались. Слой не добавляется без профиля модели или при
+  `context_editing=False`.
+- Поля объявлены в `AgentCapabilities` и `CapabilityDefaults` и переносятся
+  `resolve_with_runtime`; валидация требует
+  `summarization_keep_fraction < summarization_trigger_fraction` и `keep >= 1`.
+  Значения по умолчанию не дублируются в `config/agents.toml`.
 
 ### Мелкие инварианты
 
@@ -107,8 +189,10 @@ metadata не читает — он приходит только через `tr
   `before_model`/`after_model` узел middleware, каждый `before_agent`/
   `after_agent` и каждый tool call тратят шаг. Поэтому бюджет вычисляется по
   собранному графу (`step_budget`):
-  `entry + steps_per_turn * (model_call_limit + 1) + tool_call_limit + 1`, где
-  `steps_per_turn = 1 + before_model + after_model`. Действует
+  `entry + steps_per_turn * (model_call_limit + 1 + critical_rubric_turns) +
+  tool_call_limit + 1`, где `steps_per_turn = 1 + before_model + after_model`; у
+  агента с включённой критической рубрикой `critical_rubric_turns` равно
+  `max_iterations` политики, у остальных — 0. Действует
   `max(config_floor, required)`; повышение пишется в лог с составом графа.
   `config/agents.toml` задаёт только пол (`recursion_limit`,
   `subagent_recursion_limit`), а не магическую константу; env-дубля в
@@ -167,7 +251,7 @@ metadata не читает — он приходит только через `tr
   `KeyError`, `PermissionError`, `FileNotFoundError`, `NotImplementedError`):
   они уходят в `ToolErrorMiddleware`. Транзиентные (сеть, таймауты, прочие
   runtime-сбои) ретраятся.
-- `middlewares/_retry_compat.py` повторяет retry-утилиты LangChain 1.4
+- `middlewares/_retry_compat.py` повторяет retry-утилиты LangChain 1.7
   (`calculate_delay`, `default_retry_on`, `should_retry_exception`), чтобы не
   импортировать приватный `langchain.agents.middleware._retry`.
 
@@ -227,13 +311,15 @@ metadata не читает — он приходит только через `tr
 Спеки декларативны, инструменты подключает composition root
 (`src/bootstrap/tools/tool_catalog.py` + `tool_bundles.py`): разметка
 критичности живёт в `TOOL_CRITICALITY`, side-effect-множество собирается из
-неё, а `interrupt_on` специ получает все side-effect инструменты.
+неё; HITL-инструменты объявляются в `interrupt_on` спеки, а кандидаты памяти
+(`propose_memory`/`propose_procedure`) остаются side-effect без interrupt
+(подтверждение кандидата — отдельным действием UI/памяти).
 
 | Инструмент | Effect | Критичность | Где истина |
 |---|---|---|---|
-| `propose_memory` | write (HITL) | `side-effect` | `MemoryService` + подтверждение |
-| `propose_procedure` | write (HITL) | `side-effect` | procedural-память + подтверждение |
-| `propose_support_issue` | write (HITL) | `side-effect` | черновик обращения + подтверждение |
+| `propose_memory` | write (кандидат, подтверждение вне графа) | `side-effect` | `MemoryService` + подтверждение |
+| `propose_procedure` | write (кандидат, подтверждение вне графа) | `side-effect` | procedural-память + подтверждение |
+| `propose_support_issue` | write (HITL при publisher) | `side-effect` | черновик обращения + подтверждение |
 
 Внутри `ToolRetryMiddleware` стоит `ToolAttemptMiddleware`: он видит каждую
 попытку, которую библиотека иначе скрывает, и передаёт номер через
@@ -253,16 +339,24 @@ side-effect — `side-effect`. Наборы задаются `tool_bundles.py` �
 Разметка критичности (`required | optional | side-effect`) обязательна для
 каждого нового инструмента и живёт в `TOOL_CRITICALITY`
 (`src/bootstrap/tools/tool_catalog.py`); server-side аргументы предложения
-формируются на сервере. Side-effect инструменты объявлены в `interrupt_on`:
-LangGraph прерывается до записи, executor создаёт durable
-`Proposal`, UI принимает решение, `ResumeRunUseCase` возобновляет граф.
-Инструмент сам данные не мутирует. Подробности —
-[durable HITL](./src_application_hitl.md).
+формируются на сервере. HITL-инструменты (`propose_support_issue` при
+включённом GitHub-publisher, write/destructive MCP) объявлены в `interrupt_on`:
+LangGraph прерывается до записи, executor создаёт durable `Proposal`, UI
+принимает решение, `ResumeRunUseCase` возобновляет граф. Кандидаты памяти
+(`propose_memory`/`propose_procedure`) входят в `HITL_EXEMPT_SIDE_EFFECTS` и
+подтверждаются отдельным действием. Инструмент сам данные не мутирует.
+Подробности — [durable HITL](./src_application_hitl.md).
 
 ## Тесты
 
 - `tests/unit/agent_core/` — сборка, порядок middleware,
   fallback, наследование deps/инструментов, бюджеты;
+- `tests/unit/agent_core/test_context_budget.py` — общий backend графа и
+  суммаризатора, token-aware суммаризация, context editing и сохранение
+  HITL-результатов;
+- `tests/unit/agent_core/test_critical_rubric.py` — матрица триггеров,
+  фиксированная рубрика, ревизия при `max_iterations=2`, деградация грейдера,
+  HITL/resume, флаг, шаг бюджета и отсутствие PII в логах;
 - `tests/unit/agent_core/` — retry-классы, capabilities, декларативные
   саб-агенты;
 - `tests/unit/test_registry_and_ui_orchestration.py` — продуктовые спеки;

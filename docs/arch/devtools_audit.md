@@ -28,7 +28,7 @@
 | `osv.py` | OSV по lock-файлам приложения и `devtools/agent` (Python и npm) | сеть |
 | `perf.py` | медиана/IQR критических путей без LLM; только локальная БД | PostgreSQL для `pg-*` |
 | `perf_db_trace.py` | диагностика транзакций/fsync worker-пути | PostgreSQL |
-| `mutation.py` | scoped cosmic-ray во временной копии; таймаут на baseline/init/exec | — |
+| `mutation.py` | scoped cosmic-ray во временной копии; таймаут на baseline/init/exec; порог runtime-only score | — |
 
 `pip-audit` и `uv export` вызываются из `cli.py` как подпроцессы: экспорт и
 аудит идут против lock-файлов соответствующих проектов (корень и
@@ -54,6 +54,30 @@
 `audit-clean`. Прежние имена `perf`, `mutation`, `sbom`, `audit-all` оставлены
 алиасами; `sbom` — алиас `audit-sbom`, артефакт пишется только в
 `logs/devtools/audit`, корневой `sbom.json` больше не создаётся.
+
+Мутационный baseline запускается `make audit-mutation` или
+`uv run python -m devtools.audit mutation`. По умолчанию мутируется
+`src/application/runs/policy.py` с фиксированным набором тестов; `--module`,
+`--tests` и `--timeout` меняют scope и таймаут. Порог задаётся
+`--min-score` (алиас `--fail-under`) или переменной
+`SISYPHUS_MUTATION_MIN_SCORE`, в процентах `0..100`: сравнивается
+runtime-only score (синтаксический шум BitOr исключается), при значении ниже
+порога процесс возвращает exit 1; без порога score только печатается. Порог
+вне диапазона или не число — ошибка конфигурации CLI.
+
+## Coverage floors
+
+`scripts/quality/coverage_floors.py` проверяет нижние границы покрытия 75% по
+`coverage.json` для критических пакетов `src/application/runs`,
+`src/application/approvals`, `src/domain`, `src/infrastructure/http`,
+`src/infrastructure/masking`, `src/ui_reflex/projection`. Запуск —
+`uv run python scripts/quality/coverage_floors.py coverage.json` после прогона
+coverage с `--cov-report=json`. Скрипт встроен в `make coverage` (входит в
+`make check`) и `make coverage-db`: обе цели генерируют `coverage.json` и
+вызывают проверку сразу после pytest; CI-шаг `coverage` запускает скрипт
+отдельным шагом, а job `coverage-db` получает его через `make coverage-db`.
+Exit 0 — все пороги выполнены, exit 1 — нарушение или пакет отсутствует в
+отчёте, exit 2 — файл не читается, некорректный JSON или нет раздела `files`.
 
 ## CI
 

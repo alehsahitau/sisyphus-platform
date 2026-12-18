@@ -13,9 +13,7 @@ durable-worker'у, и общему контракту событий, а тян�
 
 | Символ | Роль |
 |---|---|
-| `TodoItem` | Нормализованный шаг плана: `content`, `status`, `for_id` |
-| `normalize_todos(raw)` | Приводит `state['todos']` (dict/`TodoItem`/pydantic-модель) к кортежу `TodoItem`, отбрасывает пустые |
-| `extract_todos_from_state(state)` | Достаёт `todos` из снимка `values` либо из `updates`-словаря узлов |
+| `extract_todos_from_state(state)` | Достаёт `todos` как список словарей из снимка `values` либо из `updates`-словаря узлов; отбрасывает элементы не-словари |
 | `extract_latest_ai_text(state)` | Берёт последний текстовый `AIMessage` из **`values`-снимка** (для `updates` текста нет) |
 
 ## Инварианты
@@ -32,11 +30,11 @@ durable-worker'у, и общему контракту событий, а тян�
 ## Потребители
 
 - `src/infrastructure/agent_runtime/projection.py` → события `todos.updated`, `message.final`;
-- `src/ui_reflex/projection/chat.py` → панель плана (`todos`);
+- `src.ui_reflex.projection.chat` → панель плана (`todos`);
 - тесты: `tests/unit/agent_core/test_state_projection.py`.
 
 ## Тесты
 
 `tests/unit/agent_core/test_state_projection.py` покрывает
-`normalize_todos`, `extract_todos_from_state`, `extract_latest_ai_text` и frozen
-`TodoItem`; сквозной `todos.updated` проверяется в executor/UI-тестах.
+`extract_todos_from_state` и `extract_latest_ai_text`; сквозной
+`todos.updated` проверяется в executor/UI-тестах.

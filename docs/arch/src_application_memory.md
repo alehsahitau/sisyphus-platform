@@ -1,8 +1,12 @@
 # src/application/memory + app.memories — Memory v1
 
-> Реализовано 2026-10-31. Слои: `src/domain/memory.py` (модель и SlotRegistry),
-> `src/application/memory/{dto,ports,jobs_ports,service,extraction,jobs}.py`,
-> `src/infrastructure/persistence/memory/{postgres,jobs_postgres}.py`,
+> Реализовано 2026-10-31; слой LLM-извлечения вынесен в infrastructure (сверка
+> 2026-12-15). Слои: `src/domain/memory.py` (модель и `DEFAULT_SLOT_REGISTRY`),
+> `src/application/memory/{dto,ports,jobs_ports,service,extraction,jobs}.py`
+> (`extraction.py`: `MemoryExtractorPort`, `ExtractedMemory`,
+> `DeterministicMemoryExtractor`),
+> `src/infrastructure/llm/memory_extraction.py` (`LLMMemoryExtractor` и
+> Pydantic-схемы ответа), `src/infrastructure/persistence/memory/{postgres,jobs_postgres}.py`,
 > UI — секция «Память» в `src/ui_reflex`.
 
 ## Принцип
@@ -39,10 +43,15 @@ content).
 
 ## SlotRegistry
 
-Стартовые слоты: `communication.language`, `communication.detail_level`
-(не pinnable). `update_mode`: `replace` (скаляр), `set_add_remove` (множество), `append`.
+Стартовые слоты объявлены один раз в `DEFAULT_SLOT_REGISTRY`
+(`src/domain/memory.py`): `communication.language`,
+`communication.detail_level`, `task.constraints`, `task.output_format`.
+`update_mode`: `replace` (скаляр), `set_add_remove` (множество), `append`.
 
 Extractor/сервис не может придумать новый слот: неизвестный ключ — ошибка.
+`LLMMemoryExtractor` берёт из того же реестра `_slots` и систему-подсказку
+(`_slot_prompt_lines`), а неизвестный `slot_key` из ответа модели отбрасывает;
+второй копии списка слотов в infrastructure нет.
 
 ## Use cases
 
@@ -60,13 +69,22 @@ Extractor/сервис не может придумать новый слот: �
 - `delete`: мягкое удаление, `content='[deleted]'`, `value=NULL`,
   `is_pinned=false`, `deleted_at=now`; projections пересобираются при следующем
   model call.
-- `forget_all`: все записи revoked + epoch++.
+- `forget_all`: все записи revoked + epoch++; suppression-маркеры всех
+  сегментов пишутся одним пакетным вызовом `suppress_many` (пары
+  `(source_segment_id, slot_key)` дедуплицируются).
 - `list_memories`: выборка ограничена (по умолчанию 200, максимум 500) и
   обрезается в хранилище; UI не читает всю память пользователя.
 - `build_context`: pinned JSON (schema_version, memory_revision, confirmed,
   unresolved_conflicts, degradation_status), лимиты 1200 токенов / 4000 chars /
-  16 items; порядок вытеснения: task constraints → target roles →
+  16 items; порядок вытеснения: task constraints → plan →
   communication → прочее; task-scope перекрывает global для того же слота.
+  Выборка ограничена в хранилище: `list_context_records` возвращает только
+  confirmed active semantic (pinned) и procedural в применимом scope, с лимитом
+  `max(16, max_context_items * 4)`, поэтому прикладной слой не читает всю
+  историю памяти. Аудит `memory.projection.built` пишется один раз на пару
+  `(memory_epoch, memory_revision)`: локальный кэш сервиса (до 1024 записей) и
+  проверка `record_projection_event` (`INSERT ... WHERE NOT EXISTS`) в
+  хранилище; сбой аудита даёт `WARNING` и не ломает чтение контекста.
 - `search`: current/historical, semantic current только confirmed, удалённое не
   возвращается; SQL — exact slot + FTS/ILIKE. Backend/read disabled —
   `degradation_status`, а не «ничего не найдено».
@@ -97,10 +115,14 @@ Extractor/сервис не может придумать новый слот: �
 Пауза записи останавливает и обработку: pending memory job не читает сегмент и
 не вызывает extractor, а возвращается в `pending` с `lease_until = now + 5m`
 (`MEMORY_JOB_PAUSED_RETRY`) и обрабатывается после снятия паузы — не
-`completed` и не `failed`. Новые jobs в паузе не ставятся: финал run и
-reconciliation пропускают таких пользователей, поэтому runs, завершённые в
-паузе, доставляются reconciliation после её снятия (окно 7 дней).
-Оба переключателя — per-user, меняются из раздела «Память».
+`completed` и не `failed`. Claimable-выборка task-loop (`list_claimable`)
+исключает пользователей с `write_paused` в SQL (`NOT EXISTS` по
+`app.memory_user_state`), не читая состояние каждого job отдельно; in-memory
+адаптер связывается с репозиторием памяти (`bind_memory`) и повторяет этот
+фильтр. Новые jobs в паузе не ставятся: финал run и reconciliation пропускают
+таких пользователей, поэтому runs, завершённые в паузе, доставляются
+reconciliation после её снятия (окно 7 дней). Оба переключателя — per-user,
+меняются из раздела «Память».
 
 ## События памяти
 
@@ -117,9 +139,13 @@ metadata не попадает: только id/слот/kind/счётчики.
 `src.bootstrap.entrypoints.memory_worker` со своим advisory lock. Processor читает
 **все** пользовательские ходы запуска из `app.messages` по `run_id` (у запуска
 бывает несколько ходов из очереди), склеивает их в порядке `created_at`,
-`message_id` и применяет extractor (детерминированный
-baseline или `LLMMemoryExtractor` при `llm_extractor_enabled`), проверяет
-suppression и эпоху. Вызов extractor'а обёрнут в `trace_context`: спаны
+`message_id` и применяет extractor (детерминированный baseline
+`DeterministicMemoryExtractor` или `LLMMemoryExtractor` при
+`llm_extractor_enabled`), проверяет suppression и эпоху. Порт, `ExtractedMemory`
+и baseline живут в `src/application/memory/extraction.py`; LLM-адаптер,
+Pydantic-модели ответа и prompt — в `src/infrastructure/llm/memory_extraction.py`.
+При ошибке/пустом ответе модели адаптер возвращает результат
+`DeterministicMemoryExtractor`. Вызов extractor'а обёрнут в `trace_context`: спаны
 LLM-извлечения несут `user.id` и `run_id`/`job_id` в metadata (тег
 `memory_extractor`), поэтому их можно сопоставить с запуском. Фабрику контекста
 передаёт composition root: прикладной слой не импортирует `agent_core`, а без
@@ -147,9 +173,11 @@ runs, у которых запись потерялась между финал�
 извлечение памяти навсегда.
 
 `app.memory_suppressions` хранит `(user_id, source_segment_id, slot_key)` после
-delete/forget; старый job не может восстановить удалённое. Маркеры чистятся
-cron-функцией `maintenance.purge_expired_memories`, она же удаляет старые
-superseded/deleted записи и завершённые jobs.
+delete/forget; старый job не может восстановить удалённое. Forget All пишет
+маркеры пачкой через `suppress_many` (одним SQL `INSERT ... SELECT FROM unnest`
+с `ON CONFLICT DO UPDATE`), одиночный `suppress` остаётся для delete/revise.
+Маркеры чистятся cron-функцией `maintenance.purge_expired_memories`, она же
+удаляет старые superseded/deleted записи и завершённые jobs.
 
 ## Связь с удалением данных
 
@@ -197,8 +225,10 @@ superseded — ограниченный аудит-срок. Cleanup — cron-ф
 ## Границы v1
 
 - Нет векторной БД/graph и hybrid search — следующий срез.
-- Durable jobs реализованы; extractor: детерминированный baseline и
-  `LLMMemoryExtractor` (structured output, fallback при сбое).
+- Durable jobs реализованы; extractor: детерминированный baseline в
+  `application/memory/extraction.py` и `LLMMemoryExtractor` в
+  `infrastructure/llm/memory_extraction.py` (structured output по
+  `DEFAULT_SLOT_REGISTRY`, fallback при сбое).
 - Procedural memory реализована как подтверждаемые правила; самомодификация
   системного промпта агентом не реализуется.
 - `search_memory` не принимает identity/scope от модели.
@@ -217,5 +247,9 @@ superseded — ограниченный аудит-срок. Cleanup — cron-ф
   аннулирует старый блок при `read_paused`.
 - `tests/unit/test_memory_jobs.py` — jobs, stale epoch, suppression, LLM-extractor fallback,
   атрибуты трейсинга экстракции (`user.id`, `run_id`/`job_id`).
+- `tests/unit/test_memory_slot_sources.py` — слоты и prompt `LLMMemoryExtractor`
+  совпадают с `DEFAULT_SLOT_REGISTRY`, без ручных копий.
+- `tests/unit/bootstrap/test_memory_extractor_wiring.py` — выбор baseline или
+  LLM-адаптера в composition root по флагу.
 - `tests/unit/test_memory_eval_runtime.py` — runtime-прогон memory-кейсов фикстуры.
 - `tests/unit/test_harness_eval_cases.py` + fixture — контракт memory_* кейсов и реестр evaluator'ов.

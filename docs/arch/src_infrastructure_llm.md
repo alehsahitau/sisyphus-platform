@@ -26,7 +26,10 @@ OpenRouter, vLLM) отдаёт модели разных семейств с р�
    `provider_id:model`; идентификатор проверяется по формату, владелец — по БД.
    Для пользовательского провайдера модель обязательна.
 6. **Кэш графов учитывает выбор и не заменяет разрешение.** Ключ кэша —
-   `(agent, user, provider, model, revision, hash(key))`; пользовательский ключ
+   `(agent, user, provider, model, revision, hash(key), поколение привязки)`;
+   смена middleware-зависимостей реестра (`bind_middleware_deps`) сдвигает
+   поколение и пересобирает граф, поэтому per-user кэш не выдаёт стек,
+   собранный под старые зависимости. Пользовательский ключ
    отключает общий кэш моделей. Инвалидация каталога действует только в процессе,
    где вызван сценарий, поэтому провайдер перепроверяется по первичному ключу
    (владение, `enabled`, глобальный флаг) и перед выдачей из кэша, и перед
@@ -50,8 +53,26 @@ OpenRouter, vLLM) отдаёт модели разных семейств с р�
 | Серверный каталог | `src/application/llm/server_catalog.py` | кэш `/models` на ttl и модель по умолчанию |
 | Хранилище | `src/infrastructure/persistence/llm/llm_provider_*.py` | память/PostgreSQL, без секретов |
 | Клиенты | `src/infrastructure/llm/user_models.py`, `src/infrastructure/llm/model_catalog.py` | `ChatOpenAI`, `ChatAnthropic`, `ChatOllama`; `GET /models` |
+| Извлечение памяти | `src/infrastructure/llm/memory_extraction.py` | `LLMMemoryExtractor`: structured output, Pydantic-схемы ответа и prompt по `DEFAULT_SLOT_REGISTRY` |
 | Агенты | `src/bootstrap/agents/user_agents.py` | выбор модели и кэш графов |
 | UI | `src/ui_reflex/workspace/sections/settings.py`, `src/ui_reflex/workspace/components/settings.py` | настройки провайдеров и ключей |
+
+### Извлечение памяти
+
+Порт `MemoryExtractorPort`, `ExtractedMemory` и детерминированный baseline
+`DeterministicMemoryExtractor` живут в `src/application/memory/extraction.py`;
+LLM-адаптер `LLMMemoryExtractor`, Pydantic-модели ответа (`_LLMResult`/
+`_LLMCandidate`) и системный prompt — в `src/infrastructure/llm/memory_extraction.py`.
+Допустимые слоты и описание для prompt строятся из `DEFAULT_SLOT_REGISTRY`
+(`src/domain/memory.py`), а не из ручной копии: неизвестный `slot_key` из ответа
+модели отбрасывается, при сбое или пустом ответе возвращается результат
+deterministic fallback. Сборка адаптера по флагу `llm_extractor_enabled` живёт
+в composition root (`src/bootstrap/factories/assembly.py::_memory_extractor`),
+memory-worker проверяет доступность провайдера для `LLMMemoryExtractor` при
+старте. Тесты — `tests/unit/test_memory_jobs.py`,
+`tests/unit/test_memory_slot_sources.py`,
+`tests/unit/bootstrap/test_memory_extractor_wiring.py`,
+`tests/unit/test_memory_worker_entrypoint.py`.
 
 ## Серверный провайдер по умолчанию
 

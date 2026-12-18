@@ -2,6 +2,10 @@
 
 Исходный срез `observability_audit` (снимок `4043fbe`) удалён, история — в git.
 Статус ведётся по факту кода и regression-тестов, а не по плану.
+Снимок проверок ниже — на дату исходного среза и ревизии 2 (`e3f94d4`);
+актуальный статус исправлений волн 2026-12 — в
+[2026_12_quality_remediation](2026_12_quality_remediation.md), открытые пункты
+сверены с кодом 2026-12-15.
 
 ## 1. Таксономия и инфраструктура
 
@@ -19,10 +23,10 @@
 | P0-1 | падение задачи worker-а | исправлено | `_process_guarded`, `_consume_task`; `test_worker_guarded_task_logs_unexpected_failure` |
 | P0-2 | ложный `completed` без статуса | исправлено | `normalize_run_status` → `FAILED` + `WARNING`; `test_normalize_run_status_without_status_is_failed_not_completed` |
 | P0-3 | причины отказа `append`/`finalize` | исправлено | reason-логи в `run_store_postgres.py` (`lease_lost`, `run_missing`, duplicate) |
-| P0-4 | провал `send`/HITL в UI | исправлено | `state.py:send/decide/cancel_run` → `ERROR` + ids; `workspace_state._decide_impl` |
+| P0-4 | провал `send`/HITL в UI | исправлено | `chat/conversation.py::send/decide/cancel_run` → `ERROR` + ids; `workspace/sections/approvals.py` |
 | P0-5 | polling без логов | исправлено | `follower.py` (все выходы), `state.follow_run` (outcome/error); `test_follower_logs_session_revocation_reason` |
 | P0-6 | тихий `interrupted` | исправлено | `_ChatFollowPort.clear_run_id` → `WARNING` с предыдущим статусом |
-| P0-7 | удаление аккаунта без аудита | исправлено | `workspace_state.delete_account/delete_cv` → `INFO`/`ERROR` |
+| P0-7 | удаление аккаунта без аудита | исправлено | `workspace/sections/lifecycle.py::delete_account` → `INFO`/`ERROR` |
 | P0-8 | epoch/job памяти | исправлено | `memory_store_postgres` epoch `WARNING`, `forget_all` `INFO`; `memory_jobs` failed/stale `ERROR`/`WARNING` |
 | P0-9 | деградация недоказуема | исправлено | `mark_degraded` `WARNING` (first-wins), `consume_degraded_reason` `DEBUG`; `test_degraded_reason_is_logged_once_with_root_cause` |
 
@@ -44,7 +48,7 @@
 ## 4. Регрессии
 
 `tests/unit/test_observability_regressions.py` — 9 тестов: ложный статус, SSRF,
-lockout, ACL/частичная очистка CV, degraded first-wins, envelope, polling,
+lockout, ACL/частичная очистка данных, degraded first-wins, envelope, polling,
 fail-closed маскирование, падение задачи worker-а. Тест на digest инструмента
 (`tests/unit/test_run_executor.py`) переведён на `DEBUG` по новой таксономии.
 
@@ -56,12 +60,14 @@ fail-closed маскирование, падение задачи worker-а. Т�
 - `ruff check .`, `ruff format --check .`, `mypy --explicit-package-bases src tests` —
   зелёные на снимке после завершения параллельных работ.
 - `devtools/agent`: `pytest` — 61 passed.
-- `scripts/semantic_noise.py` — 0 ошибок N1/N2/N9 после устранения блока
-  `#` в `ui_reflex/app.py`; предупреждения N2/N4 гейт не валят.
-- `scripts/observability_lint.py` — 0 ошибок L1; предупреждения L2 —
-  исторические best-effort `except` (счётчик зависит от снимка дерева).
+- `scripts/quality/semantic_noise.py` — 0 ошибок N1/N2/N9 после устранения
+  блока `#` в `ui_reflex/app.py`; предупреждения N2/N4 гейт не валят.
+- `scripts/quality/observability_lint.py` — на сверке 2026-12-15: 0 ошибок L1,
+  102 предупреждения L2; с удалением `SILENT_CALLS` L2 репортит любой `except`
+  без лога, `raise` и `noqa`, включая `cleanup()` после уведомления (счётчик
+  зависит от снимка дерева).
 
-Оба скрипта входят в гейты: `make check-fast` (`scripts/pre_commit.sh`),
+Оба скрипта входят в гейты: `make check-fast` (`scripts/quality/pre_commit.sh`),
 `make check` и CI job `gate`; ошибка N2 ≥ 4 строк или `FATAL` вне allowlist
 блокирует контур. `FATAL_ALLOWED` дополнен
 `bootstrap/entrypoints/task_worker.py`: unified-процесс без PostgreSQL, пула
@@ -87,7 +93,7 @@ fail-closed маскирование, падение задачи worker-а. Т�
 параллельные незакоммиченные изменения, а UI/DB-контуры требуют отдельного
 стенда. Это ограничение снимка, а не результат среза.
 
-`src/application/use_cases/worker.py` закоммичен отдельным слоем поверх HEAD
+`src/application/runs/worker.py` закоммичен отдельным слоем поверх HEAD
 (без чужих правок выбора провайдера) и проверен
 `tests/unit/test_observability_worker_regression.py`. Правки `turn.py` вошли в
 коммит параллельного агента вместе с его выбором модели/провайдера и
@@ -103,9 +109,11 @@ fail-closed маскирование, падение задачи worker-а. Т�
 - DEBUG в store: история (`append`/дубликат), share (создание/коллизия),
   HITL (proposal/decision), требования снимка, каталог MCP-инструментов.
 - `semantic_noise.py`: N4 распространён на `fatal`/`critical`/`exception`.
-- `scripts/observability_lint.py`: L1 — `FATAL` вне разрешённых файлов (error),
-  L2 — `except` без лога и `noqa` (warning). Текущий прогон: 0 ошибок L1,
-  L2 — предупреждения (исторические best-effort обработчики).
+- `scripts/quality/observability_lint.py`: L1 — `FATAL` вне разрешённых файлов (error),
+  L2 — любой `except` без лога, `raise` и `noqa` (warning; `SILENT_CALLS`
+  удалён, поэтому `cleanup()` или уведомление пользователя не скрывают
+  находку). Текущий прогон 2026-12-15: 0 ошибок L1, 102 предупреждения L2
+  (исторические best-effort обработчики, включая ветки уведомления и очистки).
 - Devtools: `check` сохраняет хвост лога и помечает `pytest_counts_unavailable`,
   `phoenix trace` отдаёт `truncated`, `load_stand` ловит `psycopg.Error` и
   печатает старт/итог.
@@ -114,7 +122,9 @@ fail-closed маскирование, падение задачи worker-а. Т�
 
 - Часть исторических `except` без логов (предупреждения L2) — это
   осознанные best-effort ветки; каждая требует отдельного решения, а не
-  массовой правки.
+  массовой правки. После удаления `SILENT_CALLS` в этот список видны и ветки
+  с уведомлением пользователя или очисткой — для них нужен явный лог или
+  `noqa` с причиной.
 - `app_config`/`env` логируют источники на `DEBUG`, но полная карта приоритетов
   источников (какой ключ переопределён) не выводится — сознательно, чтобы не
   печатать значения.
@@ -135,13 +145,13 @@ fail-closed маскирование, падение задачи worker-а. Т�
 | R2-1 | `GraphDrained` → `interrupted` без причины | закрыт | `executor._events_from_stream` (`GRAPH_DRAINED_CODE`, `GRAPH_DRAINED_MESSAGE`) → `run.terminal.error`, `app.runs.error_code` через `worker_finalize._finalize_terminal`; `test_stream_maps_drained_graph_to_interrupted`, `test_interrupted_run_keeps_its_cause_in_store` |
 | R2-2 | `unknown_outcome`/`operation_in_progress` как `InvalidCommandError` | закрыт | `UnknownOutcomeError`/`OperationInProgressError` (`application/errors.py`), `_application_error` в `resolve_approval.py`; ERROR/WARNING в `WriteOperationRunner.run` с `run_id`, `operation_id`, `tool_name`, `error_type`; `test_unknown_write_outcome_is_not_a_client_error`, `test_pending_write_is_reported_as_operation_in_progress` |
 | R2-3 | `normalize_run_status` → `FAILED` без владельца и без причины | закрыт | `normalize_run_status(raw, *, run_id, conversation_id)` + `RUNTIME_CONTRACT_CODE`; `_finish` ставит `error.code=runtime_contract` вместо `internal`; `test_normalize_run_status_without_status_is_failed_not_completed`, `test_missing_terminal_status_is_runtime_contract_not_internal` |
-| R2-4 | UI `clear_run_id` → `interrupted` без причины | закрыт | `FollowPort.clear_run_id(run_id, reason=...)`, WARNING с `reason`/`previous_status`, notice `chat.follow.interrupted`; `test_clear_run_id_logs_reason_and_explains_interruption`, `test_clear_run_id_keeps_caller_notice` |
+| R2-4 | UI `clear_run_id` → `interrupted` без причины | закрыт | `FollowPort.clear_run_id(run_id, reason=...)`, WARNING с `reason`/`previous_status`, notice `chat.follow.connection_lost`; `interrupted` теперь только из серверного `run.terminal` (connection-статус отделён); `test_clear_run_id_logs_reason_without_interrupted`, `test_clear_run_id_keeps_caller_notice`, `test_connection_status_never_writes_interrupted` |
 
 ### 8.2 Реальные L2-warning (6 из 61)
 
 | Файл::символ | Статус | Доказательство |
 |---|---|---|
-| `application/resumes/budget.py::resume_budget` | закрыт | WARNING `resume_budget_corrupt` с `run_id`, `error_type`, `code`; `test_corrupt_elapsed_is_logged_not_silently_zeroed` |
+| Механика бюджета повторов (удалена при выносе движка) | снято | модуль не входит в платформу |
 | `application/memory/jobs.py::_execute_claimed` (`InvalidCommandError`) | закрыт | DEBUG `memory-кандидат пропущен` с `job_id`, `slot_key`, `code`; `test_rejected_candidate_is_skipped_with_debug_trace` |
 | `application/tasks/memory_queue.py::_parse_token` | закрыт | WARNING `memory_lease_token_invalid` с `job_id` для отсутствующего и битого токена; `test_memory_sink_logs_broken_cas_token` |
 | `ui_reflex/chat/share_state.py` (`ApplicationError`) | закрыт | WARNING `reflex: ссылка отклонена` с `code` (без токена); `test_shared_state_logs_rejection_code_without_token` |
@@ -161,12 +171,12 @@ fail-closed маскирование, падение задачи worker-а. Т�
 
 | Пункт | Статус | Причина |
 |---|---|---|
-| Линтер L2: alias `_fail` = `fail_envelope` (22 ложных), контрольный поток (`CancelledError`/`TimeoutError`/`StopAsyncIteration`), `contextlib.suppress` | не закрыт | `scripts/quality/observability_lint.py` и его тесты — hub другого workstream'а (`tests/unit/test_observability_lint.py` пинится на текущее поведение). Рекомендация владельцу: разрешать `ImportFrom`-алиасы функций, которые сами логируют, и не считать «потерянной причиной» контрольный поток; `suppress` — отдельным правилом L3 |
+| Линтер L2: `SILENT_CALLS` удалён — любой `except` без лога/`raise`/`noqa` теперь warning, включая `cleanup()` после `notice`/`_fail`; alias `_fail`, контрольный поток и `contextlib.suppress` не различаются | частично (сверка 2026-12-15) | `scripts/quality/observability_lint.py::_silent_handler` больше не скрывает вызовы из allowlist; `tests/unit/test_observability_lint.py::test_l2_except_with_user_notice_and_cleanup_is_warning`; прогон 2026-12-15 — 0 ошибок L1, 102 предупреждения L2. Открыто: `ImportFrom`-алиасы функций, которые сами логируют, контрольный поток (`CancelledError`/`TimeoutError`/`StopAsyncIteration`) и `suppress` — отдельным правилом L3 |
 | `_interrupt_events`/`_batch_failure_events`: `run_id`/`user_id` в логе паузы HITL | не закрыт | тот же срез, что и линтер (зона HITL-логов), в текущий объём не входил |
-| `tool_envelope.fail_envelope`: имя инструмента и `run_id` | не закрыт | контракт ACI-конверта, отдельный срез |
-| `memory/jobs`: результат `mark_completed`/`mark_failed` игнорируется (CAS-отказ) | не закрыт | требует согласования семантики повтора job, не только лога |
-| workspace-разделы (`history`/`profile`/`mcp`/`memory`): `user_id`/`action` в логах | не закрыт | UI-раздел, отдельный срез |
-| вход/выход пользователя на `INFO` с `user_id` | не закрыт | auth-контур, отдельный срез |
+| `tool_envelope.fail_envelope`: имя инструмента и `run_id` | закрыт (волна 2, `ceac386`) | `bootstrap/tools/tool_envelope.py::fail_envelope` пишет `tool_name`/`run_id`; `tests/unit/test_observability_regressions.py::test_tool_envelope_log_carries_tool_name_and_run_id` |
+| `memory/jobs`: результат `mark_completed`/`mark_failed` игнорируется (CAS-отказ) | частично | `mark_failed` → WARNING с `job_id`/`user_id` (`ceac386`, `test_cas_conflict_on_mark_failed_is_logged`); `mark_completed` false в `_process` пока не логируется — требует решения по семантике повтора job |
+| workspace-разделы (`history`/`mcp`/`memory`): `user_id`/`action` в логах | частично (сверка 2026-12-15) | `history` и часть `memory` несут `user_id`; `mcp._apply`/`add_server`, `memory._apply` без `user_id`, отдельного `action` нет |
+| вход/выход пользователя на `INFO` с `user_id` | закрыт (волна 2, `ceac386`) | `ui_reflex/auth/routes.py` → INFO с `user_id`; `test_login_info_carries_user_id_without_pii`, `test_logout_info_carries_user_id` |
 | `_closing`/`_consume` (`contextlib.suppress`) и дубль WARNING reconcile | не закрыт | решение по правилу L3 линтера, см. выше |
 
 ### 8.5 Проверки среза
@@ -176,9 +186,10 @@ fail-closed маскирование, падение задачи worker-а. Т�
   `workspace/components/{mcp,settings}.py` и промежуточная рассинхронизация i18n),
   поэтому полный гейт не характеризует этот срез.
 - Scoped-контур по затронутым областям: `tests/unit/test_memory_jobs.py`,
-  `tests/unit/application/{test_task_adapters,test_resume_budget,test_worker,test_hitl_decisions,test_operations}.py`,
+  `tests/unit/application/{test_task_adapters,test_worker,test_hitl_decisions,test_operations}.py`,
   `tests/unit/{test_observability_regressions,test_run_executor}.py`,
-  `tests/unit/ui_reflex/{test_auth_routes,test_docs_catalog,test_sharing_ui,test_follower}.py` —
+  `tests/unit/application/support/test_docs_catalog.py`,
+  `tests/unit/ui_reflex/{test_auth_routes,test_sharing_ui,test_follower}.py` —
   **193 passed**.
 - `tests/unit/ui_reflex/test_state_and_components.py` (две регрессии
   `clear_run_id`) — зелёные на момент добавления; финальный повторный прогон

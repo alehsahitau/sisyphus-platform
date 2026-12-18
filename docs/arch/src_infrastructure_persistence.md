@@ -15,10 +15,16 @@
 `PostgresUserRepository` проверяет пароль без раскрытия хеша;
 `PostgresSessionRepository` хранит только хеш токена. scrypt-хеширование
 (`hash_password`, `verify_password`, `dummy_password_hash`) живёт в
-`src/infrastructure/security/passwords.py`; тестовые двойники —
-`tests/support/storage`. Bootstrap-пользователь
-создаётся из `SISYPHUS_BOOTSTRAP_*`; публичной регистрации нет. Cookie выдаёт
-HTTP-роут `auth_routes.py` как HttpOnly; состояние читает её из handshake.
+`src/infrastructure/security/passwords.py`; вызовы scrypt в
+`PostgresUserRepository` (`verify_password`, `burn_password_check`,
+`register_user`, `create_user`) и в `PostgresPasswordResetRepository`
+выполняются через `asyncio.to_thread`, чтобы CPU-bound расчёт не блокировал
+event loop. Тестовые двойники — `tests/support/storage`. Bootstrap-пользователь
+создаётся из `SISYPHUS_BOOTSTRAP_*`; публичная регистрация управляется
+`RegistrationConfig` (`SISYPHUS_REGISTRATION_ENABLED`,
+`SISYPHUS_REGISTRATION_ALLOW_PUBLIC`) и по умолчанию в prod выключена. Cookie
+выдаёт HTTP-роут `auth_routes.py` как HttpOnly; состояние читает её из
+handshake.
 Production OIDC/BFF не выбран.
 
 ## 1a. Внешний реестр удалений
@@ -46,9 +52,10 @@ Production OIDC/BFF не выбран.
 
 | Таблица | Роль | Инварианты |
 |---|---|---|
-| `app.conversations` | Разговор: владелец, тред графа, заголовок, активность | `conversation_id` PK; индекс `(user_id, updated_at DESC)` |
+| `app.conversations` | Разговор: владелец, тред графа, заголовок, вид (`chat`/скрытый `research`), активность | `conversation_id` PK; `conversation_kind ∈ {chat, research}` (`research` не удаляется `purge_inactive_conversations`); индекс `(user_id, updated_at DESC)` |
 | `app.messages` | Сообщения хода | `message_id` UNIQUE — идемпотентность; у пользователя может быть несколько ходов на run (очередь), у ассистента — один (`messages_run_assistant_uniq`); `seq` — identity; `caveat` — оговорка к ответу; FK с `ON DELETE CASCADE` |
 | `app.run_messages` | Очередь сообщений внутри активного запуска | `state ∈ {queued, delivered, cancelled}`; `(run_id, idempotency_key)` UNIQUE; порядок по `seq`; `redacted_at` — когда текст заменён на `[redacted]`; FK на `app.runs`/`app.conversations` с каскадом |
+| `app.research_tasks` | Карточка фонового исследования 1:1 с durable-запуском | `run_id` UNIQUE → `app.runs` (`ON DELETE SET NULL`); `status ∈ {queued, running, completed, failed, cancelled, degraded}`; индекс `(user_id, created_at DESC, research_task_id DESC)` |
 
 `redacted_at` и частичный индекс по нему добавляет
 `db/migrations/240_run_message_redaction/010_run_message_redaction.sql`.
@@ -178,6 +185,25 @@ PK `(conversation_id, run_id)`: у запуска ровно один финал
 нужен для выборки предпочтений пользователя. Оценки удаляются каскадом вместе с
 разговором.
 
+### 2c. Память: ограниченные выборки, аудит проекции и пауза записи
+
+Порты памяти (`application/memory/ports.py`, `jobs_ports.py`) требуют, чтобы
+дорогие фильтры и проверки выполнялись в хранилище:
+
+| Операция | PostgreSQL | In-memory parity |
+|---|---|---|
+| `list_context_records` | `PostgresMemoryRepository`: `WHERE` по владельцу, `deleted_at IS NULL`, `status='active'`, `confirmation_state='confirmed'`, pinned semantic или procedural, применимому scope и `LIMIT`; `ORDER BY` semantic раньше procedural, затем `created_at DESC` | `InMemoryMemoryRepository` повторяет те же фильтры и сортировку; `build_context` не читает полную историю (`list_records`) |
+| `record_projection_event` | `INSERT ... SELECT ... WHERE NOT EXISTS` по `(user_id, event_type='memory.projection.built', revision, memory_epoch) RETURNING event_id` — повторная сборка той же ревизии, в том числе новым экземпляром сервиса, событие не дублирует | `InMemoryMemoryRepository` проверяет существующее событие по тому же ключу и возвращает `True/False` |
+| `list_claimable` | `PostgresMemoryJobRepository`: `NOT EXISTS (SELECT 1 FROM app.memory_user_state WHERE write_paused)` в SQL, без отдельного чтения состояния пользователя на job | `InMemoryMemoryJobRepository` связывается с `InMemoryMemoryRepository` через `bind_memory` и отсекает `write_paused` тем же правилом |
+| `suppress_many` | `INSERT ... SELECT FROM unnest(...) ON CONFLICT DO UPDATE` одним statement | `InMemoryMemoryJobRepository` обновляет карту маркеров пачкой |
+
+`list_context_records` ограничивает объём кандидатов для `build_context`, а
+`MemoryService` дополнительно хранит локальный кэш последней отмеченной
+`(memory_epoch, revision)` на процесс (до 1024 записей); сбой `record_projection_event`
+логируется `WARNING` и не ломает чтение. Поведение покрыто
+`tests/unit/application/test_memory_performance.py`; in-memory адаптеры
+`tests/support/storage` повторяют контракт портов.
+
 ## 3. Сборка без позднего связывания
 
 `StorageBundle` (`src/bootstrap/factories/storage.py`) содержит все порты и
@@ -281,17 +307,18 @@ ledger. Версионирование maintenance с checksum остаётся 
 
 | Срок | Таблицы | Механизм |
 |---|---|---|
-| 3 дня | бакет S3 `sisyphus-files` (исходные байты загруженных файлов) | lifecycle `Expiration.Days=3`; приложение удаляет объект при удалении документа/аккаунта |
-| до удаления аккаунта | `app.users`, `app.memories`, `app.memory_user_state`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.goals`, `app.goal_runs`, `langgraph.store` | удаление аккаунта; Store — идемпотентный sweep по префиксу |
+| 3 дня | бакет S3 `sisyphus-files` (опциональное объектное хранилище, задел под тяжёлые вложения) | lifecycle `Expiration.Days=3`; приложение best-effort удаляет префикс `documents/<user_id>/` при удалении аккаунта |
+| до удаления аккаунта | `app.users`, `app.memories`, `app.memory_user_state`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.goals`, `app.goal_runs`, `app.research_tasks`, `langgraph.store` | удаление аккаунта; Store — идемпотентный sweep по префиксу |
 | до удаления разговора | `app.conversation_shares`, `app.message_feedback`, `app.web_search_usage` | FK-каскад от `app.conversations` |
 | до терминала запуска | `app.run_inputs` | worker удаляет вход после финала; каскад от `app.runs` |
 | сутки после терминала запуска | `app.run_messages` | текст обнуляется при терминале, `purge_run_messages(interval '1 day', 5000)` удаляет строку; каскад от `app.runs` |
 | 7 дней после удаления | `app.conversations` | `purge_soft_deleted_conversations(interval '7 days', 500)` — разговор с `deleted_at` старше окна удаляется физически вместе с сообщениями и тредом LangGraph; до этого он скрыт из списка, но восстановим |
-| 6 месяцев | `app.conversations`, `app.messages`, `langgraph.checkpoints`, `langgraph.checkpoint_blobs`, `langgraph.checkpoint_writes` | `purge_inactive_conversations(interval '6 months', 500)` — разговоры без активности, кроме `accepted`/`running`/`awaiting_decision`; сообщения и тред LangGraph уходят вместе с разговором; `purge_old_checkpoints(interval '6 months', 2000)` — целым тредом и без активного запуска |
+| 6 месяцев | `app.conversations`, `app.messages`, `langgraph.checkpoints`, `langgraph.checkpoint_blobs`, `langgraph.checkpoint_writes` | `purge_inactive_conversations(interval '6 months', 500)` — только разговоры `conversation_kind='chat'` без активности, кроме `accepted`/`running`/`awaiting_decision`; скрытые `research` живут до удаления аккаунта; сообщения и тред LangGraph уходят вместе с разговором; `purge_old_checkpoints(interval '6 months', 2000)` — целым тредом и без активного запуска |
 | 180 дней | `app.proposals`, `app.decisions`, `app.operations`, `app.runs`, `app.run_metrics`, `app.memory_events` | `purge_terminal_runs(interval '180 days', 500)` (каскад уносит proposals/decisions/operations/metrics), `purge_memory_events` |
 | 30 дней | `app.run_events`, `app.memory_jobs`, `app.deleted_conversations`, `app.notifications` | `purge_terminal_run_events(interval '30 days', 5000)`; `purge_expired_memories` удаляет завершённые jobs; `purge_deleted_conversations(interval '30 days', 5000)` — tombstone после окна «забытой вкладки»; `purge_expired_notifications(interval '30 days', 5000)` — транспорт уведомлений |
 | 90 дней | `app.mcp_call_events` | `purge_mcp_call_events` |
 | сутки после истечения | `app.sessions`, `app.password_reset_tokens` | `purge_expired_sessions(interval '1 day', 5000)` и `purge_expired_password_reset_tokens(interval '1 day', 5000)`, обычный индекс по `expires_at` |
+| до удаления аккаунта + 30 дней после отзыва | `app.api_tokens` | `purge_revoked_api_tokens(interval '30 days', 5000)` по `COALESCE(revoked_at, expires_at)` (индекс `api_tokens_purge_idx`): активный бессрочный токен даёт `NULL` и не удаляется, отзыв после истечения хранение не укорачивает |
 | до истечения TTL | `app.memory_suppressions` | `purge_expired_memories` удаляет маркеры с `expires_at <= CURRENT_TIMESTAMP` |
 | переживает удаление аккаунта | `app.deleted_users`, `app.deleted_user_threads` | durable tombstone и карта тредов для fencing и повторной очистки |
 | постоянно | `langgraph.checkpoint_migrations`, `langgraph.store_migrations` | версии схемы LangGraph, обновляются апгрейдом библиотеки |
@@ -299,6 +326,9 @@ ledger. Версионирование maintenance с checksum остаётся 
 При занятом advisory-lock функции `maintenance/010_retention.sql`,
 `030_versions_checkpoints.sql` и `050_notifications_retention.sql` возвращают
 `NULL` — проход не выполнялся; это отличимо от `0` удалённых строк.
+`purge_revoked_api_tokens` берёт ключ `(72401, 20)`; имя задания —
+`cleanup-api-tokens-30d` (08:40 UTC), ручной прогон `db-cleanup` вызывает ту же
+функцию.
 
 `langgraph.store` строки по префиксу `<user_id>.` — legacy от прежних
 версий приложения; их идемпотентно удаляет sweep аккаунта.
@@ -335,15 +365,17 @@ ledger. Версионирование maintenance с checksum остаётся 
   запись из `SubmitTurnUseCase`/`AcceptTurnUseCase`/`RunWorker`;
 - `tests/integration/test_postgres_conversation_store.py` — реальные таблицы,
   порядок `seq`, дедупликация;
-- `tests/integration/test_port_parity.py` — parity-контур четырёх портов
-  (`RunRepository`, `ConversationRepository`, `MemoryRepository`,
-  `UserMCPRepository`): один сценарий исполняется на InMemory-двойнике и на
-  PostgreSQL с одинаковыми ожиданиями. Проверяется семантика, а не CRUD:
-  порядок и владелец в выборках, идемпотентность, дедупликация журнала и
-  истории, optimistic locking/epoch, границы soft-delete. Это единственный
-  integration-модуль, которому разрешён импорт `tests.support`: предмет
-  проверки — равенство реализаций, поэтому contract-тест архитектуры делает
-  узкое исключение именно для него;
+- `tests/integration/test_port_parity.py` и
+  `tests/integration/test_postgres_ports_parity.py` — parity-контур портов:
+  базовые (`RunRepository`, `ConversationRepository`, `MemoryRepository`,
+  `UserMCPRepository`) и расширенные (goals, notifications, feedback, shares,
+  HITL proposals/UoW, user LLM providers, memory jobs). Один сценарий
+  исполняется на InMemory-двойнике и на PostgreSQL с одинаковыми ожиданиями.
+  Проверяется семантика, а не CRUD: порядок и владелец в выборках,
+  идемпотентность, дедупликация журнала и истории, optimistic locking/epoch,
+  границы soft-delete. Это единственные integration-модули, которым разрешён
+  импорт `tests.support`: предмет проверки — равенство реализаций, поэтому
+  contract-тест архитектуры делает узкое исключение ровно для parity-модулей;
 - `tests/integration/test_postgres_shares.py` — хеш токена, заморозка среза,
   TTL/продление, отзыв, коллизия токена и каскадное удаление ссылок;
 - `tests/integration/test_postgres_feedback.py` — upsert оценки, снятие и каскад;

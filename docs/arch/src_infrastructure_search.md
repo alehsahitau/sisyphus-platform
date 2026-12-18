@@ -51,7 +51,7 @@
 
 | Слой | Где | Что делает |
 |---|---|---|
-| DTO | `src/application/requirements/dto.py` | `SearchResult`, `SearchResponse` |
+| DTO | `src/application/search/dto.py` | `SearchResult`, `SearchResponse` |
 | Порты | `src/application/search/ports.py` | `WebSearchProviderPort`, `WebSearchUsagePort` |
 | Сценарий | `src/application/search/service.py` | чередование, квота, предохранители |
 | Провайдеры | `src/infrastructure/search/{exa,ddgs}.py` | HTTP/скрейпинг, ретраи, нормализация |

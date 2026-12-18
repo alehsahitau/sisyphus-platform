@@ -1,4 +1,4 @@
-# src/infrastructure — config, logging, masking, http
+# src/infrastructure — config, logging, masking, http и адаптеры портов
 
 Технический фундамент и адаптеры. Пакеты `utils` в проекте **ликвидированы**:
 новые модули создаются только в профильных пакетах.
@@ -11,16 +11,23 @@ src/infrastructure/
 │   ├── runs.py         # RunExecutionConfig (режим inprocess/worker, lease, TTL)
 │   ├── ui.py           # UiConfig (SISYPHUS_UI_, config/ui.toml): тема, токены, геометрия, размеры
 │   ├── i18n.py         # I18nConfig (config/i18n/*.toml): каталоги RU/EN, без env и профилей
+│   ├── api.py          # ApiSettings (SISYPHUS_API_): лимит запросов `/api/v1`
 │   ├── registration.py # политика публичной регистрации (non-prod on, prod двумя флагами)
 │   ├── features.py     # FeatureConfig (FEATURES_): tri-state off/soon/on
 │   ├── memory.py       # MemoryConfig (MEMORY_): флаги чтения/записи и кандидатов
 │   ├── notifications.py # NotificationsConfig (NOTIFICATIONS_): выключатель и размер страницы
 │   ├── retention.py    # подписи сроков хранения для «Настроек» (метки db/catalog.toml)
 │   ├── secrets.py      # шифрование секретов enc: в env-файлах (Fernet + APPLICATION_KEY)
+│   ├── screening.py    # ScreeningConfig (SCREENING_): режим, backend и задачи pre-filter
+│   ├── speech.py       # SpeechConfig (SPEECH_): локальный STT (модель, потоки, пределы)
 │   ├── storage.py      # StorageConfig (STORAGE_): backend postgres/s3, TTL байтов, креды S3
-│   └── reflex.py       # ReflexSettings (SISYPHUS_REFLEX_): follower, history
+│   ├── support.py      # SupportConfig (SUPPORT_): GitHub-обращения поддержки и PAT
+│   └── reflex.py       # ReflexSettings (SISYPHUS_REFLEX_): follower, watcher, history
 ├── storage/
 │   └── object_store_s3.py # S3ObjectStore: path-style boto3, идемпотентные delete/exists
+├── observability/      # Phoenix-аннотации и адаптеры feedback
+├── sandbox/            # опциональный Docker/E2B workspace + VFS-fallback
+├── support/            # DocsCatalogPort и UserDocsService (справка)
 ├── logging/
 │   ├── settings.py     # LoggingConfig (LOG_)
 │   ├── detail.py       # masked_error_detail: маскирование и предел выдержки
@@ -31,7 +38,12 @@ src/infrastructure/
 │   └── masker.py       # Masker, mask_text, mask_data
 ├── http/               # HttpConfig (HTTP_), httpx-фабрика, SSRF-гард, браузерный рендер
 ├── search/             # SearchConfig (SEARCH_), провайдеры ddgs/Exa, пределы выдачи
-├── parsers/            # DeterministicResumeExtractor (.txt/.docx/.pdf)
+├── llm/                # пользовательские модели, каталог моделей, LLM-экстрактор памяти
+├── github/
+│   └── issues.py       # GitHubIssuesClient: create/find issue без логирования токена и тела
+├── screening/          # gateway, fake-модель, observer и runtime-policy pre-filter'а
+├── speech/
+│   └── transcriber.py  # WhisperTranscriber: faster-whisper int8 на CPU, без хранения аудио
 ├── mcp/                # MCP-клиент, discovery, сессионные ключи
 ├── agent_runtime/      # executor, projection, stream_helpers, budget, status
 ├── security/           # InMemoryLoginThrottle: лимит попыток входа (окно + блокировка)
@@ -85,7 +97,7 @@ PlaywrightPublicWeb ─┘
   `render_fallback` в метаданных.
 - Требование окружения: пакет `playwright` (runtime) и браузер
   (`make playwright-install`). Без Chromium `PlaywrightPublicWeb` отдаёт
-  `SourceUnavailableError`, а PDF собирается reportlab-фолбэком.
+  `SourceUnavailableError`.
 
 ## 1. `BaseAppConfig`
 
@@ -121,9 +133,10 @@ PlaywrightPublicWeb ─┘
   `MaskingFilter` работает fail-closed: при сбое правил запись заменяется
   маркером `<MASKING_FAILED>`, а сигнал уходит в `sys.__stderr__`.
 - **Второй namespace `src.*`:** слои, которым запрещено импортировать
-  `infrastructure` (`application`), пишут через `logging.getLogger(__name__)`.
-  `setup_logging()` подключает namespace `src` к тому же обработчику
-  (`_attach_source_namespace`), иначе записи уходили бы в root без маскирования.
+  `infrastructure` (`application`), и UI-адаптер пишут через
+  `logging.getLogger(__name__)`. `setup_logging()` подключает namespace `src`
+  к тому же обработчику (`_attach_source_namespaces`), иначе записи уходили бы
+  в root без маскирования.
 - Если root ещё не настроен, `setup_logging()` ставит на него обработчик с
   `MaskingFilter` для `WARNING+`: логи сторонних библиотек не должны обходить
   маскирование. Уже настроенный снаружи root не переопределяется.
@@ -146,35 +159,7 @@ PlaywrightPublicWeb ─┘
 `get_masker()` импортирует `MaskingConfig` лениво (разрыв цикла с `app_config`);
 исходные секреты не кэшируются.
 
-## 4. Экспорт документов
-
-```text
-export/
-├── html_sanitizer.py  # allowlist тегов, удаление всех атрибутов, отказ по размеру
-├── html_template.py   # серверная оболочка @page + шаблон секций
-├── browser_pdf.py     # Chromium: PDF и один PNG-постер, сеть и JS выключены
-└── documents.py       # DocumentRenderer: DOCX/HTML/PDF/PNG и reportlab-фолбэк
-```
-
-- `sanitize_resume_html()` оставляет только структурные теги, вырезает
-  `script`/`style`/фреймы/медиа/формы вместе с содержимым и снимает **все**
-  атрибуты. Неизвестный тег удаляется, текст сохраняется. Предел размера
-  (`MAX_VARIANT_HTML_CHARS`) считается по сырому входу — гигантская разметка не
-  доходит до парсера; минимум (`MIN_RESUME_HTML_CHARS`) — по очищенному
-  документу, поэтому вырезанные блоки не делают фрагмент документа.
-- `render_variant_document()` перед рендером повторно санитизирует сохранённую
-  разметку и сверяет `html_meta['sha256']`; расхождение — `InvalidCommandError`,
-  файл не формируется.
-- `BrowserPdfRenderer` создаёт контекст с `java_script_enabled=False`, обрывает
-  все запросы маршрутизатором (`data:`/`about:`/`blob:` разрешены) и закрывает
-  страницу и контекст в `finally` через `asyncio.wait_for`: зависший `close`
-  ограничен `_CLOSE_TIMEOUT_S` и логируется как `WARNING` с `error_type`, а не
-  держит слот семафора. `wait_until='domcontentloaded'`, потому что при
-  заблокированных запросах `load` может не наступить.
-- Нет Chromium: PDF из HTML и PNG — `ExportUnavailableError`; reportlab-фолбэк
-  остаётся только для секционного режима и не подменяет HTML-документ.
-
-## 5. HTTP-клиенты
+## 4. HTTP-клиенты
 
 ```text
 http/

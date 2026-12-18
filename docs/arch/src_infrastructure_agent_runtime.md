@@ -102,8 +102,9 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
   невыполненной; историей он сохраняется вместе с ответом.
 - `_ProjectionAccumulator` (`projection.py`) эмитит `tool.start` по `tool_calls` модели и
   `tool.result`/`tool.error` по `ToolMessage`, сопоставляя их по `call_id`.
-  Внутренние инструменты рантайма (`write_todos`, `think`, `task`) не выдаются
-  за действия: у плана и субагента есть собственные события.
+  Внутренние инструменты рантайма (`write_todos`, `think`) не выдаются
+  за действия: у плана и субагента есть собственные события. Вызов субагента —
+  `task` (native) или `task_<name>` (tools-режим).
 - `run_id` передаётся в `trace_context(metadata=...)` и лог-контекст: попадает в
   спаны Phoenix и структурные логи.
 - `usage_metadata` (`input_tokens`/`output_tokens`/`total_tokens`) суммируется
@@ -173,7 +174,8 @@ composition root на каждый вызов, без кэширования: п
   пока не участвует — это единственный оставшийся разрыв.
 - `tool.*` и `delegation.*` эмитятся по нормализованному потоку LangGraph:
   `_ProjectionAccumulator` берёт `tool_calls` из `messages` и `ToolMessage` из
-  `updates`/`values`; `task` даёт отдельное семейство `delegation.*`.
+  `updates`/`values`; `task` (native) и `task_<name>` (tools-режим) дают
+  отдельное семейство `delegation.*`.
   `tool.detail` собирается после результата: маскированные превью, лимиты и
   исключение HITL-инструментов по `AgentHandle.interrupt_on`; best-effort для
   живого стрима. Каталог, поля и статусы —

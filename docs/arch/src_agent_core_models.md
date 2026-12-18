@@ -112,10 +112,10 @@ Runtime-переопределение reasoning (UI-пикер) в этот с�
 
 | Пакет | Что важно |
 |---|---|
-| `langchain-ollama` 1.1.0 | Нет `timeout`/`max_retries`; таймаут — через `client_kwargs`. `num_predict` — аналог `max_tokens`. `validate_model_on_init=False`, иначе синхронный сетевой вызов в конструкторе |
-| `langchain-mistralai` 1.1.6 | Поле `endpoint` (alias `base_url`); `timeout: int`, поэтому `round(profile.timeout)`; ключ читается из `MISTRAL_API_KEY` |
-| `langchain-deepseek` 1.1.1 | `api_base` (alias `base_url`, дефолт `https://api.deepseek.com/v1`); V3 — стандартный JSON `tool_calls`, self-hosted R1 — XML `<thinking>` |
-| `langchain-openai` 1.7.2 | Рабочий путь для OpenAI и `custom`-шлюзов; провайдер-специфичные поля (метаданные роутинга OpenRouter) стандартный класс не разбирает — нужен `register_builder` |
+| `langchain-ollama` 1.2.0 | Нет `timeout`/`max_retries`; таймаут — через `client_kwargs`. `num_predict` — аналог `max_tokens`. `validate_model_on_init=False`, иначе синхронный сетевой вызов в конструкторе |
+| `langchain-mistralai` 1.2.1 | Поле `endpoint` (alias `base_url`); `timeout: int`, поэтому `round(profile.timeout)`; ключ читается из `MISTRAL_API_KEY` |
+| `langchain-deepseek` 1.2.1 | `api_base` (alias `base_url`, дефолт `https://api.deepseek.com/v1`); V3 — стандартный JSON `tool_calls`, self-hosted R1 — XML `<thinking>` |
+| `langchain-openai` 1.8.10 | Рабочий путь для OpenAI и `custom`-шлюзов; провайдер-специфичные поля (метаданные роутинга OpenRouter) стандартный класс не разбирает — нужен `register_builder` |
 
 `LocalProviderProfile.reasoning` принимает `bool` или уровень
 (`low`/`medium`/`high`/`max`). Env отдаёт строку, поэтому валидатор
@@ -147,8 +147,13 @@ OpenAI-совместимого провайдера, которого зада�
 
 `check_default_provider_on_startup()` вызывается из
 `AppContainer.ensure_runtime_ready()`: сетевые сбои не поднимаются наружу,
-деградация логируется `WARNING` с подсказкой `ollama pull <model>`, успех —
-`DEBUG`. Решение «блокирует ли это UI» остаётся за вызывающим кодом.
+деградация логируется `WARNING` (провайдер, модель, доступность), успех —
+`DEBUG`. Старт воркеров при этом продолжается, а ошибка провайдера
+локализуется в run/job.
+
+Поставка не задаёт активную модель Ollama: `LocalProviderProfile.model` по
+умолчанию пустая строка, а `get_chat_model()` с пустой моделью поднимает
+`ProviderConfigError` при сборке модели (а не падение старта процесса).
 
 ## Тесты
 

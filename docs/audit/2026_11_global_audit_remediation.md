@@ -17,9 +17,9 @@
 | B-07 | `openai_responses`: `store=False` + `include=['reasoning.encrypted_content']` | `test_user_models.py` | `79e8979` |
 | H4 | `delegation.interrupt` в `EventKind`; обратный контракт bridge-событий | `test_agent_core_tool_names.py`, `test_event_catalog.py` | `79e8979` |
 | A-01 | Внутренний сбой approval — `InternalApplicationError`, не 422 | `test_hitl_decisions.py` | `79e8979` |
-| A-02 | Требование снято вместе с карьерным доменом при выносе движка | — | — |
-| A-05 | `RequirementCoverage` не допускает `confirmed` без evidence и `gap` от system | `test_requirements_coverage_invariants.py` | `79e8979` |
-| I-3 | Единые `ONE_DAY_TTL`, `MAX_URL_CHARS`, `MIN_VARIANT_HTML_CHARS` | затронутые unit-тесты | `79e8979` |
+| A-02 | Требование снято вместе с удалёнными прикладными доменами при выносе движка | — | — |
+| A-05 | Механика требований и покрытия снята при выносе движка (не входит в платформу) | — | — |
+| I-3 | Единые `ONE_DAY_TTL`, `MAX_URL_CHARS` | затронутые unit-тесты | `79e8979` |
 | D-01 | `:focus-visible` восстановлен; composer сохраняет исключение | `test_design.py`, `test_floating_surfaces.py`, E2E `test_chat_field_has_no_focus_ring` | `947358d` |
 | D-02 | `messages` → backend-only `_messages`; `timeline` — единственная wire-репрезентация | `test_state_and_components.py` | `947358d` |
 | D-05 | Ключ идемпотентности сбрасывается при отказе | `test_send_regenerates_idempotency_key_after_refusal` | `947358d` |
@@ -35,7 +35,7 @@
 | E-07 | `pytest-timeout` + `timeout=300` (thread, func-only) | `pyproject.toml`, probe | `e6afbcc` |
 | E-08 | Смена API Reflex — `fail`, не `skip` | `test_runtime_annotations.py` | `a36f1e9` |
 | E-09 | `schema` job с `--require-db`, skip = fail | CI job `schema` | `a36f1e9` |
-| E-10 | Отсутствие TTF-шрифта — `fail`, не `skip` | `test_document_export.py` | `a36f1e9` |
+| E-10 | Отсутствие TTF-шрифта — `fail`, не `skip` | снято при выносе движка (экспорт документов вне базы) | — |
 | C-01 | `db-cleanup` вызывает все purge; checkpoint-retention 6 месяцев как pg_cron | `test_db_inventory.py`, `db_manager.sh` | `a36f1e9` |
 | C-02 | `purge-soft-deleted-conversations-7d` в unschedule-списке | `db/maintenance/010_retention.sql` | `a36f1e9` |
 | C-05 | Индекс `runs(conversation_id, created_at DESC)` | миграция `230_query_indexes`, `EXPLAIN` | `a36f1e9` |
@@ -95,12 +95,12 @@ fail-closed. Порт требует проверки попытки, поэто
 | I-2, I-6–I-8 | `RunExecutionConfig` → `BaseAppConfig`, UI-литералы, шаблон env, двойные флаги |
 | F-6 | Дубли `AGENTS.md`↔skills↔docs и split `deployment.md`/`src_ui_reflex.md` |
 | Остаточные блокеры | `av 19` ломает `faster-whisper`, `python-dateutil 4` держит `botocore`, `uuid-utils 1` держит `langsmith`, `tenacity 9.2` держит `google-genai`; Python 3.13/3.14 не проверялся |
-| Salary/ИПР | Roadmap по решению владельца: `SalaryBenchmark` и расчёт остаются, удалён только порт без адаптера (H3) |
+| Отложенные прикладные домены | Roadmap по решению владельца: механика и расчёт остаются за пределами платформы (H3) |
 
 ## 3.1 Performance baseline
 
 Снят на изолированной `sisyphus_perf` без живого worker'а (2026-11-29):
-`projection-chat-1k` 17.46 ms, `resume-extract` 51.50 ms, `pg-container-build`
+`projection-chat-1k` 17.46 ms, `doc-extract` 51.50 ms, `pg-container-build`
 143.20 ms, `ui-cold-start` 6510 ms, `pg-turn-accept` 678.89 ms,
 `pg-journal-write-200` 13.40 ms, `pg-worker-single-40` 2756.90 ms,
 `pg-worker-concurrent-40` 1093.27 ms, `pg-snapshot-poll` 2.06 ms. Разброс

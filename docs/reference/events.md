@@ -11,7 +11,9 @@
 но producer/consumer отсутствуют; удалять и переименовывать его нельзя.
 
 `GET /api/v1/runs/{id}/events` и `GET /api/v1/conversations/{id}/snapshot`
-отдают событие формой `EventEnvelope.to_dict()` без переупаковки. Пропуски `seq`
+отдают событие формой `EventEnvelope.to_dict()` без переупаковки. `events` —
+внутренний/диагностический эндпоинт: тонкий клиент читает готовую view-модель
+`GET /api/v1/conversations/{id}/view` и event-схем не знает. Пропуски `seq`
 в журнале — штатный контракт, а не ошибка: дельты удаляются на терминале, клиент
 дедуплицирует по `event_id`/`seq`, а при разрыве перечитывает диапазон или снимок.
 
@@ -22,20 +24,21 @@
 | `run.accepted` | implemented | `RunWorker` (claim) | UI-проекция статуса, worker-политика | да | телеметрия |
 | `run.status` | implemented | `RunWorker` (resume) | UI-проекция статуса | да | телеметрия |
 | `message.delta` | implemented | `RegistryRunExecutor`, батчи worker'а | UI-проекция чата | только в worker-режиме | содержимое разговора |
+| `reasoning.delta` | implemented | `RegistryRunExecutor` (стрим модели и `think`) | UI-проекция чата | да | содержимое разговора |
 | `message.final` | implemented | `RegistryRunExecutor` | UI-проекция чата | да | содержимое разговора |
 | `tool.start` | implemented | `RegistryRunExecutor` | UI-проекция действий | да | телеметрия (allowlist) |
 | `tool.result` | implemented | `RegistryRunExecutor` | UI-проекция действий | да | телеметрия (allowlist) |
 | `tool.error` | implemented | `RegistryRunExecutor` | UI-проекция действий | да | телеметрия (allowlist) |
 | `tool.detail` | implemented | `RegistryRunExecutor` (не-HITL tools) | раскрываемое превью в чате и «Истории» | да | превью инструмента (маскированное, с лимитами) |
-| `delegation.start` | implemented | `RegistryRunExecutor` (`task`) | UI-проекция действий | да | телеметрия (allowlist) |
-| `delegation.result` | implemented | `RegistryRunExecutor` (`task`) | UI-проекция действий | да | телеметрия (allowlist) |
+| `delegation.start` | implemented | `RegistryRunExecutor` (`task`/`task_<name>`) | UI-проекция действий | да | телеметрия (allowlist) |
+| `delegation.result` | implemented | `RegistryRunExecutor` (`task`/`task_<name>`) | UI-проекция действий | да | телеметрия (allowlist) |
 | `delegation.delta` | implemented | `RegistryRunExecutor` (стрим субагента) | UI-проекция карточки субагента | да | содержимое разговора |
 | `delegation.reasoning` | implemented | `RegistryRunExecutor` (стрим субагента) | UI-проекция карточки субагента | да | содержимое разговора |
 | `delegation.status` | implemented | `RegistryRunExecutor` (старт, финал, пауза) | UI-проекция карточки субагента | да | телеметрия |
 | `delegation.interrupt` | implemented | обёртка субагента (`subagents.py`) | `RegistryRunExecutor` (владелец HITL-предложения) | нет | телеметрия |
 | `todos.updated` | implemented | `RegistryRunExecutor` | панель плана | да | содержимое разговора |
 | `approval.requested` | implemented | `RegistryRunExecutor` | карточки HITL | да | ссылки на HITL-предложения |
-| `approval.resolved` | reserved | — | — | — | — |
+| `approval.resolved` | implemented | `RunWorker` (claim resume) | UI-проекция чата (квитанция) | да | телеметрия (идентификаторы решений) |
 | `artifact.reference` | reserved | — | — | — | — |
 | `run.terminal` | implemented | executor, `RunWorker`, lifecycle/TTL, `reconcile_stale` | UI-проекция статуса и истории | да | телеметрия + содержимое разговора (`final_text`) |
 
@@ -53,7 +56,7 @@
 ## Payload
 
 Форма payload закреплена `TypedDict` в `src/application/events.py`; семейство
-`tool.*` и `delegation.*` берёт типы из `src/application/tool_events.py`.
+`tool.*` и `delegation.*` берёт типы из `src.application.tool_events`.
 Реестр `PAYLOAD_TYPES` и `payload_type_for(kind)` связывают `EventKind` со
 схемой, а объединение `EventPayload` — общий контракт producer/consumer.
 Конверт остаётся JSON-совместимым словарём: `TypedDict` проверяет код, а не
@@ -67,6 +70,7 @@
 | `run.accepted` | `RunAcceptedPayload` |
 | `run.status` | `RunStatusPayload` |
 | `message.delta` | `MessageDeltaPayload` |
+| `reasoning.delta` | `ReasoningDeltaPayload` |
 | `message.final` | `MessageFinalPayload` |
 | `tool.start` | `ToolStartPayload` |
 | `tool.result`, `tool.error` | `ToolResultPayload` |
@@ -79,7 +83,7 @@
 | `delegation.interrupt` | `DelegationInterruptPayload` |
 | `todos.updated` | `TodosUpdatedPayload` |
 | `approval.requested` | `ApprovalRequestedPayload` |
-| `approval.resolved` | `ApprovalResolvedPayload` (полей нет) |
+| `approval.resolved` | `ApprovalResolvedPayload` |
 | `artifact.reference` | `ArtifactReferencePayload` (полей нет) |
 | `run.terminal` | `RunTerminalPayload` |
 
@@ -115,6 +119,17 @@ lease и удаление аккаунта хвост не пишут, пото�
 Это содержимое разговора: оно может содержать PII, поэтому не попадает в
 логи и спаны, а журнал ограничен retention.
 
+### `reasoning.delta`
+
+`text` — фрагмент рассуждений корневого агента: унифицированные блоки
+`content_blocks` с `type='reasoning'` (поле `reasoning`), фолбэк
+`additional_kwargs['reasoning_content']` и аргумент `thought` внутреннего
+инструмента `think`. Это содержимое разговора: может содержать PII, поэтому
+не попадает в логи и спаны, а проекция показывает его сворачиваемым блоком
+над ответом. В отличие от `message.delta`, событие не удаляется терминальной
+транзакцией: после reload проекция восстанавливает рассуждения последнего
+хода из журнала.
+
 ### `tool.start`
 
 `call_id`, `tool`, `scope`, `attempt`, `affects`, `server_label`: `scope` — `root`
@@ -132,7 +147,7 @@ lease и удаление аккаунта хвост не пишут, пото�
 ошибка. `tool.error` — только `outcome=error`.
 
 Аргументы вызова, вывод инструмента, URL и тексты страниц в эти события не
-попадают: это allowlist-поля из `src/application/tool_events.py`. `retry`
+попадают: это allowlist-поля из `src.application.tool_events`. `retry`
 сейчас всегда `none`: политика повторов не публикует своё решение в событии.
 
 ### `tool.detail`
@@ -142,11 +157,11 @@ lease и удаление аккаунта хвост не пишут, пото�
 `RegistryRunExecutor` после `tool.result`/`tool.error`; consumer — проекция
 действий чата и «Истории». Аргументы и результат уже замаскированы
 `Masking`-правилами и ограничены (`1200`/`2000` символов). Событие не
-эмитится для HITL-инструментов (`propose_*`, `task`, `write_todos`, `think` и
-все имена из `interrupt_on`, включая MCP write): их аргументы живут в
-`app.proposals` с отдельным ACL. `tool.detail` — best-effort для живого
-стрима: вызовы, завершённые до HITL-interrupt, после resume могут остаться без
-превью.
+эмитится для HITL-инструментов (`propose_*`, `task`/`task_<name>`,
+`write_todos`, `think` и все имена из `interrupt_on`, включая MCP write):
+их аргументы живут в `app.proposals` с отдельным ACL. `tool.detail` —
+best-effort для живого стрима: вызовы, завершённые до HITL-interrupt, после
+resume могут остаться без превью.
 
 ### `delegation.start` / `delegation.result`
 
@@ -191,16 +206,32 @@ lease и удаление аккаунта хвост не пишут, пото�
 `app.proposals` и в событие не копируются; UI читает их отдельным запросом с
 проверкой владельца.
 
+### `approval.resolved`
+
+`proposal_ids` (в порядке `action_index` batch'а), `decisions` — отображение
+`proposal_id → approve|reject`, `agent_id`. Комментарий пользователя и
+пользовательские тексты в событие не попадают: квитанция — телеметрия решений. Producer —
+`RunWorker` в момент resume: он легитимно владеет lease нового claim, а
+частично решённый batch не резюмится, поэтому квитанция не появляется до
+полного решения. UI-проекция чата показывает по событию компактную строку в
+ленте и снимает решённые карточки; повторная запись того же batch'а (например,
+после падения до продолжения графа) дедуплицируется проекцией.
+
 ### `run.terminal`
 
 Обязательное `status`. Дополнительно, в зависимости от пути:
 
 - `error: {code, message, details?}` — для `failed`, `cancelled` по причине
   (`account_deleted`) и `interrupted` с известной причиной (`graph_drained`);
-  `message` не содержит PII, путей и секретов. `details` при срабатывании
-  предохранителя шагов: `recursion_limit`, `model_call_count`,
-  `tool_call_count`, `last_tool`, `last_tool_args_digest` (первые 16 hex),
-  `agent_id`, `subagent`, `duration_ms`;
+  `message` не содержит PII, путей и секретов и UI не показывается: пользователь
+  видит перевод `errors.<code>`, а `details.reason` (например, `invalid_key`,
+  `rate_limited`, `unsupported_format`) уточняет подсказку через
+  `error_reasons.<code>_<reason>`. Реестр кодов —
+  `RUN_TERMINAL_ERROR_CODES` (`src/application/events.py`) и каталог i18n.
+  `details` при срабатывании предохранителя шагов: `recursion_limit`,
+  `model_call_count`, `tool_call_count`, `last_tool`,
+  `last_tool_args_digest` (первые 16 hex), `agent_id`, `subagent`,
+  `duration_ms`;
 - `degraded_reason` — причина `degraded` из машинного реестра продюсеров:
   `budget_finalize`, `model_call_limit`, `tool_call_limit`, `stuck_loop`,
   `token_budget`, `time_budget`, `cost_budget`, `required_tool_unavailable`,
@@ -231,8 +262,11 @@ lease и удаление аккаунта хвост не пишут, пото�
   `ToolMessage`; пара склеивается по `call_id`, параллельные вызовы одного
   инструмента не схлопываются.
 - Внутренние инструменты рантайма (`write_todos`, `think`) не выдаются за
-  действия: у плана собственное событие `todos.updated`. Вызов субагента `task`
-  тоже не `tool.*`, а отдельное семейство `delegation.start/result`.
+  действия: у плана собственное событие `todos.updated`, а заметка `think`
+  уходит в `reasoning.delta`. Вызов субагента —
+  `task` в native-режиме или `task_<name>` в tools-режиме — тоже не `tool.*`,
+  а отдельное семейство `delegation.start/result`; имя субагента берётся из
+  `subagent_type` либо из суффикса имени инструмента.
 - Стрим нативного субагента мостится в общий поток через `ContextVar`:
   обёртка `CompiledSubAgent` в `src/agent_core/agents/subagents.py` вызывает
   `astream`, а `RegistryRunExecutor` сводит её фрагменты с графовым стримом.
@@ -243,8 +277,9 @@ lease и удаление аккаунта хвост не пишут, пото�
   `tool.result` и даёт оговорку к ответу.
 - При повторном resume история вызовов «праймится» без повторной эмиссии,
   поэтому `tool.start` не дублируется.
-- `approval.requested` эмитится до `run.terminal{awaiting_decision}`; решения
-  человека не порождают `approval.resolved` (зарезервировано).
+- `approval.requested` эмитится до `run.terminal{awaiting_decision}`;
+  `approval.resolved` эмитит worker на resume после полного решения batch'а,
+  через тот же журнальный порт и под своим lease.
 
 ## Тесты
 
@@ -256,8 +291,16 @@ lease и удаление аккаунта хвост не пишут, пото�
   `::test_subagent_delegation_emits_status_events`,
   `::test_failed_delegation_leaves_caveat` — `delegation.*` вместо `tool.*` и
   статусы карточки;
+- `tests/unit/infrastructure/test_projection_delegation.py` — регистрация
+  native `task` и tools-режима `task_<name>`, завершение без `tool.result`,
+  прайм истории при resume;
 - `tests/unit/test_subagent_streaming.py` — стрим субагента без вывода
   инструментов;
+- `tests/unit/test_run_executor.py::test_stream_emits_reasoning_delta_from_content_blocks`,
+  `tests/unit/infrastructure/test_projection_reasoning.py` — извлечение
+  `reasoning.delta` из `content_blocks`, `reasoning_content` и `think`;
+- `tests/unit/ui_reflex/test_projection.py::test_reasoning_delta_accumulates_and_collapses_on_answer` —
+  накопление и авто-сворачивание блока рассуждений в проекции чата;
 - `tests/unit/application/test_tool_events.py` — allowlist и санитизация
   payload;
 - `tests/contract/test_event_payloads.py` — каждый `kind` есть в
@@ -266,4 +309,8 @@ lease и удаление аккаунта хвост не пишут, пото�
 - `tests/unit/ui_reflex/test_projection_activity.py` — отображение строк
   действий и субагента;
 - `tests/e2e/test_reflex_worker_acceptance.py::_assert_activity_block` —
-  сквозной путь executor → журнал → UI для `tool.start/result` и `tool.error`.
+  сквозной путь executor → журнал → UI для `tool.start/result` и `tool.error`;
+- `tests/unit/application/test_worker.py::test_resume_emits_approval_resolved_with_decisions` —
+  квитанция `approval.resolved` в журнале после полного решения batch'а;
+- `tests/unit/ui_reflex/test_projection.py::test_approval_resolved_renders_receipt_and_clears_cards` —
+  строка-квитанция в `ChatView.timeline`.

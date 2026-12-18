@@ -12,7 +12,7 @@ agent_tracing/
 ├── collector.py   # /healthz (или TCP для gRPC), autostart, закрытие сессии
 ├── tracing.py     # setup_tracing / shutdown_tracing / TracingHandle
 ├── masking.py     # MaskingSpanExporter, attributes/events/status, fail-closed
-├── context.py     # trace_context(), run_span_context(), suppressed_tracing()
+├── context.py     # trace_context(), run_span_context(), current_trace_id(), suppressed_tracing()
 └── errors.py      # CollectorUnavailableError / TracingNotInstalledError
 ```
 
@@ -126,6 +126,35 @@ OpenTelemetry-контексте (`contextvars`). Вход и выход дол�
 - `verbose=False`: стандартный вывод Phoenix печатает конфигурацию без
   маскирования; логирование идёт через `MaskingFilter`.
 
+## Корреляция запуска и аннотации оценок
+
+`current_trace_id()` (`context.py`) возвращает 32-hex trace id активного
+OTel-спана или `None`, если трейсинг выключен либо спана нет. Worker читает его
+внутри `run_span_context` при финализации и пишет в nullable `app.runs.trace_id`
+через `COALESCE(%s, trace_id)`: resume без нового спана не затирает ранее
+сохранённый идентификатор. Поле внутреннее и в публичный API-allowlist не входит.
+
+Опция `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED` (дефолт `false`, активируется
+вместе с `PHOENIX_ENABLED=true`) включает best-effort отправку оценки
+лайк/дизлайк/снятие как HUMAN-аннотации в Phoenix:
+
+- оценка `1` → `label=like, score=1`, `-1` → `dislike/-1`, `0` → `cleared/0`;
+- `RateAssistantMessageUseCase` после успешной записи/удаления оценки читает
+  `trace_id` запуска и синхронно с коротким таймаутом адаптера (`1.5` с)
+  вызывает `POST {base_url}/v1/trace_annotations` — без фоновой задачи, чтобы
+  не оставлять сирот; цена — ограниченная задержка ответа UI при включённой
+  опции;
+- payload строится по allowlist: `trace_id`, `name="user_feedback"`,
+  `annotator_kind="HUMAN"`, `result`, `metadata={"run_id": ...}`,
+  `identifier="sisyphus-feedback:<run_id>"`; текст сообщения, промпт, email,
+  `user_id` и `explanation` не отправляются и не маскируются (их нет по
+  построению); TLS CA и bearer-ключ берутся из `PhoenixTracingConfig`;
+- 404 (трейс мог ещё не дойти до коллектора), 5xx, таймаут и сетевой сбой
+  остаются `WARNING` без payload и не меняют сохранённую оценку; повторов и
+  outbox в MVP нет;
+- внешние аннотации хранятся в Phoenix и не удаляются удалением аккаунта или
+  разговора в приложении — это отдельное окно retention оператора Phoenix.
+
 ## TLS, CA и auth
 
 Prod-профиль запрещает внешний коллектор по `http://`. Для локального
@@ -174,5 +203,8 @@ TLS и проксирует OTLP в `phoenix:6006` (топология — [depl
 
 `tests/unit/infrastructure/test_observability.py`,
 `test_tracing_flush.py` (период батча, неблокирующий flush, таймер),
-`test_middleware_logging.py`, `test_logging.py`; `tests/unit/domain/` проверяет
-отсутствие Phoenix в домене/приложении.
+`test_phoenix_annotations.py` (payload/trace lookup/fail-open),
+`test_middleware_logging.py`, `test_logging.py`,
+`tests/unit/agent_core/test_run_span_context.py` (`current_trace_id`);
+`tests/unit/domain/` и contract-тесты проверяют отсутствие Phoenix/agent_core
+в приложении.

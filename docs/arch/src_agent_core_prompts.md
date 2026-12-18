@@ -11,12 +11,12 @@ prompts/
 │                  # parse_system_template, read_system_template
 ├── registry.py    # PromptTemplateSpec, PromptRegistry,
 │                  # isolate_untrusted_block, isolate_user_request,
-│                  # compose_runtime_user_prompt, compose_safe_user_prompt,
-│                  # prompt_trace_context, default_prompt_registry
+│                  # compose_runtime_user_prompt, prompt_trace_context,
+│                  # default_prompt_registry
 └── system/        # md-шаблоны системных промптов (источник текста)
     ├── assistant.md
     ├── support_assistant.md
-    └── subagents/<parent>/<stem>.md
+    └── research_assistant.md
 ```
 
 ## Md-шаблоны системных промптов
@@ -45,13 +45,15 @@ md-файла с поднятием `version` в frontmatter.
 подставляет значения (для системных промптов не используется — они не
 содержат плейсхолдеров). `PromptRegistry` регистрирует и выдаёт шаблон по
 имени и опциональной версии. `default_prompt_registry()` регистрирует
-продуктовые агенты под именами `platform.<stem>`: тело и версия берутся из
+продуктовые агенты под именами `platform.<stem>` (`assistant`,
+`support_assistant`, `research_assistant`): тело и версия берутся из
 `system/<stem>.md`, собственной копии текста реестр не хранит.
 
 ## Промпты субагентов
 
-Дефолт субагента — `SubAgentSpec.system_prompt`, загруженный из
-`system/subagents/<parent>/<stem>.md` спекой. Переопределение задаётся в
+Дефолт субагента — `SubAgentSpec.system_prompt`; в текущей поставке
+субагентов с md-файлами нет (при появлении шаблон живёт в
+`system/subagents/<parent>/<stem>.md`). Переопределение задаётся в
 `[subagent_prompts]` (`config/agents.toml`) по ключу `<agent>/<subagent>` и
 регистрируется в тот же `PromptRegistry` (`register_subagent_prompt` /
 `subagent_prompt`). `register_default_specs` загружает конфигурацию и
@@ -95,6 +97,5 @@ Git остаётся первичным источником истины (ко�
 
 `tests/unit/agent_core/test_system_prompt_loader.py` (контракт md-шаблонов:
 fail-closed, побайтовое соответствие спекам, CRLF, кэш),
-`tests/unit/domain/test_scoring_selection_prompts.py` (PromptRegistry и
-изоляция), `tests/unit/test_run_executor.py` (`compose_runtime_user_prompt` в
-live-пути).
+`tests/unit/agent_core/test_subagent_prompts.py` (PromptRegistry и изоляция),
+`tests/unit/test_run_executor.py` (`compose_runtime_user_prompt` в live-пути).

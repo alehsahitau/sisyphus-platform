@@ -1,9 +1,9 @@
 # Split `WorkspaceState`: substates
 
-**Снимок:** HEAD `855d569` + ResumeState (рабочее дерево). Research-вердикт: разбивать на «плоские» сабстейты
-`class XState(rx.State)`, не на mixin'ы. Полный разрез — стадиями, первые восемь
-срезов (`GoalsState`, `NotificationsState`, `MemoryState`, `McpState`,
-`LlmSettingsState`, `ProfileState`, `RunsState`, `ResumeState`) уже влиты.
+**Снимок:** HEAD `855d569` + `ResearchTasksState`/`CliTokensState` (рабочее дерево). Research-вердикт: разбивать на «плоские» сабстейты
+`class XState(rx.State)`, не на mixin'ы. Полный разрез — стадиями, первые срезы
+(`GoalsState`, `NotificationsState`, `MemoryState`, `McpState`,
+`LlmSettingsState`, `RunsState`, `ResearchTasksState`, `CliTokensState`) уже влиты.
 
 ## Почему не mixin
 
@@ -23,8 +23,8 @@ PrincipalState (user_id, locale, role)
   ├── MemoryState: список, фильтры, паузы, решения      (сделано)
   ├── McpState + LlmSettingsState: секреты сессии        (сделано)
   ├── RunsState: запуски, разговоры, очередь и решения   (сделано)
-  ├── ProfileState / ExperienceState: профиль и опыт           (сделано)
-  ├── ResumeState: варианты, редактор, diff, экспорт      (сделано)
+  ├── ResearchTasksState: фоновые исследования           (сделано)
+  ├── CliTokensState: CLI-токены, показ и отзыв          (сделано)
   └── DocsState: справка, выбор и текст документа        (сделано)
 ```
 
@@ -52,12 +52,13 @@ notice. Секреты MCP/LLM переезжают вместе с соотве
 3. `MemoryState` — сделано: `memory_state.py`, компонент и тесты.
 4. `McpState` + `LlmSettingsState` — сделано: секреты живут в private-state
    своих разделов, `ChatState` читает их через `get_state`.
-5. `RunsState` — сделано: `runs_state.py`; runs, conversations, pending/decisions
-   и export_history переехали вместе, HITL-переходы остались в оркестраторе.
-6. `ProfileState` / `ExperienceState` — сделано: `profile_state.py`; опыт живёт в
-   том же substate, отдельный `ExperienceState` не понадобился.
-7. `ResumeState` — сделано: `resume_state.py`; секции получают notify, маршрут и
-   общий notice остаются в оркестраторе.
+5. `RunsState` — сделано: `runs_state.py`; runs, conversations и
+   pending/decisions переехали вместе, HITL-переходы остались в оркестраторе.
+6. `ResearchTasksState` — сделано: `research_state.py`; список, запуск, отмена
+   и результат фоновых исследований; секции получают notify, маршрут и общий
+   notice остаются в оркестраторе.
+7. `CliTokensState` — сделано: `cli_tokens_state.py`; список, одноразовый показ
+   и отзыв CLI-токенов в настройках.
 8. Финальная чистка residue и полный `make check-all` — сделано: устаревшие
    docstring/архитектурные формулировки поправлены, гейт пройден.
 
@@ -66,6 +67,6 @@ notice. Секреты MCP/LLM переезжают вместе с соотве
 - `make check-all` — 3460 passed (unit/contract, coverage 78.22%),
   198 integration (`--require-db`), 32 E2E + 4 browser.
 - `make reflex-compile` — успешно.
-- `reset_content`/`clear_notice` всех восьми substates покрыты unit-тестами;
+- `reset_content`/`clear_notice` всех substates покрыты unit-тестами;
   секреты MCP/LLM живут в private-state и не публикуются как события;
-  профиль, история и варианты сбрасываются вместе с остальными substates.
+  история, исследования и токены сбрасываются вместе с остальными substates.

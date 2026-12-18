@@ -21,7 +21,7 @@
 src/
 ├── domain/              # сущности (User, Goal), порты (Protocol)
 ├── application/         # DTO, порты, use cases, события и ошибки
-├── bootstrap/           # composition root: AppContainer, entrypoints, tools, agents, cv
+├── bootstrap/           # composition root: AppContainer, entrypoints, tools, agents
 ├── agent_core/          # агентный движок на deepagents
 │   ├── models/          # ProviderProfile (LLMConfig) -> BaseChatModel, health-check
 │   ├── harness/         # HarnessProfile под семейство LLM + ThinkMiddleware
@@ -30,8 +30,10 @@ src/
 │   ├── agents/          # AgentSpec + middlewares + builders + factory -> AgentHandle
 │   ├── mcp/             # клиент, default-deny политика, сборка tools
 │   ├── registry/        # AgentRegistry: кэш AgentHandle, ACL, warmup, persistence
-│   └── persistence/     # AsyncPostgresSaver / AsyncPostgresStore + fallback
-├── infrastructure/      # config, logging, masking, http, parsers, persistence
+│   ├── skills/          # библиотека продуктовых скиллов и backend `/skills/`
+│   ├── persistence/     # AsyncPostgresSaver / AsyncPostgresStore + fallback
+│   └── state_projection.py # проекция состояния графа в события/UI
+├── infrastructure/      # config, logging, masking, http, persistence и адаптеры портов
 └── ui_reflex/           # presentation layer — Reflex
 ```
 

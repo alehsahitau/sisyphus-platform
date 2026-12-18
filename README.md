@@ -4,7 +4,7 @@
 durable-запуски в отдельном worker, а любые значимые действия предлагает
 как подтверждения и применяет только после вашего решения.
 
-**Стек:** Python 3.14.10 · `uv` · Reflex 0.11.0 · deepagents (LangChain/LangGraph) ·
+**Стек:** Python 3.14.10 · `uv` · Reflex 0.12.0 · deepagents (LangChain/LangGraph) ·
 PostgreSQL 16 · Arize Phoenix (опционально).
 **Запуск:** `make.exe up` → <http://localhost:8913> · **Документация:**
 [docs/README.md](docs/README.md)
@@ -37,19 +37,22 @@ PostgreSQL 16 · Arize Phoenix (опционально).
 
 | Возможность | Статус |
 |---|---|
-| Workspace: «Сегодня», чат, история, цели, память, подключения | ✅ |
+| Workspace: «Сегодня», чат, история, цели, исследования, память, подключения | ✅ |
 | Уведомления владельца и поддержка: справка, диагностика запуска | ✅ |
 | Голосовой ввод: локальный STT на CPU, без внешнего сервиса | ✅ |
-| Чат с восстановлением после reload, остановка запуска, оценки ответа | ✅ |
-| HITL: proposal → diff → approve/reject → durable resume | ✅ |
+| Чат с восстановлением после reload, остановка запуска, оценки ответа, рассуждения и live-sync | ✅ |
+| HITL: proposal → diff → approve/reject → durable resume и квитанция `approval.resolved` | ✅ |
 | Durable runs: lease, журнал событий, отмена, переживает рестарт | ✅ |
 | Цели: делегированный результат с бюджетом, шагами и проверкой готовности | ✅ |
+| Фоновые исследования: карточка 1:1 с durable-запуском и системный `research_assistant` | ✅ |
 | Conversation sharing: read-only ссылка со срезом и отзывом | ✅ |
 | Веб-поиск: один инструмент, Exa/ddgs, квоты | ✅ |
+| API `/api/v1` и отзываемые CLI-токены (Bearer) | ✅ |
 | Локальная auth: пользователи, opaque-сессии, лимит входа, CSRF | ✅ |
-| Удаление аккаунта, история экспорта | ✅ |
+| Удаление аккаунта и данных | ✅ |
 | Память v1: semantic/episodic/procedural с подтверждением | opt-in |
 | Пользовательские HTTP MCP-коннекторы: гранты, HITL, аудит | opt-in |
+| Screening вызовов инструментов: режим `shadow`, порты и egress-политика | opt-in |
 | Наблюдаемость: JSON-логи, Phoenix-трейсы, `app.run_metrics` | ✅ (end-to-end trace и SLO-метрики — в работе) |
 | Production-auth, TLS/CSP, multi-tenant | planned |
 
@@ -139,7 +142,7 @@ src/
 ├── domain/          # сущности, value objects, порты; 0 фреймворков
 ├── application/     # DTO, use cases, события, ошибки
 ├── agent_core/      # deepagents: models, harness, agents, mcp, registry, prompts, persistence
-├── infrastructure/  # config, logging, masking, http, search, llm, mcp, export, security
+├── infrastructure/  # config, logging, masking, http, search, llm, mcp, screening, sandbox, storage, support, security
 ├── bootstrap/       # composition root: AppContainer, entrypoints, tools, agents
 └── ui_reflex/       # тонкий Reflex-адаптер: state, components, projection
 ```
@@ -156,7 +159,8 @@ src/
 ## Данные и приватность
 
 - Два слоя: прикладной `app.*` (runs, conversations, proposals, memories, mcp,
-  goals, notifications, users) и LangGraph в схеме `langgraph`; пул `psycopg`
+  goals, notifications, research_tasks, api_tokens, users) и LangGraph в схеме
+  `langgraph`; пул `psycopg`
   общий. Каталог таблиц с владельцем, PII, retention и путём удаления —
   `db/catalog.toml`, эксплуатация — `db/AGENTS.md`.
 - Подтверждаемые данные меняются только через approval use case — проверка
@@ -170,7 +174,7 @@ src/
   тексты промптов и ответов пишет только локальный: `capture_content=true` в
   `config/tracing.toml`, `false` в prod-оверлее.
 - S3 — опциональное хранилище исходных файлов (TTL, fail-closed): без него
-  профильная запись честно отказывает, а не подменяется БД.
+  загрузка файла в S3-режиме честно отказывает, а не подменяется БД.
 - Периметр: loopback в локальном профиле и `0.0.0.0` в контейнере за reverse
   proxy; CORS — явный allowlist, TLS/HSTS/CSP — на прокси.
 

@@ -10,22 +10,36 @@ src/bootstrap/
 ├── __init__.py       # публичный API: AppContainer, create/get/reset_app_container
 ├── container.py      # AppContainer: поля, ensure_runtime_ready, процессный синглтон
 ├── factories/
-│   ├── assembly.py   # линейная сборка create_app_container + публичный веб/memory-extractor
+│   ├── assembly.py   # линейная сборка create_app_container + memory-extractor
+│   ├── auth.py       # build_auth: throttle, сессии, пароли, CLI-токены
+│   ├── engagement.py # build_engagement/build_support: уведомления, цели, агент поддержки
+│   ├── agent_stack.py # build_agent_stack: LLM/MCP-сервисы, middleware deps, регистрация спек
+│   ├── agent_options.py # продуктовый каталог агентов для UI
+│   ├── research.py   # build_research_services/build_research_progress: фоновые исследования
+│   ├── screening.py  # build_screening: определения задач и wiring middleware
+│   ├── speech.py     # create_transcription_service: локальный STT
+│   ├── storage.py    # StorageBundle и сборка PostgreSQL-хранилищ
 │   ├── persistence.py # PostgreSQL-привязка, bootstrap-пользователь, maintenance-хуки
 │   ├── runs.py       # RunStackDeps/RunStack и build_run_stack для обоих этапов
 │   └── mcp.py        # discovery MCP, декорация спек (HITL, required tools)
 ├── entrypoints/
+│   ├── _common.py    # общие коды выхода (EXIT_UNAVAILABLE=2, EXIT_ALREADY_RUNNING=4), unified-флаг, _lock_dsn/_memory_config
 │   ├── worker.py     # durable run-worker (python -m src.bootstrap.entrypoints.worker)
 │   ├── memory_worker.py # extraction worker (python -m src.bootstrap.entrypoints.memory_worker)
+│   ├── task_worker.py # unified task-worker: run + memory jobs в одном процессе (оба lock)
+│   ├── runtime_warmup.py # прогрев провайдеров и базовых графов до первого хода
+│   ├── disable_user.py # CLI выключения аккаунта с отзывом сессий (требует PostgreSQL)
 │   └── create_user.py # CLI provisioning через контейнер (требует PostgreSQL)
 ├── tools/
 │   ├── tool_catalog.py # TOOL_CRITICALITY и side-effect-множество инструментов
 │   ├── memory_tools.py # search_memory/propose_memory/propose_procedure
 │   ├── search_tools.py # веб-поиск за одним инструментом
-│   ├── support_tools.py # справка и черновик обращения в поддержку
+│   ├── support_tools.py # read-only справка и диагностика запуска для агента поддержки
 │   ├── user_mcp_tools.py # инструменты пользовательских MCP-серверов
 │   ├── tool_bundles.py # именованные наборы инструментов по агентам
 │   └── tool_envelope.py # ok/fail envelope для tool call
+├── support/
+│   └── proposals.py  # SupportProposalGateway: серверный черновик обращения в GitHub
 ├── agents/
 │   └── user_agents.py # per-user граф с MCP-инструментами и LRU-кэшем
 └── factories/
@@ -40,8 +54,13 @@ src/bootstrap/
 3. `create_app_container(persistence=handle, storage=bundle)` строит use cases,
    `RunCoordinator`, инструменты и `AppContainer` один раз; оба аргумента
    обязательны. `AppContainer.__post_init__` проверяет обязательные поля и
-   называет незаполненное, а включённое LLM-извлечение памяти с несобираемой
-   моделью валит старт вместо тихого baseline.
+   называет незаполненное. Ошибка сборки LLM-extractor при включённом
+   извлечении памяти логируется `ERROR` и деградирует на детерминированный
+   baseline (`assembly._memory_extractor`), не останавливая старт. Доменные блоки собираются
+   фабриками в прежнем порядке: `build_auth` → `build_engagement` →
+   `build_agent_stack` (включая `build_screening`) → `build_support` →
+   `build_run_stack`; каждая получает явные порты и возвращает собранные
+   объекты, инлайн-блоков сборки в контейнере нет.
 4. `ensure_runtime_ready()` выполняет MCP-discovery, bootstrap-пользователя,
    reconcile/TTL и health-check провайдера. Пул и адаптеры он не создаёт и не
    переключает.
@@ -49,12 +68,31 @@ src/bootstrap/
    готовых адаптерах; режим исполнения выводит `resolve_execution_mode`:
    `memory` → `inprocess/test_storage`, PostgreSQL → `worker` или
    `inprocess/mode_inprocess`.
+6. Справка собирается в контейнере как `UserDocsService(catalog=FileDocsCatalog())`
+   и доступна UI через поле `user_docs_service`; дисковый адаптер живёт в
+   `src/infrastructure/support/user_docs.py`, поэтому application не читает
+   файлы. Общий кэш подтверждения credential (`ConfirmationCache`, окно
+   перепроверки, stale-limit и ограничение размера) находится в
+   `src/application/identity/confirmation.py`; cookie-сессия подтверждается
+   `confirm_session`/`SessionConfirmation` из `application/identity/auth.py`.
+   PostgreSQL-адаптеры identity выполняют scrypt
+   (`verify_password`/`burn_password_check`/`hash_password`) через
+   `asyncio.to_thread`, не блокируя event loop.
 
 Тестовый контейнер собирается `tests.support.container.build_test_container`:
 он передаёт memory-handle и `StorageBundle` из `tests.support.storage`.
 `tests.support` не импортируется из `src`, integration, scripts или devtools.
 Тип поля контейнера — порт хранилища; конкретная реализация выбирается при
 сборке, поэтому `bind_run_storage`/`.use(...)` в runtime отсутствуют.
+
+Канон новой backend-фичи: отдельный `factories/<имя>.py` с `build_<имя>(...)`
+(явные входы и выходы, без глобалей), поле контейнера и одна строка вызова в
+`create_app_container`. Образец — screening: его фабрика занесла в
+`assembly.py` только импорт, гейт и wiring. Инлайн-блоки в
+`create_app_container` — переводимый в фабрики долг, не образец для
+копирования. Новое поле `MiddlewareDependencies` коммитится отдельно от
+логики фичи: слот и его использование — разные крупные шаги (§7 корневого
+AGENTS.md).
 
 ## Provisioning пользователя
 
@@ -76,9 +114,10 @@ handle не PostgreSQL: in-memory пользователь не пережива
 - `AppContainer` — единственный владелец жизненного цикла пула и адаптеров.
 - UI получает use cases, запросы и узкие сервисы, а не репозитории: диагностику
   отдаёт `GetRuntimeStatusQuery`, изменение MCP-каталога —
-  `UserMCPChangeService`. Контрактный тест запрещает UI читать
-    поля репозиториев и адаптеров (`proposals`/`persistence_handle`/
-  `user_agent_provider` и другие).
+  `UserMCPChangeService`, справку — `user_docs_service` (`UserDocsService`).
+  Контрактный тест запрещает UI читать
+  `proposals`/`persistence_handle`/`user_agent_provider` и другие поля
+  адаптеров.
 - Один run-worker по умолчанию (multi — по флагу) и отдельный memory-worker —
   [worker_instances](./worker_instances.md).
 - Инструменты подключаются здесь, спеки остаются декларативными.
@@ -101,7 +140,6 @@ handle не PostgreSQL: in-memory пользователь не пережива
 ## Тесты
 
 `tests/unit/agent_core/`,
-`tests/unit/test_variant_tools.py`,
 `tests/contract/test_clean_architecture_contracts.py`,
 `tests/unit/test_worker_entrypoint.py`,
 `tests/unit/test_memory_worker_entrypoint.py`,

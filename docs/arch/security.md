@@ -14,11 +14,16 @@
   `src/ui_reflex/runtime/framework_config.py`. После создания `rx.Config` проверяется
   **effective** значение: framework применяет `REFLEX_CORS_ALLOWED_ORIGINS` уже
   после наших проверок, поэтому `REFLEX_*=*` не расширяет allowlist, а валит старт.
-- **`state_auto_setters`** — дефолт Reflex 0.11.0 (`False`); явная передача
+- **`state_auto_setters`** — дефолт Reflex 0.12.0 (`False`); явная передача
   аргумента deprecated и не задаётся (инвариант проверяет
   `tests/unit/ui_reflex/test_run.py`).
-- TLS/HSTS/CSP/rate limits — на reverse proxy. CSP сначала проверяется в
-  `Report-Only`: Reflex/Vite используют inline-скрипты.
+- TLS/HSTS/CSP/rate limits — на reverse proxy. Prod-like nginx
+  (`deploy/nginx/nginx.conf`) выставляет `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: strict-origin-when-cross-origin`, HSTS и базовый CSP
+  (`base-uri 'self'; frame-ancestors 'self'; object-src 'none'`, без
+  `script`/`style` из-за inline-скриптов Reflex). Для `/share/` включены
+  `access_log off` и `Referrer-Policy: no-referrer`: capability-токен в URL не
+  попадает в access-лог и Referer.
 - `X-Forwarded-For` учитывается только при `REFLEX_TRUSTED_PROXY_HOPS > 0`;
   по умолчанию proxy-заголовки игнорируются.
 
@@ -98,7 +103,7 @@ compose: отрицательная LAN-проверка остаётся руч
 
 ### Периметр S3
 
-Исходные байты загруженных файлов лежат в S3-совместимом хранилище, поэтому у него тот же
+Опциональное объектное хранилище S3 лежит вне PostgreSQL, поэтому у него тот же
 принцип: dev-порт только на loopback, prod-like — только внутри docker-сети.
 
 | Контур | Где слушает | Доступно из LAN |
@@ -121,16 +126,27 @@ compose: отрицательная LAN-проверка остаётся руч
 - **Базовая auth (не production OIDC).** `app.users` хранит scrypt-хеш пароля,
   `app.sessions` — SHA-256 opaque-токена. Токен выдаёт HTTP-граница
   (`src/ui_reflex/auth/routes.py`, смонтирована через `api_transformer`) как
-  `Set-Cookie: HttpOnly; Secure; SameSite=Lax` с `__Host-`-префиксом; JS его не
-  видит, состояние читает cookie из handshake (`self.router.headers.cookie`).
+  `Set-Cookie: HttpOnly; Secure; SameSite=Lax` с `__Host-`-префиксом
+  (`__Host-sisyphus_sid`); JS его не видит, состояние читает cookie из
+  handshake (`self.router.headers.cookie`). В защищённом режиме
+  `read_session_cookie` принимает только `__Host-`-имя, а legacy-cookie
+  `sisyphus_sid` читается лишь при `SISYPHUS_SESSION_COOKIE_SECURE=0` иначе
+  подсунутая cookie без `Secure`/`__Host-` обходила бы защиту
+  (`tests/unit/ui_reflex/test_auth_routes.py`: `test_read_session_cookie_accepts_only_host_cookie_in_secure_mode`,
+  `test_read_session_cookie_parses_both_names_in_insecure_mode`).
   `user_id` и роль берутся только из проверенной сессии, не из payload.
   Единственное исключение — `SISYPHUS_SESSION_COOKIE_SECURE=0`: он снимает
-  `Secure` и `__Host-` (cookie `sisyphus_sid`) и допустим только на
-  plain-HTTP стенде. `APP_ENV=prod` требует явного `=1`; это проверяет
-  `scripts/ops/production_preflight.py`.
+  `Secure` и `__Host-` и допустим только на plain-HTTP стенде. `APP_ENV=prod`
+  требует явного `=1`; это проверяет `scripts/ops/production_preflight.py`.
 - **CSRF-барьер HTTP-мутаций** — обязательный заголовок `X-Sisyphus-CSRF`
   (кросс-сайтовый браузер не поставит его без preflight) + сверка `Origin`/
   `Sec-Fetch-Site` с тем же effective-allowlist, что и CORS; `SameSite=Lax`.
+- **Лимит JSON-тела `/auth/*`.** `AuthBodyLimitMiddleware`
+  (`src/ui_reflex/auth/body_limit.py`) ограничивает `POST`/`PUT`/`PATCH` под
+  `/auth/` размером `MAX_AUTH_BODY_BYTES = 32 КиБ`: проверяются заявленный
+  `Content-Length` и фактический поток, превышение даёт `413 payload_too_large`
+  до обработчика и чтения остатка тела; ответ помечается `no-store`. Тесты —
+  `tests/unit/ui_reflex/test_auth_body_limit.py`.
 - **Bootstrap и provisioning.** Пользователь создаётся из `SISYPHUS_BOOTSTRAP_*`;
   в `APP_ENV=prod` роль `admin` без `SISYPHUS_BOOTSTRAP_ALLOW_ADMIN=1` не
   создаётся, а `scripts/ops/production_preflight.py` требует, чтобы
@@ -153,20 +169,40 @@ compose: отрицательная LAN-проверка остаётся руч
 - **Восстановление пароля.** `app.password_reset_tokens` хранит только SHA-256
   одноразового токена, TTL — 15 минут, выдача нового токена гасит прежние.
   Запрос ссылки отвечает одинаково для существующего, несуществующего и
-  выключенного аккаунта. Успешная смена пароля атомарно меняет `password_hash` и
-  отзывает все сессии пользователя; текущая cookie удаляется, вход — заново.
-  Без SMTP production возвращает `mail_not_configured` до обращения к БД;
-  на стенде `APP_ENV != prod` ссылка приходит в ответе и не логируется.
+  выключенного аккаунта. База reset-ссылки не берётся из заголовка `Host`:
+  `_canonical_reset_base_url` предпочитает `UiConfig.brand.public_base_url`, а
+  без него принимает origin запроса только если он входит в effective
+  `allowed_origins()`; иначе отвечает `400 invalid_request` и пишет WARNING без
+  значения хоста. Успешная смена пароля атомарно меняет `password_hash` и
+  отзывает все сессии пользователя и его CLI-токены; текущая cookie удаляется,
+  вход — заново. Без SMTP production возвращает `mail_not_configured` до
+  обращения к БД; на стенде `APP_ENV != prod` ссылка приходит в ответе и не
+  логируется.
   Время ответа для существующего и несуществующего аккаунта может отличаться
   (выдача токена и запись в БД против пустого ответа): это принятый риск, потому
   что тело и статус одинаковы, а частоту ограничивает throttle. Выравнивание
   задержки искусственной паузой не делается — оно само становится таймером
   нагрузки.
+- **CLI-токены (Bearer).** `app.api_tokens` хранит SHA-256 токена и его первые
+  восемь символов; сырое значение показывается один раз при создании и в БД не
+  попадает. `Authorization: Bearer` действует только на `/api/v1`; при его
+  наличии cookie **не** рассматривается — иначе браузер с живой сессией
+  маскировал бы отозванный CLI-токен. Неверный, отозванный, истёкший и чужой
+  токен дают единый `401 unauthenticated`: клиент не должен отличать «никогда не
+  существовал» от «отозван». Создавать токен может только cookie-сессия
+  (`403 cookie_required` для Bearer) — иначе утечка одного токена давала бы вечную
+  persistence; CSRF-барьер обязателен только cookie-пути, потому что Bearer не
+  является ambient credential. Проверка кэшируется в процессе на 5 секунд, как
+  подтверждение сессии, поэтому гарантия отзыва — **не позже 5 секунд**
+  (мгновенная инвалидация уже выданного ответа не заявляется). Неудачные
+  проверки считаются throttle-ключом `token:<32 hex SHA-256>`; недоступная БД
+  отвечает `503 auth_unavailable`, а не `401`, чтобы CLI не удалял рабочий токен
+  из-за сбойной проверки.
 - **Отключение аккаунта (disable).** `app.users.disabled_at` пишется вместе с
-  отзывом всех сессий и гашением неиспользованных reset-токенов в одной
-  транзакции (CLI `disable_user`), поэтому выключенный аккаунт не продолжает
-  работать по старой cookie, а старая ссылка из письма не действует до TTL.
-  Проверка стоит в
+  отзывом всех сессий, CLI-токенов и гашением неиспользованных reset-токенов в
+  одной транзакции (CLI `disable_user`), поэтому выключенный аккаунт не
+  продолжает работать по старой cookie или Bearer, а старая ссылка из письма не
+  действует до TTL. Проверка стоит в
   `SessionAuthService.authenticate` и `resolve`: вход отклоняется тем же ответом,
   что неверный пароль, а `resolve` возвращает `None`. Окно кэша
   `PrincipalState.ensure_valid` ограничивает задержку пятью секундами. Данные
@@ -213,6 +249,13 @@ compose: отрицательная LAN-проверка остаётся руч
   git, а `.dockerignore` пропускает в контекст сборки только `environment/.env*.sample`:
   ключи и DSN не запекаются в образ. Профиль `prod` не читает `.env.local` —
   локальный файл разработчика не может изменить production-стенд.
+- **Production preflight fail-fast.** `scripts/ops/production_preflight.py`
+  блокирует релиз (`status=blocked`, exit 1), если `REFLEX_SECRET_KEY`
+  отсутствует, короче 32 байт или совпадает с заглушкой, `APPLICATION_KEY`
+  пуст или выглядит заглушкой, а также если S3-креды пустые или равны
+  дефолтам compose/sample (проверяются оба имени `STORAGE_S3__*` и
+  `SISYPHUS_S3_*`). Отчёт содержит причину, значения секретов и дефолтов в
+  вывод не попадают.
 - **Release и runtime разделены.** `sisyphus_migrator` делает DDL и LangGraph
   setup; `sisyphus_user` получает только DML. `app.schema_migrations` для
   runtime read-only: ledger нельзя менять из приложения.
@@ -228,6 +271,12 @@ compose: отрицательная LAN-проверка остаётся руч
   system/user API keys, а не правкой env в работающем процессе.
 - **Ошибки не раскрывают секреты.** Недоступный коллектор/БД даёт `503` или
   выключенный трейсинг, а не traceback с DSN, cookie или токеном.
+- **Аннотации оценок в Phoenix.** Opt-in `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED`
+  отправляет в `POST /v1/trace_annotations` только `trace_id` запуска, `run_id`,
+  оценку и label/score; текст ответа, промпт, email и `user_id` не уходят,
+  payload не маскируется, потому что запрещённых полей в нём нет. Внешние
+  аннотации не удаляются удалением аккаунта/разговора и живут по retention
+  Phoenix; сбой публикации (404/5xx/таймаут) — `WARNING` без payload.
 
 ## Шифрование at rest
 
@@ -260,16 +309,17 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 |---|---|---|---|
 | `app.users` | username, email, scrypt-хеш пароля, роль, `locale`, `disabled_at` | personal | до удаления аккаунта |
 | `app.sessions` | SHA-256 opaque-токена, TTL, revoke | personal | сутки после истечения (`purge_expired_sessions`) |
+| `app.api_tokens` | SHA-256 CLI-токена и его первые 8 символов, имя, `last_used_at`, `expires_at`, `revoked_at`; сырого значения нет | personal | до удаления аккаунта + 30 дней после отзыва или истечения (`purge_revoked_api_tokens`) |
 | `app.password_reset_tokens` | SHA-256 reset-токена, TTL, `used_at` | personal | сутки после истечения (`purge_expired_password_reset_tokens`) |
 | `app.deleted_users` / `app.deleted_user_threads` | user_id и thread-id удалённого аккаунта без содержимого | personal | переживает удаление аккаунта: нужны fencing и повторная очистка |
 | `app.deleted_conversations` | conversation_id, user_id и время удаления разговора без содержимого | personal | 30 дней (`purge_deleted_conversations`): блокирует пересоздание удалённого чата |
 | `app.proposals` / `app.decisions` / `app.operations` | `before_text`/`after_text` предложений, решение, журнал write-операций | sensitive | 180 дней вместе с запуском (`purge_terminal_runs`) |
-| `app.conversations` | заголовок из первого хода, владелец | sensitive | 6 месяцев неактивности; удаление разговора владельцем |
-| `app.messages` | текст пользователя и ответов | sensitive | 6 месяцев (`purge_inactive_conversations`); удаление разговора владельцем |
+| `app.conversations` | заголовок из первого хода, владелец, вид (`chat`/скрытый `research`) | sensitive | обычные `chat` — 6 месяцев неактивности; скрытые `research` — до удаления аккаунта; удаление разговора владельцем |
+| `app.messages` | текст пользователя и ответов | sensitive | обычные `chat` — 6 месяцев (`purge_inactive_conversations`), скрытые `research` — до удаления аккаунта; удаление разговора владельцем |
 | `app.run_inputs` | prompt и кратковременные секреты MCP/LLM-провайдера | sensitive | до терминала запуска; секреты — сразу после claim |
 | `app.run_messages` | очередь сообщений пользователя в активном запуске | sensitive | текст — до доставки или терминала запуска (при терминале обнуляется, `purge_run_messages` удаляет строку через сутки); аккаунт — явное удаление по `user_id`, каскад от `app.runs` |
 | `app.run_events` | дельты, финальный текст, payload `run.terminal` | sensitive | 30 дней (`purge_terminal_run_events`) |
-| `app.runs` | идентификаторы, статусы, коды ошибок, несекретные имена требуемых ключей (`required_credentials`); значения секретов не хранятся | personal | 180 дней (`purge_terminal_runs`) |
+| `app.runs` | идентификаторы, статусы, коды ошибок, несекретные имена требуемых ключей (`required_credentials`), 32-hex `trace_id` спана для корреляции с Phoenix; значения секретов не хранятся | personal | 180 дней (`purge_terminal_runs`) |
 | `app.run_metrics` | токены, стоимость, причина деградации без текста | personal | 180 дней (`purge_terminal_runs`) |
 | `app.conversation_shares` | SHA-256 токена ссылки | personal | до удаления разговора; отзыв владельцем |
 | `app.message_feedback` | лайк/дизлайк ответа | personal | до удаления разговора |
@@ -277,6 +327,7 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 | `app.memories` | содержание памяти | sensitive | до удаления аккаунта; superseded/expired — 180 дней, удалённые — 30 дней (`purge_expired_memories`) |
 | `app.goals` | контракт цели и ссылка на артефакт | sensitive | до удаления аккаунта |
 | `app.goal_runs` | связь цели с запусками и расход | personal | до удаления аккаунта; каскад от цели |
+| `app.research_tasks` | название, вопрос исследования, статус и ссылка на скрытый запуск | sensitive | до удаления аккаунта |
 | `app.memory_events` | аудит памяти без content | personal | 180 дней (`purge_memory_events`) |
 | `app.memory_jobs` | ссылка на сегмент запуска, эпоха, статус | personal | 30 дней (`purge_expired_memories`) |
 | `app.memory_user_state` | ревизия и эпоха пользователя | personal | до удаления аккаунта |
@@ -289,14 +340,14 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 | `langgraph.store` | namespace-записи (legacy-строки прежних версий) | sensitive | до удаления аккаунта, sweep аккаунта |
 | логи и спаны Phoenix | маскированные фрагменты (production); локально контент виден для отладки | personal | `MaskingSpanExporter`, в production `capture_content=False` |
 
-Бакет `sisyphus-files` содержит только исходные байты загруженных файлов и их
-технические метаданные; извлечённый текст и производные данные остаются в
-PostgreSQL.
-Ключ объекта — случайный id без имени пользователя, email и исходного имени
-файла. Бакет не входит в `pg_dump`: после restore исходник может отсутствовать,
-и это ожидаемое состояние, а не повреждение БД. Lifecycle (`Expiration.Days=3`)
-ограничивает остаток после сбоя очистки; приложение удаляет объект при удалении
-документа и аккаунта. Подробности — [src_infrastructure_storage](./src_infrastructure_storage.md).
+Бакет `sisyphus-files` — опциональное внешнее объектное хранилище
+(`S3ObjectStore`, задел под тяжёлые вложения; продуктовой загрузки документов
+и извлечения текста в базе нет). Ключ объекта — случайный id без имени
+пользователя, email и исходного имени файла. Бакет не входит в `pg_dump` и не
+восстанавливается из дампа. Lifecycle (`Expiration.Days=3`) ограничивает
+остаток после сбоя очистки; при удалении аккаунта приложение best-effort
+удаляет объекты по префиксу `documents/<user_id>/`. Подробности —
+[src_infrastructure_storage](./src_infrastructure_storage.md).
 
 Без персональных данных: `app.mcp_server_tools` (схемы инструментов),
 `langgraph.checkpoint_migrations` и `langgraph.store_migrations`
@@ -315,6 +366,9 @@ PostgreSQL.
   удаляется, либо отклоняется `AccountDeletedError`. Для истории тот же lock и
   проверка стоят в `upsert` разговора: поздняя запись не пересоздаёт разговор
   удалённого пользователя после `DELETE app.conversations`.
+- **Credential.** В той же транзакции удаляются `app.sessions` и
+  `app.api_tokens`: после commit ни cookie, ни CLI-токен доступа не дают. Токен
+  перестаёт подтверждаться не позже окна перепроверки (5 секунд).
 - **Исполнение.** Worker проверяет tombstone на claim (терминальный `cancelled`
   без запуска графа) и в каждом heartbeat (кооперативная остановка активного
   запуска). Memory jobs после отзыва не ставятся.
@@ -324,12 +378,16 @@ PostgreSQL.
   схемах `langgraph` и `public`. Повтор безопасен; занятый advisory lock
   пропускает тик с WARNING.
 - **Границы.** Tombstone не отменяет backup/restore и не удаляет логи/Phoenix;
-  они остаются отдельными окнами retention. In-memory режим не durable: tombstone
-  живёт до рестарта процесса.
-- **S3.** Удаление аккаунта удаляет объекты пользователя отдельным идемпотентным
-  вызовом; если он не удался, lifecycle бакета ограничивает остаток тремя днями.
-  Бакет не входит в дамп БД, поэтому replay удалений после restore не возвращает
-  исходные файлы сам по себе.
+  они остаются отдельными окнами retention. Внешние HUMAN-аннотации оценок в
+  Phoenix (opt-in `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED`) тоже не удаляются
+  удалением аккаунта или разговора: payload содержит только `trace_id`,
+  `run_id`, оценку и label/score без текста сообщения, промпта, email и
+  `user_id`, но хранится в Phoenix по правилам retention оператора.
+  In-memory режим не durable: tombstone живёт до рестарта процесса.
+- **S3.** Удаление аккаунта best-effort удаляет объекты пользователя по префиксу
+  `documents/<user_id>/`; если очистка не удалась, lifecycle бакета ограничивает
+  остаток тремя днями. Бакет не входит в дамп БД, поэтому replay удалений после
+  restore не возвращает объекты сам по себе.
 
 ## Удаление разговора: мягкое удаление и неделя хранения
 
@@ -387,8 +445,11 @@ logout.
   См. [ADR](../plans/adr_pii_encryption.md).
 - Маскирование секретов/PII — `src/infrastructure/masking`; фильтр стоит на
   логгере, включая namespace `src.*`.
-- Phoenix в production использует `capture_content=False`; спаны не содержат
-  пользовательские тексты, email, ключей. Локальный профиль включает контент для отладки. При недоступном
+- Phoenix в production использует `capture_content=False`: включение
+  `capture_content=True` запрещено инвариантом
+  `PhoenixTracingConfig.check_invariants` (старт падает), потому что промпты и
+  пользовательские тексты уехали бы в спаны; спаны не содержат email и
+  ключей. Локальный профиль включает контент для отладки. При недоступном
   коллекторе и `required=False` приложение деградирует.
 - Вход worker'а (`app.run_inputs`) содержит prompt и удаляется после терминала.
 - Retention: журнал запусков — 30 дней, неактивные разговоры — 6 месяцев,
@@ -415,7 +476,8 @@ allowlist полей — [reference/events](../reference/events.md). «Без PI
 | Публичный share-срез | `app.conversations`/`app.messages` до `snapshot_seq` | заголовок, сообщения и `caveat` | `app.run_events`, HITL, память, продолжение разговора |
 
 Для `tool.start/result/error`/`delegation.*` действует allowlist из
-`src/application/tool_events.py`: в payload попадают только перечисленные поля.
+`src/application/tool_events.py`: в
+payload попадают только перечисленные поля.
 `tool.detail` собирается там же, но проходит маскирование в projection и
 подчиняется отдельному классу «Превью инструментов». Остальные события не
 получают такой гарантии автоматически — их содержимое ограничено retention и
@@ -432,10 +494,39 @@ allowlist полей — [reference/events](../reference/events.md). «Без PI
   только провайдер, длина/хэш запроса и длительность. Результаты — недоверенные
   данные; полный текст — через SSRF-safe fetch. `SEARCH_ENABLED` выключает поиск
   целиком.
+- **Сетевая политика и SSRF.** `src/domain/net_policy.py::is_forbidden_ip` —
+  единая проверка для `UrlGuard`: запрещены private/loopback/link-local/
+  reserved/multicast/unspecified, IPv4-embedded (`::ffff:0:0/96`) и
+  NAT64/6to4/Teredo-диапазоны (`64:ff9b::/96`, `64:ff9b:1::/48`, `2002::/16`,
+  `2001::/32`). `parse_host_ip` разбирает IP-литералы, включая альтернативные
+  IPv4-формы `inet_aton` (`127.1`, octal `0177.0.0.1`, `0x7f000001`, decimal
+  `2130706433`, 1–4 части), с нормализацией завершающей точки и скобок;
+  `is_forbidden_host` нормализует регистр/точку и запрещает `.localhost` и
+  внутренние суффиксы. `UrlGuard` проверяет IP-литералы через `parse_host_ip` и
+  каждый адрес DNS-ответа (`ensure_public_host` в `to_thread` для async и
+  `ensure_public_host_sync` для sync-сборки модели), кэш 30 с, не более 1024
+  хостов; DNS-rebinding остаётся остаточным риском. `is_forbidden_host`/`is_forbidden_ip`
+  общие для SSRF-гарда, LLM-провайдеров и MCP.
+- **Браузерный рендер внешних страниц.** `PlaywrightPublicWeb` разрешает
+  странице только чтение: изменяющие HTTP-методы обрываются, каждый запрос
+  (включая субресурсы) проходит SSRF-гард. WebSocket-запросы перехватываются
+  `context.route_web_socket` и закрываются без соединения с сервером
+  (код 1008, без `connect_to_server`); если API блокировки недоступен, рендер
+  отказывает `SourceUnavailableError` — fail-closed, а не обход гарда. Тесты —
+  `tests/unit/infrastructure/test_rendered_web.py`.
 - **Пользовательский LLM-провайдер.** Ключ живёт в памяти сессии и в
-  `app.run_inputs.secrets` до claim; в `app.user_llm_providers` его нет. URL
-  проверяется от приватных/metadata-адресов, если пользователь явно не разрешил
-  локальную сеть. DNS-rebinding остаётся остаточным риском.
+  `app.run_inputs.secrets` до claim; в `app.user_llm_providers` его нет.
+  `validate_user_base_url` статически проверяет URL и запрещает loopback,
+  private/metadata, альтернативные IPv4-формы, `.localhost` и NAT64/6to4/Teredo
+  (через `parse_host_ip`/`is_forbidden_ip`); `allow_private=True` — явное
+  согласие пользователя на локальную модель — снимает запрет приватных адресов,
+  но синтаксис URL проверяется всё равно. Сборка модели
+  (`build_user_chat_model`) дополнительно делает синхронный DNS-резолв
+  (`UrlGuard.ensure_public_host_sync`) и при внутреннем или неразрешимом адресе
+  поднимает `ProviderConfigError`; `probe_user_provider` проверяет URL и DNS
+  (`ensure_public_host`) до сетевого probe и при отказе возвращает
+  `(False, 'connection_failed')` с WARNING `unsafe_url`. DNS-rebinding остаётся
+  остаточным риском.
 - **Пользовательский MCP.** Ключ сервера хранится только в RAM: в сессии UI и в
   credential-store worker'а по `(user_id, run_id, server_id)`; в БД — до claim в
   `app.run_inputs.secrets`. Ключ, переданный при приёме, — снимок запуска: смена
@@ -444,15 +535,17 @@ allowlist полей — [reference/events](../reference/events.md). «Без PI
   worker-копия живёт до `clear_run` или TTL 2 ч. Это не расширяет права:
   `tool_allowed` проверяется перед каждым вызовом, поэтому удаление сервера и
   отзыв гранта действуют немедленно, даже пока токен ещё в памяти.
-- Загруженные документы и веб-страницы — недоверенные данные; `compose_runtime_user_prompt`
-  отделяет `user_request` от `untrusted_data`.
+- Внешние веб-страницы и результаты инструментов — недоверенные данные;
+  `compose_runtime_user_prompt` отделяет `user_request` от `untrusted_data`.
 
 ## Открытые решения
 
 - Production auth: OIDC+PKCE/BFF, Enterprise AuthPlugin или local-dev (см.
   [plan](../plans/plan.md)); текущая базовая сессия — промежуточный контур.
 - MFA/passkeys и production OIDC (HttpOnly-cookie и CSRF уже реализованы).
-- TLS/CSP/reverse proxy и event-level лимиты.
+- Production ingress: OIDC/BFF, расширенный CSP с `script`/`style`, rate
+  limiting и event-level лимиты; базовые HSTS/CSP/security headers и `/share/`
+  без access-лога уже в prod-like nginx.
 - Публичный `SpanExporter` вместо мутации приватных полей OTel.
 - Negative-тесты прямыми событиями через реальный dispatch.
 
@@ -466,7 +559,9 @@ allowlist полей — [reference/events](../reference/events.md). «Без PI
 - [ ] Production OIDC/MFA выбраны.
 - [ ] Каждый handler и data query проверяет владельца/роль.
 - [ ] CORS/Origin проверены на реальном Socket.IO.
-- [ ] CSP Report-Only → enforce; TLS/HSTS на proxy.
+- [x] Базовые HSTS/CSP/security headers и `/share/` без access-лога в nginx
+      (`deploy/nginx/nginx.conf`); расширенный CSP с `script`/`style` — отдельное
+      решение.
 - [x] Периметр Phoenix: loopback-публикация и auth на prod-like закреплены
       contract-тестом.
 - [ ] Отрицательная LAN-проверка выполнена с другого хоста и записана. Без неё

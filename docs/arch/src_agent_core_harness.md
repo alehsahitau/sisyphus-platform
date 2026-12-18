@@ -44,10 +44,14 @@ harness/
 
 ## Инварианты (`HarnessConfig.check_invariants`)
 
-- `ollama`: `tool_call_format='hermes'`, `forbid_react_stopwords=True`;
+- семья `qwen3` (в любой секции провайдера): `tool_call_format='hermes'` и
+  `forbid_react_stopwords=True`;
+- `ollama`: локальный сервинг opt-in, секция допускает любое `family`;
+  семейство модели определяется по идентификатору (`qwen3`/`qwen-3`/`qwq`),
+  не-qwen3 модель без своего семейства получает `openai_compatible`;
 - `mistral`: `strict_json_schema=True`;
 - `codestral`: `supports_tool_calling=False`;
-- каждая секция: `family` совпадает с именем секции (`[claude]` не может
+- остальные секции: `family` совпадает с именем секции (`[claude]` не может
   описывать `qwen3`) — от `family` зависят passback `reasoning_content` и
   атрибуты спанов.
 
