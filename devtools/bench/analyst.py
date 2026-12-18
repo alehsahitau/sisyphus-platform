@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -168,17 +169,24 @@ def ask_analyst(
     *,
     model: Any | None = None,
     history: Sequence[dict[str, str]] | None = None,
+    provider: str | None = None,
+    model_name: str | None = None,
 ) -> dict[str, str]:
     """Ответить на вопрос по результатам; при запросе визуализации вернуть HTML.
 
     Возвращает `{'text': ..., 'html': ...}`; `html` заполнен только для
-    визуализации и уже очищен для sandbox-iframe.
+    визуализации и уже очищен для sandbox-iframe. Провайдер/модель по умолчанию
+    берутся из `BENCH_ANALYST_PROVIDER`/`BENCH_ANALYST_MODEL`, затем из
+    штатного `LLMConfig`.
     """
     visual = _is_visual_request(question)
     if model is None:
         from src.agent_core.models import get_chat_model  # noqa: PLC0415 - модель нужна только при запросе без инъекции
 
-        model = get_chat_model()
+        resolved_provider = (provider or os.getenv('BENCH_ANALYST_PROVIDER') or '').strip() or None
+        resolved_model = (model_name or os.getenv('BENCH_ANALYST_MODEL') or '').strip() or None
+        kwargs: dict[str, Any] = {'model': resolved_model} if resolved_model else {}
+        model = get_chat_model(resolved_provider, **kwargs) if resolved_provider else get_chat_model(**kwargs)
     from langchain_core.messages import HumanMessage, SystemMessage  # noqa: PLC0415 - ленивый импорт LLM-зависимости
 
     messages: list[Any] = [

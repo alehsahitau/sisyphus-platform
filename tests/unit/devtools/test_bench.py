@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -34,10 +35,19 @@ from devtools.bench.phoenix_sink import sync_runs_to_phoenix
 from devtools.bench.report import build_report
 from devtools.bench.runs import BenchRunError, import_run, load_runs, summarize_run
 from devtools.bench.sources import pull_benchmarks
-from langchain_core.messages import AIMessage
+from devtools.bench.wrappers import pinchbench_agent as pinch_wrapper
+from devtools.bench.wrappers.pinchbench_agent import (
+    _prepare_workspace,
+    _select_tasks,
+    _split_task_ids,
+    _transcript_from_messages,
+)
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+import src.agent_core.models as models_module
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -337,8 +347,8 @@ async def _noop_shutdown() -> None:
     return None
 
 
-async def test_phoenix_sink_exports_spans_without_prompts_or_error_text(tmp_path: Path) -> None:
-    """Phoenix sink отправляет OTLP-спаны с метриками, не сливая prompt/output/error."""
+async def test_phoenix_sink_exports_metrics_and_local_dev_content(tmp_path: Path) -> None:
+    """В локальном dev-профиле Phoenix sink сохраняет prompt/output/error/PII в спанах."""
     paths = BenchPaths.resolve(tmp_path / 'bench')
     source = tmp_path / 'run.jsonl'
     source.write_text(
@@ -366,7 +376,7 @@ async def test_phoenix_sink_exports_spans_without_prompts_or_error_text(tmp_path
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     tracer = provider.get_tracer('test-bench')
 
-    result = await sync_runs_to_phoenix(paths, tracer=tracer, now=_NOW)
+    result = await sync_runs_to_phoenix(paths, tracer=tracer, capture_content=True, now=_NOW)
 
     assert result.status == 'exported'
     assert result.run_count == 1
@@ -385,9 +395,40 @@ async def test_phoenix_sink_exports_spans_without_prompts_or_error_text(tmp_path
         'task-ok',
     }
     serialized = str([dict(span.attributes or {}) for span in spans])
-    assert 'TOP_SECRET' not in serialized
+    assert 'TOP_SECRET_PROMPT' in serialized
+    assert 'TOP_SECRET_OUTPUT' in serialized
+    assert 'TOP_SECRET_ERROR_TEXT' in serialized
     assert (paths.reports / 'phoenix-sync.json').is_file()
     assert json.loads((paths.reports / 'phoenix-sync.json').read_text(encoding='utf-8'))['last']['status'] == 'exported'
+
+
+async def test_phoenix_sink_redacts_content_in_prod_profile(tmp_path: Path) -> None:
+    """В production-профиле Phoenix sink не пишет prompt/output/error в спаны."""
+    paths = BenchPaths.resolve(tmp_path / 'bench')
+    source = tmp_path / 'run.jsonl'
+    source.write_text(
+        json.dumps(
+            {
+                'task_id': 'task-secret',
+                'status': 'error',
+                'error': 'PROD_SECRET_ERROR',
+                'metadata': {'prompt': 'PROD_SECRET_PROMPT', 'output': 'PROD_SECRET_OUTPUT'},
+            }
+        )
+        + '\n',
+        encoding='utf-8',
+    )
+    import_run(paths, source, benchmark_id='demo', name='phoenix-prod', now=_NOW)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer('test-bench-prod')
+
+    result = await sync_runs_to_phoenix(paths, tracer=tracer, capture_content=False, now=_NOW)
+
+    assert result.status == 'exported'
+    serialized = str([dict(span.attributes or {}) for span in exporter.get_finished_spans()])
+    assert 'PROD_SECRET' not in serialized
 
 
 async def test_phoenix_sink_skips_gracefully_when_collector_disabled(tmp_path: Path) -> None:
@@ -681,3 +722,348 @@ def test_analyst_answers_and_sanitizes_html_visualization(tmp_path: Path) -> Non
     assert '<script' not in tricky.lower()
     assert 'a>b' not in tricky
     assert '<p>ok</p>' in tricky
+
+
+def test_analyst_uses_configured_provider_and_model_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Аналитик читает BENCH_ANALYST_PROVIDER/MODEL и передаёт их в get_chat_model."""
+    calls: dict[str, Any] = {}
+
+    class _FakeModel:
+        def invoke(self, messages: Any) -> AIMessage:
+            calls['message_count'] = len(messages)
+            return AIMessage(content='готово')
+
+    def _fake_get_chat_model(provider: str | None = None, **kwargs: Any) -> _FakeModel:
+        calls['provider'] = provider
+        calls['kwargs'] = kwargs
+        return _FakeModel()
+
+    monkeypatch.setenv('BENCH_ANALYST_PROVIDER', 'server')
+    monkeypatch.setenv('BENCH_ANALYST_MODEL', 'model-x')
+    monkeypatch.setattr(models_module, 'get_chat_model', _fake_get_chat_model)
+
+    result = ask_analyst('Кратко по прогону?', '{}')
+
+    assert result == {'text': 'готово', 'html': ''}
+    assert calls['provider'] == 'server'
+    assert calls['kwargs'] == {'model': 'model-x'}
+    assert calls['message_count'] == 2
+
+
+def test_pinchbench_wrapper_selects_tasks_and_prepares_workspace(tmp_path: Path) -> None:
+    """Wrapper PinchBench валидирует task_ids, копирует inline-fixture и пишет transcript."""
+    tasks = [
+        SimpleNamespace(task_id='task_sanity', category='productivity'),
+        SimpleNamespace(
+            task_id='task_files',
+            category='skills',
+            workspace_files=[{'path': 'input.txt', 'content': 'fixture'}],
+        ),
+    ]
+    selected = _select_tasks(
+        tasks,
+        ['task_sanity'],
+        task_ids=_split_task_ids('task_files, task_sanity'),
+        limit=None,
+    )
+    assert [task.task_id for task in selected] == ['task_files', 'task_sanity']
+    assert [task.task_id for task in _select_tasks(tasks, ['task_files'], task_ids=[], limit=1)] == ['task_files']
+    with pytest.raises(ValueError, match='неизвестные task_id'):
+        _select_tasks(tasks, [], task_ids=['missing'], limit=None)
+
+    workspace = tmp_path / 'workspace'
+    _prepare_workspace(tmp_path, workspace, selected[0])
+    assert (workspace / 'input.txt').read_text(encoding='utf-8') == 'fixture'
+
+    traversal = SimpleNamespace(workspace_files=[{'path': '../escape.txt', 'content': 'x'}])
+    with pytest.raises(ValueError, match='вне workspace'):
+        _prepare_workspace(tmp_path, workspace, traversal)
+    assert not (tmp_path / 'escape.txt').exists()
+
+    transcript, usage = _transcript_from_messages([HumanMessage(content='запрос'), AIMessage(content='ответ')])
+    assert [entry['message']['role'] for entry in transcript] == ['user', 'assistant']
+    assert transcript[1]['message']['content'][0]['text'] == 'ответ'
+    assert usage['request_count'] == 1
+
+
+def test_pinchbench_wrapper_v2_tool_stats_cost_and_timeout() -> None:
+    """v2 считает tool errors/токены, стоимость по ценам и учитывает task timeout."""
+    messages = [
+        AIMessage(
+            content='',
+            tool_calls=[{'name': 'inspect_dataset', 'args': {'path': 'iris.csv'}, 'id': 'c1', 'type': 'tool_call'}],
+            usage_metadata={'input_tokens': 100, 'output_tokens': 10, 'total_tokens': 110},
+        ),
+        ToolMessage(content='error', tool_call_id='c1', name='inspect_dataset', status='error'),
+        AIMessage(
+            content='готово',
+            usage_metadata={'input_tokens': 50, 'output_tokens': 5, 'total_tokens': 55},
+        ),
+    ]
+    stats = pinch_wrapper._collect_tool_stats(messages)
+    transcript, usage = pinch_wrapper._transcript_from_messages(messages)
+
+    assert stats == {'inspect_dataset': {'calls': 1, 'errors': 1}}
+    assert usage == {'input_tokens': 150, 'output_tokens': 15, 'total_tokens': 165, 'request_count': 2}
+    assert [entry['message']['role'] for entry in transcript] == ['assistant', 'toolResult', 'assistant']
+    assert transcript[0]['message']['content'] == [
+        {'type': 'toolCall', 'name': 'inspect_dataset', 'arguments': {'path': 'iris.csv'}, 'id': 'c1'}
+    ]
+    assert transcript[1]['message'] == {
+        'role': 'toolResult',
+        'content': [{'type': 'text', 'text': 'error'}],
+        'toolCallId': 'c1',
+        'toolName': 'inspect_dataset',
+    }
+    assert (
+        pinch_wrapper._compute_cost(
+            input_tokens=1_000_000,
+            output_tokens=500_000,
+            price_input_per_1m=2.0,
+            price_output_per_1m=8.0,
+        )
+        == 6.0
+    )
+    assert (
+        pinch_wrapper._compute_cost(
+            input_tokens=1,
+            output_tokens=1,
+            price_input_per_1m=None,
+            price_output_per_1m=None,
+        )
+        is None
+    )
+
+    task = SimpleNamespace(timeout_seconds=40)
+    assert pinch_wrapper._task_timeout(task, pinch_wrapper.WrapperOptions(timeout_multiplier=1.5)) == 60.0
+    assert pinch_wrapper._task_timeout(task, pinch_wrapper.WrapperOptions(task_timeout_sec=7.0)) == 7.0
+
+
+def test_pinchbench_wrapper_v2_hybrid_grader_failure_and_row_metadata() -> None:
+    """Ошибка LLM-судьи даёт status=error, а не passed; старый call_judge_api восстановлен."""
+    original = object()
+
+    class _FakeGrading:
+        call_judge_api = original
+
+        def __init__(self) -> None:
+            self.seen_judge: Any = None
+
+        def grade_task(self, **kwargs: Any) -> Any:
+            del kwargs
+            self.seen_judge = self.call_judge_api
+            return SimpleNamespace(score=0.9, breakdown={'a': 0.9}, notes='LLM judge failed: timeout')
+
+    fake = _FakeGrading()
+    task = SimpleNamespace(task_id='t_hybrid', category='research', grading_type='hybrid')
+    options = pinch_wrapper.WrapperOptions(provider='server', model='m', judge_provider='server', judge_model='j')
+
+    grade, grading_error = pinch_wrapper._grade_task(
+        task=task,
+        payload_dir=Path(),
+        workspace=Path(),
+        transcript=[],
+        lib_grading=fake,
+        options=options,
+    )
+    row = pinch_wrapper._build_row(
+        task=task,
+        grade=grade,
+        status='error' if grading_error else 'passed',
+        latency_ms=12.5,
+        error=grading_error,
+        usage={'input_tokens': 10, 'output_tokens': 2, 'total_tokens': 12, 'request_count': 1},
+        tool_stats={'query_dataset': {'calls': 1, 'errors': 0}},
+        cost_usd=0.01,
+        details={'workspace_mode': 'sandbox', 'judge_model': 'server:j'},
+    )
+
+    assert callable(fake.seen_judge)
+    assert fake.seen_judge is not original
+    assert fake.call_judge_api is original
+    assert 'LLM judge failed' in grading_error
+    assert row['status'] == 'error'
+    assert row['passed'] is False
+    assert row['metadata']['wrapper_version'] == '2'
+    assert row['metadata']['tool_calls'] == {'query_dataset': {'calls': 1, 'errors': 0}}
+    assert row['metadata']['workspace_mode'] == 'sandbox'
+    assert row['metadata']['judge_model'] == 'server:j'
+    assert row['cost_usd'] == 0.01
+
+
+def test_pinchbench_wrapper_v2_local_task_uses_middleware_state_and_grades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local-ветка v2: handle.ainvoke, tool-статистика, usage и official grader без сети."""
+
+    class _FakeHandle:
+        async def ainvoke(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+            assert prompt == 'сделай файл'
+            assert kwargs['thread_id'].startswith('run1-t_local')
+            return {
+                'messages': [
+                    AIMessage(
+                        content='',
+                        tool_calls=[{'name': 'write_file', 'args': {}, 'id': 'c1', 'type': 'tool_call'}],
+                        usage_metadata={'input_tokens': 100, 'output_tokens': 10, 'total_tokens': 110},
+                    ),
+                    ToolMessage(content='ok', tool_call_id='c1', name='write_file', status='success'),
+                    AIMessage(
+                        content='готово',
+                        usage_metadata={'input_tokens': 20, 'output_tokens': 5, 'total_tokens': 25},
+                    ),
+                ]
+            }
+
+    async def _fake_build(**kwargs: Any) -> _FakeHandle:
+        assert kwargs['workspace_mode'] == 'local'
+        assert kwargs['workers'] == ()
+        assert kwargs['tools'] == ('web-sentinel',)
+        return _FakeHandle()
+
+    class _FakeGrading:
+        def grade_task(self, **kwargs: Any) -> Any:
+            assert kwargs['execution_result']['transcript']
+            assert kwargs['execution_result']['workspace'].endswith('t_local')
+            return SimpleNamespace(score=1.0, breakdown={'file_created': 1.0}, notes='')
+
+    monkeypatch.setattr(pinch_wrapper, '_build_task_handle', _fake_build)
+    task = SimpleNamespace(
+        task_id='t_local',
+        category='skills',
+        grading_type='automated',
+        prompt='сделай файл',
+        timeout_seconds=30,
+        workspace_files=[],
+    )
+
+    row, details = asyncio.run(
+        pinch_wrapper._run_task(
+            task=task,
+            payload_dir=tmp_path,
+            workspace_root=tmp_path / 'workspaces',
+            options=pinch_wrapper.WrapperOptions(workspace_mode='local', provider='p', model='m'),
+            lib_grading=_FakeGrading(),
+            run_id='run1',
+            sandbox_runtime=None,
+            sandbox_config=None,
+            model_factory=object,
+            web_tools=('web-sentinel',),
+        )
+    )
+
+    assert row['status'] == 'passed'
+    assert row['passed'] is True
+    assert row['score'] == 1.0
+    assert row['metadata']['tool_calls'] == {'write_file': {'calls': 1, 'errors': 0}}
+    assert row['metadata']['input_tokens'] == 120
+    assert row['metadata']['request_count'] == 2
+    assert details['workspace_mode'] == 'local'
+    assert details['usage']['total_tokens'] == 135
+
+
+def test_pinchbench_wrapper_v2_setup_error_writes_error_trials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Недоступный sandbox даёт error-trials с причиной, а не пустой JSONL."""
+
+    def _resolve_with_error(_options: Any) -> tuple[str, None, None, str]:
+        return 'sandbox', None, None, 'sandbox недоступен: image missing'
+
+    monkeypatch.setattr(pinch_wrapper, '_resolve_workspace_mode', _resolve_with_error)
+    tasks = [
+        SimpleNamespace(task_id='t1', category='cat', grading_type='automated'),
+        SimpleNamespace(task_id='t2', category='cat', grading_type='hybrid'),
+    ]
+    output = tmp_path / 'out.jsonl'
+    details_dir = tmp_path / 'details'
+
+    code = asyncio.run(
+        pinch_wrapper._run_selected(
+            selected=tasks,
+            payload_dir=tmp_path,
+            workspace_root=tmp_path / 'workspaces',
+            details_dir=details_dir,
+            output_path=output,
+            options=pinch_wrapper.WrapperOptions(workspace_mode='sandbox'),
+            lib_grading=object(),
+            run_id='run1',
+        )
+    )
+
+    rows = [json.loads(line) for line in output.read_text(encoding='utf-8').splitlines()]
+    assert code == 0
+    assert [row['task_id'] for row in rows] == ['t1', 't2']
+    assert all(row['status'] == 'error' for row in rows)
+    assert all('image missing' in row['error'] for row in rows)
+    assert (details_dir / 't1.json').is_file()
+
+
+def test_pinchbench_wrapper_v2_prompt_delegates_docs_and_web() -> None:
+    """Системный промпт wrapper-а называет doc_analyst и generic web-инструменты."""
+    prompt = pinch_wrapper._system_prompt(
+        workspace_mode='sandbox',
+        workspace_dir='/workspace',
+        has_workers=True,
+        has_web=True,
+    )
+    no_web = pinch_wrapper._system_prompt(
+        workspace_mode='local',
+        workspace_dir='/',
+        has_workers=False,
+        has_web=False,
+    )
+
+    assert 'task_doc_analyst' in prompt
+    assert 'task_data_analyst' in prompt
+    assert 'task_code_worker' in prompt
+    assert 'task_integration_worker' in prompt
+    assert 'web_search' in prompt
+    assert 'fetch_page' in prompt
+    assert '/workspace' in prompt
+    assert 'task_doc_analyst' not in no_web
+    assert 'web_search' not in no_web
+
+
+def test_pinchbench_wrapper_v2_runs_frontmatter_sessions_and_resets_thread() -> None:
+    """Multi-session задача выполняет sessions по порядку; new_session меняет thread_id."""
+
+    class _SessionHandle:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+            self.threads: dict[str, list[Any]] = {}
+
+        async def ainvoke(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+            thread_id = str(kwargs['thread_id'])
+            self.calls.append((prompt, thread_id))
+            messages = self.threads.setdefault(thread_id, [])
+            messages.extend([HumanMessage(content=prompt), AIMessage(content=f'answer:{prompt}')])
+            return {'messages': list(messages)}
+
+    handle = _SessionHandle()
+    task = SimpleNamespace(
+        task_id='task_second_brain',
+        prompt='fallback prompt',
+        frontmatter={
+            'multi_session': True,
+            'sessions': [
+                {'id': 'store', 'prompt': 'remember rust'},
+                {'id': 'conversation', 'prompt': 'what language?'},
+                {'id': 'new_session', 'new_session': True, 'prompt': 'recall all'},
+            ],
+        },
+    )
+
+    messages = asyncio.run(
+        pinch_wrapper._invoke_task_sessions(
+            handle,
+            task,
+            conversation_id='conv-1',
+            run_id='run-1',
+            timeout_sec=30,
+        )
+    )
+
+    assert [prompt for prompt, _ in handle.calls] == ['remember rust', 'what language?', 'recall all']
+    assert handle.calls[0][1] == handle.calls[1][1] == 'conv-1'
+    assert handle.calls[2][1] != 'conv-1'
+    assert len(messages) == 6
+    assert [getattr(message, 'content', '') for message in messages].count('answer:remember rust') == 1

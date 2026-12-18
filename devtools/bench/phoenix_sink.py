@@ -2,12 +2,15 @@
 
 Спаны отправляются только по команде `phoenix-sync` и только через штатный
 `setup_tracing()` Sisyphus (endpoint/TLS/auth/маскирование из `PHOENIX_*`).
-В спаны попадают метрики и идентификаторы, без prompt/output/error-текста.
-Локальные отчёт и dev-UI Phoenix не используют и ничего не отправляют.
+В production-профиле в спаны попадают только метрики и идентификаторы; в
+локальном dev-профиле (`capture_content=true`) добавляются error/prompt/output
+и metadata trial — это нужно для отладки в Phoenix. Локальные отчёт и dev-UI
+Phoenix не используют и ничего не отправляют.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -65,7 +68,18 @@ def _write_result(paths: BenchPaths, result: PhoenixSyncResult) -> None:
     atomic_write_json(paths.reports / 'phoenix-sync.json', {'schema_version': 1, 'last': result.as_dict()})
 
 
-def _emit_spans(tracer: Any, records: Sequence[Any]) -> tuple[int, int, int]:
+def _capture_content_enabled(value: bool | None) -> bool:
+    if value is not None:
+        return value
+    try:
+        from src.agent_core.agent_tracing.settings import PhoenixTracingConfig  # noqa: PLC0415 - локальный профиль читается только при синхронизации
+
+        return bool(PhoenixTracingConfig.load().capture_content)
+    except Exception:  # noqa: BLE001 - без конфига безопаснее не писать контент
+        return False
+
+
+def _emit_spans(tracer: Any, records: Sequence[Any], *, capture_content: bool = False) -> tuple[int, int, int]:
     spans = 0
     run_count = 0
     trial_count = 0
@@ -104,23 +118,32 @@ def _emit_spans(tracer: Any, records: Sequence[Any]) -> tuple[int, int, int]:
                 trial_count += 1
                 spans += 1
                 with tracer.start_as_current_span('bench.trial') as trial_span:
-                    _set_attrs(
-                        trial_span,
-                        {
-                            'openinference.span.kind': 'CHAIN',
-                            'sisyphus.bench.kind': 'trial',
-                            'sisyphus.bench.run_id': summary['run_id'],
-                            'sisyphus.bench.task_id': str(trial.get('task_id') or ''),
-                            'sisyphus.bench.category': str(trial.get('category') or ''),
-                            'sisyphus.bench.status': str(trial.get('status') or ''),
-                            'sisyphus.bench.score': trial.get('score'),
-                            'sisyphus.bench.passed': trial.get('passed'),
-                            'sisyphus.bench.latency_ms': trial.get('latency_ms'),
-                            'sisyphus.bench.cost_usd': trial.get('cost_usd'),
-                            'sisyphus.bench.has_error': bool(trial.get('error')),
-                            'sisyphus.bench.source_trace_id': trial.get('trace_id'),
-                        },
-                    )
+                    attributes: dict[str, Any] = {
+                        'openinference.span.kind': 'CHAIN',
+                        'sisyphus.bench.kind': 'trial',
+                        'sisyphus.bench.run_id': summary['run_id'],
+                        'sisyphus.bench.task_id': str(trial.get('task_id') or ''),
+                        'sisyphus.bench.category': str(trial.get('category') or ''),
+                        'sisyphus.bench.status': str(trial.get('status') or ''),
+                        'sisyphus.bench.score': trial.get('score'),
+                        'sisyphus.bench.passed': trial.get('passed'),
+                        'sisyphus.bench.latency_ms': trial.get('latency_ms'),
+                        'sisyphus.bench.cost_usd': trial.get('cost_usd'),
+                        'sisyphus.bench.has_error': bool(trial.get('error')),
+                        'sisyphus.bench.source_trace_id': trial.get('trace_id'),
+                    }
+                    if capture_content:
+                        metadata = trial.get('metadata') if isinstance(trial.get('metadata'), dict) else {}
+                        attributes.update(
+                            {
+                                'sisyphus.bench.error': str(trial.get('error') or ''),
+                                'sisyphus.bench.prompt': str(metadata.get('prompt') or ''),
+                                'sisyphus.bench.output': str(metadata.get('output') or ''),
+                                'sisyphus.bench.metadata': json.dumps(metadata, ensure_ascii=False, default=str),
+                                'sisyphus.bench.trial': json.dumps(trial, ensure_ascii=False, default=str),
+                            }
+                        )
+                    _set_attrs(trial_span, attributes)
     return run_count, trial_count, spans
 
 
@@ -131,6 +154,7 @@ async def sync_runs_to_phoenix(
     setup: Callable[[], Awaitable[Any]] | None = None,
     shutdown: Callable[[], Awaitable[None]] | None = None,
     tracer: Any | None = None,
+    capture_content: bool | None = None,
     now: datetime | None = None,
 ) -> PhoenixSyncResult:
     """Отправить выбранные (по умолчанию все) локальные прогоны в Phoenix.
@@ -174,7 +198,11 @@ async def sync_runs_to_phoenix(
             from opentelemetry import trace as otel_trace  # noqa: PLC0415 - нужен только после успешного setup
 
             tracer = otel_trace.get_tracer('sisyphus.bench')
-        run_count, trial_count, span_count = _emit_spans(tracer, records)
+        run_count, trial_count, span_count = _emit_spans(
+            tracer,
+            records,
+            capture_content=_capture_content_enabled(capture_content),
+        )
         result = PhoenixSyncResult(
             status='exported',
             run_ids=tuple(item.run_id for item in records),

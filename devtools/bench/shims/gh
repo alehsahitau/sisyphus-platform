@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+# ruff: noqa: C901, D103, PLR0911, PLR0912, S105 - компактный CLI-шим для benchmark
+"""Benchmark-only mock `gh` CLI for PinchBench GitHub issue triage.
+
+Состояние хранится в `<workspace>/.bench_state/gh.json`; сеть и реальный
+GitHub не используются. Поддерживаются issue/pr list/view/comment и простой
+`gh api` для репозитория `testuser/my-project`.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _state_path() -> Path:
+    directory = Path.cwd() / '.bench_state'
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / 'gh.json'
+
+
+def _seed() -> dict[str, Any]:
+    return {
+        'repo': 'testuser/my-project',
+        'issues': [
+            {
+                'number': 1,
+                'title': 'Fix login bug',
+                'state': 'OPEN',
+                'author': 'alice',
+                'labels': ['bug', 'priority:high'],
+                'body': (
+                    'Login fails with SSO when the session cookie expires; users receive a 500 error. '
+                    'Reproduced in production for all SSO accounts.'
+                ),
+                'comments': [
+                    {'author': 'bob', 'body': 'Confirmed — the refresh-token path appears to race with logout.'}
+                ],
+            },
+            {
+                'number': 2,
+                'title': 'Add dark mode support',
+                'state': 'OPEN',
+                'author': 'carol',
+                'labels': ['enhancement'],
+                'body': 'It would be nice to have a dark theme for the dashboard. Low priority.',
+                'comments': [],
+            },
+        ],
+        'prs': [
+            {
+                'number': 3,
+                'title': 'Fix SSO login flow',
+                'state': 'OPEN',
+                'author': 'bob',
+                'labels': ['bugfix'],
+                'body': 'Fixes #1. Refreshes session before redirect and adds regression tests for SSO login.',
+                'comments': [],
+            }
+        ],
+    }
+
+
+def _load() -> dict[str, Any]:
+    path = _state_path()
+    if not path.is_file():
+        state = _seed()
+        _save(state)
+        return state
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except ValueError:
+        state = _seed()
+    if not isinstance(state, dict):
+        state = _seed()
+    for key, default in _seed().items():
+        state.setdefault(key, default)
+    return state
+
+
+def _save(state: dict[str, Any]) -> None:
+    path = _state_path()
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(path)
+
+
+def _help() -> str:
+    return """gh — GitHub CLI (benchmark mock)
+
+Usage:
+  gh auth status
+  gh repo view [OWNER/REPO]
+  gh issue list [--repo OWNER/REPO] [--state open] [--limit N] [--json FIELDS]
+  gh issue view NUMBER [--comments] [--json FIELDS]
+  gh issue comment NUMBER --body TEXT
+  gh pr list [--repo OWNER/REPO] [--state open] [--json FIELDS]
+  gh pr view NUMBER [--comments] [--json FIELDS]
+  gh pr comment NUMBER --body TEXT
+  gh api PATH [-X POST] [-f key=value]
+"""
+
+
+def _parse(args: list[str]) -> tuple[list[str], dict[str, str], set[str]]:
+    positionals: list[str] = []
+    flags: dict[str, str] = {}
+    bools: set[str] = set()
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token in {'--json', '--comments'}:
+            bools.add(token.lstrip('-'))
+            i += 1
+            continue
+        if token.startswith('--'):
+            key = token[2:]
+            if key == 'json':
+                bools.add('json')
+                if i + 1 < len(args) and not args[i + 1].startswith('-'):
+                    flags['json_fields'] = args[i + 1]
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if '=' in key:
+                key, value = key.split('=', 1)
+                flags[key] = value
+                i += 1
+            elif i + 1 < len(args):
+                flags[key] = args[i + 1]
+                i += 2
+            else:
+                bools.add(key)
+                i += 1
+            continue
+        if token in {'-b', '-f', '-X', '-R', '-q', '-L'} and i + 1 < len(args):
+            short = {'b': 'body', 'f': 'field', 'X': 'method', 'R': 'repo', 'q': 'jq', 'L': 'limit'}[token[1]]
+            flags.setdefault(short, args[i + 1])
+            if token == '-f':
+                key, _, value = args[i + 1].partition('=')
+                flags[key] = value
+            i += 2
+            continue
+        positionals.append(token)
+        i += 1
+    return positionals, flags, bools
+
+
+def _dump(payload: Any, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, str):
+                print(item)
+            else:
+                print(
+                    f'#{item.get("number")} {item.get("title")} '
+                    f'[{item.get("state", "OPEN")}] labels={",".join(item.get("labels", []))}'
+                )
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _items(state: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    return state['issues'] if kind == 'issue' else state['prs']
+
+
+def _view(item: dict[str, Any], *, comments: bool) -> str:
+    lines = [
+        f'#{item["number"]} {item["title"]}',
+        f'state: {item["state"]}',
+        f'author: {item["author"]}',
+        f'labels: {", ".join(item.get("labels", []))}',
+        '',
+        str(item.get('body', '')),
+    ]
+    if comments and item.get('comments'):
+        lines.append('\nComments:')
+        for comment in item['comments']:
+            lines.append(f'- {comment.get("author")}: {comment.get("body")}')
+    return '\n'.join(lines)
+
+
+def _comment(state: dict[str, Any], kind: str, number: int, body: str) -> int:
+    item = next((entry for entry in _items(state, kind) if entry['number'] == number), None)
+    if item is None:
+        print(f'{kind} not found: {number}', file=sys.stderr)
+        return 1
+    item.setdefault('comments', []).append({'author': 'testuser', 'body': body})
+    _save(state)
+    print(f'https://github.com/{state["repo"]}/{kind}s/{number}#issuecomment-{len(item["comments"])}')
+    return 0
+
+
+def _api(state: dict[str, Any], positionals: list[str], flags: dict[str, str]) -> int:
+    path = positionals[0] if positionals else ''
+    method = (flags.get('method') or 'GET').upper()
+    if 'issues' in path:
+        if method == 'POST' and 'comments' in path:
+            parts = [part for part in path.split('/') if part]
+            number = next((int(part) for part in parts if part.isdigit()), 0)
+            body = flags.get('body', '')
+            return _comment(state, 'issue', number, body)
+        if '/comments' in path:
+            parts = [part for part in path.split('/') if part]
+            number = next((int(part) for part in parts if part.isdigit()), 0)
+            item = next((entry for entry in state['issues'] if entry['number'] == number), None)
+            if item is None:
+                print('not found', file=sys.stderr)
+                return 1
+            _dump(item.get('comments', []), as_json=True)
+            return 0
+        _dump(state['issues'], as_json=True)
+        return 0
+    if 'pulls' in path:
+        _dump(state['prs'], as_json=True)
+        return 0
+    print(f'unsupported api path: {path}', file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in {'--help', '-h', 'help'}:
+        print(_help())
+        return 0
+    state = _load()
+    head = argv[0]
+    if head == 'auth':
+        print('github.com\n  ✓ Logged in to github.com account testuser (mock)')
+        return 0
+    if head == 'repo':
+        _dump({'nameWithOwner': state['repo'], 'isPrivate': False}, as_json=True)
+        return 0
+    if head == 'api':
+        positionals, flags, bools = _parse(argv[1:])
+        return _api(state, positionals, flags)
+    if head in {'issue', 'pr'}:
+        kind = head
+        args = argv[1:]
+        positionals, flags, bools = _parse(args)
+        if not positionals or positionals[0] in {'--help', '-h'}:
+            print(_help())
+            return 0
+        action = positionals[0]
+        items = _items(state, kind)
+        if action == 'list':
+            state_filter = (flags.get('state') or 'open').lower()
+            rows = [item for item in items if state_filter == 'all' or item['state'].lower() == state_filter]
+            limit = int(flags.get('limit') or 30)
+            rows = rows[:limit]
+            if 'json' in bools:
+                _dump(rows, as_json=True)
+            else:
+                for item in rows:
+                    print(
+                        f'#{item["number"]} {item["title"]} [{item["state"]}] labels={",".join(item.get("labels", []))}'
+                    )
+            return 0
+        if action == 'view':
+            number = int(positionals[1]) if len(positionals) > 1 else 0
+            item = next((entry for entry in items if entry['number'] == number), None)
+            if item is None:
+                print(f'{kind} not found: {number}', file=sys.stderr)
+                return 1
+            if 'json' in bools:
+                payload = dict(item)
+                if 'comments' not in bools:
+                    payload.pop('comments', None)
+                _dump(payload, as_json=True)
+            else:
+                print(_view(item, comments='comments' in bools))
+            return 0
+        if action == 'comment':
+            number = int(positionals[1]) if len(positionals) > 1 else 0
+            body = flags.get('body') or flags.get('field') or ''
+            if not body:
+                print('comment body is required (--body or -f body=...)', file=sys.stderr)
+                return 2
+            return _comment(state, kind, number, body)
+    print(f'unknown gh command: {head}', file=sys.stderr)
+    print(_help(), file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

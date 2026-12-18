@@ -153,7 +153,7 @@ def _pinchbench_manifest(
         extracted = extract_selected_members(
             archive,
             payload,
-            allowed_prefixes=('tasks/', 'scripts/', 'BENCHMARK_VERSION', 'LICENSE'),
+            allowed_prefixes=('tasks/', 'scripts/', 'assets/', 'BENCHMARK_VERSION', 'LICENSE'),
         )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

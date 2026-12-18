@@ -17,7 +17,7 @@ config = rx.Config(
     telemetry_enabled=False,
     show_built_with_reflex=False,
     backend_host='127.0.0.1',
-    backend_port=8915,
+    backend_port=8914,
     frontend_port=8914,
     cors_allowed_origins=['http://localhost:8914', 'http://127.0.0.1:8914'],
 )

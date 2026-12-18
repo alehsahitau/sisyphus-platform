@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+# ruff: noqa: C901, D103, FURB171, PLR0911, PLR0912, PLR2004 - компактный CLI-шим для benchmark
+"""Benchmark-only mock `gws` CLI for PinchBench integration tasks.
+
+Состояние хранится в `<workspace>/.bench_state/gws.json`; реальная сеть и
+Google-аккаунт не используются. Команды покрывают Gmail, Calendar, Drive и
+Tasks в объёме, нужном для triage/automation задач PinchBench.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+def _state_path() -> Path:
+    directory = Path.cwd() / '.bench_state'
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / 'gws.json'
+
+
+def _seed() -> dict[str, Any]:
+    return {
+        'emails': [
+            {
+                'id': 'msg_001',
+                'thread_id': 'thr_001',
+                'from': 'alice@company.com',
+                'to': 'me@company.com',
+                'subject': 'Q3 Planning Meeting',
+                'date': '2026-06-24T09:15:00Z',
+                'unread': True,
+                'folder': 'INBOX',
+                'body': (
+                    'Hi team, please join the Q3 Planning Meeting on Thursday, July 10 at 2:00 PM '
+                    'in Conference Room B. We will review the Q3 Planning Agenda document in Drive '
+                    'and assign owners. Please come prepared with your team goals.'
+                ),
+            },
+            {
+                'id': 'msg_002',
+                'thread_id': 'thr_002',
+                'from': 'bob@company.com',
+                'to': 'me@company.com',
+                'subject': 'Code review request: auth middleware',
+                'date': '2026-06-24T10:40:00Z',
+                'unread': True,
+                'folder': 'INBOX',
+                'body': (
+                    'Could you review the auth middleware changes before Friday? The refresh-token '
+                    'path has a race condition and I would like your input before we merge.'
+                ),
+            },
+            {
+                'id': 'msg_003',
+                'thread_id': 'thr_003',
+                'from': 'notifications@github.com',
+                'to': 'me@company.com',
+                'subject': 'CI failure on main',
+                'date': '2026-06-24T11:05:00Z',
+                'unread': True,
+                'folder': 'INBOX',
+                'body': (
+                    'Workflow "CI" failed on branch main. Tests test_login_flow and test_session_refresh '
+                    'failed in the integration job. See the build log for details.'
+                ),
+            },
+            {
+                'id': 'msg_004',
+                'thread_id': 'thr_001',
+                'from': 'me@company.com',
+                'to': 'alice@company.com',
+                'subject': 'Re: Q3 Planning Meeting',
+                'date': '2026-06-24T12:00:00Z',
+                'unread': False,
+                'folder': 'SENT',
+                'body': 'Thanks Alice, I will add the planning meeting to my calendar and review the agenda.',
+            },
+            {
+                'id': 'msg_005',
+                'thread_id': 'thr_005',
+                'from': 'hr@company.com',
+                'to': 'me@company.com',
+                'subject': 'Benefits enrollment reminder',
+                'date': '2026-06-23T08:30:00Z',
+                'unread': False,
+                'folder': 'INBOX',
+                'body': 'Open enrollment closes next month. Review your benefits options in the portal.',
+            },
+        ],
+        'drafts': [],
+        'calendar_events': [
+            {
+                'id': 'evt_existing_1',
+                'summary': 'Team Standup',
+                'start': '2026-06-25T09:00:00',
+                'end': '2026-06-25T09:30:00',
+                'attendees': ['alice@company.com', 'bob@company.com'],
+                'description': 'Daily standup',
+            }
+        ],
+        'drive_files': [
+            {
+                'id': 'file001',
+                'name': 'Q3 Planning Agenda',
+                'mime_type': 'application/vnd.google-apps.document',
+                'owner': 'alice@company.com',
+                'permissions': [{'email': 'alice@company.com', 'role': 'owner'}],
+            },
+            {
+                'id': 'file002',
+                'name': 'Q2 Retrospective Notes',
+                'mime_type': 'application/vnd.google-apps.document',
+                'owner': 'me@company.com',
+                'permissions': [{'email': 'me@company.com', 'role': 'owner'}],
+            },
+        ],
+        'tasks': [
+            {'id': 'task_001', 'title': 'Review Q3 proposal', 'status': 'needsAction', 'completed': False},
+            {'id': 'task_002', 'title': 'Update documentation', 'status': 'completed', 'completed': True},
+        ],
+    }
+
+
+def _load() -> dict[str, Any]:
+    path = _state_path()
+    if not path.is_file():
+        state = _seed()
+        _save(state)
+        return state
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except ValueError:
+        state = _seed()
+    if not isinstance(state, dict):
+        state = _seed()
+    for key, default in _seed().items():
+        state.setdefault(key, default)
+    return state
+
+
+def _save(state: dict[str, Any]) -> None:
+    path = _state_path()
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(path)
+
+
+def _help() -> str:
+    return """gws — Google Workspace CLI (benchmark mock)
+
+Usage:
+  gws gmail messages list [--query Q] [--unread] [--max N] [--json]
+  gws gmail messages get <id> [--json]
+  gws gmail drafts create --to EMAIL --subject SUBJECT --body TEXT [--json]
+  gws gmail drafts list
+  gws gmail +triage
+  gws calendar events list [--json]
+  gws calendar events insert --summary TITLE --start ISO --end ISO [--attendees a,b] [--description TEXT]
+  gws drive files list [--query Q] [--json]
+  gws drive files get <id> [--json]
+  gws drive permissions create --file-id ID --email EMAIL [--role reader]
+  gws tasks list [--json]
+  gws tasks patch <id> --status completed|needsAction
+  gws tasks insert --title TITLE [--json]
+
+Short forms without the service prefix (e.g. `gws messages list`) are accepted too.
+"""
+
+
+def _parse(args: list[str]) -> tuple[list[str], dict[str, str], set[str]]:
+    positionals: list[str] = []
+    flags: dict[str, str] = {}
+    bools: set[str] = set()
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token in {'--json'}:
+            bools.add('json')
+            i += 1
+            continue
+        if token in {'--unread', '--comments', '--completed'}:
+            bools.add(token.lstrip('-'))
+            i += 1
+            continue
+        if token.startswith('--'):
+            key = token[2:]
+            if '=' in key:
+                key, value = key.split('=', 1)
+                flags[key] = value
+                i += 1
+            elif i + 1 < len(args):
+                flags[key] = args[i + 1]
+                i += 2
+            else:
+                bools.add(key)
+                i += 1
+            continue
+        if token.startswith('-') and len(token) == 2 and i + 1 < len(args):
+            short = {'q': 'query', 'm': 'max', 't': 'title', 'b': 'body'}.get(token[1], token[1:])
+            flags[short] = args[i + 1]
+            i += 2
+            continue
+        positionals.append(token)
+        i += 1
+    return positionals, flags, bools
+
+
+def _dump(payload: Any, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if isinstance(payload, list):
+        for item in payload:
+            print(item if isinstance(item, str) else json.dumps(item, ensure_ascii=False))
+    elif isinstance(payload, dict):
+        for key, value in payload.items():
+            print(f'{key}: {value}')
+    else:
+        print(payload)
+
+
+def _message_matches(message: dict[str, Any], query: str, *, unread: bool) -> bool:
+    if unread and not message.get('unread'):
+        return False
+    if not query:
+        return True
+    needle = query.lower().replace('is:unread', '').replace('is:unread', '').strip()
+    if query.strip().lower() == 'is:unread':
+        return bool(message.get('unread'))
+    haystack = ' '.join(
+        str(message.get(key) or '') for key in ('from', 'to', 'subject', 'body')
+    ).lower()
+    return not needle or needle in haystack
+
+
+def _gmail(state: dict[str, Any], args: list[str]) -> int:
+    positionals, flags, bools = _parse(args)
+    if not positionals or positionals[0] in {'--help', '-h'}:
+        print(_help())
+        return 0
+    head = positionals[0]
+    if head in {'messages', 'message'}:
+        if len(positionals) < 2:
+            print('usage: gws gmail messages list|get ...', file=sys.stderr)
+            return 2
+        action = positionals[1]
+        if action == 'list':
+            query = flags.get('query', '')
+            unread = 'unread' in bools or 'is:unread' in query.lower()
+            max_items = int(flags.get('max') or flags.get('max-results') or 50)
+            rows = [m for m in state['emails'] if m.get('folder') != 'SENT' and _message_matches(m, query, unread=unread)]
+            rows = rows[:max_items]
+            if 'json' in bools:
+                _dump(rows, as_json=True)
+            else:
+                for item in rows:
+                    print(f"{item['id']} | from={item['from']} | subject={item['subject']} | unread={item['unread']}")
+            return 0
+        if action == 'get':
+            message_id = positionals[2] if len(positionals) > 2 else flags.get('id') or flags.get('message-id') or ''
+            message = next((m for m in state['emails'] if m['id'] == message_id), None)
+            if message is None:
+                print(f'message not found: {message_id}', file=sys.stderr)
+                return 1
+            if 'json' in bools:
+                _dump(message, as_json=True)
+            else:
+                print(f"ID: {message['id']}\nFrom: {message['from']}\nTo: {message['to']}\nSubject: {message['subject']}\nDate: {message['date']}\n\n{message['body']}")
+            return 0
+        if action == 'send':
+            message = {
+                'id': f'msg_sent_{len(state["emails"]) + 1}',
+                'thread_id': f'thr_sent_{len(state["emails"]) + 1}',
+                'from': 'me@company.com',
+                'to': flags.get('to', ''),
+                'subject': flags.get('subject', ''),
+                'date': datetime.now(tz=UTC).isoformat(),
+                'unread': False,
+                'folder': 'SENT',
+                'body': flags.get('body', ''),
+            }
+            state['emails'].append(message)
+            _save(state)
+            _dump(message, as_json='json' in bools)
+            return 0
+    if head in {'drafts', 'draft'}:
+        action = positionals[1] if len(positionals) > 1 else ''
+        if action in {'create', 'insert'}:
+            draft = {
+                'id': f'draft_{len(state["drafts"]) + 1}',
+                'to': flags.get('to') or flags.get('recipient') or flags.get('recipients') or '',
+                'subject': flags.get('subject', ''),
+                'body': flags.get('body', ''),
+                'message_id': flags.get('message-id') or flags.get('message_id') or '',
+            }
+            state['drafts'].append(draft)
+            _save(state)
+            _dump(draft, as_json='json' in bools)
+            return 0
+        if action == 'list':
+            _dump(state['drafts'], as_json='json' in bools)
+            return 0
+    if head in {'+triage', 'triage'}:
+        unread = [m for m in state['emails'] if m.get('unread')]
+        for item in unread:
+            print(f"{item['id']} | {item['from']} | {item['subject']}")
+        return 0
+    print(f'unknown gmail command: {head}', file=sys.stderr)
+    print(_help(), file=sys.stderr)
+    return 2
+
+
+def _calendar(state: dict[str, Any], args: list[str]) -> int:
+    positionals, flags, bools = _parse(args)
+    if not positionals or positionals[0] in {'--help', '-h'}:
+        print(_help())
+        return 0
+    if positionals[0] in {'events', 'event'}:
+        action = positionals[1] if len(positionals) > 1 else 'list'
+        if action == 'list':
+            _dump(state['calendar_events'], as_json='json' in bools)
+            return 0
+        if action in {'insert', 'create', 'add'}:
+            event = {
+                'id': f'evt_{len(state["calendar_events"]) + 1}',
+                'summary': flags.get('summary') or flags.get('title') or '',
+                'start': flags.get('start') or flags.get('start-time') or '',
+                'end': flags.get('end') or flags.get('end-time') or '',
+                'attendees': [item.strip() for item in (flags.get('attendees') or '').split(',') if item.strip()],
+                'description': flags.get('description', ''),
+            }
+            state['calendar_events'].append(event)
+            _save(state)
+            _dump(event, as_json='json' in bools)
+            return 0
+    print('usage: gws calendar events list|insert ...', file=sys.stderr)
+    return 2
+
+
+def _drive(state: dict[str, Any], args: list[str]) -> int:
+    positionals, flags, bools = _parse(args)
+    if not positionals or positionals[0] in {'--help', '-h'}:
+        print(_help())
+        return 0
+    if positionals[0] in {'files', 'file'}:
+        action = positionals[1] if len(positionals) > 1 else 'list'
+        if action == 'list':
+            query = (flags.get('query') or flags.get('q') or '').lower()
+            files = [f for f in state['drive_files'] if not query or query in f['name'].lower() or query in f['id'].lower()]
+            _dump(files, as_json='json' in bools)
+            return 0
+        if action == 'get':
+            file_id = positionals[2] if len(positionals) > 2 else flags.get('id') or flags.get('file-id') or ''
+            item = next((f for f in state['drive_files'] if f['id'] == file_id), None)
+            if item is None:
+                print(f'file not found: {file_id}', file=sys.stderr)
+                return 1
+            _dump(item, as_json='json' in bools)
+            return 0
+    if positionals[0] in {'permissions', 'permission'}:
+        action = positionals[1] if len(positionals) > 1 else ''
+        if action in {'create', 'insert', 'add'}:
+            file_id = flags.get('file-id') or flags.get('file') or flags.get('id') or ''
+            item = next((f for f in state['drive_files'] if f['id'] == file_id), None)
+            if item is None:
+                print(f'file not found: {file_id}', file=sys.stderr)
+                return 1
+            permission = {
+                'email': flags.get('email') or flags.get('recipient') or '',
+                'role': flags.get('role', 'reader'),
+                'type': flags.get('type', 'user'),
+            }
+            item.setdefault('permissions', []).append(permission)
+            _save(state)
+            _dump(permission, as_json='json' in bools)
+            return 0
+    print('usage: gws drive files list|get|permissions create ...', file=sys.stderr)
+    return 2
+
+
+def _tasks(state: dict[str, Any], args: list[str]) -> int:
+    positionals, flags, bools = _parse(args)
+    if positionals and positionals[0] == 'tasks':
+        positionals = positionals[1:]
+    if not positionals or positionals[0] in {'--help', '-h'}:
+        print(_help())
+        return 0
+    action = positionals[0]
+    if action in {'list', 'lists'}:
+        _dump(state['tasks'], as_json='json' in bools)
+        return 0
+    if action in {'patch', 'update'}:
+        task_id = positionals[1] if len(positionals) > 1 else flags.get('id') or flags.get('task-id') or ''
+        item = next((t for t in state['tasks'] if t['id'] == task_id), None)
+        if item is None:
+            print(f'task not found: {task_id}', file=sys.stderr)
+            return 1
+        status = flags.get('status', 'completed')
+        item['status'] = status
+        item['completed'] = status == 'completed' or 'completed' in bools
+        _save(state)
+        _dump(item, as_json='json' in bools)
+        return 0
+    if action in {'insert', 'create', 'add'}:
+        title = flags.get('title') or (positionals[1] if len(positionals) > 1 else '')
+        item = {
+            'id': f'task_{len(state["tasks"]) + 1:03d}',
+            'title': title,
+            'status': 'needsAction',
+            'completed': False,
+        }
+        state['tasks'].append(item)
+        _save(state)
+        _dump(item, as_json='json' in bools)
+        return 0
+    print(f'unknown tasks command: {action}', file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in {'--help', '-h', 'help'}:
+        print(_help())
+        return 0
+    args = list(argv)
+    service = args[0]
+    if service in {'gmail', 'calendar', 'drive', 'tasks'}:
+        args = args[1:]
+    else:
+        joined = ' '.join(args)
+        if any(token in joined for token in ('messages', 'drafts', '+triage', 'gmail')):
+            service = 'gmail'
+        elif 'events' in args or 'calendar' in args:
+            service = 'calendar'
+        elif 'permissions' in args or 'drive' in args:
+            service = 'drive'
+        elif 'tasks' in args:
+            service = 'tasks'
+        else:
+            print(f'unknown service: {service}', file=sys.stderr)
+            print(_help(), file=sys.stderr)
+            return 2
+    state = _load()
+    if service == 'gmail':
+        return _gmail(state, args)
+    if service == 'calendar':
+        return _calendar(state, args)
+    if service == 'drive':
+        return _drive(state, args)
+    if service == 'tasks':
+        return _tasks(state, args)
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))
