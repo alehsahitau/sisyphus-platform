@@ -255,7 +255,7 @@ def test_tenant_isolation_matrix_on_postgres(  # noqa: PLR0915 - линейна�
             assert a_run is not None
             assert a_run.status.value == 'awaiting_decision'
 
-            # Proposal/CV: чужое решение отклонено, proposal и версия CV не меняются.
+            # Proposal: чужое решение отклонено, proposal остаётся pending.
             with pytest.raises(ForbiddenError, match='только его владелец'):
                 await ResolveApprovalUseCase(uow=PostgresProposalDecisionUnitOfWork(pool=pool)).execute(
                     actor_user_id=b['user'], proposal_id=a['proposal'], decision='approve'

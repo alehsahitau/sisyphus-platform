@@ -8,6 +8,8 @@
 # После direct-restore обязателен replay удалений из внешнего реестра, иначе БД не принята.
 
 # SISYPHUS_SKIP_DELETION_REPLAY=1 отключает replay осознанно (проверка копии без приёмки).
+# Без парного <dump>.sha256 restore отменяется; SISYPHUS_ALLOW_UNVERIFIED_RESTORE=1
+# разрешает восстановление без проверки целостности явным opt-in.
 set -eu
 umask 077
 
@@ -59,14 +61,21 @@ if [ "$DB_MODE" = "direct" ] && [ -n "${PG_CLIENT_CONTAINER:-}" ] && [ -z "$DOCK
     fi
 fi
 
-if [ -f "$DUMP.sha256" ]; then
+CHECKSUM_FILE="$DUMP.sha256"
+if [ -f "$CHECKSUM_FILE" ]; then
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum -c "$DUMP.sha256"
+        sha256sum -c "$CHECKSUM_FILE"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -c "$CHECKSUM_FILE"
     else
-        shasum -a 256 -c "$DUMP.sha256"
+        echo "[ERROR] checksum есть, но не найден sha256sum/shasum: $CHECKSUM_FILE" >&2
+        exit 1
     fi
+elif [ "${SISYPHUS_ALLOW_UNVERIFIED_RESTORE:-}" = "1" ]; then
+    echo "[WARN] checksum не найден: $CHECKSUM_FILE; восстановление без проверки (SISYPHUS_ALLOW_UNVERIFIED_RESTORE=1)" >&2
 else
-    echo "[WARN] checksum не найден: $DUMP.sha256; целостность не проверена" >&2
+    echo "[ERROR] checksum не найден: $CHECKSUM_FILE; восстановление отменено. Установите SISYPHUS_ALLOW_UNVERIFIED_RESTORE=1 для явного пропуска" >&2
+    exit 1
 fi
 
 if [ "$DB_MODE" = "direct" ]; then

@@ -32,6 +32,7 @@ from tests.support.storage.identity_account_data_store import (
     InMemoryAccountData,
 )
 from tests.support.storage.identity_repositories import (
+    InMemoryApiTokenRepository,
     InMemoryPasswordResetRepository,
     InMemorySessionRepository,
     InMemoryUserRepository,
@@ -55,6 +56,9 @@ from tests.support.storage.notifications_store import (
 )
 from tests.support.storage.object_store import InMemoryObjectStore
 from tests.support.storage.parity import PARITY_BACKENDS, ParityBackend, parity_storage
+from tests.support.storage.research_tasks_store import (
+    InMemoryResearchTaskRepository,
+)
 from tests.support.storage.runs_run_store import (
     InMemoryRunEventStore,
     InMemoryRunFinalizer,
@@ -71,6 +75,7 @@ __all__ = [
     'CountingProposalRepository',
     'CountingUserMCPRepository',
     'InMemoryAccountData',
+    'InMemoryApiTokenRepository',
     'InMemoryConversationReadModel',
     'InMemoryConversationRepository',
     'InMemoryConversationShareRepository',
@@ -84,6 +89,7 @@ __all__ = [
     'InMemoryPasswordResetRepository',
     'InMemoryProposalDecisionUnitOfWork',
     'InMemoryProposalRepository',
+    'InMemoryResearchTaskRepository',
     'InMemoryRunEventStore',
     'InMemoryRunFinalizer',
     'InMemoryRunMessageQueue',

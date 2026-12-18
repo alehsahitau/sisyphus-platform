@@ -27,15 +27,17 @@ from uuid import uuid4
 
 from psycopg.rows import dict_row
 
-from src.application.errors import InvalidCommandError
-from src.application.events import is_terminal_run_status
+from src.application.errors import IdempotencyConflictError, InvalidCommandError
 from src.application.runs.dto import QueuedRunMessage
+from src.application.runs.queue import QUEUEABLE_RUN_STATUSES, queued_message_fingerprint
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
     from datetime import datetime
 
     from psycopg_pool import AsyncConnectionPool
+
+    from src.application.conversations.ports import ConversationRepositoryPort
 
 __all__ = ['PostgresRunMessageQueue']
 
@@ -69,25 +71,40 @@ class PostgresRunMessageQueue:
         *,
         idempotency_key: str,
         limit: int,
+        fingerprint: str | None = None,
+        record_history: Callable[[ConversationRepositoryPort], Awaitable[None]] | None = None,
     ) -> QueuedRunMessage:
-        """Вставить сообщение атомарно с проверкой лимита и статуса запуска.
+        """Вставить сообщение атомарно с проверкой лимита, статуса и историей.
 
         Advisory lock по `run_id` сериализует две параллельные постановки: без
         него обе видели бы «меньше трёх» и вставляли четвёртое сообщение.
         Повтор ключа возвращает существующую строку до проверки лимита и статуса:
         сообщение было принято, когда запуск ещё исполнялся, и повторная
-        доставка команды не должна менять решение. После redaction исходный
-        текст уже удалён, поэтому повтор отклоняется, а не возвращает
+        доставка команды не должна менять решение. Тот же ключ с другим текстом
+        отклоняется `IdempotencyConflictError` (fingerprint считается по
+        сохранённому тексту: отдельной колонки под хэш нет). После redaction
+        исходный текст уже удалён, поэтому повтор отклоняется, а не возвращает
         `[redacted]` как будто это был пользовательский ввод.
 
+        `record_history` получает транзакционно-связанный репозиторий разговоров:
+        сбой записи истории откатывает и вставку сообщения.
+
         Raises:
-            InvalidCommandError: Запуск уже терминальный, очередь заполнена или
-                повтор пришёл после обнуления текста.
+            IdempotencyConflictError: Ключ уже связан с сообщением другого текста.
+            InvalidCommandError: Запуск не принимает сообщения, очередь заполнена
+                или повтор пришёл после обнуления текста.
         """
+        requested_fingerprint = fingerprint or queued_message_fingerprint(message.content)
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 'SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))',
                 (message.run_id,),
+            )
+            # Тот же порядок, что у финала: advisory `user_id` до `FOR SHARE` на
+            # строке запуска, иначе история под тем же соединением дала бы дедлок.
+            await cur.execute(
+                'SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))',
+                (message.user_id,),
             )
             await cur.execute(
                 f'SELECT {_COLUMNS}, redacted_at FROM app.run_messages WHERE run_id = %s AND idempotency_key = %s',
@@ -97,22 +114,36 @@ class PostgresRunMessageQueue:
             if existing is not None:
                 if existing.get('redacted_at') is not None:
                     raise InvalidCommandError(
-                        'Сообщение уже обработано: после завершения запуска повтор ключа не возвращает исходный текст.'
+                        'Сообщение уже обработано: после завершения запуска повтор ключа не возвращает исходный текст.',
+                        details={'reason': 'message_redacted'},
+                    )
+                stored_fingerprint = queued_message_fingerprint(str(existing['content']))
+                if stored_fingerprint != requested_fingerprint:
+                    raise IdempotencyConflictError(
+                        'Ключ идемпотентности уже связан с другим сообщением.',
+                        details={'run_id': message.run_id, 'idempotency_key': idempotency_key},
                     )
                 return _to_message(existing)
             # `FOR SHARE` конфликтует с `FOR UPDATE` финала; цикла нет — advisory-ключи
             # разные (`run_id` здесь, `user_id` в финале), и оба пути берут его до строки.
             await cur.execute('SELECT status FROM app.runs WHERE run_id = %s FOR SHARE', (message.run_id,))
             run_row = await cur.fetchone()
-            if run_row is None or is_terminal_run_status(str(run_row['status'])):
-                raise InvalidCommandError('Запуск уже завершён: сообщение не принято.')
+            status = str(run_row['status']) if run_row is not None else ''
+            if run_row is None or status not in {item.value for item in QUEUEABLE_RUN_STATUSES}:
+                raise InvalidCommandError(
+                    'Запуск не принимает сообщения: он уже завершён или ещё не начат.',
+                    details={'reason': 'run_closed', 'status': status},
+                )
             await cur.execute(
                 "SELECT count(*) AS n FROM app.run_messages WHERE run_id = %s AND state = 'queued'",
                 (message.run_id,),
             )
             pending = await cur.fetchone()
             if pending is not None and int(pending['n']) >= limit:
-                raise InvalidCommandError(f'Очередь заполнена: не больше {limit} сообщений.')
+                raise InvalidCommandError(
+                    f'Очередь заполнена: не больше {limit} сообщений.',
+                    details={'reason': 'queue_full', 'limit': limit},
+                )
             await cur.execute(
                 f"""
                 INSERT INTO app.run_messages
@@ -130,8 +161,15 @@ class PostgresRunMessageQueue:
                 ),
             )
             row = await cur.fetchone()
-        if row is None:  # pragma: no cover - защита от гонки удаления запуска
-            raise RuntimeError('сообщение очереди не сохранено')
+            if row is None:  # pragma: no cover - защита от гонки удаления запуска
+                raise RuntimeError('сообщение очереди не сохранено')
+            if record_history is not None:
+                from src.infrastructure.persistence.conversations.history_store_postgres import (  # noqa: PLC0415 - локальный импорт разрывает цикл модулей
+                    PostgresConversationRepository,
+                )
+
+                bound = PostgresConversationRepository(pool=self._pool, conn=conn)
+                await record_history(bound)
         return _to_message(row)
 
     async def count_pending(self, run_id: str) -> int:

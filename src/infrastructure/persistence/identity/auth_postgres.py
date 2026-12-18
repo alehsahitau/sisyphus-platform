@@ -7,10 +7,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 import psycopg
 
+from src.application.identity.auth import forget_session_hash, forget_user_confirmations
 from src.application.identity.dto import CreateUserResult
 from src.application.identity.registration import MAX_PASSWORD_LENGTH
 from src.domain.entities import User
@@ -49,6 +51,11 @@ def conflict_from_constraint(name: str | None) -> str:
         `'username'`, `'email'`, `'user_id'` либо `'unknown'`.
     """
     return _CONFLICT_BY_CONSTRAINT.get((name or '').strip(), 'unknown')
+
+
+def _verify_dummy(password: str) -> None:
+    """Dummy-scrypt в рабочем потоке: первый вызов тоже не блокирует loop."""
+    verify_password(password, dummy_password_hash())
 
 
 def _to_user(row: dict[str, Any]) -> User:
@@ -145,13 +152,16 @@ class PostgresUserRepository:
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute('SELECT password_hash FROM app.users WHERE user_id = %s', (user_id,))
             row = await cur.fetchone()
-        return row is not None and verify_password(password, str(row['password_hash']))
+        if row is None:
+            return False
+        # scrypt CPU-bound: в event loop он блокировал бы все параллельные запросы.
+        return await asyncio.to_thread(verify_password, password, str(row['password_hash']))
 
     async def burn_password_check(self, password: str) -> None:
         """Выполнить scrypt против dummy-хеша: время ответа не выдаёт отсутствие логина."""
         if len(password) > MAX_PASSWORD_LENGTH:
             return
-        verify_password(password, dummy_password_hash())
+        await asyncio.to_thread(_verify_dummy, password)
 
     async def register_user(
         self,
@@ -167,6 +177,7 @@ class PostgresUserRepository:
         normalized = username.strip().lower()
         if not normalized:
             raise ValueError('username не может быть пустым')
+        password_hash = await asyncio.to_thread(hash_password, password)
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
@@ -180,7 +191,7 @@ class PostgresUserRepository:
                     normalized,
                     role,
                     onboarding_status.value,
-                    hash_password(password),
+                    password_hash,
                     email.strip().lower() if email else None,
                 ),
             )
@@ -210,6 +221,7 @@ class PostgresUserRepository:
         """
         normalized = username.strip().lower()
         normalized_email = email.strip().lower() if email else None
+        password_hash = await asyncio.to_thread(hash_password, password)
         try:
             async with self._pool.connection() as conn, conn.cursor() as cur:
                 await cur.execute(
@@ -219,7 +231,7 @@ class PostgresUserRepository:
                     ON CONFLICT (username) DO NOTHING
                     RETURNING {_USER_COLUMNS}
                     """,
-                    (user_id, normalized, OnboardingStatus.REGISTERED.value, hash_password(password), normalized_email),
+                    (user_id, normalized, OnboardingStatus.REGISTERED.value, password_hash, normalized_email),
                 )
                 row = await cur.fetchone()
         except psycopg.errors.UniqueViolation as exc:
@@ -230,10 +242,11 @@ class PostgresUserRepository:
         return CreateUserResult(user=None, conflict='username')
 
     async def disable_user(self, *, user_id: str, now: datetime) -> None:
-        """Выключить аккаунт и отозвать все сессии одной транзакцией.
+        """Выключить аккаунт и отозвать все сессии и CLI-токены одной транзакцией.
 
         `COALESCE` сохраняет первое время выключения: повторный CLI-вызов
-        идемпотентен и не сдвигает audit-момент.
+        идемпотентен и не сдвигает audit-момент. Токены отзываются тем же блоком:
+        выключенный аккаунт не должен сохранять Bearer-доступ после commit.
         """
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
@@ -256,6 +269,15 @@ class PostgresUserRepository:
                 """,
                 (now, user_id),
             )
+            await cur.execute(
+                """
+                UPDATE app.api_tokens
+                   SET revoked_at = COALESCE(revoked_at, %s)
+                 WHERE user_id = %s
+                   AND revoked_at IS NULL
+                """,
+                (now, user_id),
+            )
             # Ссылки из писем не должны работать после выключения: гасим все
             # неиспользованные токены тем же временем, не дожидаясь TTL.
             await cur.execute(
@@ -267,6 +289,7 @@ class PostgresUserRepository:
                 """,
                 (now, user_id),
             )
+        forget_user_confirmations(user_id)
 
     async def save(self, user: User) -> User:
         """Сохранить профиль пользователя (пароль не меняется)."""
@@ -409,3 +432,4 @@ class PostgresSessionRepository:
                 'UPDATE app.sessions SET revoked_at = COALESCE(revoked_at, %s) WHERE session_id = %s',
                 (now, session_id),
             )
+        forget_session_hash(session_id)

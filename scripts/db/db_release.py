@@ -35,6 +35,7 @@ if not (ROOT / 'pyproject.toml').is_file():
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts._errors import sanitize_error
 from src.agent_core.persistence import (
     REQUIRED_SCHEMA_TABLES,
     PersistenceConfig,
@@ -342,6 +343,26 @@ async def _release() -> int:
         await connection.close()
 
 
+def _sanitize_release_error(exc: BaseException) -> str:
+    """Скрыть DSN и пароль в сообщении об ошибке release."""
+    message = str(exc)
+    for candidate in (
+        os.getenv('MIGRATION_DATABASE_URL', '').strip(),
+        os.getenv('DATABASE_URL', '').strip(),
+        os.getenv('PERSISTENCE_DSN', '').strip(),
+    ):
+        if not candidate:
+            continue
+        message = sanitize_error(RuntimeError(message), candidate)
+        normalized = candidate.replace('postgresql+asyncpg://', 'postgresql://').replace(
+            'postgresql+psycopg://',
+            'postgresql://',
+        )
+        if normalized != candidate:
+            message = sanitize_error(RuntimeError(message), normalized)
+    return message
+
+
 def main() -> int:
     """Точка входа CLI: код сбоя миграций становится кодом выхода процесса."""
     load_env_file()
@@ -352,8 +373,17 @@ def main() -> int:
         print(f'[ERROR] release прерван (код {exc.returncode}): {hint}', file=sys.stderr)
         return exc.returncode
     except RuntimeError as exc:
-        print(f'[ERROR] release: {exc}', file=sys.stderr)
+        print(
+            f'[ERROR] release: {type(exc).__name__}: {_sanitize_release_error(exc)}',
+            file=sys.stderr,
+        )
         return 2
+    except Exception as exc:  # noqa: BLE001 - CLI сообщает причину и код без traceback с DSN
+        print(
+            f'[ERROR] release: {type(exc).__name__}: {_sanitize_release_error(exc)}',
+            file=sys.stderr,
+        )
+        return 1
 
 
 if __name__ == '__main__':

@@ -407,6 +407,29 @@ def test_docs_describe_stand_env_dir() -> None:
     assert missing == dict.fromkeys(documents, False)
 
 
+def test_local_template_keeps_ollama_defaults_opt_in() -> None:
+    """Локальные LLM-настройки Ollama — закомментированный пример, а не дефолт стенда."""
+    # Arrange
+    sample = _ENV_DIR / '.env.local.sample'
+    text = sample.read_text(encoding='utf-8')
+    opt_in_keys = {
+        'LLM_DEFAULT_PROVIDER',
+        'LLM_OLLAMA__MODEL',
+        'LLM_OLLAMA__BASE_URL',
+        'LLM_OLLAMA__NUM_CTX',
+        'LLM_OLLAMA__KEEP_ALIVE',
+        'LLM_OLLAMA__NUM_PREDICT',
+        'LLM_OLLAMA__REASONING',
+    }
+
+    # Act
+    active = set(re.findall(r'^([A-Z][A-Z0-9_]*(?:__[A-Z0-9_]+)*)=', text, re.MULTILINE))
+
+    # Assert
+    assert opt_in_keys.isdisjoint(active), f'активные ключи Ollama в шаблоне: {sorted(opt_in_keys & active)}'
+    assert opt_in_keys <= _keys(sample)
+
+
 def test_template_secrets_are_placeholders_or_ciphertext() -> None:
     """В отслеживаемых шаблонах нет открытых секретов.
 

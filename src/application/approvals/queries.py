@@ -22,7 +22,8 @@ class GetProposalsQuery:
     """Прочитать карточки HITL по id с проверкой владельца.
 
     UI не ходит в репозиторий напрямую: запрос отдаёт только предложения
-    запрошенных запусков и молча пропускает чужие/исчезнувшие id.
+    запрошенных запусков, читает их одним пакетным запросом и молча пропускает
+    чужие/исчезнувшие id.
     """
 
     def __init__(self, *, proposals: ProposalRepositoryPort) -> None:
@@ -47,16 +48,17 @@ class GetProposalsQuery:
 
         Returns:
             Кортеж найденных и принадлежащих actor'у предложений.
+
+        Raises:
+            InvalidCommandError: Если `actor_user_id` пуст.
         """
         if not isinstance(actor_user_id, str) or not actor_user_id.strip():
             raise InvalidCommandError('Не указан пользователь для чтения предложений.')
         actor = actor_user_id.strip()
-        result: list[Proposal] = []
-        for proposal_id in dict.fromkeys(proposal_ids):
-            proposal = await self._proposals.get(proposal_id)
-            if proposal is not None and proposal.user_id == actor:
-                result.append(proposal)
-        return tuple(result)
+        ordered_ids = tuple(dict.fromkeys(proposal_ids))
+        if not ordered_ids:
+            return ()
+        return await self._proposals.list_by_ids(ordered_ids, user_id=actor)
 
 
 class ListPendingProposalsQuery:
@@ -101,7 +103,18 @@ class ListProposalHistoryQuery:
         self._proposals = proposals
 
     async def execute(self, *, user_id: str, limit: int = 100) -> tuple[Proposal, ...]:
-        """Вернуть предложения владельца, свежие сверху."""
+        """Вернуть предложения владельца, свежие сверху.
+
+        Args:
+            user_id: Проверенный principal (владелец профиля).
+            limit: Размер страницы (1..`MAX_WORKSPACE_PAGE`).
+
+        Returns:
+            Предложения в порядке от новых к старым.
+
+        Raises:
+            InvalidCommandError: Если `user_id` пуст или `limit` вне диапазона.
+        """
         if not isinstance(user_id, str) or not user_id.strip():
             raise InvalidCommandError('Не указан пользователь для истории решений.')
         if not 1 <= limit <= MAX_WORKSPACE_PAGE:

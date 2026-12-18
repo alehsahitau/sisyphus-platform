@@ -199,3 +199,37 @@ def test_model_args_participate_in_cache_fingerprint() -> None:
     assert first.temperature == 0.1
     assert second.temperature == 0.9
     reset_model_cache()
+
+
+def test_model_cache_is_bounded_lru(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Кэш моделей ограничен: вытесняется давно не используемая запись."""
+    import src.agent_core.models.factory as model_factory  # noqa: PLC0415 - доступ к внутреннему кэшу
+
+    config = LLMConfig(default_provider='ollama', ollama=LocalProviderProfile(model='base'))
+    built: list[str] = []
+
+    def _builder(profile: Any) -> str:
+        model_name = str(profile.model)
+        built.append(model_name)
+        return model_name
+
+    monkeypatch.setattr(model_factory, 'resolve_builder', lambda _kind: _builder)
+    reset_model_cache()
+    try:
+        limit = model_factory._MAX_CACHED_MODELS
+        for index in range(limit):
+            get_chat_model('ollama', config=config, model=f'm-{index}')
+        assert len(model_factory._MODELS) == limit
+
+        # Повторное чтение m-0 делает m-1 самым старым кандидатом на вытеснение.
+        cached: Any = get_chat_model('ollama', config=config, model='m-0')
+        assert cached == 'm-0'
+        get_chat_model('ollama', config=config, model=f'm-{limit}')
+
+        assert len(model_factory._MODELS) == limit
+        cached_values: list[Any] = list(model_factory._MODELS.values())
+        assert 'm-1' not in cached_values
+        assert 'm-0' in cached_values
+        assert built.count('m-0') == 1
+    finally:
+        reset_model_cache()

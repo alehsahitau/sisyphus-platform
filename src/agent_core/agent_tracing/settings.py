@@ -102,6 +102,9 @@ class PhoenixTracingConfig(BaseAppConfig):
             если в диалогах есть персональные данные.
         mask_spans: Маскировать ли строковые атрибуты спанов через `Masker`
             (`src/infrastructure/masking`) перед отправкой в Phoenix.
+        feedback_annotations_enabled: Opt-in отправка оценок ответов в Phoenix
+            как HUMAN-аннотаций по `trace_id` запуска. Работает только при
+            `enabled=True`; выключена по умолчанию.
     """
 
     model_config = BaseAppConfig.build_config(env_prefix='PHOENIX_')
@@ -138,6 +141,7 @@ class PhoenixTracingConfig(BaseAppConfig):
     exporter_log_level: str = 'WARNING'
     capture_content: bool = False
     mask_spans: bool = True
+    feedback_annotations_enabled: bool = False
 
     @field_validator('collector_endpoint', mode='before')
     @classmethod
@@ -253,5 +257,9 @@ class PhoenixTracingConfig(BaseAppConfig):
             raise ValueError('batch=False запрещён в production: синхронный экспорт бьёт по latency')
         if not self.mask_spans:
             raise ValueError('mask_spans=False запрещён в production: секреты и PII уедут в спаны Phoenix')
+        if self.capture_content:
+            raise ValueError(
+                'capture_content=True запрещён в production: промпты и содержимое диалога уедут в спаны Phoenix'
+            )
         if self.enabled and parsed.scheme != 'https' and not self.is_local:
             raise ValueError('в production внешний коллектор должен использовать https')

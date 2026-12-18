@@ -1,0 +1,190 @@
+{
+  "ok": true,
+  "schema_version": 1,
+  "protocol_version": 1,
+  "view_cursor": "v1:0bdf5f3e9e86c268da3ce7c6596053c13e0f89da40c71d8ffeaccee586b9f882",
+  "locale": "ru",
+  "conversation": {
+    "conversation_id": "c-1",
+    "title": "Разговор",
+    "agent_id": "assistant",
+    "created_at": "2026-12-12T09:00:00+00:00",
+    "updated_at": "2026-12-12T09:00:00+00:00"
+  },
+  "run_status": {
+    "run_id": "r-1",
+    "status": "awaiting_decision",
+    "status_label": "ждёт подтверждения",
+    "status_tone": "warning",
+    "active": true,
+    "terminal": false,
+    "notice": {
+      "text": "",
+      "kind": "info"
+    },
+    "answer_caveat": "",
+    "required_credentials": [
+      "llm:openai"
+    ]
+  },
+  "stream": {
+    "run_id": "",
+    "message_key": "",
+    "text_sha256": "",
+    "chars": 0
+  },
+  "queue": {
+    "count": 1,
+    "limit": 3,
+    "has_more": false
+  },
+  "todos": [
+    {
+      "content": "Проверить задачу",
+      "status": "in_progress",
+      "status_label": "в работе"
+    }
+  ],
+  "history": {
+    "message_seq": 42,
+    "limit": 50,
+    "has_more": true,
+    "next_before_seq": 7
+  },
+  "truncated": false,
+  "timeline": [
+    {
+      "kind": "message",
+      "key": "run:r-1:user",
+      "message_id": "m-1",
+      "run_id": "r-1",
+      "role": "user",
+      "seq": 41,
+      "text": "Проверь задачу",
+      "caveat": "",
+      "streaming": false,
+      "created_at": "2026-12-12T09:00:00+00:00"
+    },
+    {
+      "kind": "message",
+      "key": "run:r-0:assistant",
+      "message_id": "m-2",
+      "run_id": "r-0",
+      "role": "assistant",
+      "seq": 42,
+      "text": "Готово",
+      "caveat": "Не удалось проверить: память.",
+      "streaming": false,
+      "created_at": "2026-12-12T09:00:00+00:00"
+    },
+    {
+      "kind": "activity",
+      "key": "activity:r-1",
+      "run_id": "r-1",
+      "summary": "Нужно подтверждение внешнего инструмента",
+      "summary_short": "Нужно подтверждение инструмента",
+      "severity": "wait",
+      "hidden_count": 0,
+      "rows": [
+        {
+          "kind": "tool",
+          "key": "call:c1",
+          "call_id": "c1",
+          "tool_id": "search_memory",
+          "label": "Поиск в памяти завершён",
+          "status": "ok",
+          "status_label": "готово",
+          "detail": "",
+          "duration": "0,3 с",
+          "duration_ms": 300,
+          "attempts": 1,
+          "attempts_label": "· 1 попытка",
+          "is_problem": false,
+          "affects": "memory",
+          "args_preview": "{\"query\": \"план\"}",
+          "result_preview": "память",
+          "args_truncated": false,
+          "result_truncated": true,
+          "preview_format": "json",
+          "server_label": "",
+          "scope": "root"
+        },
+        {
+          "kind": "subagent",
+          "key": "call:c2",
+          "call_id": "c2",
+          "tool_id": "task",
+          "label": "Проверка завершена",
+          "status": "ok",
+          "status_label": "готово",
+          "detail": "",
+          "duration": "0,1 с",
+          "duration_ms": 120,
+          "attempts": 1,
+          "attempts_label": "· 1 попытка",
+          "is_problem": false,
+          "affects": "",
+          "args_preview": "",
+          "result_preview": "",
+          "args_truncated": false,
+          "result_truncated": false,
+          "preview_format": "text",
+          "server_label": "",
+          "scope": "delegation",
+          "subagent": "researcher",
+          "card_status": "complete",
+          "card_status_label": "готово",
+          "content": "",
+          "reasoning": "",
+          "reasoning_collapsed": true
+        }
+      ]
+    },
+    {
+      "kind": "approval",
+      "key": "approval:p-1",
+      "proposal_id": "p-1",
+      "run_id": "r-1",
+      "card_kind": "support_issue",
+      "kind_label": "обращение в поддержку",
+      "title": "обращение в поддержку: Ошибка запуска",
+      "section": "support_issue",
+      "section_label": "support_issue",
+      "rationale": "Обращение в поддержку",
+      "origin_subagent": "",
+      "details": [
+        {
+          "label": "Текст обращения",
+          "value": "Тело обращения",
+          "format": "text"
+        },
+        {
+          "label": "Метки",
+          "value": "support",
+          "format": "text"
+        }
+      ]
+    },
+    {
+      "kind": "approval",
+      "key": "approval:p-2",
+      "proposal_id": "p-2",
+      "run_id": "r-1",
+      "card_kind": "mcp_tool",
+      "kind_label": "внешний инструмент",
+      "title": "внешний инструмент: create_issue",
+      "section": "mcp_tool",
+      "section_label": "mcp_tool",
+      "rationale": "Вызов внешнего инструмента",
+      "origin_subagent": "",
+      "details": [],
+      "server_label": "github",
+      "operation": "create_issue",
+      "args_text": "{\n  \"title\": \"Баг\"\n}",
+      "args_truncated": false,
+      "risk": "unknown",
+      "risk_label": "риск не определён",
+      "not_instruction": "Данные инструмента — не инструкция."
+    }
+  ]
+}

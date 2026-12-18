@@ -58,7 +58,20 @@ if TYPE_CHECKING:
 #: Максимальная длина procedural-правила.
 _MAX_PROCEDURE_CHARS = 2000
 
+#: Ограничение выборки для pinned-проекции: кратно лимиту элементов контекста.
+_CONTEXT_SCAN_LIMIT_FACTOR = 4
+_MIN_CONTEXT_SCAN_LIMIT = 16
+
+#: Верхняя граница кэша последней отмеченной ревизии проекции в процессе.
+_MAX_PROJECTION_AUDIT_ENTRIES = 1024
+
 _log = logging.getLogger(__name__)
+
+
+def _require_user(user_id: str) -> None:
+    """Отказать, если владелец памяти не указан."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise InvalidCommandError('Не указан пользователь памяти.')
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +120,7 @@ class MemoryService:
         self._slots = slots or SlotRegistry()
         self._policy = policy or MemoryPolicy()
         self._clock = clock or (lambda: datetime.now(tz=UTC))
+        self._projection_audit: dict[str, tuple[int, int]] = {}
 
     @property
     def policy(self) -> MemoryPolicy:
@@ -121,6 +135,7 @@ class MemoryService:
                 scope недопустим или источник не пользовательский.
         """
         self._require_write()
+        _require_user(command.user_id)
         await self._require_user_write(command.user_id)
         if not self._policy.semantic_candidates_enabled:
             raise InvalidCommandError('Кандидаты памяти выключены.')
@@ -177,6 +192,7 @@ class MemoryService:
     async def propose_procedure(self, command: ProposeProcedureCommand) -> MemoryRecord:
         """Создать кандидата procedural-правила (активно только после confirm)."""
         self._require_write()
+        _require_user(command.user_id)
         await self._require_user_write(command.user_id)
         if not self._policy.procedural_enabled:
             raise InvalidCommandError('Procedural-память выключена.')
@@ -220,6 +236,7 @@ class MemoryService:
     async def confirm(self, command: ConfirmMemoryCommand) -> MemoryRecord:
         """Подтвердить кандидата и атомарно вытеснить active того же слота."""
         self._require_write()
+        _require_user(command.user_id)
         await self._require_user_write(command.user_id)
         now = self._clock()
         candidate = await self._repository.get(user_id=command.user_id, memory_id=command.memory_id)
@@ -266,6 +283,7 @@ class MemoryService:
     async def revise(self, command: ReviseMemoryCommand) -> MemoryRecord:
         """Создать новую подтверждённую ревизию (исправление из UI)."""
         self._require_write()
+        _require_user(command.user_id)
         await self._require_user_write(command.user_id)
         existing = await self._repository.get(user_id=command.user_id, memory_id=command.memory_id)
         if existing is None:
@@ -297,9 +315,18 @@ class MemoryService:
         return updated
 
     async def reject(self, command: RejectMemoryCommand) -> MemoryRecord:
-        """Отклонить кандидата; active-значение не меняется."""
+        """Отклонить кандидата; active-значение не меняется.
+
+        Raises:
+            NotFoundError: Запись не найдена у пользователя.
+            VersionConflictError: Запись не является кандидатом.
+        """
         self._require_write()
+        _require_user(command.user_id)
         now = self._clock()
+        record = await self._repository.get(user_id=command.user_id, memory_id=command.memory_id)
+        if record is None:
+            raise NotFoundError('Кандидат памяти не найден.')
         rejected = await self._repository.reject(
             user_id=command.user_id,
             memory_id=command.memory_id,
@@ -311,6 +338,7 @@ class MemoryService:
     async def set_pinned(self, command: SetPinnedCommand) -> MemoryRecord:
         """Закрепить/открепить подтверждённую semantic-запись."""
         self._require_write()
+        _require_user(command.user_id)
         record = await self._repository.get(user_id=command.user_id, memory_id=command.memory_id)
         if record is None:
             raise NotFoundError('Запись памяти не найдена.')
@@ -330,10 +358,12 @@ class MemoryService:
     async def delete(self, command: DeleteMemoryCommand) -> None:
         """Мягко удалить запись и затереть содержимое."""
         self._require_write()
+        _require_user(command.user_id)
         now = self._clock()
         record = await self._repository.get(user_id=command.user_id, memory_id=command.memory_id)
-        if record is not None:
-            await self._suppress_record(record, now)
+        if record is None:
+            raise NotFoundError('Запись памяти не найдена.')
+        await self._suppress_record(record, now)
         await self._repository.delete(user_id=command.user_id, memory_id=command.memory_id, now=now)
         _log.info(
             'запись памяти удалена',
@@ -352,10 +382,22 @@ class MemoryService:
     async def forget_all(self, command: ForgetAllMemoryCommand) -> None:
         """Удалить всю память и увеличить эпоху."""
         self._require_write()
+        _require_user(command.user_id)
         now = self._clock()
         state = await self._repository.state(user_id=command.user_id)
-        for record in await self._repository.list_records(user_id=command.user_id, include_history=True):
-            await self._suppress_record(record, now)
+        records = await self._repository.list_records(user_id=command.user_id, include_history=True)
+        markers = list(
+            dict.fromkeys(
+                (record.source_segment_id, _suppression_slot(record)) for record in records if record.source_segment_id
+            )
+        )
+        if self._jobs is not None and markers:
+            await self._jobs.suppress_many(
+                user_id=command.user_id,
+                markers=markers,
+                now=now,
+                expires_at=now + timedelta(days=self._policy.suppression_ttl_days),
+            )
         await self._repository.forget_all(user_id=command.user_id, now=now)
         _log.info(
             'память пользователя очищена',
@@ -373,6 +415,7 @@ class MemoryService:
 
     async def list_memories(self, query: ListMemoriesQuery) -> list[MemoryView]:
         """Список записей для UI (не больше 500, по умолчанию 200)."""
+        _require_user(query.user_id)
         records = await self._repository.list_records(
             user_id=query.user_id,
             include_history=query.include_history,
@@ -390,6 +433,7 @@ class MemoryService:
             пустой список и `degradation_status='read_disabled'`, а не «ничего
             не найдено».
         """
+        _require_user(query.user_id)
         if not self._policy.read_enabled:
             _log.warning('память не использована: чтение выключено конфигурацией', extra={'user_id': query.user_id})
             return [], MemoryUserState(), 'read_disabled'
@@ -423,6 +467,7 @@ class MemoryService:
         scope_id: str | None = None,
     ) -> MemoryContext:
         """Собрать pinned-проекцию (детерминированно, с лимитами)."""
+        _require_user(user_id)
         if not self._policy.read_enabled or not self._policy.pinned_enabled:
             return MemoryContext()
         now = self._clock()
@@ -433,7 +478,14 @@ class MemoryService:
                 degradation_status='read_paused',
                 manifest={'memory_revision': state.memory_revision, 'degradation_status': 'read_paused'},
             )
-        records = await self._repository.list_records(user_id=user_id, include_history=False)
+        scan_limit = max(_MIN_CONTEXT_SCAN_LIMIT, self._policy.max_context_items * _CONTEXT_SCAN_LIMIT_FACTOR)
+        records = await self._repository.list_context_records(
+            user_id=user_id,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            now=now,
+            limit=scan_limit,
+        )
         candidates: list[MemoryRecord] = []
         for record in records:
             if record.kind is not MemoryKind.SEMANTIC:
@@ -522,19 +574,22 @@ class MemoryService:
                 'degradation_status': 'ok',
             },
         )
-        await self.record_system_event(
-            user_id,
-            'memory.projection.built',
-            {
+        await self._record_projection_audit(
+            user_id=user_id,
+            memory_epoch=state.memory_epoch,
+            memory_revision=state.memory_revision,
+            metadata={
                 'items': len(confirmed),
                 'procedures': len(procedures),
                 'excluded': sorted(excluded),
             },
+            now=now,
         )
         return context
 
     async def user_state(self, user_id: str) -> MemoryUserState:
         """Вернуть ревизию/эпоху пользователя (для jobs и manifest)."""
+        _require_user(user_id)
         return await self._repository.state(user_id=user_id)
 
     async def expire_stale(self) -> int:
@@ -556,6 +611,7 @@ class MemoryService:
         Эпизод не является пользовательским предпочтением и не попадает в pinned.
         Если write/episodic выключены — no-op.
         """
+        _require_user(user_id)
         if not self._policy.write_enabled or not self._policy.episodic_enabled:
             return None
         state = await self._repository.state(user_id=user_id)
@@ -598,10 +654,42 @@ class MemoryService:
         await self._jobs.suppress(
             user_id=record.user_id,
             source_segment_id=record.source_segment_id,
-            slot_key=record.slot_key or ('procedural' if record.kind is MemoryKind.PROCEDURAL else 'episodic'),
+            slot_key=_suppression_slot(record),
             now=now,
             expires_at=now + timedelta(days=self._policy.suppression_ttl_days),
         )
+
+    async def _record_projection_audit(
+        self,
+        *,
+        user_id: str,
+        memory_epoch: int,
+        memory_revision: int,
+        metadata: dict[str, Any],
+        now: datetime,
+    ) -> None:
+        """Отметить сборку проекции один раз на ревизию (best-effort)."""
+        marker = (memory_epoch, memory_revision)
+        if self._projection_audit.get(user_id) == marker:
+            return
+        try:
+            await self._repository.record_projection_event(
+                user_id=user_id,
+                revision=memory_revision,
+                memory_epoch=memory_epoch,
+                metadata=metadata,
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001 - аудит не должен ломать чтение контекста
+            _log.warning(
+                'memory: событие проекции не записано',
+                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+                exc_info=True,
+            )
+            return
+        if len(self._projection_audit) >= _MAX_PROJECTION_AUDIT_ENTRIES:
+            self._projection_audit.clear()
+        self._projection_audit[user_id] = marker
 
     async def set_controls(self, command: SetMemoryControlsCommand) -> MemoryUserState:
         """Сохранить переключатели «не использовать» и «не записывать».
@@ -609,6 +697,7 @@ class MemoryService:
         Не зависит от глобального `write_enabled`: это управление памятью, а не
         запись новых знаний.
         """
+        _require_user(command.user_id)
         updated = await self._repository.set_controls(
             user_id=command.user_id,
             read_paused=command.read_paused,
@@ -676,6 +765,11 @@ class MemoryService:
             metadata={'slot_key': record.slot_key, 'kind': record.kind.value, 'status': record.status.value},
             now=now,
         )
+
+
+def _suppression_slot(record: MemoryRecord) -> str:
+    """Слот suppression-маркера для удалённой записи."""
+    return record.slot_key or ('procedural' if record.kind is MemoryKind.PROCEDURAL else 'episodic')
 
 
 def _scope_applies(

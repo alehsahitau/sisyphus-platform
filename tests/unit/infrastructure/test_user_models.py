@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import socket
+
+import pytest
 from langchain_openai import ChatOpenAI
 
 from src.domain.llm_provider import LLMCompatibility, UserLLMProvider
 from src.infrastructure.llm.user_models import build_user_chat_model
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сборка модели резолвит хост; unit-тест не зависит от внешнего DNS."""
+
+    def _resolve(_host: str, *_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))]
+
+    monkeypatch.setattr('src.infrastructure.http.url_guard.socket.getaddrinfo', _resolve)
 
 
 def _provider(compatibility: LLMCompatibility) -> UserLLMProvider:

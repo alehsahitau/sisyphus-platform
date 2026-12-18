@@ -1,30 +1,21 @@
-"""Линейная сборка `AppContainer`: адаптеры, сервисы, use cases, инструменты и run-стек.
+"""Линейная сборка `AppContainer`: адаптеры, фабрики сервисов и run-стек.
 
-Здесь же лежат вспомогательные фабрики, которые нужны только на этом этапе:
-публичный веб (HTTP/браузер) и memory-extractor. Позднее связывание с
-PostgreSQL выполняет `factories.persistence`, а run-стек собирает
+Доменные блоки собираются фабриками `factories.*` с явными входами; здесь
+остаются порядок вызовов, общие адаптеры и memory-extractor. Позднее связывание
+с PostgreSQL выполняет `factories.persistence`, а run-стек собирает
 `factories.runs`, поэтому обе точки используют один набор зависимостей.
 """
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Any, cast
 
-from src.agent_core.agent_tracing import trace_context
-from src.agent_core.agents.builders import MiddlewareDependencies
+from src.agent_core.agent_tracing import PhoenixTracingConfig, trace_context
 from src.agent_core.mcp import MCPConfig
 from src.agent_core.models import get_chat_model
-from src.agent_core.models.settings import SERVER_PROVIDER_NAME, LLMConfig
-from src.agent_core.registry import (
-    ASSISTANT_SPEC,
-    SUPPORT_ASSISTANT_SPEC,
-    AgentRegistry,
-    default_registry,
-    register_default_specs,
-)
-from src.agent_core.skills import build_agent_backend
-from src.application.approvals.proposal_service import PROPOSE_SUPPORT_ISSUE_TOOL, ProposalService
+from src.agent_core.models.settings import LLMConfig
+from src.agent_core.registry import AgentRegistry, default_registry, register_default_specs
+from src.application.approvals.proposal_service import ProposalService
 from src.application.approvals.queries import (
     GetProposalsQuery,
     ListPendingProposalsQuery,
@@ -51,72 +42,48 @@ from src.application.conversations.sharing import (
 )
 from src.application.conversations.snapshot import GetConversationSnapshotQuery
 from src.application.conversations.state import GetConversationStateQuery
-from src.application.goals.notifier import NotificationGoalNotifier
-from src.application.goals.progress import GoalProgressService
-from src.application.goals.queries import GetGoalQuery, ListGoalsQuery
-from src.application.goals.reconcile import ReconcileStuckGoalsUseCase, ReconcileUserGoalsUseCase
-from src.application.goals.service import GoalService
 from src.application.goals.start import StartGoalUseCase
-from src.application.identity.auth import SessionAuthService
+from src.application.identity.agents import ListAgentOptionsQuery
 from src.application.identity.data_lifecycle import DeleteAccountUseCase
-from src.application.identity.lifecycle import DisableUserUseCase
-from src.application.identity.password_reset import RequestPasswordResetUseCase, ResetPasswordUseCase
-from src.application.identity.registration import RegisterUserUseCase
 from src.application.identity.selection import ResolveAgentSelectionUseCase
-from src.application.identity.user_locale import SetLocaleUseCase
-from src.application.identity.user_palette import SetPaletteUseCase
-from src.application.llm.server_catalog import ServerProviderCatalog
-from src.application.llm.service import UserLLMProviderPolicy, UserLLMProviderService
-from src.application.mcp.service import UserMCPPolicy, UserMCPService
-from src.application.memory.extraction import DeterministicMemoryExtractor, LLMMemoryExtractor
+from src.application.memory.extraction import DeterministicMemoryExtractor
 from src.application.memory.jobs import MemoryJobService
 from src.application.memory.service import MemoryService
-from src.application.notifications.queries import CountUnreadNotificationsQuery, ListNotificationsQuery
-from src.application.notifications.service import NotificationPolicy, NotificationService
 from src.application.runs.queries import (
     GetRunQuery,
     GetRunResumePlanQuery,
     ListRunsQuery,
 )
 from src.application.search.service import SearchPolicy, WebSearchService
-from src.application.support.diagnostics import SupportDiagnosticsService
-from src.bootstrap.agents.user_agents import UserAgentProvider
-from src.bootstrap.factories.mcp import with_required_tools
+from src.application.support.docs import UserDocsService
+from src.bootstrap.factories.agent_options import product_agent_options
+from src.bootstrap.factories.agent_stack import build_agent_stack
+from src.bootstrap.factories.auth import build_auth
+from src.bootstrap.factories.engagement import build_engagement, build_support
 from src.bootstrap.factories.persistence import resolve_execution_mode
+from src.bootstrap.factories.research import build_research_progress, build_research_services
 from src.bootstrap.factories.runs import RunStackDeps, build_run_stack, memory_context_provider
 from src.bootstrap.factories.speech import create_transcription_service
-from src.bootstrap.support.proposals import SupportProposalGateway
 from src.bootstrap.tools.memory_tools import build_memory_tools
 from src.bootstrap.tools.search_tools import build_fetch_document_tool, build_search_tool
-from src.bootstrap.tools.support_tools import build_support_tools
-from src.bootstrap.tools.tool_bundles import select_bundle
 from src.bootstrap.tools.tool_catalog import side_effect_tool_names
-from src.infrastructure.agent_runtime.steering_queue import RunMessageQueueSteeringAdapter
-from src.infrastructure.config import MemoryConfig, NotificationsConfig, RunExecutionConfig
-from src.infrastructure.config.app_config import detect_profile
-from src.infrastructure.config.features import FeatureConfig, FeatureState
-from src.infrastructure.config.registration import registration_enabled
-from src.infrastructure.config.support import SupportConfig
-from src.infrastructure.config.ui import UiConfig
-from src.infrastructure.github import GitHubIssuesClient
+from src.infrastructure.config import MemoryConfig, RunExecutionConfig
 from src.infrastructure.http.public_web import HttpPublicWeb
 from src.infrastructure.http.rendered_web import PlaywrightPublicWeb, RenderedPublicWeb
 from src.infrastructure.http.settings import HttpConfig
-from src.infrastructure.llm.model_catalog import OpenAIModelCatalog
-from src.infrastructure.llm.user_models import UserLLMProbe
+from src.infrastructure.llm.memory_extraction import LLMMemoryExtractor
 from src.infrastructure.logging import get_logger, setup_logging
-from src.infrastructure.mail import build_password_reset_mailer
-from src.infrastructure.mcp import InMemoryMCPCredentialStore, MCPClientManager, MCPHttpDiscovery
+from src.infrastructure.mcp import MCPClientManager
+from src.infrastructure.observability import build_feedback_annotation_adapters
 from src.infrastructure.persistence import (
     DeclarativeMemoryStoreAdapter,
-    FailClosedGoalArtifactAdapter,
     FileDeletionLedger,
     PostgresStoreCleaner,
 )
 from src.infrastructure.search.ddgs import DdgsSearchProvider
 from src.infrastructure.search.exa import ExaSearchProvider
 from src.infrastructure.search.settings import SearchConfig
-from src.infrastructure.security import InMemoryLoginThrottle
+from src.infrastructure.support.user_docs import FileDocsCatalog
 
 if TYPE_CHECKING:
     from src.agent_core.persistence import PersistenceHandle
@@ -124,27 +91,6 @@ if TYPE_CHECKING:
     from src.bootstrap.factories.storage import StorageBundle
 
 _log = get_logger(__name__)
-
-
-class _LateGoalStarter:
-    """Отложенная ссылка на `StartGoalUseCase` для прогресса цели.
-
-    Прогресс собирается до run-стека, а старт следующего шага требует приём
-    хода из этого стека: ссылка связывается после сборки.
-    """
-
-    def __init__(self) -> None:
-        self._start: StartGoalUseCase | None = None
-
-    def bind(self, start: StartGoalUseCase) -> None:
-        """Запомнить сценарий старта."""
-        self._start = start
-
-    async def start_next(self, *, user_id: str, goal_id: str, prompt: str) -> None:
-        """Выпустить следующий запуск цели, если сценарий уже собран."""
-        if self._start is None:
-            return
-        await self._start.execute(user_id=user_id, user_role='user', goal_id=goal_id, prompt=prompt)
 
 
 def _public_web() -> Any:
@@ -170,13 +116,8 @@ def _public_web() -> Any:
 def _memory_extractor(config: MemoryConfig) -> Any:
     """Собрать LLM-extractor при включённом флаге, иначе детерминированный baseline.
 
-    Включённое извлечение — заявленный оператором контракт памяти, поэтому
-    несобираемая модель останавливает старт: тихая подмена на baseline меняла бы
-    поведение памяти без сигнала в эксплуатации.
-
-    Raises:
-        RuntimeError: Модель не собрана при `llm_extractor_enabled`; текст
-            содержит тип ошибки и что проверить, но не значения конфига.
+    Ошибка сборки модели не останавливает старт: пишется ERROR с типом ошибки,
+    а извлечение памяти деградирует на детерминированный baseline.
     """
     fallback = DeterministicMemoryExtractor()
     if not config.llm_extractor_enabled:
@@ -184,41 +125,17 @@ def _memory_extractor(config: MemoryConfig) -> Any:
         return fallback
     try:
         model = get_chat_model(cache=True)
-    except Exception as exc:  # любой сбой сборки модели здесь означает нерабочий режим памяти
-        raise RuntimeError(
-            'LLM-извлечение памяти включено (memory.llm_extractor_enabled), '
-            f'но чат-модель не собрана: {type(exc).__name__}. '
-            'Проверь config/llm.toml, профиль default_provider и ключ провайдера.'
-        ) from exc
+    except Exception as exc:  # noqa: BLE001 - сбой сборки модели не должен ронять приложение
+        _log.error(
+            'LLM-извлечение памяти не собрано — используется baseline',
+            extra={'error_type': type(exc).__name__},
+            exc_info=True,
+        )
+        return fallback
     return LLMMemoryExtractor(model=model, fallback=fallback)
 
 
-class _InvalidationHook:
-    """Точка сброса кэша графов: провайдер создаётся позже LLM-сервиса.
-
-    `UserLLMProviderService` получает инвалидатор в конструкторе, а
-    `UserAgentProvider` зависит от самого сервиса, поэтому привязка провайдера
-    идёт отдельным явным шагом после его создания. Вызов до привязки — ошибка
-    сборки, а не тихий пропуск инвалидации.
-    """
-
-    __slots__ = ('_provider',)
-
-    def __init__(self) -> None:
-        self._provider: UserAgentProvider | None = None
-
-    def bind(self, provider: UserAgentProvider) -> None:
-        """Привязать собранный провайдер пользовательских графов."""
-        self._provider = provider
-
-    def __call__(self, user_id: str) -> None:
-        """Сбросить кэш графа пользователя после изменения его каталога."""
-        if self._provider is None:
-            raise RuntimeError('инвалидация графов вызвана до привязки user_agent_provider')
-        self._provider.invalidate(user_id)
-
-
-def create_app_container(  # noqa: C901, PLR0915 - линейная сборка composition root
+def create_app_container(  # noqa: PLR0915 - линейная сборка composition root
     *,
     registry: AgentRegistry | None = None,
     store: Any | None = None,
@@ -229,7 +146,8 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
 
     Оба аргумента обязательны и передаются только вместе: backend выбирается до
     сборки сервисов, а контейнер всегда получает готовый handle и storage-bundle.
-    Несобираемая LLM-модель при включённом извлечении памяти валит старт.
+    Ошибка сборки LLM-extractor при включённом извлечении памяти деградирует на
+    детерминированный baseline и пишет ERROR, не останавливая старт.
     """
     # Локальный импорт разрывает цикл: `container` импортирует этот модуль ради
     # реэкспорта, а фабрике нужен класс контейнера только в момент сборки.
@@ -277,67 +195,41 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         policy=memory_config.to_policy(),
     )
     memory_tools = build_memory_tools(service=memory_service)
-    # Один throttle на все auth-операции: ключи namespace'ов (`login:`,
-    # `register:`, `reset:`) не пересекаются, а лимиты считаются раздельно.
-    auth_throttle = InMemoryLoginThrottle()
-    auth_service = SessionAuthService(
+    auth = build_auth(
         users=user_repo,
         sessions=sessions,
-        throttle=auth_throttle,
+        password_resets=storage.password_resets,
+        api_tokens=storage.api_tokens,
     )
-    register_user_use_case = RegisterUserUseCase(
-        users=user_repo,
-        throttle=auth_throttle,
-        enabled=registration_enabled(os.environ, detect_profile()),
-    )
-    request_password_reset_use_case = RequestPasswordResetUseCase(
-        users=user_repo,
-        reset_tokens=storage.password_resets,
-        mailer=build_password_reset_mailer(detect_profile()),
-        throttle=auth_throttle,
-    )
-    reset_password_use_case = ResetPasswordUseCase(
-        reset_tokens=storage.password_resets,
-        throttle=auth_throttle,
-    )
-    disable_user_use_case = DisableUserUseCase(users=user_repo)
-    set_locale_use_case = SetLocaleUseCase(users=user_repo)
-    # Набор схем — из конфигурации UI: новая палитра подключается TOML-блоком,
-    # а не правкой сценария и не миграцией CHECK-констрейнта.
-    set_palette_use_case = SetPaletteUseCase(users=user_repo, allowed=frozenset(UiConfig.load().palettes))
+    auth_service = auth.auth_service
+    register_user_use_case = auth.register_user_use_case
+    request_password_reset_use_case = auth.request_password_reset_use_case
+    reset_password_use_case = auth.reset_password_use_case
+    disable_user_use_case = auth.disable_user_use_case
+    api_token_auth_service = auth.api_token_auth_service
+    create_api_token_use_case = auth.create_api_token_use_case
+    list_api_tokens_query = auth.list_api_tokens_query
+    revoke_api_token_use_case = auth.revoke_api_token_use_case
+    set_locale_use_case = auth.set_locale_use_case
+    set_palette_use_case = auth.set_palette_use_case
     operation_journal = storage.journal
     proposals = storage.proposals
-    notifications_config = NotificationsConfig.load()
-    notification_policy = NotificationPolicy(enabled=notifications_config.enabled)
-    notification_service = NotificationService(
-        store=storage.notifications,
-        policy=notification_policy,
-    )
-    list_notifications_query = ListNotificationsQuery(store=storage.notifications, policy=notification_policy)
-    count_unread_notifications_query = CountUnreadNotificationsQuery(
-        store=storage.notifications,
-        policy=notification_policy,
-    )
-    goal_service = GoalService(
-        repository=storage.goals,
-        artifacts=FailClosedGoalArtifactAdapter(),
-        notifier=NotificationGoalNotifier(notifications=notification_service),
-    )
-    goal_starter = _LateGoalStarter()
-    goal_progress = GoalProgressService(goals=storage.goals, service=goal_service, starter=goal_starter)
-    reconcile_goals = ReconcileStuckGoalsUseCase(
+    engagement = build_engagement(
+        notifications=storage.notifications,
         goals=storage.goals,
+        conversations=storage.conversations,
         runs=storage.runs,
-        service=goal_service,
     )
-    reconcile_user_goals = ReconcileUserGoalsUseCase(
-        goals=storage.goals,
-        runs=storage.runs,
-        service=goal_service,
-        progress=goal_progress,
-    )
-    get_goal_query = GetGoalQuery(goals=storage.goals)
-    list_goals_query = ListGoalsQuery(goals=storage.goals)
+    notification_service = engagement.notification_service
+    list_notifications_query = engagement.list_notifications_query
+    count_unread_notifications_query = engagement.count_unread_notifications_query
+    goal_service = engagement.goal_service
+    goal_starter = engagement.goal_starter
+    goal_progress = engagement.goal_progress
+    reconcile_goals = engagement.reconcile_goals
+    reconcile_user_goals = engagement.reconcile_user_goals
+    get_goal_query = engagement.get_goal_query
+    list_goals_query = engagement.list_goals_query
     search_config = SearchConfig.load()
     search_usage = storage.search_usage
     search_providers: dict[str, Any] = {}
@@ -386,77 +278,24 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
     mcp_config = MCPConfig.load()
     mcp_manager = MCPClientManager(mcp_config) if mcp_config.enabled else None
     llm_config = LLMConfig.load()
+    agent_stack = build_agent_stack(
+        registry=active_registry,
+        tool_map=tool_map,
+        llm_config=llm_config,
+        mcp_config=mcp_config,
+        user_llm=storage.user_llm,
+        user_mcp=storage.user_mcp,
+        mcp_audit=storage.mcp_audit,
+        run_messages=storage.run_messages,
+    )
     user_llm_repo = storage.user_llm
-    invalidate_hook = _InvalidationHook()
-    server_section = llm_config.server_provider
-    server_catalog = (
-        ServerProviderCatalog(
-            port=OpenAIModelCatalog(
-                timeout_sec=server_section.models_timeout_sec,
-                headers=server_section.request_headers,
-            ),
-            base_url=server_section.base_url.strip().rstrip('/'),
-            api_key=server_section.api_key_value,
-            label=server_section.label,
-            provider_id=SERVER_PROVIDER_NAME,
-            default_model=server_section.model.strip(),
-            ttl_sec=server_section.models_ttl_sec,
-        )
-        if server_section.enabled
-        else None
-    )
-    user_llm_service = UserLLMProviderService(
-        repository=cast('Any', user_llm_repo),
-        policy=UserLLMProviderPolicy(
-            enabled=llm_config.user_providers.enabled,
-            max_providers_per_user=llm_config.user_providers.max_per_user,
-        ),
-        # Серверный провайдер публикуется через каталог `/models`, а не как
-        # встроенный: иначе его модель дублировалась бы в селекторе.
-        builtin_models={
-            name: llm_config.profile(name).model for name in llm_config.provider_names() if name != SERVER_PROVIDER_NAME
-        },
-        probe=UserLLMProbe(),
-        invalidate=invalidate_hook,
-        server_catalog=server_catalog,
-    )
     user_mcp_repo = storage.user_mcp
     mcp_audit_repo = storage.mcp_audit
-    mcp_credentials = InMemoryMCPCredentialStore()
-    user_mcp_service = UserMCPService(
-        repository=cast('Any', user_mcp_repo),
-        discovery=MCPHttpDiscovery(timeout_sec=mcp_config.user_timeout_sec),
-        policy=UserMCPPolicy(
-            enabled=mcp_config.user_connectors_enabled,
-            max_servers_per_user=mcp_config.max_servers_per_user,
-            max_tools_per_server=mcp_config.max_tools_per_server,
-        ),
-    )
-    active_registry.bind_middleware_deps(
-        MiddlewareDependencies(steering_queue=RunMessageQueueSteeringAdapter(queue=storage.run_messages))
-    )
-    user_agent_provider = UserAgentProvider(
-        registry=active_registry,
-        service=user_mcp_service,
-        credentials=mcp_credentials,
-        audit=cast('Any', mcp_audit_repo),
-        user_llm=user_llm_service,
-        builtin_providers=frozenset(llm_config.provider_names()),
-    )
-    invalidate_hook.bind(user_agent_provider)
-    # Инструменты и backend подключаются composition root'ом: спеки остаются
-    # декларативными, а доступ к памяти, HITL-мутациям и библиотеке скиллов
-    # приходит из контейнера. Один read-only инстанс `/skills/` на процесс.
-    agent_backend = build_agent_backend()
-    # Финальная регистрация стартует от уже собранной спеки: `register_default_specs`
-    # инъектировал side-effect набор, а `model_copy` от модульной константы его теряет.
-    assistant_spec = active_registry.get_spec(ASSISTANT_SPEC.name)
-    active_registry.register(
-        with_required_tools(
-            assistant_spec.model_copy(update={'tools': select_bundle(tool_map, 'assistant'), 'backend': agent_backend})
-        ),
-        is_default=True,
-    )
+    user_llm_service = agent_stack.user_llm_service
+    mcp_credentials = agent_stack.mcp_credentials
+    user_mcp_service = agent_stack.user_mcp_service
+    screening = agent_stack.screening
+    user_agent_provider = agent_stack.user_agent_provider
     selection_use_case = ResolveAgentSelectionUseCase(
         registry=active_registry,
         allowed_providers=llm_config.provider_names(),
@@ -481,48 +320,22 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
     decision_uow = storage.decision_uow
     account_data = storage.account_data
     sweep_deleted = storage.deleted_user_sweep
-    support_config = SupportConfig.load()
-    support_gateway: SupportProposalGateway | None = None
-    if FeatureConfig.load().support_assistant is FeatureState.ON:
-        support_diagnostics = SupportDiagnosticsService(runs=run_repository, events=run_events)
-        support_gateway = SupportProposalGateway(diagnostics=support_diagnostics, config=support_config)
-        publisher = None
-        if support_config.github.enabled:
-            token = support_config.github.token.get_secret_value().strip()
-            if token and support_config.github.repo:
-                publisher = GitHubIssuesClient(
-                    token=token,
-                    repo=support_config.github.repo,
-                    api_url=support_config.github.api_url,
-                    timeout_sec=support_config.github.timeout_sec,
-                )
-            else:
-                _log.warning('поддержка: GitHub-обращения выключены, нет токена или репозитория')
-        support_tools = build_support_tools(
-            diagnostics=support_diagnostics,
-            proposals=proposals,
-            journal=operation_journal,
-            publisher=publisher,
-            labels=support_config.github.labels,
-        )
-        capabilities = SUPPORT_ASSISTANT_SPEC.capabilities
-        if publisher is not None:
-            capabilities = capabilities.model_copy(
-                update={
-                    'interrupt_on': {PROPOSE_SUPPORT_ISSUE_TOOL: True},
-                    'side_effect_tools': (*capabilities.side_effect_tools, PROPOSE_SUPPORT_ISSUE_TOOL),
-                }
-            )
-        active_registry.register(
-            with_required_tools(
-                SUPPORT_ASSISTANT_SPEC.model_copy(update={'tools': tuple(support_tools), 'capabilities': capabilities})
-            )
-        )
-        _log.info('агент поддержки зарегистрирован', extra={'tools': [tool.name for tool in support_tools]})
+    support_gateway = build_support(
+        registry=active_registry,
+        proposals=proposals,
+        journal=operation_journal,
+        runs=run_repository,
+        events=run_events,
+    )
+    list_agent_options_query = ListAgentOptionsQuery(options=product_agent_options(active_registry))
+    # Файловый адаптер справки собирается в composition root: UI и инструменты
+    # поддержки получают прикладной сервис, а не путь и не чтение диска.
+    user_docs_service = UserDocsService(catalog=FileDocsCatalog())
     proposal_service = ProposalService(
         proposals=proposals,
         support=support_gateway,
     )
+    research_progress = build_research_progress(tasks=storage.research_tasks)
     execution_mode, fallback_reason = resolve_execution_mode(run_config.mode, backend)
     worker_mode = execution_mode == 'worker'
     run_stack = build_run_stack(
@@ -541,13 +354,15 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
             finalizer=finalizer,
             turn_accept_uow=storage.turn_accept_uow,
             worker_mode=worker_mode,
+            llm_providers=user_llm_service,
+            mcp_servers=user_mcp_service,
             memory_context_provider=memory_context_provider(memory_service),
             memory_job_service=memory_job_service,
             user_handle_resolver=user_agent_provider.resolve,
             mcp_credentials=mcp_credentials,
             tombstones=account_data,
             sweep_deleted=sweep_deleted,
-            goal_progress=goal_progress,
+            terminal_hooks=(goal_progress, research_progress),
             reconcile_goals=reconcile_goals.execute,
         )
     )
@@ -557,11 +372,30 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         accept_turn=run_stack.accept_turn_use_case,
     )
     goal_starter.bind(start_goal_use_case)
+    research = build_research_services(
+        tasks=storage.research_tasks,
+        runs=run_stack.run_repository,
+        conversations=conversations,
+        accept_turn=run_stack.accept_turn_use_case,
+        cancel_run=run_stack.cancel_run_use_case,
+        progress=research_progress,
+    )
+    feedback_annotations = build_feedback_annotation_adapters(
+        PhoenixTracingConfig.load(),
+        runs=run_stack.run_repository,
+    )
+    feedback_annotator, feedback_trace_lookup = (
+        feedback_annotations if feedback_annotations is not None else (None, None)
+    )
     return AppContainer(
         registry=active_registry,
         user_repo=user_repo,
         memory_store=memory_store,
         auth_service=auth_service,
+        api_token_auth_service=api_token_auth_service,
+        create_api_token_use_case=create_api_token_use_case,
+        list_api_tokens_query=list_api_tokens_query,
+        revoke_api_token_use_case=revoke_api_token_use_case,
         deletion_ledger=deletion_ledger,
         delete_account_use_case=DeleteAccountUseCase(
             account_data=cast('Any', account_data),
@@ -569,6 +403,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
             runtime_cache=user_agent_provider,
             credentials=mcp_credentials,
             objects=storage.object_store,
+            workspaces=agent_stack.sandbox_cleanup,
         ),
         register_user_use_case=register_user_use_case,
         request_password_reset_use_case=request_password_reset_use_case,
@@ -577,6 +412,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         set_locale_use_case=set_locale_use_case,
         set_palette_use_case=set_palette_use_case,
         selection_use_case=selection_use_case,
+        list_agent_options_query=list_agent_options_query,
         run_repository=run_stack.run_repository,
         run_events=run_stack.run_events,
         run_coordinator=run_stack.coordinator,
@@ -592,6 +428,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         list_proposal_history_query=ListProposalHistoryQuery(proposals=proposals),
         list_runs_query=ListRunsQuery(runs=run_stack.run_repository),
         get_run_query=GetRunQuery(runs=run_stack.run_repository),
+        user_docs_service=user_docs_service,
         conversations=conversations,
         history=history,
         list_conversations_query=ListConversationsQuery(conversations=conversations),
@@ -629,6 +466,8 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         rate_assistant_message_use_case=RateAssistantMessageUseCase(
             conversations=conversations,
             feedback=message_feedback,
+            annotator=feedback_annotator,
+            trace_lookup=feedback_trace_lookup,
         ),
         list_message_feedback_query=ListMessageFeedbackQuery(
             conversations=conversations,
@@ -642,6 +481,13 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         list_goals_query=list_goals_query,
         start_goal_use_case=start_goal_use_case,
         reconcile_user_goals_use_case=reconcile_user_goals,
+        start_research_task_use_case=research.start,
+        cancel_research_task_use_case=research.cancel,
+        list_research_tasks_query=research.list,
+        get_research_task_query=research.get,
+        get_research_task_result_query=research.result,
+        reconcile_user_research_tasks_use_case=research.reconcile,
+        research_progress_service=research.progress,
         run_execution_config=run_config,
         memory_config=memory_config,
         accept_turn_use_case=run_stack.accept_turn_use_case,
@@ -668,6 +514,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         run_execution_mode=execution_mode,
         run_fallback_reason=fallback_reason,
         product_tools=tuple(tool_map.values()),
+        screening_runtime=screening.runtime if screening is not None else None,
         mcp_manager=mcp_manager,
         user_mcp_repo=user_mcp_repo,
         user_mcp_service=user_mcp_service,

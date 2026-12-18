@@ -26,7 +26,14 @@ from src.agent_core.mcp.client import MCPCallResult, MCPTimeoutError, MCPToolSpe
 from src.agent_core.registry.specs import ASSISTANT_SPEC
 from src.bootstrap.factories.mcp import with_mcp_approvals
 from src.infrastructure.mcp import MCPClientManager
-from src.infrastructure.mcp.client import _MAX_DISCOVERY_TOOLS, _call_tool, _list_all_tools, _Request, _ServerWorker
+from src.infrastructure.mcp.client import (
+    _MAX_DISCOVERY_TOOLS,
+    _MAX_QUEUE_SIZE,
+    _call_tool,
+    _list_all_tools,
+    _Request,
+    _ServerWorker,
+)
 
 _SERVER = Path(__file__).resolve().parents[1] / 'fixtures' / 'mcp_echo_server.py'
 
@@ -83,6 +90,7 @@ async def test_build_tools_uses_policy_and_namespace() -> None:
     try:
         tools = await build_mcp_tools(config=config, policy=_policy(config), client=manager)
         assert [tool.name for tool in tools] == ['mcp__echo__echo']
+        assert (tools[0].metadata or {}).get('mcp') == {'server': 'echo'}
 
         envelope = json.loads(await tools[0].ainvoke({'text': 'hi'}))
         assert envelope['status'] == 'ok'
@@ -286,3 +294,82 @@ async def test_timeout_after_start_reports_unknown_outcome() -> None:
     assert envelope['error_code'] == 'unknown_outcome'
     assert envelope['retryable'] is False
     assert envelope['impact'] == 'high'
+
+
+def _close_worker(*, timeout_sec: float = 0.05) -> _ServerWorker:
+    """Worker без транспорта для проверки остановки."""
+    return _ServerWorker(
+        config=MCPServerConfig(
+            name='echo',
+            transport='stdio',
+            command='true',
+            timeout_sec=timeout_sec,
+        )
+    )
+
+
+def _fill_queue(worker: _ServerWorker) -> list[asyncio.Future[object]]:
+    """Заполнить очередь запросами и вернуть их future."""
+    loop = asyncio.get_running_loop()
+    futures: list[asyncio.Future[object]] = []
+    for _ in range(_MAX_QUEUE_SIZE):
+        future: asyncio.Future[object] = loop.create_future()
+        futures.append(future)
+        worker._queue.put_nowait(_Request(op='list_tools', future=future))
+    return futures
+
+
+async def test_aclose_does_not_hang_on_dead_worker_with_full_queue() -> None:
+    """Мёртвый worker с полной очередью не блокирует `aclose` на `put(None)`."""
+
+    async def _finished() -> None:
+        return None
+
+    worker = _close_worker()
+    worker._task = asyncio.create_task(_finished())
+    await asyncio.sleep(0)
+    futures = _fill_queue(worker)
+
+    await asyncio.wait_for(worker.aclose(), timeout=0.5)
+
+    assert all(future.cancelled() for future in futures)
+    assert worker._task.done()
+
+
+async def test_aclose_times_out_stuck_worker_with_full_queue() -> None:
+    """Зависший worker не держит `aclose`: очередь дренируется, ожидание ограничено."""
+    started = asyncio.Event()
+
+    async def _stuck() -> None:
+        started.set()
+        await asyncio.sleep(60)
+
+    worker = _close_worker()
+    worker._task = asyncio.create_task(_stuck())
+    await started.wait()
+    futures = _fill_queue(worker)
+
+    await asyncio.wait_for(worker.aclose(), timeout=0.5)
+
+    assert all(future.cancelled() for future in futures)
+    assert worker._task.done()
+
+
+async def test_aclose_drains_queue_and_signals_running_worker() -> None:
+    """Штатный worker получает сигнал остановки и не исполняет снятые запросы."""
+
+    async def _consumer() -> None:
+        while True:
+            request = await worker._queue.get()
+            if request is None:
+                return
+
+    worker = _close_worker(timeout_sec=0.5)
+    worker._task = asyncio.create_task(_consumer())
+    await asyncio.sleep(0)
+    futures = _fill_queue(worker)
+
+    await asyncio.wait_for(worker.aclose(), timeout=0.5)
+
+    assert all(future.cancelled() for future in futures)
+    assert worker._task.done()

@@ -231,3 +231,26 @@ def test_main_returns_one_on_violation(monkeypatch: pytest.MonkeyPatch, capsys: 
     report = json.loads(capsys.readouterr().out)
     assert report['status'] == 'violation'
     assert report['violations'][0]['metric'] == 'backup.age_hours'
+
+
+def test_main_sanitizes_dsn_and_password_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ошибка probe не печатает DSN и пароль в stderr."""
+    dsn = 'postgresql://user:super-secret@127.0.0.1:5432/sisyphus'
+    monkeypatch.setenv('DURABILITY_DATABASE_URL', dsn)
+    monkeypatch.delenv('DATABASE_URL', raising=False)
+
+    def _fail(*args: object, **kwargs: object) -> ProbeSnapshot:
+        del args, kwargs
+        raise probe.ProbeError(f'ошибка сбора {dsn}')
+
+    monkeypatch.setattr(probe, 'collect_snapshot', _fail)
+
+    assert probe.main([]) == 2
+    captured = capsys.readouterr()
+    assert 'ProbeError' in captured.err
+    assert 'super-secret' not in captured.err
+    assert dsn not in captured.err
+    assert captured.out == ''

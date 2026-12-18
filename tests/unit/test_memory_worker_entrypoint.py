@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -11,15 +12,15 @@ import pytest
 
 import src.bootstrap.entrypoints.memory_worker as memory_entrypoint
 from src.agent_core.models import ProviderHealth, ProviderKind
-from src.application.memory.extraction import DeterministicMemoryExtractor, LLMMemoryExtractor
+from src.application.memory.extraction import DeterministicMemoryExtractor
 from src.bootstrap.entrypoints.memory_worker import (
     EXIT_ALREADY_RUNNING,
-    EXIT_PROVIDER_UNAVAILABLE,
     EXIT_UNAVAILABLE,
     _memory_loop,
     run_memory_worker,
 )
 from src.infrastructure.config import MemoryConfig
+from src.infrastructure.llm.memory_extraction import LLMMemoryExtractor
 
 if TYPE_CHECKING:
     from src.bootstrap.container import AppContainer
@@ -48,6 +49,7 @@ class _Container:
         self._handle = _Handle(postgres=postgres)
         self.default_provider_health = health
         self.memory_job_service = SimpleNamespace(extractor=extractor or DeterministicMemoryExtractor())
+        self.memory_config = MemoryConfig()
         self.closed = False
 
     async def ensure_runtime_ready(self, **_kwargs: Any) -> _Handle:
@@ -78,14 +80,40 @@ async def test_memory_worker_requires_postgres() -> None:
     assert await run_memory_worker(cast('AppContainer', container)) == EXIT_UNAVAILABLE
 
 
-async def test_memory_worker_refuses_without_model_for_llm_extractor() -> None:
-    """LLM-extraction без модели не стартует: иначе каждая job упадёт."""
+async def test_memory_worker_starts_with_warning_without_model_for_llm_extractor(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """LLM-extraction без модели стартует: WARNING на старте, fallback в job."""
     container = _Container(
         health=_health(available=True, model_available=False),
         extractor=object.__new__(LLMMemoryExtractor),
     )
 
-    assert await run_memory_worker(cast('AppContainer', container)) == EXIT_PROVIDER_UNAVAILABLE
+    @asynccontextmanager
+    async def _free(_pool: object) -> Any:
+        yield True
+
+    async def _tracing(**_: Any) -> SimpleNamespace:
+        return SimpleNamespace(enabled=False)
+
+    async def _loop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(memory_entrypoint, 'single_memory_worker_lock', _free)
+    monkeypatch.setattr(memory_entrypoint, 'setup_tracing', _tracing)
+    monkeypatch.setattr(memory_entrypoint, 'shutdown_tracing', _tracing)
+    monkeypatch.setattr(memory_entrypoint, 'install_stop_handlers', lambda *_: None)
+    monkeypatch.setattr(memory_entrypoint, '_memory_loop', _loop)
+
+    with caplog.at_level(logging.WARNING, logger=memory_entrypoint._log.name):
+        code = await run_memory_worker(cast('AppContainer', container))
+
+    assert code == 0
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].__dict__['error_type'] == 'model_unavailable'
+    assert warnings[0].__dict__['model_available'] is False
 
 
 async def test_memory_worker_ignores_provider_for_deterministic_extractor(monkeypatch: Any) -> None:

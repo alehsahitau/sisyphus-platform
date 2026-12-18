@@ -56,7 +56,10 @@ class ResumeRunUseCase:
         self._runs = runs
 
     async def execute(self, command: ResumeCommand) -> AsyncGenerator[EventEnvelope, None]:
-        """Зафиксировать решения и перевести запуск в `accepted`.
+        """Зафиксировать решения и секреты, перевести запуск в `accepted`.
+
+        Переход в очередь и кратковременные секреты resume пишутся одной
+        операцией порта: если запуск уже не ждёт решения, ключи не остаются.
 
         Args:
             command: Команда с решениями.
@@ -65,7 +68,7 @@ class ResumeRunUseCase:
             Ничего: события продолжения появятся в журнале после исполнения worker'ом.
 
         Raises:
-            NotFoundError: Запуск не найден.
+            NotFoundError: Запуск не найден или уже не ждёт решения (гонка).
             ForbiddenError: Не владелец.
             BusyError: Запуск не ждёт решения.
         """
@@ -78,8 +81,13 @@ class ResumeRunUseCase:
             raise BusyError('Запуск не ожидает решения.', details={'status': record.status.value})
 
         if command.run_secrets:
-            await self._runs.save_secrets(record.run_id, command.run_secrets)
-        await self._runs.requeue(record.run_id, decisions=list(command.decisions))
+            await self._runs.requeue(
+                record.run_id,
+                decisions=list(command.decisions),
+                secrets=command.run_secrets,
+            )
+        else:
+            await self._runs.requeue(record.run_id, decisions=list(command.decisions))
         _log.info(
             'запуск поставлен на продолжение',
             extra={

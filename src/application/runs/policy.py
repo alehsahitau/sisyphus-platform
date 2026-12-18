@@ -105,12 +105,16 @@ def terminal_payload(
     code: str | None = None,
     message: str | None = None,
     *,
+    details: Mapping[str, Any] | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Собрать payload `run.terminal` с типизированной ошибкой."""
     payload: dict[str, Any] = {'status': status.value}
     if code is not None:
-        payload['error'] = {'code': code, 'message': message or ''}
+        error: dict[str, Any] = {'code': code, 'message': message or ''}
+        if details:
+            error['details'] = dict(details)
+        payload['error'] = error
     if extra:
         payload.update(extra)
     return payload

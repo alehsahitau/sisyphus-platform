@@ -1,7 +1,7 @@
 """Read-only запросы к PostgreSQL для диагностики запусков.
 
 Никакого произвольного SQL: набор запросов фиксирован, соединение открывается
-в режиме `default_transaction_read_only=on`, а текст сообщений и CV не читаются.
+в режиме `default_transaction_read_only=on`, а текст сообщений и пользовательские данные не читаются.
 """
 
 from __future__ import annotations

@@ -252,3 +252,12 @@ def test_python_three_line_block_stays_warning(tmp_path: Path) -> None:
 
     assert findings
     assert findings[0].error is False
+
+
+def test_bench_local_directory_is_excluded(tmp_path: Path) -> None:
+    """Локальный untracked-каталог `.bench` не попадает в проверку шума."""
+    bench = tmp_path / '.bench'
+    bench.mkdir()
+    _write(bench, '# один\n# два\n# три\n# четыре\nVALUE = 1\n')
+
+    assert scan([tmp_path]) == []

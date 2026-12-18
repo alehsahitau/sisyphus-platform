@@ -36,7 +36,7 @@ def test_strict_json_schema_sanitizer_and_codestral_guard() -> None:
     raw_tool = StructuredTool.from_function(
         func=lambda query, filters=None: f'{query}:{filters}',
         name='list_tools',
-        description='Поиск вакансий.',
+        description='Поиск задач.',
         args_schema=_SampleQueryArgs,
     )
     sanitized = sanitize_tool_schema(raw_tool)

@@ -17,7 +17,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.mark.parametrize(
     'value',
-    ['/today', '/chat/c1?tab=1', '/review/p-1'],
+    ['/today', '/chat/c1?tab=1', '/review/p-1', '/chat?q=%2Ffoo%20bar'],
 )
 def test_relative_path_is_kept(value: str) -> None:
     """Путь от корня своего origin остаётся как есть."""
@@ -34,10 +34,20 @@ def test_relative_path_is_kept(value: str) -> None:
         '/\\\\evil.example',
         'today',
         '/' + 'a' * MAX_NEXT_LENGTH,
+        '/\\t/evil.example',
+        '/\\n/evil.example',
+        '/%09/evil.example',
+        '/%0a/evil.example',
+        '/%0d/evil.example',
+        '/%5c/evil.example',
+        '/%5C%5Cevil.example',
+        '/%2f%2fevil.example',
+        'javascript:alert(1)',
+        '/today\\x00',
     ],
 )
 def test_foreign_or_oversized_target_is_dropped(value: str) -> None:
-    """Абсолютный URL, схема-относительный адрес и перебор длины отбрасываются."""
+    """Абсолютный URL, схемы, control-символы и перебор длины отбрасываются."""
     assert safe_next_path(value) == ''
 
 

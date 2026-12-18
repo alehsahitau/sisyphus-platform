@@ -28,7 +28,7 @@ def _command() -> SubmitTurnCommand:
         user_role='user',
         conversation_id='conv-1',
         thread_id='conv-1',
-        prompt='Разбери резюме',
+        prompt='Разбери задачу',
         modes={'agent': _AGENT},
     )
 

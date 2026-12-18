@@ -624,7 +624,7 @@ def _print_table(samples: list[Sample], sessions: int) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description='Бенчмарк критических путей Holding без LLM.')
+    parser = argparse.ArgumentParser(description='Бенчмарк критических путей Sisyphus Platform без LLM.')
     parser.add_argument('--repeats', type=int, default=_DEFAULT_REPEATS, help='Замеров на сценарий (>=5).')
     parser.add_argument('--sessions', type=int, default=3, help='Независимых сессий (>=1); baseline — 3.')
     parser.add_argument('--scenario', action='append', default=[], help='Имя сценария (можно несколько).')

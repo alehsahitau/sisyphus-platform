@@ -195,9 +195,9 @@ def test_tool_error_and_tool_retry_continue_mode_logs_warning() -> None:
     retry_mw = create_tool_retry_middleware(max_retries=1, on_failure='continue', initial_delay=0.0, jitter=False)
     err_mw = create_tool_error_middleware(include_detail=False)
 
-    req = type('Req', (), {'tool': None, 'tool_call': {'name': 'fetch_cv', 'id': 'tc-1'}})()
+    req = type('Req', (), {'tool': None, 'tool_call': {'name': 'fetch_document', 'id': 'tc-1'}})()
     msg = retry_mw._handle_failure(
-        'fetch_cv',
+        'fetch_document',
         'tc-1',
         RuntimeError('secret sk-1234567890abcdef1234567890abcdef'),
         attempts_made=2,

@@ -145,6 +145,15 @@ class InMemoryProposalRepository:
         """Вернуть предложение по идентификатору."""
         return self._proposals.get(proposal_id)
 
+    async def list_by_ids(self, proposal_ids: Sequence[str], *, user_id: str) -> tuple[Proposal, ...]:
+        """Вернуть предложения владельца по набору id в порядке входного списка."""
+        result: list[Proposal] = []
+        for proposal_id in dict.fromkeys(proposal_ids):
+            proposal = self._proposals.get(proposal_id)
+            if proposal is not None and proposal.user_id == user_id:
+                result.append(proposal)
+        return tuple(result)
+
     async def find_by_run(self, *, run_id: str, proposal_hash: str) -> Proposal | None:
         """Найти самое свежее предложение запуска по хэшу diff (текущий batch)."""
         for proposal in reversed(tuple(self._proposals.values())):

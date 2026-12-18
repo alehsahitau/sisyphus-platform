@@ -181,7 +181,11 @@ def build_ollama(profile: ProviderProfile) -> BaseChatModel:
             'client_kwargs': {'timeout': local.timeout},
         }
     )
-    return ChatOllama(validate_model_on_init=local.validate_model_on_init, **kwargs, **local.params)
+    model = ChatOllama(validate_model_on_init=local.validate_model_on_init, **kwargs, **local.params)
+    if local.num_ctx is not None:
+        # Профиль окна нужен суммаризации и context editing до кэширования модели.
+        model.profile = {'max_input_tokens': int(local.num_ctx)}
+    return model
 
 
 def build_mistral(profile: ProviderProfile) -> BaseChatModel:

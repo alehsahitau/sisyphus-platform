@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.agent_core.agent_tracing import run_span_context
+from src.agent_core.agent_tracing import current_trace_id, run_span_context
 from src.infrastructure.logging import clear_log_context, current_log_context
 
 
@@ -31,3 +31,27 @@ def test_run_span_context_binds_run_fields() -> None:
         assert context['attempt'] == 2
 
     assert 'run_id' not in current_log_context()
+
+
+def test_current_trace_id_returns_active_span_trace_id() -> None:
+    """Внутри активного OTel-спана helper отдаёт 32-hex trace id."""
+    from opentelemetry.sdk.trace import TracerProvider  # noqa: PLC0415 - тяжёлый импорт OTel
+
+    tracer = TracerProvider().get_tracer('test.current_trace_id')
+    with tracer.start_as_current_span('active') as span:
+        trace_id = current_trace_id()
+        expected = f'{span.get_span_context().trace_id:032x}'
+        assert trace_id == expected
+        assert len(trace_id) == 32
+        int(trace_id, 16)
+
+    assert current_trace_id() is None
+
+
+def test_current_trace_id_is_none_without_valid_span() -> None:
+    """Вне спана и для невалидного контекста helper возвращает `None`."""
+    from opentelemetry import trace  # noqa: PLC0415 - опциональная зависимость наблюдаемости
+
+    with trace.use_span(trace.INVALID_SPAN, end_on_exit=False):
+        assert current_trace_id() is None
+    assert current_trace_id() is None

@@ -94,9 +94,9 @@ class PostgresRunRepository:
             INSERT INTO app.runs (
                 run_id, conversation_id, thread_id, user_id, agent_id, status,
                 provider, model, reasoning, goal_id, execution_class,
-                required_credentials, idempotency_key, attempt, last_seq, created_at, updated_at
+                required_credentials, idempotency_key, attempt, last_seq, created_at, updated_at, trace_id
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (conversation_id, idempotency_key) WHERE idempotency_key IS NOT NULL
             DO NOTHING
             RETURNING {_COLUMNS}
@@ -119,6 +119,7 @@ class PostgresRunRepository:
             run.last_seq,
             run.created_at,
             run.updated_at,
+            run.trace_id,
         )
         async with self._pool.connection() as conn, conn.cursor() as cur:
             try:
@@ -265,9 +266,9 @@ class PostgresRunRepository:
             INSERT INTO app.runs (
                 run_id, conversation_id, thread_id, user_id, agent_id, status,
                 provider, model, reasoning, goal_id, execution_class,
-                required_credentials, idempotency_key, command_fingerprint, attempt, last_seq, created_at, updated_at
+                required_credentials, idempotency_key, command_fingerprint, attempt, last_seq, created_at, updated_at, trace_id
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT DO NOTHING
             RETURNING {_COLUMNS}
         """
@@ -290,6 +291,7 @@ class PostgresRunRepository:
             run.last_seq,
             run.created_at,
             run.updated_at,
+            run.trace_id,
         )
         async with conn.transaction(), conn.cursor() as cur:
             await cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (run.user_id,))
@@ -448,12 +450,13 @@ class PostgresRunRepository:
         return _to_record(row) if row is not None else None
 
     async def list_for_user(self, *, user_id: str, limit: int = 50) -> tuple[RunRecord, ...]:
-        """Вернуть последние запуски пользователя от новых к старым."""
+        """Вернуть последние обычные запуски пользователя от новых к старым."""
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
                 SELECT {_COLUMNS} FROM app.runs
                  WHERE user_id = %s
+                   AND execution_class <> 'research'
                  ORDER BY created_at DESC
                  LIMIT %s
                 """,
@@ -608,9 +611,15 @@ class PostgresRunRepository:
         run_id: str,
         decisions: Sequence[Mapping[str, str]],
         now: datetime,
+        secrets: Mapping[str, str] | None = None,
     ) -> RunRecord | None:
-        """Вернуть ожидающий решения запуск в очередь на resume."""
-        async with self._pool.connection() as conn, conn.cursor() as cur:
+        """Вернуть ожидающий решения запуск в очередь на resume.
+
+        Переход и запись кратковременных секретов resume — одна транзакция:
+        проигравшая гонку команда (статус уже не `awaiting_decision`) не
+        оставляет ключи в `app.run_inputs`.
+        """
+        async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
                 f"""
                 UPDATE app.runs
@@ -619,6 +628,8 @@ class PostgresRunRepository:
                        resume_count = 0,
                        error_code = NULL,
                        error_message = NULL,
+                       cancel_requested_at = NULL,
+                       steer_requested_at = NULL,
                        leased_by = NULL,
                        lease_expires_at = NULL,
                        updated_at = %s
@@ -634,7 +645,14 @@ class PostgresRunRepository:
                 ),
             )
             row = await cur.fetchone()
-        return _to_record(row) if row is not None else None
+            if row is None:
+                return None
+            if secrets:
+                await cur.execute(
+                    'UPDATE app.run_inputs SET secrets = %s WHERE run_id = %s',
+                    (Jsonb(dict(secrets)), run_id),
+                )
+        return _to_record(row)
 
     async def save_resume_budget(self, *, run_id: str, budget: dict[str, object], now: datetime) -> None:
         """Дописать бюджет паузы в `resume_payload`, не трогая решения."""
@@ -840,6 +858,7 @@ class PostgresRunRepository:
         error_code: str | None = None,
         error_message: str | None = None,
         attempt: int | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord | None:
         """Сменить статус запуска (владелец lease и попытки; терминал снимает «сейчас»)."""
         finished = status.value in _TERMINAL_STATUSES
@@ -855,7 +874,8 @@ class PostgresRunRepository:
                    leased_by = CASE WHEN %s THEN NULL ELSE leased_by END,
                    lease_expires_at = CASE WHEN %s THEN NULL ELSE lease_expires_at END,
                    steer_requested_at = CASE WHEN %s THEN NULL ELSE steer_requested_at END,
-                   resume_payload = CASE WHEN %s THEN NULL ELSE resume_payload END
+                   resume_payload = CASE WHEN %s THEN NULL ELSE resume_payload END,
+                   trace_id = COALESCE(%s, trace_id)
              WHERE run_id = %s
                AND status <> ALL(%s::text[])
                AND (%s::text IS NULL OR leased_by = %s)
@@ -871,8 +891,9 @@ class PostgresRunRepository:
             now,
             release_lease,
             release_lease,
-            finished,
+            release_lease,
             clear_payload,
+            trace_id,
             run_id,
             list(_TERMINAL_STATUSES),
             worker_id,

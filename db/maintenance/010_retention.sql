@@ -95,6 +95,8 @@ BEGIN
         SELECT c.conversation_id
         FROM app.conversations c
         WHERE c.updated_at < (CURRENT_TIMESTAMP - p_older_than)
+          -- Скрытый разговор исследования хранит результат задачи и живёт до удаления аккаунта.
+          AND c.conversation_kind = 'chat'
           AND NOT EXISTS (
               SELECT 1
                 FROM app.runs r
@@ -578,6 +580,48 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION maintenance.purge_revoked_api_tokens(
+    p_older_than INTERVAL DEFAULT INTERVAL '30 days',
+    p_limit INTEGER DEFAULT 5000
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, app, maintenance
+SET timezone = 'UTC'
+AS $$
+DECLARE
+    v_deleted INTEGER := 0;
+BEGIN
+    IF p_older_than IS NULL
+       OR p_older_than <= INTERVAL '0'
+       OR p_limit IS NULL
+       OR p_limit <= 0 THEN
+        RAISE EXCEPTION 'Expected a positive retention interval and limit';
+    END IF;
+
+    IF NOT pg_try_advisory_xact_lock(72401, 20) THEN
+        RETURN NULL;   -- ключ 20 свободен: 4–14 → 010, 15 → 050, 16–19 → 030
+    END IF;
+
+    -- Предикат совпадает с индексом `api_tokens_purge_idx`. `COALESCE` берёт
+    -- более позднюю границу: отзыв после истечения не укорачивает хранение, а
+    -- активный бессрочный токен даёт NULL и под очистку не попадает.
+    WITH doomed AS (
+        SELECT token_id
+        FROM app.api_tokens
+        WHERE COALESCE(revoked_at, expires_at) < (CURRENT_TIMESTAMP - p_older_than)
+        ORDER BY COALESCE(revoked_at, expires_at)
+        LIMIT p_limit
+    )
+    DELETE FROM app.api_tokens t
+    USING doomed d
+    WHERE t.token_id = d.token_id;
+
+    GET DIAGNOSTICS v_deleted = ROW_COUNT;
+    RETURN v_deleted;
+END;
+$$;
+
 -- ============================================================================
 -- Регистрация заданий в `pg_cron` (если расширение доступно)
 -- ============================================================================
@@ -604,7 +648,8 @@ BEGIN
                 'cleanup-password-reset-tokens-1d',
                 'cleanup-deleted-conversations-30d',
                 'purge-soft-deleted-conversations-7d',
-                'cleanup-run-messages-1d'
+                'cleanup-run-messages-1d',
+                'cleanup-api-tokens-30d'
             )
         LOOP
             PERFORM cron.unschedule(v_job_id);
@@ -801,7 +846,23 @@ BEGIN
             $cron$
         );
 
-        RAISE NOTICE 'pg_cron jobs registered: cleanup-inactive-conversations-6m, cleanup-run-events-30d, maintenance-prune-cron-history, cleanup-memory-30d, cleanup-sessions-1d, cleanup-runs-180d, cleanup-mcp-events-90d, cleanup-memory-events-180d, cleanup-password-reset-tokens-1d, cleanup-deleted-conversations-30d, purge-soft-deleted-conversations-7d, cleanup-run-messages-1d';
+        -- 13) Ежедневно в 08:40 UTC — отозванные/истёкшие CLI-токены старше 30 дней
+        PERFORM cron.schedule(
+            'cleanup-api-tokens-30d',
+            '40 8 * * *',
+            $cron$
+                SET timezone = 'UTC';
+                SET lock_timeout = '2s';
+                SET statement_timeout = '5min';
+
+                SELECT maintenance.purge_revoked_api_tokens(
+                    INTERVAL '30 days',
+                    5000
+                );
+            $cron$
+        );
+
+        RAISE NOTICE 'pg_cron jobs registered: cleanup-inactive-conversations-6m, cleanup-run-events-30d, maintenance-prune-cron-history, cleanup-memory-30d, cleanup-sessions-1d, cleanup-runs-180d, cleanup-mcp-events-90d, cleanup-memory-events-180d, cleanup-password-reset-tokens-1d, cleanup-deleted-conversations-30d, purge-soft-deleted-conversations-7d, cleanup-run-messages-1d, cleanup-api-tokens-30d';
     ELSE
         RAISE NOTICE 'Extension pg_cron is not installed; maintenance functions are ready for manual execution.';
     END IF;

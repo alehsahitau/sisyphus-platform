@@ -20,7 +20,7 @@ seed-данных и lock, что и e2e. Второй браузерный ко
    MCP-сессии. `blocked` значит, что идёт чужая сессия или worker исполняет
    запуск — чужой процесс не убивать.
 3. Подними UI и worker: `make.exe reflex-run` (порт 8913) и `make.exe worker`;
-   данные — только `make.exe seed-dev-cv` и вымышленные пользователи.
+   данные — только вымышленные пользователи и тестовые фикстуры.
 4. MCP-инструменты Playwright: `browser_navigate` на `http://localhost:8913`,
    `browser_snapshot` для дерева доступности, `browser_click`/`browser_fill_form`
    по `ref`, `browser_console_messages` для ошибок, `browser_take_screenshot`.

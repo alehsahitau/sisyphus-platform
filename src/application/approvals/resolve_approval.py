@@ -90,6 +90,9 @@ class ResolveApprovalUseCase:
         Returns:
             `ApprovalResult`; `resume_decisions` пуст, пока не решены все предложения batch'а.
 
+        Побочные эффекты: в одной транзакции записывает решение по предложению;
+        само действие выполняется при продолжении запуска после resume.
+
         Raises:
             InvalidCommandError: Некорректное решение.
             ForbiddenError: Решение принимает не владелец предложения.
@@ -175,15 +178,14 @@ class ResolveApprovalUseCase:
             },
         )
         resume_decisions = await self._batch_decisions(updated, context.proposals)
-        status_message = _decision_status_message(updated, applied=applied)
-        if not resume_decisions:
-            status_message += ' Ожидайте решения по остальным карточкам.'
+        status_message, status_params = _decision_status_message(updated, applied=applied)
         return ApprovalResult(
             proposal=updated,
             decision=recorded,
             applied=applied,
             status_message=status_message,
             resume_decisions=resume_decisions,
+            status_params=status_params,
         )
 
     @staticmethod
@@ -267,33 +269,36 @@ class ResolveApprovalUseCase:
         applied = decision.decision == 'approve' and proposal.status is ProposalStatus.APPROVED
         resume_decisions = await self._batch_decisions(proposal, proposals)
         status_message = _existing_status_message(proposal, applied=applied)
-        if not resume_decisions:
-            status_message += ' Ожидайте решения по остальным карточкам.'
         return ApprovalResult(
             proposal=proposal,
             decision=decision,
             applied=applied,
             status_message=status_message,
             resume_decisions=resume_decisions,
+            status_params={},
         )
 
 
-def _decision_status_message(proposal: Proposal, *, applied: bool) -> str:
-    """Текст статуса для UI: зависит от вида предложения, а не только от решения."""
+def _decision_status_message(proposal: Proposal, *, applied: bool) -> tuple[str, dict[str, str]]:
+    """Ключ и параметры квитанции решения: зависит от вида предложения, а не только от решения."""
     kind = proposal_kind(proposal)
     if kind == SUPPORT_ISSUE_SECTION:
-        return 'Обращение в поддержку подтверждено.' if applied else 'Обращение в поддержку отклонено.'
-    return 'Вызов внешнего инструмента подтверждён.' if applied else 'Вызов внешнего инструмента отклонён.'
+        key = 'chat.approval.receipt_support_applied' if applied else 'chat.approval.receipt_support_rejected'
+        return key, {}
+    key = 'chat.approval.receipt_tool_applied' if applied else 'chat.approval.receipt_tool_rejected'
+    return key, {}
 
 
 def _existing_status_message(proposal: Proposal, *, applied: bool) -> str:
-    """Идемпотентный текст для уже принятого решения."""
+    """Ключ идемпотентного сообщения для уже принятого решения."""
     kind = proposal_kind(proposal)
     if kind == SUPPORT_ISSUE_SECTION:
         return (
-            'Решение уже принято: обращение подтверждено.' if applied else 'Решение уже принято: обращение отклонено.'
+            'chat.approval.receipt_existing_support_applied'
+            if applied
+            else 'chat.approval.receipt_existing_support_rejected'
         )
-    return 'Решение уже принято: внешний вызов подтверждён.' if applied else 'Решение уже принято: вызов отклонён.'
+    return 'chat.approval.receipt_existing_tool_applied' if applied else 'chat.approval.receipt_existing_tool_rejected'
 
 
 #: Код envelope операции → типизированная ошибка прикладного слоя. Неизвестный

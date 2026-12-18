@@ -198,11 +198,14 @@ def test_registry_covers_every_event_kind() -> None:
 
 def test_reserved_kinds_have_empty_payload_schema() -> None:
     """Зарезервированное событие не получает полей до реализации."""
-    assert _PAYLOAD_FIELDS['ApprovalResolvedPayload'] == frozenset()
     assert _PAYLOAD_FIELDS['ArtifactReferencePayload'] == frozenset()
-
-    assert PAYLOAD_TYPES[EventKind.APPROVAL_RESOLVED].__name__ == 'ApprovalResolvedPayload'
     assert PAYLOAD_TYPES[EventKind.ARTIFACT_REFERENCE].__name__ == 'ArtifactReferencePayload'
+
+
+def test_approval_resolved_payload_has_receipt_fields() -> None:
+    """Реализованное `approval.resolved` объявляет идентификаторы, решения и агента."""
+    assert _PAYLOAD_FIELDS['ApprovalResolvedPayload'] == frozenset({'proposal_ids', 'decisions', 'agent_id'})
+    assert PAYLOAD_TYPES[EventKind.APPROVAL_RESOLVED].__name__ == 'ApprovalResolvedPayload'
 
 
 def test_scanner_accepts_declared_key() -> None:

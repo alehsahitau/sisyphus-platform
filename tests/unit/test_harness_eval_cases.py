@@ -7,8 +7,11 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
+import inspect
 import json
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -322,8 +325,28 @@ def test_registered_scenarios_return_case_predicates() -> None:
         assert not failed, f'{case_id}: сценарий вернул False для {sorted(failed)}'
 
 
+def _assert_asserting_test(test: Any, target: str) -> None:
+    """Проверить по AST, что тест не пропущен и содержит реальную проверку."""
+    source = inspect.getsource(test)
+    tree = ast.parse(textwrap.dedent(source))
+    assert tree.body, f'{target}: исходник теста пуст'
+    node = tree.body[0]
+    assert isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef), f'{target}: исходник не начинается с функции теста'
+    for decorator in node.decorator_list:
+        rendered = ast.unparse(decorator).lower()
+        assert not any(token in rendered for token in ('skip', 'xfail')), (
+            f'{target}: тест помечен пропуском через {rendered}'
+        )
+    has_assert = any(isinstance(item, ast.Assert) for item in ast.walk(node))
+    has_raises = any(
+        isinstance(item, ast.Call) and ast.unparse(item.func).rsplit('.', 1)[-1] in {'raises', 'fail'}
+        for item in ast.walk(node)
+    )
+    assert has_assert or has_raises, f'{target}: тест не содержит assert или pytest.raises'
+
+
 def test_registered_unit_tests_exist() -> None:
-    """Каждая ссылка `module::test` указывает на существующую тестовую функцию."""
+    """Каждая ссылка `module::test` указывает на существующий assertion-тест без skip/xfail."""
     for case_id, evaluator in _EVALUATORS.items():
         for target in evaluator.tests:
             module_name, _, test_name = target.partition('::')
@@ -333,6 +356,7 @@ def test_registered_unit_tests_exist() -> None:
             test = getattr(module, test_name, None)
             assert callable(test), f'{case_id}: тест {target} не найден'
             assert test_name.startswith('test_'), f'{case_id}: {target} не является тестом'
+            _assert_asserting_test(test, target)
 
 
 def test_eval_case_predicates_have_evaluator_or_declared_gap() -> None:

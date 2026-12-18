@@ -71,6 +71,7 @@ _RUN_COLUMN_NAMES = (
     'updated_at',
     'started_at',
     'finished_at',
+    'trace_id',
 )
 
 _COLUMNS = ', '.join(_RUN_COLUMN_NAMES)
@@ -105,6 +106,7 @@ _ROW_TO_RECORD_KEYS = (
     'updated_at',
     'started_at',
     'finished_at',
+    'trace_id',
 )
 
 

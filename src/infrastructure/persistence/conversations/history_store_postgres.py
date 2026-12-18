@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 from src.application.conversations.dto import (
+    CONVERSATION_KIND_CHAT,
     ConversationDeleteStatus,
     ConversationDeletionOutcome,
     ConversationRecord,
@@ -33,7 +34,9 @@ if TYPE_CHECKING:
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
-_CONVERSATION_COLUMNS = 'conversation_id, user_id, thread_id, agent_id, title, created_at, updated_at'
+_CONVERSATION_COLUMNS = (
+    'conversation_id, user_id, thread_id, agent_id, title, conversation_kind, created_at, updated_at'
+)
 _MESSAGE_COLUMNS = 'conversation_id, message_id, run_id, role, content, caveat, seq, created_at'
 
 #: Значения активных статусов для `= ANY(...)`: тот же набор, что у run-core.
@@ -48,6 +51,7 @@ def _conversation(row: dict[str, Any]) -> ConversationRecord:
         thread_id=str(row['thread_id']),
         agent_id=str(row.get('agent_id') or ''),
         title=str(row.get('title') or ''),
+        conversation_kind=str(row.get('conversation_kind') or CONVERSATION_KIND_CHAT),
         created_at=row.get('created_at'),
         updated_at=row.get('updated_at'),
     )
@@ -99,8 +103,8 @@ class PostgresConversationRepository:
         """
         sql = f"""
             INSERT INTO app.conversations
-                (conversation_id, user_id, thread_id, agent_id, title, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                (conversation_id, user_id, thread_id, agent_id, title, conversation_kind, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (conversation_id) DO UPDATE
             SET updated_at = EXCLUDED.updated_at,
                 agent_id = CASE
@@ -116,6 +120,7 @@ class PostgresConversationRepository:
                     ELSE app.conversations.thread_id
                 END
             WHERE app.conversations.user_id = EXCLUDED.user_id
+              AND app.conversations.conversation_kind = EXCLUDED.conversation_kind
             RETURNING {_CONVERSATION_COLUMNS}
         """  # noqa: S608 - подставляется только константа списка колонок
         params = (
@@ -124,6 +129,7 @@ class PostgresConversationRepository:
             conversation.thread_id,
             conversation.agent_id,
             conversation.title,
+            conversation.conversation_kind,
             conversation.created_at or now,
             now,
         )
@@ -181,7 +187,7 @@ class PostgresConversationRepository:
         """Вернуть разговор по идентификатору."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                f'SELECT {_CONVERSATION_COLUMNS} FROM app.conversations WHERE conversation_id = %s AND deleted_at IS NULL',  # noqa: S608 - SQL собран из доверенных констант, значения — параметрами
+                f"SELECT {_CONVERSATION_COLUMNS} FROM app.conversations WHERE conversation_id = %s AND deleted_at IS NULL AND conversation_kind = 'chat'",  # noqa: S608 - SQL собран из доверенных констант, значения — параметрами
                 (conversation_id,),
             )
             row = await cur.fetchone()
@@ -194,7 +200,7 @@ class PostgresConversationRepository:
                 f"""
                 SELECT {_CONVERSATION_COLUMNS}
                 FROM app.conversations
-                WHERE user_id = %s AND deleted_at IS NULL
+                WHERE user_id = %s AND deleted_at IS NULL AND conversation_kind = 'chat'
                 ORDER BY updated_at DESC, conversation_id DESC
                 LIMIT %s
                 """,  # noqa: S608 - подставляется только константа списка колонок
@@ -353,7 +359,7 @@ class PostgresConversationRepository:
                 return ConversationDeletionOutcome(ConversationDeleteStatus.ALREADY_DELETED)
 
             await cur.execute(
-                'SELECT user_id, thread_id FROM app.conversations WHERE conversation_id = %s FOR UPDATE',
+                "SELECT user_id, thread_id FROM app.conversations WHERE conversation_id = %s AND conversation_kind = 'chat' FOR UPDATE",
                 (conversation_id,),
             )
             conversation = await cur.fetchone()

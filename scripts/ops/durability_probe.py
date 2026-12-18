@@ -40,6 +40,14 @@ from typing import TYPE_CHECKING
 
 import psycopg
 
+ROOT = Path(__file__).resolve().parents[2]
+if not (ROOT / 'pyproject.toml').is_file():
+    raise SystemExit(f'не найден корень репозитория: {ROOT}')
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts._errors import sanitize_error  # noqa: E402
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from typing import Any
@@ -428,11 +436,6 @@ def _resolve_dsn() -> str:
     )
 
 
-def _sanitize_error(exc: BaseException, dsn: str) -> str:
-    message = str(exc)
-    return message.replace(dsn, '<dsn>') if dsn else message
-
-
 def _env_number(name: str, default: float) -> float:
     raw = os.getenv(name, '').strip()
     if not raw:
@@ -520,18 +523,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         limits = _resolve_limits(args)
     except ProbeError as exc:
-        print(f'durability_probe: {exc}', file=sys.stderr)
+        print(f'durability_probe: {type(exc).__name__}: {sanitize_error(exc)}', file=sys.stderr)
         return 2
     backup_dir = Path(args.backup_dir or os.getenv('BACKUP_DIR', 'backups'))
     try:
         dsn = _resolve_dsn()
     except ProbeError as exc:
-        print(f'durability_probe: {exc}', file=sys.stderr)
+        print(f'durability_probe: {type(exc).__name__}: {sanitize_error(exc)}', file=sys.stderr)
         return 2
     try:
         snapshot = collect_snapshot(dsn, backup_dir=backup_dir)
     except (psycopg.Error, OSError, ProbeError) as exc:
-        print(f'durability_probe: {type(exc).__name__}: {_sanitize_error(exc, dsn)}', file=sys.stderr)
+        print(f'durability_probe: {type(exc).__name__}: {sanitize_error(exc, dsn)}', file=sys.stderr)
         return 2
 
     report = build_report(snapshot, limits)

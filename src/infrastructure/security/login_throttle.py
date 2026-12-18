@@ -49,6 +49,7 @@ _THROTTLE_MESSAGES: Final[dict[str, str]] = {
     'login': 'Слишком много попыток входа. Повторите позже.',
     'register': 'Слишком много попыток регистрации. Повторите позже.',
     'reset': 'Слишком много запросов восстановления. Повторите позже.',
+    'token': 'Слишком много неверных токенов. Повторите позже.',
 }
 _DEFAULT_THROTTLE_MESSAGE: Final = 'Слишком много попыток. Повторите позже.'
 
@@ -57,6 +58,17 @@ def _throttle_message(key: str) -> str:
     """Выбрать сообщение по namespace ключа (`login:`, `register:`, `reset:`)."""
     namespace = key.split(':', 1)[0]
     return _THROTTLE_MESSAGES.get(namespace, _DEFAULT_THROTTLE_MESSAGE)
+
+
+def _throttle_namespace(key: str) -> str:
+    """Вернуть namespace для лога, не раскрывая сам ключ.
+
+    Ключ без известного префикса даёт `unknown`: логин, email или хеш токена в
+    `extra` попадать не должны, а по паре `namespace` оператор и так понимает,
+    какой лимит сработал.
+    """
+    prefix, separator, _ = key.partition(':')
+    return prefix if separator and prefix in _THROTTLE_MESSAGES else 'unknown'
 
 
 @dataclass(slots=True)
@@ -111,7 +123,14 @@ class InMemoryLoginThrottle:
         if entry.locked_until <= now:
             return
         retry_after = max(1, int(entry.locked_until - now) + 1)
-        _log.warning('вход отклонён: действует блокировка попыток', extra={'retry_after_seconds': retry_after})
+        _log.warning(
+            'вход отклонён: действует блокировка попыток',
+            extra={
+                'retry_after_seconds': retry_after,
+                'namespace': _throttle_namespace(username),
+                'key_len': len(username),
+            },
+        )
         raise TooManyAttemptsError(
             _throttle_message(username),
             details={'retry_after_seconds': retry_after},
@@ -131,7 +150,11 @@ class InMemoryLoginThrottle:
             entry.locked_until = now + self._lockout_seconds
             _log.warning(
                 'логин заблокирован после серии неудачных попыток',
-                extra={'limit': self._limit, 'lockout_seconds': int(self._lockout_seconds)},
+                extra={
+                    'limit': self._limit,
+                    'lockout_seconds': int(self._lockout_seconds),
+                    'namespace': _throttle_namespace(username),
+                },
             )
         self._prune(now)
 

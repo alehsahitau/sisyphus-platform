@@ -188,6 +188,29 @@ class MessageFeedbackStorePort(Protocol):
 
 
 @runtime_checkable
+class FeedbackAnnotationPort(Protocol):
+    """Внешняя аннотация оценки ответа по идентификатору трейса.
+
+    Порт намеренно узкий: реализация не получает текст сообщения, профиль,
+    email или `user_id` — только `trace_id`, `run_id` и `rating`. Сбой
+    публикации остаётся best-effort и не меняет сохранённую оценку.
+    """
+
+    async def annotate(self, *, trace_id: str, run_id: str, rating: int) -> None:
+        """Опубликовать оценку запуска; сбой не должен менять сценарий."""
+        ...
+
+
+@runtime_checkable
+class RunTraceLookupPort(Protocol):
+    """Узкий lookup сохранённого `trace_id` запуска для внешней аннотации."""
+
+    async def get_trace_id(self, run_id: str) -> str | None:
+        """Вернуть 32-hex trace id запуска либо `None`, если трейс не записан."""
+        ...
+
+
+@runtime_checkable
 class ConversationShareStorePort(Protocol):
     """Хранилище ссылок на разговор."""
 
@@ -247,5 +270,7 @@ __all__ = [
     'ConversationReadModelPort',
     'ConversationRepositoryPort',
     'ConversationShareStorePort',
+    'FeedbackAnnotationPort',
     'MessageFeedbackStorePort',
+    'RunTraceLookupPort',
 ]

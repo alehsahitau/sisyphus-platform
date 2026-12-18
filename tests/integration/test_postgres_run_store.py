@@ -456,7 +456,7 @@ def test_run_input_requeue_and_resume_payload_on_postgres(
             )
             # Без входа запуск не claimable: UI ещё не сохранил ход.
             before_input = run.run_id in await fixture.coordinator.claimable()
-            await fixture.coordinator.save_input(run_id=run.run_id, prompt='Разбери резюме')
+            await fixture.coordinator.save_input(run_id=run.run_id, prompt='Разбери задачу')
             after_input = run.run_id in await fixture.coordinator.claimable()
 
             await fixture.coordinator.claim(run.run_id, worker_id='worker-a')
@@ -490,7 +490,7 @@ def test_run_input_requeue_and_resume_payload_on_postgres(
     assert before_input is False
     assert after_input is True
     assert decision == 'approve'
-    assert stored_input == 'Разбери резюме'
+    assert stored_input == 'Разбери задачу'
     assert payload_after_finish is True
 
 
@@ -635,7 +635,7 @@ def test_finalize_awaiting_decision_keeps_input_on_postgres(
                 agent_id='agent',
                 run_id=f'{prefix}await',
             )
-            await fixture.coordinator.save_input(run_id=run.run_id, prompt='Разбери резюме')
+            await fixture.coordinator.save_input(run_id=run.run_id, prompt='Разбери задачу')
             await fixture.coordinator.claim(run.run_id, worker_id='worker-a')
             factory = EventFactory(run_id=run.run_id, conversation_id=f'{prefix}conv')
             event = RunEventRecord.from_envelope(
@@ -655,7 +655,7 @@ def test_finalize_awaiting_decision_keeps_input_on_postgres(
     status, stored_input, last_kind = selector_run(_scenario())
 
     assert status == RunStatus.AWAITING_DECISION.value
-    assert stored_input == 'Разбери резюме'
+    assert stored_input == 'Разбери задачу'
     assert last_kind == EventKind.RUN_TERMINAL.value
 
 
@@ -1597,7 +1597,7 @@ def test_task_loop_completes_run_on_postgres(
                 agent_id='agent',
                 run_id=f'{prefix}task-run',
             )
-            await fixture.coordinator.save_input(run_id=run.run_id, prompt='Разбери резюме')
+            await fixture.coordinator.save_input(run_id=run.run_id, prompt='Разбери задачу')
             worker = RunWorker(
                 runs=fixture.coordinator,
                 executor=_Executor(),

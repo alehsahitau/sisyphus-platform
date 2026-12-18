@@ -2,19 +2,20 @@
 # Приоритет источников: init kwargs -> env (LLM_*) -> .env -> этот файл -> secrets.
 # Профильный оверлей `config/<name>.<profile>.toml` читается, только если файл существует.
 
-default_provider = "ollama"
+# Провайдер по умолчанию — имя профиля; класс-дефолт `ollama` без модели безвреден.
+# default_provider = "ollama"
 
 # Таймаут health-check запроса к провайдеру (секунды): проверка должна быть быстрой.
 health_check_timeout = 5.0
 
-# Основной путь: локальный сервинг.
-[ollama]
-model = "qwen3:8b-q4_K_M"
-base_url = "http://localhost:11434"
-num_ctx = 8192
-keep_alive = "10m"
-timeout = 120.0
-max_retries = 0  # повторы — в ModelRetryMiddleware, не в SDK
+# Локальный сервинг Ollama — opt-in пример: раскомментируйте и укажите свою модель.
+# [ollama]
+# model = "qwen3:8b-q4_K_M"
+# base_url = "http://localhost:11434"
+# num_ctx = 8192
+# keep_alive = "10m"
+# timeout = 120.0
+# max_retries = 0  # повторы — в ModelRetryMiddleware, не в SDK
 # num_predict = 1024            # max_tokens; на слабом GPU без него ответ может идти десятки минут
 # reasoning = false             # thinking: true/false или low/medium/high/max (deepseek-r1, qwen3, gpt-oss)
 # params = { num_gpu = 1 }      # любые дополнительные kwargs ChatOllama

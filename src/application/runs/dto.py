@@ -29,6 +29,8 @@ DEGRADED_REASONS: frozenset[str] = frozenset(
         'history_write_failed',
         'model_call_limit',
         'required_tool_unavailable',
+        'rubric_grader_error',
+        'rubric_max_iterations',
         'step_budget',
         'stuck_loop',
         'subagent_step_budget',
@@ -75,6 +77,8 @@ class RunRecord:
         updated_at: Время последнего изменения записи.
         started_at: Время фактического старта исполнения.
         finished_at: Время терминального статуса.
+        trace_id: 32-hex trace id активного OTel-спана запуска для внешних
+            аннотаций Phoenix; `None`, если трейса нет. В публичный API не входит.
     """
 
     run_id: str
@@ -104,6 +108,7 @@ class RunRecord:
     updated_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    trace_id: str | None = None
 
     @property
     def is_terminal(self) -> bool:

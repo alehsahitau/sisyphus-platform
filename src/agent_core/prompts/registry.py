@@ -193,6 +193,7 @@ def prompt_trace_context(
 _PRODUCT_AGENT_PROMPTS = (
     'assistant',
     'support_assistant',
+    'research_assistant',
 )
 
 

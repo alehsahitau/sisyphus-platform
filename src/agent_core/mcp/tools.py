@@ -30,6 +30,14 @@ if TYPE_CHECKING:
 
 _log = get_logger(__name__)
 
+#: Ключ metadata с provenance MCP-инструмента; `ToolSearchMiddleware` читает `server`.
+MCP_TOOL_METADATA_KEY = 'mcp'
+
+
+def mcp_tool_metadata(server: str) -> dict[str, Any]:
+    """Маркер MCP-происхождения инструмента для дедупликации и поиска."""
+    return {MCP_TOOL_METADATA_KEY: {'server': server}}
+
 
 def mcp_approval_tools(config: MCPConfig) -> tuple[str, ...]:
     """Вернуть namespace-имена админских write-инструментов, требующих HITL.
@@ -163,6 +171,7 @@ def _make_tool(
         name=alias,
         description=tool_description(server.name, spec),
         args_schema=schema,
+        metadata=mcp_tool_metadata(server.name),
     )
 
 
@@ -237,10 +246,12 @@ def mcp_result_envelope(server: str, tool: str, result: MCPCallResult) -> str:
 
 
 __all__ = [
+    'MCP_TOOL_METADATA_KEY',
     'build_mcp_tools',
     'mcp_approval_tools',
     'mcp_error_envelope',
     'mcp_result_envelope',
+    'mcp_tool_metadata',
     'sanitized_tool_schema',
     'tool_description',
 ]

@@ -46,6 +46,7 @@ def test_db_manager_cleanup_covers_all_retention_functions() -> None:
         'purge_soft_deleted_conversations',
         'purge_expired_password_reset_tokens',
         'purge_expired_notifications',
+        'purge_revoked_api_tokens',
         'purge_run_messages',
     ):
         assert function in content, f'{function} не вызывается из db-cleanup'
@@ -69,6 +70,15 @@ def test_backup_and_restore_write_private_files() -> None:
     for name in ('db_backup.sh', 'db_restore.sh'):
         content = (Path('scripts') / 'db' / name).read_text(encoding='utf-8')
         assert re.search(r'^umask 077$', content, re.MULTILINE), f'{name}: нет umask 077'
+
+
+def test_db_manager_lists_sql_files_without_word_splitting() -> None:
+    """Обход SQL-файлов безопасен к пробелам: find + `IFS= read -r`, без `$pattern`."""
+    content = _SCRIPT.read_text(encoding='utf-8')
+
+    assert 'list_sql_files()' in content
+    assert 'while IFS= read -r f; do' in content
+    assert 'for f in $pattern' not in content
 
 
 def test_db_manager_tracks_applied_migrations() -> None:

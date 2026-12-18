@@ -100,6 +100,7 @@ class _ServerWorker:
     _task: asyncio.Task[None] | None = None
     _error: BaseException | None = None
     _closed: bool = False
+    _current: _Request | None = None
 
     def start(self) -> None:
         """Запустить worker-task (идемпотентно)."""
@@ -137,19 +138,51 @@ class _ServerWorker:
             ) from None
 
     async def aclose(self) -> None:
-        """Остановить worker и закрыть соединение в его задаче."""
+        """Остановить worker и закрыть соединение в его задаче.
+
+        Очередь может быть заполнена или worker уже мёртв: блокирующий `put(None)`
+        тогда завис бы навсегда. Сначала отменяем необслуженные запросы и
+        освобождаем очередь, затем просим worker завершиться и ограничиваем
+        ожидание его штатной остановки общим таймаутом.
+        """
         if self._closed:
             return
         self._closed = True
-        if self._task is None:
+        self._cancel_pending()
+        active = self._current
+        task = self._task
+        if task is None:
+            self._cancel_active(active)
             return
-        await self._queue.put(None)
-        await _close_quietly(asyncio.wait_for(self._task, timeout=self.config.timeout_sec), server=self.config.name)
-        if not self._task.done():
-            self._task.cancel()
+        if task.cancelled():
+            self._cancel_active(active)
+            return
+        if not task.done():
+            with suppress(asyncio.QueueFull):
+                self._queue.put_nowait(None)
+        await _close_quietly(asyncio.wait_for(task, timeout=self.config.timeout_sec), server=self.config.name)
+        if not task.done():
+            task.cancel()
             # Отмена запрошена выше: `CancelledError` — ожидаемое завершение задачи.
             with suppress(asyncio.CancelledError):
-                await _close_quietly(self._task, server=self.config.name)
+                await _close_quietly(task, server=self.config.name)
+        self._cancel_pending()
+        self._cancel_active(active if active is not None else self._current)
+
+    def _cancel_pending(self) -> None:
+        """Дренировать очередь и отменить future ожидающих запросов."""
+        while True:
+            try:
+                request = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            if request is not None and not request.future.done():
+                request.future.cancel()
+
+    def _cancel_active(self, request: _Request | None) -> None:
+        """Отменить future запроса, который worker не успел завершить."""
+        if request is not None and not request.future.done():
+            request.future.cancel()
 
     async def _wait_ready(self) -> None:
         """Дождаться initialize или поднять ошибку подключения."""
@@ -229,6 +262,7 @@ class _ServerWorker:
             if request.cancelled or request.future.cancelled():
                 continue
             request.started = True
+            self._current = request
             try:
                 result = await _dispatch_request(session, request)
             except asyncio.CancelledError:
@@ -244,6 +278,9 @@ class _ServerWorker:
                 if not request.future.done():
                     with suppress(asyncio.InvalidStateError):
                         request.future.set_result(result)
+            finally:
+                if self._current is request:
+                    self._current = None
 
 
 async def _dispatch_request(session: ClientSession, request: _Request) -> Any:

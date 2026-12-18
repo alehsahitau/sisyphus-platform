@@ -15,7 +15,7 @@ from tests.support.storage.mcp_user_mcp_store import InMemoryUserMCPRepository
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from src.application.approvals.dto import Decision
+    from src.application.approvals.dto import Decision, Proposal
     from src.domain.mcp import UserMCPTool
 
 
@@ -27,6 +27,18 @@ class CountingProposalRepository(InMemoryProposalRepository):
         super().__init__()
         self.single_calls: list[str] = []
         self.batch_calls: list[list[str]] = []
+        self.proposal_single_calls: list[str] = []
+        self.proposal_batch_calls: list[tuple[list[str], str]] = []
+
+    async def get(self, proposal_id: str) -> Proposal | None:
+        """Записать одиночное чтение карточки и вернуть предложение."""
+        self.proposal_single_calls.append(proposal_id)
+        return await super().get(proposal_id)
+
+    async def list_by_ids(self, proposal_ids: Sequence[str], *, user_id: str) -> tuple[Proposal, ...]:
+        """Записать пакетное чтение карточек и вернуть предложения владельца."""
+        self.proposal_batch_calls.append((list(proposal_ids), user_id))
+        return await super().list_by_ids(proposal_ids, user_id=user_id)
 
     async def get_decision(self, proposal_id: str) -> Decision | None:
         """Записать одиночное чтение и вернуть решение."""

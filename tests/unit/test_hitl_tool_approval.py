@@ -97,7 +97,7 @@ async def test_approve_tool_proposal_records_decision_and_defers_side_effect() -
 
     assert result.applied is True
     assert result.resume_decisions == ({'type': 'approve'},)
-    assert 'инструмента' in result.status_message
+    assert result.status_message == 'chat.approval.receipt_tool_applied'
     # Подтверждение не открывает write-операцию: внешний вызов исполняет граф
     # после resume, а не сценарий решения.
     assert journal._operations == {}

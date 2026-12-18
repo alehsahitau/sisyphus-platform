@@ -59,6 +59,12 @@ _MAX_SCHEMA_TEXT = 4000
 _DISCOVERY_ERROR = 'MCP-сервер недоступен: проверьте URL и ключ доступа.'
 
 
+def _require_user(user_id: str) -> None:
+    """Отказать, если владелец MCP-каталога не указан."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise InvalidCommandError('Не указан пользователь MCP.')
+
+
 @dataclass(frozen=True, slots=True)
 class UserMCPPolicy:
     """Флаги и лимиты пользовательских коннекторов."""
@@ -102,6 +108,7 @@ class UserMCPService:
 
     async def list_servers(self, query: UserMCPServersQuery) -> list[MCPServerView]:
         """Вернуть серверы пользователя с инструментами (без секретов)."""
+        _require_user(query.user_id)
         servers = await self._repository.list_servers(user_id=query.user_id)
         if not servers:
             return []
@@ -119,6 +126,7 @@ class UserMCPService:
             MCPUnavailableError: Сервер не ответил.
         """
         self._require_enabled()
+        _require_user(command.user_id)
         try:
             name = normalize_server_name(command.name)
             url = validate_server_url(command.url)
@@ -160,6 +168,7 @@ class UserMCPService:
             MCPUnavailableError: Сервер не ответил (статус помечается `error`).
         """
         self._require_enabled()
+        _require_user(command.user_id)
         server = await self._require_server(user_id=command.user_id, server_id=command.server_id)
         try:
             discovered = await self._discover(url=server.url, token=command.token)
@@ -178,6 +187,7 @@ class UserMCPService:
     async def set_tool_enabled(self, command: SetMCPToolEnabledCommand) -> MCPServerView:
         """Подтвердить/отозвать инструмент и вернуть обновлённый сервер."""
         self._require_enabled()
+        _require_user(command.user_id)
         server = await self._require_server(user_id=command.user_id, server_id=command.server_id)
         await self._repository.set_tool_enabled(
             user_id=command.user_id,
@@ -201,6 +211,7 @@ class UserMCPService:
     async def set_server_enabled(self, command: SetMCPServerEnabledCommand) -> MCPServerView:
         """Включить/выключить сервер целиком."""
         self._require_enabled()
+        _require_user(command.user_id)
         server = await self._require_server(user_id=command.user_id, server_id=command.server_id)
         status = UserMCPServerStatus.ACTIVE if command.enabled else UserMCPServerStatus.DISABLED
         updated = await self._repository.update_server(
@@ -217,6 +228,7 @@ class UserMCPService:
     async def set_egress(self, command: SetMCPEgressCommand) -> MCPServerView:
         """Разрешить/запретить передачу пользовательских данных на сервер."""
         self._require_enabled()
+        _require_user(command.user_id)
         server = await self._require_server(user_id=command.user_id, server_id=command.server_id)
         updated = await self._repository.update_server(
             replace(server, allow_data_egress=command.allow),
@@ -232,6 +244,7 @@ class UserMCPService:
     async def delete_server(self, command: DeleteUserMCPServerCommand) -> None:
         """Удалить сервер вместе с инструментами (идемпотентно)."""
         self._require_enabled()
+        _require_user(command.user_id)
         await self._repository.delete_server(user_id=command.user_id, server_id=command.server_id)
         _log.info(
             'MCP-сервер удалён',
@@ -240,6 +253,7 @@ class UserMCPService:
 
     async def exposed_tools(self, user_id: str) -> list[ExposedMCPTool]:
         """Снимок разрешённых инструментов для сборки агента пользователя."""
+        _require_user(user_id)
         if not self._policy.enabled:
             return []
         pairs = await self._repository.list_exposed(user_id=user_id)
@@ -262,6 +276,7 @@ class UserMCPService:
         Вызывается на каждом обращении: отзыв прав посреди run не должен
         исполняться из уже собранного графа.
         """
+        _require_user(user_id)
         if not self._policy.enabled:
             return False
         pairs = await self._repository.list_exposed(user_id=user_id)

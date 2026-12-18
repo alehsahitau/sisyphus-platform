@@ -25,7 +25,7 @@ from src.agent_core.harness import (
     resolve_harness_section,
     resolve_think_settings,
 )
-from src.agent_core.models.settings import CustomProviderProfile, LLMConfig
+from src.agent_core.models.settings import CustomProviderProfile, LLMConfig, LocalProviderProfile
 from tests.unit.agent_core._harness_helpers import (
     _harness_config,
     _reset_harness_profiles,
@@ -60,13 +60,50 @@ def test_harness_config_load_and_invariants() -> None:
         _harness_config(codestral=cfg.codestral.model_copy(update={'supports_tool_calling': True}))
 
     with pytest.raises(ValueError, match='не совпадает с именем секции'):
-        _harness_config(ollama=cfg.ollama.model_copy(update={'family': ModelFamily.MISTRAL}))
+        _harness_config(mistral=cfg.mistral.model_copy(update={'family': ModelFamily.OPENAI_GPT}))
+
+
+def test_harness_qwen3_rules_apply_by_family_and_ollama_accepts_other_families() -> None:
+    """Требования Hermes/ReAct привязаны к family=qwen3, а секция ollama допускает любой family."""
+    # Arrange
+    cfg = HarnessConfig.load()
+    generic_ollama = cfg.ollama.model_copy(
+        update={
+            'family': ModelFamily.GENERIC,
+            'tool_call_format': ToolCallFormat.OPENAI_TOOLS,
+            'forbid_react_stopwords': False,
+        }
+    )
+
+    # Act
+    accepted = _harness_config(ollama=generic_ollama)
+
+    # Assert
+    assert accepted.ollama.family is ModelFamily.GENERIC
+
+    bad_section = cfg.openai_compatible.model_copy(
+        update={
+            'family': ModelFamily.QWEN3,
+            'tool_call_format': ToolCallFormat.OPENAI_TOOLS,
+        }
+    )
+    with pytest.raises(ValueError, match='tool_call_format="hermes"'):
+        _harness_config(openai_compatible=bad_section)
+
+
+def test_ollama_non_qwen_model_does_not_receive_qwen3_rules() -> None:
+    """Не-qwen3 модель на Ollama получает generic-правила без Hermes и запрета ReAct."""
+    assert infer_model_family('ollama', 'llama3:8b') is ModelFamily.GENERIC
+    section = resolve_harness_section('ollama', 'llama3:8b')
+    assert section.family is ModelFamily.GENERIC
+    assert section.tool_call_format is ToolCallFormat.OPENAI_TOOLS
 
 
 @pytest.mark.parametrize(
     ('provider', 'model_name', 'expected_family', 'expected_format', 'expected_reasoning'),
     [
         ('ollama', 'qwen3:8b', ModelFamily.QWEN3, ToolCallFormat.HERMES, ReasoningMode.XML_THINK_TAGS),
+        ('ollama', 'llama3:8b', ModelFamily.GENERIC, ToolCallFormat.OPENAI_TOOLS, ReasoningMode.THINK_TOOL),
         (
             'ollama',
             'deepseek-r1:8b',
@@ -207,10 +244,11 @@ def test_harness_profile_registration_and_declarative_roundtrip() -> None:
     """Проверить регистрацию `HarnessProfile` в `deepagents` и round-trip `HarnessProfileConfig`."""
     _reset_harness_profiles()
     custom_llm_cfg = LLMConfig(
+        ollama=LocalProviderProfile(model='qwen3:8b'),
         custom={
             'vllm': CustomProviderProfile(model='Qwen/Qwen3-8B', base_url='http://localhost:8000/v1'),
             'openrouter': CustomProviderProfile(model='openai/gpt-oss-120b', base_url='https://openrouter.ai/api/v1'),
-        }
+        },
     )
     registered = ensure_harness_profiles_registered(llm_cfg=custom_llm_cfg)
     for key in (

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from src.application.goals.ports import GoalRepositoryPort
     from src.application.identity.ports import (
         AccountDataPort,
+        ApiTokenStorePort,
         PasswordResetStorePort,
         SessionStorePort,
     )
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from src.application.memory.jobs_ports import MemoryJobRepositoryPort
     from src.application.memory.ports import MemoryRepositoryPort
     from src.application.notifications.ports import NotificationStorePort
+    from src.application.research_tasks.ports import ResearchTaskRepositoryPort
     from src.application.runs.ports import (
         RunEventStorePort,
         RunFinalizerPort,
@@ -54,6 +56,7 @@ if TYPE_CHECKING:
 
 from src.infrastructure.persistence import (
     PostgresAccountData,
+    PostgresApiTokenRepository,
     PostgresConversationReadModel,
     PostgresConversationRepository,
     PostgresConversationShareRepository,
@@ -67,6 +70,7 @@ from src.infrastructure.persistence import (
     PostgresPasswordResetRepository,
     PostgresProposalDecisionUnitOfWork,
     PostgresProposalRepository,
+    PostgresResearchTaskRepository,
     PostgresRunEventStore,
     PostgresRunFinalizer,
     PostgresRunMessageQueue,
@@ -94,6 +98,7 @@ class StorageBundle:
     backend: str
     users: UserRepositoryPort
     sessions: SessionStorePort
+    api_tokens: ApiTokenStorePort
     password_resets: PasswordResetStorePort
     memory: MemoryRepositoryPort
     memory_jobs: MemoryJobRepositoryPort
@@ -113,6 +118,7 @@ class StorageBundle:
     decision_uow: ProposalDecisionUnitOfWorkPort
     account_data: AccountDataPort
     deleted_user_sweep: Callable[[], Awaitable[int]] | None
+    research_tasks: ResearchTaskRepositoryPort
     search_usage: WebSearchUsagePort
     user_llm: UserLLMProviderRepositoryPort
     user_mcp: UserMCPRepositoryPort
@@ -142,6 +148,7 @@ def build_postgres_storage(
         backend='postgres',
         users=users,
         sessions=PostgresSessionRepository(pool=pool),
+        api_tokens=PostgresApiTokenRepository(pool=pool),
         password_resets=PostgresPasswordResetRepository(pool=pool),
         memory=PostgresMemoryRepository(pool=pool),
         memory_jobs=PostgresMemoryJobRepository(pool=pool),
@@ -161,6 +168,7 @@ def build_postgres_storage(
         decision_uow=PostgresProposalDecisionUnitOfWork(pool=pool),
         account_data=account_data,
         deleted_user_sweep=sweep.sweep,
+        research_tasks=PostgresResearchTaskRepository(pool=pool),
         search_usage=PostgresWebSearchUsageRepository(pool=pool),
         user_llm=PostgresUserLLMProviderRepository(pool=pool),
         user_mcp=PostgresUserMCPRepository(pool=pool),

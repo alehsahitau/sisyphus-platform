@@ -16,48 +16,26 @@ import time
 from typing import TYPE_CHECKING
 
 from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
-from src.application.memory.extraction import LLMMemoryExtractor
 from src.bootstrap import create_bootstrap_container
+from src.bootstrap.entrypoints._common import (
+    EXIT_ALREADY_RUNNING,
+    EXIT_UNAVAILABLE,
+    _lock_dsn,
+    _memory_config,
+    unified_task_worker_enabled,
+)
 from src.infrastructure.config.env import load_env_file
-from src.infrastructure.config.memory import MemoryConfig
 from src.infrastructure.config.runs import EXECUTION_MODE_ENV
+from src.infrastructure.llm.memory_extraction import LLMMemoryExtractor
 from src.infrastructure.logging import get_logger, setup_logging
 from src.infrastructure.persistence.runs.worker_lock import single_memory_worker_lock
 from src.infrastructure.runtime import install_stop_handlers, run_compatible
 
 if TYPE_CHECKING:
-    from typing import Any
-
     from src.bootstrap.container import AppContainer
+    from src.infrastructure.config.memory import MemoryConfig
 
 _log = get_logger(__name__)
-
-
-def _lock_dsn(runtime: Any) -> str:
-    """DSN прямого соединения для lock'а (PgBouncer transaction mode не подходит)."""
-    explicit = os.getenv('SISYPHUS_WORKER_LOCK_DSN', '').strip()
-    if explicit:
-        return explicit
-    config = getattr(runtime, 'config', None)
-    if config is not None:
-        return str(config.psycopg_conninfo())
-    return 'postgresql://localhost/postgres'
-
-
-#: Код выхода, когда нет PostgreSQL или сборки memory-worker'а.
-EXIT_UNAVAILABLE = 2
-
-#: Код выхода, когда LLM-провайдер недоступен: extraction всё равно упадёт.
-EXIT_PROVIDER_UNAVAILABLE = 3
-
-#: Код выхода, когда memory-worker уже запущен на этой БД.
-EXIT_ALREADY_RUNNING = 4
-
-
-def _memory_config(container: AppContainer) -> MemoryConfig:
-    """Настройки памяти из контейнера; fallback — загрузка из env/файла."""
-    config = getattr(container, 'memory_config', None)
-    return config if isinstance(config, MemoryConfig) else MemoryConfig.load()
 
 
 async def _memory_loop(  # noqa: C901 - линейный цикл
@@ -106,7 +84,7 @@ async def _memory_loop(  # noqa: C901 - линейный цикл
             continue
 
 
-async def run_memory_worker(container: AppContainer) -> int:  # noqa: PLR0911 - явные коды выхода
+async def run_memory_worker(container: AppContainer) -> int:
     """Инициализировать рантайм и обрабатывать memory jobs до остановки.
 
     Args:
@@ -115,7 +93,7 @@ async def run_memory_worker(container: AppContainer) -> int:  # noqa: PLR0911 - 
     Returns:
         Код выхода процесса.
     """
-    if os.getenv('SISYPHUS_UNIFIED_TASK_WORKER', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+    if unified_task_worker_enabled():
         _log.warning('memory worker не запускается: включён unified task worker')
         return EXIT_ALREADY_RUNNING
     # Maintenance выполняет сам memory-worker после lock: startup-обработка
@@ -128,8 +106,8 @@ async def run_memory_worker(container: AppContainer) -> int:  # noqa: PLR0911 - 
         )
         return EXIT_UNAVAILABLE
 
-    # Детерминированный extractor не обращается к модели: health-gate нужен
-    # только реальному LLM-извлечению.
+    # Детерминированный extractor не обращается к модели: WARNING о недоступном
+    # провайдере нужен только реальному LLM-извлечению.
     extractor = getattr(container.memory_job_service, 'extractor', None)
     health = container.default_provider_health
     if (
@@ -137,11 +115,18 @@ async def run_memory_worker(container: AppContainer) -> int:  # noqa: PLR0911 - 
         and health is not None
         and (not health.available or health.model_available is False)
     ):
-        _log.error(
-            'memory worker: модель недоступна — запуск остановлен',
-            extra={'provider': health.provider, 'model': health.model, 'detail': health.detail},
+        reason = 'provider_unavailable' if not health.available else 'model_unavailable'
+        _log.warning(
+            'memory worker: модель недоступна — продолжаю запуск',
+            extra={
+                'provider': health.provider,
+                'model': health.model,
+                'available': health.available,
+                'model_available': health.model_available,
+                'error_type': reason,
+                'detail': health.detail,
+            },
         )
-        return EXIT_PROVIDER_UNAVAILABLE
 
     runtime = handle.postgres_runtime
     if runtime is None:
@@ -215,7 +200,6 @@ if __name__ == '__main__':  # pragma: no cover - запуск процесса
 
 __all__ = [
     'EXIT_ALREADY_RUNNING',
-    'EXIT_PROVIDER_UNAVAILABLE',
     'EXIT_UNAVAILABLE',
     'main',
     'run_memory_worker',

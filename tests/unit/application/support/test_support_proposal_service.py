@@ -1,4 +1,4 @@
-"""ProposalService: поддержка создаёт side-effect предложение без CV diff."""
+"""ProposalService: поддержка создаёт side-effect предложение без diff документа."""
 
 from __future__ import annotations
 

@@ -150,11 +150,15 @@ class PackagedSkillsBackend(BackendProtocol):
         glob: str | None = None,
         *,
         max_count: int | None = None,
+        ignore_case: bool = False,
     ) -> GrepResult:
         """Поиск дословной подстроки в текстах библиотеки."""
         root = self._resolve(path or '/')
         if root is None or not root.is_dir():
             return GrepResult(error='file_not_found')
+        needle = pattern.casefold() if ignore_case else pattern
+        #: Ровно cap совпадений — полный результат: усечение доказывает только (cap+1)-е.
+        cap = max_count or _MAX_GREP_MATCHES
         matches: list[GrepMatch] = []
         for file_path in self._iter_files(root, prefix=path or ''):
             if glob and not fnmatch.fnmatch(file_path.rsplit('/', 1)[-1], glob):
@@ -171,10 +175,10 @@ class PackagedSkillsBackend(BackendProtocol):
                 )
                 continue
             for number, line in enumerate(text.split('\n'), start=1):
-                if pattern in line:
+                if needle in (line.casefold() if ignore_case else line):
                     matches.append({'path': file_path, 'line': number, 'text': line})
-                    if len(matches) >= (max_count or _MAX_GREP_MATCHES):
-                        return GrepResult(matches=matches, truncated=True)
+                    if len(matches) > cap:
+                        return GrepResult(matches=matches[:cap], truncated=True)
         return GrepResult(matches=matches)
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
@@ -250,9 +254,10 @@ class PackagedSkillsBackend(BackendProtocol):
         glob: str | None = None,
         *,
         max_count: int | None = None,
+        ignore_case: bool = False,
     ) -> GrepResult:
         """Async-версия `grep`."""
-        return await asyncio.to_thread(self.grep, pattern, path, glob, max_count=max_count)
+        return await asyncio.to_thread(self.grep, pattern, path, glob, max_count=max_count, ignore_case=ignore_case)
 
     async def aglob(self, pattern: str, path: str | None = None) -> GlobResult:
         """Async-версия `glob`."""
@@ -279,15 +284,27 @@ class PackagedSkillsBackend(BackendProtocol):
         return await asyncio.to_thread(self.download_files, paths)
 
 
-def build_agent_backend() -> CompositeBackend:
-    """Собрать backend продуктовых агентов: scratchpad + read-only `/skills/`.
+def build_agent_backend(
+    *,
+    workspace_backend: BackendProtocol | None = None,
+    artifacts_root: str = '/',
+) -> CompositeBackend:
+    """Собрать backend продуктовых агентов: workspace + read-only `/skills/`.
 
-    `StateBackend` остаётся дефолтом для рабочих файлов агента (эфемерные
-    данные треда), а `/skills/` уходит в неизменяемую библиотеку пакета —
-    файлы скиллов не попадают в checkpoint. Инстанс не имеет состояния и
-    один на процесс монтируется всем продуктовым спекам.
+    Без `workspace_backend` рабочие файлы живут в `StateBackend` (VFS треда).
+    Если передан материализованный sandbox-backend, он становится default, а
+    `/skills/` всё равно остаётся отдельным неизменяемым маршрутом: сбой
+    sandbox не лишает агента библиотеки скиллов. При недоступном sandbox
+    composition root передаёт `None`, сохраняя graceful degradation до VFS.
+    `artifacts_root` переносит offload/summarization во writable volume
+    (`/workspace/.sisyphus`), иначе read-only root контейнера отверг бы запись.
     """
-    return CompositeBackend(default=StateBackend(), routes={'/skills/': PackagedSkillsBackend()})
+    default_backend: BackendProtocol = workspace_backend if workspace_backend is not None else StateBackend()
+    return CompositeBackend(
+        default=default_backend,
+        routes={'/skills/': PackagedSkillsBackend()},
+        artifacts_root=artifacts_root,
+    )
 
 
 __all__ = ['PackagedSkillsBackend', 'build_agent_backend']

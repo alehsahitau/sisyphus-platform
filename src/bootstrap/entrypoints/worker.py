@@ -17,11 +17,17 @@ from __future__ import annotations
 
 import asyncio
 import os
-from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
 from src.bootstrap import create_bootstrap_container
+from src.bootstrap.entrypoints._common import (
+    EXIT_ALREADY_RUNNING,
+    EXIT_UNAVAILABLE,
+    _lock_dsn,
+    _no_lock,
+    unified_task_worker_enabled,
+)
 from src.bootstrap.entrypoints.runtime_warmup import warm_runtime
 from src.infrastructure.config.env import load_env_file
 from src.infrastructure.config.runs import EXECUTION_MODE_ENV
@@ -30,43 +36,12 @@ from src.infrastructure.persistence.runs.worker_lock import single_worker_lock
 from src.infrastructure.runtime import install_stop_handlers, run_compatible
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-    from typing import Any
-
     from src.bootstrap.container import AppContainer
 
 _log = get_logger(__name__)
 
 
-@asynccontextmanager
-async def _no_lock() -> AsyncGenerator[bool, None]:
-    """Заглушка lock'а для multi-instance режима."""
-    yield True
-
-
-def _lock_dsn(runtime: Any) -> str:
-    """DSN прямого соединения для lock'а (PgBouncer transaction mode не подходит)."""
-    explicit = os.getenv('SISYPHUS_WORKER_LOCK_DSN', '').strip()
-    if explicit:
-        return explicit
-    config = getattr(runtime, 'config', None)
-    if config is not None:
-        return str(config.psycopg_conninfo())
-    # Тестовый runtime без config: lock в тестах подменяется.
-    return 'postgresql://localhost/postgres'
-
-
-#: Код выхода, когда worker не может работать (нет PostgreSQL или сборки worker'а).
-EXIT_UNAVAILABLE = 2
-
-#: Код выхода, когда LLM-провайдер/модель недоступны (иначе каждый run упадёт).
-EXIT_PROVIDER_UNAVAILABLE = 3
-
-#: Код выхода, когда на эту БД уже запущен другой worker.
-EXIT_ALREADY_RUNNING = 4
-
-
-async def run_worker(container: AppContainer) -> int:  # noqa: C901, PLR0911 - явные коды выхода и unified-dispatch
+async def run_worker(container: AppContainer) -> int:  # noqa: C901 - явные коды выхода и unified-dispatch
     """Инициализировать рантайм и крутить цикл worker'а до остановки.
 
     Args:
@@ -75,7 +50,7 @@ async def run_worker(container: AppContainer) -> int:  # noqa: C901, PLR0911 - �
     Returns:
         Код выхода процесса.
     """
-    if os.getenv('SISYPHUS_UNIFIED_TASK_WORKER', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+    if unified_task_worker_enabled():
         from src.bootstrap.entrypoints.task_worker import run_task_worker  # noqa: PLC0415 - разрывает цикл импорта
 
         return await run_task_worker(container)
@@ -106,11 +81,18 @@ async def run_worker(container: AppContainer) -> int:  # noqa: C901, PLR0911 - �
             },
         )
         if not health.available or health.model_available is False:
-            _log.error(
-                'worker: модель недоступна — запуск остановлен',
-                extra={'provider': health.provider, 'model': health.model, 'detail': health.detail},
+            reason = 'provider_unavailable' if not health.available else 'model_unavailable'
+            _log.warning(
+                'worker: модель недоступна — продолжаю запуск',
+                extra={
+                    'provider': health.provider,
+                    'model': health.model,
+                    'available': health.available,
+                    'model_available': health.model_available,
+                    'error_type': reason,
+                    'detail': health.detail,
+                },
             )
-            return EXIT_PROVIDER_UNAVAILABLE
 
     runtime = handle.postgres_runtime
     if runtime is None:
@@ -192,4 +174,4 @@ if __name__ == '__main__':  # pragma: no cover - запуск процесса
     main()
 
 
-__all__ = ['EXIT_ALREADY_RUNNING', 'EXIT_PROVIDER_UNAVAILABLE', 'EXIT_UNAVAILABLE', 'main', 'run_worker']
+__all__ = ['EXIT_ALREADY_RUNNING', 'EXIT_UNAVAILABLE', 'main', 'run_worker']

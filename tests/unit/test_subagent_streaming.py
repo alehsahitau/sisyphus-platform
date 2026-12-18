@@ -35,7 +35,7 @@ class _FakeSubagentGraph:
         )
         yield (
             'messages',
-            (ToolMessage(content='CV пользователя', tool_call_id='tool-1', name='get_candidate_profile'), {}),
+            (ToolMessage(content='Документ пользователя', tool_call_id='tool-1', name='search_memory'), {}),
         )
         yield ('values', {'messages': [AIMessage(content='Проверка пройдена')]})
 
@@ -100,7 +100,7 @@ def _subagent_entry(
 ) -> CompiledSubAgent:
     """Собрать обёртку субагента вокруг тестового графа."""
     handle = SimpleNamespace(graph=graph, base_metadata={})
-    spec = SubAgentSpec(name='cv_reviewer', description='Проверяет правку CV', system_prompt='Ты ревьюер.')
+    spec = SubAgentSpec(name='reviewer', description='Проверяет правку документа', system_prompt='Ты ревьюер.')
     return _wrap_compiled_subagent(
         handle,  # type: ignore[arg-type]  # тестовая подмена AgentHandle
         spec=spec,
@@ -129,7 +129,7 @@ async def test_wrapper_streams_deltas_and_reasoning_without_tool_output() -> Non
     assert [payload['text'] for kind, payload in events if kind == 'delegation.delta'] == ['Провер', 'ка']
     assert events[1][1]['text'] == 'думаю'
     assert events[-1][1]['status'] == 'complete'
-    assert 'CV пользователя' not in str(events)
+    assert 'Документ пользователя' not in str(events)
 
 
 async def test_stream_subagent_interrupt_emits_waiting_status() -> None:
@@ -146,9 +146,9 @@ async def test_stream_subagent_interrupt_emits_waiting_status() -> None:
         reset_delegation_sink(token)
 
     assert [kind for kind, _ in sink.events] == ['delegation.interrupt', 'delegation.status']
-    assert sink.events[0][1]['subagent'] == 'cv_reviewer'
+    assert sink.events[0][1]['subagent'] == 'reviewer'
     assert sink.events[1][1]['status'] == 'waiting'
-    assert sink.events[1][1]['call_id'] == 'call-cv_reviewer'
+    assert sink.events[1][1]['call_id'] == 'call-reviewer'
     assert graph.astream_calls == 1
     assert graph.ainvoke_calls == 0
 
@@ -168,7 +168,7 @@ async def test_tool_subagent_interrupt_reports_origin_without_call_id() -> None:
     """Инструмент `task_<name>` сообщает владельца прерывания до всплытия `GraphBubbleUp`."""
     graph = _BubbleSubagentGraph(GraphBubbleUp())
     handle = SimpleNamespace(graph=graph, base_metadata={})
-    spec = SubAgentSpec(name='cv_reviewer', description='Проверяет правку CV', system_prompt='Ты ревьюер.')
+    spec = SubAgentSpec(name='reviewer', description='Проверяет правку документа', system_prompt='Ты ревьюер.')
     sink = _RecordingSink()
 
     token = bind_delegation_sink(sink)
@@ -178,7 +178,7 @@ async def test_tool_subagent_interrupt_reports_origin_without_call_id() -> None:
     finally:
         reset_delegation_sink(token)
 
-    assert sink.events == [('delegation.interrupt', {'subagent': 'cv_reviewer'})]
+    assert sink.events == [('delegation.interrupt', {'subagent': 'reviewer'})]
 
 
 async def test_stream_subagent_error_emits_error_status() -> None:
@@ -195,7 +195,7 @@ async def test_stream_subagent_error_emits_error_status() -> None:
         reset_delegation_sink(token)
 
     assert [(kind, payload['status']) for kind, payload in sink.events] == [('delegation.status', 'error')]
-    assert sink.events[0][1]['call_id'] == 'call-cv_reviewer'
+    assert sink.events[0][1]['call_id'] == 'call-reviewer'
     assert graph.astream_calls == 1
     assert graph.ainvoke_calls == 0
 

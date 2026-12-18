@@ -54,14 +54,16 @@ def test_masking_span_processor_scrubs_pii_in_phoenix_spans() -> None:
 
     tracer = provider.get_tracer('test.phoenix.privacy')
     with tracer.start_as_current_span('llm.completion') as span:
-        span.set_attribute('input.value', 'Резюме кандидата ivan@example.com, ключ sk-1234567890abcdef1234567890abcdef')
+        span.set_attribute(
+            'input.value', 'Документ пользователя ivan@example.com, ключ sk-1234567890abcdef1234567890abcdef'
+        )
         span.set_attribute('llm.prompts', ['Телефон +7 999 111-22-33', 'Обычный текст'])
         span.set_attribute('llm.token_count.total', 128)
 
     spans = exporter.get_finished_spans()
     assert len(spans) == 1
     attrs = dict(spans[0].attributes or {})
-    assert attrs['input.value'] == 'Резюме кандидата <EMAIL>, ключ <API_KEY>'
+    assert attrs['input.value'] == 'Документ пользователя <EMAIL>, ключ <API_KEY>'
     prompts_attr = attrs['llm.prompts']
     assert isinstance(prompts_attr, (list, tuple))
     assert list(prompts_attr) == ['Телефон <PHONE>', 'Обычный текст']
@@ -91,6 +93,19 @@ def test_phoenix_tracing_config_prod_mask_spans_invariant() -> None:
             batch=True,
             autostart=False,
             mask_spans=False,
+        )
+
+
+def test_phoenix_tracing_config_prod_capture_content_invariant() -> None:
+    """В production `capture_content=True` запрещён: промпты и пользовательские данные уедут в спаны."""
+    with pytest.raises(ValueError, match='capture_content=True запрещён в production'):
+        PhoenixTracingConfig(
+            app_env=Environment.PROD,
+            collector_endpoint='https://phoenix.internal.example.com',
+            batch=True,
+            autostart=False,
+            mask_spans=True,
+            capture_content=True,
         )
 
 
@@ -186,23 +201,26 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     instr.instrument(tracer_provider=provider)
     tool_log = get_logger('test.phoenix.tool')
 
-    def search_cv(email: str) -> str:
-        tool_log.info('вызов инструмента поиска резюме', extra={'candidate_email': email})
-        return f'CV for {email}, phone +7 999 123-45-67'
+    def search_document(email: str) -> str:
+        tool_log.info('вызов инструмента поиска документа', extra={'candidate_email': email})
+        return f'Document for {email}, phone +7 999 123-45-67'
 
-    cv_tool = StructuredTool.from_function(func=search_cv, name='search_cv', description='Search CV')
-    sub_spec = SubAgentSpec(name='reviewer', description='Review CV', system_prompt='Ты ревьюер.')
+    document_tool = StructuredTool.from_function(
+        func=search_document, name='search_document', description='Search document'
+    )
+    sub_spec = SubAgentSpec(name='reviewer', description='Review document', system_prompt='Ты ревьюер.')
     spec = AgentSpec(
         name='workspace_advisor',
-        system_prompt='Ты карьерный консультант.',
-        tools=(cv_tool,),
+        system_prompt='Ты тестовый ассистент.',
+        tools=(document_tool,),
         capabilities=AgentCapabilities(subagents=(sub_spec,), subagent_mode='tools'),
     )
     main_model = _FakeModel(
         messages=iter(
             [
                 AIMessage(
-                    content='', tool_calls=[{'name': 'search_cv', 'args': {'email': 'ivan@example.com'}, 'id': 'tc1'}]
+                    content='',
+                    tool_calls=[{'name': 'search_document', 'args': {'email': 'ivan@example.com'}, 'id': 'tc1'}],
                 ),
                 AIMessage(
                     content='',
@@ -248,7 +266,7 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     all_attrs_json = json.dumps([dict(sp.attributes or {}) for sp in spans], ensure_ascii=False)
     assert all(leak not in all_attrs_json for leak in ('ivan@example.com', 'sk-1234567890abcdef', '+7 999 123-45-67'))
 
-    tool_rec = next(r for r in _parse_json_lines(buf) if r['message'] == 'вызов инструмента поиска резюме')
+    tool_rec = next(r for r in _parse_json_lines(buf) if r['message'] == 'вызов инструмента поиска документа')
     assert (tool_rec.get('trace_id'), tool_rec.get('session_id'), tool_rec.get('candidate_email')) == (
         next(iter(trace_ids)),
         'sess-777',

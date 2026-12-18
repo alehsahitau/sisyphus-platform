@@ -13,12 +13,13 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from src.application.errors import InvalidCommandError, NotFoundError, VersionConflictError
+from src.application.errors import ForbiddenError, InvalidCommandError, NotFoundError, VersionConflictError
 from src.domain.goal import Goal, GoalStatus, GoalStep, GoalTransitionError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from src.application.conversations.ports import ConversationRepositoryPort
     from src.application.goals.artifact import GoalArtifactPort
     from src.application.goals.dto import CreateGoalCommand
     from src.application.goals.notifier import GoalNotifierPort
@@ -45,6 +46,7 @@ class GoalService:
         *,
         repository: GoalRepositoryPort,
         artifacts: GoalArtifactPort,
+        conversations: ConversationRepositoryPort,
         notifier: GoalNotifierPort | None = None,
         clock: Callable[[], datetime] | None = None,
         id_factory: Callable[[], str] | None = None,
@@ -54,12 +56,14 @@ class GoalService:
         Args:
             repository: Хранилище целей.
             artifacts: Проверка существования артефакта у владельца.
+            conversations: Разговоры для проверки владельца при создании цели.
             notifier: Канал уведомления о готовности цели.
             clock: Источник времени.
             id_factory: Генератор идентификатора цели.
         """
         self._repository = repository
         self._artifacts = artifacts
+        self._conversations = conversations
         self._notifier = notifier
         self._clock = clock or (lambda: datetime.now(tz=UTC))
         self._id_factory = id_factory or (lambda: f'goal_{uuid4().hex}')
@@ -82,8 +86,10 @@ class GoalService:
     async def create(self, command: CreateGoalCommand) -> Goal:
         """Создать цель в статусе `draft`.
 
+        Сохраняет новую цель в репозитории и пишет событие в лог.
+
         Raises:
-            InvalidCommandError: Если карточка неполная.
+            InvalidCommandError: Если владелец не указан или карточка неполная.
             VersionConflictError: Если у разговора уже есть открытая цель.
         """
         actor = _require_user(command.user_id)
@@ -93,6 +99,13 @@ class GoalService:
         contract = str(command.result_contract or '').strip()
         if not conversation or not agent or not title or not contract:
             raise InvalidCommandError('Карточка цели заполнена не полностью.')
+        existing_conversation = await self._conversations.get(conversation)
+        if existing_conversation is not None and existing_conversation.user_id != actor:
+            _log.warning(
+                'цель отклонена: разговор принадлежит другому пользователю',
+                extra={'user_id': actor, 'conversation_id': conversation},
+            )
+            raise ForbiddenError('Разговор принадлежит другому пользователю.')
         if await self._repository.find_open_by_conversation(conversation) is not None:
             raise VersionConflictError('В разговоре уже есть открытая цель.')
         now = self._clock()
@@ -116,7 +129,15 @@ class GoalService:
         return created
 
     async def start(self, *, user_id: str, goal_id: str) -> Goal:
-        """Перевести цель в `running`; вызывается вместе с выпуском запуска."""
+        """Перевести цель в `running`; вызывается вместе с выпуском запуска.
+
+        Сохраняет переход статуса и обновляет время изменения.
+
+        Raises:
+            InvalidCommandError: Владелец не указан или бюджет цели исчерпан.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Переход недопустим или статус изменился между чтением и записью.
+        """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
         if goal.budget.exhausted():
@@ -132,7 +153,16 @@ class GoalService:
         artifact_ref: str,
         artifact_version: int,
     ) -> Goal:
-        """Привязать существующий артефакт к цели без смены статуса."""
+        """Привязать существующий артефакт к цели без смены статуса.
+
+        Сохраняет артефакт и время изменения; статус цели не меняется.
+
+        Raises:
+            InvalidCommandError: Владелец не указан.
+            ValueError: Ссылка на артефакт неполная.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Статус изменился между чтением и записью.
+        """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
         updated = goal.with_artifact(
@@ -145,8 +175,13 @@ class GoalService:
     async def submit_for_review(self, *, user_id: str, goal_id: str) -> Goal:
         """Проверить артефакт и отправить цель на решение пользователя.
 
+        Переводит цель в `awaiting_review`, сохраняет переход и уведомляет
+        владельца; сбой канала уведомлений не отменяет переход.
+
         Raises:
-            InvalidCommandError: Если артефакт не привязан или не найден у владельца.
+            InvalidCommandError: Владелец не указан или артефакт не привязан/не найден у владельца.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Переход недопустим или статус изменился между чтением и записью.
         """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
@@ -177,14 +212,30 @@ class GoalService:
             )
 
     async def accept(self, *, user_id: str, goal_id: str) -> Goal:
-        """Завершить цель решением пользователя."""
+        """Завершить цель решением пользователя.
+
+        Сохраняет статус `completed` и время решения.
+
+        Raises:
+            InvalidCommandError: Владелец не указан.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Переход недопустим или статус изменился между чтением и записью.
+        """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
         completed = replace(goal.with_status(GoalStatus.COMPLETED), decided_at=self._clock())
         return await self._save(completed, expected=goal.status)
 
     async def reject(self, *, user_id: str, goal_id: str, reason: str) -> Goal:
-        """Отклонить результат с причиной; повторная итерация — отдельный шаг."""
+        """Отклонить результат с причиной; повторная итерация — отдельный шаг.
+
+        Сохраняет статус `rejected`, причину и время решения.
+
+        Raises:
+            InvalidCommandError: Владелец не указан.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Переход недопустим или статус изменился между чтением и записью.
+        """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
         rejected = replace(
@@ -194,13 +245,29 @@ class GoalService:
         return await self._save(rejected, expected=goal.status)
 
     async def pause(self, *, user_id: str, goal_id: str, reason: str) -> Goal:
-        """Приостановить цель: нет доступа, бюджета или устарела версия входа."""
+        """Приостановить цель: нет доступа, бюджета или устарела версия входа.
+
+        Сохраняет статус `paused` и машинную причину.
+
+        Raises:
+            InvalidCommandError: Владелец не указан.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Переход недопустим или статус изменился между чтением и записью.
+        """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
         return await self._save(goal.with_status(GoalStatus.PAUSED, reason=reason or 'paused'), expected=goal.status)
 
     async def resume(self, *, user_id: str, goal_id: str) -> Goal:
-        """Вернуть приостановленную цель в работу."""
+        """Вернуть приостановленную цель в работу.
+
+        Сохраняет статус `running`; артефакт и шаги не меняются.
+
+        Raises:
+            InvalidCommandError: Владелец не указан.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Переход недопустим или статус изменился между чтением и записью.
+        """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
         return await self._save(goal.with_status(GoalStatus.RUNNING), expected=goal.status)
@@ -210,6 +277,12 @@ class GoalService:
 
         Вызывается после успешного запуска без артефакта: многошаговая цель
         продолжает работу, одношаговая приостанавливается вызывающим слоем.
+        При наличии следующего шага сохраняет его перевод в `in_progress`.
+
+        Raises:
+            InvalidCommandError: Владелец не указан.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Статус изменился между чтением и записью.
         """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
@@ -228,7 +301,15 @@ class GoalService:
         return steps[following].content if following is not None else None
 
     async def cancel(self, *, user_id: str, goal_id: str) -> Goal:
-        """Отменить цель; дочерние запуски останавливаются кооперативно."""
+        """Отменить цель; дочерние запуски останавливаются кооперативно.
+
+        Сохраняет терминальный статус `cancelled`.
+
+        Raises:
+            InvalidCommandError: Владелец не указан.
+            NotFoundError: Цель не найдена или чужая.
+            VersionConflictError: Переход недопустим или статус изменился между чтением и записью.
+        """
         actor = _require_user(user_id)
         goal = await self._owned(goal_id, actor)
         return await self._save(goal.with_status(GoalStatus.CANCELLED), expected=goal.status)

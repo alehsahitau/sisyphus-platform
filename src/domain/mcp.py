@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
@@ -25,7 +24,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from src.domain.net_policy import MAX_URL_CHARS, is_forbidden_host
+from src.domain.net_policy import MAX_URL_CHARS, is_forbidden_host, is_forbidden_ip, parse_host_ip
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -254,11 +253,8 @@ def validate_server_url(raw: str) -> str:
     host = parts.hostname.rstrip('.').casefold()
     if is_forbidden_host(host):
         raise ValueError('Локальные и внутренние адреса запрещены.')
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return url
-    if not address.is_global:
+    address = parse_host_ip(host)
+    if address is not None and is_forbidden_ip(address):
         raise ValueError('Приватные, loopback и link-local адреса запрещены.')
     return url
 

@@ -33,6 +33,20 @@ async def test_middleware_deps_rebinding_does_not_cache_stale_handle() -> None:
     assert builds == 2
 
 
+def test_middleware_deps_property_exposes_bound_object() -> None:
+    """Аксессор отдаёт тот же объект зависимостей и текущее поколение привязки."""
+    # Arrange: реестр и объект зависимостей.
+    registry = AgentRegistry()
+    deps = object()
+
+    # Act: привязка зависимостей.
+    registry.bind_middleware_deps(deps)
+
+    # Assert: отдан тот же объект без копирования, поколение сдвинуто.
+    assert registry.middleware_deps is deps
+    assert registry.binding_generation == 1
+
+
 async def test_same_middleware_deps_keeps_cached_handle() -> None:
     """Повторная привязка того же объекта не сбрасывает кэш и не сдвигает поколение."""
     # Arrange: один и тот же объект зависимостей привязан дважды.

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -74,8 +75,10 @@ def _ids(ns: Any, tag: str) -> dict[str, str]:
         'server': ns.name(f'server-{tag}'),
         'provider': ns.name(f'provider-{tag}'),
         'reset': ns.name(f'reset-{tag}'),
+        'token': ns.name(f'token-{tag}'),
         'goal': ns.name(f'goal-{tag}'),
         'notification': ns.name(f'notification-{tag}'),
+        'research_task': ns.name(f'research-{tag}'),
     }
 
 
@@ -104,6 +107,17 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
         'INSERT INTO app.password_reset_tokens (token_hash, user_id, expires_at) '
         "VALUES (%s, %s, NOW() + INTERVAL '15 minutes')",
         (f'hash-{ids["reset"]}', ids['user']),
+    )
+    # CLI-токен: в строке только SHA-256 предъявляемого значения и его префикс.
+    await cur.execute(
+        'INSERT INTO app.api_tokens (token_id, user_id, name, token_hash, token_prefix) VALUES (%s, %s, %s, %s, %s)',
+        (
+            ids['token'],
+            ids['user'],
+            'seed',
+            hashlib.sha256(ids['token'].encode('utf-8')).hexdigest(),
+            'seedprfx',
+        ),
     )
     await cur.execute(
         'INSERT INTO app.conversations (conversation_id, user_id, thread_id, title) VALUES (%s, %s, %s, %s)',
@@ -241,6 +255,12 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
     await cur.execute(
         'INSERT INTO app.goal_runs (goal_id, run_id) VALUES (%s, %s)',
         (ids['goal'], ids['run']),
+    )
+    await cur.execute(
+        'INSERT INTO app.research_tasks '
+        '(research_task_id, user_id, title, question, agent_id, status, run_id, conversation_id) '
+        "VALUES (%s, %s, 'seed research', 'seed question', 'research_assistant', 'completed', %s, %s)",
+        (ids['research_task'], ids['user'], ids['run'], ids['conversation']),
     )
 
 

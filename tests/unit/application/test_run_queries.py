@@ -327,6 +327,61 @@ async def test_proposals_query_filters_foreign_and_missing_ids() -> None:
     assert [item.proposal_id for item in result] == ['p-own']
 
 
+async def test_proposals_query_reads_owned_cards_in_one_batch() -> None:
+    """Карточки HITL читаются одним пакетным запросом с сохранением порядка id."""
+    # Arrange
+    proposals = CountingProposalRepository()
+    for proposal_id, user_id, run_id in (
+        ('p-own-1', 'usr_1', 'run-1'),
+        ('p-own-2', 'usr_1', 'run-1'),
+        ('p-foreign', 'usr_other', 'run-2'),
+    ):
+        await proposals.create(
+            Proposal(
+                proposal_id=proposal_id,
+                run_id=run_id,
+                conversation_id='conv-1',
+                user_id=user_id,
+                profile_id='pf-1',
+                section='summary',
+                before_text='a',
+                after_text='b',
+                rationale='r',
+                base_version=1,
+                proposal_hash=f'h-{proposal_id}',
+            )
+        )
+    query = GetProposalsQuery(proposals=proposals)
+
+    # Act
+    result = await query.execute(
+        proposal_ids=('p-own-2', 'p-own-1', 'p-foreign', 'p-missing', 'p-own-2'),
+        actor_user_id='usr_1',
+    )
+
+    # Assert: один пакетный вызов, без одиночных чтений; чужие и отсутствующие пропущены.
+    assert [item.proposal_id for item in result] == ['p-own-2', 'p-own-1']
+    assert proposals.proposal_batch_calls == [
+        (['p-own-2', 'p-own-1', 'p-foreign', 'p-missing'], 'usr_1'),
+    ]
+    assert proposals.proposal_single_calls == []
+
+
+async def test_proposals_query_without_ids_skips_repository() -> None:
+    """Пустой набор id не делает запрос в хранилище."""
+    # Arrange
+    proposals = CountingProposalRepository()
+    query = GetProposalsQuery(proposals=proposals)
+
+    # Act
+    result = await query.execute(proposal_ids=(), actor_user_id='usr_1')
+
+    # Assert
+    assert result == ()
+    assert proposals.proposal_batch_calls == []
+    assert proposals.proposal_single_calls == []
+
+
 async def test_active_run_is_restored_for_owner_only() -> None:
     """Активный run разговора читается владельцем; чужой actor получает Forbidden."""
     runs = InMemoryRunRepository()

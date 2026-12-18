@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import sys
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -175,7 +176,13 @@ def _encrypt(paths: list[Path], *, dry_run: bool) -> int:
             print(f'{path}: будет зашифровано {len(changed)}: ' + ', '.join(key for _, key in changed))
             continue
         backup = _backup(path)
-        _write_lines(path, lines)
+        try:
+            _write_lines(path, lines)
+        except BaseException:
+            # Копия содержит открытые секреты: при сбое записи её нельзя оставлять.
+            with suppress(OSError):
+                backup.unlink()
+            raise
         # Копия содержит открытые секреты: после успешной записи её нельзя
         # оставлять на диске, иначе шифрование файла не защищает значения.
         backup.unlink()

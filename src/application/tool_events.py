@@ -14,13 +14,18 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
+from src.application.i18n import DEFAULT_LOCALE, resolve
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
 __all__ = [
     'DELEGATION_STATUSES',
     'ERROR_CODES',
+    'MAX_ARGS_PREVIEW',
+    'MAX_RESULT_PREVIEW',
     'TOOL_AFFECTS',
+    'TOOL_ERROR_CODE_ALIASES',
     'DelegationDeltaPayload',
     'DelegationInterruptPayload',
     'DelegationReasoningPayload',
@@ -174,9 +179,42 @@ ERROR_CODES: frozenset[str] = frozenset(
         'invalid_input',
         'unknown_outcome',
         'limit_reached',
+        'loop_detected',
+        'screening_blocked',
         'internal',
     }
 )
+
+#: Сырые коды из конвертов инструментов и MCP, которых нет в каталоге:
+#: сводятся к ближайшему каноническому, а не к `internal`.
+TOOL_ERROR_CODE_ALIASES: dict[str, str] = {
+    'already_resolved': 'version_conflict',
+    'approval_pending': 'version_conflict',
+    'authorization_required': 'auth_required',
+    'busy': 'version_conflict',
+    'denied': 'access_denied',
+    'expired': 'version_conflict',
+    'failed': 'internal',
+    'forbidden': 'access_denied',
+    'idempotency_conflict': 'version_conflict',
+    'invalid_argument': 'invalid_input',
+    'invalid_command': 'invalid_input',
+    'invalid_token': 'auth_required',
+    'mcp_error': 'source_unavailable',
+    'mcp_unavailable': 'source_unavailable',
+    'memory_epoch_changed': 'version_conflict',
+    'operation_in_progress': 'version_conflict',
+    'proposal_mismatch': 'version_conflict',
+    'provider_unavailable': 'source_unavailable',
+    'read_disabled': 'source_unavailable',
+    'read_paused': 'source_unavailable',
+    'recursion_limit_exceeded': 'limit_reached',
+    'schema_version_mismatch': 'version_conflict',
+    'too_many_attempts': 'rate_limited',
+    'tool_not_found': 'not_found',
+    'unauthenticated': 'auth_required',
+    'unavailable': 'source_unavailable',
+}
 
 #: Проверка, которую закрывал инструмент. Нужна, чтобы пометить ответ честно.
 TOOL_AFFECTS: dict[str, str] = {
@@ -191,15 +229,19 @@ TOOL_AFFECTS: dict[str, str] = {
     'execute': 'shell_execution',
 }
 
-#: Проверка, которую не удалось выполнить → текст оговорки к ответу.
-_AFFECT_TEXTS: dict[str, str] = {
-    'public_page': 'внешняя страница',
-    'web_search': 'веб-поиск',
-    'memory': 'память',
-    'shell_execution': 'выполнение команды',
-    'support_issue': 'обращение в поддержку',
-    'external_service': 'внешний сервис',
+#: Проверка, которую не удалось выполнить → ключ каталога с подписью.
+#: Тексты живут в `config/i18n/*.toml`: оговорка к ответу видна в `locale=en`.
+_AFFECT_KEYS: dict[str, str] = {
+    'public_page': 'chat.affect.public_page',
+    'web_search': 'chat.affect.web_search',
+    'memory': 'chat.affect.memory',
+    'shell_execution': 'chat.affect.shell_execution',
+    'support_issue': 'chat.affect.support_issue',
+    'external_service': 'chat.affect.external_service',
 }
+
+#: Неизвестная проверка называется обобщённо, но на языке интерфейса.
+_AFFECT_UNKNOWN_KEY = 'chat.affect.unknown'
 
 #: Имя субагента: внутренний идентификатор спецификации, не пользовательский текст.
 _SUBAGENT_ALLOWED = re.compile(r'[^a-z0-9_\-]')
@@ -257,8 +299,9 @@ def tool_affects(tool: str) -> str:
 
 
 def normalize_error_code(raw: str) -> str:
-    """Оставить код из каталога; неизвестный код не показываем как есть."""
-    return raw if raw in ERROR_CODES else 'internal'
+    """Привести сырой код конверта к каталогу; неизвестный становится `internal`."""
+    canonical = TOOL_ERROR_CODE_ALIASES.get(raw, raw)
+    return canonical if canonical in ERROR_CODES else 'internal'
 
 
 def tool_start_payload(*, call_id: str, tool: str, scope: str = 'root', attempt: int = 1) -> dict[str, Any]:
@@ -374,15 +417,17 @@ def _server_label(tool: str) -> str:
     return sanitize_server_label(parsed[0])
 
 
-def answer_caveat(items: Iterable[tuple[str, str]]) -> str:
+def answer_caveat(items: Iterable[tuple[str, str]], *, locale: str = DEFAULT_LOCALE) -> str:
     """Сформулировать оговорку к ответу, если проверка осталась невыполненной.
 
     Неизвестный исход называется по затронутой проверке, если она известна: так
     оговорка не утверждает «внешнее действие» для незавершённого чтения или
-    субагента.
+    субагента. Тексты берутся из каталога подписей, поэтому `locale=en` не
+    получает русскую оговорку.
 
     Args:
         items: Пары «итог вызова, затронутая проверка» в порядке появления.
+        locale: Язык интерфейса аккаунта.
 
     Returns:
         Текст оговорки или пустая строка, если все проверки выполнены.
@@ -390,14 +435,20 @@ def answer_caveat(items: Iterable[tuple[str, str]]) -> str:
     for outcome, affects in items:
         if outcome == 'unknown':
             if affects:
-                return f'Не удалось подтвердить: {_AFFECT_TEXTS.get(affects, "часть данных")}.'
-            return 'Не удалось подтвердить результат действия.'
+                return resolve('chat.caveat.unknown_affect', locale, affect=_affect_label(affects, locale))
+            return resolve('chat.caveat.unknown', locale)
         if outcome != 'error':
             continue
         if affects:
-            return f'Не удалось проверить: {_AFFECT_TEXTS.get(affects, "часть данных")}.'
-        return 'Часть проверок не выполнена из-за сбоя инструмента.'
+            return resolve('chat.caveat.error_affect', locale, affect=_affect_label(affects, locale))
+        return resolve('chat.caveat.error', locale)
     return ''
+
+
+def _affect_label(affects: str, locale: str) -> str:
+    """Подпись затронутой проверки; неизвестный код сводится к обобщённой."""
+    key = _AFFECT_KEYS.get(affects)
+    return resolve(key, locale) if key is not None else resolve(_AFFECT_UNKNOWN_KEY, locale)
 
 
 def sanitize_subagent(raw: str) -> str:

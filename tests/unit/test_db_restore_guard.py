@@ -77,6 +77,7 @@ def _run_native(
     ledger: bool,
     uv_exit: int,
     skip_replay: bool,
+    allow_unverified: bool = True,
 ) -> _RestoreRun:
     """Прогон с нативным `sh`: шимы в `tmp_path`, окружение процесса."""
     dump = tmp_path / 'sisyphus_test.dump'
@@ -95,6 +96,7 @@ def _run_native(
         'SISYPHUS_RESTORE_CONFIRM': 'YES',
         'SISYPHUS_DELETION_LEDGER_DIR': str(ledger_dir),
         'SISYPHUS_SKIP_DELETION_REPLAY': '1' if skip_replay else '',
+        'SISYPHUS_ALLOW_UNVERIFIED_RESTORE': '1' if allow_unverified else '',
         'UV': '',
         'UV_SHIM_EXIT': str(uv_exit),
     }
@@ -119,6 +121,7 @@ def _wsl_wrapper(
     ledger: bool,
     uv_exit: int,
     skip_replay: bool,
+    allow_unverified: bool = True,
 ) -> str:
     """POSIX-скрипт для WSL: шимы в Linux-tmp, затем прогон `db_restore.sh`."""
     lines = [
@@ -141,8 +144,12 @@ def _wsl_wrapper(
         f"UV_SHIM_EXIT='{uv_exit}'",
         'SISYPHUS_DELETION_LEDGER_DIR="$tmp/deletions"',
         f"SISYPHUS_SKIP_DELETION_REPLAY='{'1' if skip_replay else ''}'",
+        f"SISYPHUS_ALLOW_UNVERIFIED_RESTORE='{'1' if allow_unverified else ''}'",
         'UV=""',
-        'export PATH RESTORE_CALL_LOG UV_SHIM_EXIT SISYPHUS_DELETION_LEDGER_DIR SISYPHUS_SKIP_DELETION_REPLAY UV',
+        (
+            'export PATH RESTORE_CALL_LOG UV_SHIM_EXIT SISYPHUS_DELETION_LEDGER_DIR '
+            'SISYPHUS_SKIP_DELETION_REPLAY SISYPHUS_ALLOW_UNVERIFIED_RESTORE UV'
+        ),
     ]
     if ledger:
         lines += [
@@ -189,6 +196,7 @@ def _run_wsl(
     ledger: bool,
     uv_exit: int,
     skip_replay: bool,
+    allow_unverified: bool = True,
 ) -> _RestoreRun | None:
     """Прогон через WSL: Windows-окружение не исполняет POSIX-скрипты напрямую."""
     # Байты, а не text=True: текстовый stdin перевёл бы `\n` в CRLF и сломал `sh -s`.
@@ -201,6 +209,7 @@ def _run_wsl(
             ledger=ledger,
             uv_exit=uv_exit,
             skip_replay=skip_replay,
+            allow_unverified=allow_unverified,
         ).encode('utf-8'),
         capture_output=True,
         timeout=120,
@@ -226,6 +235,7 @@ def _restore(
     ledger: bool = False,
     uv_exit: int = 0,
     skip_replay: bool = False,
+    allow_unverified: bool = True,
 ) -> _RestoreRun:
     """Запустить restore с подставными `docker`/`pg_restore`/`uv` и записать их вызовы."""
     shell = shutil.which('sh')
@@ -238,6 +248,7 @@ def _restore(
             ledger=ledger,
             uv_exit=uv_exit,
             skip_replay=skip_replay,
+            allow_unverified=allow_unverified,
         )
 
     wsl = shutil.which('wsl.exe') or shutil.which('wsl')
@@ -251,6 +262,7 @@ def _restore(
             ledger=ledger,
             uv_exit=uv_exit,
             skip_replay=skip_replay,
+            allow_unverified=allow_unverified,
         )
         if result is not None:
             return result
@@ -265,6 +277,34 @@ def test_restore_url_with_compose_mode_fails_before_pg_restore(tmp_path: Path) -
     assert 'DB_MODE=direct' in result.stderr
     assert 'pg_restore' not in result.calls
     assert 'docker' not in result.calls
+
+
+def test_restore_without_checksum_fails_by_default(tmp_path: Path) -> None:
+    """Без парного `.sha256` восстановление отменяется до вызова `pg_restore`."""
+    result = _restore(
+        tmp_path,
+        db_mode='direct',
+        restore_url=_RESTORE_URL,
+        allow_unverified=False,
+    )
+
+    assert result.returncode != 0
+    assert 'checksum не найден' in result.stderr
+    assert 'pg_restore' not in result.calls
+
+
+def test_restore_without_checksum_allows_explicit_opt_in(tmp_path: Path) -> None:
+    """Явный `SISYPHUS_ALLOW_UNVERIFIED_RESTORE=1` разрешает пропуск проверки."""
+    result = _restore(
+        tmp_path,
+        db_mode='direct',
+        restore_url=_RESTORE_URL,
+        allow_unverified=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert 'SISYPHUS_ALLOW_UNVERIFIED_RESTORE=1' in result.stderr
+    assert 'pg_restore' in result.calls
 
 
 def test_direct_mode_restores_into_restore_url(tmp_path: Path) -> None:

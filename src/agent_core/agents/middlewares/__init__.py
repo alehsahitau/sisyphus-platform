@@ -12,6 +12,8 @@
     * `ModelRetryMiddleware` (`create_model_retry_middleware`)
     * `ModelFallbackMiddleware` (`create_model_fallback_middleware`)
     * `SummarizationMiddleware` (`create_summarization_middleware`)
+    * `ContextEditingMiddleware` (`create_context_editing_middleware`)
+    * `CriticalRubricMiddleware` (`create_critical_rubric_middleware`)
     * `HumanInTheLoopMiddleware` (`create_human_in_the_loop_middleware`)
     * `ModelCallLimitMiddleware` (`create_model_call_limit_middleware`)
     * `BudgetFinalizeMiddleware` (прямое создание: предупреждение + synthesis)
@@ -20,6 +22,7 @@
     * `TodoListMiddleware` (`create_todo_list_middleware`)
     * `SubAgentMiddleware` (`create_subagent_middleware`)
     * `AgentToolPolicyMiddleware` (`create_agent_tool_policy_middleware`)
+    * `ToolScreeningMiddleware` (тонкий адаптер screening-проверки вызова)
 """
 
 from src.agent_core.agents.middlewares.attempts import (
@@ -34,6 +37,15 @@ from src.agent_core.agents.middlewares.budget_finalize import (
     BUDGET_WARNING_INSTRUCTION,
     FINALIZE_INSTRUCTION,
     BudgetFinalizeMiddleware,
+)
+from src.agent_core.agents.middlewares.context_editing import (
+    ClearToolUsesEdit,
+    ContextEditingMiddleware,
+    create_context_editing_middleware,
+)
+from src.agent_core.agents.middlewares.critical_rubric import (
+    CriticalRubricMiddleware,
+    create_critical_rubric_middleware,
 )
 from src.agent_core.agents.middlewares.human_in_the_loop import (
     HumanInTheLoopMiddleware,
@@ -103,6 +115,14 @@ from src.agent_core.agents.middlewares.tool_retry import (
     ToolRetryMiddleware,
     create_tool_retry_middleware,
 )
+from src.agent_core.agents.middlewares.tool_screening import (
+    ScreeningBinding,
+    ScreeningVerdict,
+    ToolScreeningMiddleware,
+    ToolScreeningOutcome,
+    ToolScreeningPort,
+    ToolScreeningRequest,
+)
 
 __all__ = [
     'ALL_FILESYSTEM_TOOLS',
@@ -115,6 +135,9 @@ __all__ = [
     'AttemptRecord',
     'AttemptRecorder',
     'BudgetFinalizeMiddleware',
+    'ClearToolUsesEdit',
+    'ContextEditingMiddleware',
+    'CriticalRubricMiddleware',
     'FallbackPrivacyError',
     'HumanInTheLoopMiddleware',
     'InterruptMode',
@@ -123,6 +146,8 @@ __all__ = [
     'ModelFallbackMiddleware',
     'ModelLimitExitBehavior',
     'ModelRetryMiddleware',
+    'ScreeningBinding',
+    'ScreeningVerdict',
     'SubAgentMiddleware',
     'SummarizationMiddleware',
     'SummarizationWindowSpec',
@@ -132,8 +157,14 @@ __all__ = [
     'ToolErrorMiddleware',
     'ToolLimitExitBehavior',
     'ToolRetryMiddleware',
+    'ToolScreeningMiddleware',
+    'ToolScreeningOutcome',
+    'ToolScreeningPort',
+    'ToolScreeningRequest',
     'bind_recorder',
     'create_agent_tool_policy_middleware',
+    'create_context_editing_middleware',
+    'create_critical_rubric_middleware',
     'create_human_in_the_loop_middleware',
     'create_model_call_limit_middleware',
     'create_model_fallback_middleware',

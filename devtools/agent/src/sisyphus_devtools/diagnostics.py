@@ -1,7 +1,7 @@
 """Диагностика запуска и сбор санитизированного bundle.
 
 Читаются только технические поля: статусы, lease, seq, метрики и счётчики
-предложений. Текст сообщений, CV, аргументы инструментов и секреты не попадают
+предложений. Текст сообщений, пользовательские данные, аргументы инструментов и секреты не попадают
 ни в ответ, ни в архив.
 """
 
@@ -156,7 +156,7 @@ def bundle(run_id: str, output_dir: Path | None = None) -> Result:
         'files': ['bundle.json', 'manifest.json'],
         'toolkit_version': TOOLKIT_VERSION,
         'contains': ['status', 'lease', 'seq', 'metrics', 'counters', 'environment'],
-        'excludes': ['messages', 'cv', 'tool_arguments', 'secrets', 'cookies'],
+        'excludes': ['messages', 'user_data', 'tool_arguments', 'secrets', 'cookies'],
     }
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as bundle_file:
         bundle_file.writestr('bundle.json', body)

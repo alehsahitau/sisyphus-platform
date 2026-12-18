@@ -83,14 +83,14 @@ async def test_mcp_key_is_snapshot_of_accepted_run() -> None:
     run_id = await _accepted(coordinator)
     await coordinator.save_input(
         run_id=run_id,
-        prompt='Разбери резюме',
+        prompt='Разбери задачу',
         secrets={'srv-1': 'token-v1'},
     )
 
     # Пользователь сохранил новый ключ в UI и повторно доставил тот же ход.
     resent = await coordinator.save_input(
         run_id=run_id,
-        prompt='Разбери резюме',
+        prompt='Разбери задачу',
         secrets={'srv-1': 'token-v2'},
     )
     assert resent is False

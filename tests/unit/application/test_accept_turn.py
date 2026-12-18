@@ -34,7 +34,7 @@ from src.application.events import RunStatus
 from src.application.identity.selection import ResolveAgentSelectionUseCase
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.ports import TurnAcceptContext
-from src.application.runs.turn import AcceptTurnUseCase
+from src.application.runs.turn import MAX_TURN_PROMPT_CHARS, AcceptTurnUseCase
 from src.application.shared.dto import SubmitTurnCommand
 
 if TYPE_CHECKING:
@@ -156,7 +156,7 @@ def _command(**overrides: Any) -> SubmitTurnCommand:
         'user_role': 'user',
         'conversation_id': 'conv-1',
         'thread_id': 'conv-1',
-        'prompt': 'Разбери резюме',
+        'prompt': 'Разбери задачу',
         'modes': {'agent': _AGENT},
         'idempotency_key': 'msg-1',
     }
@@ -173,9 +173,9 @@ async def test_accept_writes_user_message_in_the_same_transaction() -> None:
     messages = await stack.conversations.list_messages('conv-1', limit=10)
     conversation = await stack.conversations.get('conv-1')
     assert record.status is RunStatus.ACCEPTED
-    assert [(item.role, item.content) for item in messages] == [('user', 'Разбери резюме')]
+    assert [(item.role, item.content) for item in messages] == [('user', 'Разбери задачу')]
     assert conversation is not None
-    assert conversation.title == 'Разбери резюме'
+    assert conversation.title == 'Разбери задачу'
 
 
 async def test_accept_stores_run_and_input_without_writing_events() -> None:
@@ -187,7 +187,7 @@ async def test_accept_stores_run_and_input_without_writing_events() -> None:
     assert record.status is RunStatus.ACCEPTED
     assert record.last_seq == -1
     assert record.agent_id == _AGENT
-    assert await stack.coordinator.input_for(record.run_id) == 'Разбери резюме'
+    assert await stack.coordinator.input_for(record.run_id) == 'Разбери задачу'
     assert await stack.coordinator.claimable() == [record.run_id]
     assert len(await stack.conversations.list_messages('conv-1', limit=10)) == 1
 
@@ -213,7 +213,7 @@ async def test_accept_is_idempotent_by_message_id() -> None:
     second = await stack.use_case.execute(_command())
 
     assert second.run_id == first.run_id
-    assert await stack.coordinator.input_for(first.run_id) == 'Разбери резюме'
+    assert await stack.coordinator.input_for(first.run_id) == 'Разбери задачу'
 
 
 async def test_same_key_with_different_prompt_is_a_conflict() -> None:
@@ -224,7 +224,7 @@ async def test_same_key_with_different_prompt_is_a_conflict() -> None:
     with pytest.raises(IdempotencyConflictError):
         await stack.use_case.execute(_command(prompt='Совсем другой вопрос'))
 
-    assert await stack.coordinator.input_for(first.run_id) == 'Разбери резюме'
+    assert await stack.coordinator.input_for(first.run_id) == 'Разбери задачу'
     assert list(stack.runs._runs) == [first.run_id]
 
 
@@ -316,7 +316,7 @@ async def test_retry_after_history_failure_accepts_one_run_and_one_message() -> 
     messages = await stack.conversations.list_messages('conv-1', limit=10)
     assert len(stack.runs._runs) == 1
     assert [item.role for item in messages] == ['user']
-    assert await stack.coordinator.input_for(record.run_id) == 'Разбери резюме'
+    assert await stack.coordinator.input_for(record.run_id) == 'Разбери задачу'
 
 
 async def test_accept_logs_one_info_event_per_call(caplog: pytest.LogCaptureFixture) -> None:
@@ -463,3 +463,29 @@ async def test_accept_rejects_deleted_account_without_history() -> None:
 
     assert not stack.runs._runs
     assert await stack.conversations.list_messages('conv-1', limit=10) == ()
+
+
+async def test_accept_without_resolver_keeps_empty_credentials() -> None:
+    """Без резолвера приём не блокируется: список имён ключей пуст."""
+    # Arrange
+    stack = _stack(credentials=None)
+
+    # Act
+    record = await stack.use_case.execute(_command())
+
+    # Assert
+    assert record.required_credentials == ()
+
+
+async def test_accept_rejects_prompt_over_form_limit() -> None:
+    """Гигантский текст отклоняется до записи с машинной причиной и пределом."""
+    # Arrange
+    stack = _stack()
+
+    # Act
+    with pytest.raises(InvalidCommandError) as caught:
+        await stack.use_case.execute(_command(prompt='x' * (MAX_TURN_PROMPT_CHARS + 1)))
+
+    # Assert
+    assert caught.value.details == {'reason': 'text_too_long', 'limit': MAX_TURN_PROMPT_CHARS}
+    assert not stack.runs._runs

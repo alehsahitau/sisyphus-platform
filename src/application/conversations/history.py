@@ -19,7 +19,13 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from src.application.conversations.dto import MAX_TITLE_CHARS, ConversationRecord, MessageRecord, MessageRole
+from src.application.conversations.dto import (
+    CONVERSATION_KIND_CHAT,
+    MAX_TITLE_CHARS,
+    ConversationRecord,
+    MessageRecord,
+    MessageRole,
+)
 from src.application.events import RunStatus
 
 if TYPE_CHECKING:
@@ -59,7 +65,7 @@ class ConversationHistoryService:
         self._clock = clock or (lambda: datetime.now(tz=UTC))
         self._id_factory = id_factory or (lambda: uuid4().hex)
 
-    async def record_user_message(
+    async def record_user_message(  # noqa: PLR0913 - явные поля записи хода
         self,
         *,
         conversation_id: str,
@@ -70,6 +76,7 @@ class ConversationHistoryService:
         content: str,
         message_id: str | None = None,
         conversations: ConversationRepositoryPort | None = None,
+        conversation_kind: str = CONVERSATION_KIND_CHAT,
     ) -> MessageRecord | None:
         """Записать ход пользователя (заголовок разговора берётся из него).
 
@@ -85,6 +92,7 @@ class ConversationHistoryService:
                 доставки не создаёт второй ход.
             conversations: Транзакционно-связанное хранилище; подменяет
                 `self._conversations`, чтобы приём писал в свою транзакцию.
+            conversation_kind: Вид создаваемого разговора (`chat`/`research`).
 
         Returns:
             Сохранённое сообщение либо `None`, если такая пара уже записана.
@@ -103,6 +111,7 @@ class ConversationHistoryService:
             title=conversation_title(text),
             message_id=message_id,
             conversations=conversations,
+            conversation_kind=conversation_kind,
         )
 
     async def message_for_run(
@@ -134,6 +143,7 @@ class ConversationHistoryService:
         run_id: str,
         content: str,
         caveat: str = '',
+        conversation_kind: str = CONVERSATION_KIND_CHAT,
     ) -> MessageRecord | None:
         """Записать финальный ответ ассистента.
 
@@ -145,6 +155,7 @@ class ConversationHistoryService:
             run_id: Запуск, породивший сообщение.
             content: Текст ответа.
             caveat: Системная оговорка к ответу.
+            conversation_kind: Вид разговора (`chat`/`research`), если он создаётся.
 
         Returns:
             Сохранённое сообщение либо `None`, если пара уже записана или текст пуст.
@@ -161,6 +172,7 @@ class ConversationHistoryService:
             role='assistant',
             content=text,
             caveat=caveat,
+            conversation_kind=conversation_kind,
         )
 
     async def record_final_reply(
@@ -172,6 +184,7 @@ class ConversationHistoryService:
         agent_id: str,
         run_id: str,
         payload: Any,
+        conversation_kind: str = CONVERSATION_KIND_CHAT,
     ) -> bool:
         """Записать финальный ответ; `False`, если историю сохранить не удалось.
 
@@ -197,6 +210,7 @@ class ConversationHistoryService:
                 run_id=run_id,
                 content=text,
                 caveat=str(payload.get('answer_caveat') or ''),
+                conversation_kind=conversation_kind,
             )
         except Exception as exc:  # noqa: BLE001 - вызывающая сторона выберет degraded
             _log.error(
@@ -221,6 +235,7 @@ class ConversationHistoryService:
         title: str = '',
         message_id: str | None = None,
         conversations: ConversationRepositoryPort | None = None,
+        conversation_kind: str = CONVERSATION_KIND_CHAT,
     ) -> MessageRecord | None:
         """Создать/обновить разговор и вставить сообщение (дедуп по `run_id`+`role`)."""
         target = conversations or self._conversations
@@ -232,6 +247,7 @@ class ConversationHistoryService:
                 thread_id=thread_id,
                 agent_id=agent_id,
                 title=title,
+                conversation_kind=conversation_kind,
                 created_at=now,
                 updated_at=now,
             ),

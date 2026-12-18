@@ -65,6 +65,7 @@ class PostgresRunFinalizer:
         resume_payload: dict[str, object] | None = None,
         attempt: int | None = None,
         final_reply: FinalReply | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord | None:
         """Зафиксировать финал; недоступность БД — типизированная транзиентная ошибка."""
         try:
@@ -80,6 +81,7 @@ class PostgresRunFinalizer:
                 resume_payload=resume_payload,
                 attempt=attempt,
                 final_reply=final_reply,
+                trace_id=trace_id,
             )
         except (OperationalError, PoolTimeout) as exc:
             raise RunFinalizeUnavailableError(
@@ -101,6 +103,7 @@ class PostgresRunFinalizer:
         resume_payload: dict[str, object] | None = None,
         attempt: int | None = None,
         final_reply: FinalReply | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord | None:
         """Одной транзакцией: статус + событие + метрики + финальный ответ."""
         if event.run_id != run_id:
@@ -150,7 +153,8 @@ class PostgresRunFinalizer:
                            WHEN %s::jsonb IS NULL THEN resume_payload
                            ELSE COALESCE(resume_payload, '{{}}'::jsonb) || %s::jsonb
                        END,
-                       last_seq = GREATEST(last_seq, %s)
+                       last_seq = GREATEST(last_seq, %s),
+                       trace_id = COALESCE(%s, trace_id)
                  WHERE run_id = %s
                    AND status <> ALL(%s::text[])
                    AND status <> %s
@@ -174,11 +178,12 @@ class PostgresRunFinalizer:
                     now,
                     release_lease,
                     release_lease,
-                    finished,
+                    release_lease,
                     finished,
                     _json(resume_payload) if resume_payload is not None else None,
                     _json(resume_payload) if resume_payload is not None else None,
                     event.seq,
+                    trace_id,
                     run_id,
                     list(_TERMINAL_STATUSES),
                     status.value,

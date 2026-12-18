@@ -16,6 +16,7 @@ from src.infrastructure.persistence.runs.run_store_postgres import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from datetime import datetime
 
     from psycopg_pool import AsyncConnectionPool
 
@@ -30,9 +31,17 @@ class PostgresRunEventStore:
         """Собрать хранилище поверх готового пула."""
         self._pool = pool
 
-    async def append(self, events: Sequence[RunEventRecord], *, lease: RunLease | None = None) -> int:
+    async def append(
+        self,
+        events: Sequence[RunEventRecord],
+        *,
+        lease: RunLease | None = None,
+        now: datetime | None = None,
+    ) -> int:
         """Вставить события, пропуская дубликаты по `event_id`; вернуть последний `seq`.
 
+        Курсор `app.runs.last_seq` (и `updated_at`, если передан `now`) пишется
+        той же транзакцией: отдельное касание после append давало двойную запись.
         С `lease` строка принимается только при совпадении `leased_by` и `attempt`:
         протухшая попытка не может дописать событие в чужой запуск.
         """
@@ -101,8 +110,13 @@ class PostgresRunEventStore:
                         extra={'run_id': run_id, 'event_id': record.event_id, 'seq': record.seq},
                     )
             await cur.execute(
-                'UPDATE app.runs SET last_seq = GREATEST(last_seq, %s) WHERE run_id = %s',
-                (last_seq, run_id),
+                """
+                UPDATE app.runs
+                   SET last_seq = GREATEST(last_seq, %s),
+                       updated_at = COALESCE(%s::timestamptz, updated_at)
+                 WHERE run_id = %s
+                """,
+                (last_seq, now, run_id),
             )
         return last_seq
 

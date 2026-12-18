@@ -134,7 +134,7 @@ def test_postgres_share_hash_freeze_revoke_and_cascade(
         try:
             conversations = PostgresConversationRepository(pool=pool)
             shares = PostgresConversationShareRepository(pool=pool)
-            await _seed(conversations, conversation=conversation, user=user, texts=('Разбери резюме', 'Готово'))
+            await _seed(conversations, conversation=conversation, user=user, texts=('Разбери задачу', 'Готово'))
             _register_cleanup(cleanup_registry, conversation)
             creator = CreateConversationShareUseCase(
                 conversations=conversations,
@@ -171,7 +171,7 @@ def test_postgres_share_hash_freeze_revoke_and_cascade(
             ).execute(
                 token=created_token,
             )
-            assert [message.content for message in page.messages] == ['Разбери резюме', 'Готово']
+            assert [message.content for message in page.messages] == ['Разбери задачу', 'Готово']
 
             await _assert_ttl_and_extension(
                 test_dsn,

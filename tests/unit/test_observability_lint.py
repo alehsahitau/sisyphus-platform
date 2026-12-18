@@ -129,13 +129,14 @@ def test_l2_bare_except_pass_is_warning(tmp_path: Path, monkeypatch: pytest.Monk
     assert _rules(findings) == ['L2']
 
 
-def test_l2_known_gap_cleanup_call_is_not_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Известная недоработка L2: `cleanup()` не входит в «тихие» вызовы.
+def test_l2_except_with_user_notice_and_cleanup_is_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`cleanup()` после уведомления не делает обработчик логирующим.
 
-    Обработчик `except: self._fail(exc); cleanup()` не пишет лог и не пробрасывает
-    ошибку, но второй вызов уже не из allowlist `SILENT_CALLS`, поэтому находки
-    нет. Тест закрепляет фактическое поведение: исправление линтера обязано
-    изменить этот результат и обновить тест вместе с правилом.
+    Обработчик без логгера, `raise` и `noqa` теряет причину инцидента, даже
+    если в теле есть вызовы очистки или уведомления пользователя.
     """
     findings = _scan(
         tmp_path,
@@ -143,7 +144,8 @@ def test_l2_known_gap_cleanup_call_is_not_reported(tmp_path: Path, monkeypatch: 
         'try:\n    run()\nexcept ValueError as exc:\n    self._fail(exc)\n    cleanup()\n',
     )
 
-    assert findings == []
+    assert _rules(findings) == ['L2']
+    assert findings[0].error is False
 
 
 def test_main_fails_on_l1_and_passes_on_l2_only(

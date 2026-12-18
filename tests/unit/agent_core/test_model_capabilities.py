@@ -211,6 +211,53 @@ def test_service_reads_ollama_show_and_caches_result() -> None:
     assert calls == 1
 
 
+def test_service_cache_is_bounded_and_evicts_expired() -> None:
+    """Capability-кэш ограничен и не копит записи: LRU-вытеснение + TTL."""
+    calls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append('request')
+        return httpx.Response(
+            200,
+            json={'capabilities': ['thinking'], 'thinking': {'values': ['low'], 'default': 'low'}},
+        )
+
+    config = LLMConfig(
+        default_provider='ollama',
+        ollama=LocalProviderProfile(model='qwen3:8b', base_url='http://ollama.test'),
+    )
+    bounded = ReasoningCapabilityService(
+        config,
+        ttl_sec=300.0,
+        cache_max_entries=2,
+        transport=httpx.MockTransport(_handler),
+    )
+    asyncio.run(bounded.resolve('ollama', 'm-1'))
+    asyncio.run(bounded.resolve('ollama', 'm-2'))
+    asyncio.run(bounded.resolve('ollama', 'm-3'))
+    assert len(bounded._cache) == 2
+    assert ('ollama', 'm-1') not in bounded._cache
+    assert ('ollama', 'm-2') in bounded._cache
+    assert ('ollama', 'm-3') in bounded._cache
+
+    asyncio.run(bounded.resolve('ollama', 'm-2'))
+    asyncio.run(bounded.resolve('ollama', 'm-4'))
+    assert ('ollama', 'm-3') not in bounded._cache
+    assert ('ollama', 'm-2') in bounded._cache
+    assert len(bounded._cache) == 2
+    assert len(calls) == 4
+
+    expiring = ReasoningCapabilityService(
+        config,
+        ttl_sec=0.0,
+        cache_max_entries=8,
+        transport=httpx.MockTransport(_handler),
+    )
+    asyncio.run(expiring.resolve('ollama', 'm-1'))
+    asyncio.run(expiring.resolve('ollama', 'm-2'))
+    assert list(expiring._cache) == [('ollama', 'm-2')]
+
+
 def test_service_falls_back_to_unknown_on_provider_error() -> None:
     """401/503 не роняют диагностику: capability остаётся unknown."""
     config = LLMConfig(

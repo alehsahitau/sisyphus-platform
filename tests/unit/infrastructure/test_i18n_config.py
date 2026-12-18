@@ -124,6 +124,14 @@ def test_dotted_key_inside_section_is_rejected_with_hint(monkeypatch: pytest.Mon
         I18nConfig.load()
 
 
+def test_check_invariants_rejects_wrong_locale_set_with_counts() -> None:
+    """Проверка конфигурации использует общий application-валидатор и его сообщение."""
+    config = I18nConfig.model_construct(catalogs={'ru': {'errors.forbidden': 'ru'}, 'de': {'errors.forbidden': 'de'}})
+
+    with pytest.raises(ValueError, match=r'ровно локали .*получено'):
+        config.check_invariants()
+
+
 def test_env_cannot_override_catalogs(monkeypatch: pytest.MonkeyPatch) -> None:
     """`SISYPHUS_I18N_*` не участвует в источниках: текст не зависит от стенда."""
     monkeypatch.setenv('SISYPHUS_I18N_CATALOGS', '{"ru": {"nav.today": "HACK"}}')

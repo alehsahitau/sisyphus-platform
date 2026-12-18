@@ -86,7 +86,7 @@ def test_trace_ignores_run_id_inside_content(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_metadata_dict_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     span = _span('other')
-    cast('dict[str, Any]', span['attributes'])['metadata'] = {'run_id': 'r1', 'agent': 'cv_architect'}
+    cast('dict[str, Any]', span['attributes'])['metadata'] = {'run_id': 'r1', 'agent': 'assistant'}
     monkeypatch.setattr(phoenix_read, '_client', lambda: FakeClient([span]))
     result = phoenix_read.trace('r1')
     assert result.status == 'ok'

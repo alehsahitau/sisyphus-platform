@@ -1,7 +1,8 @@
-"""Тесты точки входа durable worker'а: проверка модели до старта."""
+"""Тесты точки входа durable worker'а: недоступная модель не останавливает старт."""
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -10,12 +11,13 @@ import src.bootstrap.entrypoints.worker as worker_entrypoint
 from src.agent_core.models import ProviderHealth, ProviderKind
 from src.bootstrap.entrypoints.worker import (
     EXIT_ALREADY_RUNNING,
-    EXIT_PROVIDER_UNAVAILABLE,
     EXIT_UNAVAILABLE,
     run_worker,
 )
 
 if TYPE_CHECKING:
+    import pytest
+
     from src.bootstrap.container import AppContainer
 
 
@@ -60,18 +62,85 @@ def _health(*, available: bool, model_available: bool | None) -> ProviderHealth:
     )
 
 
-async def test_worker_refuses_to_start_when_model_is_missing() -> None:
-    """Worker не принимает запуски, если модели нет на сервере (иначе каждый run упадёт)."""
-    container = _Container(_health(available=True, model_available=False))
+class _Runner:
+    """Фейковый run_worker, фиксирующий вызов `run_forever`."""
 
-    assert await run_worker(cast('AppContainer', container)) == EXIT_PROVIDER_UNAVAILABLE
+    def __init__(self) -> None:
+        self.called = False
+
+    async def run_forever(self, stop: Any) -> None:
+        del stop
+        self.called = True
 
 
-async def test_worker_refuses_to_start_when_provider_is_unreachable() -> None:
-    """Недоступный Ollama — явный exit 3, а не череда failed-запусков."""
-    container = _Container(_health(available=False, model_available=None))
+async def _start_with_unavailable_model(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    health: ProviderHealth,
+) -> tuple[int, _Runner, list[logging.LogRecord]]:
+    """Запустить worker с недоступной моделью и собрать WARNING-записи."""
 
-    assert await run_worker(cast('AppContainer', container)) == EXIT_PROVIDER_UNAVAILABLE
+    @asynccontextmanager
+    async def _free(_pool: object) -> Any:
+        yield True
+
+    async def _tracing(**_: Any) -> SimpleNamespace:
+        return SimpleNamespace(enabled=False)
+
+    async def _warm(_container: Any) -> None:
+        return None
+
+    runner = _Runner()
+    container = _Container(health)
+    container.run_worker = runner
+    monkeypatch.setattr(worker_entrypoint, 'single_worker_lock', _free)
+    monkeypatch.setattr(worker_entrypoint, 'setup_tracing', _tracing)
+    monkeypatch.setattr(worker_entrypoint, 'shutdown_tracing', _tracing)
+    monkeypatch.setattr(worker_entrypoint, 'install_stop_handlers', lambda *_: None)
+    monkeypatch.setattr(worker_entrypoint, 'warm_runtime', _warm)
+
+    with caplog.at_level(logging.WARNING, logger=worker_entrypoint._log.name):
+        code = await run_worker(cast('AppContainer', container))
+    return code, runner, list(caplog.records)
+
+
+async def test_worker_starts_with_warning_when_model_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Отсутствие модели на сервере — WARNING и старт, ошибка локализуется в run."""
+    code, runner, records = await _start_with_unavailable_model(
+        monkeypatch,
+        caplog,
+        _health(available=True, model_available=False),
+    )
+
+    assert code == 0
+    assert runner.called is True
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].__dict__['error_type'] == 'model_unavailable'
+    assert warnings[0].__dict__['model'] == 'qwen3:8b'
+    assert warnings[0].__dict__['model_available'] is False
+
+
+async def test_worker_starts_with_warning_when_provider_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Недоступный провайдер на старте — WARNING и старт, а не остановка стека."""
+    code, runner, records = await _start_with_unavailable_model(
+        monkeypatch,
+        caplog,
+        _health(available=False, model_available=None),
+    )
+
+    assert code == 0
+    assert runner.called is True
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].__dict__['error_type'] == 'provider_unavailable'
+    assert warnings[0].__dict__['available'] is False
 
 
 async def test_worker_refuses_second_instance(monkeypatch: Any) -> None:
@@ -105,14 +174,6 @@ async def test_worker_exits_unavailable_when_lock_connection_fails(monkeypatch: 
 
 async def test_worker_allows_multiple_instances_when_flag_enabled(monkeypatch: Any) -> None:
     """Флаг multi-instance не берёт глобальный lock и закрывает пул на выходе."""
-
-    class _Runner:
-        def __init__(self) -> None:
-            self.called = False
-
-        async def run_forever(self, stop: Any) -> None:
-            del stop
-            self.called = True
 
     @asynccontextmanager
     async def _must_not_lock(_pool: object) -> Any:

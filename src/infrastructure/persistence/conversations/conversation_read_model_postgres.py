@@ -68,7 +68,7 @@ class PostgresConversationReadModel:
                         FROM app.messages
                        WHERE conversation_id = c.conversation_id
                   ) AS m ON TRUE
-                 WHERE c.user_id = %s AND c.deleted_at IS NULL
+                 WHERE c.user_id = %s AND c.deleted_at IS NULL AND c.conversation_kind = 'chat'
                  ORDER BY c.updated_at DESC, c.conversation_id DESC
                  LIMIT %s
                 """,
@@ -102,8 +102,10 @@ class PostgresConversationReadModel:
                        COALESCE(m.last_seq, 0) AS last_seq,
                        a.run_id AS active_run_id,
                        a.status AS active_status,
+                       a.last_seq AS active_last_seq,
                        l.run_id AS latest_run_id,
                        l.status AS latest_status,
+                       l.last_seq AS latest_last_seq,
                        COALESCE(p.ids, '{}') AS pending_ids,
                        COALESCE(q.cnt, 0) AS queue_count
                   FROM app.conversations AS c
@@ -113,7 +115,7 @@ class PostgresConversationReadModel:
                        WHERE conversation_id = c.conversation_id
                   ) AS m ON TRUE
                   LEFT JOIN LATERAL (
-                      SELECT r.run_id, r.status
+                      SELECT r.run_id, r.status, r.last_seq
                         FROM app.runs AS r
                        WHERE r.conversation_id = c.conversation_id
                          AND r.user_id = %s
@@ -122,7 +124,7 @@ class PostgresConversationReadModel:
                        LIMIT 1
                   ) AS a ON TRUE
                   LEFT JOIN LATERAL (
-                      SELECT r.run_id, r.status
+                      SELECT r.run_id, r.status, r.last_seq
                         FROM app.runs AS r
                        WHERE r.conversation_id = c.conversation_id
                          AND r.user_id = %s
@@ -142,6 +144,7 @@ class PostgresConversationReadModel:
                  WHERE c.conversation_id = %s
                    AND c.user_id = %s
                    AND c.deleted_at IS NULL
+                   AND c.conversation_kind = 'chat'
                 """,
                 (
                     actor_user_id,
@@ -155,8 +158,8 @@ class PostgresConversationReadModel:
             row = await cur.fetchone()
         if row is None:
             return None
-        active_run = _run_ref(row.get('active_run_id'), row.get('active_status'))
-        latest_run = _run_ref(row.get('latest_run_id'), row.get('latest_status'))
+        active_run = _run_ref(row.get('active_run_id'), row.get('active_status'), row.get('active_last_seq'))
+        latest_run = _run_ref(row.get('latest_run_id'), row.get('latest_status'), row.get('latest_last_seq'))
         return ConversationState(
             conversation_id=conversation_id,
             message_seq=int(row.get('last_seq') or 0),
@@ -223,9 +226,12 @@ class PostgresConversationReadModel:
         """Прочитать разговор владельца; tombstone и чужой — `None`."""
         cur = await conn.execute(
             """
-            SELECT conversation_id, user_id, thread_id, agent_id, title, created_at, updated_at
+            SELECT conversation_id, user_id, thread_id, agent_id, title, conversation_kind, created_at, updated_at
               FROM app.conversations
-             WHERE conversation_id = %s AND user_id = %s AND deleted_at IS NULL
+             WHERE conversation_id = %s
+               AND user_id = %s
+               AND deleted_at IS NULL
+               AND conversation_kind = 'chat'
             """,
             (conversation_id, actor_user_id),
         )
@@ -323,8 +329,12 @@ class PostgresConversationReadModel:
         return int(row['cnt']) if row is not None else 0
 
 
-def _run_ref(run_id: object, status: object) -> RunRef | None:
-    """Собрать ссылку на запуск из пары колонок LATERAL."""
+def _run_ref(run_id: object, status: object, last_seq: object = -1) -> RunRef | None:
+    """Собрать ссылку на запуск из колонок LATERAL."""
     if run_id is None or status is None:
         return None
-    return RunRef(run_id=str(run_id), status=RunStatus(str(status)))
+    return RunRef(
+        run_id=str(run_id),
+        status=RunStatus(str(status)),
+        last_seq=last_seq if isinstance(last_seq, int) else -1,
+    )

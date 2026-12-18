@@ -65,7 +65,7 @@ def test_accept_after_account_deletion_is_rejected(
                 created_at=_NOW,
                 updated_at=_NOW,
             )
-            await runs.accept_with_input(run=first, prompt='Разбери резюме')
+            await runs.accept_with_input(run=first, prompt='Разбери задачу')
             cleanup_registry.register(lambda: _cleanup_user(cleanup_registry.dsn, user_id))
 
             await account.delete_user_data(user_id=user_id)
@@ -144,7 +144,7 @@ def test_concurrent_accept_and_account_deletion_are_serialized(
             async def _accept() -> str:
                 await barrier.wait()
                 try:
-                    await runs.accept_with_input(run=run, prompt='Разбери резюме')
+                    await runs.accept_with_input(run=run, prompt='Разбери задачу')
                 except AccountDeletedError:
                     return 'rejected'
                 return 'accepted'
@@ -233,7 +233,7 @@ def test_deletion_and_accept_wait_for_the_same_user_lock(
                                 created_at=_NOW,
                                 updated_at=_NOW,
                             ),
-                            prompt='Разбери резюме',
+                            prompt='Разбери задачу',
                         )
                     )
                     accept_wait: set[asyncio.Task[Any]] = {accept_task}

@@ -82,6 +82,7 @@ class MemoryJobService:
 
         Пока пользователь приостановил запись, работа не создаётся: снятие паузы
         доставит run через reconciliation, а не через уже завершённый финал.
+        Возвращает `True`, если репозиторий создал новую запись job.
         """
         policy = self.memory.policy
         if not policy.write_enabled or not (policy.semantic_candidates_enabled or policy.episodic_enabled):
@@ -111,6 +112,7 @@ class MemoryJobService:
         Job ставится после фиксации терминального статуса отдельной операцией;
         падение между ними оставляет run без извлечения. Reconciliation
         идемпотентен: enqueue не создаёт дубликат для существующего сегмента.
+        Создаёт недостающие jobs и возвращает их число.
         """
         rows = await self.jobs.list_completed_without_job(
             created_after=self._now() - lookback,
@@ -123,7 +125,11 @@ class MemoryJobService:
         return created
 
     async def process_pending(self, *, limit: int = 10) -> int:
-        """Обработать pending jobs; вернуть число завершённых/отброшенных."""
+        """Обработать pending jobs; вернуть число завершённых/отброшенных.
+
+        Меняет статусы jobs и предлагает/записывает память через `MemoryService`;
+        сбой отдельного job помечается `failed` и не прерывает обработку остальных.
+        """
         processed = 0
         for job in await self.jobs.list_pending(now=self._now(), limit=limit):
             try:
@@ -208,6 +214,8 @@ class MemoryJobService:
 
         Epoch и `write_paused` проверяются **после** claim: stale-epoch должен
         стать терминальным `discarded`, а пауза — `deferred` с токенами claim'а.
+        Возвращает `True`, если job завершён, отброшен или помечен `failed`;
+        `False` — при потере владения или отложенной обработке.
         """
         effective_now = now or self._now()
         claim_key = job.updated_at

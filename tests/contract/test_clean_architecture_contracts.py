@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,24 +22,29 @@ from src.application.shared.ports import (
 from src.domain.ports import UserRepositoryPort
 from src.infrastructure.agent_runtime import RegistryRunExecutor
 from tests.support.container import build_test_container
+from tests.support.coverage_ast import missing_integration_adapters, read_sources
 
 if TYPE_CHECKING:
     from src.bootstrap import AppContainer
 
-_FORBIDDEN_DOMAIN_IMPORTS: frozenset[str] = frozenset(
-    {
-        'langchain',
-        'langchain_core',
-        'langgraph',
-        'deepagents',
-        'reflex',
-        'sqlalchemy',
-        'asyncpg',
-        'psycopg',
-        'httpx',
-        'phoenix',
-    }
-)
+#: Внешние зависимости слоёв domain/application: только stdlib и свои пакеты.
+#: Allowlist, а не blacklist: новый фреймворк в ядре падает сразу.
+_LAYER_IMPORT_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    'domain': ('src.domain',),
+    'application': ('src.application', 'src.domain'),
+}
+
+
+def _disallowed_layer_imports(source: str, layer: str) -> list[str]:
+    """Импорты вне stdlib и разрешённых пакетов слоя, включая `TYPE_CHECKING`."""
+    allowed = _LAYER_IMPORT_ALLOWLIST[layer]
+    stdlib = sys.stdlib_module_names
+    return [
+        module
+        for module in _imported_modules(source)
+        if not _module_allowed(module, allowed) and module.split('.')[0] not in stdlib
+    ]
+
 
 #: Операции контейнера, которые UI вызывает как прикладной фасад.
 _UI_CONTAINER_LIFECYCLE: frozenset[str] = frozenset({'ensure_runtime_ready'})
@@ -148,8 +154,13 @@ _CONTAINER_GETTER = 'get_app_container'
 _CONTAINER_FACTORY = 'create_app_container'
 _CONTAINER_TYPE = 'AppContainer'
 
-#: Единственный integration-модуль, которому нужен тестовый двойник: parity-контур.
-_PARITY_PORT_TEST = 'tests/integration/test_port_parity.py'
+#: Integration-модули parity-контура: им разрешён тестовый двойник для сравнения.
+_PARITY_PORT_TESTS: frozenset[str] = frozenset(
+    {
+        'tests/integration/test_port_parity.py',
+        'tests/integration/test_postgres_ports_parity.py',
+    }
+)
 
 #: Модули composition root, из которых импорт порождает контейнер.
 _CONTAINER_SOURCE_MODULES: frozenset[str] = frozenset({'src.bootstrap', 'src.bootstrap.container'})
@@ -801,12 +812,71 @@ def test_concrete_adapters_satisfy_domain_and_application_protocols() -> None:
     _static_adapter_conformance(container)
 
 
-def test_domain_layer_has_zero_framework_imports() -> None:
-    """Пакет `src/domain/` не импортирует внешние фреймворки или адаптеры."""
+def test_domain_layer_imports_only_stdlib_and_domain() -> None:
+    """Пакет `src/domain/` импортирует только stdlib и собственный слой."""
+    offenders: list[str] = []
     for py_file in Path('src/domain').rglob('*.py'):
-        for module in _imported_modules(py_file.read_text(encoding='utf-8')):
-            top_pkg = module.split('.')[0]
-            assert top_pkg not in _FORBIDDEN_DOMAIN_IMPORTS, f'Запрещённый импорт {module!r} в {py_file}'
+        for module in _disallowed_layer_imports(py_file.read_text(encoding='utf-8'), 'domain'):
+            offenders.append(f'{py_file}: {module}')
+
+    assert not offenders, f'Запрещённые импорты в domain: {sorted(offenders)}'
+
+
+def test_application_layer_imports_only_stdlib_domain_and_application() -> None:
+    """Пакет `src/application/` не тянет внешние фреймворки и адаптеры."""
+    offenders: list[str] = []
+    for py_file in Path('src/application').rglob('*.py'):
+        for module in _disallowed_layer_imports(py_file.read_text(encoding='utf-8'), 'application'):
+            offenders.append(f'{py_file}: {module}')
+
+    assert not offenders, f'Запрещённые импорты в application: {sorted(offenders)}'
+
+
+def test_layer_allowlist_rejects_pydantic_and_foreign_imports() -> None:
+    """Allowlist ловит внешний пакет в ядре, включая TYPE_CHECKING и динамический импорт."""
+    domain_source = """
+from __future__ import annotations
+import re
+from pydantic import BaseModel
+from src.application.errors import InvalidCommandError
+"""
+    application_source = """
+from __future__ import annotations
+from typing import TYPE_CHECKING
+import pydantic
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
+    from src.infrastructure.logging import get_logger
+
+def load():
+    import importlib
+    return importlib.import_module('httpx')
+"""
+
+    assert sorted(_disallowed_layer_imports(domain_source, 'domain')) == [
+        'pydantic',
+        'src.application.errors',
+    ]
+    assert sorted(_disallowed_layer_imports(application_source, 'application')) == [
+        'httpx',
+        'langchain_core.language_models',
+        'pydantic',
+        'src.infrastructure.logging',
+    ]
+
+
+def test_layer_allowlist_keeps_stdlib_and_declared_layers() -> None:
+    """Stdlib и разрешённые внутренние пакеты не считаются нарушением."""
+    source = """
+from __future__ import annotations
+import asyncio
+from src.domain.memory import DEFAULT_SLOT_REGISTRY
+from src.application.errors import InvalidCommandError
+"""
+
+    assert _disallowed_layer_imports(source, 'application') == []
+    assert _disallowed_layer_imports(source, 'domain') == ['src.application.errors']
 
 
 def _application_module_name(py_file: Path) -> str:
@@ -1256,19 +1326,14 @@ def test_every_postgres_adapter_has_integration_coverage() -> None:
     Правило WP2.3: одна реализация хранилища — порт, PG-адаптер, запись в
     каталоге и интеграционный тест. Каталог и миграции проверяет
     `test_db_catalog.py`; здесь фиксируется последний шаг — адаптер без
-    упоминания в `tests/integration` не считается принятым.
+    вызова конструктора в AST `tests/integration` не считается принятым.
     """
-    adapters: set[str] = set()
-    for py_file in Path('src/infrastructure/persistence').rglob('*.py'):
-        if '__pycache__' in str(py_file):
-            continue
-        adapters.update(re.findall(r'^class (Postgres\w+)', py_file.read_text(encoding='utf-8'), re.MULTILINE))
-    integration = '\n'.join(
-        py_file.read_text(encoding='utf-8')
-        for py_file in Path('tests/integration').glob('*.py')
-        if '__pycache__' not in str(py_file)
+    adapter_files = Path('src/infrastructure/persistence').rglob('*.py')
+    integration_files = Path('tests/integration').glob('*.py')
+    missing = missing_integration_adapters(
+        read_sources(adapter_files),
+        read_sources(integration_files),
     )
-    missing = sorted(adapter for adapter in adapters if adapter not in integration)
 
     assert not missing, f'PG-адаптеры без интеграционного покрытия: {missing}'
 
@@ -1303,14 +1368,14 @@ def test_test_support_is_not_imported_by_production_or_integration() -> None:
 
     Единственное исключение — parity-контур портов: он по определению сравнивает
     InMemory-двойник с PostgreSQL-адаптером, и без двойника проверка теряет
-    предмет. Исключение узкое (один модуль), поэтому остальные integration-тесты
-    по-прежнему доказывают только production-путь.
+    предмет. Исключение узкое (только parity-модули), поэтому остальные
+    integration-тесты по-прежнему доказывают только production-путь.
     """
     offenders: set[str] = set()
     for root in ('src', 'tests/integration', 'scripts', 'devtools'):
         for py_file in Path(root).rglob('*.py'):
             path = py_file.as_posix()
-            if '__pycache__' in path or path == _PARITY_PORT_TEST:
+            if '__pycache__' in path or path in _PARITY_PORT_TESTS:
                 continue
             tree = ast.parse(py_file.read_text(encoding='utf-8'))
             for node in ast.walk(tree):

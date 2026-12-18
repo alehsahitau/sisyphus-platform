@@ -130,7 +130,7 @@ async def _seed(
         )
         await cur.execute(
             'INSERT INTO app.operations (operation_id, run_id, tool_name, payload_hash, status) '
-            "VALUES (%s, %s, 'propose_cv_patch', %s, 'committed')",
+            "VALUES (%s, %s, 'propose_memory', %s, 'committed')",
             (f'{run_id}-op', run_id, f'hash-{run_id}'),
         )
         await cur.execute(

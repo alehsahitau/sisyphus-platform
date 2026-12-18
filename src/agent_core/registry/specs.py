@@ -1,6 +1,6 @@
 """Канонические продуктовые спецификации агентов платформы (`AgentSpec`).
 
-Фиксирует два ключевых режима работы базового workspace:
+Фиксирует ключевые режимы работы базового workspace:
 
     1. `assistant` (основной агент): универсальный помощник поверх durable-среды —
        ведёт план через `TodoListMiddleware` (`write_todos` -> панель задач в UI),
@@ -9,6 +9,8 @@
     2. `support_assistant` (read-only): справка по продукту и диагностика
        собственного запуска без доступа к памяти, записи и пользовательским
        данным.
+    3. `research_assistant` (системный, read-only): фоновое исследование по
+       вопросу пользователя, запускается только серверным сценарием.
 """
 
 from __future__ import annotations
@@ -29,6 +31,9 @@ ASSISTANT_ID = 'assistant'
 
 #: Идентификатор read-only агента поддержки (справка + диагностика запуска).
 SUPPORT_ASSISTANT_ID = 'support_assistant'
+
+#: Идентификатор системного агента фонового исследования.
+RESEARCH_ASSISTANT_ID = 'research_assistant'
 
 ASSISTANT_SPEC = AgentSpec(
     name=ASSISTANT_ID,
@@ -75,6 +80,32 @@ SUPPORT_ASSISTANT_SPEC = AgentSpec(
         'ui_starter_message': 'Помоги разобраться: опиши, что произошло, и я проверю справку и последний запуск.',
     },
 )
+
+
+#: Системный read-only агент фонового исследования: не входит в продуктовый
+#: выбор и запускается только серверным сценарием исследовательской задачи.
+RESEARCH_ASSISTANT_SPEC = AgentSpec(
+    name=RESEARCH_ASSISTANT_ID,
+    description='Фоновое исследование: read-only сбор оснований из памяти и публичного веба.',
+    system_prompt=load_system_prompt('research_assistant'),
+    capabilities=AgentCapabilities(
+        todo_list=False,
+        think=False,
+        model_call_limit=20,
+        tool_call_limit=15,
+        filesystem_mode='read_only',
+        allow_shell_execute=False,
+        general_purpose_subagent=False,
+        allow_user_mcp=False,
+        interrupt_on={},
+        required_tools=(),
+    ),
+    allowed_roles=('system',),
+    tags=('platform', 'research', 'system'),
+    metadata={'system_only': True},
+)
+
+RESEARCH_SYSTEM_SPECS: tuple[AgentSpec, ...] = (RESEARCH_ASSISTANT_SPEC,)
 
 
 def _known_subagent_prompt_keys(specs: tuple[AgentSpec, ...]) -> set[str]:
@@ -131,6 +162,9 @@ def register_default_specs(
     for idx, spec in enumerate(DEFAULT_PRODUCT_SPECS):
         if spec.name not in registry.names():
             registry.register(_inject_side_effect_tools(spec, injected), is_default=(idx == 0))
+    for spec in RESEARCH_SYSTEM_SPECS:
+        if spec.name not in registry.names():
+            registry.register(_inject_side_effect_tools(spec, injected))
     return registry
 
 
@@ -138,6 +172,9 @@ __all__ = [
     'ASSISTANT_ID',
     'ASSISTANT_SPEC',
     'DEFAULT_PRODUCT_SPECS',
+    'RESEARCH_ASSISTANT_ID',
+    'RESEARCH_ASSISTANT_SPEC',
+    'RESEARCH_SYSTEM_SPECS',
     'SUPPORT_ASSISTANT_ID',
     'SUPPORT_ASSISTANT_SPEC',
     'register_default_specs',

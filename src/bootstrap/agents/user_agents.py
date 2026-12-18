@@ -3,7 +3,8 @@
 Почему не в `AgentRegistry`: реестр кэширует граф по имени спека и общий для
 процесса, а набор инструментов здесь зависит от пользователя и версии его
 каталога. Кэш ключуется `(agent_id, user_id, provider, model, revision, hash)`
-и ограничен LRU, чтобы память не росла с числом пользователей.
+плюс поколение привязки зависимостей реестра — граф захватывает middleware
+навсегда — и ограничен LRU, чтобы память не росла с числом пользователей.
 
 Отдельный граф на пользователя выбран вместо динамического middleware:
 плата — пересборка при изменении каталога; выигрыш — штатный `ToolNode`,
@@ -24,8 +25,10 @@ from typing import TYPE_CHECKING, Any
 
 from src.agent_core.agents.factory import build_agent
 from src.agent_core.mcp.policy import tool_alias
+from src.agent_core.mcp.settings import MCPConfig
 from src.agent_core.models.errors import ProviderConfigError
 from src.application.errors import InvalidCommandError
+from src.bootstrap.tools.mcp_tool_search import with_mcp_tool_search
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools, user_server_alias
 from src.infrastructure.logging import get_logger
 
@@ -49,6 +52,11 @@ _log = get_logger(__name__)
 
 #: Сколько пользовательских графов держать в памяти процесса.
 _MAX_CACHED_AGENTS = 16
+
+#: Ключ кэша: спека, владелец, провайдер, модель, ревизия каталога, хэш ключа
+#: и поколение DI-привязки. Граф навсегда захватывает middleware, поэтому после
+#: перепривязки deps старый handle не должен выдаваться из кэша.
+type _CacheKey = tuple[str, str, str, str, str, str, int]
 
 
 @dataclass(slots=True)
@@ -95,8 +103,8 @@ class UserAgentProvider:
         self._user_llm = user_llm
         self._builtin_providers = frozenset(builtin_providers)
         self._max_entries = max(1, max_entries)
-        self._entries: OrderedDict[tuple[str, str, str, str, str, str], _Entry] = OrderedDict()
-        self._locks: dict[tuple[str, str, str, str, str, str], asyncio.Lock] = {}
+        self._entries: OrderedDict[_CacheKey, _Entry] = OrderedDict()
+        self._locks: dict[_CacheKey, asyncio.Lock] = {}
 
     async def resolve(
         self,
@@ -129,7 +137,8 @@ class UserAgentProvider:
         if not exposed and not selected:
             return await self._registry.get_handle(agent_id)
         key_hash = hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:16] if api_key else ''
-        key = (agent_id, user_id, provider, model, revision, key_hash)
+        generation = self._registry.binding_generation
+        key = (agent_id, user_id, provider, model, revision, key_hash, generation)
         cached = self._entries.get(key)
         if cached is not None:
             await self._revalidate(
@@ -168,11 +177,14 @@ class UserAgentProvider:
                 provider=provider,
                 stage='publish',
             )
-            self._entries[key] = _Entry(handle=handle, revision=revision)
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                evicted, _ = self._entries.popitem(last=False)
-                self._locks.pop(evicted, None)
+            # Граф захватывает middleware навсегда: если deps перепривязали во
+            # время сборки, handle отдаётся вызывающему, но не публикуется в кэш.
+            if self._registry.binding_generation == generation:
+                self._entries[key] = _Entry(handle=handle, revision=revision)
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_entries:
+                    evicted, _ = self._entries.popitem(last=False)
+                    self._locks.pop(evicted, None)
             _log.info(
                 'собран пользовательский агент',
                 extra={
@@ -204,7 +216,7 @@ class UserAgentProvider:
     async def _revalidate(
         self,
         *,
-        key: tuple[str, str, str, str, str, str],
+        key: _CacheKey,
         agent_id: str,
         user_id: str,
         provider: str,
@@ -293,15 +305,23 @@ class UserAgentProvider:
             if bool(getattr(item.tool, 'requires_approval', True)):
                 name = tool_alias(user_server_alias(item.server_name), str(item.tool.name))
                 interrupt_on[name] = True
+        final_tools = (*base.tools, *tools)
         updates: dict[str, Any] = {
-            'tools': (*base.tools, *tools),
+            'tools': final_tools,
             'capabilities': base.capabilities.model_copy(update={'interrupt_on': interrupt_on}),
         }
         if provider:
             updates['provider'] = provider
         if model:
             updates['model_params'] = {**base.model_params, 'model': model}
-        spec = base.model_copy(update=updates)
+        mcp_config = MCPConfig.load()
+        spec = with_mcp_tool_search(
+            base.model_copy(update=updates),
+            final_tools,
+            tool_search_enabled=mcp_config.tool_search_enabled,
+            tool_search_native_enabled=mcp_config.tool_search_native_enabled,
+            fallback_providers=base.capabilities.fallback_providers,
+        )
         chat_model = await self._chat_model(
             user_id=user_id,
             provider=provider,
@@ -313,6 +333,7 @@ class UserAgentProvider:
             model=chat_model,
             checkpointer=self._registry.default_checkpointer,
             store=self._registry.default_store,
+            deps=self._registry.middleware_deps,
         )
 
     async def _chat_model(

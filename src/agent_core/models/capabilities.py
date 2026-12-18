@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -32,6 +33,7 @@ from src.agent_core.models.settings import (
     api_key_env_var,
     default_base_url,
 )
+from src.infrastructure.http import create_async_http_factory
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -46,6 +48,9 @@ type CapabilitySource = Literal['manual', 'live_api', 'langchain_profile', 'unkn
 
 #: Ожидаемая длина пары `(min, max)` в `budget`.
 _BUDGET_LEN = 2
+
+#: Предел записей capability-кэша: сервис живёт весь процесс.
+_DEFAULT_CACHE_MAX_ENTRIES = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,6 +320,7 @@ class ReasoningCapabilityService:
         *,
         timeout_sec: float = 5.0,
         ttl_sec: float = 300.0,
+        cache_max_entries: int = _DEFAULT_CACHE_MAX_ENTRIES,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """Собрать сервис.
@@ -323,13 +329,15 @@ class ReasoningCapabilityService:
             config: Конфигурация LLM; при `None` загружается `LLMConfig.load()`.
             timeout_sec: Таймаут одного запроса.
             ttl_sec: Время жизни записи кэша.
+            cache_max_entries: Предел числа записей кэша.
             transport: httpx-транспорт для тестов.
         """
         self._config = config or LLMConfig.load()
         self._timeout = timeout_sec
         self._ttl = ttl_sec
         self._transport = transport
-        self._cache: dict[tuple[str, str], tuple[float, ReasoningCapability]] = {}
+        self._cache_max_entries = max(1, cache_max_entries)
+        self._cache: OrderedDict[tuple[str, str], tuple[float, ReasoningCapability]] = OrderedDict()
 
     def clear_cache(self) -> None:
         """Сбросить кэш (тесты и перезагрузка конфига)."""
@@ -361,11 +369,24 @@ class ReasoningCapabilityService:
         if not refresh and key in self._cache:
             expires_at, cached = self._cache[key]
             if expires_at > now:
+                self._cache.move_to_end(key)
                 return cached
+            del self._cache[key]
 
         capability = await self._resolve_uncached(norm_provider, norm_model, model_instance=model_instance)
-        self._cache[key] = (now + self._ttl, capability)
+        completed = time.monotonic()
+        self._evict_expired(completed)
+        self._cache[key] = (completed + self._ttl, capability)
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._cache_max_entries:
+            self._cache.popitem(last=False)
         return capability
+
+    def _evict_expired(self, now: float) -> None:
+        """Убрать записи кэша с истёкшим TTL, чтобы они не вытесняли свежие."""
+        expired = [key for key, (expires_at, _) in self._cache.items() if expires_at <= now]
+        for key in expired:
+            del self._cache[key]
 
     async def _resolve_uncached(
         self,
@@ -445,13 +466,7 @@ class ReasoningCapabilityService:
     ) -> ReasoningCapability | None:
         """Выполнить запрос и разобрать ответ; ошибки не поднимаются наружу."""
         try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout,
-                headers=headers,
-                trust_env=False,
-                follow_redirects=False,
-                transport=self._transport,
-            ) as client:
+            async with self._client(headers) as client:
                 response = await client.request(method, url, json=json)
                 response.raise_for_status()
                 payload = response.json()
@@ -464,6 +479,23 @@ class ReasoningCapabilityService:
         if not isinstance(payload, dict):
             return None
         return parser(payload)
+
+    def _client(self, headers: dict[str, str]) -> httpx.AsyncClient:
+        """Клиент capability-запроса: общая фабрика HTTP-политики вне тестов."""
+        if self._transport is not None:
+            # Внедрённый MockTransport подменяет сеть; фабричный RetryTransport его не принимает.
+            return httpx.AsyncClient(
+                timeout=self._timeout,
+                headers=headers,
+                trust_env=False,
+                follow_redirects=False,
+                transport=self._transport,
+            )
+        return create_async_http_factory(
+            base_url='',
+            timeout=self._timeout,
+            headers=headers,
+        )
 
     @staticmethod
     def _headers(profile: Any) -> dict[str, str]:

@@ -2,8 +2,9 @@
 
 Скиллы — данные поставки: контракт фиксирует, что каждый `SKILL.md` в
 `src/agent_core/skills/library/` парсится по формату Agent Skills, что
-источники спек указывают на существующие каталоги без сирот, и что скилл
-не обещает инструмент, которого нет в bundle агента, который его загружает.
+источники спек указывают на существующие каталоги без сирот, что
+`metadata.include_tools` — space-separated строка из bundle агента, и что
+скилл не обещает инструмент, которого нет у загрузившего его агента.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import yaml
 
 from src.agent_core.registry.specs import DEFAULT_PRODUCT_SPECS
 from src.agent_core.skills import AGENT_SKILL_SOURCES, LIBRARY_ROOT, library_dirs
+from src.bootstrap.tools.skill_tool_disclosure import SKILL_DISCLOSED_TOOLS
 from src.bootstrap.tools.tool_bundles import BUNDLES
 
 _NAME_PATTERN = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
@@ -54,7 +56,27 @@ def _parse_skill(source_dir: str, skill_name: str, content: str) -> dict[str, An
     body = content[match.end() :]
     assert body.strip(), f'{source_dir}/{skill_name}: тело пустое'
     assert '\r' not in body, f'{source_dir}/{skill_name}: CRLF в теле'
+    _validate_include_tools(source_dir, skill_name, meta, body)
     return meta
+
+
+def _validate_include_tools(source_dir: str, skill_name: str, meta: dict[str, Any], body: str) -> None:
+    """`metadata.include_tools` — space-separated строка имён, упомянутых в теле."""
+    metadata = meta.get('metadata')
+    if metadata is None:
+        return
+    assert isinstance(metadata, dict), f'{source_dir}/{skill_name}: metadata не отображение'
+    include = metadata.get('include_tools')
+    if include is None:
+        return
+    assert isinstance(include, str), f'{source_dir}/{skill_name}: include_tools должен быть строкой, не списком'
+    tokens = include.split()
+    assert tokens, f'{source_dir}/{skill_name}: include_tools пуст'
+    assert ',' not in include, f'{source_dir}/{skill_name}: include_tools разделяется пробелами, не запятыми'
+    assert len(tokens) == len(set(tokens)), f'{source_dir}/{skill_name}: include_tools содержит дубли'
+    for token in tokens:
+        mentioned = re.search(rf'(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])', body)
+        assert mentioned is not None, f'{source_dir}/{skill_name}: include_tools {token!r} не упомянут в теле'
 
 
 def test_every_skill_md_follows_agent_skills_format() -> None:
@@ -98,6 +120,38 @@ def test_skill_mentions_only_tools_available_to_loading_agents() -> None:
             mentioned = {token for token in _BACKTICK_TOKEN.findall(content) if token in set().union(*BUNDLES.values())}
             missing = mentioned - allowed
             assert not missing, f'{source_dir}/{skill_name}: недоступны агенту {agent}: {sorted(missing)}'
+
+
+def test_skill_include_tools_are_bundle_tools_for_loading_agents() -> None:
+    """`metadata.include_tools` перечисляет инструменты из bundle каждого агента-потребителя."""
+    for source_dir, skill_name, content in _skill_files():
+        meta = _parse_skill(source_dir, skill_name, content)
+        metadata = meta.get('metadata') or {}
+        include = metadata.get('include_tools')
+        if not include:
+            continue
+        tokens = set(str(include).split())
+        for agent, sources in AGENT_SKILL_SOURCES.items():
+            if not any(source == f'/skills/{source_dir}/' for source in sources):
+                continue
+            missing = tokens - set(BUNDLES[agent])
+            assert not missing, f'{source_dir}/{skill_name}: вне bundle агента {agent}: {sorted(missing)}'
+
+
+def test_skill_include_tools_match_composition_root_mapping() -> None:
+    """Скилл раскрывает ровно те action-инструменты, которые ждёт composition root."""
+    declared: dict[str, set[str]] = {agent: set() for agent in SKILL_DISCLOSED_TOOLS}
+    for source_dir, skill_name, content in _skill_files():
+        meta = _parse_skill(source_dir, skill_name, content)
+        include = str((meta.get('metadata') or {}).get('include_tools') or '')
+        if not include:
+            continue
+        for agent, sources in AGENT_SKILL_SOURCES.items():
+            if any(source == f'/skills/{source_dir}/' for source in sources):
+                declared.setdefault(agent, set()).update(include.split())
+
+    expected = {agent: set(names) for agent, names in SKILL_DISCLOSED_TOOLS.items()}
+    assert declared == expected
 
 
 def test_skill_sources_are_absolute_posix_paths() -> None:

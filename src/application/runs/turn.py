@@ -16,6 +16,7 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
+from src.application.conversations.dto import CONVERSATION_KIND_CHAT, CONVERSATION_KIND_RESEARCH
 from src.application.errors import (
     ApplicationError,
     ForbiddenError,
@@ -39,6 +40,10 @@ if TYPE_CHECKING:
 # Прикладной слой не импортирует `src.infrastructure`, поэтому здесь стандартный
 # `logging`; namespace `src.*` подключается к тому же обработчику и фильтру масок.
 _log = logging.getLogger(__name__)
+
+#: Верхняя граница текста хода: защищает память и БД от гигантского тела.
+#: Это форма, а не семантика; HTTP-граница проверяет ту же границу до сценария.
+MAX_TURN_PROMPT_CHARS = 32_000
 
 
 async def _require_conversation_owner(
@@ -161,6 +166,11 @@ class TurnPreparer:
                 'thread_id должен совпадать с conversation_id.',
                 details={'conversation_id': command.conversation_id},
             )
+        if len(command.prompt) > MAX_TURN_PROMPT_CHARS:
+            raise InvalidCommandError(
+                f'Текст хода длиннее {MAX_TURN_PROMPT_CHARS} символов: сократите его.',
+                details={'reason': 'text_too_long', 'limit': MAX_TURN_PROMPT_CHARS},
+            )
 
     def _resolve_selection(self, command: SubmitTurnCommand) -> SelectionResult:
         """Разрешить агента через серверный резолвер, переводя ошибки в типизированные."""
@@ -269,6 +279,9 @@ class AcceptTurnUseCase:
         selection = self._preparer.prepare(command)
         fingerprint = _fingerprint_for_idempotent(command, agent_id=selection.agent_id)
         required = await self._required_credentials(user_id=command.user_id, provider=selection.provider)
+        conversation_kind = (
+            CONVERSATION_KIND_RESEARCH if command.execution_class == 'research' else CONVERSATION_KIND_CHAT
+        )
         record = self._runs.prepare_accept(
             conversation_id=command.conversation_id,
             thread_id=command.thread_id,
@@ -310,6 +323,7 @@ class AcceptTurnUseCase:
                             run_id=stored.run_id,
                             content=command.prompt,
                             conversations=tx.conversations,
+                            conversation_kind=conversation_kind,
                         )
         except IdempotencyConflictError as exc:
             _log.warning(
@@ -362,4 +376,4 @@ class AcceptTurnUseCase:
         return stored
 
 
-__all__ = ['AcceptTurnUseCase', 'TurnPreparer', 'command_fingerprint']
+__all__ = ['MAX_TURN_PROMPT_CHARS', 'AcceptTurnUseCase', 'TurnPreparer', 'command_fingerprint']

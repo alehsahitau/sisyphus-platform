@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from src.agent_core.agent_tracing import flush_tracing, run_span_context
+from src.agent_core.agent_tracing import current_trace_id, flush_tracing, run_span_context
 from src.application.approvals.resolve_approval import ResolveApprovalUseCase
 from src.application.approvals.resume_run import ResumeRunUseCase
 from src.application.runs.coordinator import RunCoordinator
+from src.application.runs.credentials import RequiredCredentialsResolver
 from src.application.runs.lifecycle import (
     CancelRunUseCase,
     ExpireStaleProposalsUseCase,
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
     from src.application.conversations.ports import ConversationRepositoryPort
     from src.application.identity.ports import AccountDataPort
     from src.application.identity.selection import ResolveAgentSelectionUseCase
+    from src.application.llm.service import UserLLMProviderService
+    from src.application.mcp.service import UserMCPService
     from src.application.memory.service import MemoryService
     from src.application.runs.ports import (
         RunEventStorePort,
@@ -49,6 +52,7 @@ if TYPE_CHECKING:
         RunRepositoryPort,
         TurnAcceptUnitOfWorkPort,
     )
+    from src.application.runs.terminal_hooks import RunTerminalHookPort
     from src.infrastructure.config import RunExecutionConfig
 
 
@@ -70,13 +74,15 @@ class RunStackDeps:
     finalizer: RunFinalizerPort
     turn_accept_uow: TurnAcceptUnitOfWorkPort
     worker_mode: bool
+    llm_providers: UserLLMProviderService | None = None
+    mcp_servers: UserMCPService | None = None
     memory_context_provider: Any | None = None
     memory_job_service: Any | None = None
     user_handle_resolver: Any | None = None
     mcp_credentials: Any | None = None
     tombstones: AccountDataPort | None = None
     sweep_deleted: Any | None = None
-    goal_progress: Any | None = None
+    terminal_hooks: tuple[RunTerminalHookPort, ...] = ()
     reconcile_goals: Any | None = None
 
 
@@ -126,6 +132,9 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         unit_of_work=deps.turn_accept_uow,
         history=deps.history,
         conversations=deps.conversations,
+        # Без резолвера `required_credentials` остаётся пустым (fail-open приёма):
+        # имена ключей — подсказка клиенту, а не условие запуска.
+        credentials=RequiredCredentialsResolver(llm=deps.llm_providers, mcp=deps.mcp_servers),
     )
     resolve = ResolveApprovalUseCase(
         uow=deps.decision_uow,
@@ -166,11 +175,12 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
             memory_jobs=deps.memory_job_service,
             mcp_credentials=deps.mcp_credentials,
             tombstones=deps.tombstones,
-            goal_progress=deps.goal_progress,
+            terminal_hooks=deps.terminal_hooks,
             reconcile_goals=deps.reconcile_goals,
             flush_tracing=flush_tracing,
             run_messages=deps.run_messages,
             trace_context=run_span_context,
+            trace_id_provider=current_trace_id,
         )
         if deps.worker_mode
         else None

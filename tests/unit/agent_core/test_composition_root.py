@@ -54,6 +54,7 @@ async def test_composition_root_wires_dependencies_and_builds_deep_agent() -> No
         description='Аудитор рекомендаций.',
         system_prompt='Проверяй факты.',
         middleware_profile='reviewer',
+        model_params={'model': 'qwen3:8b'},
     )
     spec = AgentSpec(
         name='workspace_orchestrator',
@@ -85,7 +86,7 @@ async def test_composition_root_wires_dependencies_and_builds_deep_agent() -> No
     assert 'ToolErrorMiddleware' in handle.middleware
     assert 'ToolRetryMiddleware' in handle.middleware
 
-    answer = await handle.atext('Оцени резюме', session_id='comp-1', user_id='u-1')
+    answer = await handle.atext('Оцени задачу', session_id='comp-1', user_id='u-1')
     assert answer == 'ответ от композиции'
 
 
@@ -124,7 +125,7 @@ async def test_deepagents_name_replacement_for_subagent_and_hitl_overrides() -> 
         summarization_keep=10,
         interrupt_on={'write_file': True},
     )
-    stack = build_main_middlewares(caps, deps=deps)
+    stack = build_main_middlewares(caps, deps=deps, backend=StateBackend())
     names = middleware_names(stack)
 
     # Оба переопределения по .name присутствуют ровно по одному разу и будут подставлены

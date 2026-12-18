@@ -1,0 +1,46 @@
+{
+  "ok": true,
+  "api_version": "v1",
+  "protocol_version": 1,
+  "view_schema_version": 1,
+  "locales": [
+    "ru",
+    "en"
+  ],
+  "auth": {
+    "schemes": [
+      "bearer",
+      "cookie"
+    ],
+    "requires_principal": true
+  },
+  "limits": {
+    "turn_prompt_chars": 32000,
+    "queue_message_chars": 4000,
+    "queued_messages": 3,
+    "decision_comment_chars": 2000,
+    "write_field_chars": 256,
+    "json_body_bytes": 65536,
+    "conversation_page_default": 50,
+    "conversation_page_max": 200,
+    "event_page_default": 200,
+    "event_page_max": 1000,
+    "view_messages_max": 200,
+    "view_events_max": 5000,
+    "activity_rows": 8,
+    "card_text_chars": 4000,
+    "tool_args_preview_chars": 1200,
+    "tool_result_preview_chars": 2000
+  },
+  "features": {
+    "view_models": true,
+    "turn_queue": true,
+    "steer": true,
+    "cancel": true,
+    "hitl_decisions": true,
+    "idempotent_turns": true,
+    "tokens": true,
+    "locale_query": true,
+    "sse": false
+  }
+}

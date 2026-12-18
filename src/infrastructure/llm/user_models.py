@@ -13,12 +13,17 @@ import httpx
 from pydantic import SecretStr
 
 from src.agent_core.models.errors import ProviderConfigError
-from src.domain.llm_provider import LLMCompatibility, UserLLMProvider
+from src.application.errors import SourceUnavailableError
+from src.domain.llm_provider import LLMCompatibility, UserLLMProvider, validate_user_base_url
+from src.infrastructure.http.url_guard import UrlGuard
+from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
 
 __all__ = ['build_user_chat_model', 'probe_user_provider']
+
+_log = get_logger(__name__)
 
 #: Таймаут одного запроса модели.
 _REQUEST_TIMEOUT = 60.0
@@ -37,8 +42,11 @@ def build_user_chat_model(provider: UserLLMProvider, *, model: str, api_key: str
     """Собрать модель выбранного протокола.
 
     Raises:
-        ProviderConfigError: Нет ключа или протокол требует отсутствующий пакет.
+        ProviderConfigError: Нет ключа, протокол требует отсутствующий пакет
+            или base_url нарушает сетевую политику (включая DNS-резолв в
+            loopback/private/metadata).
     """
+    _validate_provider_endpoint(provider)
     selected = (model or provider.default_model).strip()
     if not selected:
         raise ProviderConfigError('Не выбрана модель пользовательского провайдера.')
@@ -50,6 +58,56 @@ def build_user_chat_model(provider: UserLLMProvider, *, model: str, api_key: str
     if provider.compatibility is LLMCompatibility.ANTHROPIC:
         return _build_anthropic(provider, selected, key)
     return _build_openai(provider, selected, key, responses=provider.compatibility is LLMCompatibility.OPENAI_RESPONSES)
+
+
+def _validate_provider_endpoint(provider: UserLLMProvider) -> None:
+    """Проверить base_url статически и по реальному DNS-резолву.
+
+    `allow_private` — явное согласие пользователя на локальную модель:
+    для него запрет приватных адресов снят, но синтаксис URL всё равно
+    проверяется. Синхронный резолв нужен, потому что `build_user_chat_model`
+    вызывается из sync-контракта сборки графа.
+
+    Raises:
+        ProviderConfigError: URL небезопасен, не резолвится или ведёт внутрь.
+    """
+    try:
+        validate_user_base_url(provider.base_url, allow_private=provider.allow_private)
+    except ValueError as exc:
+        raise ProviderConfigError(str(exc)) from exc
+    if provider.allow_private:
+        return
+    try:
+        UrlGuard().ensure_public_host_sync(provider.base_url)
+    except SourceUnavailableError as exc:
+        _log.warning(
+            'пользовательский провайдер отклонён сетевой политикой',
+            extra={'provider_id': provider.provider_id, 'reason': 'unsafe_url'},
+        )
+        raise ProviderConfigError('URL провайдера указывает на локальный или внутренний адрес.') from exc
+
+
+async def _probe_endpoint_allowed(provider: UserLLMProvider) -> bool:
+    """Проверить URL провайдера до сетевого probe (статика + DNS в потоке)."""
+    try:
+        validate_user_base_url(provider.base_url, allow_private=provider.allow_private)
+    except ValueError:
+        _log.warning(
+            'проверка пользовательского провайдера отклонена сетевой политикой',
+            extra={'provider_id': provider.provider_id, 'reason': 'unsafe_url'},
+        )
+        return False
+    if provider.allow_private:
+        return True
+    try:
+        await UrlGuard().ensure_public_host(provider.base_url)
+    except SourceUnavailableError:
+        _log.warning(
+            'проверка пользовательского провайдера отклонена сетевой политикой',
+            extra={'provider_id': provider.provider_id, 'reason': 'unsafe_url'},
+        )
+        return False
+    return True
 
 
 def _build_openai(provider: UserLLMProvider, model: str, api_key: str, *, responses: bool) -> BaseChatModel:
@@ -103,7 +161,7 @@ def _build_ollama(provider: UserLLMProvider, model: str) -> BaseChatModel:
     )
 
 
-async def probe_user_provider(  # noqa: PLR0911 - у каждого класса отказа свой исход
+async def probe_user_provider(  # noqa: C901, PLR0911 - у каждого класса отказа свой исход
     provider: UserLLMProvider,
     *,
     api_key: str,
@@ -111,14 +169,29 @@ async def probe_user_provider(  # noqa: PLR0911 - у каждого класса
     """Проверить ключ и доступность, не тратя токены на генерацию.
 
     Returns:
-        `(True, ...)` — провайдер ответил; `(False, ...)` — отказ;
-        `(None, ...)` — проверка невозможна без платного запроса.
+        `(True, 'answered')` — провайдер ответил; `(False, reason)` — отказ с
+        машинной причиной (`missing_key`, `invalid_key`, `request_failed`,
+        `connection_failed`); `(None, 'models_unavailable')` — проверка
+        невозможна без платного запроса. Текст для пользователя выбирает UI
+        по причине и локали аккаунта.
     """
+    try:
+        validate_user_base_url(provider.base_url, allow_private=provider.allow_private)
+    except ValueError:
+        _log.warning(
+            'проверка пользовательского провайдера отклонена сетевой политикой',
+            extra={'provider_id': provider.provider_id, 'reason': 'unsafe_url'},
+        )
+        return False, 'connection_failed'
     if provider.compatibility is LLMCompatibility.OLLAMA:
+        if not await _probe_endpoint_allowed(provider):
+            return False, 'connection_failed'
         return await _probe_ollama(provider)
     key = api_key.strip()
     if not key:
-        return False, 'Ключ не задан.'
+        return False, 'missing_key'
+    if not await _probe_endpoint_allowed(provider):
+        return False, 'connection_failed'
     headers = {'Authorization': f'Bearer {key}'}
     path = '/models'
     if provider.compatibility is LLMCompatibility.ANTHROPIC:
@@ -131,15 +204,15 @@ async def probe_user_provider(  # noqa: PLR0911 - у каждого класса
             trust_env=False,
         ) as client:
             response = await client.get(path)
-    except httpx.HTTPError as exc:
-        return False, f'Провайдер недоступен: {type(exc).__name__}.'
+    except httpx.HTTPError:
+        return False, 'connection_failed'
     if response.status_code in {401, 403}:
-        return False, 'Ключ отклонён провайдером.'
+        return False, 'invalid_key'
     if response.status_code == _HTTP_NOT_FOUND:
-        return None, 'Список моделей недоступен; ключ не проверен.'
+        return None, 'models_unavailable'
     if response.status_code >= _HTTP_ERROR:
-        return False, f'Провайдер вернул HTTP {response.status_code}.'
-    return True, 'Провайдер ответил.'
+        return False, 'request_failed'
+    return True, 'answered'
 
 
 async def _probe_ollama(provider: UserLLMProvider) -> tuple[bool | None, str]:
@@ -147,11 +220,11 @@ async def _probe_ollama(provider: UserLLMProvider) -> tuple[bool | None, str]:
     try:
         async with httpx.AsyncClient(base_url=provider.base_url, timeout=_PROBE_TIMEOUT, trust_env=False) as client:
             response = await client.get('/api/tags')
-    except httpx.HTTPError as exc:
-        return False, f'Локальный сервис недоступен: {type(exc).__name__}.'
+    except httpx.HTTPError:
+        return False, 'connection_failed'
     if response.status_code >= _HTTP_ERROR:
-        return False, f'Локальный сервис вернул HTTP {response.status_code}.'
-    return True, 'Локальный сервис ответил.'
+        return False, 'request_failed'
+    return True, 'answered'
 
 
 class UserLLMProbe:

@@ -40,7 +40,7 @@ def _request(*, count: int, with_tools: bool = True) -> ModelRequest[Any]:
     tools: list[Any] = [{'name': 'search_memory'}] if with_tools else []
     return ModelRequest(
         model=_model(),
-        messages=[HumanMessage(content='Разбери CV')],
+        messages=[HumanMessage(content='Разбери задачу')],
         tools=tools,
         state=cast('Any', {'run_model_call_count': count}),
     )

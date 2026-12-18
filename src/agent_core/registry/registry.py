@@ -114,6 +114,16 @@ class AgentRegistry:
         """Вернуть `store`, привязанный к реестру на уровне процесса."""
         return self._default_store
 
+    @property
+    def middleware_deps(self) -> Any:
+        """Вернуть объект зависимостей middleware, привязанный к реестру (`None` до привязки)."""
+        return self._middleware_deps
+
+    @property
+    def binding_generation(self) -> int:
+        """Вернуть поколение привязки: сдвигается при смене зависимостей или персистентности."""
+        return self._binding_generation
+
     def _bump_binding_generation(self, *, clear_cache: bool) -> None:
         """Сдвинуть поколение привязки и, при необходимости, сбросить кэш handle'ов.
 

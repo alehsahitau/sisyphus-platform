@@ -27,6 +27,12 @@ BUNDLES: dict[str, tuple[str, ...]] = {
         'search_product_docs',
         'get_run_diagnostics',
     ),
+    # Системный агент исследования: только чтение, без записи и HITL.
+    'research_assistant': (
+        'search_memory',
+        'fetch_public_document',
+        'search_public_web',
+    ),
 }
 
 

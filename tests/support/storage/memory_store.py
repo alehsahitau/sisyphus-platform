@@ -12,6 +12,7 @@ from src.application.memory.dto import MEMORY_JOB_MAX_ATTEMPTS, MemoryJob, Memor
 from src.domain.memory import ConfirmationState, MemoryKind, MemoryStatus, ScopeType
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from datetime import datetime
     from uuid import UUID
 
@@ -98,6 +99,47 @@ class InMemoryMemoryRepository:
         ]
         ordered = sorted(items, key=lambda item: item.created_at or item.observed_at, reverse=True)
         return ordered[:limit] if limit is not None else ordered
+
+    async def list_context_records(
+        self,
+        *,
+        user_id: str,
+        scope_type: ScopeType | None,
+        scope_id: str | None,
+        now: datetime,
+        limit: int,
+    ) -> list[MemoryRecord]:
+        """Ограниченная выборка confirmed active semantic(pinned)/procedural."""
+        include_scoped = scope_type is not None and scope_type is not ScopeType.GLOBAL
+        items: list[MemoryRecord] = []
+        for record in self._records.values():
+            if (
+                record.user_id != user_id
+                or record.deleted_at is not None
+                or record.status is not MemoryStatus.ACTIVE
+                or record.confirmation_state is not ConfirmationState.CONFIRMED
+            ):
+                continue
+            if record.kind is MemoryKind.SEMANTIC:
+                if not record.is_pinned:
+                    continue
+                if record.valid_from is not None and record.valid_from > now:
+                    continue
+                if record.valid_to is not None and record.valid_to <= now:
+                    continue
+            elif record.kind is MemoryKind.PROCEDURAL:
+                if record.valid_to is not None and record.valid_to <= now:
+                    continue
+            else:
+                continue
+            if record.scope_type is not ScopeType.GLOBAL and not (
+                include_scoped and record.scope_type is scope_type and record.scope_id == scope_id
+            ):
+                continue
+            items.append(record)
+        items.sort(key=lambda item: item.created_at or item.observed_at, reverse=True)
+        items.sort(key=lambda item: 0 if item.kind is MemoryKind.SEMANTIC else 1)
+        return items[: max(1, limit)]
 
     async def search(
         self,
@@ -333,6 +375,40 @@ class InMemoryMemoryRepository:
             }
         )
 
+    async def record_projection_event(
+        self,
+        *,
+        user_id: str,
+        revision: int,
+        memory_epoch: int,
+        metadata: dict[str, Any],
+        now: datetime,
+    ) -> bool:
+        """Записать `memory.projection.built`, если для ревизии события ещё нет."""
+        if any(
+            event['user_id'] == user_id
+            and event['event_type'] == 'memory.projection.built'
+            and event['revision'] == revision
+            and event['memory_epoch'] == memory_epoch
+            for event in self._events
+        ):
+            return False
+        await self.record_event(
+            user_id=user_id,
+            memory_id=None,
+            event_type='memory.projection.built',
+            revision=revision,
+            memory_epoch=memory_epoch,
+            actor='system',
+            metadata=metadata,
+            now=now,
+        )
+        return True
+
+    def write_paused(self, user_id: str) -> bool:
+        """Признак паузы записи для in-memory task-очереди."""
+        return bool(self._state.get(user_id, MemoryUserState()).write_paused)
+
     def _require(self, user_id: str, memory_id: UUID) -> MemoryRecord:
         """Вернуть запись владельца или `NotFoundError`."""
         record = self._records.get(memory_id)
@@ -364,12 +440,17 @@ class InMemoryMemoryRepository:
 class InMemoryMemoryJobRepository:
     """Очередь jobs и suppression-маркеры в памяти."""
 
-    def __init__(self) -> None:
-        """Инициализировать пустые структуры."""
+    def __init__(self, *, memory: InMemoryMemoryRepository | None = None) -> None:
+        """Инициализировать пустые структуры и необязательный источник пауз записи."""
         self._jobs: dict[UUID, MemoryJob] = {}
         self._by_segment: dict[tuple[str, str], UUID] = {}
         self._suppressions: dict[tuple[str, str, str], datetime] = {}
+        self._memory = memory
         self._lock = asyncio.Lock()
+
+    def bind_memory(self, memory: InMemoryMemoryRepository) -> None:
+        """Связать с памятью: `list_claimable` отсекает `write_paused` как SQL-адаптер."""
+        self._memory = memory
 
     async def enqueue(self, job: MemoryJob) -> MemoryJob | None:
         """Поставить job; `failed` для того же сегмента переоткрывается."""
@@ -411,6 +492,13 @@ class InMemoryMemoryJobRepository:
         ]
         runnable.sort(key=lambda job: (job.created_at is None, job.created_at, job.updated_at is None, job.updated_at))
         return runnable[:limit]
+
+    async def list_claimable(self, *, now: datetime, limit: int) -> list[MemoryJob]:
+        """Как `list_pending`, но без пользователей с `write_paused`."""
+        pending = await self.list_pending(now=now, limit=len(self._jobs) or limit)
+        if self._memory is None:
+            return pending[:limit]
+        return [job for job in pending if not self._memory.write_paused(job.user_id)][:limit]
 
     async def get(self, *, job_id: UUID) -> MemoryJob | None:
         """Вернуть job по id."""
@@ -576,6 +664,19 @@ class InMemoryMemoryJobRepository:
         """Запомнить suppression-маркер."""
         del now
         self._suppressions[(user_id, source_segment_id, slot_key)] = expires_at
+
+    async def suppress_many(
+        self,
+        *,
+        user_id: str,
+        markers: Sequence[tuple[str, str]],
+        now: datetime,
+        expires_at: datetime,
+    ) -> None:
+        """Запомнить пачку suppression-маркеров."""
+        del now
+        for source_segment_id, slot_key in markers:
+            self._suppressions[(user_id, source_segment_id, slot_key)] = expires_at
 
     async def is_suppressed(self, *, user_id: str, source_segment_id: str, slot_key: str, now: datetime) -> bool:
         """Проверить маркер (истёкшие не учитываются)."""

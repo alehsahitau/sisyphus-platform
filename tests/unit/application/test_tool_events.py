@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 
 from src.application.tool_events import (
+    ERROR_CODES,
+    TOOL_ERROR_CODE_ALIASES,
     delegation_delta_payload,
     delegation_reasoning_payload,
     delegation_status_payload,
@@ -52,6 +54,46 @@ def test_unknown_error_code_is_not_passed_through() -> None:
     """Текст исключения не подменяет код каталога."""
     assert normalize_error_code('Traceback: secret token') == 'internal'
     assert normalize_error_code('source_unavailable') == 'source_unavailable'
+
+
+def test_tool_error_code_aliases_map_raw_codes_to_catalog() -> None:
+    """Сырые коды конвертов инструментов и MCP не схлопываются в `internal`."""
+    assert normalize_error_code('denied') == 'access_denied'
+    assert normalize_error_code('forbidden') == 'access_denied'
+    assert normalize_error_code('unavailable') == 'source_unavailable'
+    assert normalize_error_code('authorization_required') == 'auth_required'
+    assert normalize_error_code('unauthenticated') == 'auth_required'
+    assert normalize_error_code('tool_not_found') == 'not_found'
+    assert normalize_error_code('invalid_argument') == 'invalid_input'
+    assert normalize_error_code('invalid_command') == 'invalid_input'
+    assert normalize_error_code('provider_unavailable') == 'source_unavailable'
+    assert normalize_error_code('mcp_unavailable') == 'source_unavailable'
+    assert normalize_error_code('mcp_error') == 'source_unavailable'
+    assert normalize_error_code('approval_pending') == 'version_conflict'
+    assert normalize_error_code('operation_in_progress') == 'version_conflict'
+    assert normalize_error_code('schema_version_mismatch') == 'version_conflict'
+    assert normalize_error_code('failed') == 'internal'
+
+
+def test_tool_error_catalog_has_loop_guard_and_screening_codes() -> None:
+    """Блокировки loop guard и screening — отдельные канонические коды."""
+    assert 'loop_detected' in ERROR_CODES
+    assert 'screening_blocked' in ERROR_CODES
+    assert normalize_error_code('loop_detected') == 'loop_detected'
+    assert normalize_error_code('screening_blocked') == 'screening_blocked'
+
+
+def test_memory_read_degradation_codes_map_to_catalog() -> None:
+    """Пауза и отключение чтения памяти — не «внутренняя ошибка» инструмента."""
+    assert normalize_error_code('read_paused') == 'source_unavailable'
+    assert normalize_error_code('read_disabled') == 'source_unavailable'
+
+
+def test_all_aliases_point_to_catalog_codes() -> None:
+    """Каждый алиас ведёт в закрытый каталог, а не в произвольную строку."""
+    assert TOOL_ERROR_CODE_ALIASES
+    assert not (set(TOOL_ERROR_CODE_ALIASES) & ERROR_CODES)
+    assert set(TOOL_ERROR_CODE_ALIASES.values()) <= ERROR_CODES
 
 
 def test_mcp_tool_splits_and_gets_external_affect() -> None:
@@ -124,10 +166,10 @@ def test_tool_detail_payload_is_bounded_and_serializable() -> None:
 
 def test_delegation_delta_payload_keys() -> None:
     """Фрагмент ответа субагента содержит только разрешённые поля."""
-    payload = delegation_delta_payload(call_id='call-1', subagent='CV Reviewer', text='Проверяю', seq_in_agent=3)
+    payload = delegation_delta_payload(call_id='call-1', subagent='Document Reviewer', text='Проверяю', seq_in_agent=3)
 
     assert set(payload) == _DELEGATION_DELTA_KEYS
-    assert payload['subagent'] == 'cvreviewer'
+    assert payload['subagent'] == 'documentreviewer'
     assert payload['seq_in_agent'] == 3
     assert 'description' not in json.dumps(payload, ensure_ascii=False)
 

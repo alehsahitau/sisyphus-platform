@@ -29,12 +29,12 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from src.application.runs.policy import CANCELLED_MESSAGE, INTERNAL_ERROR_MESSAGE
+from src.application.runs.terminal_hooks import CompositeRunTerminalHook
 from src.application.runs.worker_execution import WorkerExecutionMixin
 from src.application.runs.worker_finalize import WorkerFinalizeMixin
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-    from typing import Any
+    from collections.abc import Awaitable, Callable, Sequence
 
     from src.application.approvals.ports import ProposalRepositoryPort
     from src.application.conversations.history import ConversationHistoryService
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RunMessageQueuePort
+    from src.application.runs.terminal_hooks import RunTerminalHookPort
     from src.application.shared.observability import TraceContextFactory
     from src.application.shared.ports import RunExecutorPort, RunResumerPort
 
@@ -87,12 +88,13 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         memory_jobs: MemoryJobService | None = None,
         mcp_credentials: MCPRunCredentialPort | None = None,
         tombstones: DeletionTombstonePort | None = None,
-        goal_progress: Any | None = None,
+        terminal_hooks: Sequence[RunTerminalHookPort] = (),
         reconcile_goals: Callable[[], Awaitable[int]] | None = None,
         flush_tracing: Callable[[], object] | None = None,
         id_factory: Callable[[], str] | None = None,
         run_messages: RunMessageQueuePort | None = None,
         trace_context: TraceContextFactory | None = None,
+        trace_id_provider: Callable[[], str | None] | None = None,
     ) -> None:
         """Собрать worker.
 
@@ -120,7 +122,8 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
                 и очищает сам вход после claim.
             tombstones: Durable-признак удалённого аккаунта: claim без исполнения
                 графа и кооперативная остановка активного запуска.
-            goal_progress: Хук прогресса цели по терминальному статусу запуска.
+            terminal_hooks: Хуки реакции на терминальный статус запуска
+                (прогресс цели, исследовательские задачи); вызываются независимо.
             reconcile_goals: Сверка целей без активного запуска.
             flush_tracing: Хук отправки трейсов после фиксации терминального
                 статуса; вызывается синхронно и не должен блокировать, иначе
@@ -130,6 +133,8 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
                 в контекст без остановки и «отправить сейчас».
             trace_context: Фабрика спана/лог-контекста запуска; `None` —
                 наблюдаемость выключена, исполнение продолжается.
+            trace_id_provider: Источник trace_id активного спана (из composition
+                root); `None` — trace id не записывается.
         """
         if not worker_id.strip():
             raise ValueError('worker_id обязателен: lease должен быть именованным')
@@ -138,7 +143,7 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         self._resumer = resumer
         self.worker_id = worker_id.strip()
         self._mcp_credentials = mcp_credentials
-        self._goal_progress = goal_progress
+        self._terminal_hooks = CompositeRunTerminalHook(terminal_hooks)
         self._reconcile_goals = reconcile_goals
         self._poll_interval = max(0.01, poll_interval)
         self._claim_batch = max(1, claim_batch)
@@ -159,6 +164,7 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         self._id_factory = id_factory or (lambda: uuid4().hex)
         self._run_messages = run_messages
         self._trace_context = trace_context
+        self._trace_id_provider = trace_id_provider or (lambda: None)
         # Периодический reconcile: `running` с истёкшим lease становится `interrupted`
         # (автоматического переисполнения нет).
         self._reconcile_interval = max(self._runs.lease_seconds, 5.0)

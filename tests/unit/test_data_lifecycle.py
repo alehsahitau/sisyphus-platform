@@ -407,7 +407,7 @@ async def test_store_adapter_purges_all_schemas_through_cleaner() -> None:
     purge = _RecordingPurge()
     adapter = DeclarativeMemoryStoreAdapter(store=store, purge=purge)  # type: ignore[arg-type]
 
-    await adapter.delete_user_cv_memory(user_id=_USER)
+    await adapter.delete_user_legacy_memory(user_id=_USER)
 
     assert purge.calls == [_USER]
     assert store.deleted == [((_USER, 'profile'), 'AGENTS.md')]
@@ -421,7 +421,7 @@ async def test_store_adapter_reports_cleaner_failure() -> None:
     )
 
     with pytest.raises(RuntimeError):
-        await adapter.delete_user_cv_memory(user_id=_USER)
+        await adapter.delete_user_legacy_memory(user_id=_USER)
 
 
 class _FakeCursor:

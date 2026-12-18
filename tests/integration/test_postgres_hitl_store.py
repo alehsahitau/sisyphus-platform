@@ -73,7 +73,7 @@ def test_operation_journal_is_idempotent_on_postgres(
             first, created_first = await journal.begin(
                 operation_id=operation_first,
                 run_id=run_id,
-                tool_name='propose_cv_patch',
+                tool_name='propose_memory',
                 payload_hash='hash-1',
                 request={'proposal_id': request_id},
                 now=_NOW,
@@ -81,7 +81,7 @@ def test_operation_journal_is_idempotent_on_postgres(
             second, created_second = await journal.begin(
                 operation_id=operation_second,
                 run_id=run_id,
-                tool_name='propose_cv_patch',
+                tool_name='propose_memory',
                 payload_hash='hash-1',
                 request={'proposal_id': request_id},
                 now=_NOW + timedelta(seconds=1),

@@ -47,7 +47,7 @@ def _goal(goal_id: str, *, user_id: str, conversation_id: str) -> Goal:
         user_id=user_id,
         conversation_id=conversation_id,
         agent_id='assistant',
-        title='Вариант резюме',
+        title='Вариант плана',
         result_contract='Подготовить вариант на подтверждённых фактах',
         profile_version=1,
         created_at=_NOW,

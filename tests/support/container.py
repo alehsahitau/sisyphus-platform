@@ -9,6 +9,7 @@ from src.bootstrap.factories.assembly import create_app_container
 from src.bootstrap.factories.storage import StorageBundle
 from tests.support.storage import (
     InMemoryAccountData,
+    InMemoryApiTokenRepository,
     InMemoryConversationReadModel,
     InMemoryConversationRepository,
     InMemoryConversationShareRepository,
@@ -21,6 +22,7 @@ from tests.support.storage import (
     InMemoryPasswordResetRepository,
     InMemoryProposalDecisionUnitOfWork,
     InMemoryProposalRepository,
+    InMemoryResearchTaskRepository,
     InMemoryRunEventStore,
     InMemoryRunFinalizer,
     InMemoryRunMessageQueue,
@@ -45,6 +47,10 @@ def build_inmemory_storage() -> StorageBundle:
     """Собрать полный набор тестовых двойников для unit/contract-контура."""
     users = InMemoryUserRepository()
     sessions = InMemorySessionRepository()
+    api_tokens = InMemoryApiTokenRepository()
+    # Каскады disable/reset в двойнике повторяют PostgreSQL: выключение и смена
+    # пароля отзывают сессии и CLI-токены, иначе unit-тесты проверяли бы не тот контракт.
+    users.bind_auth_stores(sessions=sessions, api_tokens=api_tokens)
     conversations = InMemoryConversationRepository()
     goals = InMemoryGoalRepository()
     proposals = InMemoryProposalRepository()
@@ -72,7 +78,9 @@ def build_inmemory_storage() -> StorageBundle:
         page = await conversations.list_for_user(user_id=user_id, limit=10_000)
         return tuple({run.thread_id for run in user_runs} | {item.thread_id for item in page})
 
-    run_messages = InMemoryRunMessageQueue()
+    memory_store = InMemoryMemoryRepository()
+    memory_jobs = InMemoryMemoryJobRepository(memory=memory_store)
+    run_messages = InMemoryRunMessageQueue(conversations=conversations, runs=runs)
     conversation_read_model = InMemoryConversationReadModel(
         conversations=conversations,
         runs=runs,
@@ -84,9 +92,10 @@ def build_inmemory_storage() -> StorageBundle:
         backend='memory',
         users=users,
         sessions=sessions,
-        password_resets=InMemoryPasswordResetRepository(users=users, sessions=sessions),
-        memory=InMemoryMemoryRepository(),
-        memory_jobs=InMemoryMemoryJobRepository(),
+        api_tokens=api_tokens,
+        password_resets=InMemoryPasswordResetRepository(users=users, sessions=sessions, api_tokens=api_tokens),
+        memory=memory_store,
+        memory_jobs=memory_jobs,
         conversations=conversations,
         conversation_read_model=conversation_read_model,
         shares=InMemoryConversationShareRepository(),
@@ -107,6 +116,7 @@ def build_inmemory_storage() -> StorageBundle:
         ),
         account_data=InMemoryAccountData(thread_source=_threads),
         deleted_user_sweep=None,
+        research_tasks=InMemoryResearchTaskRepository(),
         search_usage=InMemoryWebSearchUsageRepository(),
         user_llm=InMemoryUserLLMProviderRepository(),
         user_mcp=InMemoryUserMCPRepository(),

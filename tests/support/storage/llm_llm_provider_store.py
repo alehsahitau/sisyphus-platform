@@ -6,6 +6,8 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from src.application.errors import NotFoundError
+
 if TYPE_CHECKING:
     from src.domain.llm_provider import UserLLMProvider
 
@@ -39,9 +41,12 @@ class InMemoryUserLLMProviderRepository:
         return provider
 
     async def update(self, provider: UserLLMProvider) -> UserLLMProvider:
-        """Обновить провайдера."""
+        """Обновить провайдера; отсутствующий чужой или удалённый — отказ."""
         async with self._lock:
-            self._providers[(provider.user_id, provider.provider_id)] = provider
+            key = (provider.user_id, provider.provider_id)
+            if key not in self._providers:
+                raise NotFoundError('Провайдер не найден.')
+            self._providers[key] = provider
         return provider
 
     async def delete(self, *, user_id: str, provider_id: str) -> bool:

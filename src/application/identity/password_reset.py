@@ -13,7 +13,7 @@ import logging
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from src.application.errors import InvalidResetTokenError, MailNotConfiguredError, WeakPasswordError
 from src.application.identity.dto import PasswordResetRecord, PasswordResetRequestResult
@@ -62,17 +62,42 @@ def _token_hash(token: str) -> str:
 def safe_next_path(value: str) -> str:
     """Оставить только относительный путь того же origin.
 
-    Абсолютный URL или `//host` превратили бы письмо и SPA-переход в open
-    redirect. Один экземпляр на application и UI: копия в UI-маршрутах уже
-    расходилась с проверкой письма, а ослабление одной из них открывает
-    редирект на чужой домен.
+    Абсолютный URL, `//host`, обратный слэш и C0-управляющие символы (включая
+    percent-encoded варианты) превратили бы письмо и SPA-переход в open
+    redirect или сломали бы разбор URL. Один экземпляр на application и UI:
+    копия в UI-маршрутах уже расходилась с проверкой письма, а ослабление
+    одной из них открывает редирект на чужой домен.
     """
     candidate = value.strip()
     if not candidate or len(candidate) > MAX_NEXT_LENGTH:
         return ''
-    if not candidate.startswith('/') or candidate.startswith('//') or '\\' in candidate:
-        return ''
-    return candidate
+    return candidate if _is_relative_same_origin(candidate) else ''
+
+
+#: Границы C0-управляющих символов (`\x00`..`\x1f`) и delete.
+_MIN_PRINTABLE_CHAR = 0x20
+_DELETE_CHAR = 0x7F
+
+
+def _is_relative_same_origin(candidate: str) -> bool:
+    """Проверить, что путь относительный и после декодирования не ведёт на чужой origin."""
+    if _has_unsafe_chars(candidate):
+        return False
+    parts = urlsplit(candidate)
+    if parts.scheme or parts.netloc:
+        return False
+    if not parts.path.startswith('/') or parts.path.startswith('//'):
+        return False
+    decoded = unquote(candidate)
+    if _has_unsafe_chars(decoded):
+        return False
+    decoded_path = unquote(parts.path)
+    return decoded_path.startswith('/') and not decoded_path.startswith('//') and '\\' not in decoded_path
+
+
+def _has_unsafe_chars(text: str) -> bool:
+    """C0/delete-контролы и обратный слэш недопустимы в целевом пути."""
+    return any(ord(ch) < _MIN_PRINTABLE_CHAR or ord(ch) == _DELETE_CHAR or ch == '\\' for ch in text)
 
 
 def _throttle_key(identifier: str) -> str:

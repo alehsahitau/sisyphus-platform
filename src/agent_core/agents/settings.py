@@ -80,6 +80,8 @@ class StepBudget:
         steps_per_turn: `1 + before_model + after_model` — модель плюс её хуки.
         model_call_limit: Бюджет вызовов модели, заложенный в расчёт.
         tool_call_limit: Бюджет tool call'ов, заложенный в расчёт.
+        critical_rubric_turns: Дополнительные ходы модели на ревизию после
+            критической рубрики; не входят в `model_call_limit`.
     """
 
     required: int
@@ -87,6 +89,7 @@ class StepBudget:
     steps_per_turn: int
     model_call_limit: int
     tool_call_limit: int
+    critical_rubric_turns: int = 0
 
 
 def step_budget(
@@ -94,6 +97,7 @@ def step_budget(
     *,
     model_call_limit: int | None,
     tool_call_limit: int | None,
+    critical_rubric_turns: int = 0,
 ) -> StepBudget:
     """Посчитать минимальный бюджет шагов по составу скомпилированного графа.
 
@@ -106,6 +110,8 @@ def step_budget(
         node_names: Имена узлов `graph.get_graph().nodes`.
         model_call_limit: Предел вызовов модели (`None` — без предела, считается 0).
         tool_call_limit: Предел tool call'ов (`None` — без предела, считается 0).
+        critical_rubric_turns: Ходы ревизии критической рубрики сверх бюджета
+            модели; расширяют `recursion_limit`, не меняя `model_call_limit`.
 
     Returns:
         `StepBudget` с обязательным минимумом и составом графа для лога.
@@ -119,13 +125,15 @@ def step_budget(
     entry_steps = before_agent + after_agent
     model_budget = model_call_limit or 0
     tool_budget = tool_call_limit or 0
-    required = entry_steps + steps_per_turn * (model_budget + 1) + tool_budget + 1
+    rubric_turns = max(0, critical_rubric_turns)
+    required = entry_steps + steps_per_turn * (model_budget + 1 + rubric_turns) + tool_budget + 1
     return StepBudget(
         required=required,
         entry_steps=entry_steps,
         steps_per_turn=steps_per_turn,
         model_call_limit=model_budget,
         tool_call_limit=tool_budget,
+        critical_rubric_turns=rubric_turns,
     )
 
 
@@ -137,6 +145,12 @@ class CapabilityDefaults(ConfigSection):
         summarization: Принудительно переопределить порог суммаризации в сообщениях.
         summarization_trigger: Порог срабатывания суммаризации в сообщениях.
         summarization_keep: Сколько последних сообщений сохранять.
+        summarization_trigger_fraction: Доля окна модели, запускающая суммаризацию при наличии `max_input_tokens`.
+        summarization_keep_fraction: Доля окна модели, остающаяся после суммаризации.
+        summarization_truncate_args: Укорачивать старые аргументы инструментов до суммаризации.
+        context_editing: Очищать старые результаты инструментов до суммаризации (`ContextEditingMiddleware`).
+        context_editing_trigger_fraction: Доля окна модели, запускающая очистку результатов инструментов.
+        context_editing_keep: Сколько последних результатов инструментов не очищать.
         model_call_limit: Предел вызовов модели за запуск; `None` — без предела.
         tool_call_limit: Предел вызовов одного инструмента за запуск.
         budget_finalize: Включать финальный synthesis-вызов до жёсткого лимита.
@@ -158,12 +172,20 @@ class CapabilityDefaults(ConfigSection):
         allow_shell_execute: Разрешать ли инструмент `execute` (требует sandbox backend).
         general_purpose_subagent: Включать ли встроенного `general-purpose` саб-агента.
         subagent_mode: Способ публикации `SubAgentSpec` (`tools`, `native`, `both`).
+        skill_tool_disclosure: Скрывать action-инструменты из `metadata.include_tools`
+            скилла до прочтения его `SKILL.md`; выключатель — `AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE=false`.
     """
 
     todo_list: bool = True
     summarization: bool = False
     summarization_trigger: int = Field(default=60, gt=0)
     summarization_keep: int = Field(default=20, gt=0)
+    summarization_trigger_fraction: float = Field(default=0.75, gt=0, lt=1)
+    summarization_keep_fraction: float = Field(default=0.15, gt=0, lt=1)
+    summarization_truncate_args: bool = True
+    context_editing: bool = True
+    context_editing_trigger_fraction: float = Field(default=0.55, gt=0, lt=1)
+    context_editing_keep: int = Field(default=3, ge=1)
     model_call_limit: int | None = Field(default=100, gt=0)
     tool_call_limit: int | None = Field(default=50, gt=0)
     budget_finalize: bool = True
@@ -184,6 +206,17 @@ class CapabilityDefaults(ConfigSection):
     allow_shell_execute: bool = False
     general_purpose_subagent: bool = False
     subagent_mode: SubAgentDispatchMode = 'tools'
+    skill_tool_disclosure: bool = True
+
+    @model_validator(mode='after')
+    def _validate_summarization_fractions(self) -> CapabilityDefaults:
+        """Проверить, что после суммаризации остаётся меньше доли порога."""
+        if self.summarization_keep_fraction >= self.summarization_trigger_fraction:
+            raise ValueError(
+                f'summarization_keep_fraction={self.summarization_keep_fraction} должен быть меньше '
+                f'summarization_trigger_fraction={self.summarization_trigger_fraction}'
+            )
+        return self
 
 
 class DelegationSection(ConfigSection):
@@ -236,6 +269,36 @@ class SpecModel(BaseModel):
     )
 
 
+class CriticalRubricPolicy(SpecModel):
+    """Фиксированная политика самопроверки критической мутации данных.
+
+    Политика принадлежит коду спеки: клиентский ввод, `RunRequest` и состояние
+    графа не могут подменить текст рубрики, список триггерных инструментов или
+    число проходов грейдера.
+
+    Attributes:
+        rubric: Текст критериев, который видит грейдер.
+        trigger_tools: Инструменты мутации, чей успешный применённый результат
+            запускает проверку.
+        max_iterations: Число проходов грейдера (`>= 2` — первичная оценка,
+            не более одной ревизии и финальная оценка).
+    """
+
+    rubric: str = Field(min_length=1)
+    trigger_tools: tuple[str, ...] = Field(min_length=1)
+    max_iterations: int = Field(default=2, ge=2)
+
+    @field_validator('trigger_tools')
+    @classmethod
+    def _validate_trigger_tools(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        """Отклонить пустые и повторяющиеся имена триггерных инструментов."""
+        if any(not item.strip() for item in value):
+            raise ValueError('trigger_tools не должен содержать пустые имена')
+        if len(set(value)) != len(value):
+            raise ValueError('trigger_tools не должен содержать дубли')
+        return value
+
+
 class AgentCapabilities(SpecModel):
     """Набор способностей глубокого агента (`create_deep_agent`).
 
@@ -251,6 +314,15 @@ class AgentCapabilities(SpecModel):
         summarization: Явно переопределить параметры `SummarizationMiddleware`.
         summarization_trigger: Порог срабатывания суммаризации в сообщениях.
         summarization_keep: Сколько последних сообщений сохранять.
+        summarization_trigger_fraction: Доля окна модели, запускающая суммаризацию
+            при наличии `profile['max_input_tokens']`.
+        summarization_keep_fraction: Доля окна модели, остающаяся после суммаризации.
+        summarization_truncate_args: Укорачивать старые аргументы инструментов
+            до суммаризации (когда профиль модели известен).
+        context_editing: Очищать старые результаты инструментов до суммаризации
+            (`ContextEditingMiddleware`); требует профиль модели.
+        context_editing_trigger_fraction: Доля окна модели, запускающая очистку.
+        context_editing_keep: Сколько последних результатов инструментов не очищать.
         summarization_provider: Провайдер модели-суммаризатора; при `None`
             используется модель самого агента.
         model_call_limit: Предел вызовов модели за запуск; `None` — без предела.
@@ -283,12 +355,18 @@ class AgentCapabilities(SpecModel):
         general_purpose_subagent: Включать ли встроенного `general-purpose` саб-агента.
         subagent_mode: Способ публикации `SubAgentSpec` (`'tools'`, `'native'`, `'both'`).
         skills: POSIX-пути к директориям навыков для `SkillsMiddleware` в `create_deep_agent`.
+        skill_tool_disclosure: Скрывать action-инструменты из `metadata.include_tools`
+            скилла до прочтения его `SKILL.md`; выключатель —
+            `AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE=false`.
         memory: POSIX-пути к файлам памяти (`AGENTS.md`) для `MemoryMiddleware`.
         allow_user_mcp: Подключать ли пользовательские MCP-инструменты к этому
             агенту. `False` — граф собирается только с декларативным набором.
         permissions: Правила `FilesystemPermission` для `FilesystemMiddleware`.
         interrupt_on: Инструменты, требующие подтверждения человеком
             (`{'run_sql': True}`); передаются нативно в `create_deep_agent(interrupt_on=...)`.
+        critical_rubric: Фиксированная политика проверки критической мутации;
+            `None` — агент не проверяется. Включается флагом
+            `AgentRuntimeConfig.critical_rubric_enabled`.
         subagents: Спеки саб-агентов (`SubAgentSpec`).
         extra_middleware: Готовые middleware, добавляемые в стек агента.
     """
@@ -298,6 +376,12 @@ class AgentCapabilities(SpecModel):
     summarization: bool = False
     summarization_trigger: int = Field(default=60, gt=0)
     summarization_keep: int = Field(default=20, gt=0)
+    summarization_trigger_fraction: float = Field(default=0.75, gt=0, lt=1)
+    summarization_keep_fraction: float = Field(default=0.15, gt=0, lt=1)
+    summarization_truncate_args: bool = True
+    context_editing: bool = True
+    context_editing_trigger_fraction: float = Field(default=0.55, gt=0, lt=1)
+    context_editing_keep: int = Field(default=3, ge=1)
     summarization_provider: str | None = None
     model_call_limit: int | None = Field(default=100, gt=0)
     tool_call_limit: int | None = Field(default=50, gt=0)
@@ -324,10 +408,12 @@ class AgentCapabilities(SpecModel):
     general_purpose_subagent: bool = False
     subagent_mode: SubAgentDispatchMode = 'tools'
     skills: tuple[str, ...] = ()
+    skill_tool_disclosure: bool = True
     memory: tuple[str, ...] = ()
     allow_user_mcp: bool = True
     permissions: tuple[Any, ...] = ()
     interrupt_on: dict[str, bool] = Field(default_factory=dict)
+    critical_rubric: CriticalRubricPolicy | None = None
     subagents: tuple[SubAgentSpec, ...] = ()
     extra_middleware: tuple[Any, ...] = ()
 
@@ -364,6 +450,16 @@ class AgentCapabilities(SpecModel):
             raise ValueError(f'summarization_keep={value} должен быть меньше summarization_trigger={trigger}')
         return value
 
+    @model_validator(mode='after')
+    def _validate_summarization_fractions(self) -> AgentCapabilities:
+        """Проверить, что доля сохранения после суммаризации меньше доли порога."""
+        if self.summarization_keep_fraction >= self.summarization_trigger_fraction:
+            raise ValueError(
+                f'summarization_keep_fraction={self.summarization_keep_fraction} должен быть меньше '
+                f'summarization_trigger_fraction={self.summarization_trigger_fraction}'
+            )
+        return self
+
     def resolve_with_runtime(
         self,
         runtime: AgentRuntimeConfig,
@@ -386,6 +482,12 @@ class AgentCapabilities(SpecModel):
             'summarization',
             'summarization_trigger',
             'summarization_keep',
+            'summarization_trigger_fraction',
+            'summarization_keep_fraction',
+            'summarization_truncate_args',
+            'context_editing',
+            'context_editing_trigger_fraction',
+            'context_editing_keep',
             'model_call_limit',
             'tool_call_limit',
             'budget_finalize',
@@ -406,6 +508,7 @@ class AgentCapabilities(SpecModel):
             'allow_shell_execute',
             'general_purpose_subagent',
             'subagent_mode',
+            'skill_tool_disclosure',
         ):
             if field_name not in self.model_fields_set:
                 updates[field_name] = getattr(resolved, field_name)
@@ -535,6 +638,7 @@ class AgentRuntimeConfig(BaseAppConfig):
     max_subagent_depth: int = Field(default=2, ge=0)
     default_provider: str | None = None
     tracing: bool = True
+    critical_rubric_enabled: bool = False
     capture_prompt_in_metadata: bool = True
     stream_default: StreamMode = 'values'
     capabilities: CapabilityDefaults = CapabilityDefaults()
@@ -562,4 +666,9 @@ class AgentRuntimeConfig(BaseAppConfig):
                 raise ValueError(
                     f'{name}.summarization_keep={section.summarization_keep} должен быть меньше '
                     f'{name}.summarization_trigger={section.summarization_trigger}'
+                )
+            if section.summarization_keep_fraction >= section.summarization_trigger_fraction:
+                raise ValueError(
+                    f'{name}.summarization_keep_fraction={section.summarization_keep_fraction} должен быть меньше '
+                    f'{name}.summarization_trigger_fraction={section.summarization_trigger_fraction}'
                 )

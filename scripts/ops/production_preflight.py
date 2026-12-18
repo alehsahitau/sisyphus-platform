@@ -51,10 +51,48 @@ _SETTINGS = (
 _TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
 _FALSY = frozenset({'0', 'false', 'no', 'off'})
 
+#: Минимальная длина ключа подписи сессий Reflex в байтах (docs/arch/deployment.md).
+_MIN_REFLEX_SECRET_BYTES = 32
+
+#: Известные заглушки/дефолты секретов из compose/sample-файлов. Значения
+#: сравниваются в нижнем регистре и никогда не выводятся в отчёт.
+_PLACEHOLDER_SECRETS = frozenset(
+    {
+        '<32+ bytes hex from secrets.token_hex(32)>',
+        'prodlike-stand-only-not-a-secret-0123456789abcdef',
+        'change-me',
+        'changeme',
+        'replace-me',
+        'secret',
+        'secret-key',
+        'dev-secret',
+        'not-a-secret',
+    }
+)
+
+#: Дефолтные креды S3-совместимого хранилища из compose/sample-файлов.
+_PLACEHOLDER_S3_CREDENTIALS = frozenset({'sisyphus', 'sisyphus_storage_pass', 'minioadmin', 'minioadmin123'})
+
 
 def _flag(env: Mapping[str, str], name: str) -> bool:
     """Прочитать булев env-флаг (`1/true/yes/on`)."""
     return env.get(name, '').strip().lower() in _TRUTHY
+
+
+def _is_placeholder(value: str) -> bool:
+    """Значение похоже на дефолт/заглушку из конфигурации стенда."""
+    normalized = value.strip().casefold()
+    if not normalized:
+        return True
+    if normalized in _PLACEHOLDER_SECRETS:
+        return True
+    return normalized.startswith('<') and normalized.endswith('>')
+
+
+def _s3_credential_is_placeholder(value: str) -> bool:
+    """Кредо S3 пустое или совпадает с известным дефолтом compose/sample."""
+    normalized = value.strip().casefold()
+    return not normalized or normalized in _PLACEHOLDER_S3_CREDENTIALS
 
 
 def evaluate_env(env: Mapping[str, str]) -> list[dict[str, object]]:
@@ -98,6 +136,41 @@ def evaluate_env(env: Mapping[str, str]) -> list[dict[str, object]]:
         'session_cookie_secure',
         'ok' if _flag(env, 'SISYPHUS_SESSION_COOKIE_SECURE') else 'blocked',
         'cookie в production только Secure: задайте SISYPHUS_SESSION_COOKIE_SECURE=1 (0 — plain-HTTP стенд)',
+    )
+    reflex_secret = env.get('REFLEX_SECRET_KEY', '').strip()
+    reflex_secret_ok = (
+        not _is_placeholder(reflex_secret) and len(reflex_secret.encode('utf-8')) >= _MIN_REFLEX_SECRET_BYTES
+    )
+    add(
+        'reflex_secret_key',
+        'ok' if reflex_secret_ok else 'blocked',
+        f'нужен случайный REFLEX_SECRET_KEY ≥{_MIN_REFLEX_SECRET_BYTES} байт без дефолтных заглушек',
+    )
+    application_key = env.get('APPLICATION_KEY', '').strip()
+    add(
+        'application_key',
+        'ok' if not _is_placeholder(application_key) else 'blocked',
+        'APPLICATION_KEY обязателен в production и не может быть пустой заглушкой',
+    )
+    # App читает STORAGE_S3__*, compose — SISYPHUS_S3__*; проверяем оба
+    # фактических имени, не раскрывая значения в отчёте.
+    s3_access = env.get('STORAGE_S3__ACCESS_KEY', '') or env.get('SISYPHUS_S3_ACCESS_KEY', '')
+    s3_secret = env.get('STORAGE_S3__SECRET_KEY', '') or env.get('SISYPHUS_S3_SECRET_KEY', '')
+    explicit_s3 = (
+        env.get('STORAGE_S3__ACCESS_KEY', ''),
+        env.get('STORAGE_S3__SECRET_KEY', ''),
+        env.get('SISYPHUS_S3_ACCESS_KEY', ''),
+        env.get('SISYPHUS_S3_SECRET_KEY', ''),
+    )
+    s3_ok = (
+        not _s3_credential_is_placeholder(s3_access)
+        and not _s3_credential_is_placeholder(s3_secret)
+        and not any(value and _s3_credential_is_placeholder(value) for value in explicit_s3)
+    )
+    add(
+        's3_credentials',
+        'ok' if s3_ok else 'blocked',
+        'нужны непустые STORAGE_S3__/SISYPHUS_S3 креды без дефолтных значений стенда',
     )
     # Публичная регистрация в prod — два независимых флага: включение и явное
     # разрешение публичности. Один `ENABLED=1` означает половинчатую настройку.

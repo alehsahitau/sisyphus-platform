@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 _REQUEST = RunRequest(
     agent_id='assistant',
-    prompt='Разбери резюме',
+    prompt='Разбери задачу',
     user_id='usr_1',
     conversation_id='conv-1',
     thread_id='conv-1',
@@ -115,6 +115,39 @@ async def test_stream_maps_deltas_todos_and_final_text() -> None:
     assert events[-1].payload['status'] == RunStatus.COMPLETED.value
     assert handle.kwargs['thread_id'] == 'conv-1'
     assert 'values' in handle.kwargs['stream_mode']
+
+
+async def test_stream_emits_reasoning_delta_from_content_blocks() -> None:
+    """Блок reasoning в `content_blocks` приходит отдельным `reasoning.delta`, не текстом."""
+    handle = _FakeHandle(
+        [
+            ('messages', (AIMessageChunk(content=[{'type': 'reasoning', 'reasoning': 'думаю'}]), {})),
+            ('messages', (AIMessageChunk(content='Ответ'), {})),
+            ('values', {'messages': [AIMessage(content='Ответ')]}),
+        ]
+    )
+
+    events = await _collect(_executor(handle))
+
+    reasoning = [event for event in events if event.kind is EventKind.REASONING_DELTA]
+    assert [event.payload['text'] for event in reasoning] == ['думаю']
+    deltas = [event for event in events if event.kind is EventKind.MESSAGE_DELTA]
+    assert [event.payload['text'] for event in deltas] == ['Ответ']
+
+
+async def test_stream_emits_reasoning_delta_from_reasoning_content() -> None:
+    """Фолбэк `additional_kwargs['reasoning_content']` тоже даёт `reasoning.delta`."""
+    handle = _FakeHandle(
+        [
+            ('messages', (AIMessageChunk(content='', additional_kwargs={'reasoning_content': 'мысль'}), {})),
+            ('messages', (AIMessageChunk(content='Ответ'), {})),
+        ]
+    )
+
+    events = await _collect(_executor(handle))
+
+    reasoning = [event for event in events if event.kind is EventKind.REASONING_DELTA]
+    assert [event.payload['text'] for event in reasoning] == ['мысль']
 
 
 async def test_stream_resumes_from_checkpoint_without_new_prompt() -> None:
@@ -293,7 +326,7 @@ async def test_stream_recognises_interrupt_chunk_as_awaiting_decision() -> None:
     handle = _FakeHandle(
         [
             ('updates', {'agent': {'todos': []}}),
-            ('updates', {'__interrupt__': ({'value': 'Approve CV patch'},)}),
+            ('updates', {'__interrupt__': ({'value': 'Approve change'},)}),
         ]
     )
 
@@ -496,7 +529,7 @@ async def test_stream_hides_internal_exception_details_from_ui() -> None:
     """Внутренний текст исключения остаётся в логах, а не в событии для UI."""
     clear_log_context()
     buf, _ = _capture_json_logs()
-    leaked = 'sql=SELECT * FROM app.cvs; dsn=postgresql://user:secret@db:5432/sisyphus'
+    leaked = 'sql=SELECT * FROM app.memories; dsn=postgresql://user:secret@db:5432/sisyphus'
     handle = _FakeHandle([], error=RuntimeError(leaked))
 
     events = await _collect(_executor(handle))
@@ -554,7 +587,7 @@ async def test_stream_wraps_user_prompt_in_request_block() -> None:
     prompt = handle.kwargs['prompt']
     assert prompt.startswith('<user_request trust_level="user_request">')
     assert prompt.endswith('</user_request>')
-    assert 'Разбери резюме' in prompt
+    assert 'Разбери задачу' in prompt
 
 
 async def test_stream_escapes_injected_closing_tag() -> None:
@@ -681,7 +714,7 @@ async def test_prior_usage_is_added_to_resume_budget() -> None:
 
 
 async def test_usage_without_message_id_is_deduplicated_by_content() -> None:
-    """Один usage из дельты и снимка без `id` считается один раз."""
+    """Один usage из дельты и снимка без явного `id` считается один раз."""
     delta = AIMessageChunk(
         content='Готово',
         usage_metadata={'input_tokens': 7, 'output_tokens': 3, 'total_tokens': 10},
@@ -703,11 +736,11 @@ async def test_usage_without_message_id_is_deduplicated_by_content() -> None:
 
 
 async def test_unknown_write_outcome_degrades_run() -> None:
-    """`unknown_outcome` от `propose_cv_patch` не должен давать `completed`."""
+    """`unknown_outcome` от `propose_memory` не должен давать `completed`."""
     tool_result = ToolMessage(
         content=json.dumps({'status': 'error', 'error_code': 'unknown_outcome', 'retryable': False, 'data': {}}),
         tool_call_id='call-write',
-        name='propose_cv_patch',
+        name='propose_memory',
     )
     handle = _FakeHandle(
         [
@@ -716,14 +749,14 @@ async def test_unknown_write_outcome_degrades_run() -> None:
         ]
     )
 
-    events = await _collect(_executor(handle, side_effect_tools=frozenset({'propose_cv_patch'})))
+    events = await _collect(_executor(handle, side_effect_tools=frozenset({'propose_memory'})))
 
     assert events[-1].payload['status'] == RunStatus.DEGRADED.value
     assert events[-1].payload['degraded_reason'] == 'unconfirmed_write'
 
 
 async def test_unknown_outcome_of_injected_side_effect_tool_degrades_run() -> None:
-    """Набор side-effect из composition root покрывает не только `propose_cv_patch`."""
+    """Набор side-effect из composition root покрывает не только `propose_memory`."""
     tool_result = ToolMessage(
         content=json.dumps({'status': 'error', 'error_code': 'unknown_outcome', 'retryable': False}),
         tool_call_id='call-write',
@@ -758,16 +791,16 @@ async def test_successful_write_after_error_is_completed() -> None:
     failed = ToolMessage(
         content=json.dumps({'status': 'error', 'error_code': 'version_conflict', 'retryable': False}),
         tool_call_id='call-write-1',
-        name='propose_cv_patch',
+        name='propose_memory',
     )
     succeeded = ToolMessage(
         content=json.dumps({'status': 'ok', 'data': {'applied': True}}),
         tool_call_id='call-write-2',
-        name='propose_cv_patch',
+        name='propose_memory',
     )
     handle = _FakeHandle([('values', {'messages': [failed, succeeded, AIMessage(content='Готово')]})])
 
-    events = await _collect(_executor(handle, side_effect_tools=frozenset({'propose_cv_patch'})))
+    events = await _collect(_executor(handle, side_effect_tools=frozenset({'propose_memory'})))
 
     assert events[-1].payload['status'] == RunStatus.COMPLETED.value
 
@@ -1227,7 +1260,7 @@ async def test_terminal_event_has_no_caveat_when_all_calls_succeed() -> None:
                     'messages': [
                         AIMessage(content='', tool_calls=[call]),
                         ToolMessage(content=_envelope(), tool_call_id='call-10', name='search_memory'),
-                        AIMessage(content='Профиль прочитан.'),
+                        AIMessage(content='Документ прочитан.'),
                     ]
                 },
             )
@@ -1279,7 +1312,7 @@ def test_unfinished_tool_makes_outcome_unknown() -> None:
 
 def test_unfinished_subagent_is_not_reported_as_external_action() -> None:
     """Неизвестный исход субагента не выдаётся за сбой внешнего действия."""
-    call = {'name': 'task', 'args': {'subagent_type': 'cv_quality_reviewer'}, 'id': 'call-3'}
+    call = {'name': 'task', 'args': {'subagent_type': 'quality_reviewer'}, 'id': 'call-3'}
     accumulator = _accumulator()
 
     accumulator.events_for('values', {'messages': [AIMessage(content='', tool_calls=[call])]})
@@ -1291,7 +1324,7 @@ async def test_task_tool_is_reported_as_delegation() -> None:
     """Вызов субагента даёт delegation.*, а не строку действия инструмента."""
     call = {
         'name': 'task',
-        'args': {'subagent_type': 'cv_quality_reviewer', 'description': 'Проверь правку'},
+        'args': {'subagent_type': 'quality_reviewer', 'description': 'Проверь правку'},
         'id': 'call-11',
     }
     handle = _FakeHandle(
@@ -1316,14 +1349,14 @@ async def test_task_tool_is_reported_as_delegation() -> None:
     delegation = [event for event in events if event.kind in {EventKind.DELEGATION_START, EventKind.DELEGATION_RESULT}]
 
     assert [event.kind for event in delegation] == [EventKind.DELEGATION_START, EventKind.DELEGATION_RESULT]
-    assert delegation[0].payload['subagent'] == 'cv_quality_reviewer'
+    assert delegation[0].payload['subagent'] == 'quality_reviewer'
     assert 'description' not in json.dumps(delegation[0].payload, ensure_ascii=False)
     assert not [event for event in events if event.kind in {EventKind.TOOL_START, EventKind.TOOL_RESULT}]
 
 
 async def test_subagent_delegation_emits_status_events() -> None:
     """Вызов субагента обрамляется статусами running и complete вокруг result."""
-    call = {'name': 'task', 'args': {'subagent_type': 'cv_quality_reviewer'}, 'id': 'call-13'}
+    call = {'name': 'task', 'args': {'subagent_type': 'quality_reviewer'}, 'id': 'call-13'}
     handle = _FakeHandle(
         [
             (
@@ -1357,7 +1390,7 @@ async def test_subagent_delegation_emits_status_events() -> None:
 
 async def test_failed_delegation_leaves_caveat() -> None:
     """Сбой субагента не превращается в успех и оставляет оговорку."""
-    call = {'name': 'task', 'args': {'subagent_type': 'cv_quality_reviewer'}, 'id': 'call-12'}
+    call = {'name': 'task', 'args': {'subagent_type': 'quality_reviewer'}, 'id': 'call-12'}
     handle = _FakeHandle(
         [
             (
@@ -1499,7 +1532,7 @@ class _ClosableStream:
 async def test_interrupt_closes_stream_and_resets_attempt_recorder() -> None:
     """Пауза HITL не оставляет открытый стрим и привязанный recorder."""
     executor = _executor(_FakeHandle([]))
-    interrupt = SimpleNamespace(value={'action_requests': [{'id': 'a1', 'name': 'propose_cv_patch', 'args': {}}]})
+    interrupt = SimpleNamespace(value={'action_requests': [{'id': 'a1', 'name': 'propose_memory', 'args': {}}]})
     stream = _ClosableStream([('updates', {'__interrupt__': (interrupt,)})])
     events = [
         event

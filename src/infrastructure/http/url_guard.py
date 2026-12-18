@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import SplitResult, urlsplit
 
 from src.application.errors import SourceUnavailableError
-from src.domain.net_policy import is_forbidden_host
+from src.domain.net_policy import is_forbidden_host, is_forbidden_ip, parse_host_ip
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -125,11 +125,10 @@ class UrlGuard:
     @staticmethod
     def _check_literal_address(host: str) -> None:
         """Запретить приватный/loopback IP, заданный литералом."""
-        try:
-            parsed = ipaddress.ip_address(host)
-        except ValueError:
+        parsed = parse_host_ip(host)
+        if parsed is None:
             return
-        if not parsed.is_global or parsed.is_multicast:
+        if is_forbidden_ip(parsed):
             _log.warning('SSRF-гард отклонил приватный IP', extra={'reason': 'private_ip', 'host': host})
             raise SourceUnavailableError('Приватные, loopback и link-local адреса запрещены.')
 
@@ -142,13 +141,11 @@ class UrlGuard:
         Raises:
             SourceUnavailableError: Если хост не резолвится или указывает внутрь.
         """
-        parts = urlsplit(url)
-        host = (parts.hostname or '').rstrip('.').casefold()
-        if not host or self._is_exempt(parts, host):
+        host = self._host_to_resolve(url)
+        if host is None:
             return
         now = self._monotonic()
-        checked_at = self._verified.get(host)
-        if checked_at is not None and now - checked_at < _VERIFIED_TTL_SEC:
+        if self._cached(host, now):
             return
         try:
             # `to_thread` не отменяется: общий дедлайн прекращает ожидание, но уже
@@ -165,6 +162,52 @@ class UrlGuard:
                 extra={'reason': 'dns_error', 'host': host, 'error_type': type(exc).__name__},
             )
             raise SourceUnavailableError('Не удалось разрешить хост URL.') from exc
+        self._verify_infos(host, infos)
+        self._remember(host, now)
+
+    def ensure_public_host_sync(self, url: str) -> None:
+        """Синхронная DNS-проверка для sync-точек сборки модели.
+
+        Блокирует поток на системный DNS-таймаут, поэтому применяется только
+        там, где async-контракт недоступен; для probe и внешнего чтения есть
+        `ensure_public_host`.
+
+        Raises:
+            SourceUnavailableError: Если хост не резолвится или указывает внутрь.
+        """
+        host = self._host_to_resolve(url)
+        if host is None:
+            return
+        now = self._monotonic()
+        if self._cached(host, now):
+            return
+        try:
+            infos: Iterable[tuple[object, ...]] = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            _log.warning(
+                'SSRF-гард: хост не разрешился',
+                extra={'reason': 'dns_error', 'host': host, 'error_type': type(exc).__name__},
+            )
+            raise SourceUnavailableError('Не удалось разрешить хост URL.') from exc
+        self._verify_infos(host, infos)
+        self._remember(host, now)
+
+    def _host_to_resolve(self, url: str) -> str | None:
+        """Вернуть нормализованный хост, если его резолв нужно проверить."""
+        parts = urlsplit(url)
+        host = (parts.hostname or '').rstrip('.').casefold()
+        if not host or self._is_exempt(parts, host):
+            return None
+        return host
+
+    def _cached(self, host: str, now: float) -> bool:
+        """Есть ли свежий положительный результат резолва."""
+        checked_at = self._verified.get(host)
+        return checked_at is not None and now - checked_at < _VERIFIED_TTL_SEC
+
+    @staticmethod
+    def _verify_infos(host: str, infos: Iterable[tuple[object, ...]]) -> None:
+        """Проверить все адреса DNS-ответа на публичность."""
         addresses = {str(info[4][0]) for info in infos}  # type: ignore[index]  # кортеж getaddrinfo
         if not addresses:
             _log.warning('SSRF-гард: хост не разрешился', extra={'reason': 'dns_empty', 'host': host})
@@ -175,13 +218,12 @@ class UrlGuard:
             except ValueError as exc:
                 _log.warning('SSRF-гард: некорректный IP', extra={'reason': 'bad_ip', 'host': host})
                 raise SourceUnavailableError('Некорректный IP-адрес хоста.') from exc
-            if not parsed.is_global or parsed.is_multicast:
+            if is_forbidden_ip(parsed):
                 _log.warning(
                     'SSRF-гард отклонил приватный адрес хоста',
                     extra={'reason': 'private_ip', 'host': host},
                 )
                 raise SourceUnavailableError('Приватные, loopback и link-local адреса запрещены.')
-        self._remember(host, now)
 
     def _remember(self, host: str, now: float) -> None:
         """Запомнить успешную проверку хоста, не давая кэшу расти без границы."""

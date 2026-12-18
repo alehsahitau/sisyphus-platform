@@ -59,8 +59,9 @@ if TYPE_CHECKING:
 #: Числовой уровень `FATAL` (50) — каноническое имя критического уровня в проекте.
 FATAL: int = logging.FATAL
 
-#: Namespace модульных логгеров слоёв, которые не импортируют `src.infrastructure`.
-_SOURCE_NAMESPACE = 'src'
+#: Namespaces модульных логгеров слоёв, которые не импортируют `src.infrastructure`:
+#: `src.*` — приложение, agent_core и UI-адаптер.
+_SOURCE_NAMESPACES: tuple[str, ...] = ('src',)
 logging.addLevelName(FATAL, 'FATAL')
 
 #: Task-local контекст структурированных полей лога (`session_id`, `user_id`, `agent`, `trace_id`, `span_id`).
@@ -547,18 +548,18 @@ def setup_logging(
     resolved = config or LoggingConfig.load()
     logger = _ensure_app_logger(logging.getLogger(name or resolved.name))
     resolved_level = resolved.resolve_level(level)
-    source_logger = logging.getLogger(_SOURCE_NAMESPACE)
 
     if (
         logger.handlers
-        and source_logger.handlers
+        and _source_handlers_ready()
         and not force
         and stream is None
         and json_format is None
         and mask is None
     ):
         logger.setLevel(resolved_level)
-        source_logger.setLevel(resolved_level)
+        for namespace in _SOURCE_NAMESPACES:
+            logging.getLogger(namespace).setLevel(resolved_level)
         return logger
 
     for handler in tuple(logger.handlers):
@@ -568,7 +569,7 @@ def setup_logging(
     logger.setLevel(resolved_level)
     logger.addHandler(build_handler(resolved, stream=stream, json_format=json_format, mask=mask))
     logger.propagate = False
-    _attach_source_namespace(resolved, resolved_level, stream=stream, json_format=json_format, mask=mask)
+    _attach_source_namespaces(resolved, resolved_level, stream=stream, json_format=json_format, mask=mask)
     _attach_root_handler(resolved, resolved_level, stream=stream, json_format=json_format, mask=mask)
 
     for noisy in resolved.noisy_loggers if quiet_loggers is None else quiet_loggers:
@@ -577,7 +578,7 @@ def setup_logging(
     return logger
 
 
-def _attach_source_namespace(
+def _attach_source_namespaces(
     config: LoggingConfig,
     level: int,
     *,
@@ -585,11 +586,12 @@ def _attach_source_namespace(
     json_format: bool | None,
     mask: bool | None,
 ) -> None:
-    """Подключить namespace `src.*` к тому же обработчику, формату и маскированию.
+    """Подключить namespace `src.*` к обработчику приложения.
 
-    Слои `application`/`agent_core` используют стандартный `logging.getLogger(__name__)`,
-    чтобы не импортировать `src.infrastructure`. Без этой привязки их записи уходят в
-    корневой логгер без обработчика и без `MaskingFilter` (PII не маскируется).
+    Слои `application`/`agent_core` и UI-адаптер используют стандартный
+    `logging.getLogger(__name__)`, чтобы не импортировать `src.infrastructure`.
+    Без этой привязки их записи уходят в корневой логгер без обработчика и без
+    `MaskingFilter` (PII не маскируется).
 
     Args:
         config: Конфиг логирования.
@@ -598,13 +600,19 @@ def _attach_source_namespace(
         json_format: Принудительный формат; при `None` решает конфиг.
         mask: Принудительное маскирование; при `None` решает конфиг.
     """
-    source_logger = logging.getLogger(_SOURCE_NAMESPACE)
-    for handler in tuple(source_logger.handlers):
-        source_logger.removeHandler(handler)
-        handler.close()
-    source_logger.setLevel(level)
-    source_logger.addHandler(build_handler(config, stream=stream, json_format=json_format, mask=mask))
-    source_logger.propagate = False
+    for namespace in _SOURCE_NAMESPACES:
+        source_logger = logging.getLogger(namespace)
+        for handler in tuple(source_logger.handlers):
+            source_logger.removeHandler(handler)
+            handler.close()
+        source_logger.setLevel(level)
+        source_logger.addHandler(build_handler(config, stream=stream, json_format=json_format, mask=mask))
+        source_logger.propagate = False
+
+
+def _source_handlers_ready() -> bool:
+    """Проверить, что каждому namespace'у уже назначен обработчик приложения."""
+    return all(logging.getLogger(namespace).handlers for namespace in _SOURCE_NAMESPACES)
 
 
 def _attach_root_handler(
@@ -617,10 +625,10 @@ def _attach_root_handler(
 ) -> None:
     """Подключить маскирующий обработчик к root для логов сторонних библиотек.
 
-    `sisyphus` и `src` не пропагируют записи в root, поэтому дублей нет. Если root
-    уже настроен снаружи (uvicorn, pytest), не переопределяем его: иначе можно
-    потерять обработчики хоста. Уровень root — не ниже `WARNING`, чтобы INFO
-    сторонних библиотек не попадал в журнал без запроса.
+    `sisyphus` и `src` не пропагируют записи в root, поэтому
+    дублей нет. Если root уже настроен снаружи (uvicorn, pytest), не переопределяем
+    его: иначе можно потерять обработчики хоста. Уровень root — не ниже `WARNING`,
+    чтобы INFO сторонних библиотек не попадал в журнал без запроса.
     """
     root = logging.getLogger()
     if root.handlers:
@@ -652,7 +660,7 @@ def get_logger(module: str | None = None, /, **context: Any) -> AppLogger | Cont
     """
     config = LoggingConfig.load()
     root = _ensure_app_logger(logging.getLogger(config.name))
-    if not root.handlers or not logging.getLogger(_SOURCE_NAMESPACE).handlers:
+    if not root.handlers or not _source_handlers_ready():
         setup_logging(config=config)
 
     logger = root if module is None else _ensure_app_logger(logging.getLogger(config.child_name(module)))

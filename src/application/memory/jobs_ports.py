@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from datetime import datetime
     from uuid import UUID
 
@@ -46,6 +47,14 @@ class MemoryJobRepositoryPort(Protocol):
         Job с `lease_until` в будущем не возвращается: для `running` это живой
         lease другого процесса, для `pending` — отложенный повтор (пауза
         записи), а не готовая к исполнению работа.
+        """
+        ...
+
+    async def list_claimable(self, *, now: datetime, limit: int) -> list[MemoryJob]:
+        """Как `list_pending`, но исключает пользователей с `write_paused`.
+
+        Фильтр паузы живёт в хранилище: иначе task-loop читал бы состояние
+        каждого пользователя отдельным запросом на каждом тике.
         """
         ...
 
@@ -136,6 +145,17 @@ class MemoryJobRepositoryPort(Protocol):
         expires_at: datetime,
     ) -> None:
         """Запомнить, что сегмент больше не источник для слота."""
+        ...
+
+    async def suppress_many(
+        self,
+        *,
+        user_id: str,
+        markers: Sequence[tuple[str, str]],
+        now: datetime,
+        expires_at: datetime,
+    ) -> None:
+        """Пакетно запомнить suppression-маркеры `(source_segment_id, slot_key)`."""
         ...
 
     async def is_suppressed(self, *, user_id: str, source_segment_id: str, slot_key: str, now: datetime) -> bool:

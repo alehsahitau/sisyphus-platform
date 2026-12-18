@@ -230,8 +230,8 @@ class MaskingSpanExporter(SpanExporter):
 def attach_masking_exporter(provider: Any) -> None:
     """Обернуть экспортёры процессоров провайдера в `MaskingSpanExporter`.
 
-    Маскирование выполняется на уровне публичного `SpanExporter.export`, поэтому
-    `BoundedAttributes._immutable` и `Status._description` больше не мутируются.
+    Маскирование выполняется на уровне публичного `SpanExporter.export`: исходные
+    `BoundedAttributes._immutable` и `Status._description` не мутируются.
     """
     from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor  # noqa: PLC0415 - ленивый импорт OTel
 
@@ -261,10 +261,10 @@ def attach_masking_exporter(provider: Any) -> None:
 
 
 def mask_span_in_place(span: Any) -> None:
-    """Устаревший in-place маскер; runtime использует `MaskingSpanExporter`.
+    """In-place маскер для обратной совместимости и тестов.
 
-    Функция оставлена для обратной совместимости и тестов; она мутирует
-    `BoundedAttributes._immutable` и `Status._description`.
+    Runtime маскирует спаны через `MaskingSpanExporter`, не мутируя спан; эта
+    функция меняет `BoundedAttributes._immutable` и `Status._description`.
 
     Обходит:
         1. `span._attributes` (с сохранением корреляционных полей `session_id`/`thread_id` в JSON `metadata`);
@@ -307,7 +307,7 @@ def mask_span_in_place(span: Any) -> None:
 
 
 class MaskingSpanProcessor:
-    """Устаревший no-op процессор; маскирование перенесено в `MaskingSpanExporter`."""
+    """No-op процессор обратной совместимости: маскирует `MaskingSpanExporter`."""
 
     def __init__(self) -> None:
         """Предупредить о переходе на `MaskingSpanExporter`."""

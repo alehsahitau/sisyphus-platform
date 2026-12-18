@@ -211,6 +211,48 @@ def test_run_migrations_propagates_wrapper_exit_code(monkeypatch: Any, returncod
     assert excinfo.value.returncode == returncode
 
 
+def test_main_sanitizes_unexpected_exception(monkeypatch: Any, capsys: Any) -> None:
+    """Неожиданная ошибка release санитизирует DSN/пароль и возвращает код, а не traceback."""
+    dsn = 'postgresql://release:super-secret@db:5432/sisyphus'
+    monkeypatch.setattr(release, 'load_env_file', lambda: None)
+    monkeypatch.setenv('DATABASE_URL', dsn)
+    monkeypatch.delenv('MIGRATION_DATABASE_URL', raising=False)
+
+    async def _failed() -> int:
+        raise ValueError(f'не удалось открыть {dsn}')
+
+    monkeypatch.setattr(release, '_release', _failed)
+
+    code = release.main()
+    stderr = capsys.readouterr().err
+
+    assert code == 1
+    assert 'ValueError' in stderr
+    assert 'super-secret' not in stderr
+    assert dsn not in stderr
+
+
+def test_main_sanitizes_runtime_error(monkeypatch: Any, capsys: Any) -> None:
+    """RuntimeError тоже не печатает DSN и пароль в stderr."""
+    dsn = 'postgresql://release:super-secret@db:5432/sisyphus'
+    monkeypatch.setattr(release, 'load_env_file', lambda: None)
+    monkeypatch.setenv('DATABASE_URL', dsn)
+    monkeypatch.delenv('MIGRATION_DATABASE_URL', raising=False)
+
+    async def _failed() -> int:
+        raise RuntimeError(f'не удалось подключиться к {dsn}')
+
+    monkeypatch.setattr(release, '_release', _failed)
+
+    code = release.main()
+    stderr = capsys.readouterr().err
+
+    assert code == 2
+    assert 'RuntimeError' in stderr
+    assert 'super-secret' not in stderr
+    assert dsn not in stderr
+
+
 @pytest.mark.parametrize('returncode', [97, 98])
 def test_main_returns_wrapper_exit_code(monkeypatch: Any, capsys: Any, returncode: int) -> None:
     """CLI возвращает код обёртки для make/shell и печатает причину без DSN."""

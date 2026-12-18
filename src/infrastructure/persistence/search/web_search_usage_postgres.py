@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from src.application.errors import ForbiddenError
+from src.application.errors import ForbiddenError, NotFoundError
 
 if TYPE_CHECKING:
     from psycopg_pool import AsyncConnectionPool
@@ -28,9 +28,20 @@ class PostgresWebSearchUsageRepository:
         """Зарезервировать следующий номер вызова.
 
         Raises:
+            NotFoundError: Разговор не найден.
             ForbiddenError: Разговор уже принадлежит другому пользователю.
         """
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute(
+                'SELECT user_id FROM app.conversations WHERE conversation_id = %s FOR SHARE',
+                (conversation_id,),
+            )
+            owner_row = await cur.fetchone()
+            if owner_row is None:
+                raise NotFoundError('Разговор не найден.')
+            owner = str(owner_row['user_id'] if isinstance(owner_row, dict) else owner_row[0])
+            if owner != user_id:
+                raise ForbiddenError('Разговор принадлежит другому пользователю.')
             await cur.execute(
                 """
                 INSERT INTO app.web_search_usage (conversation_id, user_id, search_calls)

@@ -29,6 +29,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 from urllib.parse import urlsplit
 
+from src.infrastructure.config.app_config import clear_config_cache
+from src.infrastructure.sandbox.settings import SandboxConfig
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
@@ -735,6 +738,32 @@ def _supervise(background: Sequence[_Background]) -> NoReturn:
                 raise SystemExit(f'Процесс «{item.name}» завершился; см. {item.log_path}')
 
 
+def _prepare_optional_sandbox() -> None:
+    """Подготовить sandbox-образ при `SANDBOX_ENABLED=true`; сбой не валит стек.
+
+    Worker/UI затем сами увидят недоступный провайдер и соберут VFS-backend со
+    скиллами (graceful degradation), поэтому подготовка здесь best-effort.
+    """
+    clear_config_cache()
+    try:
+        cfg = SandboxConfig.load()
+    except Exception:  # noqa: BLE001 - некорректный env не должен мешать стеку
+        return
+    if not cfg.enabled:
+        return
+    completed = subprocess.run(
+        (sys.executable, '-m', 'scripts.dev.sandbox_ctl', 'prepare'),
+        cwd=ROOT,
+        check=False,
+    )
+    if completed.returncode != 0:
+        print(
+            '[sandbox] подготовка не удалась; worker продолжит в VFS-режиме со скиллами',
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def _serve(
     plan: Sequence[Step],
     *,
@@ -744,6 +773,7 @@ def _serve(
     with_s3: bool,
 ) -> int:
     """Выполнить подготовку, запустить процессы и держать их до Ctrl+C."""
+    _prepare_optional_sandbox()
     for step in plan:
         _run_step(step)
 

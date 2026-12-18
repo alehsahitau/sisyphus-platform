@@ -19,7 +19,13 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from src.application.conversations.dto import ConversationRecord, FinalReply, MessageRecord
+from src.application.conversations.dto import (
+    CONVERSATION_KIND_CHAT,
+    CONVERSATION_KIND_RESEARCH,
+    ConversationRecord,
+    FinalReply,
+    MessageRecord,
+)
 from src.application.errors import FinalReplyWriteError, RunFinalizeUnavailableError
 from src.application.events import (
     RUNTIME_CONTRACT_CODE,
@@ -50,6 +56,7 @@ if TYPE_CHECKING:
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RunMessageQueuePort
+    from src.application.runs.terminal_hooks import CompositeRunTerminalHook
 
 _log = logging.getLogger(__name__)
 
@@ -73,10 +80,11 @@ class WorkerFinalizeMixin:
     _proposals: ProposalRepositoryPort | None
     _memory_jobs: MemoryJobService | None
     _mcp_credentials: MCPRunCredentialPort | None
-    _goal_progress: Any | None
+    _terminal_hooks: CompositeRunTerminalHook
     _tombstones: DeletionTombstonePort | None
     _flush_tracing: Callable[[], object] | None
     _run_messages: RunMessageQueuePort | None
+    _trace_id_provider: Callable[[], str | None]
 
     async def _flush_traces(self, record: RunRecord) -> None:
         """Отправить трейсы завершённого запуска, не задерживая финал.
@@ -166,6 +174,7 @@ class WorkerFinalizeMixin:
         if not text:
             return None
         now = datetime.now(tz=UTC)
+        kind = CONVERSATION_KIND_RESEARCH if record.execution_class == 'research' else CONVERSATION_KIND_CHAT
         return FinalReply(
             conversation=ConversationRecord(
                 conversation_id=record.conversation_id,
@@ -173,6 +182,7 @@ class WorkerFinalizeMixin:
                 thread_id=record.thread_id,
                 agent_id=record.agent_id,
                 title='',
+                conversation_kind=kind,
                 created_at=record.created_at,
                 updated_at=now,
             ),
@@ -187,6 +197,21 @@ class WorkerFinalizeMixin:
             ),
         )
 
+    def _current_trace_id(self, record: RunRecord) -> str | None:
+        """Прочитать trace_id активного спана запуска, не ломая финал при сбое."""
+        provider: Callable[[], str | None] | None = getattr(self, '_trace_id_provider', None)
+        if provider is None:
+            return None
+        try:
+            value = provider()
+            return value if isinstance(value, str) or value is None else None
+        except Exception as exc:  # noqa: BLE001 - трейс не должен ломать финал запуска
+            _log.warning(
+                'trace id запуска не получен',
+                extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
+            )
+            return None
+
     async def _finalize_with_retry(
         self,
         record: RunRecord,
@@ -196,6 +221,7 @@ class WorkerFinalizeMixin:
         metrics: RunMetrics | None,
         terminal: dict[str, Any],
         final_reply: FinalReply | None,
+        trace_id: str | None,
     ) -> None:
         """Удержать полученный результат и повторять финал при недоступной БД.
 
@@ -214,6 +240,7 @@ class WorkerFinalizeMixin:
                     metrics=metrics,
                     terminal=terminal,
                     final_reply=final_reply,
+                    trace_id=trace_id,
                 )
                 return
             except RunFinalizeUnavailableError as exc:
@@ -259,6 +286,7 @@ class WorkerFinalizeMixin:
         metrics: RunMetrics | None,
         terminal: dict[str, Any],
         final_reply: FinalReply | None,
+        trace_id: str | None,
     ) -> None:
         """Вызвать финализатор с общим набором аргументов."""
         error = terminal.get('error')
@@ -276,6 +304,7 @@ class WorkerFinalizeMixin:
                 else None
             ),
             final_reply=final_reply,
+            trace_id=trace_id,
         )
 
     async def _finalize_history_fallback(
@@ -286,6 +315,7 @@ class WorkerFinalizeMixin:
         *,
         attempted_status: RunStatus,
         event_seq: int,
+        trace_id: str | None,
     ) -> RunStatus:
         """Зафиксировать терминал без атомарной истории и попробовать её отдельно.
 
@@ -312,6 +342,7 @@ class WorkerFinalizeMixin:
             metrics=metrics,
             terminal=payload,
             final_reply=None,
+            trace_id=trace_id,
         )
         _log.warning(
             'запуск зафиксирован без атомарной истории',
@@ -327,6 +358,9 @@ class WorkerFinalizeMixin:
                 agent_id=record.agent_id,
                 run_id=record.run_id,
                 payload=payload,
+                conversation_kind=(
+                    CONVERSATION_KIND_RESEARCH if record.execution_class == 'research' else CONVERSATION_KIND_CHAT
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - терминал уже зафиксирован
             _log.warning(
@@ -345,6 +379,7 @@ class WorkerFinalizeMixin:
         terminal: dict[str, Any],
     ) -> None:
         """Записать терминальное событие и применить статус запуска."""
+        trace_id = self._current_trace_id(record)
         status = normalize_run_status(
             terminal.get('status'),
             run_id=record.run_id,
@@ -364,6 +399,9 @@ class WorkerFinalizeMixin:
                 agent_id=record.agent_id,
                 run_id=record.run_id,
                 payload=terminal,
+                conversation_kind=(
+                    CONVERSATION_KIND_RESEARCH if record.execution_class == 'research' else CONVERSATION_KIND_CHAT
+                ),
             )
             if not history_ok and status is RunStatus.COMPLETED:
                 # Не выдаём completed, если ответ не восстановить после reload.
@@ -398,6 +436,7 @@ class WorkerFinalizeMixin:
                     metrics=metrics,
                     terminal=terminal,
                     final_reply=final_reply,
+                    trace_id=trace_id,
                 )
                 finalized = True
             except FinalReplyWriteError as exc:
@@ -416,6 +455,7 @@ class WorkerFinalizeMixin:
                         metrics=metrics,
                         terminal=terminal,
                         final_reply=final_reply,
+                        trace_id=trace_id,
                     )
                     finalized = True
                 except FinalReplyWriteError as exc:
@@ -430,9 +470,14 @@ class WorkerFinalizeMixin:
                         terminal,
                         attempted_status=status,
                         event_seq=event.seq,
+                        trace_id=trace_id,
                     )
                     finalized = True
-            if finalized_status is RunStatus.COMPLETED and self._memory_jobs is not None:
+            if (
+                finalized_status is RunStatus.COMPLETED
+                and self._memory_jobs is not None
+                and record.execution_class != 'research'
+            ):
                 if await self._user_deleted(record.user_id):
                     _log.info(
                         'memory jobs не создаются: аккаунт удалён',
@@ -505,25 +550,21 @@ class WorkerFinalizeMixin:
                     extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
                 )
         if terminal_status:
-            if self._goal_progress is not None:
+            if not self._terminal_hooks.empty:
                 try:
                     terminal_state = replace(record, status=finalized_status)
                     started = record.started_at or record.created_at
                     wall_sec = max(int((datetime.now(tz=UTC) - started).total_seconds()), 0) if started else 0
-                    await self._goal_progress.on_run_terminal(
+                    await self._terminal_hooks.on_run_terminal(
                         terminal_state,
                         tokens=metrics.total_tokens if metrics is not None else 0,
                         cost_usd=metrics.cost_usd if metrics is not None else None,
                         wall_sec=wall_sec,
                     )
-                except Exception as goal_exc:  # noqa: BLE001 - прогресс цели не отменяет финал
+                except Exception as hook_exc:  # noqa: BLE001 - хуки не отменяют финал
                     _log.warning(
-                        'прогресс цели не обновлён',
-                        extra={
-                            'run_id': record.run_id,
-                            'goal_id': record.goal_id,
-                            'error_type': type(goal_exc).__name__,
-                        },
+                        'терминальные хуки запуска не выполнены',
+                        extra={'run_id': record.run_id, 'error_type': type(hook_exc).__name__},
                     )
             await self._flush_traces(record)
             error = terminal.get('error')

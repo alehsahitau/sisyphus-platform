@@ -59,6 +59,7 @@ OWNERS: frozenset[str] = frozenset(
         'llm',
         'notifications',
         'goals',
+        'research',
         'persistence',
     }
 )
@@ -66,6 +67,7 @@ OWNERS: frozenset[str] = frozenset(
 #: Метки сроков: значение в каталоге → фраза, которую обязана содержать документация.
 RETENTION_LABELS: dict[str, str] = {
     'account': 'до удаления аккаунта',
+    'account + 30 days after revoke': 'до удаления аккаунта + 30 дней после отзыва',
     'conversation': 'до удаления разговора',
     'run': 'до терминала запуска',
     '1 day after run': 'сутки после терминала запуска',

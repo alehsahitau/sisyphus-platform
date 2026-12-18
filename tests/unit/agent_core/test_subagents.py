@@ -98,7 +98,7 @@ async def test_build_agent_propagates_soft_budgets_to_handle() -> None:
 
 
 async def test_reviewer_inherits_only_read_only_evidence_tool() -> None:
-    """Reviewer получает из инструментов родителя только read-only профиль CV."""
+    """Reviewer получает из инструментов родителя только разрешённое read-only чтение."""
     captured: dict[str, Any] = {}
 
     async def fake_builder(spec: AgentSpec, **kwargs: Any) -> Any:
@@ -108,12 +108,12 @@ async def test_reviewer_inherits_only_read_only_evidence_tool() -> None:
 
     parent_tools = (
         SimpleNamespace(name='search_memory'),
-        SimpleNamespace(name='propose_cv_patch'),
+        SimpleNamespace(name='apply_change'),
         SimpleNamespace(name='search_public_web'),
     )
     reviewer = SubAgentSpec(
         name='reviewer',
-        description='Проверка диффа CV',
+        description='Проверка изменений',
         system_prompt='Ты ревьюер.',
         inherit_tools=True,
         inherit_tool_names=('search_memory',),
@@ -190,7 +190,7 @@ async def test_inherit_tools_without_allow_list_inherits_nothing() -> None:
         config=AgentRuntimeConfig.load(),
         depth=0,
         build_agent=fake_builder,
-        parent_tools=(SimpleNamespace(name='propose_cv_patch'),),
+        parent_tools=(SimpleNamespace(name='apply_change'),),
     )
 
     assert captured['spec'].tools == ()
@@ -205,8 +205,8 @@ def test_reviewer_cannot_inherit_write_tools() -> None:
             system_prompt='Ты ревьюер.',
             middleware_profile='reviewer',
             inherit_tools=True,
-            inherit_tool_names=('propose_cv_patch',),
-            capabilities=AgentCapabilities(side_effect_tools=('propose_cv_patch',)),
+            inherit_tool_names=('propose_memory',),
+            capabilities=AgentCapabilities(side_effect_tools=('propose_memory',)),
         )
 
 

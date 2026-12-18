@@ -36,6 +36,28 @@ _AUDIO_SUFFIXES: dict[str, str] = {
 }
 
 
+def _duration_of(info: Any) -> float:
+    """Извлечь общую длительность записи из ответа модели; `0` — неизвестна."""
+    try:
+        return float(getattr(info, 'duration', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _close_segments(segments: Any) -> None:
+    """Закрыть ленивый генератор сегментов, чтобы декодер отпустил ресурсы."""
+    close = getattr(segments, 'close', None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception as exc:  # noqa: BLE001 - закрытие best-effort не должно маскировать исходную ошибку
+        _log.debug(
+            'голосовой ввод: генератор сегментов закрыт с ошибкой',
+            extra={'error_type': type(exc).__name__},
+        )
+
+
 class WhisperTranscriber:
     """Распознавание коротких записей через `faster-whisper`.
 
@@ -103,23 +125,30 @@ class WhisperTranscriber:
             raise SpeechRejectedError('too_large', 'Запись слишком большая.')
         suffix = self.suffix_for(content_type)
         model = self._load()
+        # Блокировка держится до конца обхода ленивого генератора: декодирование
+        # следующего сегмента тоже занимает потоки CTranslate2.
         with self._infer_lock:
-            segments, _info = model.transcribe(
+            segments, info = model.transcribe(
                 io.BytesIO(audio),
                 language=self._config.language or None,
                 beam_size=self._config.beam_size,
                 vad_filter=self._config.vad_filter,
                 condition_on_previous_text=False,
             )
-        parts: list[str] = []
-        duration = 0.0
-        for segment in segments:
-            duration = max(duration, float(getattr(segment, 'end', 0.0) or 0.0))
-            if duration > self._config.max_audio_seconds:
-                raise SpeechRejectedError('too_long', 'Запись слишком длинная.')
-            text = str(getattr(segment, 'text', '') or '').strip()
-            if text:
-                parts.append(text)
+            try:
+                duration = _duration_of(info)
+                if duration > self._config.max_audio_seconds:
+                    raise SpeechRejectedError('too_long', 'Запись слишком длинная.')
+                parts: list[str] = []
+                for segment in segments:
+                    end = float(getattr(segment, 'end', 0.0) or 0.0)
+                    if end > self._config.max_audio_seconds:
+                        raise SpeechRejectedError('too_long', 'Запись слишком длинная.')
+                    text = str(getattr(segment, 'text', '') or '').strip()
+                    if text:
+                        parts.append(text)
+            finally:
+                _close_segments(segments)
         transcript = ' '.join(parts).strip()
         if not transcript:
             raise SpeechRejectedError('empty_transcript', 'В записи не распознано речи.')

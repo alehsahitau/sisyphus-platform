@@ -127,7 +127,7 @@ def test_secret_names_are_detected(name: str) -> None:
         'PHOENIX_SQL_DATABASE_URL',
         'LLM_OLLAMA__BASE_URL',
         'SEARCH_DDG_FALLBACK_BACKEND',
-        'SISYPHUS_PDF_FONT_PATH',
+        'SISYPHUS_WSL_DISTRO',
     ],
 )
 def test_external_consumers_are_not_encrypted(name: str) -> None:

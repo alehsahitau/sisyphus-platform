@@ -51,7 +51,7 @@ def _memory_service(
     clock: _Clock,
 ) -> tuple[MemoryService, MemoryJobService, InMemoryMemoryJobRepository]:
     records = InMemoryMemoryRepository()
-    jobs_repo = InMemoryMemoryJobRepository()
+    jobs_repo = InMemoryMemoryJobRepository(memory=records)
     memory = MemoryService(
         repository=records,
         jobs=jobs_repo,
@@ -84,7 +84,7 @@ async def test_run_queue_maps_claim_heartbeat_and_reconcile() -> None:
         user_id='usr-1',
         agent_id='assistant',
     )
-    await coordinator.save_input(run_id=record.run_id, prompt='Разбери резюме')
+    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу')
     queue = RunTaskQueue(runs=coordinator, worker_id='worker-a')
 
     tasks = await queue.list_claimable(now=_NOW, limit=10)

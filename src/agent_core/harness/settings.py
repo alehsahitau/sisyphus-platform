@@ -4,9 +4,10 @@
 `deepseek`, `openai_compatible` / `custom`) с декларативными правилами
 поведения агентного рантайма (`create_deep_agent` из `deepagents`):
 
-    * `ollama` (по умолчанию `qwen3:8b-q4_K_M` под 6GB VRAM) — Hermes tool-calling,
-      запрет текстового ReAct со стоп-словами внутри `<think>`, очистка
-      XML-тегов `<think>`/`<thinking>`, ограниченный `num_ctx` (`4096..8192`);
+    * `ollama` (opt-in локальный сервинг; семейство определяет модель) — для
+      `qwen3` Hermes tool-calling, запрет текстового ReAct со стоп-словами
+      внутри `<think>`, очистка XML-тегов `<think>`/`<thinking>`, ограниченный
+      `num_ctx` (`4096..8192`);
     * `mistral` (`mistral-large-latest`, `codestral`) — строгая нормализация
       JSON Schema Draft-07 с `additionalProperties: false`, блокировка
       вызова инструментов для `codestral`;
@@ -147,7 +148,7 @@ class HarnessConfig(BaseAppConfig):
         strict_codestral_tool_rejection: Поднимать ли исключение при передаче tools в `Codestral`.
         apply_run_reasoning: Применять ли выбранный на запуск reasoning через middleware.
         think: Глобальные настройки `ThinkMiddleware`.
-        ollama: Профиль для локального сервинга Ollama (`qwen3:8b-q4_K_M`).
+        ollama: Профиль для локального сервинга Ollama (opt-in; допускает любое `family`).
         mistral: Профиль для Mistral AI (`mistral-large-latest`).
         codestral: Профиль для моделей семейства Codestral.
         openai: Профиль для OpenAI (`gpt-4.1-mini`, `gpt-4o`).
@@ -227,24 +228,46 @@ class HarnessConfig(BaseAppConfig):
         """Проверить архитектурные инварианты правил `HarnessProfile`.
 
         `family` в секции определяет, какой протокол она описывает: от него
-        зависит passback `reasoning_content` и атрибуты спанов. Рассинхрон
-        «секция claude с family=qwen3» молча включил бы чужое middleware.
+        зависит passback `reasoning_content` и атрибуты спанов. Правила
+        семейства `qwen3` обязательны в любой секции, объявившей это семейство;
+        секция `ollama` может описывать любое семейство.
 
         Raises:
             ValueError: При нарушении обязательных ограничений провайдеров или
                 несоответствии `family` имени секции.
         """
-        if self.ollama.tool_call_format is not ToolCallFormat.HERMES:
-            raise ValueError('Профиль ollama (Qwen3) обязан использовать tool_call_format="hermes"')
-        if not self.ollama.forbid_react_stopwords:
-            raise ValueError('Профиль ollama (Qwen3) обязан запрещать ReAct stop-слова (forbid_react_stopwords=True)')
+        for section_name in (
+            'ollama',
+            'mistral',
+            'codestral',
+            'openai',
+            'openai_reasoning',
+            'deepseek',
+            'deepseek_reasoner',
+            'claude',
+            'kimi_k3',
+            'glm_53',
+            'deepseek_v4',
+            'openai_compatible',
+        ):
+            section = getattr(self, section_name, None)
+            if section is None or section.family is not ModelFamily.QWEN3:
+                continue
+            if section.tool_call_format is not ToolCallFormat.HERMES:
+                raise ValueError(
+                    f'Секция {section_name!r} (семейство qwen3) обязана использовать tool_call_format="hermes"'
+                )
+            if not section.forbid_react_stopwords:
+                raise ValueError(
+                    f'Секция {section_name!r} (семейство qwen3) обязана запрещать ReAct stop-слова '
+                    '(forbid_react_stopwords=True)'
+                )
         if not self.mistral.strict_json_schema:
             raise ValueError('Профиль mistral обязан требовать strict_json_schema=True (additionalProperties: false)')
         if self.codestral.supports_tool_calling:
             raise ValueError('Профиль codestral не поддерживает вызов инструментов (supports_tool_calling=False)')
 
         expected_family = {
-            'ollama': ModelFamily.QWEN3,
             'mistral': ModelFamily.MISTRAL,
             'codestral': ModelFamily.CODESTRAL,
             'openai': ModelFamily.OPENAI_GPT,

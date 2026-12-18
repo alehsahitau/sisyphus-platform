@@ -528,7 +528,7 @@ def _command(*, conversation: str, user: str, key: str) -> SubmitTurnCommand:
         user_role='user',
         conversation_id=conversation,
         thread_id=conversation,
-        prompt='Разбери резюме',
+        prompt='Разбери задачу',
         modes={'agent': _AGENT},
         idempotency_key=key,
     )
@@ -679,7 +679,7 @@ def test_retry_same_key_after_history_failure_creates_one_run_and_one_message(
     assert inputs == 1
     assert messages == 1
     assert stored_conversations == 1
-    assert prompt == 'Разбери резюме'
+    assert prompt == 'Разбери задачу'
     assert fingerprint == command_fingerprint(command, agent_id=_AGENT)
 
 
@@ -826,3 +826,70 @@ def test_tombstoned_conversation_accept_writes_no_history(
     runs, inputs, messages = selector_run(_scenario())
 
     assert (runs, inputs, messages) == (0, 0, 0)
+
+
+def test_repeat_same_key_returns_same_required_credentials(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Повтор ключа возвращает тот же запуск с теми же именами ключей, без второго."""
+    ns = run_namespace
+    conversation = ns.conversation('credentials-repeat')
+    user = ns.user('a')
+    key = ns.name('key')
+    _register_cleanup(cleanup_registry, ns)
+    command = _command(conversation=conversation, user=user, key=key)
+
+    async def _scenario() -> tuple[str, str, tuple[str, ...], tuple[str, ...], int]:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            use_case, _coordinator, _conversations, _history, _runs, _uow = _open_acceptor(
+                pool, credentials=_Resolver(('llm:opencode', 'mcp:srv-1'))
+            )
+            first = await use_case.execute(command)
+            repeat = await use_case.execute(command)
+            runs = await _count(pool, 'SELECT count(*) AS n FROM app.runs WHERE conversation_id = %s', (conversation,))
+            return first.run_id, repeat.run_id, first.required_credentials, repeat.required_credentials, runs
+        finally:
+            await pool.close()
+
+    first_id, repeat_id, first_names, repeat_names, runs = selector_run(_scenario())
+
+    assert first_id == repeat_id
+    assert first_names == repeat_names == ('llm:opencode', 'mcp:srv-1')
+    assert runs == 1
+
+
+def test_required_credentials_do_not_leak_between_runs(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Имена ключей принадлежат своему запуску: второй user/run их не наследует."""
+    ns = run_namespace
+    first_conversation = ns.conversation('credentials-a')
+    second_conversation = ns.conversation('credentials-b')
+    _register_cleanup(cleanup_registry, ns)
+
+    async def _scenario() -> tuple[tuple[str, ...], tuple[str, ...]]:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            first_use_case, *_first_stack = _open_acceptor(pool, credentials=_Resolver(('llm:mistral',)))
+            second_use_case, *_second_stack = _open_acceptor(pool, credentials=_Resolver(('mcp:srv-b',)))
+            first = await first_use_case.execute(
+                _command(conversation=first_conversation, user=ns.user('a'), key=ns.name('key-a'))
+            )
+            second = await second_use_case.execute(
+                _command(conversation=second_conversation, user=ns.user('b'), key=ns.name('key-b'))
+            )
+            return first.required_credentials, second.required_credentials
+        finally:
+            await pool.close()
+
+    first_names, second_names = selector_run(_scenario())
+
+    assert first_names == ('llm:mistral',)
+    assert second_names == ('mcp:srv-b',)

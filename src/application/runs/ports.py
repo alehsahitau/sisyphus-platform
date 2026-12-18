@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
 
@@ -239,13 +239,22 @@ class RunRepositoryPort(Protocol):
         """
         ...
 
-    async def requeue(self, *, run_id: str, decisions: Sequence[Mapping[str, str]], now: datetime) -> RunRecord | None:
+    async def requeue(
+        self,
+        *,
+        run_id: str,
+        decisions: Sequence[Mapping[str, str]],
+        now: datetime,
+        secrets: Mapping[str, str] | None = None,
+    ) -> RunRecord | None:
         """Вернуть `awaiting_decision` в очередь на возобновление с решениями HITL.
 
         Переводит запуск в `accepted`, сохраняет `resume_payload`, сбрасывает
-        `resume_count` и снимает устаревший маркер checkpoint-resume. `None` —
-        запуск не найден или уже не ждёт решения (идемпотентность повторного
-        клика — на уровне use case).
+        `resume_count` и снимает устаревший маркер checkpoint-resume. Секреты
+        resume пишутся той же операцией: при отказе или проигранной гонке
+        (статус уже не `awaiting_decision`) они не остаются в хранилище.
+        `None` — запуск не найден или уже не ждёт решения (идемпотентность
+        повторного клика — на уровне use case).
         """
         ...
 
@@ -338,6 +347,7 @@ class RunRepositoryPort(Protocol):
         error_code: str | None = None,
         error_message: str | None = None,
         attempt: int | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord | None:
         """Сменить статус запуска (терминальный или `awaiting_decision`).
 
@@ -345,7 +355,8 @@ class RunRepositoryPort(Protocol):
         `attempt` — только указанной попытке, иначе протухший процесс выглядел
         бы владельцем после перехвата. Терминальный переход снимает
         `steer_requested_at` так же, как `finalize`: просьбу «доставить сейчас»
-        после финала обслуживать некому.
+        после финала обслуживать некому. `trace_id` пишется через COALESCE:
+        `None` не затирает уже сохранённый идентификатор трейса.
 
         Returns:
             Обновлённую запись, уже достигнутый статус (идемпотентный повтор)
@@ -391,6 +402,7 @@ class RunFinalizerPort(Protocol):
         resume_payload: dict[str, object] | None = None,
         attempt: int | None = None,
         final_reply: FinalReply | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord | None:
         """Зафиксировать терминальное событие и статус, удалить вход при терминале.
 
@@ -403,6 +415,8 @@ class RunFinalizerPort(Protocol):
         HITL не теряется между финалом и следующим сегментом.
         `final_reply` пишется в `app.conversations`/`app.messages` той же
         транзакцией: иначе `completed` мог бы пережить сбой записи истории.
+        `trace_id` сохраняется через COALESCE: `None` при resume не затирает
+        ранее записанный trace id.
 
         Терминальная реализация может сама закрыть остаток очереди сообщений
         (`app.run_messages: queued → cancelled`) и объявить это признаком
@@ -427,17 +441,23 @@ class RunMessageQueuePort(Protocol):
         *,
         idempotency_key: str,
         limit: int,
+        fingerprint: str | None = None,
+        record_history: Callable[[ConversationRepositoryPort], Awaitable[None]] | None = None,
     ) -> QueuedRunMessage:
-        """Поставить сообщение в очередь атомарно с проверкой лимита и статуса.
+        """Поставить сообщение в очередь атомарно с проверкой лимита, статуса и истории.
 
         Повтор ключа возвращает существующее сообщение даже при полной очереди и
-        терминальном запуске: оно было принято, когда запуск ещё исполнялся.
-        Проверка лимита, терминального статуса и вставка — одна операция, иначе
-        две параллельные постановки обходили бы предел, а сообщение, попавшее в
-        окно между чтением статуса и финалом, оседало бы `queued` навсегда.
+        закрытом запуске: оно было принято, когда запуск ещё исполнялся. Тот же
+        ключ с другим содержимым — `IdempotencyConflictError`. Проверка лимита,
+        статуса, вставка и запись истории (`record_history` получает
+        транзакционно-связанное хранилище разговоров) — одна операция, иначе две
+        параллельные постановки обходили бы предел, а сбой истории оставлял бы
+        сообщение в очереди без пользовательского хода.
 
         Raises:
-            InvalidCommandError: Очередь заполнена или запуск уже терминальный.
+            IdempotencyConflictError: Ключ уже связан с сообщением другого текста.
+            InvalidCommandError: Очередь заполнена, запуск не принимает сообщения
+                или повтор пришёл после обнуления текста.
         """
         ...
 
@@ -471,9 +491,17 @@ class RunMessageQueuePort(Protocol):
 class RunEventStorePort(Protocol):
     """Журнал application-событий запуска."""
 
-    async def append(self, events: Sequence[RunEventRecord], *, lease: RunLease | None = None) -> int:
-        """Добавить события и вернуть последний `seq` (идемпотентно по `event_id`).
+    async def append(
+        self,
+        events: Sequence[RunEventRecord],
+        *,
+        lease: RunLease | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Добавить события, обновить `last_seq` запуска и вернуть последний `seq`.
 
+        Запись идемпотентна по `event_id`. Курсор `app.runs.last_seq` обновляется
+        в той же операции; при переданном `now` обновляется и `updated_at`.
         Если передан `lease`, событие принимается только от владельца текущей
         попытки; в противном случае возвращается `-1` без записи.
         """

@@ -1,7 +1,7 @@
 """Каталог application-событий, конверт и фабрика последовательности (`seq`).
 
 Конверт — стабильный контракт между рантаймом агента и любым UI (Reflex,
-будущий HTTP-клиент). Правила контракта доставки:
+HTTP-клиент). Правила контракта доставки:
 
     1. `seq` монотонен внутри одного `run_id` и начинается с 0.
     2. `event_id` уникален; клиент дедуплицирует по нему и по `seq`.
@@ -62,6 +62,7 @@ class EventKind(StrEnum):
     RUN_ACCEPTED = 'run.accepted'
     RUN_STATUS = 'run.status'
     MESSAGE_DELTA = 'message.delta'
+    REASONING_DELTA = 'reasoning.delta'
     MESSAGE_FINAL = 'message.final'
     TOOL_START = 'tool.start'
     TOOL_RESULT = 'tool.result'
@@ -101,6 +102,12 @@ class MessageDeltaPayload(TypedDict):
     text: str
 
 
+class ReasoningDeltaPayload(TypedDict):
+    """Поля `reasoning.delta`: фрагмент рассуждений корневого агента."""
+
+    text: str
+
+
 class MessageFinalPayload(TypedDict):
     """Поля `message.final`: финальный модельный текст ассистента."""
 
@@ -125,7 +132,15 @@ class ApprovalRequestedPayload(TypedDict):
 
 
 class ApprovalResolvedPayload(TypedDict):
-    """Зарезервированный payload `approval.resolved`: полей пока нет."""
+    """Поля `approval.resolved`: решения по batch'у без комментариев и текста.
+
+    `decisions` сопоставляет `proposal_id` с `approve`/`reject`; свободный
+    комментарий пользователя в событие не попадает.
+    """
+
+    proposal_ids: list[str]
+    decisions: dict[str, str]
+    agent_id: str
 
 
 class ArtifactReferencePayload(TypedDict):
@@ -138,6 +153,31 @@ class RunTerminalErrorPayload(TypedDict):
     code: str
     message: str
     details: NotRequired[dict[str, Any]]
+
+
+#: Коды, которые продюсеры кладут в `run.terminal.error.code`: закрытый
+#: контракт UI-перевода (новый код добавляется сюда и в каталог i18n).
+RUN_TERMINAL_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        'account_deleted',
+        'approval_expired',
+        'cancelled',
+        'forbidden',
+        'graph_drained',
+        'input_missing',
+        'internal',
+        'invalid_command',
+        'lease_expired',
+        'not_found',
+        'profile_deleted',
+        'proposal_partial',
+        'proposal_unavailable',
+        'provider_unavailable',
+        'recursion_limit_exceeded',
+        'runtime_contract',
+        'steer_limit',
+    }
+)
 
 
 class RunUsagePayload(TypedDict, total=False):
@@ -188,6 +228,7 @@ type EventPayload = (
     RunAcceptedPayload
     | RunStatusPayload
     | MessageDeltaPayload
+    | ReasoningDeltaPayload
     | MessageFinalPayload
     | ToolStartPayload
     | ToolResultPayload
@@ -206,12 +247,13 @@ type EventPayload = (
 )
 
 #: Реестр `kind → TypedDict`: расширяется вместе с каталогом, удалять записи нельзя.
-#: Зарезервированные события держат пустой тип до реализации.
+#: Зарезервированные события держат пустой тип до реализации (сейчас — `artifact.reference`).
 PAYLOAD_TYPES: Final[Mapping[EventKind, type]] = MappingProxyType(
     {
         EventKind.RUN_ACCEPTED: RunAcceptedPayload,
         EventKind.RUN_STATUS: RunStatusPayload,
         EventKind.MESSAGE_DELTA: MessageDeltaPayload,
+        EventKind.REASONING_DELTA: ReasoningDeltaPayload,
         EventKind.MESSAGE_FINAL: MessageFinalPayload,
         EventKind.TOOL_START: ToolStartPayload,
         EventKind.TOOL_RESULT: ToolResultPayload,
@@ -463,7 +505,9 @@ __all__ = [
     'EVENT_SCHEMA_VERSION',
     'PAYLOAD_TYPES',
     'RUNTIME_CONTRACT_CODE',
+    'RUN_TERMINAL_ERROR_CODES',
     'TERMINAL_RUN_STATUSES',
+    'TRANSIENT_EVENT_KINDS',
     'ApprovalRequestedPayload',
     'ApprovalResolvedPayload',
     'ArtifactReferencePayload',
@@ -473,6 +517,7 @@ __all__ = [
     'EventPayload',
     'MessageDeltaPayload',
     'MessageFinalPayload',
+    'ReasoningDeltaPayload',
     'RunAcceptedPayload',
     'RunStatus',
     'RunStatusPayload',

@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from deepagents.backends.composite import CompositeBackend
@@ -22,6 +22,9 @@ from src.agent_core.skills import (
     build_agent_backend,
 )
 from tests.unit.agent_core._fakes import ToolSupportingFakeModel
+
+if TYPE_CHECKING:
+    from importlib.resources.abc import Traversable
 
 _SKILL_MD = '/assistant/structured-plan/SKILL.md'
 
@@ -90,9 +93,80 @@ def test_download_files_for_skills_middleware() -> None:
     assert responses[1].error == 'file_not_found'
 
 
+def test_grep_is_case_sensitive_by_default_and_honours_ignore_case() -> None:
+    """`ignore_case` — явный opt-in вместо изменения поведения поиска по умолчанию."""
+    backend = PackagedSkillsBackend()
+
+    assert backend.grep('WRITE_TODOS').matches == []
+    matches = backend.grep('WRITE_TODOS', ignore_case=True).matches
+
+    assert matches
+    assert any('write_todos' in match['text'] for match in matches)
+
+
+class _FakeFile:
+    """Файл в памяти для точных границ `grep`; backend читает его через `read_bytes`."""
+
+    def __init__(self, name: str, payload: bytes) -> None:
+        self.name = name
+        self._payload = payload
+
+    def is_dir(self) -> bool:
+        return False
+
+    def is_file(self) -> bool:
+        return True
+
+    def read_bytes(self) -> bytes:
+        return self._payload
+
+    def joinpath(self, child: str) -> Traversable:
+        raise AssertionError('файл не расширяется вложенными путями')
+
+
+class _FakeDir:
+    """Каталог в памяти с известным набором детей: границы `max_count` воспроизводимы."""
+
+    def __init__(self, name: str, children: tuple[Any, ...]) -> None:
+        self.name = name
+        self._children = children
+
+    def is_dir(self) -> bool:
+        return True
+
+    def is_file(self) -> bool:
+        return False
+
+    def read_bytes(self) -> bytes:
+        return b''
+
+    def iterdir(self) -> Any:
+        return iter(self._children)
+
+    def joinpath(self, child: str) -> Traversable:
+        return cast('Traversable', next(item for item in self._children if item.name == child))
+
+
+def test_grep_exact_cap_is_complete_and_over_cap_truncates() -> None:
+    """Ровно cap совпадений — полный результат; усечение доказывает только (cap+1)-е."""
+    lines = '\n'.join(f'needle marker {i}' for i in range(3))
+    root: Traversable = cast('Traversable', _FakeDir('', (_FakeFile('doc.md', lines.encode('utf-8')),)))
+    backend = PackagedSkillsBackend(root=root)
+
+    exact = backend.grep('needle', max_count=3)
+    over = backend.grep('needle', max_count=2)
+
+    assert exact.matches is not None
+    assert over.matches is not None
+    assert len(exact.matches) == 3
+    assert exact.truncated is False
+    assert len(over.matches) == 2
+    assert over.truncated is True
+
+
 @pytest.mark.parametrize(
     'method',
-    ['ls', 'read', 'download', 'write'],
+    ['ls', 'read', 'download', 'write', 'agrep'],
 )
 async def test_async_surface_mirrors_sync(method: str) -> None:
     """Async-методы отдают те же результаты, что синхронные."""
@@ -104,6 +178,8 @@ async def test_async_surface_mirrors_sync(method: str) -> None:
         assert (await backend.aread(_SKILL_MD)).error is None
     elif method == 'download':
         assert (await backend.adownload_files([_SKILL_MD]))[0].error is None
+    elif method == 'agrep':
+        assert (await backend.agrep('WRITE_TODOS', ignore_case=True)).matches
     else:
         assert (await backend.awrite('/x.md', 'y')).error
 

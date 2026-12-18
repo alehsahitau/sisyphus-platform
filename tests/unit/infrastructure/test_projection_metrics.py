@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 
 from src.application.events import EventKind
 from src.infrastructure.agent_runtime.projection import _ProjectionAccumulator
+
+if TYPE_CHECKING:
+    from langchain_core.messages.ai import UsageMetadata
 
 
 def _call(call_id: str, name: str) -> dict[str, object]:
@@ -51,6 +55,17 @@ def test_first_token_is_recorded_once() -> None:
 
     assert first is not None
     assert accumulator.first_token_sec == first
+
+
+def test_auto_generated_message_ids_do_not_double_count_usage() -> None:
+    """auto-id langchain-core не идентифицирует ответ: usage дельты и снимка — один."""
+    accumulated = _ProjectionAccumulator()
+    usage: UsageMetadata = {'input_tokens': 7, 'output_tokens': 3, 'total_tokens': 10}
+
+    accumulated.events_for('messages', AIMessageChunk(content='Готово', usage_metadata=usage))
+    accumulated.events_for('values', {'messages': [AIMessage(content='Готово', usage_metadata=usage)]})
+
+    assert accumulated.usage_payload() == usage
 
 
 def test_tool_failures_count_only_error_outcomes() -> None:

@@ -161,7 +161,7 @@ def test_history_service_roundtrip_acl_and_caveat_on_postgres(
                 payload={
                     'status': 'degraded',
                     'final_text': 'частичный',
-                    'answer_caveat': 'Не удалось проверить: вакансия.',
+                    'answer_caveat': 'Не удалось проверить: память.',
                 },
             )
             assert await history.record_final_reply(
@@ -240,7 +240,7 @@ def test_history_service_roundtrip_acl_and_caveat_on_postgres(
 
     assert roles == ['user', 'assistant', 'assistant']
     assert seqs == sorted(seqs)
-    assert caveat == 'Не удалось проверить: вакансия.'
+    assert caveat == 'Не удалось проверить: память.'
     assert first_content == 'Покажи профиль'
     assert set(listed) == {f'{prefix}conv', f'{prefix}conv-2', f'{prefix}conv-3'}
     assert second_title == 'Первый вопрос'

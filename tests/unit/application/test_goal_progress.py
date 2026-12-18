@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.support.storage import InMemoryConversationRepository
 from tests.support.storage.goals_store import InMemoryGoalRepository
 
 from src.application.errors import InvalidCommandError
@@ -101,6 +102,7 @@ def _service(repository: InMemoryGoalRepository, artifacts: _Artifacts | None = 
     return GoalService(
         repository=repository,
         artifacts=artifacts or _Artifacts(),
+        conversations=InMemoryConversationRepository(),
         notifier=_Notifier(),
         clock=lambda: _NOW,
         id_factory=lambda: f'goal_{next(counter)}',
@@ -114,7 +116,7 @@ async def _draft(repository: InMemoryGoalRepository, service: GoalService) -> An
             user_id='user-a',
             conversation_id='conv-1',
             agent_id='assistant',
-            title='Вариант резюме',
+            title='Вариант плана',
             result_contract='Подготовить вариант на подтверждённых фактах',
         )
     )
@@ -129,6 +131,7 @@ async def test_completed_run_with_artifact_goes_to_review() -> None:
     service = GoalService(
         repository=repository,
         artifacts=_Artifacts({('variant-1', 'user-a', 2)}),
+        conversations=InMemoryConversationRepository(),
         notifier=notifier,
         clock=lambda: _NOW,
         id_factory=lambda: 'goal_1',
@@ -159,6 +162,7 @@ async def test_degraded_run_pauses_even_with_artifact() -> None:
     service = GoalService(
         repository=repository,
         artifacts=_Artifacts({('variant-1', 'user-a', 1)}),
+        conversations=InMemoryConversationRepository(),
         clock=lambda: _NOW,
         id_factory=lambda: 'goal_1',
     )
@@ -258,7 +262,7 @@ async def test_start_failure_pauses_goal() -> None:
             user_id='user-a',
             conversation_id='conv-1',
             agent_id='assistant',
-            title='Вариант резюме',
+            title='Вариант плана',
             result_contract='Подготовить вариант',
         )
     )
@@ -285,7 +289,7 @@ async def test_start_goal_emits_run_with_goal_and_marks_running() -> None:
             user_id='user-a',
             conversation_id='conv-1',
             agent_id='assistant',
-            title='Вариант резюме',
+            title='Вариант плана',
             result_contract='Подготовить вариант',
         )
     )
@@ -398,7 +402,7 @@ async def test_multi_step_goal_starts_next_run() -> None:
             agent_id='assistant',
             title='Собрать пакет',
             result_contract='Сравнить и подготовить',
-            steps=('Изучить профиль', 'Подготовить документ'),
+            steps=('Изучить задачу', 'Подготовить документ'),
         )
     )
     await service.start(user_id='user-a', goal_id=goal.goal_id)

@@ -6,14 +6,12 @@ reconcile/TTL, memory jobs и разрешение режима исполнен
 
 from __future__ import annotations
 
+import inspect
 import os
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from src.infrastructure.config.app_config import TRUTHY_VALUES, Environment, detect_profile
 from src.infrastructure.logging import get_logger
-from src.infrastructure.persistence import (
-    PostgresUserRepository,
-)
 
 if TYPE_CHECKING:
     from src.agent_core.persistence import PersistenceHandle
@@ -58,6 +56,21 @@ def _env_flag(name: str) -> bool:
     return os.getenv(name, '').strip().lower() in TRUTHY_VALUES
 
 
+async def _register_user(
+    users: Any,
+    *,
+    user_id: str,
+    username: str,
+    password: str,
+    role: str,
+) -> User:
+    """Зарегистрировать пользователя через порт: in-memory синхронен, PostgreSQL асинхронен."""
+    result = users.register_user(user_id=user_id, username=username, password=password, role=role)
+    if inspect.isawaitable(result):
+        result = await result
+    return cast('User', result)
+
+
 def _bootstrap_admin_forbidden(role: str) -> bool:
     """Запрещена ли bootstrap-роль `admin` в текущем профиле.
 
@@ -81,6 +94,7 @@ async def ensure_bootstrap_user(container: AppContainer, handle: PersistenceHand
     создаётся: production-пользователей провижинит CLI `create_user`, а
     release-preflight требует отсутствия bootstrap-кредов в env.
     """
+    del handle  # handle остаётся в сигнатуре composition root; репозиторий уже собран в нём
     username = os.getenv('SISYPHUS_BOOTSTRAP_USERNAME', '').strip().lower()
     password = os.getenv('SISYPHUS_BOOTSTRAP_PASSWORD', '')
     if not username or not password:
@@ -96,17 +110,16 @@ async def ensure_bootstrap_user(container: AppContainer, handle: PersistenceHand
     existing: User | None = None
     created = False
     try:
-        if handle.is_postgres and handle.postgres_runtime is not None:
-            users = PostgresUserRepository(pool=handle.postgres_runtime.pool)
-            existing = await users.get_by_username(username)
-            if existing is None:
-                await users.register_user(user_id=user_id, username=username, password=password, role=role)
-                created = True
-        else:
-            existing = await container.user_repo.get_by_username(username)
-            if existing is None:
-                container.user_repo.register_user(user_id=user_id, username=username, password=password, role=role)
-                created = True
+        existing = await container.user_repo.get_by_username(username)
+        if existing is None:
+            await _register_user(
+                container.user_repo,
+                user_id=user_id,
+                username=username,
+                password=password,
+                role=role,
+            )
+            created = True
     except Exception as exc:  # noqa: BLE001 - bootstrap не должен ронять старт UI
         _log.warning(
             'не удалось создать bootstrap-пользователя',
@@ -148,25 +161,16 @@ async def provision_user(
         password: Пароль в открытом виде для хеширования; не логируется.
         role: Роль доступа (`user`/`admin`), проверяется доменом.
     """
-    if handle.is_postgres and handle.postgres_runtime is not None:
-        users = PostgresUserRepository(pool=handle.postgres_runtime.pool)
-        return await users.register_user(
-            user_id=user_id,
-            username=username,
-            password=password,
-            role=role,
-        )
+    del handle  # handle остаётся в сигнатуре composition root; репозиторий уже собран в нём
     existing = await container.user_repo.get_by_username(username)
     if existing is not None:
         return cast('User', existing)
-    return cast(
-        'User',
-        container.user_repo.register_user(
-            user_id=user_id,
-            username=username,
-            password=password,
-            role=role,
-        ),
+    return await _register_user(
+        container.user_repo,
+        user_id=user_id,
+        username=username,
+        password=password,
+        role=role,
     )
 
 

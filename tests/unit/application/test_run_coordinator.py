@@ -15,7 +15,7 @@ from tests.support.storage import (
 from src.application.errors import NotFoundError
 from src.application.events import EventFactory, EventKind, RunStatus
 from src.application.runs.coordinator import RunCoordinator
-from src.application.runs.dto import RunEventRecord, RunLease
+from src.application.runs.dto import RunEventRecord, RunLease, RunRecord
 
 
 class _Clock:
@@ -40,7 +40,7 @@ def _build(
     """Собрать координатор с in-memory хранилищами и детерминированными часами."""
     clock = _Clock(datetime(2026, 10, 28, 12, 0, tzinfo=UTC))
     runs = InMemoryRunRepository()
-    events = InMemoryRunEventStore()
+    events = InMemoryRunEventStore(runs=runs)
     coordinator = RunCoordinator(
         runs=runs,
         events=events,
@@ -204,6 +204,78 @@ async def test_record_skips_deltas_and_updates_last_seq() -> None:
     assert updated.last_seq == terminal.seq
 
 
+async def test_record_updates_cursor_once_via_event_store() -> None:
+    """Курсор и `updated_at` обновляет append журнала, без второго `touch_last_seq`."""
+
+    class _SpyRuns(InMemoryRunRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.touch_calls = 0
+
+        async def touch_last_seq(
+            self,
+            *,
+            run_id: str,
+            seq: int,
+            now: datetime,
+            lease: RunLease | None = None,
+        ) -> None:
+            self.touch_calls += 1
+            await super().touch_last_seq(run_id=run_id, seq=seq, now=now, lease=lease)
+
+    clock = _Clock(datetime(2026, 10, 28, 12, 0, tzinfo=UTC))
+    runs = _SpyRuns()
+    events = InMemoryRunEventStore(runs=runs)
+    coordinator = RunCoordinator(runs=runs, events=events, clock=clock)
+    record = await _accept(coordinator)
+    clock.advance(15)
+    factory = EventFactory(run_id=record.run_id, conversation_id=record.conversation_id)
+
+    last_seq = await coordinator.record(
+        RunEventRecord.from_envelope(factory.emit(EventKind.MESSAGE_FINAL, {'text': 'Готово'}))
+    )
+
+    assert last_seq == 0
+    assert runs.touch_calls == 0
+    updated = await runs.get(record.run_id)
+    assert updated is not None
+    assert updated.last_seq == 0
+    assert updated.updated_at == clock.now
+
+
+async def test_event_store_append_updates_cursor_and_respects_lease() -> None:
+    """Append журнала двигает `last_seq` и обновляет `updated_at` только владельцу попытки."""
+    clock = _Clock(datetime(2026, 10, 28, 12, 0, tzinfo=UTC))
+    runs = InMemoryRunRepository()
+    events = InMemoryRunEventStore(runs=runs)
+    record = await runs.create(
+        RunRecord(
+            run_id='run-lease',
+            conversation_id='conv-1',
+            thread_id='conv-1',
+            user_id='usr_1',
+            agent_id='assistant',
+            created_at=clock.now,
+            updated_at=clock.now,
+        )
+    )
+    await runs.claim(run_id=record.run_id, worker_id='worker-a', lease_seconds=30, now=clock.now)
+    factory = EventFactory(run_id=record.run_id, conversation_id='conv-1')
+    event = RunEventRecord.from_envelope(factory.emit(EventKind.MESSAGE_FINAL, {'text': 'Готово'}))
+    stale = RunLease(run_id=record.run_id, worker_id='worker-a', attempt=99)
+
+    rejected = await events.append([event], lease=stale, now=clock.now)
+    clock.advance(5)
+    accepted = await events.append([event], lease=RunLease(record.run_id, 'worker-a', 1), now=clock.now)
+
+    assert rejected == -1
+    assert accepted == event.seq
+    stored = await runs.get(record.run_id)
+    assert stored is not None
+    assert stored.last_seq == event.seq
+    assert stored.updated_at == clock.now
+
+
 async def test_record_with_persist_deltas_keeps_everything() -> None:
     """При `persist_deltas=True` дельты тоже попадают в журнал (режим отладки/replay)."""
     coordinator, _runs, events, _clock = _build(persist_deltas=True)
@@ -237,7 +309,7 @@ async def test_claimable_requires_input_or_resume_payload() -> None:
     coordinator, _runs, _events, _clock = _build()
     without_input = await _accept(coordinator, idempotency_key='no-input')
     with_input = await _accept(coordinator, idempotency_key='with-input', conversation_id='conv-2')
-    await coordinator.save_input(run_id=with_input.run_id, prompt='Разбери резюме')
+    await coordinator.save_input(run_id=with_input.run_id, prompt='Разбери задачу')
 
     assert await coordinator.claimable() == [with_input.run_id]
     assert without_input.run_id not in await coordinator.claimable()
@@ -263,7 +335,7 @@ async def test_drop_input_is_idempotent() -> None:
     """Удаление входного хода безопасно повторять (в том числе после терминального статуса)."""
     coordinator, _runs, _events, _clock = _build()
     record = await _accept(coordinator)
-    await coordinator.save_input(run_id=record.run_id, prompt='Разбери резюме')
+    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу')
 
     await coordinator.drop_input(record.run_id)
     await coordinator.drop_input(record.run_id)
@@ -275,9 +347,9 @@ async def test_reconcile_keeps_inputs_of_accepted_and_awaiting_runs() -> None:
     """Reconcile не трогает входы accepted-с-входом и awaiting_decision; залипший accepted падает."""
     coordinator, _runs, _events, clock = _build(lease_seconds=30)
     accepted = await _accept(coordinator, idempotency_key='accepted')
-    await coordinator.save_input(run_id=accepted.run_id, prompt='Разбери резюме')
+    await coordinator.save_input(run_id=accepted.run_id, prompt='Разбери задачу')
     awaiting = await _accept(coordinator, idempotency_key='awaiting', conversation_id='conv-2')
-    await coordinator.save_input(run_id=awaiting.run_id, prompt='Разбери резюме')
+    await coordinator.save_input(run_id=awaiting.run_id, prompt='Разбери задачу')
     await coordinator.claim(awaiting.run_id, worker_id='worker-a')
     await coordinator.finish(awaiting.run_id, status=RunStatus.AWAITING_DECISION, worker_id='worker-a')
     stuck = await _accept(coordinator, idempotency_key='stuck', conversation_id='conv-3')
@@ -286,8 +358,8 @@ async def test_reconcile_keeps_inputs_of_accepted_and_awaiting_runs() -> None:
     restored = await coordinator.reconcile_stale()
 
     assert restored == 1
-    assert await coordinator.input_for(accepted.run_id) == 'Разбери резюме'
-    assert await coordinator.input_for(awaiting.run_id) == 'Разбери резюме'
+    assert await coordinator.input_for(accepted.run_id) == 'Разбери задачу'
+    assert await coordinator.input_for(awaiting.run_id) == 'Разбери задачу'
     stuck_record = await coordinator.get(stuck.run_id)
     assert stuck_record is not None
     assert stuck_record.status is RunStatus.FAILED

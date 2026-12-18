@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections import OrderedDict
 from dataclasses import dataclass
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
@@ -56,7 +57,9 @@ if TYPE_CHECKING:
 _log = get_logger(__name__)
 
 #: Кэш собранных чат-моделей: ключ — имя профиля + отпечаток переопределений.
-_MODELS: dict[tuple[str, str], BaseChatModel] = {}
+#: Ограничен по размеру, чтобы разные override-конфигурации не копили httpx-пулы.
+_MODELS: OrderedDict[tuple[str, str], BaseChatModel] = OrderedDict()
+_MAX_CACHED_MODELS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,11 +115,16 @@ def get_chat_model(
     name = (provider or resolved_config.default_provider).strip().lower()
     base = resolved_config.profile(name)
     effective_model = str(overrides.get('model') or base.model)
+    if not effective_model.strip():
+        raise ProviderConfigError(
+            f'Не задана модель для провайдера {name!r}: укажите model в config/llm.toml или LLM_{name.upper()}__MODEL'
+        )
     entry = resolved_config.model_args(name, effective_model)
     profile = _resolve_profile(base, entry, overrides)
 
     key = (name, _fingerprint(profile))
     if cache and key in _MODELS:
+        _MODELS.move_to_end(key)
         _log.debug(
             'чат-модель взята из кэша',
             extra={'provider': name, 'kind': profile.provider_kind.value, 'model': profile.model},
@@ -131,6 +139,9 @@ def get_chat_model(
 
     if cache:
         _MODELS[key] = model
+        _MODELS.move_to_end(key)
+        while len(_MODELS) > _MAX_CACHED_MODELS:
+            _MODELS.popitem(last=False)
     return model
 
 

@@ -20,6 +20,7 @@ from langgraph.errors import GraphBubbleUp, GraphRecursionError
 
 from src.agent_core.agent_tracing import setup_tracing, trace_context
 from src.agent_core.agents.builders import MiddlewareDependencies, build_main_middlewares, middleware_names
+from src.agent_core.agents.middlewares.critical_rubric import CriticalRubricMiddleware
 from src.agent_core.agents.middlewares.degraded import mark_degraded
 from src.agent_core.agents.middlewares.tool_error import (
     default_async_tool_error_handler,
@@ -364,6 +365,7 @@ class DeepAgentGraphParams:
         tools: Прикладные инструменты агента.
         middleware: Собранная последовательность экземпляров `AgentMiddleware`.
         subagents: Нативные субагенты (`SubAgent | CompiledSubAgent`) для `subagents=`.
+        backend: Единый backend агента для графа и суммаризатора.
         checkpointer: Checkpointer LangGraph.
         store: Store LangGraph.
     """
@@ -373,6 +375,7 @@ class DeepAgentGraphParams:
     tools: Sequence[Any] = ()
     middleware: Sequence[AgentMiddleware[Any, Any, Any]] = ()
     subagents: Sequence[Any] = ()
+    backend: Any = None
     checkpointer: Any = None
     store: Any = None
 
@@ -393,7 +396,7 @@ def _build_optional_kwargs(
         'memory': list(capabilities.memory) or None,
         'permissions': list(capabilities.permissions) or None,
         'interrupt_on': (dict(capabilities.interrupt_on) or None) if not has_custom_hitl_mw else None,
-        'backend': spec.backend,
+        'backend': params.backend,
         'response_format': spec.response_format,
         'state_schema': spec.state_schema,
         'context_schema': spec.context_schema,
@@ -514,6 +517,10 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
     harness_sec = resolve_harness_section(provider, model_name)
     think_settings = resolve_think_settings(harness_sec)
 
+    from deepagents.backends import StateBackend  # noqa: PLC0415 - ленивый импорт deepagents
+
+    backend = spec.backend or StateBackend()
+
     effective_deps = deps
     if middlewares is not None:
         resolved_middlewares = list(middlewares)
@@ -528,7 +535,18 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
             spec.capabilities,
             deps=effective_deps,
             think_settings=think_settings,
+            backend=backend,
+            model=chat_model,
         )
+
+    critical_rubric = spec.capabilities.critical_rubric
+    rubric_active = critical_rubric is not None and runtime.critical_rubric_enabled
+    if (
+        rubric_active
+        and critical_rubric is not None
+        and not any(isinstance(item, CriticalRubricMiddleware) for item in resolved_middlewares)
+    ):
+        resolved_middlewares.append(CriticalRubricMiddleware(policy=critical_rubric, model=chat_model))
 
     subagent_tools, deep_subagents, subagent_names = await _assemble_subagents(
         spec,
@@ -545,6 +563,7 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
             tools=[*spec.tools, *subagent_tools],
             middleware=resolved_middlewares,
             subagents=deep_subagents,
+            backend=backend,
             checkpointer=checkpointer,
             store=store,
         )
@@ -555,6 +574,7 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
         node_names,
         model_call_limit=spec.capabilities.model_call_limit,
         tool_call_limit=spec.capabilities.tool_call_limit,
+        critical_rubric_turns=critical_rubric.max_iterations if rubric_active and critical_rubric is not None else 0,
     )
     floor = runtime.recursion_limit if depth == 0 else runtime.subagent_recursion_limit
     recursion_limit = max(floor or 0, budget.required)
@@ -568,6 +588,7 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
         'steps_per_turn': budget.steps_per_turn,
         'model_call_limit': budget.model_call_limit,
         'tool_call_limit': budget.tool_call_limit,
+        'critical_rubric_turns': budget.critical_rubric_turns,
         'nodes': list(node_names),
     }
     if floor is not None and budget.required > floor:

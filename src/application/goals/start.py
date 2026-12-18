@@ -65,9 +65,13 @@ class StartGoalUseCase:
     ) -> RunRecord:
         """Выпустить дочерний запуск цели.
 
+        Переводит цель в `running` до приёма хода; при отказе приёма
+        приостанавливает её с причиной `start_failed` и пробрасывает ошибку.
+
         Raises:
             NotFoundError: Если цель чужая или не найдена.
-            InvalidCommandError: Если цель уже завершена или не в `draft`/`paused`.
+            InvalidCommandError: Если владелец не указан, цель уже завершена,
+                не в `draft`/`paused`/`running` или бюджет исчерпан.
         """
         goal = await self._goals.get(str(goal_id or '').strip())
         if goal is None or goal.user_id != user_id.strip():

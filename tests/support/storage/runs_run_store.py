@@ -40,6 +40,7 @@ from src.application.runs.policy import (
     STALE_INPUT_AFTER,
     terminal_payload,
 )
+from src.application.runs.queue import QUEUEABLE_RUN_STATUSES, queued_message_fingerprint
 from src.infrastructure.logging import get_logger
 from tests.support.storage._locks import ReentrantLock
 
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 
     from src.application.identity.ports import DeletionTombstonePort
     from src.application.runs.dto import RunLease, RunRecord
+    from tests.support.storage.conversations_history_store import InMemoryConversationRepository
 
 _log = get_logger(__name__)
 
@@ -332,8 +334,8 @@ class InMemoryRunRepository:
         return None
 
     async def list_for_user(self, *, user_id: str, limit: int = 50) -> tuple[RunRecord, ...]:
-        """Вернуть последние запуски пользователя от новых к старым."""
-        runs = [run for run in self._runs.values() if run.user_id == user_id]
+        """Вернуть последние обычные запуски пользователя от новых к старым."""
+        runs = [run for run in self._runs.values() if run.user_id == user_id and run.execution_class != 'research']
         runs.sort(key=_created_key, reverse=True)
         return tuple(runs[: max(0, limit)])
 
@@ -468,8 +470,13 @@ class InMemoryRunRepository:
         run_id: str,
         decisions: Sequence[Mapping[str, str]],
         now: datetime,
+        secrets: Mapping[str, str] | None = None,
     ) -> RunRecord | None:
-        """Вернуть ожидающий решения запуск в очередь на resume."""
+        """Вернуть ожидающий решения запуск в очередь на resume.
+
+        Секреты resume пишутся в том же критическом участке: проигранная гонка
+        (статус уже не `awaiting_decision`) не оставляет ключи в памяти.
+        """
         async with self._lock:
             run = self._runs.get(run_id)
             if run is None or run.status is not RunStatus.AWAITING_DECISION:
@@ -488,6 +495,8 @@ class InMemoryRunRepository:
                 updated_at=now,
             )
             self._runs[run_id] = updated
+            if secrets and run_id in self._inputs:
+                self._secrets[run_id] = {str(key): str(value) for key, value in secrets.items()}
             return updated
 
     async def save_resume_budget(self, *, run_id: str, budget: dict[str, object], now: datetime) -> None:
@@ -614,6 +623,7 @@ class InMemoryRunRepository:
         error_code: str | None = None,
         error_message: str | None = None,
         attempt: int | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord | None:
         """Сменить статус запуска (идемпотентно для уже достигнутого статуса)."""
         async with self._lock:
@@ -639,19 +649,34 @@ class InMemoryRunRepository:
                 lease_expires_at=None if release_lease else run.lease_expires_at,
                 steer_requested_at=None if status in _TERMINAL else run.steer_requested_at,
                 resume_payload=None if status in _RELEASE_LEASE else run.resume_payload,
+                trace_id=trace_id if trace_id is not None else run.trace_id,
             )
             self._runs[run_id] = updated
             return updated
 
     async def touch_last_seq(self, *, run_id: str, seq: int, now: datetime, lease: RunLease | None = None) -> None:
         """Зафиксировать последний сохранённый `seq` (монотонно, при `lease` — только владельцу)."""
+        await self.record_event_cursor(run_id=run_id, seq=seq, now=now, lease=lease)
+
+    async def record_event_cursor(
+        self,
+        *,
+        run_id: str,
+        seq: int,
+        now: datetime | None,
+        lease: RunLease | None = None,
+    ) -> None:
+        """Обновить `last_seq` после append; `updated_at` — только при переданном `now`."""
         async with self._lock:
             run = self._runs.get(run_id)
             if run is None or seq <= run.last_seq:
                 return
             if lease is not None and (run.leased_by != lease.worker_id or run.attempt != lease.attempt):
                 return
-            self._runs[run_id] = _replace(run, last_seq=seq, updated_at=now)
+            changes: dict[str, Any] = {'last_seq': seq}
+            if now is not None:
+                changes['updated_at'] = now
+            self._runs[run_id] = _replace(run, **changes)
 
     async def reconcile_stale(self, *, now: datetime) -> int:
         """Вернуть просроченный `running` в очередь или прервать после лимита."""
@@ -798,12 +823,20 @@ class InMemoryRunEventStore:
         self._event_ids: set[str] = set()
         self._lock = asyncio.Lock()
 
-    async def append(self, events: Sequence[RunEventRecord], *, lease: RunLease | None = None) -> int:
+    async def append(
+        self,
+        events: Sequence[RunEventRecord],
+        *,
+        lease: RunLease | None = None,
+        now: datetime | None = None,
+    ) -> int:
         """Добавить события, пропуская дубликаты по `event_id`; вернуть последний `seq`.
 
-        Занятый или устаревший `seq` сдвигается, как в PostgreSQL-адаптере.
-        С `lease` событие принимается только от текущей попытки; иначе `-1`.
-        Батч из разных запусков целиком отклоняется.
+        Курсор запуска обновляется здесь же, как в PostgreSQL-адаптере: отдельный
+        `touch_last_seq` после append больше не нужен. Занятый или устаревший
+        `seq` сдвигается, как в PostgreSQL-адаптере. С `lease` событие
+        принимается только от текущей попытки; иначе `-1`. Батч из разных
+        запусков целиком отклоняется.
         """
         if not events:
             return -1
@@ -831,6 +864,10 @@ class InMemoryRunEventStore:
                 self._events[(candidate.run_id, candidate.seq)] = candidate
                 self._event_ids.add(candidate.event_id)
                 last_seq = candidate.seq
+        if self._runs is not None and last_seq >= 0:
+            # Вне lock'а журнала: порядок блокировок журнал→запуск не должен
+            # встречаться с обратным (`reconcile` держит запуск и пишет событие).
+            await self._runs.record_event_cursor(run_id=run_id, seq=last_seq, now=now, lease=lease)
         return last_seq
 
     async def list_after(self, *, run_id: str, after_seq: int = -1, limit: int = 500) -> list[RunEventRecord]:
@@ -927,6 +964,7 @@ class InMemoryRunFinalizer:
         resume_payload: dict[str, object] | None = None,
         attempt: int | None = None,
         final_reply: object | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord | None:
         """Применить статус, событие и удаление входа под одним lock'ом."""
         del final_reply  # in-memory вызывающая сторона пишет историю отдельно
@@ -950,6 +988,7 @@ class InMemoryRunFinalizer:
                 error_code=error_code,
                 error_message=error_message,
                 attempt=attempt,
+                trace_id=trace_id,
             )
             if updated is None:
                 return None
@@ -984,12 +1023,27 @@ __all__ = [
 class InMemoryRunMessageQueue:
     """Очередь сообщений запуска в памяти для unit/UI-тестов."""
 
-    def __init__(self) -> None:
-        """Инициализировать пустую очередь."""
+    def __init__(
+        self,
+        *,
+        conversations: InMemoryConversationRepository | None = None,
+        runs: InMemoryRunRepository | None = None,
+    ) -> None:
+        """Инициализировать пустую очередь.
+
+        Args:
+            conversations: Транзакционное хранилище истории для атомарной записи
+                сообщения очереди вместе с ходом пользователя.
+            runs: Хранилище запусков для проверки допустимого статуса; без него
+                сценарий проверяет статус сам (прямые unit-тесты очереди).
+        """
         self._items: dict[str, QueuedRunMessage] = {}
         self._states: dict[str, str] = {}
         self._keys: dict[tuple[str, str], str] = {}
+        self._fingerprints: dict[tuple[str, str], str] = {}
         self._redacted: set[str] = set()
+        self._conversations = conversations
+        self._runs = runs
         self._lock = asyncio.Lock()
 
     async def enqueue(
@@ -998,34 +1052,70 @@ class InMemoryRunMessageQueue:
         *,
         idempotency_key: str,
         limit: int,
+        fingerprint: str | None = None,
+        record_history: Callable[[Any], Awaitable[None]] | None = None,
     ) -> QueuedRunMessage:
         """Поставить сообщение; повтор ключа сильнее лимита, лимит атомарен.
 
-        Проверки статуса запуска под блокировкой строки здесь нет: в памяти нет
-        конкурирующих транзакций и нет обратной ссылки на репозиторий запусков.
-        Окно «сценарий прочитал `running`, финал уже закоммичен» моделирует
-        только PostgreSQL-адаптер (`FOR SHARE` на `app.runs`). После redaction
-        повтор ключа отклоняется: исходного текста больше нет.
+        Тот же ключ с другим текстом — конфликт по fingerprint. Сценарий
+        статуса проверяется здесь, если очередь связана с run-хранилищем:
+        повтор ключа всё равно возвращается до проверки закрытого запуска.
+        `record_history` выполняется в транзакции истории до фиксации строки
+        очереди; сбой откатывает оба хранилища.
         """
+        key = (message.run_id, idempotency_key)
+        requested_fingerprint = fingerprint or queued_message_fingerprint(message.content)
         async with self._lock:
-            existing = self._keys.get((message.run_id, idempotency_key))
-            if existing is not None:
-                if existing in self._redacted:
+            existing_id = self._keys.get(key)
+            if existing_id is not None:
+                if existing_id in self._redacted:
                     raise InvalidCommandError(
-                        'Сообщение уже обработано: после завершения запуска повтор ключа не возвращает исходный текст.'
+                        'Сообщение уже обработано: после завершения запуска повтор ключа не возвращает исходный текст.',
+                        details={'reason': 'message_redacted'},
                     )
-                return self._items[existing]
+                existing_item = self._items[existing_id]
+                stored_fingerprint = self._fingerprints.get(key) or queued_message_fingerprint(existing_item.content)
+                if stored_fingerprint != requested_fingerprint:
+                    raise IdempotencyConflictError(
+                        'Ключ идемпотентности уже связан с другим сообщением.',
+                        details={'run_id': message.run_id, 'idempotency_key': idempotency_key},
+                    )
+                return existing_item
+            if self._runs is not None:
+                run = await self._runs.get(message.run_id)
+                status = run.status.value if run is not None else ''
+                if run is None or run.status not in QUEUEABLE_RUN_STATUSES:
+                    raise InvalidCommandError(
+                        'Запуск не принимает сообщения: он уже завершён или ещё не начат.',
+                        details={'reason': 'run_closed', 'status': status},
+                    )
             pending = sum(
                 1
                 for message_id, item in self._items.items()
                 if item.run_id == message.run_id and self._states[message_id] == 'queued'
             )
             if pending >= limit:
-                raise InvalidCommandError(f'Очередь заполнена: не больше {limit} сообщений.')
-            self._items[message.message_id] = replace(message, created_at=message.created_at or datetime.now(tz=UTC))
-            self._states[message.message_id] = 'queued'
-            self._keys[(message.run_id, idempotency_key)] = message.message_id
-            return self._items[message.message_id]
+                raise InvalidCommandError(
+                    f'Очередь заполнена: не больше {limit} сообщений.',
+                    details={'reason': 'queue_full', 'limit': limit},
+                )
+            stored = replace(message, created_at=message.created_at or datetime.now(tz=UTC))
+            if record_history is not None:
+                if self._conversations is None:
+                    raise RuntimeError('очередь не связана с хранилищем истории')
+                async with self._conversations.transaction():
+                    await record_history(self._conversations)
+                    self._store_locked(stored, idempotency_key=idempotency_key, fingerprint=requested_fingerprint)
+            else:
+                self._store_locked(stored, idempotency_key=idempotency_key, fingerprint=requested_fingerprint)
+            return self._items[stored.message_id]
+
+    def _store_locked(self, message: QueuedRunMessage, *, idempotency_key: str, fingerprint: str) -> None:
+        """Записать строку очереди под уже взятым lock'ом."""
+        self._items[message.message_id] = message
+        self._states[message.message_id] = 'queued'
+        self._keys[(message.run_id, idempotency_key)] = message.message_id
+        self._fingerprints[(message.run_id, idempotency_key)] = fingerprint
 
     async def count_pending(self, run_id: str) -> int:
         """Сколько сообщений ещё не доставлено."""

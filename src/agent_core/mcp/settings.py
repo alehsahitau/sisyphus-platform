@@ -76,6 +76,12 @@ class MCPConfig(BaseAppConfig):
         max_servers_per_user: Лимит серверов на пользователя.
         max_tools_per_server: Лимит инструментов одного сервера.
         user_timeout_sec: Таймаут discovery/вызова пользовательского сервера.
+        tool_search_enabled: Мастер-выключатель поиска по MCP-инструментам
+            (`MCP_TOOL_SEARCH_ENABLED`); по умолчанию включён при наличии MCP.
+        tool_search_native_enabled: Opt-in provider-native поиск
+            (`MCP_TOOL_SEARCH_NATIVE_ENABLED`): отложенные схемы MCP уходят
+            провайдеру; только для сертифицированного прямого провайдера и без
+            fallback-провайдеров. По умолчанию выключен.
     """
 
     model_config = BaseAppConfig.build_config(env_prefix='MCP_')
@@ -88,6 +94,8 @@ class MCPConfig(BaseAppConfig):
     max_servers_per_user: int = Field(default=5, ge=1, le=20)
     max_tools_per_server: int = Field(default=40, ge=1, le=200)
     user_timeout_sec: float = Field(default=30.0, gt=0)
+    tool_search_enabled: bool = True
+    tool_search_native_enabled: bool = False
 
     def check_invariants(self) -> None:
         """Имена серверов уникальны; default_deny нельзя отключить."""

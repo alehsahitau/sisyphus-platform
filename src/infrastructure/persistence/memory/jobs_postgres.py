@@ -10,7 +10,7 @@ from uuid import UUID
 from src.application.memory.dto import MEMORY_JOB_MAX_ATTEMPTS, MemoryJob
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
     from datetime import datetime
 
     from psycopg import AsyncConnection
@@ -87,6 +87,7 @@ class PostgresMemoryJobRepository:
                 SELECT r.user_id, r.run_id, r.created_at
                   FROM app.runs r
                  WHERE r.status = 'completed'
+                   AND r.execution_class <> 'research'
                    AND r.created_at >= %s
                    AND NOT EXISTS (
                        SELECT 1 FROM app.memory_jobs j
@@ -115,6 +116,43 @@ class PostgresMemoryJobRepository:
                   FROM app.memory_jobs
                  WHERE status IN ('pending', 'running')
                    AND (lease_until IS NULL OR lease_until <= %s)
+                 ORDER BY created_at
+                 LIMIT %s
+                """,
+                (now, limit),
+            )
+            return [
+                MemoryJob(
+                    job_id=UUID(str(row['job_id'])),
+                    user_id=str(row['user_id']),
+                    source_segment_id=str(row['source_segment_id']),
+                    memory_epoch=int(row['memory_epoch']),
+                    run_created_at=row['run_created_at'],
+                    status=str(row['status']),
+                    attempts=int(row['attempts']),
+                    last_error=row['last_error'],
+                    created_at=row['created_at'],
+                    updated_at=row['updated_at'],
+                    lease_until=row['lease_until'],
+                )
+                for row in await cur.fetchall()
+            ]
+
+    async def list_claimable(self, *, now: datetime, limit: int) -> list[MemoryJob]:
+        """Вернуть claimable jobs, исключив пользователей с `write_paused` в SQL."""
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT job_id, user_id, source_segment_id, memory_epoch, run_created_at, status, attempts,
+                       last_error, created_at, updated_at, lease_until
+                  FROM app.memory_jobs
+                 WHERE status IN ('pending', 'running')
+                   AND (lease_until IS NULL OR lease_until <= %s)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM app.memory_user_state s
+                        WHERE s.user_id = app.memory_jobs.user_id
+                          AND s.write_paused
+                   )
                  ORDER BY created_at
                  LIMIT %s
                 """,
@@ -305,6 +343,33 @@ class PostgresMemoryJobRepository:
                    SET expires_at = EXCLUDED.expires_at
                 """,
                 (user_id, source_segment_id, slot_key, now, expires_at),
+            )
+
+    async def suppress_many(
+        self,
+        *,
+        user_id: str,
+        markers: Sequence[tuple[str, str]],
+        now: datetime,
+        expires_at: datetime,
+    ) -> None:
+        """Пакетно запомнить suppression-маркеры одним statement."""
+        if not markers:
+            return
+        segments = [source_segment_id for source_segment_id, _ in markers]
+        slots = [slot_key for _, slot_key in markers]
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO app.memory_suppressions
+                    (user_id, source_segment_id, slot_key, created_at, expires_at)
+                SELECT %s, marker.source_segment_id, marker.slot_key, %s, %s
+                  FROM unnest(%s::text[], %s::text[])
+                       AS marker(source_segment_id, slot_key)
+                ON CONFLICT (user_id, source_segment_id, slot_key) DO UPDATE
+                   SET expires_at = EXCLUDED.expires_at
+                """,
+                (user_id, now, expires_at, segments, slots),
             )
 
     async def is_suppressed(self, *, user_id: str, source_segment_id: str, slot_key: str, now: datetime) -> bool:

@@ -25,10 +25,11 @@ from src.application.approvals.proposal_service import (
     support_issue_request,
 )
 from src.application.shared.operations import payload_hash
-from src.application.support.docs import MAX_QUERY_CHARS, SEARCH_LIMIT_MAX, search_documents
+from src.application.support.docs import MAX_QUERY_CHARS, SEARCH_LIMIT_MAX, UserDocsService
 from src.application.support.ports import IssuePublishError
 from src.bootstrap.tools.tool_envelope import fail_envelope as _fail, ok_envelope as _ok
 from src.infrastructure.masking import mask_data
+from src.infrastructure.support.user_docs import FileDocsCatalog
 
 if TYPE_CHECKING:
     from src.application.approvals.dto import Proposal
@@ -93,6 +94,7 @@ class SupportToolset:
         journal: WriteOperationJournalPort | None = None,
         publisher: IssuePublisherPort | None = None,
         labels: tuple[str, ...] = (),
+        docs: UserDocsService | None = None,
     ) -> None:
         """Сохранить сервисы; issue-инструмент доступен только при полном наборе."""
         self._diagnostics = diagnostics
@@ -100,13 +102,14 @@ class SupportToolset:
         self._journal = journal
         self._publisher = publisher
         self._labels = labels
+        self._docs = docs if docs is not None else UserDocsService(catalog=FileDocsCatalog())
 
     async def search_product_docs(self, config: RunnableConfig, query: str, limit: int = 5) -> dict[str, Any]:
         """Найти разделы пользовательской справки по запросу."""
         if not _user_id(config):
             return _fail('unauthenticated', 'Не удалось определить пользователя.')
         try:
-            results = await asyncio.to_thread(search_documents, query, limit)
+            results = await asyncio.to_thread(self._docs.search_documents, query, limit)
         except Exception:  # noqa: BLE001 - граница инструмента
             _log.error('поиск по справке не выполнен', exc_info=True)
             return _fail('internal', 'Не удалось прочитать справку.')
@@ -320,6 +323,7 @@ def build_support_tools(
     journal: WriteOperationJournalPort | None = None,
     publisher: IssuePublisherPort | None = None,
     labels: tuple[str, ...] = (),
+    docs: UserDocsService | None = None,
 ) -> tuple[StructuredTool, ...]:
     """Собрать инструменты поддержки; issue-инструмент — только при полном наборе."""
     toolset = SupportToolset(
@@ -328,6 +332,7 @@ def build_support_tools(
         journal=journal,
         publisher=publisher,
         labels=labels,
+        docs=docs,
     )
     tools = [
         StructuredTool.from_function(

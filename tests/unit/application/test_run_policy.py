@@ -57,3 +57,26 @@ def test_terminal_payload_empty_message_becomes_empty_string() -> None:
     payload = terminal_payload(RunStatus.FAILED, code='x')
 
     assert payload['error'] == {'code': 'x', 'message': ''}
+
+
+def test_terminal_payload_carries_error_details() -> None:
+    """Машинные детали ошибки доходят до `run.terminal.error.details`."""
+    payload = terminal_payload(
+        RunStatus.FAILED,
+        code='provider_unavailable',
+        message='Провайдер недоступен',
+        details={'reason': 'server_error'},
+    )
+
+    assert payload['error'] == {
+        'code': 'provider_unavailable',
+        'message': 'Провайдер недоступен',
+        'details': {'reason': 'server_error'},
+    }
+
+
+def test_terminal_payload_omits_empty_details() -> None:
+    """Пустые детали не создают лишний ключ в ошибке."""
+    payload = terminal_payload(RunStatus.FAILED, code='x', details={})
+
+    assert payload['error'] == {'code': 'x', 'message': ''}

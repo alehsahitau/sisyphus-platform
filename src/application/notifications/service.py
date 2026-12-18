@@ -81,7 +81,7 @@ class NotificationService:
         Args:
             user_id: Владелец из проверенного principal.
             kind: Вид события; тип артефакта выводится из него, а не из клиента.
-            artifact_id: Идентификатор цели, варианта или цикла.
+            artifact_id: Идентификатор цели или артефакта.
 
         Returns:
             Созданная запись либо `None`, если подсистема выключена.
@@ -118,8 +118,13 @@ class NotificationService:
     async def mark_read(self, *, user_id: str, notification_id: str) -> bool:
         """Отметить уведомление прочитанным.
 
+        Обновляет запись владельца; при выключенной подсистеме ничего не меняет.
+
         Returns:
             `True`, если запись владельца существует; повтор безопасен.
+
+        Raises:
+            InvalidCommandError: Если владелец или уведомление не указаны.
         """
         actor = _require_user(user_id)
         target = str(notification_id or '').strip()
@@ -130,7 +135,14 @@ class NotificationService:
         return await self._store.mark_read(user_id=actor, notification_id=target, now=self._clock())
 
     async def mark_all_read(self, *, user_id: str) -> int:
-        """Отметить все непрочитанные записи владельца и вернуть их число."""
+        """Отметить все непрочитанные записи владельца и вернуть их число.
+
+        Обновляет только записи владельца; при выключенной подсистеме ничего
+        не меняет.
+
+        Raises:
+            InvalidCommandError: Если владелец не указан.
+        """
         actor = _require_user(user_id)
         if not self._policy.enabled:
             return 0

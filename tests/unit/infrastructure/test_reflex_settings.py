@@ -113,3 +113,36 @@ def test_activity_can_open_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = ReflexSettings.load()
 
     assert settings.activity.expanded_by_default is True
+
+
+def test_watcher_defaults() -> None:
+    """Наблюдение читает state-endpoint раз в секунду с потолком backoff 5 с."""
+    settings = ReflexSettings()
+
+    assert settings.watcher.poll_interval_seconds == 1.0
+    assert settings.watcher.reconnect_max_interval_seconds == 5.0
+
+
+def test_watcher_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Интервал наблюдения переопределяется по образцу follower-секции."""
+    monkeypatch.setenv('SISYPHUS_REFLEX_WATCHER__POLL_INTERVAL_SECONDS', '2.5')
+
+    settings = ReflexSettings()
+
+    assert settings.watcher.poll_interval_seconds == 2.5
+
+
+def test_watcher_poll_interval_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Слишком частый state-polling превращается в busy-loop."""
+    monkeypatch.setenv('SISYPHUS_REFLEX_WATCHER__POLL_INTERVAL_SECONDS', '0.01')
+
+    with pytest.raises(ValidationError):
+        ReflexSettings()
+
+
+def test_watcher_reconnect_cap_not_below_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Потолок backoff ниже базы «ускорял» бы повторы вместо паузы."""
+    monkeypatch.setenv('SISYPHUS_REFLEX_WATCHER__RECONNECT_MAX_INTERVAL_SECONDS', '0.5')
+
+    with pytest.raises(ValidationError):
+        ReflexSettings()

@@ -28,6 +28,7 @@ from src.application.runs.policy import (
     CANCELLED_MESSAGE,
     CHECKPOINT_RESUME_MARKER,
     INTERNAL_ERROR_MESSAGE,
+    terminal_payload,
 )
 from src.application.runs.queue import MAX_QUEUED_MESSAGES
 from src.application.shared.dto import RunRequest
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
     from typing import Any
 
+    from src.application.approvals.ports import ProposalRepositoryPort
     from src.application.events import EventEnvelope, RuntimeEvent
     from src.application.mcp.ports import MCPRunCredentialPort
     from src.application.runs.coordinator import RunCoordinator
@@ -271,6 +273,7 @@ class WorkerExecutionMixin:
     _delta_flush_chars: int
     _delta_flush_interval: float
     _mcp_credentials: MCPRunCredentialPort | None
+    _proposals: ProposalRepositoryPort | None
     _id_factory: Callable[[], str]
     _run_messages: RunMessageQueuePort | None
 
@@ -300,10 +303,22 @@ class WorkerExecutionMixin:
     ) -> None:
         """Исполнить (или возобновить) один захваченный запуск.
 
+        Побочные эффекты: ведёт heartbeat lease, пишет события и терминальный
+        статус через `RunCoordinator`, загружает и сразу очищает кратковременные
+        ключи запуска; при остановке worker'а оставляет запуск `running` до
+        reconcile.
+
         Args:
             record: Запись, возвращённая `claim` (владелец lease).
             stop: Событие остановки worker'а; чтение потока прерывается, запуск
                 остаётся `running` до reconcile (не подменяется на `cancelled`).
+
+        Raises:
+            Exception: Сбой чтения `last_seq` или проверки удаления до входа в
+                защищённый блок, а также сбой финализации пробрасываются.
+            GraphBubbleUp/GraphInterrupt/GraphDrained: Контрольный поток
+                (`CONTROL_FLOW_EXCEPTIONS`) не превращается в `failed` и
+                поднимается вызывающему циклу.
         """
         run_id = record.run_id
         try:
@@ -350,6 +365,7 @@ class WorkerExecutionMixin:
                     factory.emit(EventKind.RUN_STATUS, {'status': RunStatus.RUNNING.value, 'resumed': True}),
                     lease=self._lease(record),
                 )
+                await self._record_approval_resolved(record, factory)
                 request = RunRequest(
                     agent_id=record.agent_id,
                     prompt='',
@@ -371,6 +387,7 @@ class WorkerExecutionMixin:
                     factory.emit(EventKind.RUN_STATUS, {'status': RunStatus.RUNNING.value, 'resumed': True}),
                     lease=self._lease(record),
                 )
+                await self._record_approval_resolved(record, factory)
                 prior_usage, elapsed_before = resume_budget(record.resume_payload, run_id=record.run_id)
                 # `Command(resume=...)` применяется на первом шаге чтения потока.
                 # Прерывать поток до первого события нельзя: отмена до записи
@@ -466,7 +483,11 @@ class WorkerExecutionMixin:
                 )
         except ApplicationError as exc:
             _log.warning('исполнение запуска отклонено', extra={'run_id': run_id, 'code': exc.code})
-            await self._finish_failed(record, factory, exc.code, exc.message)
+            await self._finish(
+                record,
+                factory,
+                terminal_payload(RunStatus.FAILED, exc.code, exc.message, details=exc.details),
+            )
         except Exception as exc:
             if type(exc).__name__ in CONTROL_FLOW_EXCEPTIONS:
                 raise
@@ -781,6 +802,84 @@ class WorkerExecutionMixin:
             terminal.setdefault('final_text', final_text)
         await self._finish(record, factory, terminal)
         return None
+
+    async def _record_approval_resolved(self, record: RunRecord, factory: EventFactory) -> None:
+        """Записать журнальную квитанцию решений HITL на resume владельца lease.
+
+        До HITL-паузы run не держит lease, а частично решённый batch не
+        резюмится — поэтому момент resume и есть точка, где квитанция
+        честно отражает полное решение. Повтор после падения worker'а
+        отсекается по уже записанному batch'у.
+        """
+        payload = await self._approval_resolved_payload(record)
+        if payload is None:
+            return
+        if await self._approval_receipt_recorded(record.run_id, payload['proposal_ids']):
+            return
+        await self._record(factory.emit(EventKind.APPROVAL_RESOLVED, payload), lease=self._lease(record))
+
+    async def _approval_resolved_payload(self, record: RunRecord) -> dict[str, Any] | None:
+        """Собрать payload квитанции по последнему полностью решённому batch'у."""
+        resume = record.resume_payload or {}
+        raw_decisions = resume.get('decisions')
+        if not isinstance(raw_decisions, list) or not raw_decisions:
+            return None
+        if self._proposals is None:
+            _log.debug(
+                'квитанция HITL не записана: хранилище предложений не подключено',
+                extra={'run_id': record.run_id},
+            )
+            return None
+        from src.application.approvals.dto import ProposalStatus  # noqa: PLC0415 - нужен только на resume HITL
+
+        proposals = await self._proposals.list_by_run(run_id=record.run_id)
+        decided_statuses = {ProposalStatus.APPROVED, ProposalStatus.REJECTED}
+        decided = [item for item in proposals if item.status in decided_statuses]
+        if not decided:
+            return None
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        latest = max(
+            decided,
+            key=lambda item: (item.decided_at is not None, item.decided_at or epoch, item.action_index),
+        )
+        batch = (
+            await self._proposals.list_by_batch(run_id=record.run_id, batch_id=latest.batch_id)
+            if latest.batch_id
+            else (latest,)
+        )
+        proposal_ids = [item.proposal_id for item in batch]
+        stored = await self._proposals.get_decisions(proposal_ids)
+        decisions = {
+            pid: stored[pid].decision
+            for pid in proposal_ids
+            if pid in stored and stored[pid].decision in {'approve', 'reject'}
+        }
+        if not proposal_ids or len(decisions) != len(proposal_ids):
+            _log.warning(
+                'частично решённый batch не получает квитанцию approval.resolved',
+                extra={
+                    'run_id': record.run_id,
+                    'proposals': len(proposal_ids),
+                    'decided': len(decisions),
+                },
+            )
+            return None
+        return {'proposal_ids': proposal_ids, 'decisions': decisions, 'agent_id': record.agent_id}
+
+    async def _approval_receipt_recorded(self, run_id: str, proposal_ids: list[str]) -> bool:
+        """Проверить, что квитанция этого batch'а уже есть в журнале."""
+        try:
+            events = await self._runs.events_after(run_id, after_seq=-1, limit=500)
+        except Exception as exc:  # noqa: BLE001 - сбой чтения не отменяет запись квитанции
+            _log.warning(
+                'журнал запуска не прочитан перед квитанцией HITL',
+                extra={'run_id': run_id, 'error_type': type(exc).__name__},
+            )
+            return False
+        return any(
+            event.kind is EventKind.APPROVAL_RESOLVED and list(event.payload.get('proposal_ids') or []) == proposal_ids
+            for event in events
+        )
 
     async def _load_mcp_credentials(self, record: RunRecord) -> dict[str, str]:
         """Загрузить кратковременные ключи запуска и сразу очистить их в `app.run_inputs`.

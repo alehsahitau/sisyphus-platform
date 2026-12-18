@@ -16,14 +16,15 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 __all__ = [
+    'API_BOUNDARY_ERROR_CODES',
     'CONTROL_FLOW_EXCEPTIONS',
+    'SPEECH_REJECTED_CODES',
     'AccountDeletedError',
     'AlreadyResolvedError',
     'ApplicationError',
     'BusyError',
     'DeletionLedgerError',
     'DeletionUnavailableError',
-    'ExportUnavailableError',
     'ForbiddenError',
     'IdempotencyConflictError',
     'InternalApplicationError',
@@ -58,6 +59,33 @@ __all__ = [
 #: Исключения управления потоком LangGraph (HITL-прерывание, graceful shutdown).
 #: Сравнение по имени класса: `application` не импортирует LangGraph.
 CONTROL_FLOW_EXCEPTIONS: frozenset[str] = frozenset({'GraphBubbleUp', 'GraphInterrupt', 'GraphDrained'})
+
+#: Машинные коды HTTP-границы вне классов `ApplicationError`: транспорт,
+#: авторизация и отказы write-эндпоинтов до вызова сценария.
+API_BOUNDARY_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        'already_resolved',
+        'api_unavailable',
+        'auth_unavailable',
+        'busy',
+        'cookie_required',
+        'csrf_rejected',
+        'internal',
+        'invalid_command',
+        'invalid_credentials',
+        'invalid_idempotency_key',
+        'invalid_json',
+        'invalid_request',
+        'mail_not_configured',
+        'missing_idempotency_key',
+        'not_found',
+        'payload_too_large',
+        'registration_disabled',
+        'speech_unavailable',
+        'too_many_attempts',
+        'unauthenticated',
+    }
+)
 
 
 class ApplicationError(Exception):
@@ -350,15 +378,10 @@ class SpeechRejectedError(ApplicationError):
         self.code = code  # type: ignore[misc]  # ClassVar переопределяется экземпляром осознанно
 
 
-class ExportUnavailableError(ApplicationError):
-    """Экспорт формата недоступен на этом стенде: нет браузера или рендера.
-
-    Тихо вернуть другой формат нельзя: пользователь выбрал PNG/PDF и должен
-    знать, что файла нет, а не получить чужой документ под чужим именем.
-    """
-
-    code = 'export_unavailable'
-    http_status = 503
+#: Коды отказа записи, которые экземпляр `SpeechRejectedError` отдаёт клиенту.
+SPEECH_REJECTED_CODES: frozenset[str] = frozenset(
+    {'unsupported_audio', 'too_large', 'too_long', 'empty_audio', 'empty_transcript'}
+)
 
 
 class MCPUnavailableError(ApplicationError):

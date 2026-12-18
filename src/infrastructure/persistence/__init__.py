@@ -22,6 +22,7 @@ from src.infrastructure.persistence.hitl.hitl_store_postgres import (
     PostgresWriteOperationJournal,
 )
 from src.infrastructure.persistence.identity.account_data_postgres import PostgresAccountData
+from src.infrastructure.persistence.identity.api_tokens_postgres import PostgresApiTokenRepository
 from src.infrastructure.persistence.identity.auth_postgres import PostgresSessionRepository, PostgresUserRepository
 from src.infrastructure.persistence.identity.deleted_user_sweep import PostgresDeletedUserSweep
 from src.infrastructure.persistence.identity.deletion_ledger import (
@@ -39,6 +40,7 @@ from src.infrastructure.persistence.memory.jobs_postgres import PostgresMemoryJo
 from src.infrastructure.persistence.memory.postgres import PostgresMemoryRepository
 from src.infrastructure.persistence.notifications.postgres import PostgresNotificationRepository
 from src.infrastructure.persistence.repositories import DeclarativeMemoryStoreAdapter
+from src.infrastructure.persistence.research.tasks_postgres import PostgresResearchTaskRepository
 from src.infrastructure.persistence.runs.run_message_queue_postgres import PostgresRunMessageQueue
 from src.infrastructure.persistence.runs.run_store_postgres import (
     PostgresRunEventStore,
@@ -55,6 +57,7 @@ __all__ = [
     'FailClosedGoalArtifactAdapter',
     'FileDeletionLedger',
     'PostgresAccountData',
+    'PostgresApiTokenRepository',
     'PostgresConversationReadModel',
     'PostgresConversationRepository',
     'PostgresConversationShareRepository',
@@ -68,6 +71,7 @@ __all__ = [
     'PostgresPasswordResetRepository',
     'PostgresProposalDecisionUnitOfWork',
     'PostgresProposalRepository',
+    'PostgresResearchTaskRepository',
     'PostgresRunEventStore',
     'PostgresRunFinalizer',
     'PostgresRunMessageQueue',

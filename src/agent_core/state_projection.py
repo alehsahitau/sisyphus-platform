@@ -8,71 +8,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
-    'TodoItem',
     'extract_latest_ai_text',
     'extract_todos_from_state',
-    'normalize_todos',
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class TodoItem:
-    """Нормализованный элемент списка задач из `state['todos']`.
-
-    Attributes:
-        content: Формулировка шага плана (`Todo['content']`).
-        status: Статус шага (`'pending'`, `'in_progress'`, `'completed'`, `'failed'`).
-        for_id: Опциональный идентификатор сообщения/шага UI для навигации по клику.
-    """
-
-    content: str
-    status: str = 'pending'
-    for_id: str | None = None
-
-
-def normalize_todos(
-    raw_todos: Sequence[Any] | None,
-) -> tuple[TodoItem, ...]:
-    """Нормализовать сырой список `state['todos']` в неизменяемый кортеж `TodoItem`.
-
-    Поддерживает словари `Todo` (`{'content': ..., 'status': ...}`), объекты `TodoItem`
-    и Pydantic-модели с атрибутами `content`/`status`. Элементы с пустым `content`
-    отфильтровываются.
-
-    Args:
-        raw_todos: Последовательность элементов из `state.get('todos')`.
-
-    Returns:
-        Кортеж нормализованных `TodoItem`.
-    """
-    if not raw_todos:
-        return ()
-
-    items: list[TodoItem] = []
-    for raw in raw_todos:
-        if isinstance(raw, TodoItem):
-            content = raw.content.strip()
-            status = raw.status.strip().lower() or 'pending'
-            for_id = raw.for_id
-        elif isinstance(raw, Mapping):
-            content = str(raw.get('content', '')).strip()
-            status = str(raw.get('status', 'pending')).strip().lower() or 'pending'
-            raw_for_id = raw.get('forId') or raw.get('for_id')
-            for_id = str(raw_for_id).strip() if raw_for_id else None
-        else:
-            content = str(getattr(raw, 'content', '')).strip()
-            status = str(getattr(raw, 'status', 'pending')).strip().lower() or 'pending'
-            raw_for_id = getattr(raw, 'for_id', None) or getattr(raw, 'forId', None)
-            for_id = str(raw_for_id).strip() if raw_for_id else None
-
-        if content:
-            items.append(TodoItem(content=content, status=status, for_id=for_id))
-
-    return tuple(items)
 
 
 def extract_todos_from_state(state: Mapping[str, Any] | Any) -> list[dict[str, Any]] | None:
@@ -90,13 +31,7 @@ def extract_todos_from_state(state: Mapping[str, Any] | Any) -> list[dict[str, A
 
     direct_todos = state.get('todos')
     if isinstance(direct_todos, Sequence) and not isinstance(direct_todos, (str, bytes)):
-        return [
-            {'content': item.content, 'status': item.status, 'forId': item.for_id}
-            if isinstance(item, TodoItem)
-            else dict(item)
-            for item in direct_todos
-            if isinstance(item, (Mapping, TodoItem))
-        ]
+        return [dict(item) for item in direct_todos if isinstance(item, Mapping)]
 
     # Поддержка альтернативного режима stream_mode='updates', где ключами верхнего уровня
     # выступают имена узлов графа (например, 'tools'), внутри которых лежит {'todos': [...]}.

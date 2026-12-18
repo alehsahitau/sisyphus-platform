@@ -132,3 +132,26 @@ def test_missing_dsn_is_actionable(monkeypatch: pytest.MonkeyPatch, capsys: pyte
     captured = capsys.readouterr()
     assert 'CHECKPOINT_METRICS_DATABASE_URL' in captured.err
     assert captured.out == ''
+
+
+def test_main_sanitizes_dsn_and_password_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ошибка БД печатает тип и текст без DSN и пароля."""
+    dsn = 'postgresql://user:super-secret@127.0.0.1:5432/sisyphus'
+    monkeypatch.setenv('CHECKPOINT_METRICS_DATABASE_URL', dsn)
+    monkeypatch.delenv('DATABASE_URL', raising=False)
+
+    def _fail(*args: object, **kwargs: object) -> dict[str, object]:
+        del args, kwargs
+        raise metrics.MetricsError(f'нет доступа к {dsn}')
+
+    monkeypatch.setattr(metrics, 'collect_report', _fail)
+
+    assert metrics.main([]) == 2
+    captured = capsys.readouterr()
+    assert 'MetricsError' in captured.err
+    assert 'super-secret' not in captured.err
+    assert dsn not in captured.err
+    assert captured.out == ''

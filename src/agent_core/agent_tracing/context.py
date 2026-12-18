@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 #: но чьи строковые значения всё равно проверяются контент-правилами `mask_text`.
 _CORRELATION_META_KEYS: frozenset[str] = frozenset({'session_id', 'thread_id', 'user_id', 'conversation_id', 'run_id'})
 
+#: Длина trace id OTel в hex-представлении.
+_TRACE_ID_HEX_LENGTH = 32
+
 
 def _sanitize_trace_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
     """Замаскировать словарь `metadata` для спанов Phoenix, сохранив идентификаторы корреляции."""
@@ -194,6 +197,32 @@ def run_span_context(
                 span.set_attribute(name, value)
         with trace_context(session_id=session_id, user_id=user_id, metadata=metadata, tags=tags):
             yield
+
+
+def current_trace_id() -> str | None:
+    """Вернуть 32-hex trace id активного OTel-спана либо `None`.
+
+    Значение читается из текущего OpenTelemetry-контекста; при выключенном
+    трейсинге или вне спана возвращается `None`. Функция не создаёт спан и
+    безопасна без установленного OTel SDK.
+    """
+    try:
+        from opentelemetry import trace  # noqa: PLC0415 - ленивый импорт опциональной зависимости
+    except ImportError:
+        return None
+    try:
+        span_context = trace.get_current_span().get_span_context()
+    except Exception:  # noqa: BLE001 - сбой чтения контекста не должен ломать сценарий
+        return None
+    if not getattr(span_context, 'is_valid', False):
+        return None
+    raw_trace_id = getattr(span_context, 'trace_id', None)
+    if not isinstance(raw_trace_id, int) or raw_trace_id <= 0:
+        return None
+    value = f'{raw_trace_id:032x}'
+    if len(value) != _TRACE_ID_HEX_LENGTH or any(char not in '0123456789abcdef' for char in value):
+        return None
+    return value
 
 
 @contextlib.contextmanager

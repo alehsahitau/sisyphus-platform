@@ -11,6 +11,12 @@ def _valid_env() -> dict[str, str]:
         'APP_ENV': 'prod',
         'SISYPHUS_WORKER_LOCK_DSN': 'postgresql://lock@db:5432/app',
         'SISYPHUS_SESSION_COOKIE_SECURE': '1',
+        'REFLEX_SECRET_KEY': '0123456789abcdef' * 4,
+        'APPLICATION_KEY': 'prod-master-passphrase',
+        'STORAGE_S3__ACCESS_KEY': 'prod-s3-access',
+        'STORAGE_S3__SECRET_KEY': 'prod-s3-secret',
+        'SISYPHUS_S3_ACCESS_KEY': 'prod-s3-access',
+        'SISYPHUS_S3_SECRET_KEY': 'prod-s3-secret',
     }
 
 
@@ -159,6 +165,71 @@ def test_public_registration_in_prod_requires_allow_flag() -> None:
 
     statuses = {item['check']: item['status'] for item in checks}
     assert statuses['registration_public'] == 'blocked'
+
+
+def test_reflex_secret_key_blocks_empty_short_and_placeholder_values() -> None:
+    """Дефолтный/короткий/пустой ключ подписи сессий Reflex блокирует релиз."""
+    values = (
+        None,
+        '',
+        'short-secret',
+        'prodlike-stand-only-not-a-secret-0123456789abcdef',
+        '<32+ bytes hex from secrets.token_hex(32)>',
+    )
+    for value in values:
+        env = dict(_valid_env())
+        if value is None:
+            env.pop('REFLEX_SECRET_KEY', None)
+        else:
+            env['REFLEX_SECRET_KEY'] = value
+        statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+        assert statuses['reflex_secret_key'] == 'blocked', value  # noqa: S105 - тестовые значения ключа
+
+
+def test_application_key_blocks_empty_and_placeholder_values() -> None:
+    """Без мастер-ключа или с заглушкой production-preflight не ready."""
+    for value in (None, ' ', 'changeme', '<application-key>'):
+        env = dict(_valid_env())
+        if value is None:
+            env.pop('APPLICATION_KEY', None)
+        else:
+            env['APPLICATION_KEY'] = value
+        statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+        assert statuses['application_key'] == 'blocked', value
+
+
+def test_s3_credentials_block_empty_and_known_defaults() -> None:
+    """Дефолтные креды S3 из compose/sample блокируют релиз."""
+    cases = (
+        {'STORAGE_S3__ACCESS_KEY': 'sisyphus', 'SISYPHUS_S3_ACCESS_KEY': 'sisyphus'},
+        {'STORAGE_S3__SECRET_KEY': 'sisyphus_storage_pass', 'SISYPHUS_S3_SECRET_KEY': 'sisyphus_storage_pass'},
+        {'STORAGE_S3__ACCESS_KEY': '', 'SISYPHUS_S3_ACCESS_KEY': ''},
+        {'STORAGE_S3__SECRET_KEY': '', 'SISYPHUS_S3_SECRET_KEY': ''},
+    )
+    for override in cases:
+        env = {**_valid_env(), **override}
+        statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+        assert statuses['s3_credentials'] == 'blocked', override
+
+
+def test_preflight_reasons_do_not_echo_secret_values() -> None:
+    """Отчёт preflight не повторяет значения секретов и дефолтов."""
+    env = {
+        **_valid_env(),
+        'REFLEX_SECRET_KEY': 'prodlike-stand-only-not-a-secret-0123456789abcdef',
+        'APPLICATION_KEY': 'changeme',
+        'STORAGE_S3__ACCESS_KEY': 'sisyphus',
+        'STORAGE_S3__SECRET_KEY': 'sisyphus_storage_pass',
+    }
+    checks = evaluate_env(env)
+    rendered = str(checks)
+
+    for secret in (
+        'prodlike-stand-only-not-a-secret-0123456789abcdef',
+        'sisyphus_storage_pass',
+        'changeme',
+    ):
+        assert secret not in rendered
 
 
 def test_public_registration_in_prod_passes_with_both_flags() -> None:

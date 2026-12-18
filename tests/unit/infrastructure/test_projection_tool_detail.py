@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -24,7 +25,7 @@ def _call(call_id: str, name: str, args: dict[str, object] | None = None) -> dic
     }
 
 
-def _tool_message(call_id: str, name: str, content: str) -> dict[str, object]:
+def _tool_message(call_id: str, name: str, content: str, *, status: str = 'success') -> dict[str, object]:
     """Чанк с результатом инструмента."""
     return {
         'messages': [
@@ -33,7 +34,7 @@ def _tool_message(call_id: str, name: str, content: str) -> dict[str, object]:
                 tool_call_id=call_id,
                 name=name,
                 content=content,
-                status='success',
+                status=status,
             )
         ]
     }
@@ -81,7 +82,50 @@ def test_tool_detail_is_skipped_for_hitl_tool() -> None:
 def test_tool_detail_is_skipped_for_propose_tool() -> None:
     """Статические `propose_*` остаются в proposals с ACL."""
     acc = _ProjectionAccumulator()
-    acc.events_for('values', _call('c1', 'propose_cv_patch', {'after': 'текст'}))
-    detail = _detail(acc.events_for('values', _tool_message('c1', 'propose_cv_patch', 'предложено')))
+    acc.events_for('values', _call('c1', 'propose_memory', {'after': 'текст'}))
+    detail = _detail(acc.events_for('values', _tool_message('c1', 'propose_memory', 'предложено')))
 
     assert detail is None
+
+
+def test_tool_detail_hides_raw_error_text_and_keeps_args() -> None:
+    """Ошибочный ToolMessage не показывает технический текст в `result_preview`."""
+    acc = _ProjectionAccumulator()
+    acc.events_for('values', _call('c1', 'read_document', {'section': 'summary'}))
+    events = acc.events_for(
+        'values',
+        _tool_message('c1', 'read_document', 'ValueError: SENTINEL-RAW-ERROR-DETAIL', status='error'),
+    )
+
+    detail = _detail(events)
+
+    assert detail is not None
+    assert detail['result_preview'] == ''
+    assert 'summary' in str(detail['args_preview'])
+
+
+def test_tool_detail_hides_error_envelope_message() -> None:
+    """JSON-конверт со `status=error` тоже не раскрывает текст в превью."""
+    acc = _ProjectionAccumulator()
+    acc.events_for('values', _call('c1', 'read_document', {'section': 'summary'}))
+    envelope = json.dumps(
+        {'status': 'error', 'error_code': 'screening_blocked', 'message': 'SENTINEL-ENVELOPE-ERROR'},
+        ensure_ascii=False,
+    )
+    events = acc.events_for('values', _tool_message('c1', 'read_document', envelope))
+
+    detail = _detail(events)
+
+    assert detail is not None
+    assert 'SENTINEL-ENVELOPE-ERROR' not in str(detail)
+    assert detail['result_preview'] == ''
+
+
+def test_tool_detail_keeps_result_preview_for_success() -> None:
+    """Успешный вызов сохраняет превью результата как раньше."""
+    acc = _ProjectionAccumulator()
+    acc.events_for('values', _call('c1', 'search_memory', {'query': 'цели'}))
+    detail = _detail(acc.events_for('values', _tool_message('c1', 'search_memory', 'Найдено 2 записи')))
+
+    assert detail is not None
+    assert detail['result_preview'] == 'Найдено 2 записи'

@@ -12,6 +12,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -25,17 +28,24 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from src.application.conversations.history import ConversationHistoryService
+    from src.application.conversations.ports import ConversationRepositoryPort
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.ports import RunMessageQueuePort
+
+# Прикладной слой не импортирует `src.infrastructure`: namespace `src.*` подключается
+# к обработчику и фильтру масок при настройке логирования.
+_log = logging.getLogger(__name__)
 
 __all__ = [
     'MAX_QUEUED_MESSAGES',
     'MAX_QUEUED_MESSAGE_CHARS',
+    'QUEUEABLE_RUN_STATUSES',
     'EnqueueRunMessageCommand',
     'EnqueueRunMessageUseCase',
     'ListRunQueueQuery',
     'RequestSteerCommand',
     'RequestSteerUseCase',
+    'queued_message_fingerprint',
 ]
 
 #: Предел очереди на один запуск.
@@ -45,7 +55,21 @@ MAX_QUEUED_MESSAGES = 3
 MAX_QUEUED_MESSAGE_CHARS = 4000
 
 #: Статусы, при которых сообщение имеет смысл ставить в очередь.
-_QUEUEABLE_STATUSES = frozenset({RunStatus.RUNNING, RunStatus.AWAITING_DECISION})
+QUEUEABLE_RUN_STATUSES = frozenset({RunStatus.RUNNING, RunStatus.AWAITING_DECISION})
+
+#: Совместимое имя для UI-адаптера, который проверяет допустимость статуса.
+_QUEUEABLE_STATUSES = QUEUEABLE_RUN_STATUSES
+
+
+def queued_message_fingerprint(content: str) -> str:
+    """Вернуть SHA-256 нормализованного текста сообщения очереди.
+
+    Текст входит в ключ идемпотентности вместе с запуском: тот же ключ с
+    другим содержимым — конфликт, а не молчаливая выдача чужого сообщения.
+    Нормализация совпадает с сохранением текста (обрезка краёв).
+    """
+    canonical = json.dumps({'content': content.strip()}, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +91,7 @@ class RequestSteerCommand:
 
 
 class EnqueueRunMessageUseCase:
-    """Проверить владельца и лимиты, сохранить сообщение и запись в истории."""
+    """Проверить владельца, сохранить сообщение и запись в истории одной операцией."""
 
     def __init__(
         self,
@@ -99,6 +123,7 @@ class EnqueueRunMessageUseCase:
         Raises:
             NotFoundError: Запуск не найден.
             ForbiddenError: Запуск принадлежит другому пользователю.
+            IdempotencyConflictError: Ключ уже связан с сообщением другого текста.
             InvalidCommandError: Запуск неактивен, текст пуст/длинен или очередь полна.
         """
         run = await self._runs.get(command.run_id)
@@ -106,14 +131,33 @@ class EnqueueRunMessageUseCase:
             raise NotFoundError('Запуск не найден.', details={'run_id': command.run_id})
         if run.user_id != command.user_id:
             raise ForbiddenError('Писать в запуск может только его владелец.')
-        if run.status not in _QUEUEABLE_STATUSES:
-            raise InvalidCommandError('Запуск не принимает сообщения: он уже завершён или ещё не начат.')
         text = command.content.strip()
         if not text:
-            raise InvalidCommandError('Пустое сообщение не ставится в очередь.')
+            raise InvalidCommandError(
+                'Пустое сообщение не ставится в очередь.',
+                details={'reason': 'empty_text'},
+            )
         if len(text) > MAX_QUEUED_MESSAGE_CHARS:
-            raise InvalidCommandError(f'Сообщение длиннее {MAX_QUEUED_MESSAGE_CHARS} символов: сократите его.')
+            raise InvalidCommandError(
+                f'Сообщение длиннее {MAX_QUEUED_MESSAGE_CHARS} символов: сократите его.',
+                details={'reason': 'text_too_long', 'limit': MAX_QUEUED_MESSAGE_CHARS},
+            )
         message_id = self._id_factory()
+
+        async def _record_history(conversations: ConversationRepositoryPort) -> None:
+            await self._history.record_user_message(
+                conversation_id=run.conversation_id,
+                user_id=run.user_id,
+                thread_id=run.thread_id,
+                agent_id=run.agent_id,
+                run_id=run.run_id,
+                content=text,
+                message_id=message_id,
+                conversations=conversations,
+            )
+
+        # Проверка статуса и идемпотентности живёт в порте: повтор ключа
+        # возвращает уже принятое сообщение до отказа закрытого запуска.
         stored = await self._queue.enqueue(
             QueuedRunMessage(
                 message_id=message_id,
@@ -125,15 +169,12 @@ class EnqueueRunMessageUseCase:
             ),
             idempotency_key=command.idempotency_key.strip() or message_id,
             limit=MAX_QUEUED_MESSAGES,
+            fingerprint=queued_message_fingerprint(text),
+            record_history=_record_history,
         )
-        await self._history.record_user_message(
-            conversation_id=run.conversation_id,
-            user_id=run.user_id,
-            thread_id=run.thread_id,
-            agent_id=run.agent_id,
-            run_id=run.run_id,
-            content=stored.content,
-            message_id=stored.message_id,
+        _log.info(
+            'очередь: сообщение поставлено',
+            extra={'run_id': run.run_id, 'message_id': stored.message_id, 'user_id': command.user_id},
         )
         return stored
 
@@ -160,9 +201,12 @@ class RequestSteerUseCase:
         if run.user_id != command.user_id:
             raise ForbiddenError('Управлять доставкой может только владелец запуска.')
         if run.status is not RunStatus.RUNNING:
-            raise InvalidCommandError('Доставить сейчас можно только во время выполнения.')
+            raise InvalidCommandError(
+                'Доставить сейчас можно только во время выполнения.',
+                details={'reason': 'not_running', 'status': run.status.value},
+            )
         if await self._queue.count_pending(run.run_id) == 0:
-            raise InvalidCommandError('Очередь пуста.')
+            raise InvalidCommandError('Очередь пуста.', details={'reason': 'queue_empty'})
         return await self._runs.request_steer(run.run_id)
 
 

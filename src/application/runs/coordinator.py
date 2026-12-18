@@ -198,7 +198,7 @@ class RunCoordinator:
         *,
         lease: RunLease | None = None,
     ) -> int:
-        """Сохранить семантические события и обновить `last_seq` запуска.
+        """Сохранить семантические события; `last_seq` обновляет порт журнала.
 
         Args:
             events: Одно событие или пачка событий.
@@ -222,15 +222,7 @@ class RunCoordinator:
         if lease is not None and any(event.run_id != lease.run_id for event in filtered):
             _log.warning('событие относится к другому запуску', extra={'run_id': lease.run_id})
             return -1
-        last_seq = await self._events.append(filtered, lease=lease)
-        if last_seq >= 0:
-            await self._runs.touch_last_seq(
-                run_id=filtered[0].run_id,
-                seq=last_seq,
-                now=self._clock(),
-                lease=lease,
-            )
-        return last_seq
+        return await self._events.append(filtered, lease=lease, now=self._clock())
 
     async def save_input(
         self,
@@ -286,13 +278,27 @@ class RunCoordinator:
         """Сохранить ключи перед resume после HITL (не логируются)."""
         await self._runs.set_input_secrets(run_id, secrets)
 
-    async def requeue(self, run_id: str, *, decisions: Sequence[dict[str, str]]) -> RunRecord:
+    async def requeue(
+        self,
+        run_id: str,
+        *,
+        decisions: Sequence[dict[str, str]],
+        secrets: Mapping[str, str] | None = None,
+    ) -> RunRecord:
         """Вернуть запуск из `awaiting_decision` в очередь на resume с решениями HITL.
+
+        Секреты resume сохраняются той же операцией порта: при отказе перехода
+        они не попадают в хранилище.
 
         Raises:
             NotFoundError: Если запуск не найден или уже не ждёт решения.
         """
-        updated = await self._runs.requeue(run_id=run_id, decisions=decisions, now=self._clock())
+        updated = await self._runs.requeue(
+            run_id=run_id,
+            decisions=decisions,
+            now=self._clock(),
+            secrets=secrets,
+        )
         if updated is None:
             raise NotFoundError('Запуск не ожидает решения.', details={'run_id': run_id})
         _log.info('запуск поставлен в очередь на возобновление', extra={'run_id': run_id})
@@ -387,6 +393,7 @@ class RunCoordinator:
         worker_id: str | None = None,
         error: dict[str, str] | None = None,
         attempt: int | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord:
         """Перевести запуск в терминальный статус (или `awaiting_decision`).
 
@@ -396,6 +403,7 @@ class RunCoordinator:
             worker_id: Владелец lease (обязателен для worker-пути).
             error: Типизированная ошибка `{'code','message'}` для неуспеха.
             attempt: Номер попытки; с ним переход разрешён только этой попытке.
+            trace_id: Trace id запуска; `None` не затирает сохранённый.
 
         Returns:
             Обновлённая запись запуска.
@@ -404,7 +412,14 @@ class RunCoordinator:
             NotFoundError: Если запуск не найден или переход запрещён (чужой lease/attempt,
                 терминальный).
         """
-        return await self._transition(run_id, status=status, worker_id=worker_id, attempt=attempt, error=error)
+        return await self._transition(
+            run_id,
+            status=status,
+            worker_id=worker_id,
+            attempt=attempt,
+            error=error,
+            trace_id=trace_id,
+        )
 
     @property
     def supports_atomic_final_reply(self) -> bool:
@@ -428,6 +443,7 @@ class RunCoordinator:
         resume_payload: dict[str, object] | None = None,
         attempt: int | None = None,
         final_reply: FinalReply | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord:
         """Атомарно зафиксировать терминальное событие, статус и удаление входа.
 
@@ -441,6 +457,8 @@ class RunCoordinator:
             resume_payload: Дополнительные данные паузы HITL (например, бюджет).
             attempt: Номер попытки; с ним финал разрешён только текущему владельцу.
             final_reply: Финальный ответ для записи в той же транзакции.
+            trace_id: 32-hex trace id активного спана запуска; `None` не затирает
+                уже сохранённое значение при resume.
 
         Returns:
             Обновлённая запись запуска.
@@ -468,6 +486,7 @@ class RunCoordinator:
                 resume_payload=resume_payload,
                 attempt=attempt,
                 final_reply=final_reply,
+                trace_id=trace_id,
             )
             if updated is None:
                 raise NotFoundError(
@@ -478,7 +497,14 @@ class RunCoordinator:
         # Fallback для сборок без финализатора (тестовые адаптеры).
         # Статус меняется до записи события: проигравший гонку не добавит второй
         # terminal, даже если транзакции нет.
-        updated = await self.finish(run_id, status=status, worker_id=worker_id, attempt=attempt, error=error)
+        updated = await self.finish(
+            run_id,
+            status=status,
+            worker_id=worker_id,
+            attempt=attempt,
+            error=error,
+            trace_id=trace_id,
+        )
         try:
             # `finish` уже проверил владельца и снял lease: lease-guard здесь
             # отклонил бы собственную запись.
@@ -496,6 +522,7 @@ class RunCoordinator:
         worker_id: str | None = None,
         error: dict[str, str] | None = None,
         attempt: int | None = None,
+        trace_id: str | None = None,
     ) -> RunRecord:
         """Применить смену статуса через порт и типизировать отказ."""
         updated = await self._runs.transition(
@@ -506,6 +533,7 @@ class RunCoordinator:
             error_code=(error or {}).get('code'),
             error_message=(error or {}).get('message'),
             attempt=attempt,
+            trace_id=trace_id,
         )
         if updated is None:
             raise NotFoundError('Запуск не найден или уже завершён другим worker-ом.', details={'run_id': run_id})

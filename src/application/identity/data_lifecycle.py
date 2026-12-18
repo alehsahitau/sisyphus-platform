@@ -13,10 +13,18 @@ from typing import TYPE_CHECKING
 from src.application.errors import DeletionLedgerError, DeletionUnavailableError, ForbiddenError
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from src.application.identity.ports import AccountDataPort, DeletionLedgerPort
     from src.application.mcp.ports import MCPCredentialStorePort
     from src.application.shared.ports import AgentRuntimeCachePort
     from src.domain.ports.contracts import ObjectStorePort
+
+    class WorkspaceCleanupPort(Protocol):
+        """Удаление материализованных sandbox-workspace-ов пользователя."""
+
+        async def delete_user_workspaces(self, user_id: str) -> int: ...
+
 
 __all__ = ['DeleteAccountUseCase']
 
@@ -34,6 +42,7 @@ class DeleteAccountUseCase:
         runtime_cache: AgentRuntimeCachePort | None = None,
         credentials: MCPCredentialStorePort | None = None,
         objects: ObjectStorePort | None = None,
+        workspaces: WorkspaceCleanupPort | None = None,
     ) -> None:
         """Собрать сценарий.
 
@@ -46,12 +55,15 @@ class DeleteAccountUseCase:
             credentials: Сессионные ключи MCP, привязанные к аккаунту.
             objects: Внешнее хранилище тяжёлых байтов; после удаления строк
                 объекты аккаунта удаляются по префиксу (сбой не отменяет удаление).
+            workspaces: Материализованные sandbox-workspace-ы; удаляются
+                best-effort после основных данных.
         """
         self._account_data = account_data
         self._ledger = ledger
         self._runtime_cache = runtime_cache
         self._credentials = credentials
         self._objects = objects
+        self._workspaces = workspaces
 
     async def execute(self, *, user_id: str, actor_user_id: str) -> None:
         """Удалить данные владельца и связанное runtime-состояние.
@@ -117,7 +129,24 @@ class DeleteAccountUseCase:
                     exc_info=True,
                 )
         await self._clear_objects(user_id)
+        await self._clear_workspaces(user_id)
         _log.info('данные аккаунта удалены', extra={'user_id': user_id})
+
+    async def _clear_workspaces(self, user_id: str) -> None:
+        """Удалить sandbox-workspace-ы аккаунта (best-effort после удаления данных)."""
+        if self._workspaces is None:
+            return
+        try:
+            removed = await self._workspaces.delete_user_workspaces(user_id)
+        except Exception as exc:  # noqa: BLE001 - данные аккаунта уже удалены
+            _log.error(
+                'sandbox-workspace удалённого аккаунта не очищены',
+                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+                exc_info=True,
+            )
+            return
+        if removed:
+            _log.info('sandbox-workspace удалённого аккаунта очищены', extra={'user_id': user_id, 'count': removed})
 
     async def _clear_objects(self, user_id: str) -> None:
         """Удалить объекты аккаунта во внешнем хранилище (best-effort).

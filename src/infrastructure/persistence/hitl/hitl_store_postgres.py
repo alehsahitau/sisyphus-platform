@@ -336,6 +336,23 @@ class PostgresProposalRepository(_PoolBound):
             row = await cur.fetchone()
         return _to_proposal(row) if row is not None else None
 
+    async def list_by_ids(self, proposal_ids: Sequence[str], *, user_id: str) -> tuple[Proposal, ...]:
+        """Вернуть предложения владельца по набору id одним запросом в порядке списка."""
+        ids = list(dict.fromkeys(proposal_ids))
+        if not ids:
+            return ()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT {_PROPOSAL_COLUMNS} FROM app.proposals
+                 WHERE proposal_id = ANY(%s) AND user_id = %s
+                """,
+                (ids, user_id),
+            )
+            rows = await cur.fetchall()
+        by_id = {str(row['proposal_id']): _to_proposal(row) for row in rows}
+        return tuple(by_id[proposal_id] for proposal_id in ids if proposal_id in by_id)
+
     async def find_by_run(self, *, run_id: str, proposal_hash: str) -> Proposal | None:
         """Найти самое свежее предложение запуска по хэшу diff (текущий batch)."""
         async with self._connection() as conn, conn.cursor() as cur:

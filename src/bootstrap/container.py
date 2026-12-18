@@ -76,6 +76,13 @@ if TYPE_CHECKING:
     from src.application.goals.reconcile import ReconcileUserGoalsUseCase
     from src.application.goals.service import GoalService
     from src.application.goals.start import StartGoalUseCase
+    from src.application.identity.agents import ListAgentOptionsQuery
+    from src.application.identity.api_tokens import (
+        ApiTokenAuthService,
+        CreateApiTokenUseCase,
+        ListApiTokensQuery,
+        RevokeApiTokenUseCase,
+    )
     from src.application.identity.auth import SessionAuthService
     from src.application.identity.data_lifecycle import DeleteAccountUseCase
     from src.application.identity.lifecycle import DisableUserUseCase
@@ -98,6 +105,15 @@ if TYPE_CHECKING:
         ListNotificationsQuery,
     )
     from src.application.notifications.service import NotificationService
+    from src.application.research_tasks.cancel import CancelResearchTaskUseCase
+    from src.application.research_tasks.progress import ResearchProgressService
+    from src.application.research_tasks.queries import (
+        GetResearchTaskQuery,
+        GetResearchTaskResultQuery,
+        ListResearchTasksQuery,
+    )
+    from src.application.research_tasks.reconcile import ReconcileUserResearchTasksUseCase
+    from src.application.research_tasks.start import StartResearchTaskUseCase
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.lifecycle import (
         CancelRunUseCase,
@@ -121,11 +137,13 @@ if TYPE_CHECKING:
     from src.application.runs.worker import RunWorker
     from src.application.search.ports import WebSearchUsagePort
     from src.application.search.service import WebSearchService
+    from src.application.support.docs import UserDocsService
     from src.bootstrap.agents.user_agents import UserAgentProvider
     from src.domain.entities import User
     from src.infrastructure.config import MemoryConfig, RunExecutionConfig
     from src.infrastructure.mcp import InMemoryMCPCredentialStore, MCPClientManager
     from src.infrastructure.persistence import DeclarativeMemoryStoreAdapter
+    from src.infrastructure.screening.policy import ScreeningRuntimePolicy
     from src.infrastructure.speech.transcriber import WhisperTranscriber
 
 _log = get_logger(__name__)
@@ -159,13 +177,22 @@ _REQUIRED_FIELDS: frozenset[str] = frozenset(
         'request_steer_use_case',
         'list_run_queue_query',
         'expire_stale_proposals_use_case',
+        'start_research_task_use_case',
+        'cancel_research_task_use_case',
+        'list_research_tasks_query',
+        'get_research_task_query',
+        'get_research_task_result_query',
+        'reconcile_user_research_tasks_use_case',
+        'research_progress_service',
         'memory_service',
         'memory_job_service',
         'user_mcp_service',
         'user_llm_service',
         'user_agent_provider',
         'auth_service',
+        'api_token_auth_service',
         'operation_journal',
+        'user_docs_service',
     }
 )
 
@@ -179,6 +206,10 @@ class AppContainer:
         user_repo: Учётные записи из storage-bundle; `Any` покрывает auth и provisioning API.
         memory_store: Адаптер декларативной памяти (`DeclarativeMemoryStoreAdapter`).
         auth_service: Сервис аутентификации и серверных сессий (`SessionAuthService`).
+        api_token_auth_service: Проверка CLI-токена для Bearer-запросов `/api/v1`.
+        create_api_token_use_case: Выдача CLI-токена владельцу cookie-сессии.
+        list_api_tokens_query: Список токенов владельца без хеша и сырого значения.
+        revoke_api_token_use_case: Отзыв своего токена (чужой даёт единый `404`).
         register_user_use_case: Публичная регистрация с проверкой флага стенда.
         request_password_reset_use_case: Выдача одноразовой ссылки восстановления.
         reset_password_use_case: Смена пароля по токену и отзыв сессий.
@@ -187,6 +218,7 @@ class AppContainer:
         set_palette_use_case: Смена схемы оформления владельца сессии.
         delete_account_use_case: Удаление данных аккаунта владельцем.
         selection_use_case: Сценарий разрешения выбора агента и проверки ACL (`ResolveAgentSelectionUseCase`).
+        list_agent_options_query: Каталог агентов для стартового экрана чата (`ListAgentOptionsQuery`).
         run_repository: Хранилище durable-состояния запусков (`RunRepositoryPort`).
         run_events: Журнал application-событий запусков (`RunEventStorePort`).
         run_coordinator: Политика приёма/lease/восстановления запусков (`RunCoordinator`).
@@ -198,6 +230,7 @@ class AppContainer:
         list_pending_proposals_query: Очередь решений владельца (`ListPendingProposalsQuery`).
         list_runs_query: История запусков пользователя (`ListRunsQuery`).
         get_run_query: Один запуск владельца с единым 404 (`GetRunQuery`).
+        user_docs_service: Прикладной каталог справки с кэшем по версии дерева (`UserDocsService`).
         conversations: Хранилище истории разговоров из storage-bundle.
         history: Запись истории разговора (`ConversationHistoryService`).
         list_conversations_query: Список чатов пользователя (`ListConversationsQuery`).
@@ -223,12 +256,18 @@ class AppContainer:
         run_fallback_reason: Причина деградации исполнения; `None` в поддерживаемом режиме.
         cancel_run_use_case: Durable-отмена запуска (сразу или кооперативно).
         expire_stale_proposals_use_case: TTL/погашение proposals зависших запусков.
+        screening_runtime: Рантайм screening-слоя (kill switch); `None`, если слой выключен.
     """
 
     registry: AgentRegistry
     user_repo: Any
     memory_store: DeclarativeMemoryStoreAdapter
     auth_service: SessionAuthService
+    #: Проверка CLI-токена (Bearer `/api/v1`); используется только ASGI-barrier'ом.
+    api_token_auth_service: ApiTokenAuthService
+    create_api_token_use_case: CreateApiTokenUseCase
+    list_api_tokens_query: ListApiTokensQuery
+    revoke_api_token_use_case: RevokeApiTokenUseCase
     #: Внешний реестр удалений; не пересобирается при bind PostgreSQL.
     deletion_ledger: DeletionLedgerPort
     delete_account_use_case: DeleteAccountUseCase
@@ -239,6 +278,7 @@ class AppContainer:
     set_locale_use_case: SetLocaleUseCase
     set_palette_use_case: SetPaletteUseCase
     selection_use_case: ResolveAgentSelectionUseCase
+    list_agent_options_query: ListAgentOptionsQuery
     run_repository: RunRepositoryPort
     run_events: RunEventStorePort
     run_coordinator: RunCoordinator
@@ -251,6 +291,7 @@ class AppContainer:
     list_proposal_history_query: ListProposalHistoryQuery
     list_runs_query: ListRunsQuery
     get_run_query: GetRunQuery
+    user_docs_service: UserDocsService
     conversations: ConversationRepositoryPort
     history: ConversationHistoryService
     list_conversations_query: ListConversationsQuery
@@ -284,6 +325,13 @@ class AppContainer:
     list_goals_query: ListGoalsQuery
     start_goal_use_case: StartGoalUseCase
     reconcile_user_goals_use_case: ReconcileUserGoalsUseCase
+    start_research_task_use_case: StartResearchTaskUseCase
+    cancel_research_task_use_case: CancelResearchTaskUseCase
+    list_research_tasks_query: ListResearchTasksQuery
+    get_research_task_query: GetResearchTaskQuery
+    get_research_task_result_query: GetResearchTaskResultQuery
+    reconcile_user_research_tasks_use_case: ReconcileUserResearchTasksUseCase
+    research_progress_service: ResearchProgressService
     memory_tools: tuple[Any, ...]
     search_usage: WebSearchUsagePort
     web_search_service: WebSearchService | None
@@ -316,6 +364,8 @@ class AppContainer:
     product_tools: tuple[Any, ...] = ()
     #: MCP-клиент; `None`, если слой выключен или серверов нет.
     mcp_manager: MCPClientManager | None = None
+    #: Рантайм screening-слоя: kill switch и снимок политики; `None` — слой выключен.
+    screening_runtime: ScreeningRuntimePolicy | None = None
     #: Инструменты, обнаруженные у MCP-серверов (пусто, если слой выключен).
     mcp_tools: tuple[Any, ...] = ()
     #: Диагностика рантайма для UI без доступа к адаптерам.

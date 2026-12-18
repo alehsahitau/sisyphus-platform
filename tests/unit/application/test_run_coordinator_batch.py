@@ -16,7 +16,7 @@ from src.application.runs.dto import RunEventRecord
 
 def _coordinator() -> tuple[RunCoordinator, InMemoryRunEventStore]:
     runs = InMemoryRunRepository()
-    events = InMemoryRunEventStore()
+    events = InMemoryRunEventStore(runs=runs)
     coordinator = RunCoordinator(
         runs=runs,
         events=events,

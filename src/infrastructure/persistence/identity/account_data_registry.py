@@ -72,11 +72,15 @@ DELETION_PATHS: tuple[TableDeletion, ...] = (
     TableDeletion('deleted_conversations', DeletionPath.DELETE),
     TableDeletion('notifications', DeletionPath.DELETE),
     TableDeletion('goals', DeletionPath.DELETE),
+    TableDeletion('research_tasks', DeletionPath.DELETE),
     TableDeletion('conversations', DeletionPath.DELETE),
     TableDeletion('run_messages', DeletionPath.DELETE),
     TableDeletion('runs', DeletionPath.DELETE),
     TableDeletion('password_reset_tokens', DeletionPath.DELETE),
     TableDeletion('sessions', DeletionPath.DELETE),
+    # CLI-токены удаляются перед `users`: строка адресуется владельцем, а её
+    # копия после удаления аккаунта не нужна ни для чего.
+    TableDeletion('api_tokens', DeletionPath.DELETE),
     TableDeletion('users', DeletionPath.DELETE),
     TableDeletion(
         'messages',

@@ -19,11 +19,16 @@ import pytest
 
 from src.application.approvals.dto import Proposal
 from src.application.approvals.resolve_approval import ResolveApprovalUseCase
-from src.application.errors import AlreadyResolvedError
+from src.application.approvals.resume_run import ResumeCommand, ResumeRunUseCase
+from src.application.errors import AlreadyResolvedError, BusyError
 from src.application.events import RunStatus
+from src.application.runs.coordinator import RunCoordinator
 from src.infrastructure.persistence import (
     PostgresProposalDecisionUnitOfWork,
     PostgresProposalRepository,
+    PostgresRunEventStore,
+    PostgresRunFinalizer,
+    PostgresRunRepository,
 )
 
 _NOW = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
@@ -393,3 +398,197 @@ def test_batch_resume_decisions_follow_action_index_order(
 
     assert partial_count == 0
     assert order == ('approve', 'reject')
+
+
+def test_opposite_decision_after_commit_returns_saved_decision(
+    run_namespace: Any,
+    asyncpg_connect: Any,
+    pg_pool_factory: Any,
+    cleanup_registry: Any,
+    selector_run: Any,
+) -> None:
+    """Противоположное решение после commit возвращает сохранённое без повторного применения."""
+    ns = run_namespace
+    run_id = ns.run('uow-opposite')
+    conversation = ns.conversation('hitl-opposite')
+    user_id = ns.user('hitl-opposite')
+    proposal_id = f'{ns.name("prop")}-opposite'
+
+    async def _scenario() -> tuple[bool, str, str]:
+        await _seed_run(asyncpg_connect, run_id=run_id, conversation=conversation, user_id=user_id)
+        _register_cleanup(cleanup_registry, ns)
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            proposals, resolve = _open(pool, user_id=user_id)
+            await proposals.create(
+                _proposal(proposal_id=proposal_id, run_id=run_id, conversation=conversation, user_id=user_id)
+            )
+            await resolve.execute(actor_user_id=user_id, proposal_id=proposal_id, decision='approve')
+            repeat = await resolve.execute(actor_user_id=user_id, proposal_id=proposal_id, decision='reject')
+            decision = await proposals.get_decision(proposal_id)
+            stored = await proposals.get(proposal_id)
+            assert decision is not None
+            assert stored is not None
+            return repeat.applied, decision.decision, stored.status.value
+        finally:
+            await pool.close()
+
+    repeat_applied, decision, proposal_status = selector_run(_scenario())
+
+    assert repeat_applied is True
+    assert decision == 'approve'
+    assert proposal_status == 'approved'
+
+
+def _coordinator(pool: Any) -> RunCoordinator:
+    """Координатор поверх того же пула с фиксированными часами."""
+    return RunCoordinator(
+        runs=PostgresRunRepository(pool=pool),
+        events=PostgresRunEventStore(pool=pool),
+        clock=lambda: _NOW,
+        lease_seconds=30.0,
+        finalizer=PostgresRunFinalizer(pool=pool),
+    )
+
+
+async def _drain(stream: Any) -> None:
+    """Прокрутить async-генератор продолжения: без этого тело не выполнится."""
+    async for _ in stream:
+        pass
+
+
+class _FailingRequeueCoordinator:
+    """Координатор, у которого падает постановка продолжения в очередь."""
+
+    def __init__(self, record: Any) -> None:
+        self._record = record
+
+    async def get(self, run_id: str) -> Any:
+        """Запуск уже прочитан сценарием решения."""
+        del run_id
+        return self._record
+
+    async def save_secrets(self, run_id: str, secrets: Any) -> None:
+        """Секреты в этом сценарии не передаются."""
+        del run_id, secrets
+
+    async def requeue(self, run_id: str, *, decisions: Any) -> Any:
+        """Сбой очереди: решение к этому моменту уже durable."""
+        del run_id, decisions
+        raise RuntimeError('queue down')
+
+
+def test_requeue_after_decision_is_idempotent(
+    run_namespace: Any,
+    asyncpg_connect: Any,
+    pg_pool_factory: Any,
+    cleanup_registry: Any,
+    selector_run: Any,
+) -> None:
+    """Продолжение ставится один раз: повтор не находит awaiting_decision, решения не дублируются."""
+    ns = run_namespace
+    run_id = ns.run('uow-requeue')
+    conversation = ns.conversation('hitl-requeue')
+    user_id = ns.user('hitl-requeue')
+    proposal_id = f'{ns.name("prop")}-requeue'
+
+    async def _scenario() -> tuple[bool, str, int, dict[str, Any] | None]:
+        await _seed_run(asyncpg_connect, run_id=run_id, conversation=conversation, user_id=user_id)
+        _register_cleanup(cleanup_registry, ns)
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            proposals, resolve = _open(pool, user_id=user_id)
+            await proposals.create(
+                _proposal(proposal_id=proposal_id, run_id=run_id, conversation=conversation, user_id=user_id)
+            )
+            result = await resolve.execute(actor_user_id=user_id, proposal_id=proposal_id, decision='approve')
+            coordinator = _coordinator(pool)
+            resume = ResumeRunUseCase(runs=coordinator)
+            await _drain(
+                resume.execute(
+                    ResumeCommand(
+                        actor_user_id=user_id,
+                        run_id=run_id,
+                        decisions=result.resume_decisions,
+                    )
+                )
+            )
+            with pytest.raises(BusyError):
+                await _drain(
+                    resume.execute(
+                        ResumeCommand(
+                            actor_user_id=user_id,
+                            run_id=run_id,
+                            decisions=result.resume_decisions,
+                        )
+                    )
+                )
+            stored = await coordinator.get(run_id)
+            payload = stored.resume_payload if stored is not None else None
+            pending = [item for item in await proposals.list_by_run(run_id=run_id) if item.status.value == 'pending']
+            return (
+                bool(result.resume_decisions),
+                stored.status.value if stored is not None else 'missing',
+                len(pending),
+                payload,
+            )
+        finally:
+            await pool.close()
+
+    had_decisions, status, pending, payload = selector_run(_scenario())
+
+    assert had_decisions is True
+    assert status == 'accepted'
+    assert pending == 0
+    assert payload == {'decisions': [{'type': 'approve'}]}
+
+
+def test_decision_survives_requeue_failure(
+    run_namespace: Any,
+    asyncpg_connect: Any,
+    pg_pool_factory: Any,
+    cleanup_registry: Any,
+    selector_run: Any,
+) -> None:
+    """Сбой продолжения не откатывает решение: повтор POST безопасен."""
+    ns = run_namespace
+    run_id = ns.run('uow-requeue-fail')
+    conversation = ns.conversation('hitl-requeue-fail')
+    user_id = ns.user('hitl-requeue-fail')
+    proposal_id = f'{ns.name("prop")}-requeue-fail'
+
+    async def _scenario() -> tuple[str, str, str]:
+        await _seed_run(asyncpg_connect, run_id=run_id, conversation=conversation, user_id=user_id)
+        _register_cleanup(cleanup_registry, ns)
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            proposals, resolve = _open(pool, user_id=user_id)
+            await proposals.create(
+                _proposal(proposal_id=proposal_id, run_id=run_id, conversation=conversation, user_id=user_id)
+            )
+            result = await resolve.execute(actor_user_id=user_id, proposal_id=proposal_id, decision='approve')
+            stored_run = await PostgresRunRepository(pool=pool).get(run_id)
+            failing = ResumeRunUseCase(runs=_FailingRequeueCoordinator(stored_run))  # type: ignore[arg-type]  # двойник читает get и падает на requeue
+            with pytest.raises(RuntimeError):
+                await _drain(
+                    failing.execute(
+                        ResumeCommand(
+                            actor_user_id=user_id,
+                            run_id=run_id,
+                            decisions=result.resume_decisions,
+                        )
+                    )
+                )
+            decision = await proposals.get_decision(proposal_id)
+            stored_proposal = await proposals.get(proposal_id)
+            assert decision is not None
+            assert stored_proposal is not None
+            return decision.decision, stored_proposal.status.value, stored_proposal.proposal_id
+        finally:
+            await pool.close()
+
+    decision, proposal_status, stored_proposal_id = selector_run(_scenario())
+
+    assert decision == 'approve'
+    assert proposal_status == 'approved'
+    assert stored_proposal_id == proposal_id

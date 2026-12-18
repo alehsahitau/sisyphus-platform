@@ -63,6 +63,23 @@ class MemoryRepositoryPort(Protocol):
         """
         ...
 
+    async def list_context_records(
+        self,
+        *,
+        user_id: str,
+        scope_type: ScopeType | None,
+        scope_id: str | None,
+        now: datetime,
+        limit: int,
+    ) -> list[MemoryRecord]:
+        """Вернуть ограниченный набор записей для pinned-проекции.
+
+        В выборку попадают только confirmed active semantic (pinned) и
+        procedural записи в применимом scope; фильтрация выполняется в
+        хранилище, чтобы сборка контекста не читала всю историю памяти.
+        """
+        ...
+
     async def search(
         self,
         *,
@@ -153,4 +170,21 @@ class MemoryRepositoryPort(Protocol):
         now: datetime,
     ) -> None:
         """Записать аудит-событие без полного content."""
+        ...
+
+    async def record_projection_event(
+        self,
+        *,
+        user_id: str,
+        revision: int,
+        memory_epoch: int,
+        metadata: dict[str, Any],
+        now: datetime,
+    ) -> bool:
+        """Записать `memory.projection.built`, только если ревизия ещё не отмечена.
+
+        Returns:
+            `True`, если событие записано; `False`, если для этой
+            `(memory_epoch, revision)` событие уже есть.
+        """
         ...

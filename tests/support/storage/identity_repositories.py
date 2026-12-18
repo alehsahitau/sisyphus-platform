@@ -1,11 +1,12 @@
-"""In-memory адаптеры identity: пользователи, локальная аутентификация и сессии."""
+"""In-memory адаптеры identity: пользователи, локальная аутентификация, сессии и CLI-токены."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from src.application.identity.dto import CreateUserResult, PasswordResetRecord
+from src.application.identity.auth import forget_session_hash, forget_user_confirmations
+from src.application.identity.dto import ApiTokenRecord, CreateUserResult, PasswordResetRecord
 from src.application.identity.registration import MAX_PASSWORD_LENGTH
 from src.application.shared.dto import AuthenticatedSessionDTO
 from src.domain.entities import User
@@ -13,7 +14,7 @@ from src.domain.value_objects import OnboardingStatus
 from src.infrastructure.security.passwords import dummy_password_hash, hash_password, verify_password
 
 if TYPE_CHECKING:
-    from datetime import datetime
+    from datetime import datetime, timedelta
 
     from src.application.identity.dto import SessionRecord
 
@@ -31,10 +32,26 @@ class InMemoryUserRepository:
         self._id_by_username: dict[str, str] = {}
         self._password_hashes: dict[str, str] = {}
         self._reset_tokens: InMemoryPasswordResetRepository | None = None
+        self._sessions: InMemorySessionRepository | None = None
+        self._api_tokens: InMemoryApiTokenRepository | None = None
 
     def bind_reset_tokens(self, tokens: InMemoryPasswordResetRepository) -> None:
         """Связать с хранилищем reset-токенов для гашения ссылок при disable."""
         self._reset_tokens = tokens
+
+    def bind_auth_stores(
+        self,
+        *,
+        sessions: InMemorySessionRepository,
+        api_tokens: InMemoryApiTokenRepository,
+    ) -> None:
+        """Связать credential-хранилища: disable обязан отзывать их как PostgreSQL.
+
+        Без связывания (отдельный двойник в узком юнит-тесте) отзыв пропускается —
+        это единственная допустимая разница, а не другая семантика.
+        """
+        self._sessions = sessions
+        self._api_tokens = api_tokens
 
     def register_user(
         self,
@@ -144,14 +161,20 @@ class InMemoryUserRepository:
         return CreateUserResult(user=self._users_by_id[user_id])
 
     async def disable_user(self, *, user_id: str, now: datetime) -> None:
-        """Выключить аккаунт; повтор не сдвигает первое время."""
+        """Выключить аккаунт и отозвать сессии, CLI-токены и reset-ссылки.
+
+        Тот же набор, что у PostgreSQL-адаптера: выключенный аккаунт не должен
+        продолжать работать по старой cookie или Bearer после commit.
+        """
         current = self._users_by_id.get(user_id)
         if current is None:
             raise ValueError(f'Пользователь {user_id!r} не найден')
         if current.disabled_at is None:
-            from dataclasses import replace  # noqa: PLC0415 - локальный импорт в тестовом двойнике
-
             self._users_by_id[user_id] = replace(current, disabled_at=now)
+        if self._sessions is not None:
+            await self._sessions.revoke_all_for_user(user_id, now=now)
+        if self._api_tokens is not None:
+            await self._api_tokens.revoke_all_for_user(user_id, now=now)
         if self._reset_tokens is not None:
             self._reset_tokens.invalidate_for_user(user_id)
 
@@ -226,6 +249,7 @@ class InMemorySessionRepository:
             from dataclasses import replace  # noqa: PLC0415 - минимальный локальный импорт
 
             self._sessions[session_id] = replace(session, revoked_at=now)
+        forget_session_hash(session_id)
 
     async def revoke_all_for_user(self, user_id: str, *, now: datetime) -> int:
         """Отозвать все активные сессии пользователя; вернуть число отозванных."""
@@ -236,16 +260,111 @@ class InMemorySessionRepository:
             if session.user_id == user_id and session.revoked_at is None:
                 self._sessions[session_id] = replace(session, revoked_at=now)
                 revoked += 1
+        forget_user_confirmations(user_id)
+        return revoked
+
+
+class InMemoryApiTokenRepository:
+    """CLI-токены для тестового контура: те же правила, что у PostgreSQL-адаптера.
+
+    Двойник повторяет семантику порта, а не CRUD: активность (`revoked_at`,
+    `expires_at`), окно `last_used_at` и владелец при отзыве. Расхождение с
+    адаптером ловит parity-контур, а не отдельные ожидания в тестах.
+    """
+
+    def __init__(self) -> None:
+        """Инициализировать пустой набор токенов."""
+        self._records: dict[str, ApiTokenRecord] = {}
+
+    async def create(self, record: ApiTokenRecord) -> ApiTokenRecord:
+        """Сохранить строку токена."""
+        self._records[record.token_id] = record
+        return record
+
+    async def resolve(
+        self,
+        token_hash: str,
+        *,
+        now: datetime,
+        touch_after: timedelta,
+    ) -> ApiTokenRecord | None:
+        """Вернуть активный токен; отметка использования — не чаще окна."""
+        for token_id, record in list(self._records.items()):
+            if record.token_hash != token_hash:
+                continue
+            if record.revoked_at is not None:
+                return None
+            if record.expires_at is not None and record.expires_at <= now:
+                return None
+            if record.last_used_at is None or record.last_used_at < now - touch_after:
+                updated = replace(record, last_used_at=now)
+                self._records[token_id] = updated
+                return updated
+            return record
+        return None
+
+    async def list_for_user(self, user_id: str) -> tuple[ApiTokenRecord, ...]:
+        """Вернуть все строки владельца, новые первыми."""
+        return tuple(
+            sorted(
+                (record for record in self._records.values() if record.user_id == user_id),
+                key=lambda item: item.created_at,
+                reverse=True,
+            )
+        )
+
+    async def count_active(self, *, user_id: str, now: datetime) -> int:
+        """Посчитать активные токены владельца."""
+        return sum(
+            1
+            for record in self._records.values()
+            if record.user_id == user_id
+            and record.revoked_at is None
+            and (record.expires_at is None or record.expires_at > now)
+        )
+
+    async def revoke(self, *, user_id: str, token_id: str, now: datetime) -> bool:
+        """Отозвать токен владельца; повтор сохраняет первое время отзыва."""
+        record = self._records.get(token_id)
+        if record is None or record.user_id != user_id:
+            return False
+        if record.revoked_at is None:
+            self._records[token_id] = replace(record, revoked_at=now)
+        return True
+
+    async def revoke_all_for_user(self, user_id: str, *, now: datetime) -> int:
+        """Отозвать все активные токены владельца; вернуть число отозванных.
+
+        Не входит в прикладной порт: это каскад disable/reset, который в
+        PostgreSQL выполняет `UPDATE ... WHERE user_id`, а не отдельный сценарий.
+        """
+        revoked = 0
+        for token_id, record in list(self._records.items()):
+            if record.user_id == user_id and record.revoked_at is None:
+                self._records[token_id] = replace(record, revoked_at=now)
+                revoked += 1
         return revoked
 
 
 class InMemoryPasswordResetRepository:
     """Одноразовые reset-токены для тестового контура."""
 
-    def __init__(self, *, users: InMemoryUserRepository, sessions: InMemorySessionRepository) -> None:
-        """Связать с пользователями и сессиями: consume меняет пароль и отзывает входы."""
+    def __init__(
+        self,
+        *,
+        users: InMemoryUserRepository,
+        sessions: InMemorySessionRepository,
+        api_tokens: InMemoryApiTokenRepository | None = None,
+    ) -> None:
+        """Связать с пользователями и credential-хранилищами: consume отзывает доступ.
+
+        `api_tokens` необязателен для узких юнит-тестов, но композиция
+        (`build_inmemory_storage`) передаёт его, чтобы смена пароля отзывала PAT
+        так же, как PostgreSQL-адаптер.
+        """
         self._users = users
         self._sessions = sessions
+        self._api_tokens = api_tokens
         self._records: dict[str, PasswordResetRecord] = {}
         self._used: set[str] = set()
         users.bind_reset_tokens(self)
@@ -272,17 +391,24 @@ class InMemoryPasswordResetRepository:
         self._records[record.token_hash] = record
 
     async def consume_and_reset(self, *, token_hash: str, password: str, now: datetime) -> str | None:
-        """Погасить токен, сменить пароль и отозвать сессии (как PostgreSQL-адаптер)."""
+        """Погасить токен, сменить пароль и отозвать сессии и CLI-токены.
+
+        Смена пароля — действие после возможной компрометации: PAT не должен её
+        пережить, поэтому двойник повторяет блок отзыва PostgreSQL-адаптера.
+        """
         record = self._records.get(token_hash)
         if record is None or token_hash in self._used or record.expires_at <= now:
             return None
         self._used.add(token_hash)
         self._users.set_password(record.user_id, password)
         await self._sessions.revoke_all_for_user(record.user_id, now=now)
+        if self._api_tokens is not None:
+            await self._api_tokens.revoke_all_for_user(record.user_id, now=now)
         return record.user_id
 
 
 __all__ = [
+    'InMemoryApiTokenRepository',
     'InMemoryPasswordResetRepository',
     'InMemorySessionRepository',
     'InMemoryUserRepository',

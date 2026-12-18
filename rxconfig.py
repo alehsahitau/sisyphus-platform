@@ -69,7 +69,7 @@ config = rx.Config(
     # принимает, gzip остаётся фолбэком. Без этого сборка генерирует только gzip.
     frontend_compression_formats=['brotli', 'gzip'],
     default_color_mode=_UI.theme.default_color_mode,
-    # Тема задаётся плагином: в 0.11.0 `rx.App(theme=...)` — deprecated shortcut.
+    # Тема задаётся плагином: в 0.12.0 `rx.App(theme=...)` — deprecated shortcut.
     # Sitemap включён по умолчанию и отключается только через `disable_plugins`;
     # доступ закрывают сессия и роуты, а не sitemap.
     plugins=[rx.plugins.RadixThemesPlugin(theme=build_theme(_UI))],

@@ -11,7 +11,12 @@ from src.agent_core.agent_tracing.collector import (
     launch_local_collector,
     local_session_url,
 )
-from src.agent_core.agent_tracing.context import run_span_context, suppressed_tracing, trace_context
+from src.agent_core.agent_tracing.context import (
+    current_trace_id,
+    run_span_context,
+    suppressed_tracing,
+    trace_context,
+)
 from src.agent_core.agent_tracing.errors import (
     CollectorUnavailableError,
     TracingError,
@@ -49,6 +54,7 @@ __all__ = [
     'check_collector',
     'close_local_collector',
     'current_handle',
+    'current_trace_id',
     'flush_tracing',
     'is_tracing_enabled',
     'launch_local_collector',

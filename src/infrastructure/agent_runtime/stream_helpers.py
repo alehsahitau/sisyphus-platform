@@ -14,7 +14,12 @@ from typing import Any
 from langchain_core.messages import AIMessage
 from langgraph.errors import GraphRecursionError
 
-from src.agent_core.models import ChatModelError
+from src.agent_core.models import (
+    ChatModelError,
+    ProviderConfigError,
+    ProviderNotInstalledError,
+    UnknownProviderError,
+)
 from src.agent_core.registry import AgentAccessDeniedError, UnknownAgentError
 from src.application.errors import (
     ApplicationError,
@@ -65,6 +70,11 @@ def _split_stream_chunk(chunk: Any) -> tuple[str | None, Any]:
     return None, chunk
 
 
+def _chunk_message(payload: Any) -> Any:
+    """Вернуть сообщение из payload режима `messages` (пара с metadata)."""
+    return payload[0] if isinstance(payload, tuple) and payload else payload
+
+
 def _chunk_text(payload: Any) -> str:
     """Извлечь текст ответа модели из чанка `messages`, игнорируя остальные сообщения.
 
@@ -74,7 +84,7 @@ def _chunk_text(payload: Any) -> str:
     `isinstance(..., AIMessage)`, потому что `AIMessageChunk.type` равен
     `'AIMessageChunk'`, а не `'ai'`; сравнение по `type` отсекло бы дельты.
     """
-    message = payload[0] if isinstance(payload, tuple) and payload else payload
+    message = _chunk_message(payload)
     if not isinstance(message, AIMessage):
         return ''
     content = getattr(message, 'content', '')
@@ -91,17 +101,70 @@ def _chunk_text(payload: Any) -> str:
     return ''
 
 
-#: Ответы провайдера модели: это неисправная настройка или лимит, а не сбой кода.
-_PROVIDER_STATUS_MESSAGES: dict[int, str] = {
-    401: 'Провайдер отклонил ключ доступа. Проверьте ключ в настройках.',
-    403: 'Провайдер запретил доступ к модели. Проверьте ключ и права.',
-    404: 'Провайдер не нашёл модель или адрес. Проверьте base_url (обычно нужен /v1) и идентификатор модели.',
-    429: 'Провайдер ограничил частоту запросов. Повторите попытку позже.',
+def _chunk_reasoning(payload: Any) -> str:
+    """Извлечь reasoning-фрагмент модели из того же чанка `messages`.
+
+    Сначала читаются унифицированные `content_blocks` (`type='reasoning'`,
+    текст в `reasoning`), затем фолбэк `additional_kwargs['reasoning_content']`
+    для провайдеров, которые ещё не переводят ответ в v1-блоки.
+    """
+    message = _chunk_message(payload)
+    if not isinstance(message, AIMessage):
+        return ''
+    blocks = getattr(message, 'content_blocks', None)
+    if isinstance(blocks, Sequence) and not isinstance(blocks, (str, bytes)):
+        parts = [
+            str(block.get('reasoning') or '')
+            for block in blocks
+            if isinstance(block, Mapping) and block.get('type') == 'reasoning'
+        ]
+        text = ''.join(parts)
+        if text:
+            return text
+    extra = getattr(message, 'additional_kwargs', None)
+    if isinstance(extra, Mapping):
+        raw = extra.get('reasoning_content')
+        if isinstance(raw, str):
+            return raw
+    return ''
+
+
+#: Закрытый реестр машинных причин `provider_unavailable` для UI-перевода.
+PROVIDER_UNAVAILABLE_REASONS: frozenset[str] = frozenset(
+    {
+        'invalid_key',
+        'forbidden',
+        'model_or_url_not_found',
+        'rate_limited',
+        'server_error',
+        'bad_request',
+        'timeout',
+        'request_too_large',
+        'connection_failed',
+        'config_error',
+        'provider_error',
+    }
+)
+
+#: Ответы провайдера модели: причина для UI и безопасное сообщение для человека.
+_PROVIDER_STATUS_ERRORS: dict[int, tuple[str, str]] = {
+    400: ('bad_request', 'Провайдер отклонил запрос. Проверьте параметры и длину контекста.'),
+    401: ('invalid_key', 'Провайдер отклонил ключ доступа. Проверьте ключ в настройках.'),
+    403: ('forbidden', 'Провайдер запретил доступ к модели. Проверьте ключ и права.'),
+    404: (
+        'model_or_url_not_found',
+        'Провайдер не нашёл модель или адрес. Проверьте base_url (обычно нужен /v1) и идентификатор модели.',
+    ),
+    408: ('timeout', 'Провайдер не ответил вовремя. Повторите попытку позже.'),
+    413: ('request_too_large', 'Запрос слишком большой: сократите контекст.'),
+    422: ('bad_request', 'Провайдер отклонил запрос. Проверьте параметры и длину контекста.'),
+    429: ('rate_limited', 'Провайдер ограничил частоту запросов. Повторите попытку позже.'),
 }
 
 #: Ответ провайдера без подробностей: текст исключения остаётся в логе.
 _PROVIDER_SERVER_ERROR = 'Провайдер модели ответил ошибкой. Повторите попытку позже.'
 _PROVIDER_CONNECTION_ERROR = 'Не удалось подключиться к провайдеру модели. Проверьте адрес и сеть.'
+_PROVIDER_CONFIG_ERROR = 'Провайдер модели настроен неверно: проверьте ключ, модель и адрес.'
 
 #: С этого кода ответ провайдера считается серверным сбоем, а не отказом доступа.
 _PROVIDER_SERVER_ERROR_STATUS = 500
@@ -109,20 +172,58 @@ _PROVIDER_SERVER_ERROR_STATUS = 500
 #: Имена транспортных исключений OpenAI-клиента: у них нет HTTP-статуса.
 _PROVIDER_CONNECTION_ERRORS: frozenset[str] = frozenset({'APIConnectionError', 'APITimeoutError'})
 
+#: Ошибки конфигурации модели: повтор не поможет, поэтому сообщение не просит повторить.
+_PROVIDER_CONFIG_ERRORS: tuple[type[BaseException], ...] = (
+    ProviderConfigError,
+    ProviderNotInstalledError,
+    UnknownProviderError,
+)
 
-def _provider_error_message(exc: BaseException) -> str | None:
-    """Назвать отказ HTTP-провайдера; `None` — исключение не от провайдера.
+
+def _provider_error(exc: BaseException) -> tuple[str, str] | None:
+    """Назвать отказ HTTP-провайдера: `(безопасное сообщение, причина)`.
 
     Текст исключения не показывается: в нём бывает адрес, тело ответа и ключ.
+    `None` — исключение не от провайдера.
     """
     status = getattr(exc, 'status_code', None)
     if isinstance(status, int):
         if status >= _PROVIDER_SERVER_ERROR_STATUS:
-            return _PROVIDER_SERVER_ERROR
-        return _PROVIDER_STATUS_MESSAGES.get(status)
+            return _PROVIDER_SERVER_ERROR, 'server_error'
+        mapped = _PROVIDER_STATUS_ERRORS.get(status)
+        if mapped is None:
+            return None
+        reason, message = mapped
+        return message, reason
     if type(exc).__name__ in _PROVIDER_CONNECTION_ERRORS:
-        return _PROVIDER_CONNECTION_ERROR
+        return _PROVIDER_CONNECTION_ERROR, 'connection_failed'
     return None
+
+
+def _retry_after_seconds(exc: BaseException) -> int | None:
+    """Достать `Retry-After` из атрибута или заголовка ответа, если он есть."""
+    raw = getattr(exc, 'retry_after', None)
+    if raw is None:
+        response = getattr(exc, 'response', None)
+        headers = getattr(response, 'headers', None)
+        if isinstance(headers, Mapping):
+            for name, value in headers.items():
+                if str(name).lower() == 'retry-after':
+                    raw = value
+                    break
+    if raw is None:
+        return None
+    try:
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _with_reason(details: dict[str, Any] | None, reason: str) -> dict[str, Any]:
+    """Добавить машинную причину к деталям, не мутируя переданный словарь."""
+    merged = dict(details or {})
+    merged['reason'] = reason
+    return merged
 
 
 def _translate_runtime_error(exc: BaseException, *, details: dict[str, Any] | None = None) -> ApplicationError:
@@ -131,13 +232,27 @@ def _translate_runtime_error(exc: BaseException, *, details: dict[str, Any] | No
     Внутренний текст исключения (пути, SQL, ответы провайдера) не покидает процесс:
     он пишется в лог, а на границу UI уходит стабильное сообщение из
     `_SAFE_ERROR_MESSAGES`. `details` — машинная диагностика сценария (лимит,
-    счётчики, последний инструмент) без аргументов и PII.
+    счётчики, последний инструмент) без аргументов и PII; для провайдера сюда
+    добавляется машинная `reason`.
     """
-    provider_message = _provider_error_message(exc)
-    if provider_message is not None:
-        return ProviderUnavailableError(provider_message, details=details)
+    provider_failure = _provider_error(exc)
+    if provider_failure is not None:
+        message, reason = provider_failure
+        merged = _with_reason(details, reason)
+        if reason == 'rate_limited':
+            retry_after = _retry_after_seconds(exc)
+            if retry_after is not None:
+                merged['retry_after_seconds'] = retry_after
+        return ProviderUnavailableError(message, details=merged)
+    if isinstance(exc, _PROVIDER_CONFIG_ERRORS):
+        return ProviderUnavailableError(_PROVIDER_CONFIG_ERROR, details=_with_reason(details, 'config_error'))
     for exc_type, app_type in _ERROR_MAPPING:
         if isinstance(exc, exc_type):
+            if app_type is ProviderUnavailableError:
+                return ProviderUnavailableError(
+                    _SAFE_ERROR_MESSAGES[app_type],
+                    details=_with_reason(details, 'provider_error'),
+                )
             return app_type(_SAFE_ERROR_MESSAGES[app_type], details=details)
     return InternalApplicationError(_SAFE_ERROR_MESSAGES[InternalApplicationError], details=details)
 

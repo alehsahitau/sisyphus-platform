@@ -74,11 +74,10 @@ def test_profile_env_file_overrides_base(monkeypatch: pytest.MonkeyPatch, tmp_pa
     (directory / '.env').write_text('SISYPHUS_TEST_LAYER=base\n', encoding='utf-8')
     (directory / '.env.profile-test').write_text('SISYPHUS_TEST_LAYER=profile\n', encoding='utf-8')
     (directory / '.env.local').write_text('SISYPHUS_TEST_LAYER=local\n', encoding='utf-8')
+    monkeypatch.setattr(os, 'environ', dict(os.environ))
     monkeypatch.delenv('SISYPHUS_TEST_LAYER', raising=False)
 
-    try:
-        loaded = env_module.load_env_files(env_module.resolve_env_files('profile-test', base_dir=tmp_path))
-        assert [path.name for path in loaded] == ['.env', '.env.profile-test', '.env.local']
-        assert os.environ['SISYPHUS_TEST_LAYER'] == 'local'
-    finally:
-        os.environ.pop('SISYPHUS_TEST_LAYER', None)
+    loaded = env_module.load_env_files(env_module.resolve_env_files('profile-test', base_dir=tmp_path))
+
+    assert [path.name for path in loaded] == ['.env', '.env.profile-test', '.env.local']
+    assert os.environ['SISYPHUS_TEST_LAYER'] == 'local'

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -16,9 +17,16 @@ from src.application.errors import InvalidCommandError, NotFoundError
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from src.application.conversations.ports import ConversationRepositoryPort, MessageFeedbackStorePort
+    from src.application.conversations.ports import (
+        ConversationRepositoryPort,
+        FeedbackAnnotationPort,
+        MessageFeedbackStorePort,
+        RunTraceLookupPort,
+    )
 
 __all__ = ['ListMessageFeedbackQuery', 'RateAssistantMessageUseCase']
+
+_log = logging.getLogger(__name__)
 
 #: Допустимые оценки; `0` — снять оценку.
 _FEEDBACK_RATINGS = frozenset({-1, 1})
@@ -52,6 +60,8 @@ class RateAssistantMessageUseCase:
         conversations: ConversationRepositoryPort,
         feedback: MessageFeedbackStorePort,
         clock: Callable[[], datetime] | None = None,
+        annotator: FeedbackAnnotationPort | None = None,
+        trace_lookup: RunTraceLookupPort | None = None,
     ) -> None:
         """Собрать сценарий.
 
@@ -59,10 +69,14 @@ class RateAssistantMessageUseCase:
             conversations: Хранилище разговоров и сообщений (проверка ответа).
             feedback: Хранилище оценок.
             clock: Источник времени.
+            annotator: Best-effort внешняя аннотация оценки; `None` — выключена.
+            trace_lookup: Lookup сохранённого trace_id запуска; `None` — выключен.
         """
         self._conversations = conversations
         self._feedback = feedback
         self._clock = clock or (lambda: datetime.now(tz=UTC))
+        self._annotator = annotator
+        self._trace_lookup = trace_lookup
 
     async def execute(
         self,
@@ -104,18 +118,40 @@ class RateAssistantMessageUseCase:
 
         if rating == 0:
             await self._feedback.delete(conversation_id=target, run_id=target_run, user_id=actor)
-            return 0
+            effective_rating = 0
+        else:
+            stored = await self._feedback.upsert(
+                MessageFeedbackRecord(
+                    conversation_id=target,
+                    run_id=target_run,
+                    user_id=actor,
+                    rating=rating,
+                ),
+                now=self._clock(),
+            )
+            effective_rating = stored.rating
+        await self._annotate_feedback(run_id=target_run, rating=effective_rating)
+        return effective_rating
 
-        stored = await self._feedback.upsert(
-            MessageFeedbackRecord(
-                conversation_id=target,
-                run_id=target_run,
-                user_id=actor,
-                rating=rating,
-            ),
-            now=self._clock(),
-        )
-        return stored.rating
+    async def _annotate_feedback(self, *, run_id: str, rating: int) -> None:
+        """Опубликовать оценку в Phoenix, не влияя на результат сценария.
+
+        Ожидание синхронное с коротким таймаутом адаптера: фоновая задача
+        пережила бы запрос и могла остаться сиротой при остановке процесса,
+        а цена — ограниченная задержка ответа UI при включённой опции.
+        """
+        if self._annotator is None or self._trace_lookup is None:
+            return
+        try:
+            trace_id = await self._trace_lookup.get_trace_id(run_id)
+            if not trace_id:
+                return
+            await self._annotator.annotate(trace_id=trace_id, run_id=run_id, rating=rating)
+        except Exception as exc:  # noqa: BLE001 - аннотация не меняет оценку и не ломает сценарий
+            _log.warning(
+                'оценка ответа не отправлена в Phoenix',
+                extra={'error_type': type(exc).__name__},
+            )
 
 
 class ListMessageFeedbackQuery:

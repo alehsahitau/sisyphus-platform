@@ -38,7 +38,7 @@ async def test_build_deep_agent_core_engine_and_isolation() -> None:
 
     spec_minimal = AgentSpec(
         name='chat_agent',
-        system_prompt='Ты карьерный консультант.',
+        system_prompt='Ты тестовый ассистент.',
         provider='ollama',
         capabilities=AgentCapabilities(
             todo_list=True,
@@ -95,6 +95,7 @@ async def test_build_deep_agent_core_engine_and_isolation() -> None:
         name='sql_worker',
         description='Выполняет аналитические запросы.',
         system_prompt='Ты SQL-агент.',
+        model_params={'model': 'qwen3:8b'},
     )
     parent_native_spec = AgentSpec(
         name='orchestrator_native',

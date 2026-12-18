@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import re
 import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self
@@ -23,8 +22,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, Self
 from pydantic import ValidationError, field_validator
 from pydantic_settings import TomlConfigSettingsSource
 
-from src.application.errors import ApplicationError
-from src.application.identity.user_locale import DEFAULT_LOCALE, SUPPORTED_LOCALES
+from src.application.errors import (
+    API_BOUNDARY_ERROR_CODES,
+    SPEECH_REJECTED_CODES,
+    ApplicationError,
+)
+from src.application.events import RUN_TERMINAL_ERROR_CODES
+from src.application.i18n import flatten_catalog, validate_catalogs
+from src.application.identity.user_locale import DEFAULT_LOCALE
 from src.infrastructure.config.app_config import BaseAppConfig
 from src.infrastructure.config.env import repo_root
 
@@ -34,8 +39,6 @@ if TYPE_CHECKING:
 __all__ = ['I18nCatalogError', 'I18nConfig']
 
 #: Каталоги лежат рядом с кодом, поэтому база не зависит от cwd и `APP_CONFIG_DIR`.
-
-_PLACEHOLDER = re.compile(r'\{(\w+)\}')
 
 
 class I18nCatalogError(RuntimeError):
@@ -53,31 +56,19 @@ def _application_error_codes() -> set[str]:
     return codes
 
 
+def _required_error_codes() -> set[str]:
+    """Объединить коды ошибок всех закрытых реестров, которые видит пользователь."""
+    return (
+        _application_error_codes()
+        | set(SPEECH_REJECTED_CODES)
+        | set(RUN_TERMINAL_ERROR_CODES)
+        | set(API_BOUNDARY_ERROR_CODES)
+    )
+
+
 def _describe_validation_error(exc: ValidationError) -> str:
     """Сжать ошибку pydantic до сообщения, пригодного для старта процесса."""
     return '; '.join(f'{".".join(str(part) for part in item["loc"])}: {item["msg"]}' for item in exc.errors())
-
-
-def _flatten_section(locale: str, node: dict[str, Any], prefix: tuple[str, ...], target: dict[str, str]) -> None:
-    """Сложить секции в плоские ключи и отвергнуть точку внутри имени.
-
-    Raises:
-        ValueError: Лист не строка или имя содержит точку — тогда в файле
-            снова появится плоский ключ рядом с секциями.
-    """
-    for key, value in node.items():
-        if '.' in key:
-            raise ValueError(
-                f'каталог {locale!r}: ключ {key!r} содержит точку — '
-                'оформите его секцией TOML ([catalogs.<locale>.<section>])'
-            )
-        path = (*prefix, key)
-        if isinstance(value, dict):
-            _flatten_section(locale, value, path, target)
-            continue
-        if not isinstance(value, str):
-            raise ValueError(f'каталог {locale!r}: значение {".".join(path)!r} должно быть строкой')
-        target['.'.join(path)] = value
 
 
 class I18nConfig(BaseAppConfig):
@@ -114,9 +105,7 @@ class I18nConfig(BaseAppConfig):
         for locale, catalog in value.items():
             if not isinstance(catalog, dict):
                 continue
-            target: dict[str, str] = {}
-            _flatten_section(locale, catalog, (), target)
-            flattened[locale] = target
+            flattened[locale] = flatten_catalog(locale, catalog)
         return flattened
 
     @classmethod
@@ -174,72 +163,18 @@ class I18nConfig(BaseAppConfig):
 
         Raises:
             ValueError: Локали не совпадают с `SUPPORTED_LOCALES`, ключи или
-                плейсхолдеры расходятся, значение пустое, либо для кода
-                `ApplicationError` нет записи `errors.<code>`.
+                плейсхолдеры расходятся, значение пустое, либо для кода из
+                реестров ошибок нет записи `errors.<code>`.
         """
-        self._check_locales()
-        base = self._check_parity()
-        self._check_values()
-        self._check_error_codes(base)
-
-    def _check_locales(self) -> None:
-        """Потребовать ровно набор `SUPPORTED_LOCALES`."""
-        if set(self.catalogs) != SUPPORTED_LOCALES:
-            raise ValueError(
-                f'каталог должен содержать ровно локали {sorted(SUPPORTED_LOCALES)}, получено {sorted(self.catalogs)}'
-            )
-
-    def _check_parity(self) -> dict[str, str]:
-        """Сверить ключи и плейсхолдеры не-базовых локалей с RU.
-
-        Returns:
-            Каталог локали по умолчанию.
-
-        Raises:
-            ValueError: Каталог пуст или наборы ключей/плейсхолдеров расходятся.
-        """
-        base = self.catalogs[DEFAULT_LOCALE]
-        if not base:
-            raise ValueError(f'каталог {DEFAULT_LOCALE!r} пуст')
-
-        for locale in sorted(SUPPORTED_LOCALES - {DEFAULT_LOCALE}):
-            other = self.catalogs[locale]
-            only_base = sorted(set(base) - set(other))
-            only_other = sorted(set(other) - set(base))
-            if only_base or only_other:
-                raise ValueError(
-                    f'наборы ключей {DEFAULT_LOCALE!r} и {locale!r} расходятся: '
-                    f'нет в {locale!r}: {only_base[:10]}; лишние: {only_other[:10]}'
-                )
-            for key in sorted(base):
-                base_placeholders = set(_PLACEHOLDER.findall(base[key]))
-                other_placeholders = set(_PLACEHOLDER.findall(other[key]))
-                if base_placeholders != other_placeholders:
-                    raise ValueError(
-                        f'плейсхолдеры {key!r} расходятся: {DEFAULT_LOCALE}={sorted(base_placeholders)}, '
-                        f'{locale}={sorted(other_placeholders)}'
-                    )
-        return base
-
-    def _check_values(self) -> None:
-        """Отклонить пустые подписи и пробелы по краям.
-
-        Raises:
-            ValueError: Значение пустое или необрезанное.
-        """
-        for locale, catalog in self.catalogs.items():
-            for key, text in catalog.items():
-                if not text.strip():
-                    raise ValueError(f'{locale}: пустое значение {key!r}')
-                if text != text.strip():
-                    raise ValueError(f'{locale}: пробелы по краям {key!r}')
+        validate_catalogs(self.catalogs)
+        self._check_error_codes(self.catalogs[DEFAULT_LOCALE])
 
     def _check_error_codes(self, base: dict[str, str]) -> None:
-        """Потребовать `errors.<code>` для каждого кода `ApplicationError`.
+        """Потребовать `errors.<code>` для всех машинных кодов ошибок.
 
         Raises:
             ValueError: Для кода нет перевода в базовой локали.
         """
-        missing = sorted(code for code in _application_error_codes() if f'errors.{code}' not in base)
+        missing = sorted(code for code in _required_error_codes() if f'errors.{code}' not in base)
         if missing:
-            raise ValueError(f'нет переводов для кодов ApplicationError: {missing}')
+            raise ValueError(f'нет переводов для кодов ошибок: {missing}')

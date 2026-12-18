@@ -84,6 +84,9 @@ PII_RULES: Final[tuple[MaskRule, ...]] = (
         'EMAIL',
         r'\b[A-Za-z0-9](?:[A-Za-z0-9._%+-]*[A-Za-z0-9])?@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,24}\b',
     ),
+    # ACCOUNT стоит раньше CARD: шаблон CARD жадно захватывает 20 цифр, а
+    # валидатор Луна отвергает длину > card_max_digits, не возвращая альтернации.
+    MaskRule('ACCOUNT', r'\b\d{20}\b'),
     MaskRule('CARD', r'\b\d{4}(?:[ -]?\d{4}){2,4}\b', validator=luhn_valid),
     MaskRule('CARD', r'\b\d{13,19}\b', validator=luhn_valid),
     MaskRule('IBAN', r'\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b'),
@@ -92,17 +95,12 @@ PII_RULES: Final[tuple[MaskRule, ...]] = (
     MaskRule('PASSPORT', r'\b[A-Z]{2}\d{7}\b'),
     MaskRule('PASSPORT', r'\b[A-Z]\d{9}\b'),
     MaskRule('PASSPORT', r'\b[А-ЯA-Z]{2}\s\d{6}\b'),
-    MaskRule('ACCOUNT', r'\b\d{20}\b'),
     MaskRule('DATE', r'\b\d{4}-\d{1,2}-\d{1,2}\b'),
     MaskRule('DATE', r'\b\d{1,2}\.\d{1,2}\.\d{4}\b'),
     MaskRule('PHONE', r'\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{2,4}[\s.-]?\d{2,4}(?:[\s.-]?\d{2,4})?\b'),
     MaskRule('PHONE', r'\b8[\s.-]?\(?\d{3,4}\)?[\s.-]?\d{2,3}[\s.-]?\d{2}[\s.-]?\d{2}\b'),
     MaskRule('PHONE', r'\b[78]\d{10}\b'),
 )
-
-#: Правила по умолчанию: порядок задаёт приоритет при равном начале совпадения.
-#: Фактический набор собирает `MaskingConfig.active_rules()`.
-DEFAULT_RULES: Final[tuple[MaskRule, ...]] = (PLACEHOLDER_RULE, *SECRET_RULES, *PII_RULES)
 
 #: Дополнительные правила, включаются через `strict = true`: шумят в отладке,
 #: но нужны для строгих контуров.

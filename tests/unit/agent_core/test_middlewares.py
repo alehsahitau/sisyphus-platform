@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -32,7 +33,19 @@ from src.agent_core.agents import (
     create_tool_retry_middleware,
     middleware_names,
 )
+from src.agent_core.agents.middlewares import (
+    ScreeningBinding,
+    ToolScreeningOutcome,
+    ToolScreeningRequest,
+)
 from tests.unit.agent_core._middleware_helpers import _FakeChatModel, _StubToolRequest
+
+
+class _NeverCalledPort:
+    """Порт screening для проверки сборки: оценка вызова не выполняется."""
+
+    async def assess_tool(self, request: ToolScreeningRequest) -> ToolScreeningOutcome:
+        raise AssertionError('порт не должен вызываться на этапе сборки middleware')
 
 
 def test_all_ten_middleware_factories_create_fresh_instances() -> None:
@@ -48,8 +61,18 @@ def test_all_ten_middleware_factories_create_fresh_instances() -> None:
         create_model_fallback_middleware((fake_m2,)),
     )
     sm1, sm2 = (
-        create_summarization_middleware(fake_m1, trigger=('messages', 40), keep=('messages', 10)),
-        create_summarization_middleware(fake_m2, trigger=('messages', 40), keep=('messages', 10)),
+        create_summarization_middleware(
+            fake_m1,
+            backend=StateBackend(),
+            trigger=('messages', 40),
+            keep=('messages', 10),
+        ),
+        create_summarization_middleware(
+            fake_m2,
+            backend=StateBackend(),
+            trigger=('messages', 40),
+            keep=('messages', 10),
+        ),
     )
     hitl1, hitl2 = (
         create_human_in_the_loop_middleware({'write_file': True}),
@@ -119,11 +142,11 @@ def test_tool_retry_allow_list_excludes_side_effects() -> None:
 
     assert retry_mw._should_retry_tool('search_memory')  # проверка контракта allow-list
     assert retry_mw._should_retry_tool('search_public_web')
-    assert not retry_mw._should_retry_tool('propose_cv_patch')
+    assert not retry_mw._should_retry_tool('propose_memory')
     assert not retry_mw._should_retry_tool('execute')
 
     with pytest.raises(ValueError, match='side-effect'):
-        AgentCapabilities(retryable_tools=('propose_cv_patch',), side_effect_tools=('propose_cv_patch',))
+        AgentCapabilities(retryable_tools=('propose_memory',), side_effect_tools=('propose_memory',))
     with pytest.raises(ValueError, match='side-effect'):
         AgentCapabilities(retryable_tools=('execute',), side_effect_tools=('execute',))
 
@@ -140,7 +163,7 @@ async def test_tool_error_and_tool_retry_onion_composition() -> None:
     )
 
     attempts = 0
-    req = _StubToolRequest(tool_call={'name': 'read_cv', 'args': {'section': 'summary'}, 'id': 'call-sql-1'})
+    req = _StubToolRequest(tool_call={'name': 'read_document', 'args': {'section': 'summary'}, 'id': 'call-sql-1'})
 
     async def _failing_tool(_r: Any) -> ToolMessage:
         nonlocal attempts
@@ -154,7 +177,7 @@ async def test_tool_error_and_tool_retry_onion_composition() -> None:
     assert attempts == 3  # 1 основная попытка + 2 ретрая
     assert isinstance(result, ToolMessage)
     assert result.status == 'error'
-    assert 'read_cv' in str(result.content)
+    assert 'read_document' in str(result.content)
     assert 'RuntimeError' in str(result.content)
     assert 'sk-1234567890abcdef1234567890abcdef' not in str(result.content)
     assert '<API_KEY>' in str(result.content)
@@ -248,7 +271,7 @@ def test_middleware_ordering_and_specialized_subagent_builders() -> None:
         fallback_providers=('vllm',),
         allow_external_fallback=False,
     )
-    main_stack = build_main_middlewares(caps, deps=deps)
+    main_stack = build_main_middlewares(caps, deps=deps, backend=StateBackend())
     names = middleware_names(main_stack)
 
     assert names == (
@@ -267,15 +290,25 @@ def test_middleware_ordering_and_specialized_subagent_builders() -> None:
         'AgentToolPolicyMiddleware',
     )
 
+    # Screening вставляется сразу после resilience-блока и до HITL; при
+    # `screening=None` порядок не меняется.
+    screening = ScreeningBinding(port=_NeverCalledPort(), monitored_tools=frozenset({'search_market'}))
+    screened_names = middleware_names(
+        build_main_middlewares(caps, deps=replace(deps, screening=screening), backend=StateBackend())
+    )
+    assert screened_names == (*names[:12], 'ToolScreeningMiddleware', *names[12:])
+
     # Проверяем, что специализированные субагенты получают свои билдеры, а не копию родителя:
-    reviewer_stack = build_reviewer_middlewares()
+    reviewer_stack = build_reviewer_middlewares(deps=replace(deps, screening=screening))
     reviewer_names = middleware_names(reviewer_stack)
     assert 'TodoListMiddleware' not in reviewer_names
     assert 'ThinkMiddleware' in reviewer_names
     assert 'ToolErrorMiddleware' in reviewer_names
     assert 'ToolRetryMiddleware' in reviewer_names
+    assert 'ToolScreeningMiddleware' not in reviewer_names
 
-    worker_stack = build_subagent_middlewares(think=False)
+    worker_stack = build_subagent_middlewares(think=False, deps=replace(deps, screening=screening))
+    assert 'ToolScreeningMiddleware' not in middleware_names(worker_stack)
     worker_token = next(
         mw for mw in worker_stack if isinstance(mw, object) and getattr(mw, 'name', '') == 'ThinkMiddleware'
     )
@@ -283,9 +316,9 @@ def test_middleware_ordering_and_specialized_subagent_builders() -> None:
 
     # Проверяем декларативную сборку SubAgent для create_deep_agent(subagents=...):
     reviewer_spec = SubAgentSpec(
-        name='cv_reviewer',
-        description='Проверяет корректность диффа CV.',
-        system_prompt='Ты ревьюер CV.',
+        name='reviewer',
+        description='Проверяет корректность изменений.',
+        system_prompt='Ты ревьюер документа.',
         middleware_profile='reviewer',
     )
     planner_spec = SubAgentSpec(
@@ -296,6 +329,6 @@ def test_middleware_ordering_and_specialized_subagent_builders() -> None:
     )
     decl_subagents = build_declarative_subagents((reviewer_spec, planner_spec), default_model=sum_model)
     assert len(decl_subagents) == 2
-    assert decl_subagents[0]['name'] == 'cv_reviewer'
+    assert decl_subagents[0]['name'] == 'reviewer'
     assert 'TodoListMiddleware' not in middleware_names(decl_subagents[0]['middleware'])
     assert build_middlewares_for_subagent_spec(planner_spec)

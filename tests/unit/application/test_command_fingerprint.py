@@ -16,7 +16,7 @@ def _command(**overrides: object) -> SubmitTurnCommand:
         'user_role': 'user',
         'conversation_id': 'conv-1',
         'thread_id': 'conv-1',
-        'prompt': 'Разбери резюме',
+        'prompt': 'Разбери задачу',
         'modes': {'agent': _AGENT},
         'idempotency_key': 'msg-1',
     }
@@ -54,6 +54,6 @@ def test_fingerprint_covers_resolved_agent_and_command() -> None:
 
 def test_fingerprint_normalizes_transport_whitespace() -> None:
     """Хвостовые пробелы транспорта не превращают повтор в конфликт."""
-    assert command_fingerprint(_command(prompt='Разбери резюме'), agent_id=_AGENT) == command_fingerprint(
-        _command(prompt='  Разбери резюме\n'), agent_id=_AGENT
+    assert command_fingerprint(_command(prompt='Разбери задачу'), agent_id=_AGENT) == command_fingerprint(
+        _command(prompt='  Разбери задачу\n'), agent_id=_AGENT
     )

@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
+import tomllib
+from collections import Counter
 from pathlib import Path
 
 import pytest
 from devtools.audit import cli, mutation, osv, paths
+
+_VERSION_FORMAT = re.compile(r'^\d[0-9A-Za-z.+!_-]*$')
+
+
+def _registry_versions(lock_path: Path) -> dict[str, str]:
+    """Независимо прочитать registry-пакеты uv.lock для сверки парсера."""
+    data = tomllib.loads(lock_path.read_text(encoding='utf-8'))
+    return {pkg['name']: pkg['version'] for pkg in data.get('package', []) if 'registry' in (pkg.get('source') or {})}
 
 
 def test_artifacts_live_under_logs_devtools() -> None:
@@ -29,18 +40,57 @@ def test_clean_removes_artifacts() -> None:
 
 
 def test_python_lock_is_parsed_with_versions() -> None:
-    """Координаты Python берутся из registry-источников uv.lock."""
+    """Координаты Python берутся из registry-источников uv.lock и совпадают с lock."""
     packages = dict(osv.python_packages())
+    lock_versions = _registry_versions(paths.ROOT / 'uv.lock')
 
-    assert packages.get('mcp')
-    assert all(version for version in packages.values())
+    assert packages == lock_versions
+    assert 'mcp' in packages
+    assert all(_VERSION_FORMAT.fullmatch(version) for version in packages.values())
 
 
 def test_npm_lock_is_parsed() -> None:
-    """bun.lock (JSONC) читается, версии пакетов извлекаются."""
+    """bun.lock (JSONC) читается; версия пакета совпадает с записью в lock-файле."""
     packages = dict(osv.npm_packages())
+    raw = (paths.ROOT / 'reflex.lock' / 'bun.lock').read_text(encoding='utf-8')
 
-    assert packages.get('katex') == '0.18.11'
+    assert packages
+    assert 'katex' in packages
+    assert all(_VERSION_FORMAT.fullmatch(version) for version in packages.values())
+    assert f'katex@{packages["katex"]}' in raw
+
+
+def test_python_lock_parser_uses_registry_sources_only(tmp_path: Path) -> None:
+    """Локальный/editable-пакет не попадает в координаты PyPI."""
+    lock = tmp_path / 'uv.lock'
+    lock.write_text(
+        'version = 1\n'
+        '[[package]]\nname = "demo"\nversion = "1.2.3"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        '[[package]]\nname = "local"\nversion = "0.1.0"\nsource = { editable = "." }\n',
+        encoding='utf-8',
+    )
+
+    assert osv.python_packages(lock) == [('demo', '1.2.3')]
+
+
+def test_npm_lock_parser_handles_jsonc_and_skips_non_versions(tmp_path: Path) -> None:
+    """Trailing comma допустим; workspace/latest-координаты пропускаются."""
+    lock = tmp_path / 'bun.lock'
+    lock.write_text(
+        '{\n'
+        '  "lockfileVersion": 2,\n'
+        '  "packages": {\n'
+        '    "demo": ["demo@1.2.3", ""],\n'
+        '    "workspace": ["ws@workspace:.", ""],\n'
+        '    "latest": ["tool@latest", ""],\n'
+        '    "empty": [],\n'
+        '  },\n'
+        '}\n',
+        encoding='utf-8',
+    )
+
+    assert osv.npm_packages(lock) == [('demo', '1.2.3')]
 
 
 def test_format_report_separates_accepted_risk() -> None:
@@ -110,11 +160,27 @@ def test_main_clean_returns_zero(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_packages_cover_devtools_project_locks() -> None:
-    """Audit видит не только приложение, но и отдельный проект devtools/agent."""
+    """Audit видит оба проекта; версии совпадают с записями их lock-файлов."""
     coordinates = set(osv.packages())
 
-    assert ('PyPI', 'mcp', '2.3.0') in coordinates
-    assert ('npm', '@playwright/mcp', '0.0.41') in coordinates
+    python_expected: set[tuple[str, str, str]] = set()
+    for lock in osv.PYTHON_LOCKS:
+        python_expected.update(('PyPI', name, version) for name, version in _registry_versions(lock).items())
+    assert {item for item in coordinates if item[0] == 'PyPI'} == python_expected
+
+    npm_expected: set[tuple[str, str, str]] = set()
+    for lock in osv.NPM_LOCKS:
+        raw = lock.read_text(encoding='utf-8')
+        parsed = osv.npm_packages(lock)
+        assert parsed
+        for name, version in parsed:
+            assert f'{name}@{version}' in raw
+            npm_expected.add(('npm', name, version))
+    assert {item for item in coordinates if item[0] == 'npm'} == npm_expected
+
+    package_names = {(ecosystem, name) for ecosystem, name, _version in coordinates}
+    assert ('PyPI', 'mcp') in package_names
+    assert ('npm', '@playwright/mcp') in package_names
 
 
 def test_accepted_risk_matches_alias() -> None:
@@ -227,3 +293,56 @@ def test_main_clears_stale_sbom(
 
     assert cli.main(['sbom']) == 0
     assert not report.exists()
+
+
+def test_mutation_score_is_percentage_of_killed() -> None:
+    """Score считается от всех исходов; пустая сессия даёт 0%."""
+    assert mutation._score(Counter()) == 0.0
+    assert mutation._score(Counter({'KILLED': 3, 'SURVIVED': 1})) == 75.0
+
+
+def test_mutation_parser_accepts_threshold_and_alias() -> None:
+    """Порог задаётся `--min-score` или `--fail-under`; без него гейта нет."""
+    assert mutation._parser().parse_args(['--min-score', '80']).min_score == 80.0
+    assert mutation._parser().parse_args(['--fail-under', '65.5']).min_score == 65.5
+    assert mutation._parser().parse_args([]).min_score is None
+
+
+def test_mutation_min_score_reads_env_and_validates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Env-конфиг работает как альтернатива CLI и отклоняет нечисло."""
+    monkeypatch.setenv('SISYPHUS_MUTATION_MIN_SCORE', '70')
+    assert mutation._resolve_min_score(None) == 70.0
+    monkeypatch.setenv('SISYPHUS_MUTATION_MIN_SCORE', 'abc')
+    with pytest.raises(SystemExit, match='числом'):
+        mutation._resolve_min_score(None)
+    with pytest.raises(SystemExit, match='диапазона'):
+        mutation._resolve_min_score(150.0)
+
+
+def test_mutation_report_enforces_runtime_score_threshold(capsys: pytest.CaptureFixture[str]) -> None:
+    """Порог проверяется по runtime-only score; ниже порога — exit 1."""
+    raw = Counter({'KILLED': 4, 'SURVIVED': 6})
+    runtime = Counter({'KILLED': 1, 'SURVIVED': 1})
+
+    assert mutation._emit_report(raw, runtime, min_score=None) == 0
+    assert mutation._emit_report(raw, runtime, min_score=50.0) == 0
+    assert mutation._emit_report(raw, runtime, min_score=80.0) == 1
+    assert 'ниже порога' in capsys.readouterr().err
+
+
+def test_mutation_main_returns_nonzero_below_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CLI возвращает ненулевой код при регрессе и 0 без порога."""
+    monkeypatch.delenv('SISYPHUS_MUTATION_MIN_SCORE', raising=False)
+    monkeypatch.setattr(mutation, '_cosmic_ray_executable', lambda: 'cosmic-ray')
+    monkeypatch.setattr(mutation, '_copy_project', lambda target: None)
+    monkeypatch.setattr(mutation, '_config', lambda *args, **kwargs: None)
+    monkeypatch.setattr(mutation, '_run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        mutation,
+        '_report',
+        lambda session: (Counter({'KILLED': 1, 'SURVIVED': 3}), Counter({'KILLED': 1, 'SURVIVED': 3})),
+    )
+
+    assert mutation.main(['--fail-under', '50']) == 1
+    assert mutation.main(['--min-score', '10']) == 0
+    assert mutation.main([]) == 0

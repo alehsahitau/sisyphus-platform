@@ -2,8 +2,9 @@
 
 Перерегистрация стартует от спеки, уже собранной composition root'ом
 (`registry.get_spec`): монтированный backend, источники скиллов и полный
-bundle инструментов переносятся автоматически, MCP-инструменты дописываются
-к существующему набору. Отдельная выборка bundle здесь не производится —
+bundle инструментов переносятся автоматически; прежние MCP-инструменты по
+provenance-маркеру заменяются новым набором, статические продуктовые
+инструменты остаются нетронутыми. Отдельная выборка bundle здесь не производится —
 composition root уже сделал её, и повторная выборка из неполного каталога
 теряла бы инструменты (например поиск) вместе с монтированным backend'ом.
 Сбой MCP не блокирует чат — инструменты просто не добавляются, причина
@@ -15,6 +16,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from src.agent_core.mcp import MCPConfig, MCPPolicy, build_mcp_tools, mcp_approval_tools
+from src.bootstrap.tools.mcp_tool_search import is_mcp_tool, with_mcp_tool_search
 from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY
 from src.infrastructure.logging import get_logger
 
@@ -85,14 +87,29 @@ async def register_mcp_tools(container: AppContainer) -> None:
     approvals = mcp_approval_tools(config)
     for name in ('assistant',):
         registered = container.registry.get_spec(name)
+        old_mcp_names = {str(getattr(tool, 'name', '')) for tool in registered.tools if is_mcp_tool(tool)}
+        static_tools = tuple(tool for tool in registered.tools if not is_mcp_tool(tool))
+        combined_tools = (*static_tools, *tools)
+        with_tools = registered.model_copy(update={'tools': combined_tools})
+        if old_mcp_names:
+            interrupt_on = {
+                tool_name: required
+                for tool_name, required in registered.capabilities.interrupt_on.items()
+                if tool_name not in old_mcp_names
+            }
+            capabilities = registered.capabilities.model_copy(update={'interrupt_on': interrupt_on})
+            with_tools = with_tools.model_copy(update={'capabilities': capabilities})
+        approved = with_mcp_approvals(with_tools, approvals)
+        with_search = with_mcp_tool_search(
+            approved,
+            combined_tools,
+            tool_search_enabled=config.tool_search_enabled,
+            tool_search_native_enabled=config.tool_search_native_enabled,
+            fallback_providers=registered.capabilities.fallback_providers,
+        )
         container.registry.register(
-            with_required_tools(
-                with_mcp_approvals(
-                    registered.model_copy(update={'tools': (*registered.tools, *tools)}),
-                    approvals,
-                )
-            ),
-            is_default=True,
+            with_required_tools(with_search),
+            is_default=(name == 'assistant'),
         )
     _log.info('MCP-инструменты подключены', extra={'tools': [tool.name for tool in tools]})
 

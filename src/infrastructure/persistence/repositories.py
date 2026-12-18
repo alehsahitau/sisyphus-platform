@@ -51,7 +51,7 @@ class DeclarativeMemoryStoreAdapter:
         self._store = store
         self._purge = purge
 
-    async def delete_user_cv_memory(self, *, user_id: str) -> None:
+    async def delete_user_legacy_memory(self, *, user_id: str) -> None:
         """Удалить legacy-копию пользовательских данных из Store во всех схемах.
 
         Raises:

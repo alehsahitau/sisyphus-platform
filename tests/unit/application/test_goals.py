@@ -6,9 +6,11 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from tests.support.storage import InMemoryConversationRepository
 from tests.support.storage.goals_store import InMemoryGoalRepository
 
-from src.application.errors import InvalidCommandError, NotFoundError, VersionConflictError
+from src.application.conversations.dto import ConversationRecord
+from src.application.errors import ForbiddenError, InvalidCommandError, NotFoundError, VersionConflictError
 from src.application.goals.dto import CreateGoalCommand
 from src.application.goals.queries import GetGoalQuery, ListGoalsQuery
 from src.application.goals.service import GoalService
@@ -27,11 +29,16 @@ class _Artifacts:
         return (artifact_ref, user_id, version) in self.known
 
 
-def _service(repository: InMemoryGoalRepository, artifacts: _Artifacts | None = None) -> GoalService:
+def _service(
+    repository: InMemoryGoalRepository,
+    artifacts: _Artifacts | None = None,
+    conversations: InMemoryConversationRepository | None = None,
+) -> GoalService:
     counter = iter(range(1, 1000))
     return GoalService(
         repository=repository,
         artifacts=artifacts or _Artifacts(),
+        conversations=conversations or InMemoryConversationRepository(),
         clock=lambda: _NOW,
         id_factory=lambda: f'goal_{next(counter)}',
     )
@@ -42,7 +49,7 @@ def _command(**overrides: object) -> CreateGoalCommand:
         'user_id': 'user-a',
         'conversation_id': 'conv-1',
         'agent_id': 'assistant',
-        'title': 'Вариант резюме под ML Engineer',
+        'title': 'Вариант плана под ML Engineer',
         'result_contract': 'Подготовить вариант на подтверждённых фактах',
         'profile_version': 3,
     }
@@ -78,6 +85,23 @@ async def test_foreign_goal_is_not_confirmed() -> None:
         await service.start(user_id='user-b', goal_id=goal.goal_id)
     with pytest.raises(NotFoundError):
         await GetGoalQuery(goals=repository).execute(user_id='user-b', goal_id=goal.goal_id)
+
+
+async def test_create_rejects_foreign_conversation() -> None:
+    """Цель нельзя привязать к чужому существующему разговору."""
+    repository = InMemoryGoalRepository()
+    conversations = InMemoryConversationRepository()
+    await conversations.upsert(
+        ConversationRecord(conversation_id='conv-1', user_id='user-a', thread_id='conv-1', title='Чат'),
+        now=_NOW,
+    )
+    service = _service(repository, conversations=conversations)
+
+    with pytest.raises(ForbiddenError, match='другому пользователю'):
+        await service.create(_command(user_id='user-b', conversation_id='conv-1'))
+
+    assert await repository.list_for_user(user_id='user-a', limit=10) == ()
+    assert await repository.list_for_user(user_id='user-b', limit=10) == ()
 
 
 async def test_review_requires_verified_artifact() -> None:

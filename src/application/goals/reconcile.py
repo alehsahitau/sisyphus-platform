@@ -52,7 +52,11 @@ class ReconcileStuckGoalsUseCase:
         self._threshold = timedelta(minutes=max(threshold_minutes, 1))
 
     async def execute(self, *, limit: int = 50) -> int:
-        """Вернуть число приостановленных целей."""
+        """Приостановить `running`-цели без активного запуска и вернуть их число.
+
+        Мутирует найденные цели через `GoalService.pause`; отказ по отдельной
+        цели логируется и не прерывает сверку остальных.
+        """
         cutoff = self._clock() - self._threshold
         stuck = await self._goals.list_stuck_running(updated_before=cutoff, limit=limit)
         changed = 0
@@ -99,7 +103,12 @@ class ReconcileUserGoalsUseCase:
         self._progress = progress
 
     async def execute(self, *, user_id: str, limit: int = 50) -> int:
-        """Вернуть число целей, которые пришлось поправить."""
+        """Сверить `running`-цели владельца с запусками и вернуть число исправленных.
+
+        Приостанавливает потерявшие запуск цели и пересчитывает прогресс по
+        терминальному запуску; отказ по отдельной цели логируется и не
+        прерывает сверку остальных.
+        """
         changed = 0
         for goal in await self._goals.list_for_user(user_id=user_id, limit=limit):
             if goal.status is not GoalStatus.RUNNING:

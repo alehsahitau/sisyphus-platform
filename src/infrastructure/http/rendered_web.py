@@ -90,6 +90,23 @@ async def _guard_request(
     await route.continue_()
 
 
+async def _block_websocket(web_socket: Any) -> None:
+    """Закрыть WebSocket недоверенной страницы, не соединяясь с сервером.
+
+    `context.route('**/*')` перехватывает только HTTP-запросы; без отдельного
+    обработчика страница могла бы через `new WebSocket()` обойти SSRF-гард и
+    read-only-ограничение. Обработчик не вызывает `connect_to_server()`, поэтому
+    соединения наверх не происходит, а клиентская сторона закрывается кодом
+    policy violation.
+    """
+    url = str(getattr(web_socket, 'url', '') or '')
+    _log.warning('браузерный WebSocket заблокирован', extra={'host': urlsplit(url).hostname or ''})
+    try:
+        await web_socket.close(code=1008, reason='websocket blocked')
+    except Exception as exc:  # noqa: BLE001 - отказ закрытия не должен пропускать соединение
+        _log.warning('браузерный WebSocket: закрытие не удалось', extra={'error_type': type(exc).__name__})
+
+
 class PlaywrightPublicWeb:
     """`PublicWebPort` поверх headless Chromium: навигация + чтение, без действий."""
 
@@ -140,6 +157,16 @@ class PlaywrightPublicWeb:
                 ) from exc
             try:
                 context = await browser.new_context(java_script_enabled=True)
+                route_web_socket = getattr(context, 'route_web_socket', None)
+                if route_web_socket is None:
+                    # Fail-closed: без перехвата WebSocket страница обошла бы
+                    # SSRF-гард через `new WebSocket()`.
+                    _log.warning(
+                        'браузерный рендер недоступен: нет API блокировки WebSocket',
+                        extra={'host': urlsplit(target).hostname},
+                    )
+                    raise SourceUnavailableError('Браузерный рендер недоступен: не удалось заблокировать WebSocket.')
+                await route_web_socket('**/*', _block_websocket)
                 await context.route(
                     '**/*',
                     _route_handler(guard),

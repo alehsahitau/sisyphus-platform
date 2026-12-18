@@ -1,8 +1,8 @@
-"""DTO аутентификации: opaque-сессия, регистрация и одноразовый reset-токен."""
+"""DTO аутентификации: opaque-сессия, регистрация, одноразовый reset-токен и CLI-токены."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -12,8 +12,11 @@ if TYPE_CHECKING:
     from src.domain.entities import User
 
 __all__ = [
+    'ApiTokenRecord',
+    'ApiTokenSummary',
     'AuthSessionDTO',
     'CreateUserResult',
+    'IssuedApiToken',
     'PasswordResetRecord',
     'PasswordResetRequestResult',
     'SessionRecord',
@@ -98,3 +101,70 @@ class PasswordResetRequestResult:
     """
 
     dev_reset_url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApiTokenRecord:
+    """Строка `app.api_tokens`.
+
+    `token_hash` не покидает хранилище и сценарии: наружу отдаётся только
+    `ApiTokenSummary`. Сырой токен не хранится ни здесь, ни в БД.
+
+    Attributes:
+        token_id: Стабильный непрозрачный идентификатор строки (`tok_<uuid4hex>`).
+        user_id: Владелец токена.
+        name: Пользовательское имя для списка.
+        token_hash: SHA-256 предъявленного токена (64 hex).
+        token_prefix: Первые 8 символов токена — узнаваемость без раскрытия секрета.
+        created_at: Момент выдачи.
+        last_used_at: Последнее подтверждённое использование; `None` — не было.
+        expires_at: Срок действия; `None` — бессрочный до отзыва.
+        revoked_at: Момент отзыва; `None` — активен.
+    """
+
+    token_id: str
+    user_id: str
+    name: str
+    token_hash: str
+    token_prefix: str
+    created_at: datetime
+    last_used_at: datetime | None = None
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApiTokenSummary:
+    """Публичная строка списка: без хеша и без сырого токена.
+
+    Attributes:
+        token_id: Идентификатор для отзыва.
+        name: Пользовательское имя.
+        token_prefix: Первые 8 символов — по ним пользователь отличает строки.
+        created_at: Момент выдачи.
+        last_used_at: Последнее использование; `None` — токен не использовался.
+        expires_at: Срок действия; `None` — бессрочный.
+        revoked_at: Момент отзыва; `None` — активен.
+    """
+
+    token_id: str
+    name: str
+    token_prefix: str
+    created_at: datetime
+    last_used_at: datetime | None
+    expires_at: datetime | None
+    revoked_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedApiToken:
+    """Результат выдачи: сырой токен существует только здесь и показывается один раз.
+
+    Attributes:
+        token: Сырой токен; `repr=False`, чтобы случайная печать DTO не раскрыла
+            credential в логах и трейсах.
+        summary: Публичные метаданные выданной строки.
+    """
+
+    token: str = field(repr=False)
+    summary: ApiTokenSummary

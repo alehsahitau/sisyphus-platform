@@ -21,6 +21,28 @@ def test_default_config_is_disabled() -> None:
     assert defaults['enabled'] is False
     assert defaults['servers'] == ()
     assert defaults['default_deny'] is True
+    assert defaults['tool_search_enabled'] is True
+    assert defaults['tool_search_native_enabled'] is False
+
+
+def test_tool_search_enabled_reads_environment_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`MCP_TOOL_SEARCH_ENABLED=false` выключает поиск по MCP-инструментам."""
+    monkeypatch.setenv('MCP_TOOL_SEARCH_ENABLED', 'false')
+
+    config = MCPConfig.load()
+
+    assert config.tool_search_enabled is False
+    assert MCPConfig(tool_search_enabled=False).tool_search_enabled is False
+
+
+def test_tool_search_native_enabled_reads_environment_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`MCP_TOOL_SEARCH_NATIVE_ENABLED=true` включает opt-in native-режим."""
+    monkeypatch.setenv('MCP_TOOL_SEARCH_NATIVE_ENABLED', 'true')
+
+    config = MCPConfig.load()
+
+    assert config.tool_search_native_enabled is True
+    assert config.tool_search_enabled is True
 
 
 def test_policy_denies_everything_when_disabled() -> None:

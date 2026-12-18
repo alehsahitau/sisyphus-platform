@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -63,36 +64,42 @@ def _service(
 
 def _tools() -> list[DiscoveredMCPTool]:
     return [
-        DiscoveredMCPTool(name='list_jobs', description='Список вакансий', input_schema={'type': 'object'}),
-        DiscoveredMCPTool(name='delete_job', description='Удалить вакансию', input_schema={'type': 'object'}),
+        DiscoveredMCPTool(name='list_jobs', description='Список задач', input_schema={'type': 'object'}),
+        DiscoveredMCPTool(name='delete_job', description='Удалить задачу', input_schema={'type': 'object'}),
         DiscoveredMCPTool(name='custom_action', description='', input_schema={'type': 'object'}),
     ]
 
 
-def test_url_must_be_public_https() -> None:
-    """HTTP, localhost и приватные адреса запрещены (SSRF)."""
+@pytest.mark.parametrize(
+    ('unsafe', 'message'),
+    [
+        ('http://mcp.example.com/mcp', 'Пользовательский MCP-сервер должен использовать HTTPS.'),
+        ('https://localhost/mcp', 'Локальные и внутренние адреса запрещены.'),
+        ('https://127.0.0.1/mcp', 'Приватные, loopback и link-local адреса запрещены.'),
+        ('https://10.0.0.5/mcp', 'Приватные, loopback и link-local адреса запрещены.'),
+        ('https://169.254.169.254/latest', 'Приватные, loopback и link-local адреса запрещены.'),
+        ('https://user:pass@mcp.example.com/mcp', 'URL не должен содержать логин или пароль.'),
+        ('https://mcp.example.com/mcp#frag', 'URL MCP-сервера не должен содержать fragment.'),
+        ('https://metadata.google.internal/mcp', 'Локальные и внутренние адреса запрещены.'),
+    ],
+)
+def test_url_must_be_public_https(unsafe: str, message: str) -> None:
+    """HTTP, localhost и приватные адреса запрещены (SSRF), причина названа точно."""
     assert validate_server_url('https://mcp.example.com/mcp') == 'https://mcp.example.com/mcp'
-    for unsafe in (
-        'http://mcp.example.com/mcp',
-        'https://localhost/mcp',
-        'https://127.0.0.1/mcp',
-        'https://10.0.0.5/mcp',
-        'https://169.254.169.254/latest',
-        'https://user:pass@mcp.example.com/mcp',
-        'https://mcp.example.com/mcp#frag',
-        'https://metadata.google.internal/mcp',
-    ):
-        with pytest.raises(ValueError, match=r'.+'):
-            validate_server_url(unsafe)
+    with pytest.raises(ValueError, match=rf'^{re.escape(message)}$'):
+        validate_server_url(unsafe)
 
 
 def test_server_name_and_risk_classification() -> None:
     """Имя нормализуется, риск неизвестного инструмента — `write`."""
     assert normalize_server_name(' My_Server ') == 'my_server'
-    with pytest.raises(ValueError, match=r'.+'):
+    with pytest.raises(
+        ValueError,
+        match=r'^Имя сервера: 1–32 символа, только a-z, 0-9, «_» и «-», начинается с буквы или цифры\.$',
+    ):
         normalize_server_name('Плохое имя')
     assert classify_tool_risk('list_jobs') is MCPToolRisk.READ
-    assert classify_tool_risk('update_profile') is MCPToolRisk.WRITE
+    assert classify_tool_risk('update_record') is MCPToolRisk.WRITE
     assert classify_tool_risk('delete_account') is MCPToolRisk.DESTRUCTIVE
     assert classify_tool_risk('do_something') is MCPToolRisk.WRITE
 

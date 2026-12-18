@@ -5,9 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from datetime import datetime
+    from datetime import datetime, timedelta
 
     from src.application.identity.dto import (
+        ApiTokenRecord,
         AuthSessionDTO,
         CreateUserResult,
         PasswordResetRecord,
@@ -20,6 +21,7 @@ __all__ = [
     'AccountDataPort',
     'AgentRegistryPort',
     'AgentSpecView',
+    'ApiTokenStorePort',
     'AuthPort',
     'DeclarativeMemoryStorePort',
     'DeletionLedgerPort',
@@ -137,9 +139,10 @@ class UserLookupPort(Protocol):
 class UserRegistrationPort(Protocol):
     """Создание и выключение учётных записей.
 
-    `disable_user` пишет `disabled_at` и отзывает все сессии пользователя в
-    одной транзакции: иначе между записью флага и отзывом остаётся окно, в
-    котором выключенный аккаунт продолжает работать по старой cookie.
+    `disable_user` пишет `disabled_at` и отзывает все сессии и CLI-токены
+    пользователя в одной транзакции: иначе между записью флага и отзывом
+    остаётся окно, в котором выключенный аккаунт продолжает работать по старой
+    cookie или Bearer.
     """
 
     async def create_user(
@@ -154,7 +157,7 @@ class UserRegistrationPort(Protocol):
         ...
 
     async def disable_user(self, *, user_id: str, now: datetime) -> None:
-        """Выключить аккаунт и отозвать все его сессии (идемпотентно)."""
+        """Выключить аккаунт и отозвать его сессии и CLI-токены (идемпотентно)."""
         ...
 
 
@@ -202,7 +205,10 @@ class PasswordResetStorePort(Protocol):
         ...
 
     async def consume_and_reset(self, *, token_hash: str, password: str, now: datetime) -> str | None:
-        """Атомарно погасить токен, сменить пароль и отозвать сессии.
+        """Атомарно погасить токен, сменить пароль и отозвать сессии и CLI-токены.
+
+        Восстановление пароля — действие после возможной компрометации: доступ
+        по cookie и по Bearer не должен её пережить.
 
         Returns:
             `user_id` при успехе; `None`, если токен неизвестен, истёк или уже
@@ -269,16 +275,52 @@ class SessionAuthPort(AuthPort, Protocol):
 
 
 @runtime_checkable
-class DeclarativeMemoryStorePort(Protocol):
-    """Очистка legacy-копии CV в Store.
+class ApiTokenStorePort(Protocol):
+    """Хранилище CLI-токенов: SHA-256 at rest и `last_used_at` не чаще окна.
 
-    Новые версии CV в Store не зеркалируются: авторитетный профиль живёт только
-    в `app.cvs`, поэтому порт умеет лишь удалить строки, оставшиеся от прежних
-    версий.
+    Сырой токен в хранилище не попадает: поиск идёт по хешу, а отзыв и показ в
+    списке адресуются стабильным `token_id`. Истёкший и отозванный токен
+    `resolve` не возвращает — это единственный источник истины о сроке.
     """
 
-    async def delete_user_cv_memory(self, *, user_id: str) -> None:
-        """Удалить legacy Markdown-копию CV пользователя из `Store`."""
+    async def create(self, record: ApiTokenRecord) -> ApiTokenRecord:
+        """Сохранить строку токена и вернуть её как записано."""
+        ...
+
+    async def resolve(
+        self,
+        token_hash: str,
+        *,
+        now: datetime,
+        touch_after: timedelta,
+    ) -> ApiTokenRecord | None:
+        """Вернуть активный токен; отметка использования — не чаще `touch_after`."""
+        ...
+
+    async def list_for_user(self, user_id: str) -> tuple[ApiTokenRecord, ...]:
+        """Вернуть все строки владельца, новые первыми."""
+        ...
+
+    async def count_active(self, *, user_id: str, now: datetime) -> int:
+        """Посчитать активные токены владельца (не отозванные и не истёкшие)."""
+        ...
+
+    async def revoke(self, *, user_id: str, token_id: str, now: datetime) -> bool:
+        """Отозвать токен владельца; `False` — строки нет либо она чужая."""
+        ...
+
+
+@runtime_checkable
+class DeclarativeMemoryStorePort(Protocol):
+    """Очистка legacy-копии пользовательских данных в Store.
+
+    Новые данные в Store не зеркалируются: авторитетные данные живут в
+    прикладных таблицах, поэтому порт умеет лишь удалить строки, оставшиеся от
+    прежних версий.
+    """
+
+    async def delete_user_legacy_memory(self, *, user_id: str) -> None:
+        """Удалить legacy Markdown-копию пользовательских данных из `Store`."""
         ...
 
 

@@ -113,6 +113,16 @@ class WriteOperationRunner:
 
         Returns:
             Envelope результата (сохранённый либо свежий).
+
+        Побочные эффекты: пишет журнал (`begin`/`commit`/`fail`) и вызывает
+        `action` только при отсутствии committed-результата или разрешённом
+        повторе.
+
+        Raises:
+            ApplicationError: Ошибка `action` при `capture_action_error=False`
+                либо ошибка порта журнала.
+            Exception: Любая ошибка `action` при `capture_action_error=False`
+                после фиксации `failed` в журнале.
         """
         now = self._clock()
         digest = payload_hash(payload)

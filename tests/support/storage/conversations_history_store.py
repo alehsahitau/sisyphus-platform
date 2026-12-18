@@ -12,7 +12,11 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
-from src.application.conversations.dto import ConversationDeleteStatus, ConversationDeletionOutcome
+from src.application.conversations.dto import (
+    CONVERSATION_KIND_CHAT,
+    ConversationDeleteStatus,
+    ConversationDeletionOutcome,
+)
 from src.application.errors import AccountDeletedError, ForbiddenError, NotFoundError
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
 from tests.support.storage._locks import ReentrantLock
@@ -111,6 +115,8 @@ class InMemoryConversationRepository:
                 raise NotFoundError('Разговор удалён: новые сообщения не записываются.')
             if existing is not None and existing.user_id != conversation.user_id:
                 raise ForbiddenError('Разговор принадлежит другому пользователю.')
+            if existing is not None and existing.conversation_kind != conversation.conversation_kind:
+                raise ForbiddenError('Разговор принадлежит другому пользователю.')
             if existing is None:
                 stored = replace(
                     conversation,
@@ -156,17 +162,22 @@ class InMemoryConversationRepository:
             return stored
 
     async def get(self, conversation_id: str) -> ConversationRecord | None:
-        """Вернуть разговор по идентификатору; скрытый удалением — `None`."""
+        """Вернуть обычный разговор по идентификатору; удалённый/скрытый — `None`."""
         if conversation_id in self._deleted:
             return None
-        return self._conversations.get(conversation_id)
+        existing = self._conversations.get(conversation_id)
+        if existing is None or existing.conversation_kind != CONVERSATION_KIND_CHAT:
+            return None
+        return existing
 
     async def list_for_user(self, *, user_id: str, limit: int) -> tuple[ConversationRecord, ...]:
-        """Вернуть разговоры пользователя от новых к старым."""
+        """Вернуть обычные разговоры пользователя от новых к старым."""
         items = [
             item
             for item in self._conversations.values()
-            if item.user_id == user_id and item.conversation_id not in self._deleted
+            if item.user_id == user_id
+            and item.conversation_id not in self._deleted
+            and item.conversation_kind == CONVERSATION_KIND_CHAT
         ]
         items.sort(key=lambda item: (item.updated_at, item.conversation_id), reverse=True)
         return tuple(items[:limit])
@@ -248,7 +259,7 @@ class InMemoryConversationRepository:
                     raise ForbiddenError('Разговор принадлежит другому пользователю.')
                 return ConversationDeletionOutcome(ConversationDeleteStatus.ALREADY_DELETED)
             existing = self._conversations.get(conversation_id)
-            if existing is None:
+            if existing is None or existing.conversation_kind != CONVERSATION_KIND_CHAT:
                 return ConversationDeletionOutcome(ConversationDeleteStatus.ABSENT)
             if existing.user_id != user_id:
                 raise ForbiddenError('Разговор принадлежит другому пользователю.')

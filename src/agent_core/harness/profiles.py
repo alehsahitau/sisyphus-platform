@@ -61,6 +61,25 @@ _log = get_logger(__name__)
 #: Позволяет заметить изменение `config/harness.toml` без рестарта процесса.
 _REGISTERED_PROFILES: dict[str, str] = {}
 
+#: Разрешён ли `execute` в профилях: включает composition root только при
+#: собранном sandbox-backend; иначе reasoning-семейства скрывают shell.
+_SHELL_EXECUTE_ALLOWED: bool = False
+
+
+def set_shell_execute_allowed(enabled: bool) -> bool:
+    """Разрешить/запретить `execute` в harness-профилях; вернуть прежнее значение.
+
+    Профили регистрируются глобально на процесс, поэтому смена флага входит в
+    fingerprint и при следующей сборке перерегистрирует затронутые профили.
+    Вызывающий composition root сам сбрасывает кэш графов, если значение
+    изменилось.
+    """
+    global _SHELL_EXECUTE_ALLOWED  # noqa: PLW0603 - процессный флаг сборки профилей
+    previous = _SHELL_EXECUTE_ALLOWED
+    _SHELL_EXECUTE_ALLOWED = bool(enabled)
+    return previous
+
+
 #: Базовый профиль ключа до первой регистрации из этого модуля. При повторной
 #: регистрации от него отсчитывается merge, поэтому снятые middleware не
 #: остаются от прошлой конфигурации, а чужие/встроенные — сохраняются.
@@ -121,7 +140,8 @@ def infer_model_family(provider: str | None, model_name: str | None = None) -> M
 
     Сначала анализируется идентификатор модели (так как за `ollama`, `vllm` или
     `openrouter` могут стоять `qwen3`, `deepseek-r1`, `codestral`, `claude`,
-    `kimi-k2`, `glm-4.5`), затем — имя провайдера из `LLMConfig`.
+    `kimi-k2`, `glm-4.5`), затем — имя провайдера из `LLMConfig`. Имя `ollama`
+    семейство не задаёт: локальный сервинг отдаёт любую модель.
 
     Args:
         provider: Имя провайдера (`ollama`, `mistral`, `openai`, `deepseek`, ...).
@@ -138,7 +158,6 @@ def infer_model_family(provider: str | None, model_name: str | None = None) -> M
         return family_from_model
 
     provider_map: dict[str, ModelFamily] = {
-        'ollama': ModelFamily.QWEN3,
         'mistral': ModelFamily.MISTRAL,
         'mistralai': ModelFamily.MISTRAL,
         'codestral': ModelFamily.CODESTRAL,
@@ -219,8 +238,9 @@ def resolve_harness_section(
         family_to_section[ModelFamily.GLM_53] = cfg.glm_53
     if cfg.deepseek_v4 is not None:
         family_to_section[ModelFamily.DEEPSEEK_V4] = cfg.deepseek_v4
-    if family in family_to_section:
-        return family_to_section[family]
+    mapped = family_to_section.get(family)
+    if mapped is not None and mapped.family is family:
+        return mapped
 
     if family is ModelFamily.CLAUDE:
         return cfg.openai_compatible.model_copy(
@@ -257,8 +277,10 @@ def resolve_harness_section(
         )
 
     norm_provider = (provider or '').strip().lower()
-    sections = cfg.sections()
-    return sections.get(norm_provider, cfg.openai_compatible)
+    section = cfg.sections().get(norm_provider)
+    if section is not None and (not (model_name or '').strip() or section.family is family):
+        return section
+    return cfg.openai_compatible
 
 
 def resolve_think_settings(
@@ -365,6 +387,8 @@ def build_harness_profile_config(
     excluded = set(section.excluded_tools)
     if cfg.exclude_execute_by_default:
         excluded.add('execute')
+    if _SHELL_EXECUTE_ALLOWED:
+        excluded.discard('execute')
 
     return HarnessProfileConfig(
         base_system_prompt=section.base_system_prompt,
@@ -396,8 +420,11 @@ def build_harness_profile(
     """
     cfg = config or harness_config()
     if not cfg.enabled:
+        excluded = frozenset({'execute'}) if cfg.exclude_execute_by_default else frozenset()
+        if _SHELL_EXECUTE_ALLOWED:
+            excluded = frozenset()
         return HarnessProfile(
-            excluded_tools=frozenset({'execute'}) if cfg.exclude_execute_by_default else frozenset(),
+            excluded_tools=excluded,
             general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
         )
 
@@ -432,6 +459,7 @@ def _config_fingerprint(cfg: HarnessConfig, provider: str | None, model_name: st
             cfg.think.model_dump(mode='json'),
             cfg.enabled,
             cfg.exclude_execute_by_default,
+            _SHELL_EXECUTE_ALLOWED,
             cfg.strict_codestral_tool_rejection,
             cfg.apply_run_reasoning,
         )

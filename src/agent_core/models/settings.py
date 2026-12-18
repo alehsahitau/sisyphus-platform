@@ -16,7 +16,7 @@
 переменных окружения строятся с префиксом `LLM_` и разделителем `__`:
 
     LLM_DEFAULT_PROVIDER=ollama
-    LLM_OLLAMA__MODEL=qwen3:8b-q4_K_M
+    LLM_OLLAMA__MODEL=<локальная модель Ollama>
     LLM_OLLAMA__BASE_URL=http://localhost:11434
     LLM_OLLAMA__NUM_CTX=16384
     LLM_MISTRAL__API_KEY=...
@@ -235,7 +235,8 @@ class LocalProviderProfile(ProviderProfile):
     """Профиль локального сервинга (Ollama и совместимые по API рантаймы).
 
     Attributes:
-        model: Тег модели Ollama (например, `qwen3:8b`).
+        model: Тег модели Ollama (например, `qwen3:8b`); пустая строка означает,
+            что модель не задана, и сборка модели завершится `ProviderConfigError`.
         base_url: Адрес локального сервера Ollama.
         num_ctx: Размер контекстного окна.
         num_predict: Максимум генерируемых токенов; при `None` берётся `max_tokens`.
@@ -248,7 +249,7 @@ class LocalProviderProfile(ProviderProfile):
 
     kind: ClassVar[ProviderKind] = ProviderKind.OLLAMA
 
-    model: str = 'qwen3:8b-q4_K_M'
+    model: str = ''
     base_url: str = 'http://localhost:11434'
     num_ctx: int | None = 8192
     num_predict: int | None = None
@@ -449,7 +450,7 @@ class LLMConfig(BaseAppConfig):
 
     Attributes:
         default_provider: Имя профиля, используемого при вызове без аргументов.
-        ollama: Профиль локального сервинга (основной путь).
+        ollama: Профиль локального сервинга (opt-in, модель задаёт стенд).
         mistral: Профиль Mistral AI.
         openai: Профиль OpenAI.
         deepseek: Профиль DeepSeek.

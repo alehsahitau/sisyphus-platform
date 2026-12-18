@@ -79,7 +79,7 @@ def _exposed(*, schema: dict[str, object] | None = None, risk: MCPToolRisk = MCP
         server_id=_SERVER,
         user_id=_USER,
         name='list_jobs',
-        description='Список вакансий',
+        description='Список задач',
         input_schema=schema or _SCHEMA,
         schema_hash=canonical_schema_hash(schema or _SCHEMA),
         risk=risk,
@@ -102,6 +102,7 @@ def _exposed(*, schema: dict[str, object] | None = None, risk: MCPToolRisk = MCP
 def _tool(tools: tuple[StructuredTool, ...]) -> StructuredTool:
     assert len(tools) == 1
     assert tools[0].name == 'mcp__user_jobs__list_jobs'
+    assert (tools[0].metadata or {}).get('mcp') == {'server': 'user_jobs'}
     return tools[0]
 
 

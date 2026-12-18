@@ -12,6 +12,7 @@ Baseline — PNG в `tests/e2e/visual_baselines/`, записанный на с�
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -107,8 +108,6 @@ def assert_screenshot(page: Page, name: str) -> None:
     page.wait_for_timeout(300)
 
     baseline = _BASELINE_DIR / f'{name}.png'
-    actual_dir = Path(tempfile.mkdtemp(prefix='sis-visual-'))
-    actual = actual_dir / f'{name}.png'
 
     if os.environ.get(_UPDATE_ENV) == '1':
         baseline.parent.mkdir(parents=True, exist_ok=True)
@@ -118,7 +117,18 @@ def assert_screenshot(page: Page, name: str) -> None:
     if not baseline.exists():
         pytest.skip(f'baseline {baseline.name} отсутствует: запишите {_UPDATE_ENV}=1 на стабильном снимке')
 
-    page.screenshot(path=str(actual), full_page=False, animations='disabled', caret='hide')
-    share, sizes = _diff_share(baseline, actual)
-    assert sizes is None, f'{name}: размеры не совпали (baseline/снимок {sizes}); снимок: {actual}'
-    assert share <= _MAX_DIFF_SHARE, f'{name}: отличается {share:.3%} пикселей; снимок: {actual}'
+    actual_dir = Path(tempfile.mkdtemp(prefix='sis-visual-'))
+    actual = actual_dir / f'{name}.png'
+    keep_actual = False
+    try:
+        page.screenshot(path=str(actual), full_page=False, animations='disabled', caret='hide')
+        share, sizes = _diff_share(baseline, actual)
+        assert sizes is None, f'{name}: размеры не совпали (baseline/снимок {sizes}); снимок: {actual}'
+        assert share <= _MAX_DIFF_SHARE, f'{name}: отличается {share:.3%} пикселей; снимок: {actual}'
+    except AssertionError:
+        # Расхождение оставляем на диске: путь в тексте ошибки нужен для разбора.
+        keep_actual = True
+        raise
+    finally:
+        if not keep_actual:
+            shutil.rmtree(actual_dir, ignore_errors=True)

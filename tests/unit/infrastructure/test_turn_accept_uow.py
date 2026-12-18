@@ -42,7 +42,7 @@ async def _seed(tx: TurnAcceptContext) -> None:
             message_id=f'{_RUN}:user',
             run_id=_RUN,
             role='user',
-            content='Разбери резюме',
+            content='Разбери задачу',
             created_at=_NOW,
         ),
         now=_NOW,
@@ -57,7 +57,7 @@ async def _seed(tx: TurnAcceptContext) -> None:
             created_at=_NOW,
             updated_at=_NOW,
         ),
-        prompt='Разбери резюме',
+        prompt='Разбери задачу',
     )
 
 
@@ -95,4 +95,4 @@ async def test_inmemory_uow_keeps_writes_on_success() -> None:
     assert await conversations.get(_CONVERSATION) is not None
     assert len(await conversations.list_messages(_CONVERSATION, limit=10)) == 1
     assert await runs.get(_RUN) is not None
-    assert await runs.get_input(_RUN) == 'Разбери резюме'
+    assert await runs.get_input(_RUN) == 'Разбери задачу'

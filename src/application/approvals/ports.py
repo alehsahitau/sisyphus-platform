@@ -77,6 +77,14 @@ class ProposalRepositoryPort(Protocol):
         """Вернуть предложение по идентификатору."""
         ...
 
+    async def list_by_ids(self, proposal_ids: Sequence[str], *, user_id: str) -> tuple[Proposal, ...]:
+        """Вернуть предложения владельца по набору id в порядке входного списка.
+
+        Дубликаты id игнорируются, чужие и отсутствующие предложения не попадают
+        в результат: вызывающий не должен видеть разницу между ними.
+        """
+        ...
+
     async def find_by_run(self, *, run_id: str, proposal_hash: str) -> Proposal | None:
         """Найти предложение в рамках запуска по хэшу diff."""
         ...

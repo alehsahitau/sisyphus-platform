@@ -34,6 +34,7 @@ from src.infrastructure.config.features import FeatureConfig, FeatureState
 from src.infrastructure.config.i18n import I18nConfig
 from src.infrastructure.config.memory import MemoryConfig
 from src.infrastructure.config.reflex import ReflexSettings
+from src.infrastructure.config.screening import ScreeningConfig
 from src.infrastructure.config.speech import SpeechConfig
 from src.infrastructure.config.storage import StorageConfig
 from src.infrastructure.config.support import SupportConfig
@@ -41,6 +42,7 @@ from src.infrastructure.config.ui import UiConfig
 from src.infrastructure.http.settings import HttpConfig
 from src.infrastructure.logging.settings import LoggingConfig
 from src.infrastructure.masking.settings import MaskingConfig
+from src.infrastructure.sandbox.settings import SandboxConfig
 from src.infrastructure.search.settings import SearchConfig
 
 if TYPE_CHECKING:
@@ -79,11 +81,13 @@ _CLASSES = (
     LoggingConfig,
     MaskingConfig,
     SearchConfig,
+    ScreeningConfig,
     SpeechConfig,
     StorageConfig,
     I18nConfig,
     SupportConfig,
     ApiSettings,
+    SandboxConfig,
 )
 
 # `RunExecutionConfig` не `BaseAppConfig`: это `frozen dataclass` на `os.getenv`
@@ -118,7 +122,9 @@ _FOREIGN_ENV_PREFIXES = (
     'SEARCH_',
     'PHOENIX_',
     'STORAGE_',
+    'SCREENING_',
     'SUPPORT_',
+    'SANDBOX_',
     'DATABASE_URL',
     'EXA_API_KEY',
 )
@@ -390,6 +396,26 @@ def test_unknown_toml_key_is_rejected(
     # Act + Assert.
     with pytest.raises(ValueError, match='неизвестные ключи'):
         cls.load()
+
+
+def test_llm_toml_keeps_ollama_as_opt_in_example() -> None:
+    """Поставка не задаёт активный провайдер и модель Ollama: это opt-in пример."""
+    # Arrange
+    data = tomllib.loads((_ROOT / 'config' / 'llm.toml').read_text(encoding='utf-8'))
+
+    # Act + Assert
+    assert 'default_provider' not in data
+    assert 'ollama' not in data
+
+
+def test_llm_config_has_empty_ollama_model_by_default() -> None:
+    """Класс-дефолт и поставка не подставляют конкретную модель локального сервинга."""
+    # Arrange + Act
+    config = LLMConfig.load()
+
+    # Assert
+    assert config.default_provider == 'ollama'
+    assert config.ollama.model == ''
 
 
 def test_harness_section_has_no_unread_fields() -> None:

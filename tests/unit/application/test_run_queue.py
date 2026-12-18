@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,10 +15,11 @@ from tests.support.storage import (
 )
 
 from src.application.conversations.history import ConversationHistoryService
-from src.application.errors import ForbiddenError, InvalidCommandError
+from src.application.errors import ForbiddenError, IdempotencyConflictError, InvalidCommandError
 from src.application.events import RunStatus
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.queue import (
+    MAX_QUEUED_MESSAGE_CHARS,
     MAX_QUEUED_MESSAGES,
     EnqueueRunMessageCommand,
     EnqueueRunMessageUseCase,
@@ -38,17 +40,35 @@ class _Clock:
         return _NOW
 
 
-def _stack() -> tuple[RunCoordinator, InMemoryRunMessageQueue, EnqueueRunMessageUseCase, ConversationHistoryService]:
+class _FailingHistory(ConversationHistoryService):
+    """История, запись которой падает: сообщение очереди не должно остаться без хода."""
+
+    async def record_user_message(self, **kwargs: Any) -> Any:
+        del kwargs
+        raise RuntimeError('history down')
+
+
+def _stack(
+    *,
+    failing_history: bool = False,
+) -> tuple[RunCoordinator, InMemoryRunMessageQueue, EnqueueRunMessageUseCase, ConversationHistoryService]:
     """Собрать координатор, очередь, сценарий и историю в памяти."""
     conversations = InMemoryConversationRepository()
+    runs = InMemoryRunRepository()
+    events = InMemoryRunEventStore(runs=runs)
+    runs.attach_events(events)
     coordinator = RunCoordinator(
-        runs=InMemoryRunRepository(),
-        events=InMemoryRunEventStore(),
+        runs=runs,
+        events=events,
         clock=_Clock(),
         lease_seconds=30.0,
     )
-    queue = InMemoryRunMessageQueue()
-    history = ConversationHistoryService(conversations=conversations, clock=_Clock())
+    queue = InMemoryRunMessageQueue(conversations=conversations, runs=runs)
+    history: ConversationHistoryService = (
+        _FailingHistory(conversations=conversations, clock=_Clock())
+        if failing_history
+        else ConversationHistoryService(conversations=conversations, clock=_Clock())
+    )
     use_case = EnqueueRunMessageUseCase(runs=coordinator, queue=queue, history=history, clock=_Clock())
     return coordinator, queue, use_case, history
 
@@ -61,7 +81,7 @@ async def _running(coordinator: RunCoordinator, *, conversation_id: str = 'conv-
         user_id=_USER,
         agent_id='assistant',
     )
-    await coordinator.save_input(run_id=record.run_id, prompt='Разбери резюме')
+    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу')
     claimed = await coordinator.claim(record.run_id, worker_id='worker-a')
     assert claimed is not None
     return claimed
@@ -147,6 +167,57 @@ async def test_enqueue_is_idempotent_by_key() -> None:
     # Assert
     assert first.message_id == second.message_id
     assert await queue.count_pending(run.run_id) == 1
+
+
+async def test_enqueue_history_failure_rolls_back_queue_message() -> None:
+    """Сбой записи истории откатывает постановку в очередь: сообщения-сироты нет."""
+    # Arrange
+    coordinator, queue, use_case, _history = _stack(failing_history=True)
+    run = await _running(coordinator)
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match='history down'):
+        await use_case.execute(
+            EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='уточнение', idempotency_key='k1')
+        )
+    assert await queue.count_pending(run.run_id) == 0
+
+
+async def test_enqueue_repeat_after_run_closed_returns_existing_message() -> None:
+    """Повтор ключа возвращает принятое сообщение даже после закрытия запуска."""
+    # Arrange
+    coordinator, _queue, use_case, _ = _stack()
+    run = await _running(coordinator)
+    command = EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='успел', idempotency_key='same')
+    first = await use_case.execute(command)
+    await coordinator.finish(run.run_id, status=RunStatus.COMPLETED, worker_id='worker-a')
+
+    # Act
+    repeated = await use_case.execute(command)
+
+    # Assert
+    assert repeated.message_id == first.message_id
+    assert repeated.content == 'успел'
+
+
+async def test_enqueue_same_key_with_other_content_conflicts() -> None:
+    """Тот же ключ с другим текстом — конфликт, а не возврат чужого сообщения."""
+    # Arrange
+    coordinator, queue, use_case, history = _stack()
+    run = await _running(coordinator)
+    await use_case.execute(
+        EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='первое', idempotency_key='same')
+    )
+
+    # Act / Assert
+    with pytest.raises(IdempotencyConflictError):
+        await use_case.execute(
+            EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='второе', idempotency_key='same')
+        )
+    assert await queue.count_pending(run.run_id) == 1
+    stored = await history.message_for_run(run.run_id, role='user')
+    assert stored is not None
+    assert stored.content == 'первое'
 
 
 async def test_repeat_with_full_queue_returns_existing_message() -> None:
@@ -261,3 +332,128 @@ async def test_list_queue_requires_owner() -> None:
         await ListRunQueueQuery(runs=coordinator, queue=queue).execute(run_id=run.run_id, actor_user_id='usr_other')
     pending = await ListRunQueueQuery(runs=coordinator, queue=queue).execute(run_id=run.run_id, actor_user_id=_USER)
     assert [item.content for item in pending] == ['x']
+
+
+async def test_queue_full_rejection_carries_reason_and_limit() -> None:
+    """Переполнение несёт машинную причину и предел для клиентского перевода."""
+    # Arrange
+    coordinator, _queue, use_case, _ = _stack()
+    run = await _running(coordinator)
+    for index in range(MAX_QUEUED_MESSAGES):
+        await use_case.execute(
+            EnqueueRunMessageCommand(
+                user_id=_USER, run_id=run.run_id, content=f'msg {index}', idempotency_key=f'k{index}'
+            )
+        )
+
+    # Act
+    with pytest.raises(InvalidCommandError) as caught:
+        await use_case.execute(
+            EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='fourth', idempotency_key='k-last')
+        )
+
+    # Assert
+    assert caught.value.details == {'reason': 'queue_full', 'limit': MAX_QUEUED_MESSAGES}
+
+
+async def test_terminal_run_rejection_carries_status() -> None:
+    """Терминальный запуск: причина `run_closed` и фактический статус."""
+    # Arrange
+    coordinator, _queue, use_case, _ = _stack()
+    run = await _running(coordinator)
+    await coordinator.finish(run.run_id, status=RunStatus.COMPLETED, worker_id='worker-a')
+
+    # Act
+    with pytest.raises(InvalidCommandError) as caught:
+        await use_case.execute(
+            EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='x', idempotency_key='k')
+        )
+
+    # Assert
+    assert caught.value.details == {'reason': 'run_closed', 'status': 'completed'}
+
+
+async def test_empty_message_rejection_carries_reason() -> None:
+    """Пустой текст отклоняется с причиной `empty_text`."""
+    # Arrange
+    coordinator, _queue, use_case, _ = _stack()
+    run = await _running(coordinator)
+
+    # Act
+    with pytest.raises(InvalidCommandError) as caught:
+        await use_case.execute(
+            EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='   ', idempotency_key='k')
+        )
+
+    # Assert
+    assert caught.value.details == {'reason': 'empty_text'}
+
+
+async def test_oversized_message_rejection_carries_limit() -> None:
+    """Длинный текст: причина `text_too_long` и предел."""
+    # Arrange
+    coordinator, _queue, use_case, _ = _stack()
+    run = await _running(coordinator)
+
+    # Act
+    with pytest.raises(InvalidCommandError) as caught:
+        await use_case.execute(
+            EnqueueRunMessageCommand(
+                user_id=_USER,
+                run_id=run.run_id,
+                content='x' * (MAX_QUEUED_MESSAGE_CHARS + 1),
+                idempotency_key='k',
+            )
+        )
+
+    # Assert
+    assert caught.value.details == {'reason': 'text_too_long', 'limit': MAX_QUEUED_MESSAGE_CHARS}
+
+
+@pytest.mark.parametrize(
+    ('status', 'reason'),
+    [
+        (RunStatus.AWAITING_DECISION, 'not_running'),
+        (RunStatus.RUNNING, 'queue_empty'),
+    ],
+)
+async def test_steer_rejection_carries_reason(status: RunStatus, reason: str) -> None:
+    """Steer отвечает машинной причиной: не тот статус или пустая очередь."""
+    # Arrange
+    coordinator, queue, use_case, _ = _stack()
+    run = await _running(coordinator)
+    if status is RunStatus.AWAITING_DECISION:
+        await use_case.execute(
+            EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='x', idempotency_key='k')
+        )
+        await coordinator.finish(run.run_id, status=status, worker_id='worker-a')
+
+    # Act
+    with pytest.raises(InvalidCommandError) as caught:
+        await RequestSteerUseCase(runs=coordinator, queue=queue).execute(
+            RequestSteerCommand(user_id=_USER, run_id=run.run_id)
+        )
+
+    # Assert
+    assert caught.value.details['reason'] == reason
+
+
+async def test_enqueue_logs_message_without_text(caplog: pytest.LogCaptureFixture) -> None:
+    """Постановка пишет INFO с идентификаторами, но без текста сообщения."""
+    # Arrange
+    coordinator, _queue, use_case, _ = _stack()
+    run = await _running(coordinator)
+
+    # Act
+    with caplog.at_level(logging.INFO, logger='src.application.runs.queue'):
+        message = await use_case.execute(
+            EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='секретный текст', idempotency_key='k')
+        )
+
+    # Assert
+    records = [item for item in caplog.records if item.getMessage() == 'очередь: сообщение поставлено']
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert records[0].__dict__['run_id'] == run.run_id
+    assert records[0].__dict__['message_id'] == message.message_id
+    assert 'секретный текст' not in caplog.text

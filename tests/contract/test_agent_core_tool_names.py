@@ -20,11 +20,21 @@ from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY
 _ROOT = Path(__file__).resolve().parents[2]
 _SETTINGS = _ROOT / 'src/agent_core/agents/settings.py'
 _SUBAGENTS = _ROOT / 'src/agent_core/agents/subagents.py'
+_TOOL_SCREENING = _ROOT / 'src/agent_core/agents/middlewares/tool_screening.py'
 
 
 def test_agent_settings_has_no_product_tool_names() -> None:
     """`settings.py` не содержит имён продуктовых инструментов из composition root."""
     text = _SETTINGS.read_text(encoding='utf-8')
+
+    offenders = sorted(name for name in TOOL_CRITICALITY if name in text)
+
+    assert offenders == [], offenders
+
+
+def test_tool_screening_has_no_product_tool_names() -> None:
+    """Набор наблюдаемых инструментов приходит данными, а не именами в ядре."""
+    text = _TOOL_SCREENING.read_text(encoding='utf-8')
 
     offenders = sorted(name for name in TOOL_CRITICALITY if name in text)
 

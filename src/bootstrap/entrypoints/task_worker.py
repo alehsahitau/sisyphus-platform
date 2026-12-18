@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
@@ -24,58 +23,31 @@ from src.application.tasks import (
     TaskLoop,
 )
 from src.bootstrap import create_bootstrap_container
+from src.bootstrap.entrypoints._common import (
+    EXIT_ALREADY_RUNNING,
+    EXIT_UNAVAILABLE,
+    UNIFIED_TASK_WORKER_ENV,
+    _lock_dsn,
+    _memory_config,
+    _no_lock,
+    unified_task_worker_enabled,
+)
 from src.bootstrap.entrypoints.runtime_warmup import warm_runtime
 from src.infrastructure.config.env import load_env_file
-from src.infrastructure.config.memory import MemoryConfig
 from src.infrastructure.config.runs import EXECUTION_MODE_ENV
 from src.infrastructure.logging import get_logger, setup_logging
 from src.infrastructure.persistence.runs.worker_lock import single_memory_worker_lock, single_worker_lock
 from src.infrastructure.runtime import install_stop_handlers, run_compatible
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
     from typing import Any
 
     from src.bootstrap.container import AppContainer
 
 _log = get_logger(__name__)
 
-UNIFIED_TASK_WORKER_ENV = 'SISYPHUS_UNIFIED_TASK_WORKER'
 
-EXIT_UNAVAILABLE = 2
-EXIT_PROVIDER_UNAVAILABLE = 3
-EXIT_ALREADY_RUNNING = 4
-
-
-def unified_task_worker_enabled() -> bool:
-    """Включён ли unified-режим явным флагом."""
-    return os.getenv(UNIFIED_TASK_WORKER_ENV, '').strip().lower() in {'1', 'true', 'yes', 'on'}
-
-
-@asynccontextmanager
-async def _no_lock() -> AsyncGenerator[bool, None]:
-    """Заглушка run-lock для multi-instance режима."""
-    yield True
-
-
-def _lock_dsn(runtime: Any) -> str:
-    """DSN прямого соединения для advisory lock."""
-    explicit = os.getenv('SISYPHUS_WORKER_LOCK_DSN', '').strip()
-    if explicit:
-        return explicit
-    config = getattr(runtime, 'config', None)
-    if config is not None:
-        return str(config.psycopg_conninfo())
-    return 'postgresql://localhost/postgres'
-
-
-def _memory_config(container: AppContainer) -> MemoryConfig:
-    """Настройки памяти из контейнера; fallback — загрузка из env/файла."""
-    config = getattr(container, 'memory_config', None)
-    return config if isinstance(config, MemoryConfig) else MemoryConfig.load()
-
-
-async def run_task_worker(container: AppContainer) -> int:  # noqa: PLR0911 - явные коды выхода
+async def run_task_worker(container: AppContainer) -> int:
     """Крутить оба task-loop'а до остановки; вернуть код выхода."""
     handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
     worker = container.run_worker
@@ -88,11 +60,18 @@ async def run_task_worker(container: AppContainer) -> int:  # noqa: PLR0911 - я
 
     health = container.default_provider_health
     if health is not None and (not health.available or health.model_available is False):
-        _log.error(
-            'unified task worker: модель недоступна',
-            extra={'provider': health.provider, 'model': health.model, 'detail': health.detail},
+        reason = 'provider_unavailable' if not health.available else 'model_unavailable'
+        _log.warning(
+            'unified task worker: модель недоступна — продолжаю запуск',
+            extra={
+                'provider': health.provider,
+                'model': health.model,
+                'available': health.available,
+                'model_available': health.model_available,
+                'error_type': reason,
+                'detail': health.detail,
+            },
         )
-        return EXIT_PROVIDER_UNAVAILABLE
 
     runtime = handle.postgres_runtime
     if runtime is None:
@@ -210,7 +189,6 @@ if __name__ == '__main__':  # pragma: no cover - запуск процесса
 
 __all__ = [
     'EXIT_ALREADY_RUNNING',
-    'EXIT_PROVIDER_UNAVAILABLE',
     'EXIT_UNAVAILABLE',
     'UNIFIED_TASK_WORKER_ENV',
     'main',

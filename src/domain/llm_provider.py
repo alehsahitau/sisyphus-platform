@@ -13,14 +13,13 @@
 
 from __future__ import annotations
 
-import ipaddress
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from src.domain.net_policy import MAX_URL_CHARS, is_forbidden_host
+from src.domain.net_policy import MAX_URL_CHARS, is_forbidden_host, is_forbidden_ip, parse_host_ip
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -148,16 +147,13 @@ def validate_user_base_url(raw: str, *, allow_private: bool = False) -> str:
 def _forbidden_host(host: str) -> bool:
     """Проверить хост на локальные, приватные и metadata-адреса.
 
-    Имя нормализуется здесь, а не только у вызывающего: `127.0.0.1.` и
-    `localhost.` — тот же адрес, но `ipaddress` принимает только первый
-    вариант без точки, поэтому без повторной нормализации проверка IP
-    пропускала приватный литерал с завершающей точкой.
+    Имя нормализуется здесь, а не только у вызывающего: `127.0.0.1.`,
+    `localhost.`, `127.1` и `0x7f000001` — тот же внутренний адрес, но
+    стандартный `ipaddress` их не принимает, поэтому разбор идёт через общую
+    `parse_host_ip` и общий `is_forbidden_ip` (NAT64/встроенный IPv4 тоже).
     """
     normalized = host.rstrip('.')
     if is_forbidden_host(normalized):
         return True
-    try:
-        address = ipaddress.ip_address(normalized)
-    except ValueError:
-        return False
-    return address.is_private or address.is_loopback or address.is_link_local or address.is_reserved
+    address = parse_host_ip(normalized)
+    return address is not None and is_forbidden_ip(address)

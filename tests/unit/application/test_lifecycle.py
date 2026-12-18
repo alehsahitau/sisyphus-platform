@@ -94,7 +94,7 @@ def _stack(
 async def _run(
     coordinator: RunCoordinator,
     *,
-    prompt: str | None = 'Разбери резюме',
+    prompt: str | None = 'Разбери задачу',
     conversation_id: str = 'conv-1',
 ) -> Any:
     """Создать запуск (с входом или без)."""

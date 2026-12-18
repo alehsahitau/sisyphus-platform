@@ -1,6 +1,6 @@
 """Локальная совместимость retry-утилит LangChain.
 
-LangChain 1.4 не экспортирует `calculate_delay`/`default_retry_on`/
+LangChain 1.7 не экспортирует `calculate_delay`/`default_retry_on`/
 `should_retry_exception` публично; они живут в
 `langchain.agents.middleware._retry`. Чтобы не зависеть от приватного модуля,
 здесь зафиксирована совместимая реализация. При появлении публичного API

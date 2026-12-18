@@ -91,7 +91,8 @@ class DeleteConversationUseCase:
             )
             raise NotFoundError('Разговор не найден.')
 
-        await self._reject_active_run(owner=owner, conversation_id=target)
+        if conversation is not None:
+            await self._reject_active_run(owner=owner, conversation_id=target)
         outcome = await self._conversations.delete(conversation_id=target, user_id=owner, now=self._clock())
         if outcome.status is ConversationDeleteStatus.ACTIVE_RUN:
             # Гонка: запуск появился между проверкой и транзакцией удаления.

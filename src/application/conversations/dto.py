@@ -23,6 +23,12 @@ MessageRole = Literal['user', 'assistant']
 #: Максимальная длина заголовка разговора (первая строка хода).
 MAX_TITLE_CHARS = 80
 
+#: Разговор пользователя в обычной истории чата.
+CONVERSATION_KIND_CHAT = 'chat'
+
+#: Скрытый разговор фоновой исследовательской задачи.
+CONVERSATION_KIND_RESEARCH = 'research'
+
 
 @dataclass(frozen=True, slots=True)
 class ConversationRecord:
@@ -34,6 +40,7 @@ class ConversationRecord:
         thread_id: Контекст графа LangGraph, к которому привязан разговор.
         agent_id: Последний использованный агент (`''` до первого хода).
         title: Заголовок для списка чатов (первая строка первого хода).
+        conversation_kind: Вид разговора (`chat` или скрытый `research`).
         created_at: Время создания.
         updated_at: Время последнего сообщения (сортировка списка).
     """
@@ -43,6 +50,7 @@ class ConversationRecord:
     thread_id: str
     agent_id: str = ''
     title: str = ''
+    conversation_kind: str = CONVERSATION_KIND_CHAT
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -176,15 +184,18 @@ class RunRef:
     """Минимальная ссылка на запуск для live-синхронизации.
 
     Watcher читает состояние раз в секунду; журнал и полный run-объект ему не
-    нужны, поэтому ссылка содержит только идентификатор и статус.
+    нужны, поэтому ссылка содержит идентификатор, статус и позицию журнала.
+    `last_seq` нужен дешёвому precheck view-курсора: `updated_at` запуска не
+    меняется от дописывания события.
     """
 
     run_id: str
     status: RunStatus
+    last_seq: int = -1
 
-    def as_dict(self) -> dict[str, str]:
+    def as_dict(self) -> dict[str, str | int]:
         """Вернуть JSON-совместимое представление (`status` — строкой)."""
-        return {'run_id': self.run_id, 'status': self.status.value}
+        return {'run_id': self.run_id, 'status': self.status.value, 'last_seq': self.last_seq}
 
 
 @dataclass(frozen=True, slots=True)

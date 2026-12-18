@@ -50,6 +50,13 @@ _MAX_MODELS = 50
 _MAX_MODEL_CHARS = 128
 
 
+def _require_user(user_id: str) -> str:
+    """Проверить непустой идентификатор владельца."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise InvalidCommandError('Не указан пользователь провайдера.')
+    return user_id.strip()
+
+
 @dataclass(frozen=True, slots=True)
 class UserLLMProviderPolicy:
     """Флаги и лимиты пользовательских провайдеров."""
@@ -101,7 +108,8 @@ class UserLLMProviderService:
 
     async def list_providers(self, *, user_id: str) -> list[UserLLMProviderView]:
         """Вернуть провайдеров пользователя в порядке обновления."""
-        providers = await self._repository.list_for_user(user_id=user_id)
+        actor = _require_user(user_id)
+        providers = await self._repository.list_for_user(user_id=actor)
         return [_view(item) for item in providers]
 
     async def catalog(self, *, user_id: str) -> list[ModelOptionView]:
@@ -110,6 +118,7 @@ class UserLLMProviderService:
         Выключенная политика убирает пользовательские модели целиком: иначе
         сохранённый провайдер оставался бы выбираемым при запрете функции.
         """
+        actor = _require_user(user_id)
         options = [
             ModelOptionView(id=f'{name}:{model}', label=f'{name} · {model}')
             for name, model in self._builtin_models.items()
@@ -117,7 +126,7 @@ class UserLLMProviderService:
         if not self._policy.enabled:
             return options
         preferred_taken = False
-        for provider in await self._repository.list_for_user(user_id=user_id):
+        for provider in await self._repository.list_for_user(user_id=actor):
             if not provider.enabled:
                 continue
             for model in provider.model_choices():
@@ -184,7 +193,8 @@ class UserLLMProviderService:
         Raises:
             NotFoundError: Провайдер не принадлежит пользователю.
         """
-        provider = await self._require_owned(user_id, provider_id)
+        actor = _require_user(user_id)
+        provider = await self._require_owned(actor, provider_id)
         if self._probe is None:
             return None, 'Проверка ключа недоступна в этой конфигурации.'
         return await self._probe.probe(provider, api_key=api_key)
@@ -193,9 +203,10 @@ class UserLLMProviderService:
         """Проверить и сохранить провайдера.
 
         Raises:
-            InvalidCommandError: Выключено, невалидные поля или лимит.
+            InvalidCommandError: Выключено, невалидные поля, пустой владелец или лимит.
         """
         self._require_enabled()
+        actor = _require_user(command.user_id)
         label = command.label.strip()
         if not label or len(label) > _MAX_LABEL_CHARS:
             raise InvalidCommandError(f'Название провайдера: 1–{_MAX_LABEL_CHARS} символов.')
@@ -207,13 +218,13 @@ class UserLLMProviderService:
         models = _normalize_models(command.default_model, command.models)
         if not models:
             raise InvalidCommandError('Укажите хотя бы одну модель провайдера.')
-        existing = await self._repository.list_for_user(user_id=command.user_id)
+        existing = await self._repository.list_for_user(user_id=actor)
         if len(existing) >= self._policy.max_providers_per_user:
             raise InvalidCommandError(f'Достигнут лимит провайдеров: {self._policy.max_providers_per_user}.')
         now = self._clock()
         provider = UserLLMProvider(
             provider_id=str(self._id_factory()),
-            user_id=command.user_id,
+            user_id=actor,
             label=label,
             base_url=base_url,
             compatibility=compatibility,
@@ -230,10 +241,10 @@ class UserLLMProviderService:
             extra={
                 'provider_id': stored.provider_id,
                 'compatibility': stored.compatibility.value,
-                'user_id': command.user_id,
+                'user_id': actor,
             },
         )
-        self._invalidate_user(command.user_id)
+        self._invalidate_user(actor)
         return _view(stored)
 
     async def set_enabled(self, command: SetUserLLMProviderEnabledCommand) -> UserLLMProviderView:
@@ -242,7 +253,8 @@ class UserLLMProviderService:
         Raises:
             NotFoundError: Провайдер не принадлежит пользователю.
         """
-        provider = await self._require_owned(command.user_id, command.provider_id)
+        actor = _require_user(command.user_id)
+        provider = await self._require_owned(actor, command.provider_id)
         updated = await self._repository.update(
             UserLLMProvider(
                 provider_id=provider.provider_id,
@@ -258,7 +270,7 @@ class UserLLMProviderService:
                 updated_at=self._clock(),
             )
         )
-        self._invalidate_user(command.user_id)
+        self._invalidate_user(actor)
         return _view(updated)
 
     async def delete(self, command: DeleteUserLLMProviderCommand) -> None:
@@ -267,14 +279,15 @@ class UserLLMProviderService:
         Raises:
             NotFoundError: Провайдер не принадлежит пользователю.
         """
-        deleted = await self._repository.delete(user_id=command.user_id, provider_id=command.provider_id)
+        actor = _require_user(command.user_id)
+        deleted = await self._repository.delete(user_id=actor, provider_id=command.provider_id)
         if not deleted:
             raise NotFoundError('Провайдер не найден.')
         _log.info(
             'пользовательский LLM-провайдер удалён',
-            extra={'provider_id': command.provider_id, 'user_id': command.user_id},
+            extra={'provider_id': command.provider_id, 'user_id': actor},
         )
-        self._invalidate_user(command.user_id)
+        self._invalidate_user(actor)
 
     def _invalidate_user(self, user_id: str) -> None:
         """Сбросить кэш графов после изменения каталога провайдеров."""
@@ -283,7 +296,8 @@ class UserLLMProviderService:
 
     async def get_owned(self, *, user_id: str, provider_id: str) -> UserLLMProvider | None:
         """Вернуть провайдера, только если он принадлежит пользователю."""
-        return await self._repository.get(user_id=user_id, provider_id=provider_id)
+        actor = _require_user(user_id)
+        return await self._repository.get(user_id=actor, provider_id=provider_id)
 
     async def _require_owned(self, user_id: str, provider_id: str) -> UserLLMProvider:
         """Найти провайдера или поднять `NotFoundError`."""

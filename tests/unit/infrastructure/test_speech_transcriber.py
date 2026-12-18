@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -135,3 +136,191 @@ def test_model_failure_is_reported_once_and_cached(monkeypatch: pytest.MonkeyPat
         transcriber.transcribe(b'audio', content_type='audio/webm')
 
     assert attempts == ['load']
+
+
+def test_too_long_by_duration_is_rejected_before_iteration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Известная длительность записи отсекает её до декодирования сегментов."""
+    transcriber = WhisperTranscriber(SpeechConfig(max_audio_seconds=2.0))
+
+    class _UniteratedSegments:
+        iterated = False
+        closed = False
+
+        def __iter__(self) -> _UniteratedSegments:
+            return self
+
+        def __next__(self) -> Any:
+            self.iterated = True
+            raise AssertionError('сегменты не должны запрашиваться при превышении длительности')
+
+        def close(self) -> None:
+            self.closed = True
+
+    segments = _UniteratedSegments()
+
+    class _DurationModel:
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[Any, Any]:
+            del audio, kwargs
+            return segments, SimpleNamespace(language='ru', duration=5.0)
+
+    monkeypatch.setattr(transcriber, '_load', _DurationModel)
+
+    with pytest.raises(SpeechRejectedError) as error:
+        transcriber.transcribe(b'audio', content_type='audio/webm')
+
+    assert error.value.code == 'too_long'
+    assert segments.iterated is False
+    assert segments.closed is True
+
+
+def test_too_long_segment_closes_lazy_generator(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Если длительность неизвестна, превышение сегмента тоже закрывает генератор."""
+    transcriber = WhisperTranscriber(SpeechConfig(max_audio_seconds=2.0))
+
+    class _LongSegments:
+        def __init__(self) -> None:
+            self.pulled = 0
+            self.closed = False
+
+        def __iter__(self) -> _LongSegments:
+            return self
+
+        def __next__(self) -> Any:
+            self.pulled += 1
+            if self.pulled == 1:
+                return _segment('долго', 3.0)
+            raise AssertionError('после превышения длительности генератор не должен читаться')
+
+        def close(self) -> None:
+            self.closed = True
+
+    segments = _LongSegments()
+
+    class _UnknownDurationModel:
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[Any, Any]:
+            del audio, kwargs
+            return segments, SimpleNamespace(language='ru', duration=0.0)
+
+    monkeypatch.setattr(transcriber, '_load', _UnknownDurationModel)
+
+    with pytest.raises(SpeechRejectedError) as error:
+        transcriber.transcribe(b'audio', content_type='audio/webm')
+
+    assert error.value.code == 'too_long'
+    assert segments.pulled == 1
+    assert segments.closed is True
+
+
+def test_lazy_segment_iteration_is_serialized(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: C901 - два потока
+    """Второй transcribe ждёт, пока первый не закончит обход ленивого генератора."""
+    transcriber = WhisperTranscriber(SpeechConfig())
+    started = threading.Event()
+    release = threading.Event()
+    overlap = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    class _BlockingSegments:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __iter__(self) -> _BlockingSegments:
+            return self
+
+        def __next__(self) -> Any:
+            if self._done:
+                raise StopIteration
+            self._done = True
+            started.set()
+            release.wait(timeout=2.0)
+            return _segment('готово', 1.0)
+
+        def close(self) -> None:
+            self._done = True
+
+    class _LazyModel:
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[Any, Any]:
+            nonlocal calls
+            del audio, kwargs
+            with calls_lock:
+                calls += 1
+                if calls > 1:
+                    overlap.set()
+            return _BlockingSegments(), SimpleNamespace(language='ru', duration=1.0)
+
+    monkeypatch.setattr(transcriber, '_load', _LazyModel)
+    results: list[str] = []
+    errors: list[BaseException] = []
+    second_started = threading.Event()
+
+    def _first() -> None:
+        try:
+            results.append(transcriber.transcribe(b'first', content_type='audio/webm'))
+        except BaseException as exc:  # noqa: BLE001 - тест должен увидеть любую ошибку потока
+            errors.append(exc)
+
+    def _second() -> None:
+        second_started.set()
+        try:
+            results.append(transcriber.transcribe(b'second', content_type='audio/webm'))
+        except BaseException as exc:  # noqa: BLE001 - тест должен увидеть любую ошибку потока
+            errors.append(exc)
+
+    first = threading.Thread(target=_first)
+    second = threading.Thread(target=_second)
+    first.start()
+    try:
+        assert started.wait(timeout=2.0)
+        second.start()
+        assert second_started.wait(timeout=2.0)
+        # Даём второму потоку шанс дойти до блокировки, если она не держится.
+        overlapped = overlap.wait(timeout=0.2)
+    finally:
+        release.set()
+        first.join(timeout=2.0)
+        second.join(timeout=2.0)
+
+    assert overlapped is False
+    assert errors == []
+    assert results == ['готово', 'готово']
+    assert calls == 2
+
+
+def test_parallel_calls_load_model_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Одновременные первые вызовы не загружают веса модели дважды."""
+    import sys  # noqa: PLC0415 - подмена тяжёлого импорта внутри `_load`
+
+    loads: list[str] = []
+    loads_lock = threading.Lock()
+
+    class _CountedModel:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            with loads_lock:
+                loads.append('load')
+
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[Any, Any]:
+            del audio, kwargs
+            return iter([_segment('ответ', 0.5)]), SimpleNamespace(language='ru', duration=0.5)
+
+    monkeypatch.setitem(sys.modules, 'faster_whisper', SimpleNamespace(WhisperModel=_CountedModel))
+    transcriber = WhisperTranscriber(SpeechConfig())
+    barrier = threading.Barrier(4)
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=2.0)
+            results.append(transcriber.transcribe(b'audio', content_type='audio/webm'))
+        except BaseException as exc:  # noqa: BLE001 - тест должен увидеть любую ошибку потока
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=2.0)
+
+    assert errors == []
+    assert results == ['ответ'] * 4
+    assert loads == ['load']

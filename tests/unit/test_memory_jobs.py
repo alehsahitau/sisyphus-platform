@@ -24,9 +24,10 @@ from src.application.memory.dto import (
     MemoryJob,
     SetMemoryControlsCommand,
 )
-from src.application.memory.extraction import DeterministicMemoryExtractor, LLMMemoryExtractor
+from src.application.memory.extraction import DeterministicMemoryExtractor
 from src.application.memory.jobs import MemoryJobService
 from src.application.memory.service import MemoryPolicy, MemoryService
+from src.infrastructure.llm.memory_extraction import LLMMemoryExtractor
 from src.infrastructure.logging import clear_log_context, current_log_context
 from tests.support.storage import (
     InMemoryConversationRepository,

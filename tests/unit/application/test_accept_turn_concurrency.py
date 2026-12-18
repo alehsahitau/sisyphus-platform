@@ -36,7 +36,7 @@ class _SlowCountingHistory(ConversationHistoryService):
         super().__init__(conversations=conversations)
         self.user_calls = 0
 
-    async def record_user_message(
+    async def record_user_message(  # noqa: PLR0913 - явные поля записи хода
         self,
         *,
         conversation_id: str,
@@ -47,6 +47,7 @@ class _SlowCountingHistory(ConversationHistoryService):
         content: str,
         message_id: str | None = None,
         conversations: ConversationRepositoryPort | None = None,
+        conversation_kind: str = 'chat',
     ) -> MessageRecord | None:
         """Записать ход, задержавшись между проверкой входа и его сохранением."""
         self.user_calls += 1
@@ -60,6 +61,7 @@ class _SlowCountingHistory(ConversationHistoryService):
             content=content,
             message_id=message_id,
             conversations=conversations,
+            conversation_kind=conversation_kind,
         )
 
 
@@ -78,7 +80,7 @@ def _command() -> SubmitTurnCommand:
         user_role='user',
         conversation_id='conv-1',
         thread_id='conv-1',
-        prompt='Разбери резюме',
+        prompt='Разбери задачу',
         modes={'agent': _AGENT},
         idempotency_key='msg-1',
     )
@@ -112,4 +114,4 @@ async def test_concurrent_delivery_writes_history_once() -> None:
     messages = await conversations.list_messages('conv-1', limit=10)
     assert len(messages) == 1
     assert messages[0].role == 'user'
-    assert messages[0].content == 'Разбери резюме'
+    assert messages[0].content == 'Разбери задачу'

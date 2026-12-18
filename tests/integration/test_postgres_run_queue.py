@@ -9,7 +9,7 @@ import pytest
 from psycopg import AsyncConnection
 
 from src.application.conversations.dto import ConversationRecord, MessageRecord
-from src.application.errors import InvalidCommandError
+from src.application.errors import IdempotencyConflictError, InvalidCommandError
 from src.application.events import EventFactory, EventKind, RunStatus
 from src.application.runs.dto import QueuedRunMessage, RunEventRecord, RunLease
 from src.infrastructure.persistence import (
@@ -833,3 +833,311 @@ def test_purge_run_messages_removes_old_terminal_rows(
     # `purged` глобальный: в общей тестовой БД могут быть свои старые строки.
     assert purged >= 2
     assert remaining == [f'{ns.run("purge-active")}:queued']
+
+
+def test_enqueue_repeat_key_returns_same_message(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Повтор ключа возвращает существующее сообщение и не дублирует очередь."""
+    ns = run_namespace
+
+    async def _scenario() -> tuple[str, str, int]:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            conversation = _conversation(ns)
+            await PostgresConversationRepository(pool=pool).upsert(conversation, now=_T0)
+            run_id = ns.run('enqueue-repeat')
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    'INSERT INTO app.runs (run_id, conversation_id, thread_id, user_id, agent_id, status) '
+                    "VALUES (%s, %s, %s, %s, 'agent', %s)",
+                    (
+                        run_id,
+                        conversation.conversation_id,
+                        conversation.thread_id,
+                        conversation.user_id,
+                        RunStatus.RUNNING.value,
+                    ),
+                )
+            _register_cleanup(cleanup_registry, ns)
+            queue = PostgresRunMessageQueue(pool=pool)
+            first = await queue.enqueue(
+                QueuedRunMessage(
+                    message_id='msg-repeat-1',
+                    run_id=run_id,
+                    conversation_id=conversation.conversation_id,
+                    user_id=conversation.user_id,
+                    content='первый текст',
+                    created_at=_T0,
+                ),
+                idempotency_key='same-key',
+                limit=3,
+            )
+            repeat = await queue.enqueue(
+                QueuedRunMessage(
+                    message_id='msg-repeat-2',
+                    run_id=run_id,
+                    conversation_id=conversation.conversation_id,
+                    user_id=conversation.user_id,
+                    content='первый текст',
+                    created_at=_T0,
+                ),
+                idempotency_key='same-key',
+                limit=3,
+            )
+            return first.message_id, repeat.message_id, await queue.count_pending(run_id)
+        finally:
+            await pool.close()
+
+    first_id, repeat_id, pending = selector_run(_scenario())
+
+    assert first_id == repeat_id == 'msg-repeat-1'
+    assert pending == 1
+
+
+def test_enqueue_same_key_other_content_conflicts(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Тот же ключ с другим текстом отклоняется конфликтом и не пишет вторую строку."""
+    ns = run_namespace
+
+    async def _scenario() -> tuple[bool, int]:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            conversation = _conversation(ns)
+            await PostgresConversationRepository(pool=pool).upsert(conversation, now=_T0)
+            run_id = ns.run('enqueue-conflict')
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    'INSERT INTO app.runs (run_id, conversation_id, thread_id, user_id, agent_id, status) '
+                    "VALUES (%s, %s, %s, %s, 'agent', %s)",
+                    (
+                        run_id,
+                        conversation.conversation_id,
+                        conversation.thread_id,
+                        conversation.user_id,
+                        RunStatus.RUNNING.value,
+                    ),
+                )
+            _register_cleanup(cleanup_registry, ns)
+            queue = PostgresRunMessageQueue(pool=pool)
+            await queue.enqueue(
+                QueuedRunMessage(
+                    message_id='msg-conflict-1',
+                    run_id=run_id,
+                    conversation_id=conversation.conversation_id,
+                    user_id=conversation.user_id,
+                    content='первый текст',
+                    created_at=_T0,
+                ),
+                idempotency_key='same-key',
+                limit=3,
+            )
+            with pytest.raises(IdempotencyConflictError):
+                await queue.enqueue(
+                    QueuedRunMessage(
+                        message_id='msg-conflict-2',
+                        run_id=run_id,
+                        conversation_id=conversation.conversation_id,
+                        user_id=conversation.user_id,
+                        content='другой текст',
+                        created_at=_T0,
+                    ),
+                    idempotency_key='same-key',
+                    limit=3,
+                )
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute('SELECT count(*) AS n FROM app.run_messages WHERE run_id = %s', (run_id,))
+                row = await cur.fetchone()
+            return True, int(row['n']) if row is not None else 0
+        finally:
+            await pool.close()
+
+    conflicted, pending = selector_run(_scenario())
+
+    assert conflicted is True
+    assert pending == 1
+
+
+def test_enqueue_with_history_rolls_back_on_history_failure(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Сбой записи истории откатывает вставку сообщения в одну транзакцию."""
+    ns = run_namespace
+
+    async def _scenario() -> int:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            conversation = _conversation(ns)
+            await PostgresConversationRepository(pool=pool).upsert(conversation, now=_T0)
+            run_id = ns.run('enqueue-history-fail')
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    'INSERT INTO app.runs (run_id, conversation_id, thread_id, user_id, agent_id, status) '
+                    "VALUES (%s, %s, %s, %s, 'agent', %s)",
+                    (
+                        run_id,
+                        conversation.conversation_id,
+                        conversation.thread_id,
+                        conversation.user_id,
+                        RunStatus.RUNNING.value,
+                    ),
+                )
+            _register_cleanup(cleanup_registry, ns)
+            queue = PostgresRunMessageQueue(pool=pool)
+
+            async def _failing_history(bound: Any) -> None:
+                del bound
+                raise RuntimeError('history down')
+
+            with pytest.raises(RuntimeError, match='history down'):
+                await queue.enqueue(
+                    QueuedRunMessage(
+                        message_id='msg-history-fail',
+                        run_id=run_id,
+                        conversation_id=conversation.conversation_id,
+                        user_id=conversation.user_id,
+                        content='уточнение',
+                        created_at=_T0,
+                    ),
+                    idempotency_key='k-history-fail',
+                    limit=3,
+                    record_history=_failing_history,
+                )
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute('SELECT count(*) AS n FROM app.run_messages WHERE run_id = %s', (run_id,))
+                row = await cur.fetchone()
+            return int(row['n']) if row is not None else 0
+        finally:
+            await pool.close()
+
+    remaining = selector_run(_scenario())
+
+    assert remaining == 0
+
+
+def test_enqueue_queue_full_reports_limit(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Переполнение очереди отдаёт машинную причину и предел, четвёртая строка не пишется."""
+    ns = run_namespace
+
+    async def _scenario() -> tuple[dict[str, Any], int]:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            conversation = _conversation(ns)
+            await PostgresConversationRepository(pool=pool).upsert(conversation, now=_T0)
+            run_id = ns.run('enqueue-full')
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    'INSERT INTO app.runs (run_id, conversation_id, thread_id, user_id, agent_id, status) '
+                    "VALUES (%s, %s, %s, %s, 'agent', %s)",
+                    (
+                        run_id,
+                        conversation.conversation_id,
+                        conversation.thread_id,
+                        conversation.user_id,
+                        RunStatus.RUNNING.value,
+                    ),
+                )
+            _register_cleanup(cleanup_registry, ns)
+            queue = PostgresRunMessageQueue(pool=pool)
+            for index in range(3):
+                await queue.enqueue(
+                    QueuedRunMessage(
+                        message_id=f'msg-full-{index}',
+                        run_id=run_id,
+                        conversation_id=conversation.conversation_id,
+                        user_id=conversation.user_id,
+                        content=f'msg {index}',
+                        created_at=_T0,
+                    ),
+                    idempotency_key=f'key-{index}',
+                    limit=3,
+                )
+            with pytest.raises(InvalidCommandError) as caught:
+                await queue.enqueue(
+                    QueuedRunMessage(
+                        message_id='msg-full-last',
+                        run_id=run_id,
+                        conversation_id=conversation.conversation_id,
+                        user_id=conversation.user_id,
+                        content='четвёртое',
+                        created_at=_T0,
+                    ),
+                    idempotency_key='key-last',
+                    limit=3,
+                )
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute('SELECT count(*) AS n FROM app.run_messages WHERE run_id = %s', (run_id,))
+                row = await cur.fetchone()
+            return caught.value.details, int(row['n'])
+        finally:
+            await pool.close()
+
+    details, rows = selector_run(_scenario())
+
+    assert details == {'reason': 'queue_full', 'limit': 3}
+    assert rows == 3
+
+
+def test_enqueue_after_redaction_reports_reason(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Повтор ключа после обнуления текста отдаёт `message_redacted`, не `[redacted]`."""
+    ns = run_namespace
+
+    async def _scenario() -> dict[str, Any]:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            conversation = _conversation(ns)
+            await PostgresConversationRepository(pool=pool).upsert(conversation, now=_T0)
+            run_id = ns.run('enqueue-redacted')
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    'INSERT INTO app.runs (run_id, conversation_id, thread_id, user_id, agent_id, status) '
+                    "VALUES (%s, %s, %s, %s, 'agent', %s)",
+                    (
+                        run_id,
+                        conversation.conversation_id,
+                        conversation.thread_id,
+                        conversation.user_id,
+                        RunStatus.RUNNING.value,
+                    ),
+                )
+            _register_cleanup(cleanup_registry, ns)
+            queue = PostgresRunMessageQueue(pool=pool)
+            message = QueuedRunMessage(
+                message_id='msg-redacted',
+                run_id=run_id,
+                conversation_id=conversation.conversation_id,
+                user_id=conversation.user_id,
+                content='секретный текст',
+                created_at=_T0,
+            )
+            await queue.enqueue(message, idempotency_key='redacted-key', limit=3)
+            await queue.cancel_pending(run_id, now=_T0)
+            with pytest.raises(InvalidCommandError) as caught:
+                await queue.enqueue(message, idempotency_key='redacted-key', limit=3)
+            return caught.value.details
+        finally:
+            await pool.close()
+
+    details = selector_run(_scenario())
+
+    assert details == {'reason': 'message_redacted'}

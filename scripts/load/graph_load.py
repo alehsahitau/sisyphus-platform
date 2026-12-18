@@ -80,7 +80,9 @@ class _ToolSupportingFakeModel(GenericFakeChatModel):
 def _fresh_messages() -> Iterator[AIMessage]:
     """Бесконечный поток свежих сообщений: cycle/один объект ломает append."""
     for index in count():
-        yield AIMessage(content=f'{_PAYLOAD_UNIT} #{index}')
+        # langchain-core 1.9 выдаёт сообщению автоматический id; для замера
+        # checkpoint полезной нагрузки он не нужен и только раздувает payload.
+        yield AIMessage(content=f'{_PAYLOAD_UNIT} #{index}', id=None)
 
 
 def _percentile(values: Sequence[float], fraction: float) -> float:

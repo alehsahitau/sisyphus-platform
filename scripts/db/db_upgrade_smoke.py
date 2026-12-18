@@ -32,6 +32,7 @@ if not (ROOT / 'pyproject.toml').is_file():
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts._errors import sanitize_error
 from src.agent_core.persistence import (
     MIGRATIONS_DIR,
     PersistenceBackend,
@@ -305,10 +306,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not raw:
         print(f'[ERROR] upgrade smoke: задайте {_DSN_ENV} (fallback на DATABASE_URL запрещён)', file=sys.stderr)
         return 2
+    dsn = _normalize_dsn(raw)
     try:
-        run_compatible(_upgrade_smoke(_normalize_dsn(raw), prepare_only=args.prepare))
+        run_compatible(_upgrade_smoke(dsn, prepare_only=args.prepare))
     except Exception as exc:  # noqa: BLE001 - CLI сообщает причину и код, а не трейс
-        print(f'[ERROR] upgrade smoke: {type(exc).__name__}: {exc}', file=sys.stderr)
+        message = sanitize_error(exc, raw)
+        message = sanitize_error(RuntimeError(message), dsn)
+        print(f'[ERROR] upgrade smoke: {type(exc).__name__}: {message}', file=sys.stderr)
         return 1
     if args.prepare:
         print('upgrade smoke: схема N-1 подготовлена для dump')

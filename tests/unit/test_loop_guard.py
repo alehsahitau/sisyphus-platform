@@ -131,11 +131,11 @@ def test_counters_are_isolated_by_run() -> None:
 
 
 def test_side_effect_tools_are_never_blocked() -> None:
-    """`propose_cv_patch`/`execute` защищены HITL и журналом, guard их не трогает."""
-    guard = LoopGuardMiddleware(threshold=2, side_effect_tools=('propose_cv_patch', 'execute'))
+    """`propose_memory`/`execute` защищены HITL и журналом, guard их не трогает."""
+    guard = LoopGuardMiddleware(threshold=2, side_effect_tools=('propose_memory', 'execute'))
 
     for _ in range(3):
-        assert guard.wrap_tool_call(_request(name='propose_cv_patch'), _handler).status == 'success'
+        assert guard.wrap_tool_call(_request(name='propose_memory'), _handler).status == 'success'
 
     assert loop_guard_counts() == {}
     assert consume_degraded_reason() is None
@@ -251,7 +251,7 @@ def test_subagent_scope_does_not_share_parent_counters() -> None:
     """Одинаковые вызовы в саб-агенте не расходуют счётчик повторов родителя."""
     guard = LoopGuardMiddleware(threshold=2)
 
-    child = _request(scope='subagent:cv_quality_reviewer', call_id='call-child')
+    child = _request(scope='subagent:quality_reviewer', call_id='call-child')
     parent = _request(call_id='call-parent')
 
     assert guard.wrap_tool_call(child, _handler).status == 'success'

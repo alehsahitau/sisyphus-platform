@@ -109,6 +109,24 @@ apply_tracked_sql_file() {
         -v migration_path="$sql_file" -v migration_checksum="$checksum"
 }
 
+list_sql_files() {
+    case "$1" in
+        "$INIT_GLOB")
+            find db/bootstrap -mindepth 1 -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort
+            ;;
+        "$MIGRATION_GLOB")
+            find db/migrations -mindepth 2 -maxdepth 2 -type f -name '*.sql' | LC_ALL=C sort
+            ;;
+        "$CRON_GLOB")
+            find db/maintenance -mindepth 1 -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort
+            ;;
+        *)
+            echo "[ERROR] Неизвестный шаблон SQL-файлов: $1" >&2
+            return 1
+            ;;
+    esac
+}
+
 apply_glob() {
     pattern="$1"
     tracked="${2:-no}"
@@ -125,8 +143,8 @@ apply_glob() {
     found=0
     applied=0
     skipped=0
-    for f in $pattern; do
-        [ -e "$f" ] || continue
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
         found=$((found + 1))
         if [ "$tracked" = "yes" ]; then
             checksum="$(file_checksum "$f")"
@@ -156,7 +174,9 @@ apply_glob() {
             run_psql_file "$f"
         fi
         applied=$((applied + 1))
-    done
+    done <<EOF
+$(list_sql_files "$pattern")
+EOF
     if [ "$found" -eq 0 ]; then
         echo "[ERROR] No SQL files match: $pattern" >&2
         exit 1
@@ -169,11 +189,13 @@ apply_glob() {
 verify_sql() {
     for pattern in "$INIT_GLOB" "$MIGRATION_GLOB" "$CRON_GLOB"; do
         found=0
-        for f in $pattern; do
-            if [ -e "$f" ]; then
+        while IFS= read -r f; do
+            if [ -n "$f" ]; then
                 found=1
             fi
-        done
+        done <<EOF
+$(list_sql_files "$pattern")
+EOF
         if [ "$found" -eq 0 ]; then
             echo "[ERROR] No SQL files match: $pattern" >&2
             exit 1
@@ -187,15 +209,17 @@ verify_sql() {
     done
     count=0
     for pattern in "$INIT_GLOB" "$MIGRATION_GLOB" "$CRON_GLOB"; do
-        for f in $pattern; do
-            [ -e "$f" ] || continue
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
             if [ ! -s "$f" ]; then
                 echo "[ERROR] Missing or empty SQL file: $f" >&2
                 exit 1
             fi
             echo "  [OK] $f"
             count=$((count + 1))
-        done
+        done <<EOF
+$(list_sql_files "$pattern")
+EOF
     done
     echo "Verified $count SQL files in db/."
 }
@@ -273,6 +297,7 @@ case "$ACTION" in
         run_psql_cmd "SELECT maintenance.purge_mcp_call_events(INTERVAL '90 days', 5000);"
         run_psql_cmd "SELECT maintenance.purge_memory_events(INTERVAL '180 days', 5000);"
         run_psql_cmd "SELECT maintenance.purge_deleted_conversations(INTERVAL '30 days', 5000);"
+        run_psql_cmd "SELECT maintenance.purge_revoked_api_tokens(INTERVAL '30 days', 5000);"
         run_psql_cmd "SELECT maintenance.purge_expired_notifications(INTERVAL '30 days', 5000);"
         ;;
     status)

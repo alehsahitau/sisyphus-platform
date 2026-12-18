@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
+from src.application.i18n import DEFAULT_LOCALE, known_keys, resolve
+
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from datetime import datetime
 
 __all__ = [
@@ -25,6 +28,7 @@ __all__ = [
     'ProposalDraft',
     'ProposalStatus',
     'ProposalStatusValue',
+    'approval_status_text',
 ]
 
 #: Решение человека по предложению.
@@ -186,8 +190,9 @@ class ApprovalResult:
         proposal: Актуальное предложение.
         decision: Записанное решение.
         applied: Подтверждено ли предложение (`False` при отклонении).
-        status_message: Текст для UI.
+        status_message: Ключ i18n квитанции решения; текст строит UI по `locale`.
         resume_decisions: Payload для `Command(resume=...)` (batched HITL).
+        status_params: Плейсхолдеры шаблона квитанции.
     """
 
     proposal: Proposal
@@ -195,3 +200,30 @@ class ApprovalResult:
     applied: bool
     status_message: str
     resume_decisions: tuple[dict[str, str], ...]
+    status_params: dict[str, str] = field(default_factory=dict)
+
+
+def approval_status_text(
+    status_message: str,
+    status_params: Mapping[str, str] | None = None,
+    *,
+    pending: bool = False,
+    locale: str = DEFAULT_LOCALE,
+) -> str:
+    """Локализовать квитанцию решения HITL для указанной локали.
+
+    Args:
+        status_message: Ключ каталога (свободный текст без ключа возвращается как есть).
+        status_params: Подстановки шаблона (`section`, `version`).
+        pending: Дописать ожидание решения по остальным карточкам batch'а.
+        locale: Язык интерфейса.
+
+    Returns:
+        Готовая строка для показа пользователю.
+    """
+    key = status_message.strip()
+    text = resolve(key, locale, **dict(status_params or {})) if key in known_keys() else status_message
+    if not pending:
+        return text
+    tail = resolve('chat.approval.receipt_pending', locale)
+    return f'{text} {tail}' if text else tail

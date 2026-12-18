@@ -229,6 +229,53 @@ class PostgresMemoryRepository:
             await cur.execute(sql, params)
             return [_to_record(row) for row in await cur.fetchall()]
 
+    async def list_context_records(
+        self,
+        *,
+        user_id: str,
+        scope_type: ScopeType | None,
+        scope_id: str | None,
+        now: datetime,
+        limit: int,
+    ) -> list[MemoryRecord]:
+        """Ограниченная выборка записей pinned-проекции (фильтры в SQL)."""
+        include_scoped = scope_type is not None and scope_type is not ScopeType.GLOBAL
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT {_COLUMNS} FROM app.memories
+                 WHERE user_id = %s
+                   AND deleted_at IS NULL
+                   AND status = 'active'
+                   AND confirmation_state = 'confirmed'
+                   AND (
+                         (kind = 'semantic' AND is_pinned
+                          AND (valid_from IS NULL OR valid_from <= %s)
+                          AND (valid_to IS NULL OR valid_to > %s))
+                         OR
+                         (kind = 'procedural' AND (valid_to IS NULL OR valid_to > %s))
+                       )
+                   AND (
+                         scope_type = 'global'
+                         OR (%s::boolean AND scope_type = %s
+                             AND COALESCE(scope_id, '') = COALESCE(%s, ''))
+                       )
+                 ORDER BY CASE WHEN kind = 'semantic' THEN 0 ELSE 1 END, created_at DESC
+                 LIMIT %s
+                """,
+                (
+                    user_id,
+                    now,
+                    now,
+                    now,
+                    include_scoped,
+                    scope_type.value if scope_type is not None else None,
+                    scope_id,
+                    max(1, limit),
+                ),
+            )
+            return [_to_record(row) for row in await cur.fetchall()]
+
     async def search(
         self,
         *,
@@ -452,6 +499,8 @@ class PostgresMemoryRepository:
                 """,
                 (now, user_id),
             )
+            # `rowcount` следующего UPSERT всегда 1: захватываем счётчик удалённых записей сразу.
+            deleted = cur.rowcount
             await cur.execute(
                 """
                 INSERT INTO app.memory_user_state
@@ -467,7 +516,6 @@ class PostgresMemoryRepository:
                 (user_id, now, now),
             )
             epoch_row = await cur.fetchone()
-            deleted = cur.rowcount
         _log.info(
             'память пользователя очищена',
             extra={
@@ -478,7 +526,7 @@ class PostgresMemoryRepository:
         )
 
     async def state(self, *, user_id: str) -> MemoryUserState:
-        """Вернуть ревизию/эпоху, создав строку при первом обращении."""
+        """Вернуть ревизию/эпоху; если строки ещё нет — значения по умолчанию без записи."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 'SELECT memory_revision, memory_epoch, epoch_updated_at, read_paused, write_paused '
@@ -574,6 +622,45 @@ class PostgresMemoryRepository:
                 """,
                 (uuid4(), user_id, memory_id, event_type, revision, memory_epoch, actor, Jsonb(metadata or {}), now),
             )
+
+    async def record_projection_event(
+        self,
+        *,
+        user_id: str,
+        revision: int,
+        memory_epoch: int,
+        metadata: dict[str, Any],
+        now: datetime,
+    ) -> bool:
+        """Записать `memory.projection.built` один раз на ревизию (атомарно в SQL)."""
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO app.memory_events
+                    (event_id, user_id, memory_id, event_type, revision, memory_epoch, actor, metadata, created_at)
+                SELECT %s, %s, NULL, 'memory.projection.built', %s, %s, 'system', %s, %s
+                 WHERE NOT EXISTS (
+                       SELECT 1 FROM app.memory_events
+                        WHERE user_id = %s
+                          AND event_type = 'memory.projection.built'
+                          AND revision = %s
+                          AND memory_epoch = %s
+                 )
+                RETURNING event_id
+                """,
+                (
+                    uuid4(),
+                    user_id,
+                    revision,
+                    memory_epoch,
+                    Jsonb(metadata),
+                    now,
+                    user_id,
+                    revision,
+                    memory_epoch,
+                ),
+            )
+            return await cur.fetchone() is not None
 
     async def _lock_record(self, cur: Any, *, user_id: str, memory_id: UUID) -> MemoryRecord:
         """Прочитать запись под `FOR UPDATE`."""

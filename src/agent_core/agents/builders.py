@@ -9,10 +9,10 @@
        `MemoryMiddleware`, `PatchToolCallsMiddleware`, `HumanInTheLoopMiddleware`).
        Эти компоненты включаются самим `create_deep_agent` через параметры
        `subagents=`, `backend=`, `skills=`, `memory=`, `permissions=`, `interrupt_on=`.
-    2. Замена встроенных middleware по совпадению `.name` (`deepagents>=0.7`):
+    2. Замена встроенных middleware по совпадению `.name`:
        - `SummarizationMiddleware` создаётся только при `capabilities.summarization=True`
-         (или явном вызове) и заменяет встроенный суммаризатор на месте по
-         `.name == 'SummarizationMiddleware'`;
+         (или явном вызове), пишет историю в общий backend агента и заменяет
+         встроенный суммаризатор на месте по `.name == 'SummarizationMiddleware'`;
        - `SubAgentMiddleware` и `HumanInTheLoopMiddleware` добавляются в `middleware=`
          только тогда, когда в `MiddlewareDependencies` передан кастомный экземпляр
          для замены по `.name`;
@@ -29,8 +29,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from deepagents.middleware.summarization import compute_summarization_defaults
+
 from src.agent_core.agents.middlewares import (
     create_agent_tool_policy_middleware,
+    create_context_editing_middleware,
     create_human_in_the_loop_middleware,
     create_model_call_limit_middleware,
     create_model_fallback_middleware,
@@ -45,6 +48,8 @@ from src.agent_core.agents.middlewares.attempts import ToolAttemptMiddleware
 from src.agent_core.agents.middlewares.budget_finalize import BudgetFinalizeMiddleware
 from src.agent_core.agents.middlewares.loop_guard import LoopGuardMiddleware
 from src.agent_core.agents.middlewares.steering import ModelSteeringMiddleware, SteeringQueuePort
+from src.agent_core.agents.middlewares.summarization import model_max_input_tokens
+from src.agent_core.agents.middlewares.tool_screening import ScreeningBinding, ToolScreeningMiddleware
 from src.agent_core.harness.think import ThinkMiddleware, ThinkSettings
 from src.infrastructure.logging import get_logger
 
@@ -52,11 +57,14 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from typing import Literal
 
+    from deepagents.backends.protocol import BackendProtocol
     from deepagents.middleware import SubAgentMiddleware
+    from deepagents.middleware.summarization import TruncateArgsSettings
     from langchain.agents.middleware import HumanInTheLoopMiddleware
     from langchain.agents.middleware.types import AgentMiddleware
     from langchain_core.language_models import BaseChatModel
 
+    from src.agent_core.agents.middlewares.summarization import SummarizationWindowSpec
     from src.agent_core.agents.middlewares.tool_error import (
         AsyncToolErrorHandler,
         ToolErrorHandler,
@@ -89,6 +97,9 @@ class MiddlewareDependencies:
         custom_subagent_middleware: Явный экземпляр `SubAgentMiddleware` для
             замены встроенного по `.name == 'SubAgentMiddleware'`.
         steering_queue: Очередь сообщений пользователя; при `None` доставка выключена.
+        screening: Порт и набор наблюдаемых инструментов; при `None` слой выключен.
+        backend: Backend агента; передаётся суммаризатору, чтобы история
+            выгружалась в тот же backend, что и файлы графа.
     """
 
     summarization_model: BaseChatModel | None = None
@@ -101,6 +112,8 @@ class MiddlewareDependencies:
     custom_hitl_middleware: HumanInTheLoopMiddleware[Any, Any] | None = None
     custom_subagent_middleware: SubAgentMiddleware | None = None
     steering_queue: SteeringQueuePort | None = None
+    screening: ScreeningBinding | None = None
+    backend: BackendProtocol | None = None
 
 
 def _think_middleware(enabled: bool, settings: ThinkSettings | None) -> ThinkMiddleware:
@@ -117,6 +130,15 @@ def _think_middleware(enabled: bool, settings: ThinkSettings | None) -> ThinkMid
         max_thought_chars=settings.max_thought_chars,
         ack_message=settings.ack_message,
     )
+
+
+def _resolved_side_effect_tools(capabilities: AgentCapabilities) -> tuple[str, ...]:
+    """Собрать полный набор side-effect инструментов для loop guard.
+
+    `interrupt_on` — только HITL-часть; declarative `side_effect_tools` из
+    composition root (включая HITL-exempt операции) тоже не должны блокироваться.
+    """
+    return tuple(sorted({*capabilities.side_effect_tools, *capabilities.interrupt_on}))
 
 
 def _append_resilience_middlewares(  # noqa: PLR0913 - явный DI middleware-стека
@@ -172,7 +194,8 @@ def _append_resilience_middlewares(  # noqa: PLR0913 - явный DI middleware-
         )
 
     # Матрёшка вызовов модели: внешний ModelFallbackMiddleware -> внутренний ModelRetryMiddleware.
-    # Сначала исчерпываются ретраи основной модели, после чего ошибка уходит в fallback.
+    # Ретраи всегда завершаются ошибкой: fallback перехватывает её снаружи,
+    # без fallback сбой доходит до executor и становится `failed`.
     if deps.fallback_models:
         stack.append(
             create_model_fallback_middleware(
@@ -184,11 +207,10 @@ def _append_resilience_middlewares(  # noqa: PLR0913 - явный DI middleware-
         )
 
     if model_retries > 0:
-        model_retry_failure: Literal['error', 'continue'] = 'error' if deps.fallback_models else 'continue'
         stack.append(
             create_model_retry_middleware(
                 max_retries=model_retries,
-                on_failure=model_retry_failure,
+                on_failure='error',
             )
         )
 
@@ -216,6 +238,90 @@ def _append_resilience_middlewares(  # noqa: PLR0913 - явный DI middleware-
         stack.append(ToolAttemptMiddleware())
 
 
+def _append_screening_middleware(
+    stack: list[AgentMiddleware[Any, Any, Any]],
+    deps: MiddlewareDependencies,
+) -> None:
+    """Добавить screening-проверку до HITL; подтверждение остаётся за HITL."""
+    if deps.screening is not None:
+        stack.append(ToolScreeningMiddleware(binding=deps.screening))
+
+
+def _summarization_window(
+    capabilities: AgentCapabilities,
+    model: BaseChatModel,
+) -> tuple[SummarizationWindowSpec, SummarizationWindowSpec, TruncateArgsSettings | None]:
+    """Выбрать окно суммаризации по профилю модели.
+
+    С профилем (`max_input_tokens`) порог и удержание считаются долями окна;
+    без профиля остаются сообщения из `capabilities`. Укорачивание аргументов
+    берёт прочие настройки `compute_summarization_defaults`, но его порог и
+    удержание выравниваются с долями суммаризации: иначе оно срабатывало бы
+    позже сжатия истории и не успевало освободить контекст.
+    """
+    if model_max_input_tokens(model) is not None:
+        trigger_fraction = capabilities.summarization_trigger_fraction
+        keep_fraction = capabilities.summarization_keep_fraction
+        truncate = None
+        if capabilities.summarization_truncate_args:
+            base = compute_summarization_defaults(model)['truncate_args_settings']
+            truncate = base.copy()
+            truncate['trigger'] = ('fraction', trigger_fraction)
+            truncate['keep'] = ('fraction', keep_fraction)
+        return (
+            ('fraction', trigger_fraction),
+            ('fraction', keep_fraction),
+            truncate,
+        )
+    return (
+        ('messages', capabilities.summarization_trigger),
+        ('messages', capabilities.summarization_keep),
+        None,
+    )
+
+
+def _append_context_budget_middlewares(
+    stack: list[AgentMiddleware[Any, Any, Any]],
+    capabilities: AgentCapabilities,
+    deps: MiddlewareDependencies,
+    *,
+    backend: BackendProtocol | None,
+    model: BaseChatModel | None,
+) -> None:
+    """Добавить суммаризатор и очистку результатов инструментов в порядке матрёшки."""
+    if capabilities.summarization:
+        if deps.summarization_model is None:
+            raise ValueError('summarization=True требует явно переданную модель суммаризатора (summarization_model)')
+        summarization_backend = backend or deps.backend
+        if summarization_backend is None:
+            raise ValueError(
+                'summarization=True требует явно переданный backend агента (backend или deps.backend): '
+                'второй StateBackend для суммаризатора запрещён'
+            )
+        trigger, keep, truncate_args_settings = _summarization_window(capabilities, deps.summarization_model)
+        stack.append(
+            create_summarization_middleware(
+                deps.summarization_model,
+                backend=summarization_backend,
+                trigger=trigger,
+                keep=keep,
+                truncate_args_settings=truncate_args_settings,
+            )
+        )
+
+    context_model = model or deps.summarization_model
+    max_input_tokens = model_max_input_tokens(context_model)
+    if capabilities.context_editing and max_input_tokens is not None:
+        stack.append(
+            create_context_editing_middleware(
+                max_input_tokens=max_input_tokens,
+                trigger_fraction=capabilities.context_editing_trigger_fraction,
+                keep=capabilities.context_editing_keep,
+                exclude_tools=tuple(capabilities.interrupt_on),
+            )
+        )
+
+
 def build_middlewares(
     capabilities: AgentCapabilities,
     *,
@@ -224,6 +330,8 @@ def build_middlewares(
     fallback_models: Sequence[BaseChatModel] = (),
     include_hitl_for_inspection: bool = False,
     think_settings: ThinkSettings | None = None,
+    backend: BackendProtocol | None = None,
+    model: BaseChatModel | None = None,
 ) -> list[AgentMiddleware[Any, Any, Any]]:
     """Собрать список экземпляров `AgentMiddleware` по `AgentCapabilities` и `MiddlewareDependencies`.
 
@@ -231,18 +339,21 @@ def build_middlewares(
         1. `TodoListMiddleware` (если `todo_list=True`);
         2. `SummarizationMiddleware` (только при `summarization=True` — заменяет
            встроенный суммаризатор `create_deep_agent` по `.name`);
-        3. `ThinkMiddleware` (только если `capabilities.think` задан явно —
+        3. `ContextEditingMiddleware` (при `context_editing=True` и профиле
+           модели с `max_input_tokens`, после суммаризатора);
+        4. `ThinkMiddleware` (только если `capabilities.think` задан явно —
            заменяет профильный `ThinkMiddleware` по `.name`);
-        4. `SubAgentMiddleware` (только если в `deps.custom_subagent_middleware`
+        5. `SubAgentMiddleware` (только если в `deps.custom_subagent_middleware`
            передан кастомный экземпляр для замены по `.name`);
-        5. `ModelCallLimitMiddleware` и `ToolCallLimitMiddleware`, между ними —
+        6. `ModelCallLimitMiddleware` и `ToolCallLimitMiddleware`, между ними —
            `BudgetFinalizeMiddleware` (предупреждение и synthesis без tools);
-        6. `ModelFallbackMiddleware` (внешний) + `ModelRetryMiddleware` (внутренний);
-        7. `ToolErrorMiddleware` (внешний) + `ToolRetryMiddleware` (внутренний);
-        8. `HumanInTheLoopMiddleware` (если передан `deps.custom_hitl_middleware`
-           для замены по `.name`, либо при `include_hitl_for_inspection=True`);
-        9. `AgentToolPolicyMiddleware` (по-агентная фильтрация инструментов ФС и `execute`);
-        10. `capabilities.extra_middleware`.
+        7. `ModelFallbackMiddleware` (внешний) + `ModelRetryMiddleware` (внутренний);
+        8. `ToolErrorMiddleware` (внешний) + `ToolRetryMiddleware` (внутренний);
+        9. `ToolScreeningMiddleware` (только при `deps.screening`, до HITL);
+        10. `HumanInTheLoopMiddleware` (если передан `deps.custom_hitl_middleware`
+            для замены по `.name`, либо при `include_hitl_for_inspection=True`);
+        11. `AgentToolPolicyMiddleware` (по-агентная фильтрация инструментов ФС и `execute`);
+        12. `capabilities.extra_middleware`.
 
     Args:
         capabilities: Декларативные способности агента (`AgentCapabilities`).
@@ -256,12 +367,16 @@ def build_middlewares(
             обычно `interrupt_on=` передаётся отдельным параметром).
         think_settings: Бюджеты `think` из harness-секции провайдера; при `None`
             используются дефолты `ThinkMiddleware`.
+        backend: Backend агента для выгрузки истории суммаризатором.
+        model: Основная модель агента для выбора доли окна контекста; при `None`
+            берётся `deps.summarization_model`.
 
     Returns:
         Список новых экземпляров `AgentMiddleware`.
 
     Raises:
-        ValueError: Если `capabilities.summarization=True`, но модель суммаризации не передана.
+        ValueError: Если `capabilities.summarization=True`, но модель суммаризации
+            или backend агента не переданы.
     """
     base_deps = deps or MiddlewareDependencies()
     effective_deps = replace(
@@ -280,16 +395,13 @@ def build_middlewares(
     if capabilities.todo_list:
         stack.append(create_todo_list_middleware())
 
-    if capabilities.summarization:
-        if effective_deps.summarization_model is None:
-            raise ValueError('summarization=True требует явно переданную модель суммаризатора (summarization_model)')
-        stack.append(
-            create_summarization_middleware(
-                model=effective_deps.summarization_model,
-                trigger=('messages', capabilities.summarization_trigger),
-                keep=('messages', capabilities.summarization_keep),
-            )
-        )
+    _append_context_budget_middlewares(
+        stack,
+        capabilities,
+        effective_deps,
+        backend=backend,
+        model=model,
+    )
 
     if capabilities.think is not None:
         stack.append(_think_middleware(bool(capabilities.think), think_settings))
@@ -311,8 +423,10 @@ def build_middlewares(
         budget_finalize=capabilities.budget_finalize,
         loop_guard=capabilities.loop_guard,
         loop_guard_threshold=capabilities.loop_guard_threshold,
-        side_effect_tools=tuple(capabilities.interrupt_on),
+        side_effect_tools=_resolved_side_effect_tools(capabilities),
     )
+
+    _append_screening_middleware(stack, effective_deps)
 
     if effective_deps.custom_hitl_middleware is not None:
         stack.append(effective_deps.custom_hitl_middleware)
@@ -349,9 +463,17 @@ def build_main_middlewares(
     *,
     deps: MiddlewareDependencies | None = None,
     think_settings: ThinkSettings | None = None,
+    backend: BackendProtocol | None = None,
+    model: BaseChatModel | None = None,
 ) -> list[AgentMiddleware[Any, Any, Any]]:
     """Собрать стек middleware для корневого агента-координатора."""
-    return build_middlewares(capabilities, deps=deps, think_settings=think_settings)
+    return build_middlewares(
+        capabilities,
+        deps=deps,
+        think_settings=think_settings,
+        backend=backend,
+        model=model,
+    )
 
 
 def build_subagent_middlewares(  # noqa: PLR0913 - явный DI middleware-стека
@@ -361,6 +483,7 @@ def build_subagent_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
     model_retries: int = 2,
     tool_retries: int = 1,
     retryable_tools: Sequence[str] = (),
+    side_effect_tools: Sequence[str] = (),
     think: bool = False,
     filesystem_mode: FilesystemToolsMode = 'read_only',
     deps: MiddlewareDependencies | None = None,
@@ -390,6 +513,7 @@ def build_subagent_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
         model_retries=model_retries,
         tool_retries=tool_retries,
         retryable_tools=retryable_tools,
+        side_effect_tools=side_effect_tools,
         handle_tool_errors=True,
         deps=effective_deps,
         budget_warn_fraction=budget_warn_fraction,
@@ -414,6 +538,7 @@ def build_reviewer_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
     model_retries: int = 2,
     tool_retries: int = 1,
     retryable_tools: Sequence[str] = (),
+    side_effect_tools: Sequence[str] = (),
     think: bool = True,
     deps: MiddlewareDependencies | None = None,
     extra_middleware: Sequence[AgentMiddleware[Any, Any, Any]] = (),
@@ -437,6 +562,7 @@ def build_reviewer_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
         model_retries=model_retries,
         tool_retries=tool_retries,
         retryable_tools=retryable_tools,
+        side_effect_tools=side_effect_tools,
         think=think,
         filesystem_mode='read_only',
         deps=deps,
@@ -473,6 +599,7 @@ def build_middlewares_for_subagent_spec(
             model_retries=caps.model_retries,
             tool_retries=caps.tool_retries,
             retryable_tools=caps.retryable_tools,
+            side_effect_tools=_resolved_side_effect_tools(caps),
             think=True if caps.think is None else caps.think,
             deps=deps,
             extra_middleware=caps.extra_middleware,
@@ -488,6 +615,7 @@ def build_middlewares_for_subagent_spec(
         model_retries=caps.model_retries,
         tool_retries=caps.tool_retries,
         retryable_tools=caps.retryable_tools,
+        side_effect_tools=_resolved_side_effect_tools(caps),
         think=bool(caps.think) if caps.think is not None else False,
         filesystem_mode=caps.filesystem_mode,
         deps=deps,

@@ -29,14 +29,9 @@ class MemoryTaskQueue:
         self._service = service
 
     async def list_claimable(self, *, now: datetime, limit: int) -> list[TaskRecord]:
-        """Вернуть jobs, доступные к claim; `write_paused` отфильтрован заранее."""
-        tasks: list[TaskRecord] = []
-        for job in await self._service.jobs.list_pending(now=now, limit=limit):
-            state = await self._service.memory.user_state(job.user_id)
-            if state.write_paused:
-                continue
-            tasks.append(_to_task(job))
-        return tasks
+        """Вернуть jobs, доступные к claim; `write_paused` отфильтрован в хранилище."""
+        jobs = await self._service.jobs.list_claimable(now=now, limit=limit)
+        return [_to_task(job) for job in jobs]
 
     async def claim(self, task: TaskRecord, *, now: datetime, lease_seconds: float) -> TaskLease | None:
         """Захватить job compare-and-set; вернуть lease с CAS-токенами."""

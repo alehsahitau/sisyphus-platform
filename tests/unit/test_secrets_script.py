@@ -71,6 +71,27 @@ def test_encrypt_does_not_leave_plaintext_backup(tmp_path: Path) -> None:
     assert 'oc_sk_live' not in path.read_text(encoding='utf-8')
 
 
+def test_encrypt_removes_plaintext_backup_on_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Сбой записи после создания копии не оставляет открытые секреты в `.bak`."""
+    path = _write(tmp_path)
+    before = path.read_text(encoding='utf-8')
+
+    def _fail_write(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise OSError('disk full')
+
+    monkeypatch.setattr(script, '_write_lines', _fail_write)
+
+    code = script.main(['encrypt', str(path)])
+
+    assert code == script._IO_ERROR
+    assert path.read_text(encoding='utf-8') == before
+    assert list(tmp_path.glob('.env.local.bak-*')) == []
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='права POSIX не проверяются на Windows')
 def test_decrypt_output_is_private(tmp_path: Path) -> None:
     """Файл `-o` с открытыми секретами создаётся только для владельца (0600)."""

@@ -16,6 +16,7 @@ __all__ = ['RETENTION_LABELS', 'RETENTION_NOTES', 'RetentionNote', 'retention_su
 #: Метка срока из каталога → человекочитаемая подпись.
 RETENTION_LABELS: dict[str, str] = {
     'account': 'до удаления аккаунта',
+    'account + 30 days after revoke': 'до удаления аккаунта + 30 дней после отзыва',
     'conversation': 'до удаления разговора',
     'run': 'до терминала запуска',
     '1 day after run': 'сутки после терминала запуска',

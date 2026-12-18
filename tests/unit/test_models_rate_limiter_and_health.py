@@ -12,6 +12,7 @@ from src.agent_core.models import (
     LLMConfig,
     LocalProviderProfile,
     MistralProfile,
+    ProviderConfigError,
     ProviderHealth,
     ProviderKind,
     check_default_provider_on_startup,
@@ -96,6 +97,19 @@ async def test_check_default_provider_on_startup_logs_warnings_and_returns_healt
         res_ok = await check_default_provider_on_startup(config=cfg)
         assert res_ok.available is True
         assert res_ok.model_available is True
+
+
+def test_local_provider_model_default_is_empty() -> None:
+    """Локальный профиль не скрывает модель Ollama в дефолте класса."""
+    assert LocalProviderProfile().model == ''
+
+
+def test_get_chat_model_rejects_empty_model_with_provider_config_error() -> None:
+    """Пустая модель даёт честную ошибку сборки модели, а не запрос в Ollama с пустым тегом."""
+    config = LLMConfig(default_provider='ollama', ollama=LocalProviderProfile(model=''))
+
+    with pytest.raises(ProviderConfigError, match='модел'):
+        get_chat_model('ollama', config=config, cache=False)
 
 
 def test_local_provider_reasoning_env_strings_are_normalized() -> None:

@@ -16,12 +16,16 @@ _SRC = _ROOT / 'src'
 #: Константы, у которых должен быть ровно один модуль-владелец.
 _SINGLE_SOURCE = (
     'FIRST_ERROR_STATUS',
+    'MAX_DECISION_COMMENT_CHARS',
+    'MAX_IDEMPOTENCY_KEY_CHARS',
     'MAX_NEXT_LENGTH',
     'MAX_PATCH_CHARS',
+    'MAX_QUEUED_MESSAGE_CHARS',
     'MAX_RATIONALE_CHARS',
     'MAX_REDIRECTS',
     'MAX_TEXT_CHARS',
     'MAX_RESULT_TITLE_CHARS',
+    'MAX_TURN_PROMPT_CHARS',
     'MAX_URL_CHARS',
     'PROVIDER_ID_PATTERN',
     'THINK_MAX_CALLS_PER_TURN',
@@ -59,3 +63,14 @@ def test_error_detail_goes_through_one_helper() -> None:
             offenders.append(str(path.relative_to(_ROOT)))
 
     assert offenders == [], offenders
+
+
+def test_write_limits_reuse_application_bounds() -> None:
+    """HTTP-пределы write-слоя — те же объекты, что у прикладных сценариев."""
+    from src.application.runs import queue, turn  # noqa: PLC0415 - проверяется именно связь модулей
+    from src.ui_reflex.api import limits as api_limits  # noqa: PLC0415 - проверяется именно связь модулей
+    from src.ui_reflex.api.writes import limits as write_limits  # noqa: PLC0415 - проверяется именно связь модулей
+
+    assert write_limits.MAX_QUEUE_MESSAGE_CHARS is queue.MAX_QUEUED_MESSAGE_CHARS
+    assert write_limits.MAX_TURN_PROMPT_CHARS is turn.MAX_TURN_PROMPT_CHARS
+    assert write_limits.MAX_IDEMPOTENCY_KEY_CHARS is api_limits.MAX_IDEMPOTENCY_KEY_CHARS

@@ -27,7 +27,13 @@ from src.agent_core.mcp.client import MCPTimeoutError, MCPToolSpec
 from src.agent_core.mcp.policy import tool_alias
 from src.agent_core.mcp.run_context import current_run_id
 from src.agent_core.mcp.settings import MCPConfig, MCPServerConfig
-from src.agent_core.mcp.tools import mcp_error_envelope, mcp_result_envelope, sanitized_tool_schema, tool_description
+from src.agent_core.mcp.tools import (
+    mcp_error_envelope,
+    mcp_result_envelope,
+    mcp_tool_metadata,
+    sanitized_tool_schema,
+    tool_description,
+)
 from src.domain.mcp import canonical_schema_hash
 from src.infrastructure.logging import get_logger
 from src.infrastructure.mcp.client import MCPClientManager
@@ -275,6 +281,7 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
         name=tool_alias(server_name, tool_name),
         description=tool_description(server_name, spec),
         args_schema=sanitized_tool_schema(spec.input_schema),
+        metadata=mcp_tool_metadata(server_name),
     )
 
 

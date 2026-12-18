@@ -3,7 +3,7 @@ name = "sisyphus-devtools"
 version = "0.1.0"
 description = "Read-only diagnostic toolkit for coding agents working on Sisyphus"
 requires-python = ">=3.12"
-# Проприетарная лицензия проекта Holding; пакет не публикуется.
+# Проприетарная лицензия Sisyphus Platform; пакет не публикуется.
 license = "LicenseRef-Proprietary"
 license-files = ["LICENSE"]
 classifiers = [

@@ -230,8 +230,8 @@ async def test_follower_logs_session_revocation_reason() -> None:
         async def expire_session(self) -> None:
             return None
 
-        async def notice(self, text: str) -> None:
-            del text
+        async def notice(self, text: str, kind: str = 'info') -> None:
+            del text, kind
 
         async def clear_run_id(self, run_id: str, *, reason: str) -> None:
             del run_id, reason
@@ -241,6 +241,9 @@ async def test_follower_logs_session_revocation_reason() -> None:
 
         async def sleep(self, seconds: float) -> None:
             del seconds
+
+        async def connection(self, status: str, *, reason: str = '') -> None:
+            del status, reason
 
     follower = RunFollower(
         port=_Port(),  # type: ignore[arg-type]

@@ -53,6 +53,15 @@ deletion = 'explicit'
 source = 'system_of_record'
 
 [[tables]]
+name = 'app.api_tokens'
+owner = 'identity'
+tier = 'T1'
+pii = 'personal'
+retention = 'account + 30 days after revoke'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
 name = 'app.deleted_users'
 owner = 'identity'
 tier = 'T1'
@@ -311,6 +320,17 @@ pii = 'personal'
 retention = 'account'
 deletion = 'cascade'
 source = 'derived'
+
+# --- фоновые исследования ----------------------------------------------
+
+[[tables]]
+name = 'app.research_tasks'
+owner = 'research'
+tier = 'T1'
+pii = 'sensitive'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
 
 # --- уведомления --------------------------------------------------------
 

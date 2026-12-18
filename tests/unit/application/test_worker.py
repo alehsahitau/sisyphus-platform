@@ -6,11 +6,13 @@ import asyncio
 import logging
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from tests.support.storage import (
+    InMemoryProposalRepository,
     InMemoryRunEventStore,
     InMemoryRunFinalizer,
     InMemoryRunMessageQueue,
@@ -18,7 +20,13 @@ from tests.support.storage import (
 )
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
-from src.application.errors import FinalReplyWriteError, NotFoundError, RunFinalizeUnavailableError
+from src.application.approvals.dto import Decision, Proposal
+from src.application.errors import (
+    FinalReplyWriteError,
+    NotFoundError,
+    ProviderUnavailableError,
+    RunFinalizeUnavailableError,
+)
 from src.application.events import EventFactory, EventKind, RunStatus, RuntimeEvent
 from src.application.runs import worker_execution
 from src.application.runs.coordinator import RunCoordinator
@@ -200,7 +208,7 @@ def _coordinator(
     return coordinator, runs, events, clock
 
 
-async def _accepted(coordinator: RunCoordinator, *, prompt: str = 'Разбери резюме') -> Any:
+async def _accepted(coordinator: RunCoordinator, *, prompt: str = 'Разбери задачу') -> Any:
     """Создать запуск и сохранить вход (как это делает `AcceptTurnUseCase`)."""
     record = await coordinator.accept(
         conversation_id='conv-1',
@@ -400,7 +408,7 @@ async def test_history_failure_downgrades_completed_run() -> None:
 async def test_worker_executes_accepted_run_and_drops_input() -> None:
     """Worker захватывает accepted-run, пишет события и удаляет вход после завершения."""
     coordinator, _runs, events, _clock = _coordinator(persist_deltas=True)
-    record = await _accepted(coordinator, prompt='Разбери резюме')
+    record = await _accepted(coordinator, prompt='Разбери задачу')
     executor = _Executor(_completed_events())
     worker = RunWorker(
         runs=coordinator,
@@ -414,7 +422,7 @@ async def test_worker_executes_accepted_run_and_drops_input() -> None:
 
     assert processed == 1
     assert executor.requests
-    assert executor.requests[0].prompt == 'Разбери резюме'
+    assert executor.requests[0].prompt == 'Разбери задачу'
     assert executor.requests[0].run_id == record.run_id
     stored = await coordinator.get(record.run_id)
     assert stored is not None
@@ -506,6 +514,42 @@ async def test_missing_input_fails_with_typed_error() -> None:
     assert terminal.payload['error']['code'] == 'input_missing'
 
 
+async def test_worker_preserves_typed_error_details_in_terminal_event() -> None:
+    """Машинные `details` ошибки сохраняются в `run.terminal.error`."""
+    # Arrange
+    coordinator, _runs, events, _clock = _coordinator()
+    record = await _accepted(coordinator)
+    claimed = await coordinator.claim(record.run_id, worker_id='worker-a')
+    assert claimed is not None
+
+    class _FailingExecutor(_Executor):
+        async def stream(self, request: Any) -> AsyncIterator[RuntimeEvent]:
+            """Отдать типизированный отказ провайдера с машинной причиной."""
+            self.requests.append(request)
+            raise ProviderUnavailableError('Провайдер недоступен', details={'reason': 'config_error'})
+            yield  # pragma: no cover - генератор обязан упасть до первого события
+
+    worker = RunWorker(
+        runs=coordinator,
+        executor=_FailingExecutor([]),
+        resumer=_Resumer([]),
+        worker_id='worker-a',
+    )
+
+    # Act
+    await worker.process(claimed)
+
+    # Assert
+    stored = await coordinator.get(record.run_id)
+    assert stored is not None
+    assert stored.status is RunStatus.FAILED
+    assert stored.error_code == 'provider_unavailable'
+    terminal = (await events.list_after(run_id=record.run_id))[-1]
+    assert terminal.kind is EventKind.RUN_TERMINAL
+    assert terminal.payload['error']['code'] == 'provider_unavailable'
+    assert terminal.payload['error']['details'] == {'reason': 'config_error'}
+
+
 async def test_awaiting_decision_keeps_input_and_requeue_resumes_with_decisions() -> None:
     """Пауза HITL сохраняет запуск, а requeue возобновляет его через resumer, не executor."""
     coordinator, _runs, _events, _clock = _coordinator()
@@ -533,7 +577,7 @@ async def test_awaiting_decision_keeps_input_and_requeue_resumes_with_decisions(
     assert paused is not None
     assert paused.status is RunStatus.AWAITING_DECISION
     assert paused.leased_by is None
-    assert await coordinator.input_for(record.run_id) == 'Разбери резюме'
+    assert await coordinator.input_for(record.run_id) == 'Разбери задачу'
     assert await worker.tick() == 0  # awaiting_decision не забирается
 
     requeued = await coordinator.requeue(record.run_id, decisions=[{'type': 'approve'}])
@@ -552,6 +596,144 @@ async def test_awaiting_decision_keeps_input_and_requeue_resumes_with_decisions(
     assert finished.status is RunStatus.COMPLETED
     assert finished.resume_payload is None
     assert await coordinator.input_for(record.run_id) is None
+
+
+async def test_resume_emits_approval_resolved_with_decisions() -> None:
+    """Полный batch решений на resume пишет журнальную квитанцию `approval.resolved`."""
+    # Arrange: запуск с двумя предложениями одного interrupt'а.
+    coordinator, _runs, _events, clock = _coordinator()
+    proposals = InMemoryProposalRepository()
+    record = await _accepted(coordinator)
+    for index, proposal_id in enumerate(('prop-1', 'prop-2')):
+        await proposals.create(
+            Proposal(
+                proposal_id=proposal_id,
+                run_id=record.run_id,
+                conversation_id=record.conversation_id,
+                user_id=_USER,
+                profile_id=_USER,
+                section='summary',
+                before_text='до',
+                after_text='после',
+                rationale='r',
+                base_version=1,
+                proposal_hash=f'hash-{index}',
+                batch_id='batch-1',
+                action_index=index,
+                created_at=clock(),
+                updated_at=clock(),
+            )
+        )
+    executor = _Executor(
+        [
+            RuntimeEvent(EventKind.APPROVAL_REQUESTED, {'proposal_ids': ['prop-1', 'prop-2']}),
+            RuntimeEvent(
+                EventKind.RUN_TERMINAL,
+                {'status': RunStatus.AWAITING_DECISION.value, 'proposal_ids': ['prop-1', 'prop-2']},
+            ),
+        ]
+    )
+    resumer = _Resumer([RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})])
+    worker = RunWorker(
+        runs=coordinator,
+        executor=executor,
+        resumer=resumer,
+        worker_id='worker-a',
+        proposals=proposals,
+    )
+    await worker.tick()
+    await proposals.decide(
+        decision=Decision(
+            decision_id='dec-prop-1',
+            proposal_id='prop-1',
+            actor_id=_USER,
+            decision='approve',
+            created_at=clock(),
+        ),
+        now=clock(),
+    )
+    await proposals.decide(
+        decision=Decision(
+            decision_id='dec-prop-2',
+            proposal_id='prop-2',
+            actor_id=_USER,
+            decision='reject',
+            created_at=clock(),
+        ),
+        now=clock(),
+    )
+    await coordinator.requeue(record.run_id, decisions=[{'type': 'approve'}, {'type': 'reject'}])
+
+    # Act: worker захватывает resume и продолжает граф.
+    await worker.tick()
+
+    # Assert: квитанция одна, без комментария и текстов данных, с решением по каждому id.
+    journal = await coordinator.events_after(record.run_id)
+    receipts = [event for event in journal if event.kind is EventKind.APPROVAL_RESOLVED]
+    assert len(receipts) == 1
+    assert receipts[0].payload == {
+        'proposal_ids': ['prop-1', 'prop-2'],
+        'decisions': {'prop-1': 'approve', 'prop-2': 'reject'},
+        'agent_id': _AGENT,
+    }
+    finished = await coordinator.get(record.run_id)
+    assert finished is not None
+    assert finished.status is RunStatus.COMPLETED
+
+
+async def test_partial_batch_resume_does_not_emit_approval_resolved() -> None:
+    """Частично решённый batch не получает квитанцию даже при повторном claim."""
+    # Arrange: второй proposal batch'а ещё pending, хотя resume уже поставлен.
+    coordinator, _runs, _events, clock = _coordinator()
+    proposals = InMemoryProposalRepository()
+    record = await _accepted(coordinator)
+    for index, proposal_id in enumerate(('prop-1', 'prop-2')):
+        await proposals.create(
+            Proposal(
+                proposal_id=proposal_id,
+                run_id=record.run_id,
+                conversation_id=record.conversation_id,
+                user_id=_USER,
+                profile_id=_USER,
+                section='summary',
+                before_text='до',
+                after_text='после',
+                rationale='r',
+                base_version=1,
+                proposal_hash=f'hash-{index}',
+                batch_id='batch-1',
+                action_index=index,
+                created_at=clock(),
+                updated_at=clock(),
+            )
+        )
+    await proposals.decide(
+        decision=Decision(
+            decision_id='dec-prop-1',
+            proposal_id='prop-1',
+            actor_id=_USER,
+            decision='approve',
+            created_at=clock(),
+        ),
+        now=clock(),
+    )
+    claimed = await coordinator.claim(record.run_id, worker_id='worker-a')
+    assert claimed is not None
+    claimed = replace(claimed, resume_payload={'decisions': [{'type': 'approve'}, {'type': 'reject'}]})
+    worker = RunWorker(
+        runs=coordinator,
+        executor=_Executor([]),
+        resumer=_Resumer([RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})]),
+        worker_id='worker-a',
+        proposals=proposals,
+    )
+
+    # Act
+    await worker.process(claimed)
+
+    # Assert
+    journal = await coordinator.events_after(record.run_id)
+    assert all(event.kind is not EventKind.APPROVAL_RESOLVED for event in journal)
 
 
 async def test_finalize_clears_pending_steer_flag() -> None:
@@ -1577,7 +1759,7 @@ async def test_worker_loads_mcp_secrets_and_clears_them_on_terminal() -> None:
     record = await _accepted(coordinator)
     await coordinator.save_input(
         run_id=record.run_id,
-        prompt='Разбери резюме',
+        prompt='Разбери задачу',
         secrets={'srv-1': 'token-1'},
     )
     credentials = _RecordingCredentials()
@@ -1604,7 +1786,7 @@ async def test_llm_key_is_not_stored_as_mcp_secret() -> None:
     record = await _accepted(coordinator)
     await coordinator.save_input(
         run_id=record.run_id,
-        prompt='Разбери резюме',
+        prompt='Разбери задачу',
         secrets={'srv-1': 'token-1', 'llm:openai': 'sk-secret'},
     )
     credentials = _RecordingCredentials()
@@ -1639,7 +1821,7 @@ async def test_worker_clears_secrets_even_when_loading_fails() -> None:
 
     coordinator, _runs, _events, _clock = _coordinator()
     record = await _accepted(coordinator)
-    await coordinator.save_input(run_id=record.run_id, prompt='Разбери резюме', secrets={'srv-1': 'token-1'})
+    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу', secrets={'srv-1': 'token-1'})
     worker = RunWorker(
         runs=coordinator,
         executor=_Executor(_completed_events()),
@@ -1751,7 +1933,7 @@ async def test_fresh_input_survives_ttl_sweep() -> None:
     removed = await runs.delete_stale_inputs(cutoff=clock.now - timedelta(hours=1), limit=100)
 
     assert removed == 0
-    assert await coordinator.input_for(record.run_id) == 'Разбери резюме'
+    assert await coordinator.input_for(record.run_id) == 'Разбери задачу'
 
 
 async def test_stale_attempt_cannot_write_or_finalize() -> None:

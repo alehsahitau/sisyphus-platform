@@ -146,7 +146,7 @@ def test_log_context_and_trace_context_correlation() -> None:
     assert second['session_id'] == 'explicit-sess'
 
 
-def test_source_namespace_logs_are_json_and_masked() -> None:
+def test_src_namespace_logs_are_json_and_masked() -> None:
     """Логи слоёв через stdlib `logging.getLogger('src.*')` попадают в общий хендлер и маскируются.
 
     `src/application` не импортирует `src.infrastructure`, поэтому пишет стандартным `logging`.

@@ -20,7 +20,7 @@ def _span(*, description: str = '') -> ReadableSpan:
     return ReadableSpan(
         name='llm.completion',
         context=INVALID_SPAN_CONTEXT,
-        attributes={'input.value': 'Резюме ivan@example.com'},
+        attributes={'input.value': 'Документ ivan@example.com'},
         status=Status(StatusCode.ERROR, description) if description else Status(StatusCode.OK),
         start_time=0,
         end_time=1,
@@ -34,11 +34,11 @@ def test_mask_readable_span_does_not_mutate_source() -> None:
     masked = mask_readable_span(source)
 
     assert source.attributes is not None
-    assert source.attributes['input.value'] == 'Резюме ivan@example.com'
+    assert source.attributes['input.value'] == 'Документ ivan@example.com'
     assert source.status.description == 'Failed for ivan@example.com'
     assert masked is not source
     assert masked.attributes is not None
-    assert masked.attributes['input.value'] == 'Резюме <EMAIL>'
+    assert masked.attributes['input.value'] == 'Документ <EMAIL>'
     assert masked.status.description == 'Failed for <EMAIL>'
 
 

@@ -80,7 +80,11 @@ class CountUnreadNotificationsQuery:
         self._policy = policy
 
     async def execute(self, *, user_id: str) -> int:
-        """Вернуть число непрочитанных; `0`, если подсистема выключена."""
+        """Вернуть число непрочитанных; `0`, если подсистема выключена.
+
+        Raises:
+            InvalidCommandError: Если владелец не указан.
+        """
         actor = _require_user(user_id)
         if not self._policy.enabled:
             return 0

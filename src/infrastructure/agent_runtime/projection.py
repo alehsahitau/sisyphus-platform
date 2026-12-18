@@ -17,8 +17,15 @@ from time import perf_counter
 from typing import Any
 
 from src.agent_core.agents.middlewares.degraded import mark_degraded
+from src.agent_core.harness import THINK_TOOL_NAME
 from src.agent_core.state_projection import extract_latest_ai_text, extract_todos_from_state
-from src.application.events import EventKind, MessageDeltaPayload, RuntimeEvent, TodosUpdatedPayload
+from src.application.events import (
+    EventKind,
+    MessageDeltaPayload,
+    ReasoningDeltaPayload,
+    RuntimeEvent,
+    TodosUpdatedPayload,
+)
 from src.application.tool_events import (
     MAX_RESULT_PREVIEW,
     ToolOutcome,
@@ -32,7 +39,7 @@ from src.application.tool_events import (
     tool_start_payload,
 )
 from src.infrastructure.agent_runtime.budget import _delegation_final_status, _tool_outcome
-from src.infrastructure.agent_runtime.stream_helpers import _chunk_text, _payload_messages
+from src.infrastructure.agent_runtime.stream_helpers import _chunk_reasoning, _chunk_text, _payload_messages
 from src.infrastructure.logging import get_logger
 from src.infrastructure.masking import get_masker
 
@@ -40,12 +47,15 @@ from src.infrastructure.masking import get_masker
 # логов, и фильтры по `agent_runtime.executor` продолжают видеть его целиком.
 _log = get_logger('src.infrastructure.agent_runtime.executor')
 
-#: Инструменты рантайма, у которых уже есть собственное событие: план и размышление.
+#: Инструменты рантайма, у которых уже есть собственное событие: план.
 #: Показывать их как действия человека бессмысленно — они не меняют внешний мир.
-_INTERNAL_TOOLS = frozenset({'write_todos', 'think'})
+#: `think` не внутренний шум: его заметка уходит в `reasoning.delta`.
+_INTERNAL_TOOLS = frozenset({'write_todos'})
 
-#: Вызов субагента: получает отдельное событие делегирования, а не строку действия.
+#: Вызов субагента: отдельное событие делегирования, а не строка действия.
+#: Native-режим — `task`, tools-режим — `task_<name>` (суффикс = имя спеки).
 _DELEGATION_TOOL = 'task'
+_DELEGATION_TOOL_PREFIX = 'task_'
 
 #: HITL-инструменты не получают `tool.detail`: их аргументы/результат живут в
 #: `app.proposals` с собственным ACL. Префикс закрывает статические propose_*,
@@ -55,6 +65,21 @@ _DETAIL_EXCLUDED_TOOLS: frozenset[str] = frozenset({'task', 'write_todos', 'thin
 
 #: Ключи usage-метаданных LangChain.
 _USAGE_KEYS: tuple[str, ...] = ('input_tokens', 'output_tokens', 'total_tokens')
+
+#: Auto-id langchain-core (`lc_<uuid4>`) не переносится со стрима в снимок состояния;
+#: id провайдера и run-id (`lc_run-`) стабильны и идентифицируют один ответ.
+_AUTO_MESSAGE_ID_PREFIX = 'lc_'
+_STABLE_RUN_ID_PREFIX = 'lc_run-'
+
+
+def _is_generated_message_id(value: Any) -> bool:
+    """Отличить auto-id langchain-core от id провайдера или run-id."""
+    return (
+        isinstance(value, str)
+        and value.startswith(_AUTO_MESSAGE_ID_PREFIX)
+        and not value.startswith(_STABLE_RUN_ID_PREFIX)
+    )
+
 
 #: Терминальные коды ошибок инструмента, при которых run нельзя считать `completed`.
 _TERMINAL_GOAL_CODES: frozenset[str] = frozenset({'unknown_outcome', 'version_conflict', 'forbidden'})
@@ -92,6 +117,7 @@ class _ProjectionAccumulator:
     _delegation_statuses: dict[str, str] = field(default_factory=dict, init=False)
     _interrupt_origin_subagent: str = field(default='', init=False)
     _attempts: dict[str, int] = field(default_factory=dict, init=False)
+    _think_emitted: dict[str, str] = field(default_factory=dict, init=False)
 
     def events_for(self, mode: str | None, payload: Any) -> list[RuntimeEvent]:
         """Превратить один чанк стрима в ноль или более событий."""
@@ -102,6 +128,10 @@ class _ProjectionAccumulator:
             self._prime(payload)
         tool_events = self._collect_tool_events(payload)
         if mode == 'messages':
+            reasoning = _chunk_reasoning(payload)
+            if reasoning:
+                reasoning_payload: ReasoningDeltaPayload = {'text': reasoning}
+                tool_events.append(RuntimeEvent(EventKind.REASONING_DELTA, dict(reasoning_payload)))
             delta = _chunk_text(payload)
             if delta:
                 self.streamed_text += delta
@@ -156,7 +186,7 @@ class _ProjectionAccumulator:
                 usage = response_meta.get('token_usage') if isinstance(response_meta, Mapping) else None
             usage_map = usage if isinstance(usage, Mapping) else {}
             key = getattr(message, 'id', None)
-            if not key:
+            if not key or _is_generated_message_id(key):
                 # У fake/стриминговых сообщений нет стабильного id: дедуплицируем по
                 # содержимому и usage, иначе один usage придёт из дельты и из снимка.
                 key = (
@@ -234,12 +264,29 @@ class _ProjectionAccumulator:
         code = str(payload.get('error_code') or '') if payload else ''
         return status, code
 
-    def begin_delegation(self, subagent: str) -> str | None:
-        """Сопоставить запуск субагента с ещё не завершённым вызовом `task`.
+    @staticmethod
+    def _delegation_subagent(name: str, args: Any) -> str | None:
+        """Вернуть имя субагента, если инструмент — делегация; иначе `None`.
 
-        Стрим субагента стартует после чанка с `tool_calls`, поэтому к этому
-        моменту `delegation.start` уже зарегистрирован. Несколько одновременных
-        вызовов одного субагента разбираются в порядке появления.
+        Native-режим передаёт имя аргументом `subagent_type`, tools-режим кодирует
+        его в суффиксе `task_<name>`. Спека с кастомным `tool_name` без префикса
+        делегацией не считается: проекция не получает список имён инструментов и
+        не угадывает его по чужому аргументу.
+        """
+        if name == _DELEGATION_TOOL:
+            return str(args.get('subagent_type') or '') if isinstance(args, Mapping) else ''
+        if name.startswith(_DELEGATION_TOOL_PREFIX) and len(name) > len(_DELEGATION_TOOL_PREFIX):
+            return name.removeprefix(_DELEGATION_TOOL_PREFIX)
+        return None
+
+    def begin_delegation(self, subagent: str) -> str | None:
+        """Сопоставить запуск субагента с ещё не завершённым вызовом делегирования.
+
+        Подходит и `task` (native), и `task_<name>` (tools): пара ищется по имени
+        субагента, зарегистрированному при появлении вызова. Стрим субагента
+        стартует после чанка с `tool_calls`, поэтому к этому моменту
+        `delegation.start` уже зарегистрирован. Несколько одновременных вызовов
+        одного субагента разбираются в порядке появления.
         """
         for call_id, name in self._delegations.items():
             if name != subagent or call_id in self._delegation_inflight or call_id in self._finished_tools:
@@ -294,12 +341,17 @@ class _ProjectionAccumulator:
                     # Аргументы приходят по частям: последний непустой снапшот —
                     # самый полный. Не снимаем превью с первого чанка.
                     self._tool_args[call_id] = dict(args)
+                if name == THINK_TOOL_NAME:
+                    think_event = self._think_reasoning_event(call_id, args)
+                    if think_event is not None:
+                        events.append(think_event)
+                    continue
                 if not call_id or not name or name in _INTERNAL_TOOLS or call_id in self._started_tools:
                     continue
                 self._started_tools[call_id] = (name, perf_counter())
                 self.tool_call_count += 1
-                if name == _DELEGATION_TOOL:
-                    subagent = str(args.get('subagent_type') or '') if isinstance(args, Mapping) else ''
+                subagent = self._delegation_subagent(name, args)
+                if subagent is not None:
                     self._delegations[call_id] = subagent
                     events.append(
                         RuntimeEvent(
@@ -351,7 +403,7 @@ class _ProjectionAccumulator:
                 self._delegation_inflight.discard(call_id)
                 continue
             tool = started_name or name
-            if tool in _INTERNAL_TOOLS:
+            if tool in _INTERNAL_TOOLS or tool == THINK_TOOL_NAME:
                 continue
             status, code = self._tool_status(message)
             outcome = _tool_outcome(status, code)
@@ -373,6 +425,30 @@ class _ProjectionAccumulator:
                 events.append(detail)
         return events
 
+    def _think_reasoning_event(self, call_id: str, args: Any) -> RuntimeEvent | None:
+        """Собрать `reasoning.delta` из заметки `think`, отдавая только прирост.
+
+        Аргументы вызова могут приходить повторными снапшотами: уже выданный
+        префикс не эмитится заново, иначе в ленте появились бы дубли мысли.
+        """
+        if not call_id or not isinstance(args, Mapping):
+            return None
+        thought = str(args.get('thought') or '')
+        if not thought:
+            return None
+        emitted = self._think_emitted.get(call_id, '')
+        if emitted:
+            if not thought.startswith(emitted):
+                return None
+            delta = thought[len(emitted) :]
+        else:
+            delta = thought
+        if not delta:
+            return None
+        self._think_emitted[call_id] = thought
+        payload: ReasoningDeltaPayload = {'text': delta}
+        return RuntimeEvent(EventKind.REASONING_DELTA, dict(payload))
+
     def _tool_detail_event(self, tool: str, call_id: str, message: Any) -> RuntimeEvent | None:
         """Собрать маскированное превью вызова, если инструмент не HITL."""
         if tool in _DETAIL_EXCLUDED_TOOLS or tool in self.hitl_tools:
@@ -382,7 +458,10 @@ class _ProjectionAccumulator:
         args = self._tool_args.get(call_id, {})
         # Сначала ограничиваем объём, затем маскируем: большой веб-результат не
         # должен прогоняться через все regex-правила целиком.
-        result_text = _tool_content_text(getattr(message, 'content', ''))[: MAX_RESULT_PREVIEW + 1]
+        status, _code = self._tool_status(message)
+        result_text = (
+            '' if status == 'error' else _tool_content_text(getattr(message, 'content', ''))[: MAX_RESULT_PREVIEW + 1]
+        )
         masker = get_masker()
         try:
             args_text = json.dumps(masker.mask_any(args), ensure_ascii=False, default=str, indent=2, sort_keys=True)
@@ -408,14 +487,17 @@ class _ProjectionAccumulator:
             for call in getattr(message, 'tool_calls', None) or ():
                 call_id = str(call.get('id') or '')
                 name = str(call.get('name') or '')
+                if name == THINK_TOOL_NAME:
+                    args = call.get('args')
+                    if call_id and isinstance(args, Mapping):
+                        self._think_emitted.setdefault(call_id, str(args.get('thought') or ''))
+                    continue
                 if not call_id or not name or name in _INTERNAL_TOOLS:
                     continue
                 self._started_tools.setdefault(call_id, (name, perf_counter()))
-                if name == _DELEGATION_TOOL:
-                    args = call.get('args')
-                    self._delegations[call_id] = (
-                        str(args.get('subagent_type') or '') if isinstance(args, Mapping) else ''
-                    )
+                subagent = self._delegation_subagent(name, call.get('args'))
+                if subagent is not None:
+                    self._delegations[call_id] = subagent
             if getattr(message, 'type', None) != 'tool':
                 continue
             call_id = str(getattr(message, 'tool_call_id', '') or '')
