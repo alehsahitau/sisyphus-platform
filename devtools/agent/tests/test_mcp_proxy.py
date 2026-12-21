@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from sisyphus_devtools import mcp_proxy
+from sisyphus_devtools import environment, mcp_proxy
 
 _LOCAL_DSN = 'postgresql+psycopg://sisyphus_user:pass@localhost:5432/sisyphus_dev'
 _REMOTE_DSN = 'postgresql://user:pass@db.example.com:5432/prod'
@@ -29,11 +29,14 @@ def test_only_local_dsn_is_accepted() -> None:
 
 def test_env_value_falls_back_to_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """DSN берётся из окружения, иначе из `.env` репозитория."""
-    monkeypatch.setattr(mcp_proxy, '_repo_root', lambda: tmp_path)
-    (tmp_path / '.env').write_text(f'DATABASE_URL={_LOCAL_DSN}\n', encoding='utf-8')
+    monkeypatch.setattr(environment, 'repo_root', lambda: tmp_path)
+    monkeypatch.delenv('APP_ENV', raising=False)
+    (tmp_path / '.env').write_text(f'DATABASE_URL={_LOCAL_DSN}\nSECRET=hidden\n', encoding='utf-8')
 
     assert mcp_proxy.read_env_value('DATABASE_URL', env={}) == _LOCAL_DSN
     assert mcp_proxy.read_env_value('DATABASE_URL', env={'DATABASE_URL': 'postgresql://env'}) == 'postgresql://env'
+    assert mcp_proxy.read_env_value('SECRET', env={}) == ''
+    assert mcp_proxy.normalize_dsn is environment.normalize_dsn
 
 
 def test_server_commands_are_restricted_and_pinned() -> None:

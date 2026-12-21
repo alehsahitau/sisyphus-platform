@@ -6,9 +6,9 @@ include = ["*.py"]
 extend-exclude = ["migrations", "db/", "spikes", "devtools/agent", ".skills"]
 # `devtools/agent` — отдельный проект со своим pyproject/uv.lock и конфигом
 # ruff; корневой gate его не линтит, для него есть `make agent-toolkit-check`.
-# `devtools/audit` входит в общий контур: его проверяют ruff, mypy и semantic-noise.
+# `devtools/audit` входит в общий контур: его проверяют ruff, ty и semantic-noise.
 
-target-version = "py312"
+target-version = "py314"
 respect-gitignore = true
 line-length = 120
 fix = false                    # автофикс только явным флагом --fix
@@ -20,7 +20,7 @@ select = [
     "F",          # pyflakes
     "I",          # isort
     "N",          # pep8-naming
-    "UP",         # pyupgrade (Python 3.12+)
+    "UP",         # pyupgrade (Python 3.14+)
     "B",          # flake8-bugbear
     "C4",         # flake8-comprehensions
     "SIM",        # flake8-simplify
@@ -38,7 +38,7 @@ select = [
     "PT",         # flake8-pytest-style (единый стиль pytest-тестов)
     "PIE",        # flake8-pie (устранение мёртвого/лишнего синтаксиса)
     "PERF",       # perflint (антипаттерны производительности в циклах)
-    "FURB",       # refurb (современные идиомы Python 3.12+)
+    "FURB",       # refurb (современные идиомы Python 3.14+)
     "LOG",        # flake8-logging (корректная работа со стандартным logging)
     "PGH",        # pygrep-hooks (запрет голой # type: ignore и # noqa без кода правила)
     "TID",        # flake8-tidy-imports (запрет относительных/запрещённых импортов)

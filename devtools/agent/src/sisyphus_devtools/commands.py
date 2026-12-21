@@ -47,7 +47,7 @@ GIT_INDEX_HINT = (
 FAST_STEPS: tuple[tuple[str, list[str]], ...] = (
     ('lint', ['run', 'ruff', 'check', '.']),
     ('format', ['run', 'ruff', 'format', '--check', '.']),
-    ('types', ['run', 'mypy', '--explicit-package-bases', 'src', 'tests']),
+    ('types', ['run', 'ty', 'check', 'src', 'tests']),
     ('tests', ['run', 'pytest', 'tests/unit', 'tests/contract', '-q']),
 )
 UI_STEPS: tuple[tuple[str, list[str]], ...] = (('ui', ['run', 'pytest', 'tests/e2e']),)

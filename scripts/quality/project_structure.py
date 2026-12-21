@@ -20,8 +20,9 @@ SHA HEAD, без времени сборки.
   сильной связности только по `module`-рёбрам, иначе цикл разорван `func`/`tc`.
 * Недостижимые модули — не связаны с entrypoints и разрешёнными
   dynamic/string-рёбрами (`import_module('src...')`, `'src...:attr'`).
-* Разрешённые направления заданы префиксами `LAYER_MATRIX`; источник один —
-  контрактная матрица clean architecture.
+* Разрешённые направления заданы префиксами `LAYER_MATRIX` из
+  `scripts.quality._common`; parity-тест сверяет их с контрактной матрицей
+  clean architecture.
 
 Запуск:
     uv run python scripts/quality/project_structure.py
@@ -49,6 +50,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.quality._common import (
+    COMMON_EXCLUDED_DIRS,
+    LAYER_MATRIX,
+    REPO_ROOT,
+)
+
 DEFAULT_ROOT = 'src'
 DEFAULT_ENTRYPOINTS = (
     'src/bootstrap/entrypoints',
@@ -59,41 +67,7 @@ DEFAULT_ENTRYPOINTS = (
 DEFAULT_MAX_DEPTH = 3
 DEFAULT_TOP = 10
 #: Каталоги, которые не являются частью исходников: кэши, окружение, артефакты.
-EXCLUDED_DIRS = frozenset(
-    {
-        '.git',
-        '.venv',
-        '.web',
-        '__pycache__',
-        '.mypy_cache',
-        '.pytest_cache',
-        '.ruff_cache',
-        'node_modules',
-        'logs',
-    },
-)
-#: Внутренние зависимости по префиксам. Источник истины — контрактный тест;
-#: тест карты сверяет словари, расширять разрешения нужно в обоих местах.
-LAYER_MATRIX: dict[str, tuple[str, ...]] = {
-    'domain': ('src.domain',),
-    'application': ('src.application', 'src.domain'),
-    'agent_core': (
-        'src.agent_core',
-        'src.infrastructure.config',
-        'src.infrastructure.http',
-        'src.infrastructure.logging',
-        'src.infrastructure.masking',
-    ),
-    'infrastructure': ('src.infrastructure', 'src.domain', 'src.application', 'src.agent_core'),
-    'bootstrap': ('src.bootstrap', 'src.domain', 'src.application', 'src.agent_core', 'src.infrastructure'),
-    'ui_reflex': (
-        'src.ui_reflex',
-        'src.application',
-        'src.bootstrap',
-        'src.infrastructure.config',
-        'src.infrastructure.logging',
-    ),
-}
+EXCLUDED_DIRS = COMMON_EXCLUDED_DIRS | frozenset({'.ty_cache', '.pytest_cache', '.ruff_cache'})
 ABSTRACT_BASES = frozenset(
     {
         'ABC',
@@ -1152,16 +1126,12 @@ def _orphan_notes(orphans: tuple[Orphan, ...], raw_by_name: Mapping[str, _RawMod
 def _head_sha() -> str:
     """Возвращает короткий SHA HEAD; вне git или при ошибке — `unknown`."""
     git = shutil.which('git')
-    try:
-        root = _repository_root()
-    except SystemExit:
-        return 'unknown'
     if git is None:
         return 'unknown'
     try:
         completed = subprocess.run(  # noqa: S603 - аргументы фиксированы, shell=False
             [git, 'rev-parse', '--short', 'HEAD'],
-            cwd=root,
+            cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=False,
@@ -1495,19 +1465,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _repository_root() -> Path:
-    """Ищет корень репозитория по `pyproject.toml` выше скрипта."""
-    for candidate in Path(__file__).resolve().parents:
-        if (candidate / 'pyproject.toml').is_file():
-            return candidate
-    raise SystemExit(f'не найден корень репозитория: {Path(__file__).resolve().parent}')
-
-
 def _resolve_root(value: str) -> Path:
     """Приводит `--root` к абсолютному пути и проверяет, что это каталог."""
     path = Path(value)
     if not path.is_absolute():
-        path = _repository_root() / path
+        path = REPO_ROOT / path
     path = path.resolve()
     if not path.is_dir():
         raise SystemExit(f'каталог сканирования не найден: {value}')
@@ -1518,8 +1480,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI: строит отчёт и пишет его в stdout или `--out`."""
     args = _parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, 'reconfigure'):
-            stream.reconfigure(encoding='utf-8', errors='replace')
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if callable(reconfigure):
+            reconfigure(encoding='utf-8', errors='replace')
     report = build_report(
         _resolve_root(args.root),
         entrypoints=tuple(args.entrypoints.split(',')),

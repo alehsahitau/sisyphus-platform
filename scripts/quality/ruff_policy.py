@@ -51,28 +51,18 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if not (REPO_ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {REPO_ROOT}')
-#: Те же границы, что у `ruff check .`: отдельные проекты и не-Python каталоги.
-EXCLUDED_DIRS = frozenset(
-    {
-        '.git',
-        '.venv',
-        '.web',
-        'node_modules',
-        '__pycache__',
-        '.ruff_cache',
-        '.mypy_cache',
-        '.pytest_cache',
-        'worktrees',
-        'logs',
-        'db',
-        'migrations',
-        'spikes',
-    }
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.quality._common import (
+    COMMON_EXCLUDED_DIRS,
+    REPO_ROOT,
+    Finding,
+    is_excluded_project,
 )
-EXCLUDED_PREFIXES = ('devtools/agent/',)
+
+#: Те же границы, что у `ruff check .`: отдельные проекты и не-Python каталоги.
+EXCLUDED_DIRS = COMMON_EXCLUDED_DIRS | frozenset(
+    {'.ruff_cache', '.ty_cache', '.pytest_cache', 'worktrees', 'db', 'migrations', 'spikes'}
+)
 NOQA = re.compile(r'#\s*(?P<file_scope>ruff:\s*)?noqa:\s*(?P<codes>[A-Z]+[0-9]+(?:[,\s]+[A-Z]+[0-9]+)*)(?P<rest>.*)$')
 NOQA_REASON = re.compile(r'^\s*(?:-|—|:)\s*(?P<text>\S.*?)\s*$')
 #: Причина — хотя бы слово-категория («DTO», «после skip»); пустая не годится.
@@ -87,16 +77,6 @@ MAX_DEPTH = 8
 _SCOPE_NODES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)
 #: Собственный модуль не сканируется: docstring правил содержит примеры `noqa`.
 SELF = Path(__file__).resolve()
-
-
-@dataclass(frozen=True)
-class Finding:
-    """Нарушение политики подавлений."""
-
-    path: Path
-    line: int
-    rule: str
-    detail: str
 
 
 @dataclass
@@ -134,14 +114,6 @@ def _iter_files(roots: list[Path]) -> Iterator[Path]:
             yield path
 
 
-def _is_excluded_project(path: Path) -> bool:
-    try:
-        relative = path.resolve().relative_to(REPO_ROOT).as_posix()
-    except ValueError:
-        return False
-    return relative.startswith(EXCLUDED_PREFIXES)
-
-
 def _comment_tokens(text: str) -> list[tuple[int, str]]:
     """Настоящие комментарии по `tokenize`: `noqa` внутри литерала — не подавление."""
     comments: list[tuple[int, str]] = []
@@ -149,7 +121,7 @@ def _comment_tokens(text: str) -> list[tuple[int, str]]:
         for token in tokenize.generate_tokens(io.StringIO(text).readline):
             if token.type == tokenize.COMMENT:
                 comments.append((token.start[0], token.string))
-    except (tokenize.TokenError, IndentationError):
+    except tokenize.TokenError, IndentationError:
         return []
     return comments
 
@@ -596,7 +568,7 @@ def scan(roots: list[Path]) -> list[Finding]:
     """Собрать нарушения политики noqa по указанным путям."""
     findings: list[Finding] = []
     for path in _iter_files(roots):
-        if _is_excluded_project(path):
+        if is_excluded_project(path):
             continue
         try:
             text = path.read_text(encoding='utf-8')
@@ -617,8 +589,9 @@ def main(argv: list[str] | None = None) -> int:
     """Напечатать нарушения и вернуть код 1, если они есть."""
     args = list(sys.argv[1:] if argv is None else argv)
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, 'reconfigure'):
-            stream.reconfigure(encoding='utf-8', errors='replace')
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if callable(reconfigure):
+            reconfigure(encoding='utf-8', errors='replace')
     roots = [Path(item) for item in args] or [REPO_ROOT]
     missing = [str(root) for root in roots if not root.exists()]
     if missing:

@@ -8,8 +8,6 @@ queue wait, execution, throughput и максимальное перекрыти
 после прогона (в том числе при ошибке).
 """
 
-# ruff: noqa: E402 - sys.path расширяется до импорта src.*
-
 from __future__ import annotations
 
 import argparse
@@ -23,14 +21,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from psycopg import AsyncConnection, Error as PsycopgError
 
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from src.infrastructure.config.env import load_env_file
 from src.infrastructure.runtime import run_compatible
 
@@ -219,7 +213,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f'[ERROR] load profile failed: {type(exc).__name__}: {exc}', file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    statuses = result['output']['statuses']  # type: ignore[index]
+    output = result.get('output')
+    statuses = output.get('statuses') if isinstance(output, dict) else None
     if not (isinstance(statuses, dict) and set(statuses) <= {'completed'}):
         print(f'[ERROR] не все запуски completed: {json.dumps(statuses, ensure_ascii=False)}', file=sys.stderr)
         return 1

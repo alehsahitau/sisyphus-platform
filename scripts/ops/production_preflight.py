@@ -22,16 +22,12 @@ from typing import TYPE_CHECKING
 
 import psycopg
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from scripts._errors import sanitize_error  # noqa: E402
-from scripts.ops.durability_probe import Limits, build_report, collect_snapshot  # noqa: E402
-from src.infrastructure.config.env import env_dir, load_env_file, load_env_files  # noqa: E402
-from src.infrastructure.config.registration import (  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
+from scripts._errors import sanitize_error
+from scripts.ops.durability_probe import Limits, build_report, collect_snapshot
+from src.infrastructure.config.env import env_dir, load_env_file, load_env_files
+from src.infrastructure.config.registration import (
     REGISTRATION_ALLOW_PUBLIC_ENV,
     REGISTRATION_ENABLED_ENV,
 )
@@ -288,7 +284,7 @@ def _collect_settings(dsn: str) -> tuple[dict[str, object], bool]:
         conn.read_only = True
         with conn.cursor() as cur:
             cur.execute('SELECT name, setting FROM pg_settings WHERE name = ANY(%s)', (list(_SETTINGS),))
-            settings = {str(row[0]): row[1] for row in cur.fetchall()}
+            settings: dict[str, object] = {str(row[0]): row[1] for row in cur.fetchall()}
             cur.execute('SELECT pg_is_in_recovery()')
             row = cur.fetchone()
             in_recovery = bool(row[0]) if row is not None else False

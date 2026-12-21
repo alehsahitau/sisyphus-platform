@@ -19,9 +19,8 @@ from pathlib import Path
 
 __all__ = ['lan_origin', 'local_ipv4', 'main']
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts._bootstrap import REPO_ROOT as ROOT
 
 PORT = 8913
 

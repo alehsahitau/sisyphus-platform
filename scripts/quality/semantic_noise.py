@@ -37,21 +37,21 @@ import io
 import re
 import sys
 import tokenize
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if not (REPO_ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {REPO_ROOT}')
-EXCLUDED_DIRS = frozenset(
-    {'.git', '.venv', '.web', 'node_modules', '__pycache__', '.ruff_cache', 'worktrees', 'logs', '.bench'}
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.quality._common import (
+    COMMON_EXCLUDED_DIRS,
+    REPO_ROOT,
+    Finding,
+    is_excluded_project,
 )
-#: `devtools/agent` — отдельный проект со своим gate; `devtools/audit` проверяется.
-EXCLUDED_PREFIXES = ('devtools/agent/',)
+
+EXCLUDED_DIRS = COMMON_EXCLUDED_DIRS | frozenset({'.ruff_cache', 'worktrees', '.bench'})
 RUN_WARN_LINES = 3
 RUN_ERROR_LINES = 4
 #: Форматы, где комментарий начинается с `#` и проверяется на блоки N2/N1b.
@@ -94,17 +94,6 @@ SELF = Path(__file__).resolve()
 #: слова-маркеры N9, и скрипт не должен сканировать свою документацию.
 
 
-@dataclass(frozen=True)
-class Finding:
-    """Одна находка: файл, строка, правило и текст."""
-
-    path: Path
-    line: int
-    rule: str
-    detail: str
-    error: bool
-
-
 def _iter_files(roots: list[Path]) -> list[Path]:
     """Отдать файлы проверяемых форматов; чужой проект и сам скрипт исключены."""
     files: list[Path] = []
@@ -120,18 +109,10 @@ def _iter_files(roots: list[Path]) -> list[Path]:
                 continue
             if EXCLUDED_DIRS.intersection(path.parts) or path.resolve() == SELF:
                 continue
-            if _is_excluded_project(path):
+            if is_excluded_project(path):
                 continue
             files.append(path)
     return files
-
-
-def _is_excluded_project(path: Path) -> bool:
-    try:
-        relative = path.resolve().relative_to(REPO_ROOT).as_posix()
-    except ValueError:
-        return False
-    return relative.startswith(EXCLUDED_PREFIXES)
 
 
 def _docstring_spans(tree: ast.AST) -> Iterator[tuple[int, str]]:
@@ -160,7 +141,7 @@ def _comment_lines(text: str) -> list[tuple[int, str]]:
             if token.type == tokenize.COMMENT:
                 body = token.string.lstrip('#').strip()
                 comments.append((token.start[0], body))
-    except (tokenize.TokenError, IndentationError):
+    except tokenize.TokenError, IndentationError:
         return []
     return comments
 
@@ -385,10 +366,10 @@ def scan(roots: list[Path]) -> list[Finding]:
 def main(argv: list[str] | None = None) -> int:
     """Напечатать находки и вернуть код 1 при наличии ошибок."""
     args = list(sys.argv[1:] if argv is None else argv)
-    if hasattr(sys.stdout, 'reconfigure'):
-        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    if hasattr(sys.stderr, 'reconfigure'):
-        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if callable(reconfigure):
+            reconfigure(encoding='utf-8', errors='replace')
     roots = [Path(item) for item in args] or [REPO_ROOT]
     missing = [str(root) for root in roots if not root.exists()]
     if missing:

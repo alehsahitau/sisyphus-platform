@@ -29,11 +29,9 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from src.infrastructure.config.secrets import (  # noqa: E402 - путь расширяется выше
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts._bootstrap import REPO_ROOT as ROOT
+from src.infrastructure.config.secrets import (
     APPLICATION_KEY_ENV,
     SecretStorageError,
     decrypt_value,

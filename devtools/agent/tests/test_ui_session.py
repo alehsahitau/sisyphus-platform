@@ -159,7 +159,7 @@ def test_windows_pid_liveness() -> None:
 
 def test_mcp_version_comes_from_package_json() -> None:
     """Версия Playwright MCP не дублируется в TOML: источник — package.json."""
-    assert ui_session._pinned_version('@playwright/mcp') == '0.0.41'
+    assert ui_session._pinned_version('@playwright/mcp') == '0.0.88'
 
 
 def test_mcp_command_uses_pinned_package_and_shared_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -169,7 +169,7 @@ def test_mcp_command_uses_pinned_package_and_shared_flags(monkeypatch: pytest.Mo
     monkeypatch.setattr(shutil, 'which', lambda name: '/usr/bin/bun' if 'bun' in name else None)
     config = {
         'mcp_package': '@playwright/mcp',
-        'mcp_version': '0.0.41',
+        'mcp_version': '0.0.88',
         'browser': 'chromium',
         'headless': True,
         'isolated': True,
@@ -180,7 +180,7 @@ def test_mcp_command_uses_pinned_package_and_shared_flags(monkeypatch: pytest.Mo
     command = ui_session.mcp_command(config)
     assert command[0] == '/usr/bin/bun'
     joined = ' '.join(command)
-    assert '@playwright/mcp@0.0.41' in joined
+    assert '@playwright/mcp@0.0.88' in joined
     assert '--headless' in command
     assert '--isolated' in command
     assert '--viewport-size=1280x720' in command

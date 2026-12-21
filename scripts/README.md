@@ -5,9 +5,9 @@
 (`sh`, `psql`, `pg_dump`). Продуктовый код живёт в `src/`, здесь — обвязка.
 
 **Правило:** новый скрипт кладётся в группу, а не в корень `scripts/`. В корне
-остаются только `__init__.py` и общий санитайзер `_errors.py`. Группа отвечает
-на вопрос «кто владелец и какой контур», а не «на чём написано»: `.sh` и `.sql`
-живут рядом с `.py` той же группы.
+остаются только `__init__.py`, общий санитайзер `_errors.py` и bootstrap
+`_bootstrap.py`. Группа отвечает на вопрос «кто владелец и какой контур», а не
+«на чём написано»: `.sh` и `.sql` живут рядом с `.py` той же группы.
 
 ## Группы
 
@@ -17,6 +17,7 @@
 | `db/` | `db_release.py` | Сериализованный release: advisory lock `(72401, 30)`, ledger, LangGraph setup, гранты runtime; ошибки санитизированы через `scripts._errors` | `Makefile db-release`, CI (`db-gate`, `restore-drill`, `browser-acceptance`), `Dockerfile` (образ `migrate`), `restore_drill.py` |
 | `db/` | `db_catalog.py` | Сверка `db/catalog.toml` ↔ SQL ↔ документы | `tests/contract/test_db_catalog.py`, `--check` вручную |
 | `db/` | `db_upgrade_smoke.py` | Smoke «схема N-1 + данные → последняя миграция», проверка ledger | CI (job `schema`, `restore-drill`) |
+| `db/` | `sql_syntax.py` | Синтаксическая проверка SQL (`sqlglot`) и проверка каталога миграций | `db_manager.sh verify-sql`, CI (`schema`) |
 | `db/` | `db_backup.sh` | `pg_dump` custom-format + `sha256` | `Makefile db-backup`, `restore_drill.py` |
 | `db/` | `db_backup_prune.sh` | Retention копий по `SISYPHUS_BACKUP_RETENTION_DAYS` | `Makefile db-backup-prune`, `db_backup.sh` |
 | `db/` | `db_restore.sh` | `pg_restore` + обязательный replay удалений; без парного `<dump>.sha256` отказывает (opt-in `SISYPHUS_ALLOW_UNVERIFIED_RESTORE=1`) | `Makefile db-restore`, `restore_drill.py` |
@@ -36,9 +37,10 @@
 | `load/` | `load_executor.py` | Fake-executor load-стенда: lease/claim/finalize остаются продуктовыми | `compose.loadtest.yml` |
 | `load/` | `load_stand.py` | Генератор очереди и метрики queue wait/throughput | `compose.loadtest.yml` |
 | `quality/` | `semantic_noise.py` | N1/N2/N4/N9: ссылки, блоки комментариев, логи, маркеры | `Makefile check`, CI (`gate`), `pre_commit.sh` |
-| `quality/` | `observability_lint.py` | L1 `FATAL` вне allow-list (error); L2 любой `except` без лога, `raise` и `noqa` (warning; `cleanup()` или уведомление пользователя не скрывают находку, `SILENT_CALLS` удалён) | `Makefile check`, CI (`gate`), `pre_commit.sh` |
+| `quality/` | `observability_lint.py` | L1 `FATAL` вне allow-list (error); L2 `except` без лога и `noqa` (warning; импортированные logging-helper'ы учитываются, смешанный набор с реальной ошибкой остаётся L2); L3 контрольный поток без лога и `contextlib.suppress` без `noqa` (warning) | `Makefile check`, CI (`gate`), `pre_commit.sh` |
 | `quality/` | `coverage_floors.py` | Нижние пороги покрытия 75% по критическим пакетам (`runs`, `approvals`, `domain`, `http`, `masking`, `projection`) из `coverage.json`: exit 1 при нарушении порога или отсутствии пакета, exit 2 при нечитаемом/некорректном отчёте | `Makefile coverage`, `Makefile coverage-db`, CI (`coverage`, `coverage-db`) |
 | `quality/` | `ruff_policy.py` | Политика подавлений `PLC0415`/`S608` (AST + `tokenize`) | `Makefile policy-check` (внутри `check`), CI (`gate`), `tests/unit/test_ruff_policy.py` |
+| `quality/` | `module_size.py` | Политика размера модулей `src/`: порог 1000 строк, `MONOLITHS` с потолками и паттернами распила (M1–M4) | `Makefile policy-check` (внутри `check`), CI (`gate`), `tests/contract/test_module_size.py`, `tests/unit/test_module_size.py` |
 | `quality/` | `project_structure.py` | Read-only карта `src/`: пакеты и LOC, граф импортов, метрики Martin, циклы, нарушения слоёв, недостижимые модули | агент или оператор вручную |
 | `quality/` | `pre_commit.sh` | Быстрый гейт; `--staged` — режим git-хука | `Makefile check-fast`, git-хук `pre-commit` |
 | `quality/` | `install_hooks.py` | Установка и проверка git-хука | `Makefile hooks-install`, `hooks-check` |
@@ -54,6 +56,13 @@
 `ops/durability_probe.py`, `ops/phase4_triggers.py`,
 `ops/production_preflight.py`, `ops/storage_init.py`; `ops/storage_probe.py`
 использует `safe_message` из `ops/storage_init.py`.
+
+`_bootstrap.py` в корне проверяет `pyproject.toml` и отдаёт `REPO_ROOT`; каждый
+скрипт добавляет корень в `sys.path` до импорта `scripts.*`/`src.*`, чтобы
+прямой запуск работал без `pytest`-`pythonpath`. `quality/_common.py` держит
+общие для quality-скриптов `COMMON_EXCLUDED_DIRS`, `Finding`,
+`EXCLUDED_PREFIXES`, `is_excluded_project` и `LAYER_MATRIX` (parity-тест
+сверяет матрицу с контрактной матрицей clean architecture).
 
 `quality/project_structure.py` читает только `*.py` под `--root` (по умолчанию
 `src/`) и не импортирует код проекта. Отчёт по умолчанию идёт в stdout:
@@ -87,11 +96,12 @@ mutation score через `--min-score`/`--fail-under` (алиасы) или
 - **Запуск.** Python-скрипты запускаются и как `python scripts/<группа>/<имя>.py`,
   и как `uv run python -m scripts.<группа>.<имя>`: `scripts` — регулярный пакет
   (`__init__.py` на каждом уровне), поэтому `-m` не зависит от `cwd`.
-- **Корень репозитория** вычисляется от глубины пакета (`parents[2]` в Python,
-  `$(dirname "$0")/../..` в `.sh`) и проверяется по наличию `pyproject.toml`:
-  неверная глубина иначе даёт сканеру пустую папку и зелёный отчёт.
+- **Корень репозитория** в Python-скриптах приходит из `scripts._bootstrap`
+  (проверка `pyproject.toml` централизована), в `.sh` вычисляется через
+  `$(dirname "$0")/../..`: неверная глубина иначе даёт сканеру пустую папку и
+  зелёный отчёт.
 - **Гейты.** `ruff check .` покрывает подпапки (`db/` в `extend-exclude`
-  записан со слэшем — иначе линт молча выпал бы), `mypy` проверяет `scripts`
-  наравне с `src`/`tests`.
+  записан со слэшем — иначе линт молча выпал бы), `ty` проверяет `scripts`
+  наравне с `src`/`tests` (полный охват — `ty check src tests scripts devtools/audit`).
 - **Путь в `Makefile`, CI, `compose*.yml`, `Dockerfile` и документации** меняется
   тем же изменением, что и перенос файла: оператор не должен искать новое имя.

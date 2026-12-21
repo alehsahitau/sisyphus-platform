@@ -56,7 +56,7 @@ x-app-env: &app-env
 
 services:
   postgres-app:
-    image: postgres:16@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a
+    image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
     restart: unless-stopped
     environment:
       POSTGRES_DB: sisyphus_dev
@@ -74,7 +74,7 @@ services:
       retries: 20
 
   postgres-phoenix:
-    image: postgres:16@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a
+    image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
     restart: unless-stopped
     environment:
       POSTGRES_DB: phoenix
@@ -89,7 +89,7 @@ services:
       retries: 20
 
   pgbouncer:
-    image: edoburu/pgbouncer@sha256:8638aa563607256d3c7440437534195f1066a92b68015d89ae9d6b935b444a6d
+    image: edoburu/pgbouncer@sha256:60da975e9d47dd4785df5f855ee803dd54a185cc9509a6c81497b18756cabc08
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U sisyphus_user -d sisyphus_dev"]
@@ -115,7 +115,7 @@ services:
   # публикуется: приложение ходит только внутри docker-сети. Образ зафиксирован
   # по digest.
   s3:
-    image: chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
+    image: chrislusf/seaweedfs@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
     restart: unless-stopped
     command: server -dir=/data -s3 -s3.port=8333
     environment:
@@ -294,7 +294,7 @@ services:
         condition: service_completed_successfully
 
   phoenix:
-    image: arizephoenix/phoenix@sha256:1f9a144a5357b4973e93a15718f050247cb7a4ee7b7c6c06ecb91b5eed3fbaad
+    image: arizephoenix/phoenix@sha256:1da28a01ffc354d504210ba015c8feed2830691ba3b7d7142c55fd803e13aa21
     restart: unless-stopped
     environment:
       PHOENIX_WORKING_DIR: /mnt/data
@@ -318,7 +318,7 @@ services:
       retries: 20
 
   phoenix-tls:
-    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
     restart: unless-stopped
     volumes:
       - ./deploy/nginx/phoenix-tls.conf:/etc/nginx/nginx.conf:ro
@@ -338,7 +338,7 @@ services:
       start_period: 5s
 
   certs:
-    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    image: alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
     command:
       - sh
       - -c
@@ -355,7 +355,7 @@ services:
     restart: "no"
 
   nginx:
-    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
     restart: unless-stopped
     ports:
       - "8443:8443"

@@ -4,10 +4,10 @@
   "version": "0.1.0",
   "description": "Playwright MCP for the Sisyphus dev agent; browser version pinned to Python e2e",
   "scripts": {
-    "playwright-mcp": "mcp-server-playwright"
+    "playwright-mcp": "playwright-mcp"
   },
   "dependencies": {
-    "@playwright/mcp": "0.0.41",
-    "playwright": "1.64.1"
+    "@playwright/mcp": "0.0.88",
+    "playwright": "1.66.1"
   }
 }

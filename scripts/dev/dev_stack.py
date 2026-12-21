@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 from urllib.parse import urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts._bootstrap import REPO_ROOT as ROOT
 from src.infrastructure.config.app_config import clear_config_cache
 from src.infrastructure.sandbox.settings import SandboxConfig
 
@@ -50,9 +52,6 @@ __all__ = [
     'worker_command',
 ]
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
 LOGS_DIR = ROOT / 'logs'
 
 #: Хост из того же источника, что читает `rxconfig`: на LAN-стенде сервер
@@ -291,7 +290,7 @@ def _http_ready(url: str, *, timeout: float = 2.0) -> bool:
         with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310 - локальный http-URL
             status = int(response.status)
             return _HTTP_OK_MIN <= status < _HTTP_OK_MAX
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except urllib.error.URLError, TimeoutError, OSError:
         return False
 
 
@@ -381,7 +380,7 @@ def _child_env(*, with_s3: bool = True) -> dict[str, str]:
     При `with_s3` процессы переключаются на S3-хранилище исходных байтов;
     endpoint по умолчанию — loopback-порт compose-сервиса `s3`.
     """
-    env = {
+    env: dict[str, str] = {
         **os.environ,
         'SISYPHUS_RUN_EXECUTION_MODE': 'worker',
         'PYTHONUNBUFFERED': '1',

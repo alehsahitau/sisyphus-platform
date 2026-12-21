@@ -9,10 +9,8 @@ import pytest
 from sisyphus_devtools import screenshot
 
 
-def _request(**overrides: object) -> screenshot.CaptureRequest:
-    params: dict[str, object] = {'url': 'http://127.0.0.1:8913/', 'out': Path('shot.png')}
-    params.update(overrides)
-    return screenshot.CaptureRequest(**params)  # type: ignore[arg-type]
+def _request(*, url: str = 'http://127.0.0.1:8913/', out: Path | None = None) -> screenshot.CaptureRequest:
+    return screenshot.CaptureRequest(url=url, out=out if out is not None else Path('shot.png'))
 
 
 def test_viewport_is_parsed() -> None:

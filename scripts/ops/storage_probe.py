@@ -22,11 +22,9 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from scripts.ops.storage_init import (  # noqa: E402 - путь расширяется выше
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
+from scripts.ops.storage_init import (
     DEFAULT_TIMEOUT,
     StorageConfig,
     StorageConfigError,

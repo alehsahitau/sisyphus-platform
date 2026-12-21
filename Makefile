@@ -51,7 +51,7 @@ STAND_WORKERS ?= 1
 
 DB_MGR = $(SH) scripts/db/db_manager.sh
 
-.PHONY: help up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck typecheck-ty test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import
+.PHONY: help up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import
 
 help:
 	@echo Available targets:
@@ -59,7 +59,7 @@ help:
 	@echo   dev                env + deps + db-setup + Reflex UI (worker запускается отдельно)
 	@echo   env                создать environment/.env.local из шаблона, если файла нет
 	@echo   env-prod           проверить наличие environment/.env.prod (несекретная prod-раскладка, в git)
-	@echo   deps               uv sync --frozen
+	@echo   deps               uv sync --locked
 	@echo   db-up              start postgres container and wait until healthy
 	@echo   db-setup           full DB bootstrap via scripts/db/db_manager.sh (init + migrate + cron + status)
 	@echo   db-init            create data layer + langgraph persistence schema
@@ -83,13 +83,13 @@ help:
 	@echo   reflex-run         run Reflex UI in prod mode on :8913
 	@echo   lint               ruff check
 	@echo   fmt                ruff format
-	@echo   typecheck          mypy static type check
+	@echo   typecheck          ty static type check
 	@echo   test               run pytest suite
 	@echo   test-ui            run Playwright E2E acceptance tests for Reflex UI
 	@echo   playwright-install install Chromium browser for Playwright E2E tests
-	@echo   check              ruff check + format --check + mypy + semantic noise + observability lint + noqa policy + pytest + coverage
-	@echo   policy-check       политика подавлений PLC0415/S608 (scripts/quality/ruff_policy.py)
-	@echo   check-fast         быстрый gate: lint, format, mypy, semantic noise, observability lint, contract tests
+	@echo   check              ruff check + format --check + ty + semantic noise + observability lint + noqa policy + pytest + coverage
+	@echo   policy-check       политика подавлений PLC0415/S608 и размера модулей (scripts/quality/{ruff_policy,module_size}.py)
+	@echo   check-fast         быстрый gate: lint, format, ty, semantic noise, observability lint, contract tests
 	@echo   check-db           обязательный DB-gate: схема + все integration-тесты, skip без БД = fail
 	@echo   hooks-install      установить git pre-commit хук с check-fast
 	@echo   hooks-check        проверить, установлен ли хук
@@ -108,10 +108,10 @@ help:
 	@echo   audit-all          pip-audit including dev dependencies
 	@echo   sbom               CycloneDX SBOM of runtime dependencies (logs/devtools/audit)
 	@echo   agent-doctor       read-only окружение, БД, Phoenix, порты (devtools/agent)
-	@echo   agent-check        быстрый контур через dev-toolkit (ruff + mypy + unit/contract)
+	@echo   agent-check        быстрый контур через dev-toolkit (ruff + ty + unit/contract)
 	@echo   agent-diagnose     диагностика запуска: make agent-diagnose RUN_ID=run_id
 	@echo   model-capabilities read-only скаутинг reasoning: make model-capabilities ARGS="--provider deepseek"
-	@echo   agent-toolkit-check lint/mypy/pytest самого devtools/agent
+	@echo   agent-toolkit-check lint/ty/pytest самого devtools/agent
 	@echo   agent-mcp          stdio MCP-сервер dev-toolkit (для клиента, не для человека)
 	@echo   agent-ui-status    preflight UI и активная браузерная сессия
 	@echo   agent-ui-release   снять свой lock браузерной сессии
@@ -251,11 +251,7 @@ fmt:
 	$(UV) run ruff format .
 
 typecheck:
-	$(UV) run mypy --explicit-package-bases src tests scripts
-
-# Дополнительный type-checker: core-срез и baseline, не заменяет mypy.
-typecheck-ty:
-	$(UV) run ty check src/domain src/application src/agent_core src/infrastructure src/bootstrap
+	$(UV) run ty check src tests scripts devtools/audit
 
 # DB-gate: явная тестовая база. Без переменной — понятная инструкция, а не
 # трейсбек pytest; fallback на dev-DSN запрещён.
@@ -300,6 +296,7 @@ check-all:
 # иначе новый `noqa` без причины проходит `make check` незамеченным.
 policy-check:
 	$(UV) run python scripts/quality/ruff_policy.py
+	$(UV) run python scripts/quality/module_size.py --check
 
 # Быстрый контур без внешних сервисов: Chromium-тесты помечены `browser` и
 # измеряются только в `coverage-db`/`test-ui`, а не пропускаются здесь молча.
@@ -365,7 +362,7 @@ model-capabilities:
 agent-toolkit-check:
 	$(UV) run --directory devtools/agent --frozen ruff check .
 	$(UV) run --directory devtools/agent --frozen ruff format --check .
-	$(UV) run --directory devtools/agent --frozen mypy
+	$(UV) run --directory devtools/agent --frozen ty check src tests
 	$(UV) run --directory devtools/agent --frozen pytest
 
 agent-mcp:

@@ -9,7 +9,9 @@ from pathlib import Path
 
 __all__ = ['main']
 
-_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts._bootstrap import REPO_ROOT as _ROOT
+
 _UI_DIR = _ROOT / 'devtools' / 'bench' / 'ui'
 
 

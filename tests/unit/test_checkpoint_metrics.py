@@ -86,7 +86,7 @@ class _FakeCursor:
 
 def test_fetch_usage_parses_db_rows() -> None:
     cursor = _FakeCursor([('thread-a', 2, 100, 60), ('thread-b', 1, 10, 10)])
-    assert metrics._fetch_usage(cursor, 'SELECT') == {  # type: ignore[arg-type]
+    assert metrics._fetch_usage(cursor, 'SELECT') == {  # ty: ignore[invalid-argument-type]  # тестовый двойник _FakeCursor
         'thread-a': TableUsage(rows=2, bytes=100, max_row_bytes=60),
         'thread-b': TableUsage(rows=1, bytes=10, max_row_bytes=10),
     }

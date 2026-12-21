@@ -33,7 +33,7 @@ LOCK_HEARTBEAT_STALE_SECONDS = 3 * LOCK_HEARTBEAT_SECONDS
 PACKAGE_DIR = Path(__file__).resolve().parent
 AGENT_DIR = PACKAGE_DIR.parents[1] if (PACKAGE_DIR.parents[1] / 'config').is_dir() else PACKAGE_DIR
 CONFIG_PATH = resource_dir('config') / 'playwright.toml'
-LOCAL_BIN = AGENT_DIR / 'node_modules' / '.bin' / 'mcp-server-playwright'
+LOCAL_BIN = AGENT_DIR / 'node_modules' / '.bin' / 'playwright-mcp'
 WINDOWS_CHROMIUM = (Path('chrome-win64') / 'chrome.exe', Path('chrome-win') / 'chrome.exe')
 LINUX_CHROMIUM = (Path('chrome-linux') / 'chrome', Path('chrome-linux64') / 'chrome')
 MAC_CHROMIUM = (Path('chrome-mac') / 'Chromium.app' / 'Contents' / 'MacOS' / 'Chromium',)
@@ -61,7 +61,7 @@ def _expected_revision() -> int | None:
         return None
     try:
         payload = json.loads(manifest.read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return None
     for item in payload.get('browsers', []) if isinstance(payload, dict) else []:
         if isinstance(item, dict) and item.get('name') == 'chromium':
@@ -70,7 +70,7 @@ def _expected_revision() -> int | None:
                 return None
             try:
                 return int(raw)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 return None
     return None
 
@@ -117,7 +117,7 @@ def _pinned_version(package: str) -> str:
     manifest = AGENT_DIR / 'package.json'
     try:
         payload = json.loads(manifest.read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return ''
     if not isinstance(payload, dict):
         return ''
@@ -179,18 +179,18 @@ def read_lock() -> dict[str, Any] | None:
     try:
         payload = json.loads(path.read_text(encoding='utf-8'))
         stat = path.stat()
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return None
     if not isinstance(payload, dict):
         return None
     started = payload.get('started_at', '')
     try:
         age = (datetime.now(tz=UTC) - datetime.fromisoformat(started)).total_seconds()
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         age = LOCK_STALE_SECONDS + 1
     try:
         pid = int(payload.get('pid', 0))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if payload.get('heartbeat'):
         silence = (datetime.now(tz=UTC) - datetime.fromtimestamp(stat.st_mtime, tz=UTC)).total_seconds()
@@ -337,7 +337,7 @@ def _heartbeat(stop: threading.Event) -> None:
     while not stop.wait(LOCK_HEARTBEAT_SECONDS):
         try:
             payload = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             return
         if payload.get('pid') != os.getpid():
             return

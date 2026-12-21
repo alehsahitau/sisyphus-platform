@@ -62,8 +62,9 @@ class Result:
 
     def emit(self) -> int:
         """Напечатать JSON и вернуть код выхода для `SystemExit`."""
-        if hasattr(sys.stdout, 'reconfigure'):
-            sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        reconfigure = getattr(sys.stdout, 'reconfigure', None)
+        if callable(reconfigure):
+            reconfigure(encoding='utf-8', errors='replace')
         print(json.dumps(self.as_dict(), ensure_ascii=False, indent=2))
         return EXIT_CODES[self.status]
 

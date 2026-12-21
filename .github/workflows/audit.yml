@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.12', '3.14.10']
+        python-version: ['3.14.10']
     steps:
       # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
       # в sha256-репо, поэтому дерево забирает ручной shallow clone.
@@ -40,7 +40,7 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
       - name: Types
-        run: uv run mypy --explicit-package-bases src tests scripts
+        run: uv run ty check src tests scripts devtools/audit
       - name: Install PDF font
         run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
       - name: Unit and contract tests
@@ -51,14 +51,13 @@ jobs:
         run: uv run python scripts/quality/observability_lint.py
       - name: Suppression policy
         run: uv run python scripts/quality/ruff_policy.py
+      - name: Module size policy
+        run: uv run python scripts/quality/module_size.py --check
 
-  # Coverage-контур измеряет branch coverage того же unit/contract набора с порогом 75.
   ty:
-    # Дополнительный type-checker. Non-blocking, пока baseline core-среза не сведён;
-    # mypy остаётся обязательным гейтом.
+    # Обязательный full-scope type-check ty (src/tests/scripts/devtools/audit).
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
     steps:
       # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
       # в sha256-репо, поэтому дерево забирает ручной shallow clone.
@@ -69,8 +68,8 @@ jobs:
         with:
           python-version: '3.14.10'
       - run: uv sync --locked
-      - name: ty core
-        run: make typecheck-ty
+      - name: ty check
+        run: uv run ty check src tests scripts devtools/audit
 
   devtools-agent:
     # Отдельный проект: свой uv.lock и strict-конфиг, корневой gate его не линтит.
@@ -84,7 +83,7 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: '3.12'
+          python-version: '3.14.10'
       - name: Toolkit gate
         run: make agent-toolkit-check
 
@@ -96,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.12', '3.14.10']
+        python-version: ['3.14.10']
     steps:
       # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
       # в sha256-репо, поэтому дерево забирает ручной shallow clone.
@@ -133,7 +132,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_DB: sisyphus_dev
           POSTGRES_USER: sisyphus_user
@@ -175,7 +174,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_DB: sisyphus_dev
           POSTGRES_USER: sisyphus_user
@@ -225,7 +224,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_DB: sisyphus_dev
           POSTGRES_USER: sisyphus_user
@@ -262,7 +261,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-client
       - name: Start PostgreSQL 16 client container
-        run: docker run -d --network host --name pg-client postgres:16 sleep infinity
+        run: docker run -d --network host --name pg-client postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea sleep infinity
       - name: Create drill databases
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
@@ -310,7 +309,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_DB: sisyphus_dev
           POSTGRES_USER: sisyphus_user
@@ -406,7 +405,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_DB: sisyphus_dev
           POSTGRES_USER: sisyphus_user

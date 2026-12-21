@@ -46,7 +46,7 @@ def _limits(**overrides: object) -> Limits:
         'require_replica': False,
     }
     values.update(overrides)
-    return Limits(**values)  # type: ignore[arg-type]
+    return Limits(**values)
 
 
 class _SeqCursor:
@@ -159,20 +159,20 @@ def test_replication_lag_threshold_and_missing_replica() -> None:
 
 
 def test_archive_failures_and_staleness_apply_only_when_archive_is_on() -> None:
-    off = {'archive_mode': 'off', 'failed_count': 3, 'last_archive_age_seconds': None}
+    off: dict[str, object] = {'archive_mode': 'off', 'failed_count': 3, 'last_archive_age_seconds': None}
     assert build_violations(_snapshot(archiving=off), _limits()) == []
 
-    failed = {'archive_mode': 'on', 'failed_count': 1, 'last_archive_age_seconds': 10.0}
+    failed: dict[str, object] = {'archive_mode': 'on', 'failed_count': 1, 'last_archive_age_seconds': 10.0}
     assert [item['metric'] for item in build_violations(_snapshot(archiving=failed), _limits())] == [
         'archiving.failed_count'
     ]
 
-    never = {'archive_mode': 'on', 'failed_count': 0, 'last_archive_age_seconds': None}
+    never: dict[str, object] = {'archive_mode': 'on', 'failed_count': 0, 'last_archive_age_seconds': None}
     assert [item['metric'] for item in build_violations(_snapshot(archiving=never), _limits())] == [
         'archiving.last_archive_age_seconds'
     ]
 
-    stale = {'archive_mode': 'on', 'failed_count': 0, 'last_archive_age_seconds': 3601.0}
+    stale: dict[str, object] = {'archive_mode': 'on', 'failed_count': 0, 'last_archive_age_seconds': 3601.0}
     assert [item['metric'] for item in build_violations(_snapshot(archiving=stale), _limits())] == [
         'archiving.last_archive_age_seconds'
     ]

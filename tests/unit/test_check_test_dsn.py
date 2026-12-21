@@ -10,12 +10,12 @@ if TYPE_CHECKING:
     import pytest
 
 
-def test_missing_dsn_explains_what_to_set(monkeypatch: pytest.MonkeyPatch, capsys: object) -> None:
+def test_missing_dsn_explains_what_to_set(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """Без переменной гейт падает кодом 2 и называет переменную, а не стек."""
     monkeypatch.delenv(_ENV, raising=False)
 
     assert main() == 2
-    captured = capsys.readouterr()  # type: ignore[attr-defined]
+    captured = capsys.readouterr()
     assert _ENV in captured.err
     assert 'make.exe db-setup' in captured.err
 

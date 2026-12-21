@@ -18,6 +18,11 @@ def test_fast_scope_runs_expected_steps() -> None:
     assert names == ['lint', 'format', 'types', 'tests']
 
 
+def test_fast_scope_typecheck_uses_ty() -> None:
+    steps = dict(commands.FAST_STEPS)
+    assert steps['types'] == ['run', 'ty', 'check', 'src', 'tests']
+
+
 def test_unknown_scope_fails() -> None:
     result = commands.check(scope='all')
     assert (result.status, result.reason) == ('failed', 'unknown_scope')

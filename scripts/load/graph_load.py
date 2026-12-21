@@ -12,8 +12,6 @@ DSN обязателен и не берётся из `DATABASE_URL`: скрип�
 удаляет только свои thread_id. Код выхода: 0 — успех, 2 — конфигурация/БД.
 """
 
-# ruff: noqa: E402 - sys.path расширяется до импорта src.*
-
 from __future__ import annotations
 
 import argparse
@@ -31,12 +29,8 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import SecretStr
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from scripts._errors import sanitize_error
 from src.agent_core.persistence import PersistenceConfig, create_postgres_persistence
 from src.agent_core.registry import default_registry, register_default_specs

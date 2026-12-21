@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import os
 import shutil
-from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from sisyphus_devtools.environment import clean_env, dotenv_candidates
+from sisyphus_devtools.environment import clean_env, normalize_dsn, read_dotenv_value
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -32,38 +31,19 @@ __all__ = [
 ]
 
 _LOCAL_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
-_DSN_FILES = ('DATABASE_URL',)
-
-
-def _repo_root() -> Path:
-    """Корень репозитория (`devtools/agent/src/sisyphus_devtools` → 4 уровня)."""
-    return Path(__file__).resolve().parents[4]
 
 
 def read_env_value(name: str, *, env: Mapping[str, str] | None = None) -> str:
-    """Прочитать значение из окружения, затем из dotenv-файлов стенда.
+    """Прочитать значение из окружения, затем из разрешённых dotenv-файлов стенда.
 
-    Порядок файлов тот же, что у приложения (`environment/.env.local` →
-    `.env.<APP_ENV>` → `.env`, затем legacy корневой `.env`): прокси не должен
-    подключаться к другой БД, чем UI и worker.
+    Порядок файлов и фильтр ключей те же, что у диагностики (`environment.py`):
+    прокси не должен подключаться к другой БД, чем UI и worker.
     """
     source = env if env is not None else os.environ
     value = source.get(name, '').strip()
     if value:
         return value
-    for env_file in dotenv_candidates(_repo_root()):
-        if not env_file.is_file():
-            continue
-        for line in env_file.read_text(encoding='utf-8', errors='replace').splitlines():
-            stripped = line.strip()
-            if stripped.startswith(f'{name}='):
-                return stripped.split('=', 1)[1].strip().strip('"').strip("'")
-    return ''
-
-
-def normalize_dsn(dsn: str) -> str:
-    """Привести SQLAlchemy-DSN к виду, который понимает `postgres-mcp`."""
-    return dsn.replace('postgresql+asyncpg://', 'postgresql://').replace('postgresql+psycopg://', 'postgresql://')
+    return read_dotenv_value(name) or ''
 
 
 def is_local_dsn(dsn: str) -> bool:
@@ -111,10 +91,8 @@ def run_postgres(*, env: Mapping[str, str] | None = None) -> None:
         ValueError: DSN отсутствует или не локальный.
     """
     source = env if env is not None else os.environ
-    dsn = read_env_value(_DSN_FILES[0], env=source)
+    dsn = read_env_value('DATABASE_URL', env=source)
     require_local_dsn(dsn)
-    # Дочерний процесс получает только разрешённые переменные окружения:
-    # иначе сторонний MCP-сервер наследует ключи провайдеров и чужие секреты.
     child_env = clean_env()
     child_env['DATABASE_URI'] = normalize_dsn(dsn)
     os.execvpe(postgres_argv()[0], postgres_argv(), child_env)  # noqa: S606 - намеренная замена процесса

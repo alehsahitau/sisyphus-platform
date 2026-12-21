@@ -28,11 +28,9 @@ from botocore.exceptions import BotoCoreError, ClientError
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from scripts._errors import sanitize_error  # noqa: E402 - путь расширяется выше
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
+from scripts._errors import sanitize_error
 
 __all__ = ['main']
 
@@ -245,7 +243,7 @@ def _wait_for_endpoint(operation: Callable[[], None], timeout: float) -> None:
         try:
             operation()
             return
-        except (BotoCoreError, OSError):
+        except BotoCoreError, OSError:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))

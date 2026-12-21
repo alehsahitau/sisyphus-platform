@@ -81,6 +81,14 @@ _GATES: tuple[tuple[str, Any, str], ...] = (
 )
 
 
+@pytest.fixture(scope='session', autouse=True)
+def _installed_i18n_catalog() -> None:
+    """Установить каталог подписей один раз, как точка входа в процессе."""
+    from src.infrastructure.config.i18n_files import install_catalog_files  # noqa: PLC0415 - импорт только на время прогона
+
+    install_catalog_files()
+
+
 @pytest.fixture(autouse=True)
 def _isolated_config_cache() -> Iterator[None]:
     """Сбросить кэш `BaseAppConfig` до и после каждого теста.

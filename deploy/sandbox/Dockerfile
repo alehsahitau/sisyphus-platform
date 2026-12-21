@@ -1,6 +1,6 @@
 # Материализованный workspace для опционального sandbox-профиля.
-# Python 3.12 даёт shell/coreutils и python3, необходимые BaseSandbox.
-FROM python:3.12-slim
+# Python 3.14.10 даёт shell/coreutils и python3, необходимые BaseSandbox.
+FROM python:3.14.10-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 
@@ -21,11 +21,11 @@ RUN pip install --no-cache-dir --disable-pip-version-check \
     openpyxl==3.1.5 \
     duckdb==2.0.1 \
     matplotlib==3.11.2 \
-    pypdf==7.2.0 \
-    PyYAML==6.0.4 \
+    pypdf==7.4.2 \
+    PyYAML==6.0.5 \
     requests==2.34.2 \
     pytest==9.2.0 \
-    playwright==1.65.2
+    playwright==1.66.1
 
 RUN python -m playwright install --with-deps chromium \
     && chmod -R a+rX /opt/playwright \

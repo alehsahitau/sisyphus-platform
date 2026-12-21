@@ -73,7 +73,7 @@ if [ "$mode" = "staged" ]; then
     fi
     run "$UV_BIN" run ruff check "$@"
     run "$UV_BIN" run ruff format --check "$@"
-    run "$UV_BIN" run mypy --explicit-package-bases "$@"
+    run "$UV_BIN" run ty check "$@"
     if [ "$quiet" = "yes" ]; then
         noise=$("$UV_BIN" run python scripts/quality/semantic_noise.py "$@" 2>&1) || {
             echo "$noise"
@@ -90,7 +90,7 @@ if [ "$mode" = "staged" ]; then
 else
     run "$UV_BIN" run ruff check .
     run "$UV_BIN" run ruff format --check .
-    run "$UV_BIN" run mypy --explicit-package-bases src tests scripts devtools/audit
+    run "$UV_BIN" run ty check src tests scripts devtools/audit
     if [ "$quiet" = "yes" ]; then
         noise=$("$UV_BIN" run python scripts/quality/semantic_noise.py 2>&1) || {
             echo "$noise"

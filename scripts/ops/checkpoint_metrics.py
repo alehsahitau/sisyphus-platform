@@ -28,17 +28,13 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, LiteralString
 
 import psycopg
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from scripts._errors import sanitize_error  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
+from scripts._errors import sanitize_error
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -265,7 +261,7 @@ def _require_relations(cur: psycopg.Cursor[Any], names: Sequence[str]) -> None:
         raise MetricsError(f'в БД нет обязательных таблиц: {", ".join(missing)}')
 
 
-def _fetch_usage(cur: psycopg.Cursor[Any], sql: str) -> dict[str, TableUsage]:
+def _fetch_usage(cur: psycopg.Cursor[Any], sql: LiteralString) -> dict[str, TableUsage]:
     cur.execute(sql)
     usage: dict[str, TableUsage] = {}
     for thread_id, row_count, byte_count, max_row_bytes in cur.fetchall():

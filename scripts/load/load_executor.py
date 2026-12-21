@@ -8,8 +8,6 @@ LLM. Запускается в prod-like стенде вместо run-worker'а
 Задержка хода задаётся `LOADTEST_LATENCY_SEC` (по умолчанию 0.2 с).
 """
 
-# ruff: noqa: E402 - sys.path расширяется до импорта src.*
-
 from __future__ import annotations
 
 import asyncio
@@ -18,12 +16,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from src.application.events import EventKind, RunStatus, RuntimeEvent
 from src.bootstrap import create_bootstrap_container
 from src.infrastructure.config.env import load_env_file

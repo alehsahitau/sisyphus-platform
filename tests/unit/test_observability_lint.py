@@ -1,9 +1,10 @@
-"""Тесты политики наблюдаемости: L1 (FATAL) и L2 (молчаливый `except`).
+"""Тесты политики наблюдаемости: L1 (FATAL), L2 (молчаливый `except`) и L3.
 
 Проверяется поведение сканера на синтетических файлах, а не текст скрипта:
-изменение правила (allowlist, `noqa`, набор «тихих» вызовов) должно менять
-результат. Корень репозитория подменяется на `tmp_path`, поэтому путь файла
-остаётся относимым к allowlist тем же способом, что и в рабочем дереве.
+изменение правила (allowlist, `noqa`, набор «тихих» вызовов, импортированные
+алиасы, контрольный поток, `suppress`) должно менять результат. Корень
+репозитория подменяется на `tmp_path`, поэтому путь файла остаётся относимым к
+allowlist тем же способом, что и в рабочем дереве.
 """
 
 from __future__ import annotations
@@ -24,10 +25,15 @@ def _scan(
     source: str,
     *,
     rel: str = 'src/app.py',
+    extra_files: dict[str, str] | None = None,
 ) -> list[lint.Finding]:
     """Записать `source` по пути `rel` в подменённом корне и прогнать сканер."""
     monkeypatch.setattr(lint, 'REPO_ROOT', tmp_path)
     monkeypatch.setattr(lint, 'SRC_ROOT', tmp_path / 'src')
+    for extra_rel, extra_source in (extra_files or {}).items():
+        extra_path = tmp_path / extra_rel
+        extra_path.parent.mkdir(parents=True, exist_ok=True)
+        extra_path.write_text(extra_source, encoding='utf-8')
     path = tmp_path / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding='utf-8')
@@ -148,17 +154,163 @@ def test_l2_except_with_user_notice_and_cleanup_is_warning(
     assert findings[0].error is False
 
 
-def test_main_fails_on_l1_and_passes_on_l2_only(
+def test_l2_imported_logging_alias_is_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Импортированный алиас функции, которая сама логирует, — не молчаливый `except`."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'from src.tools.envelope import fail_envelope as _fail\n\n'
+        'def run() -> str:\n'
+        '    try:\n'
+        '        work()\n'
+        '    except ValueError as exc:\n'
+        '        return _fail(exc.code)\n'
+        '    return "ok"\n',
+        extra_files={
+            'src/tools/envelope.py': (
+                'def fail_envelope(code: str) -> str:\n'
+                '    _log.warning("отказ", extra={"code": code})\n'
+                '    return code\n'
+            )
+        },
+    )
+
+    assert findings == []
+
+
+def test_l2_imported_helper_that_logs_only_on_except_stays_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Helper, логирующий лишь при своём сбое, не гарантирует след исходной ошибки."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'from src.tools.status import read_status as status\n\n'
+        'def run() -> None:\n'
+        '    try:\n'
+        '        work()\n'
+        '    except BusyError:\n'
+        '        status()\n',
+        extra_files={
+            'src/tools/status.py': (
+                'def read_status() -> None:\n'
+                '    try:\n'
+                '        query()\n'
+                '    except ValueError as exc:\n'
+                '        _log.warning("сбой", extra={"error_type": type(exc).__name__})\n'
+            )
+        },
+    )
+
+    assert _rules(findings) == ['L2']
+
+
+def test_l2_local_logging_helper_is_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Локальный helper, который на каждом пути пишет лог, не считается молчаливым."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'def _log_failure(exc: Exception) -> None:\n'
+        '    if isinstance(exc, ValueError):\n'
+        '        _log.error("сбой", extra={"error_type": type(exc).__name__})\n'
+        '        return\n'
+        '    _log.warning("отказ", extra={"error_type": type(exc).__name__})\n\n'
+        'def run() -> None:\n'
+        '    try:\n'
+        '        work()\n'
+        '    except ValueError as exc:\n'
+        '        _log_failure(exc)\n',
+    )
+
+    assert findings == []
+
+
+def test_l3_control_flow_handler_is_warning_not_l2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Обработчик только контрольного потока виден как L3, а не L2."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'import asyncio\n'
+        'async def run() -> None:\n'
+        '    try:\n'
+        '        await work()\n'
+        '    except asyncio.CancelledError:\n'
+        '        raise\n'
+        '    async for item in items:\n'
+        '        try:\n'
+        '            await work(item)\n'
+        '        except TimeoutError:\n'
+        '            continue\n',
+    )
+
+    assert _rules(findings) == ['L3', 'L3']
+    assert all(item.error is False for item in findings)
+
+
+def test_l3_control_flow_with_real_error_stays_l2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Смешанный набор с реальной ошибкой не маскируется под контрольный поток."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'try:\n    run()\nexcept (TimeoutError, OSError) as exc:\n    return f"{type(exc).__name__}"\n',
+    )
+
+    assert _rules(findings) == ['L2']
+
+
+def test_l3_control_flow_with_log_is_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Залогированный таймаут не требует отдельного предупреждения."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'try:\n    run()\nexcept TimeoutError as exc:\n    _log.warning("таймаут", extra={"error_type": type(exc).__name__})\n',
+    )
+
+    assert findings == []
+
+
+def test_l3_contextlib_suppress_is_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`contextlib.suppress` без `noqa` — предупреждение L3, не ошибка."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'import contextlib\ndef run() -> None:\n    with contextlib.suppress(Exception):\n        work()\n',
+    )
+
+    assert _rules(findings) == ['L3']
+    assert findings[0].error is False
+
+
+def test_l3_imported_suppress_with_noqa_is_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Импортированный `suppress` с `noqa` и причиной снимает L3."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'from contextlib import suppress as quiet\n'
+        'def run() -> None:\n'
+        '    with quiet(Exception):  # noqa: S110 - очистка не влияет на сценарий\n'
+        '        work()\n',
+    )
+
+    assert findings == []
+
+
+def test_main_fails_on_l1_and_passes_on_l2_l3_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Код возврата: L1 — 1, только L2 — 0."""
+    """Код возврата: L1 — 1, только L2/L3 — 0."""
     monkeypatch.setattr(lint, 'REPO_ROOT', tmp_path)
     monkeypatch.setattr(lint, 'SRC_ROOT', tmp_path / 'src')
     (tmp_path / 'src').mkdir()
     (tmp_path / 'src' / 'warning_only.py').write_text(
         'try:\n    run()\nexcept ValueError:\n    self._fail(exc)\n',
+        encoding='utf-8',
+    )
+    (tmp_path / 'src' / 'control_flow.py').write_text(
+        'try:\n    run()\nexcept TimeoutError:\n    return\n',
         encoding='utf-8',
     )
 

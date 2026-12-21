@@ -23,13 +23,9 @@ from typing import TYPE_CHECKING, Any
 
 import psycopg
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from scripts._errors import sanitize_error  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
+from scripts._errors import sanitize_error
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -280,17 +276,17 @@ def _collect(
     )
     triggers.update(
         evaluate_checkpoints(
-            max_thread_bytes=measured.get('checkpoint_max_thread_bytes'),  # type: ignore[arg-type]
-            aget_state_p95_ms=measured.get('aget_state_p95_ms'),  # type: ignore[arg-type]
+            max_thread_bytes=measured.get('checkpoint_max_thread_bytes'),
+            aget_state_p95_ms=measured.get('aget_state_p95_ms'),
         )
     )
     triggers.update(
         evaluate_polling(
-            qps=measured.get('polling_qps'),  # type: ignore[arg-type]
-            pool_wait_p95_ms=measured.get('pool_wait_p95_ms'),  # type: ignore[arg-type]
+            qps=measured.get('polling_qps'),
+            pool_wait_p95_ms=measured.get('pool_wait_p95_ms'),
         )
     )
-    triggers.update(evaluate_ui_replicas(measured.get('ui_replicas')))  # type: ignore[arg-type]
+    triggers.update(evaluate_ui_replicas(measured.get('ui_replicas')))
     return measured, triggers
 
 

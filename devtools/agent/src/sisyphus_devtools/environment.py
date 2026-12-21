@@ -257,12 +257,17 @@ def read_dotenv_value(key: str) -> str | None:
     return None
 
 
+def normalize_dsn(dsn: str) -> str:
+    """Привести SQLAlchemy-DSN к виду, который понимают psycopg и `postgres-mcp`."""
+    return DRIVER_SUFFIX.sub('postgresql://', dsn)
+
+
 def database_dsn() -> str | None:
     """Вернуть DSN из окружения или `.env`; драйвер нормализуется к `postgresql`."""
     raw = os.environ.get('DATABASE_URL') or read_dotenv_value('DATABASE_URL')
     if not raw:
         return None
-    return DRIVER_SUFFIX.sub('postgresql://', raw.strip())
+    return normalize_dsn(raw.strip())
 
 
 def phoenix_base_url() -> str:

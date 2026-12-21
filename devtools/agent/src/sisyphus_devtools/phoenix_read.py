@@ -89,7 +89,7 @@ def _metadata(attributes: dict[str, Any]) -> dict[str, Any]:
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
+        except json.JSONDecodeError, ValueError:
             return {}
     if not isinstance(parsed, dict):
         return {}
@@ -124,7 +124,7 @@ def _matches(span: dict[str, Any], run_id: str) -> bool:
         return False
     if _metadata(attributes).get('run_id') == run_id:
         return True
-    return attributes.get('run_id') == run_id
+    return bool(attributes.get('run_id') == run_id)
 
 
 def trace(run_id: str, project: str | None = None, limit: int = 1000) -> Result:

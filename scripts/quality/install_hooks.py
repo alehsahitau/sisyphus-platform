@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 _MARKER = '# sisyphus-quality-gate'
 _HOOK = f"""#!/bin/sh
 {_MARKER}
-# Быстрый gate: ruff, format, mypy, semantic noise, observability lint, contract tests.
+# Быстрый gate: ruff, format, ty, semantic noise, observability lint, contract tests.
 # Полный гейт — `make check`; обход — `git commit --no-verify`.
 exec sh "$(git rev-parse --show-toplevel)/scripts/quality/pre_commit.sh" --staged --quiet
 """

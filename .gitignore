@@ -8,7 +8,7 @@ dist/
 
 # Tests и инструменты
 .pytest_cache/
-.mypy_cache/
+.ty_cache/
 .ruff_cache/
 .coverage
 coverage.xml

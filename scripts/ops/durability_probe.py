@@ -40,13 +40,9 @@ from typing import TYPE_CHECKING
 
 import psycopg
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from scripts._errors import sanitize_error  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
+from scripts._errors import sanitize_error
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence

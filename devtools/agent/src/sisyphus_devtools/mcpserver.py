@@ -42,7 +42,7 @@ def doctor() -> dict[str, Any]:
 
 @server.tool()
 def check(scope: Literal['fast', 'ui'] = 'fast', timeout_seconds: float | None = None) -> dict[str, Any]:
-    """Запустить быстрый контур (ruff/mypy/unit) или UI-приёмку с preflight."""
+    """Запустить быстрый контур (ruff/ty/unit) или UI-приёмку с preflight."""
     return _payload(commands.check(scope=scope, timeout=timeout_seconds))
 
 

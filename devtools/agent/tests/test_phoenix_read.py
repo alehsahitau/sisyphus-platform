@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, cast
 
 import pytest
@@ -20,7 +21,7 @@ class FakeSpans:
 
 
 class FakeProjects:
-    def list(self) -> list[dict[str, str]]:
+    def list(self) -> Sequence[dict[str, str]]:
         return [{'id': 'p1', 'name': 'sisyphus'}]
 
 

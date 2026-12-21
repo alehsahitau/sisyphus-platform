@@ -6,6 +6,7 @@ import socket
 import sys
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 from scripts.dev import dev_stack
@@ -324,9 +325,9 @@ def test_ui_build_failure_is_retried_once(monkeypatch: pytest.MonkeyPatch, tmp_p
         def stop(self) -> None:
             pass
 
-    def _wait(ui: object, *, timeout: float) -> None:
+    def _wait(ui: Any, *, timeout: float) -> None:
         del timeout
-        waits.append(ui.log_path)  # type: ignore[attr-defined]
+        waits.append(ui.log_path)
         if len(waits) == 1:
             raise RuntimeError('Процесс «UI» завершился при старте')
 
@@ -334,8 +335,8 @@ def test_ui_build_failure_is_retried_once(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.setattr(dev_stack, '_Background', _FakeUi)
     monkeypatch.setattr(dev_stack, '_wait_ui', _wait)
 
-    background: list[object] = []
-    dev_stack._launch_ui(timeout=1.0, background=background, with_s3=True)  # type: ignore[arg-type]
+    background: list[Any] = []
+    dev_stack._launch_ui(timeout=1.0, background=background, with_s3=True)
 
     assert starts == ['ui', 'ui']
     assert len(waits) == 2

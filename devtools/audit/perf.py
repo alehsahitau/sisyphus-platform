@@ -269,7 +269,7 @@ def _plain_dsn() -> str:
 async def _database_available() -> bool:
     try:
         connection = await asyncpg.connect(dsn=_plain_dsn(), timeout=3.0)
-    except (OSError, asyncpg.PostgresError):
+    except OSError, asyncpg.PostgresError:
         return False
     await connection.close()
     return True
@@ -376,8 +376,9 @@ async def _pg_snapshot_body(state: Any) -> int:
 class _FastExecutor:
     """Детерминированный исполнитель хода: две дельты, финал и терминал, без LLM."""
 
-    async def stream(self, _request: Any) -> AsyncIterator[RuntimeEvent]:
+    async def stream(self, request: Any) -> AsyncIterator[RuntimeEvent]:
         """Отдать фиксированный поток событий без задержек."""
+        del request
         yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'Го'})
         yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'тово'})
         yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': 'Готово'})
@@ -387,8 +388,9 @@ class _FastExecutor:
 class _NoResumer:
     """Resume в этих сценариях не используется."""
 
-    async def resume(self, _request: Any) -> AsyncIterator[RuntimeEvent]:
+    async def resume(self, request: Any) -> AsyncIterator[RuntimeEvent]:
         """Не вызывается: сценарии исполняют только новые ходы."""
+        del request
         return
         yield  # pragma: no cover - делает функцию async-генератором
 
