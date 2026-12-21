@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,unused-ignore"
+# ty: ignore[missing-argument, unknown-argument]
 """Раздел «Исследования»: загрузка, запуск, отмена, результат и опрос.
 
 Проверки идут без Reflex-рантайма: состояние создаётся внутренним флагом,
@@ -36,7 +36,7 @@ _NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 
 def _state() -> ResearchTasksState:
     """Свежее состояние исследований."""
-    return ResearchTasksState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    return ResearchTasksState(_reflex_internal_init=True, init_substates=False)
 
 
 def _task(
@@ -857,7 +857,7 @@ async def test_workspace_research_section_loads_and_resets(monkeypatch: pytest.M
     monkeypatch.setattr(WorkspaceState, 'get_state', _get_state)
 
     # Act: загрузка раздела.
-    await workspace._load_section(container, user_id=_USER)  # type: ignore[arg-type]
+    await workspace._load_section(container, user_id=_USER)
 
     # Assert: язык и карточки пришли в состояние раздела.
     assert research.locale == 'en'

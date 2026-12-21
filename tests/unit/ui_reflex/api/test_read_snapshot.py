@@ -1,4 +1,4 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
+# ty: ignore[invalid-argument-type]
 """`GET /api/v1/conversations/{id}/snapshot`: части снимка и DTO allow-list."""
 
 from __future__ import annotations

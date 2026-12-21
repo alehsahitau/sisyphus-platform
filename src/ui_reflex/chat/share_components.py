@@ -10,7 +10,9 @@ import reflex as rx
 
 from src.ui_reflex.blocks.chat import message_bubble
 from src.ui_reflex.chat.share_state import SharedChatState
-from src.ui_reflex.design.layout import BORDERS, BRAND, LAYOUT, RADII, SPACE
+from src.ui_reflex.design.badges import status_badge
+from src.ui_reflex.design.headings import page_title
+from src.ui_reflex.design.layout import BORDERS, BRAND, LAYOUT, RADII, SPACE, TYPE
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
 
@@ -21,8 +23,8 @@ def _error_card() -> rx.Component:
     """Отказ без подсказки, существовал ли разговор."""
     component: rx.Component = rx.card(
         rx.vstack(
-            rx.heading(t('chat.share.page_denied'), as_='h1', size='5'),
-            rx.text(SharedChatState.notice, size='2', color=TOKENS.text_muted),
+            page_title(t('chat.share.page_denied')),
+            rx.text(SharedChatState.notice, font_size=TYPE.body, color=TOKENS.text_muted),
             rx.link(t('chat.share.to_workspace'), href='/today'),
             spacing='3',
             align_items='start',
@@ -37,12 +39,12 @@ def _transcript() -> rx.Component:
     """Замороженный срез: заголовок разговора и сообщения."""
     component: rx.Component = rx.vstack(
         rx.vstack(
-            rx.heading(SharedChatState.conversation_title, as_='h1', size='6'),
+            page_title(SharedChatState.conversation_title),
             rx.cond(
                 SharedChatState.shared_at_label != '',
                 rx.text(
                     f'{t("chat.share.snapshot")} {SharedChatState.shared_at_label}',
-                    size='1',
+                    font_size=TYPE.meta,
                     color=TOKENS.text_subtle,
                 ),
             ),
@@ -55,7 +57,7 @@ def _transcript() -> rx.Component:
                 rx.cond(
                     SharedChatState.has_messages,
                     rx.foreach(SharedChatState.messages, message_bubble),
-                    rx.text(t('chat.share.empty'), size='2', color=TOKENS.text_subtle),
+                    rx.text(t('chat.share.empty'), font_size=TYPE.body, color=TOKENS.text_subtle),
                 ),
                 spacing='2',
                 width='100%',
@@ -72,7 +74,7 @@ def _transcript() -> rx.Component:
         ),
         rx.text(
             t('chat.share.read_only_note'),
-            size='1',
+            font_size=TYPE.meta,
             color=TOKENS.text_subtle,
         ),
         spacing='4',
@@ -89,13 +91,13 @@ def shared_page() -> rx.Component:
             rx.hstack(
                 rx.vstack(
                     # Название продукта — знак, а не структурный заголовок страницы.
-                    rx.heading(BRAND.name, as_='p', size='5'),
-                    rx.text(t('chat.share.by_link'), size='2', color=TOKENS.text_muted),
+                    rx.text(BRAND.name, font_size=TYPE.lead, weight='bold'),
+                    rx.text(t('chat.share.by_link'), font_size=TYPE.body, color=TOKENS.text_muted),
                     spacing='0',
                     align_items='start',
                 ),
                 rx.spacer(),
-                rx.badge(t('chat.share.read_only'), variant='soft', size='2'),
+                status_badge(t('chat.share.read_only'), 'neutral', size='2'),
                 width='100%',
                 align='center',
             ),

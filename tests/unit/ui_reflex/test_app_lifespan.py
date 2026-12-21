@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 import src.ui_reflex.app as app_module
@@ -12,7 +14,8 @@ def test_reflex_app_registers_pg_bootstrap_lifespan() -> None:
     """Смонтированный `auth_app` lifespan не исполняется; задача — на `rx.App`."""
     registered = {getattr(task, '__wrapped__', task) for task in app._lifespan_tasks}
 
-    assert _bootstrap_lifespan.__wrapped__ in registered  # type: ignore[attr-defined]  # asynccontextmanager wrapper
+    lifespan: Any = _bootstrap_lifespan
+    assert lifespan.__wrapped__ in registered  # asynccontextmanager wrapper
 
 
 @pytest.mark.asyncio

@@ -22,7 +22,7 @@ from src.ui_reflex.projection.chat import (
     terminal_notice,
     terminal_restore_notice,
 )
-from src.ui_reflex.projection.status import RUN_STATUS_TONES, run_status_label
+from src.ui_reflex.projection.status import RUN_STATUS_KEYS, RUN_STATUS_TONES, run_status_label
 from src.ui_reflex.projection.types import SubagentCardView
 from src.ui_reflex.projection.workspace import (
     approval_view,
@@ -41,6 +41,7 @@ __all__ = [
     'MAX_ARGS_PREVIEW',
     'MAX_CARD_TEXT',
     'MAX_RESULT_PREVIEW',
+    'RUN_STATUS_KEYS',
     'RUN_STATUS_TONES',
     'STOP_STATUSES',
     'ChatView',

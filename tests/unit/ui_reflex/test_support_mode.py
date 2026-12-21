@@ -18,12 +18,12 @@ if TYPE_CHECKING:
 
 def _support() -> SupportChatState:
     """Свежий `SupportChatState` без Reflex-инициализации подсостояний."""
-    return SupportChatState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    return SupportChatState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
 
 
 def _chat() -> ChatState:
     """Свежий `ChatState` без Reflex-инициализации подсостояний."""
-    return ChatState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    return ChatState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
 
 
 async def test_start_support_opens_widget_with_pinned_agent(monkeypatch: pytest.MonkeyPatch) -> None:

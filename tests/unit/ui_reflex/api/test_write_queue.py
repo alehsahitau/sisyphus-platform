@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """`POST /runs/{id}/messages`: очередь, повтор ключа и стабильные причины отказа."""
 
 from __future__ import annotations

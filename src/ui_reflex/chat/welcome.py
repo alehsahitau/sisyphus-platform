@@ -6,9 +6,10 @@
 потому что стартовый экран тоже переключается вместе с языком.
 
 Переключатель агентов читает каталог из application (`ChatState.agent_options`):
-UI не импортирует `agent_core` и не держит вторую копию подписей. Карточка
-выбирает своего агента, иначе первый же ход ушёл бы в дефолтного, пока текст
-описывает другую роль.
+UI не импортирует `agent_core` и не держит вторую копию подписей. При одном
+общем агенте переключатель не рисуется вовсе, а несколько опций сохраняют
+прежний выбор для будущих продуктовых ролей. Карточки-подсказки заполняют
+черновик сценария через i18n и не меняют выбранного агента.
 
 Глиф мотива — нейтральный `text_primary`: коралл закреплён за действием, а
 стартовый экран не должен выглядеть предупреждением.
@@ -32,13 +33,12 @@ __all__ = ['WELCOME_STARTERS', 'WELCOME_TITLE', 'welcome_block']
 #: Ключ заголовка стартового экрана: одна крупная строка вместо дублирующего «Ассистент».
 WELCOME_TITLE = 'chat.welcome.title'
 
-#: Карточки подсказок: глиф, агент, ключ заголовка. Идентификатор агента —
-#: продуктовый ключ платформы: карточка выбирает своего агента до загрузки
-#: каталога и заполняет черновик текстом подсказки.
+#: Карточки подсказок платформы: глиф, id сценария и ключ заголовка.
+#: Сценарий заполняет черновик промптом из i18n и не меняет выбранного агента.
 WELCOME_STARTERS: tuple[tuple[str, str, str], ...] = (
-    ('list-todo', 'assistant', 'chat.welcome.starter_1'),
-    ('brain', 'assistant', 'chat.welcome.starter_2'),
-    ('globe', 'assistant', 'chat.welcome.starter_3'),
+    ('list-todo', 'plan', 'chat.welcome.starter_1'),
+    ('brain', 'memory', 'chat.welcome.starter_2'),
+    ('globe', 'web', 'chat.welcome.starter_3'),
 )
 
 #: Знак продукта на стартовом экране: глиф без плитки — акцент не должен
@@ -104,25 +104,25 @@ def _agent_switcher() -> rx.Component:
     return component
 
 
-def _starter_chip(icon: str, agent_id: str, title: Any) -> rx.Component:
+def _starter_chip(icon: str, scenario_id: str, title: Any) -> rx.Component:
     """Подсказка стартового экрана: та же плитка, что на «Сегодня», но кнопкой.
 
-    Клик выбирает агента карточки и заполняет черновик текстом подсказки —
-    платный запуск без явного действия пользователя не создаётся. Вид приходит
-    из `blocks.starters.starter_tile`, поэтому карточка выглядит одинаково на
-    обоих экранах.
+    Клик заполняет черновик промптом сценария — платный запуск без явного
+    действия пользователя не создаётся, а выбранный агент остаётся прежним.
+    Вид приходит из `blocks.starters.starter_tile`, поэтому карточка выглядит
+    одинаково на обоих экранах.
     """
     component: rx.Component = starter_tile(
         icon,
         title=title,
-        on_click=ChatState.use_starter(agent_id, title),
-        custom_attrs={'data-starter': 'true', 'data-starter-agent': agent_id},
+        on_click=ChatState.use_starter(scenario_id),
+        custom_attrs={'data-starter': 'true', 'data-starter-scenario': scenario_id},
     )
     return component
 
 
 def welcome_block(*, support: bool = False) -> rx.Component:
-    """Стартовый экран: знак, заголовок, выбор агента и карточки в оси композера.
+    """Стартовый экран: знак, заголовок, выбор агента и карточки-сценарии.
 
     `support=True` — стартовый экран чата поддержки: свои тексты и без
     подсказок основного чата и переключателя, которые переключили бы разговор
@@ -132,7 +132,7 @@ def welcome_block(*, support: bool = False) -> rx.Component:
         rx.fragment()
         if support
         else rx.grid(
-            *[_starter_chip(icon, agent_id, t(title_key)) for icon, agent_id, title_key in WELCOME_STARTERS],
+            *[_starter_chip(icon, scenario_id, t(title_key)) for icon, scenario_id, title_key in WELCOME_STARTERS],
             columns=rx.breakpoints(initial='1', md='3'),
             spacing='3',
             width='100%',
@@ -148,7 +148,7 @@ def welcome_block(*, support: bool = False) -> rx.Component:
             font_size=TYPE.display,
             # Radix-вес `medium` = 500: 600/700 дают «дашбордный» жирный кегль.
             weight='medium',
-            line_height='1.2',
+            line_height=TYPE.title_line_height,
             text_align='center',
         ),
         rx.text(
@@ -157,7 +157,7 @@ def welcome_block(*, support: bool = False) -> rx.Component:
             color=TOKENS.text_muted,
             text_align='center',
         ),
-        rx.fragment() if support else _agent_switcher(),
+        rx.fragment() if support else rx.cond(ChatState.show_agent_switcher, _agent_switcher(), rx.fragment()),
         starters,
         spacing='4',
         align='center',

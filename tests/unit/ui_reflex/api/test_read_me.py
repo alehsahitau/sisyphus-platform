@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """`GET /api/v1/me`: только серверный principal, без email и сессии."""
 
 from __future__ import annotations

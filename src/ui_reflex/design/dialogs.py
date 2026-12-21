@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 import reflex as rx
 
+from src.ui_reflex.design.layout import TYPE
 from src.ui_reflex.i18n import t
 
 __all__ = ['confirm_dialog']
@@ -46,9 +47,9 @@ def confirm_dialog(
         rx.alert_dialog.trigger(trigger),
         rx.alert_dialog.content(
             rx.alert_dialog.title(title),
-            rx.alert_dialog.description(description, size='2'),
+            rx.alert_dialog.description(description, font_size=TYPE.body),
             rx.hstack(
-                rx.alert_dialog.cancel(rx.button(t('common.cancel'), variant='soft', size='1')),
+                rx.alert_dialog.cancel(rx.button(t('common.cancel'), variant='soft', color_scheme='gray', size='1')),
                 rx.alert_dialog.action(
                     rx.button(
                         confirm_label,

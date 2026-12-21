@@ -1,4 +1,3 @@
-# mypy: disable-error-code="call-arg"
 """Коллабораторы workspace: read-модели без поднятия Reflex-состояния."""
 
 from __future__ import annotations

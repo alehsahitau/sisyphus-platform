@@ -28,7 +28,7 @@ import reflex as rx
 
 from src.application.errors import ApplicationError, BusyError
 from src.application.identity.user_locale import DEFAULT_LOCALE
-from src.application.shared.query_limits import MAX_EVENT_PAGE
+from src.application.shared.query_limits import MAX_EVENT_PAGE, MAX_WORKSPACE_PAGE
 from src.bootstrap import get_app_container
 from src.infrastructure.config.reflex import ReflexSettings
 from src.infrastructure.logging import get_logger
@@ -36,7 +36,13 @@ from src.ui_reflex.chat import agents as chat_agents, feedback as chat_feedback,
 from src.ui_reflex.chat.activity_state import ActivityUiState
 from src.ui_reflex.chat.conversation import BUSY_STATUSES, FOLLOW_POLICY, ConversationCore
 from src.ui_reflex.i18n import format_short_datetime, resolve, translate_error
-from src.ui_reflex.projection import STOP_STATUSES, ChatView, activity_group_from_events, share_link_view
+from src.ui_reflex.projection import (
+    STOP_STATUSES,
+    ChatView,
+    activity_group_from_events,
+    share_link_view,
+    terminal_restore_notice,
+)
 from src.ui_reflex.projection.chat import approval_receipts_from_events
 from src.ui_reflex.workspace.sections.errors import execution_unavailable_notice
 
@@ -49,10 +55,18 @@ __all__ = [
     'BUSY_STATUSES',
     'CHAT_ROUTE',
     'FOLLOW_POLICY',
+    'STARTER_PROMPT_KEYS',
     'ActivityUiState',
     'ChatState',
     'conversation_route',
 ]
+
+#: Промпты стартовых сценариев платформы: id сценария → ключ каталога i18n.
+STARTER_PROMPT_KEYS: dict[str, str] = {
+    'plan': 'chat.welcome.starter_1_prompt',
+    'memory': 'chat.welcome.starter_2_prompt',
+    'web': 'chat.welcome.starter_3_prompt',
+}
 
 #: Снимок политики UI-адаптера (`config/reflex.toml`): читается один раз, чтобы
 #: все параметры одного запуска брались из одного источника.
@@ -129,7 +143,7 @@ class ChatState(ConversationCore, rx.State):
     """Основной чат: проекция, история разговоров и ссылки на них."""
 
     conversations: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
-    #: Каталог агентов для переключателя welcome: метаданные из application.
+    #: Каталог продуктовых агентов для переключателя welcome: метаданные из application.
     agent_options: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     active_conversation: str = ''
     #: Ссылка на read-only просмотр создаётся только владельцем разговора.
@@ -146,6 +160,11 @@ class ChatState(ConversationCore, rx.State):
     def has_conversations(self) -> bool:
         """Есть ли сохранённые разговоры в истории."""
         return bool(self.conversations)
+
+    @rx.var
+    def show_agent_switcher(self) -> bool:
+        """Показывать ли выбор агента: один общий агент не требует переключателя."""
+        return len(self.agent_options) > 1
 
     @rx.var
     def effective_agent_id(self) -> str:
@@ -196,21 +215,17 @@ class ChatState(ConversationCore, rx.State):
         return self.share_notice != '' or bool(self.share_links)
 
     @rx.event
-    def use_starter(self, agent_id: str, message: str = '') -> Any:
-        """Выбрать агента стартовой карточки и заполнить черновик, не отправляя ход.
+    def use_starter(self, scenario_id: str) -> Any:
+        """Заполнить черновик промптом стартового сценария, не меняя агента.
 
-        Подсказка принадлежит конкретному агенту: иначе первый же ход ушёл бы в
-        дефолтного агента, а текст описывал бы другую роль. Если карточка
-        передала свой текст, черновик получает его; иначе берётся готовый запрос
-        из метаданных application. Фокус переводится в поле, отправку делает
-        пользователь.
+        Сценарий — подсказка черновика, а не выбор агента: текст берётся из
+        каталога i18n, а отредактировать и отправить его решает пользователь.
+        Фокус переводится в поле ввода; неизвестный сценарий ничего не меняет.
         """
-        option = next((item for item in self.agent_options if item['agent_id'] == agent_id), None)
-        self.selected_agent_id = agent_id
-        if str(message or '').strip():
-            self.draft = message
-        elif option is not None:
-            self.draft = option['starter_message']
+        prompt_key = STARTER_PROMPT_KEYS.get(scenario_id)
+        if prompt_key is None:
+            return None
+        self.draft = resolve(prompt_key, self.locale)
         return rx.call_script("document.querySelector('[data-chat-input]')?.focus()")
 
     @rx.event
@@ -522,6 +537,48 @@ class ChatState(ConversationCore, rx.State):
         if redirect is not None:
             yield redirect
 
+    async def _hydrate_message_outcomes(self, container: Any, *, user_id: str, conversation_id: str) -> None:  # noqa: C901
+        """Привязать исходы отмены и ошибок к репликам пользователя после reload.
+
+        История сообщений хранит только текст и `run_id`; статус читается из
+        истории запусков, чтобы под репликой оставалась причина, а не подряд
+        идущие вопросы без ответа.
+        """
+        query = getattr(container, 'list_runs_query', None)
+        if query is None:
+            return
+        try:
+            runs = await query.execute(user_id=user_id, limit=MAX_WORKSPACE_PAGE)
+        except Exception as exc:  # noqa: BLE001 - подсказка хода не должна ломать открытие чата
+            _log.warning(
+                'reflex: исходы запусков для ленты не прочитаны',
+                extra={'conversation_id': conversation_id, 'error_type': type(exc).__name__},
+            )
+            return
+        outcomes: dict[str, tuple[str, str]] = {}
+        for run in runs:
+            if run.conversation_id != conversation_id:
+                continue
+            status = run.status.value
+            if status not in {'cancelled', 'failed', 'interrupted'}:
+                continue
+            detail = ''
+            if status != 'cancelled':
+                detail, _ = terminal_restore_notice(
+                    status, {}, run.error_code or '', run.error_message or '', self.locale
+                )
+            outcomes[run.run_id] = (status, detail)
+        if not outcomes:
+            return
+        last_user_by_run: dict[str, int] = {}
+        for index, message in enumerate(self._messages):
+            if message.get('role') == 'user' and message.get('run_id') in outcomes:
+                last_user_by_run[str(message['run_id'])] = index
+        for run_id, index in last_user_by_run.items():
+            status, detail = outcomes[run_id]
+            self._messages[index]['terminal_status'] = status
+            self._messages[index]['terminal_detail'] = detail
+
     async def _hydrate_last_turn(
         self, container: Any, *, user_id: str, run_id: str
     ) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
@@ -557,7 +614,7 @@ class ChatState(ConversationCore, rx.State):
         group, _receipts = await self._hydrate_last_turn(container, user_id=user_id, run_id=run_id)
         return group
 
-    async def _open_conversation(self, conversation_id: str, *, force: bool) -> Any:  # noqa: PLR0911 - линейные отказы
+    async def _open_conversation(self, conversation_id: str, *, force: bool) -> Any:  # noqa: PLR0911, PLR0915 - линейные отказы
         """Загрузить разговор и, если есть активный run, начать его чтение."""
         if (self.status in BUSY_STATUSES and not force) or not conversation_id:
             return
@@ -614,6 +671,11 @@ class ChatState(ConversationCore, rx.State):
             }
             for item in page.messages
         ]
+        await self._hydrate_message_outcomes(
+            container,
+            user_id=user_id,
+            conversation_id=page.conversation.conversation_id,
+        )
         # Позиция истории — база для триггера «появились новые сообщения».
         self._watch_message_seq = page.messages[-1].seq if page.messages else 0
         self._notify('', 'info')
@@ -724,7 +786,7 @@ class ChatState(ConversationCore, rx.State):
             workspace: Any = await self.get_state(WorkspaceState)
         except Exception:  # noqa: BLE001 - вне event-контекста (юнит-тесты)
             return
-        workspace.notice = message
+        workspace.show_route_notice(message)
 
     async def _after_turn_accepted(self, container: Any, *, user_id: str) -> None:
         """Закрепить разговор и обновить список чатов после принятия хода."""

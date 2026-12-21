@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """Unit-тесты UI-состояний и чистых строителей компонентов.
 
 Reflex-состояния создаются через внутренний флаг, как это делает StateManager.
@@ -47,7 +47,7 @@ from src.application.runs.dto import (
 from src.application.shared.dto import AuthenticatedSessionDTO
 from src.application.support.docs import UserDocsService
 from src.domain.value_objects import OnboardingStatus
-from src.infrastructure.config.retention import retention_summary
+from src.infrastructure.config.retention import RETENTION_DURATION_KEYS, RETENTION_NOTES
 from src.infrastructure.logging import clear_log_context
 from src.infrastructure.support.user_docs import FileDocsCatalog
 from src.ui_reflex.auth import state as auth_state
@@ -71,7 +71,7 @@ from src.ui_reflex.chat.composer import composer_card
 from src.ui_reflex.chat.conversation import FOLLOW_POLICY, merge_history_rows
 from src.ui_reflex.chat.follow import _ChatFollowPort
 from src.ui_reflex.chat.models import REASONING_LEVELS, REASONING_ORDER
-from src.ui_reflex.chat.state import ChatState, _last_completed_run_id
+from src.ui_reflex.chat.state import STARTER_PROMPT_KEYS, ChatState, _last_completed_run_id
 from src.ui_reflex.chat.tool_preview import tool_preview_sections
 from src.ui_reflex.chat.watch import _ConversationWatchPort
 from src.ui_reflex.chat.watcher import ConversationWatcher, WatchOutcome, WatchStep
@@ -116,9 +116,36 @@ _NOW = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
 _SHELL_PATH = Path(__file__).resolve().parents[3] / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'shell.py'
 
 
+def _chat_components_source(root: Path | None = None) -> str:
+    """Исходники секций компонентов чата одним текстом для проверок контракта."""
+    base = Path(__file__).resolve().parents[3] if root is None else root
+    return '\n'.join(
+        path.read_text(encoding='utf-8')
+        for path in sorted((base / 'src' / 'ui_reflex' / 'chat').glob('components*.py'))
+    )
+
+
+def _settings_components_source(root: Path | None = None) -> str:
+    """Исходники секций настроек одним текстом для проверок контракта."""
+    base = Path(__file__).resolve().parents[3] if root is None else root
+    return '\n'.join(
+        path.read_text(encoding='utf-8')
+        for path in sorted((base / 'src' / 'ui_reflex' / 'workspace' / 'components').glob('settings*.py'))
+    )
+
+
+def _shell_components_source(root: Path | None = None) -> str:
+    """Исходники секций оболочки одним текстом для проверок контракта."""
+    base = Path(__file__).resolve().parents[3] if root is None else root
+    return '\n'.join(
+        path.read_text(encoding='utf-8')
+        for path in sorted((base / 'src' / 'ui_reflex' / 'workspace' / 'components').glob('shell*.py'))
+    )
+
+
 def _shell_ast() -> ast.Module:
-    """Разобрать исходник shell.py: проверки привязаны к функциям, а не к тексту файла."""
-    return ast.parse(_SHELL_PATH.read_text(encoding='utf-8'))
+    """Разобрать исходник shell: проверки привязаны к функциям, а не к тексту файла."""
+    return ast.parse(_shell_components_source())
 
 
 def _function_def(tree: ast.Module, name: str) -> ast.FunctionDef:
@@ -428,7 +455,7 @@ async def test_principal_resolve_valid_and_invalid(monkeypatch: pytest.MonkeyPat
     await state._resolve(container)
     assert state.authenticated is True
 
-    container.auth_service.resolve = _async_result(None)  # type: ignore[attr-defined]
+    container.auth_service.resolve = _async_result(None)
     await state._resolve(container)
     assert state.authenticated is False
 
@@ -697,7 +724,7 @@ def test_component_builders_return_reflex_components() -> None:
     assert isinstance(_history_drawer(), rx.Component)
     assert isinstance(welcome_block(), rx.Component)
     assert isinstance(chat_view(), rx.Component)
-    assert WELCOME_TITLE
+    assert WELCOME_TITLE != ''
     assert len(WELCOME_STARTERS) == 3
 
 
@@ -749,19 +776,51 @@ def test_chat_welcome_mode_and_starter_chips() -> None:
     assert state.is_welcome is False
     state.approvals = []
 
-    state.agent_options = [
-        {
-            'agent_id': 'support_assistant',
-            'label': 'Поддержка',
-            'starter_label': 'Разобраться с ошибкой',
-            'starter_message': 'Помоги разобраться с ошибкой',
-            'is_default': '',
-        }
-    ]
-    state.use_starter('support_assistant')
-    assert state.selected_agent_id == 'support_assistant'
-    assert state.draft == 'Помоги разобраться с ошибкой'
+    state.use_starter('plan')
+    assert state.selected_agent_id == ''
+    assert state.draft == CATALOGS['ru'][STARTER_PROMPT_KEYS['plan']]
     assert state.status == 'idle'
+
+
+@pytest.mark.parametrize(
+    ('scenario_id', 'prompt_key'),
+    list(STARTER_PROMPT_KEYS.items()),
+)
+@pytest.mark.parametrize('locale', ['ru', 'en'])
+def test_starter_card_fills_scenario_prompt_without_changing_agent(
+    scenario_id: str,
+    prompt_key: str,
+    locale: str,
+) -> None:
+    """Клик по подсказке заполняет черновик локализованным промптом сценария."""
+    # Arrange
+    state = _chat()
+    state.locale = locale
+    state.selected_agent_id = 'support_assistant'
+
+    # Act
+    state.use_starter(scenario_id)
+
+    # Assert
+    assert state.draft == CATALOGS[locale][prompt_key]
+    assert state.selected_agent_id == 'support_assistant'
+    assert state.status == 'idle'
+
+
+def test_use_starter_unknown_scenario_keeps_draft_and_agent() -> None:
+    """Неизвестный сценарий не подменяет черновик и не трогает выбор агента."""
+    # Arrange
+    state = _chat()
+    state.draft = 'старый черновик'
+    state.selected_agent_id = 'support_assistant'
+
+    # Act
+    result = state.use_starter('unknown')
+
+    # Assert
+    assert result is None
+    assert state.draft == 'старый черновик'
+    assert state.selected_agent_id == 'support_assistant'
 
 
 def _agent_catalog() -> list[dict[str, str]]:
@@ -784,22 +843,46 @@ def _agent_catalog() -> list[dict[str, str]]:
     ]
 
 
-def test_starter_card_selects_its_agent_and_fills_message() -> None:
-    """Клик по карточке выбирает её агента, а не сбрасывает в дефолт.
+def _assistant_option() -> dict[str, str]:
+    """Единственный продуктовый агент платформы в форме состояния."""
+    return _agent_catalog()[0]
 
-    Раньше `use_starter` очищал `selected_agent_id`: текст карточки уходил не
-    тому агенту. Регрессия фиксирует связку агента и готового запроса.
-    """
+
+def _future_catalog() -> list[dict[str, str]]:
+    """Два варианта платформы для проверки переключателя при расширении каталога."""
+    return _agent_catalog()
+
+
+def test_agent_switcher_shows_only_for_multiple_agents() -> None:
+    """Один общий агент не рисует переключатель; несколько вариантов — рисует."""
+    # Arrange
+    state = _chat()
+
+    # Assert: пустой и единственный каталог скрывают выбор.
+    assert state.show_agent_switcher is False
+    state.agent_options = [_assistant_option()]
+    assert state.show_agent_switcher is False
+
+    # Act
+    state.agent_options = _agent_catalog()
+
+    # Assert
+    assert state.show_agent_switcher is True
+
+
+def test_starter_card_keeps_selected_agent_and_fills_prompt() -> None:
+    """Клик по карточке заполняет черновик, не переключая выбранного агента."""
     # Arrange
     state = _chat()
     state.agent_options = _agent_catalog()
+    state.selected_agent_id = 'support_assistant'
 
     # Act
-    state.use_starter('support_assistant')
+    state.use_starter('plan')
 
     # Assert
     assert state.selected_agent_id == 'support_assistant'
-    assert state.draft == 'Помоги разобраться: опиши, что произошло, и я проверю справку и последний запуск.'
+    assert state.draft == CATALOGS['ru'][STARTER_PROMPT_KEYS['plan']]
 
 
 def test_agent_switcher_changes_turn_modes() -> None:
@@ -854,18 +937,43 @@ async def test_agent_catalog_loads_product_agents_with_ui_labels() -> None:
     # Assert
     assert [option['label'] for option in state.agent_options] == ['Ассистент', 'Поддержка']
     assert state.effective_agent_id == 'assistant'
+    assert state.show_agent_switcher is True
 
 
-def test_welcome_starter_tiles_carry_agent_and_hint() -> None:
-    """Карточки стартового экрана привязаны к агентам и несут строку-пояснение."""
+async def test_agent_catalog_loads_single_assistant_hides_switcher() -> None:
+    """Один общий агент скрывает переключатель на стартовом экране."""
+    # Arrange
+    state = _chat()
+    query = ListAgentOptionsQuery(
+        options=(AgentOption('assistant', 'Ассистент', 'Справка', 'Помоги разобраться', True),)
+    )
+
     # Act
-    markup = _markup(welcome_block())
+    await chat_agents.load_agent_options(state, SimpleNamespace(list_agent_options_query=query))
 
     # Assert
-    assert 'agent_options' in markup
-    for _, agent_id, title_key in WELCOME_STARTERS:
-        assert agent_id in markup
+    assert [option['agent_id'] for option in state.agent_options] == ['assistant']
+    assert state.effective_agent_id == 'assistant'
+    assert state.show_agent_switcher is False
+
+
+def test_welcome_starter_tiles_carry_scenario_and_prompt() -> None:
+    """Карточки стартового экрана привязаны к сценариям и промптам i18n."""
+    # Act
+    markup = _markup(welcome_block())
+    support_markup = _markup(welcome_block(support=True))
+
+    # Assert
+    assert 'show_agent_switcher' in markup
+    for _, scenario_id, title_key in WELCOME_STARTERS:
+        assert scenario_id in markup
         assert title_key in markup
+        prompt_key = STARTER_PROMPT_KEYS[scenario_id]
+        assert prompt_key in CATALOGS['ru']
+        assert prompt_key in CATALOGS['en']
+    assert 'data-starter-scenario' in markup
+    assert 'data-starter-scenario' not in support_markup
+    assert 'show_agent_switcher' not in support_markup
 
 
 def test_conversation_title_follows_active_conversation() -> None:
@@ -897,9 +1005,9 @@ def test_conversation_title_follows_active_conversation() -> None:
 def test_chat_panel_owns_scroll_and_keeps_dom_contract() -> None:
     """Один скролл-владелец, док композера и прежние data-селекторы."""
     root = Path(__file__).resolve().parents[3]
-    chat_source = (root / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+    chat_source = _chat_components_source(root)
     composer_source = (root / 'src' / 'ui_reflex' / 'chat' / 'composer.py').read_text(encoding='utf-8')
-    shell_source = (root / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'shell.py').read_text(encoding='utf-8')
+    shell_source = _shell_components_source(root)
 
     for marker in ('data-chat-panel', 'data-transcript'):
         assert marker in chat_source
@@ -1002,7 +1110,7 @@ async def test_sidebar_toggle_and_reset() -> None:
 def test_workspace_shell_keeps_accessibility_and_js_hooks() -> None:
     """Оболочка сохраняет skip-link, область контента и хук ошибки выхода."""
     root = Path(__file__).resolve().parents[3]
-    source = (root / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'shell.py').read_text(encoding='utf-8')
+    source = _shell_components_source(root)
 
     for marker in (
         'workspace-main',
@@ -1072,9 +1180,7 @@ def test_nav_aria_current_absent_for_inactive_item() -> None:
 def test_settings_navigation_has_single_entry_and_explicit_hotkeys() -> None:
     """«Настройки» не дублируются в сайдбаре, а секция клавиш собрана из константы."""
     root = Path(__file__).resolve().parents[3]
-    settings_source = (root / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'settings.py').read_text(
-        encoding='utf-8'
-    )
+    settings_source = _settings_components_source(root)
 
     assert [key for key, _ in SHORTCUT_SECTIONS] == ['1', '3', '4', '6', '7', '8']
     assert 'SHORTCUT_SECTIONS' in settings_source
@@ -1085,24 +1191,26 @@ def test_settings_navigation_has_single_entry_and_explicit_hotkeys() -> None:
 
 
 def test_retention_text_comes_from_catalog_labels() -> None:
-    """Срок чекпоинтов в UI совпадает с каталогом, а не с устаревшими 90 днями."""
-    summary = retention_summary()
-
-    assert 'чекпоинты LangGraph — 6 месяцев' in summary
-    assert '90 дней' not in summary
+    """Сроки в «Настройках» берутся из метаданных каталога и подписей i18n."""
+    assert all(note.label_key in CATALOGS['ru'] for note in RETENTION_NOTES)
+    assert all(KEY in CATALOGS['ru'] and KEY in CATALOGS['en'] for KEY in RETENTION_DURATION_KEYS.values())
+    assert CATALOGS['ru']['settings.retention_6_months'] == '6 месяцев'
+    assert CATALOGS['en']['settings.retention_6_months'] == '6 months'
     root = Path(__file__).resolve().parents[3]
-    settings_source = (root / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'settings.py').read_text(
-        encoding='utf-8'
-    )
-    assert 'retention_summary()' in settings_source
-    assert '90 дней' not in settings_source
+    retention_source = (root / 'src' / 'infrastructure' / 'config' / 'retention.py').read_text(encoding='utf-8')
+    assert 'retention_6_months' in retention_source
+    settings_source = _settings_components_source(root)
+    assert '_retention_summary()' in settings_source
+    assert 'RETENTION_NOTES' in settings_source
+    assert 'import retention_summary' not in settings_source
+    assert '6 месяцев' not in settings_source
 
 
 def test_composer_is_multiline_with_shift_enter_newline() -> None:
     """Композер — text_area: Enter отправляет, Shift+Enter переносит строку."""
     root = Path(__file__).resolve().parents[3]
     composer_source = (root / 'src' / 'ui_reflex' / 'chat' / 'composer.py').read_text(encoding='utf-8')
-    chat_source = (root / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+    chat_source = _chat_components_source(root)
 
     assert 'rx.text_area(' in composer_source
     assert 'enter_key_submit=True' in composer_source
@@ -1202,14 +1310,14 @@ def test_steps_groups_expand_independently_via_native_details() -> None:
         assert getattr(toggle, 'tag', '') == 'summary'
         assert toggle is not node
     source = Path(__file__).resolve().parents[3]
-    components = (source / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+    components = _chat_components_source(source)
     assert 'ActivityUiState.expanded' not in components
 
 
 def test_transcript_renders_one_timeline_instead_of_two_lists() -> None:
     """Сообщения и шаги идут одним списком: второго foreach по сообщениям нет."""
     root = Path(__file__).resolve().parents[3]
-    source = (root / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+    source = _chat_components_source(root)
 
     assert 'rx.foreach(state.timeline, lambda item: _timeline_item(item, state=state))' in source
     assert 'rx.foreach(ChatState.messages' not in source
@@ -1257,10 +1365,13 @@ def test_chat_timeline_reaches_client_state_without_jumping() -> None:
 
     assert [item['kind'] for item in state.timeline] == ['message', 'steps', 'message']
     assert state.timeline[1]['run_id'] == 'run-1'
-    assert state.timeline[2]['text'] == 'Ответ.'
+    # Потоковый текст публикуется отдельно от ленты: дельта не шлёт всю историю.
+    assert state.timeline[2]['text'] == ''
+    assert state.streaming_text == 'Ответ.'
 
     state._reset_view()
     assert state.timeline == []
+    assert state.streaming_text == ''
 
 
 def test_composer_dock_is_mobile_safe_full_width() -> None:
@@ -1500,7 +1611,7 @@ def test_transcript_stops_announcing_while_answer_streams() -> None:
 def test_transcript_has_single_hitl_surface_without_answer_artifact() -> None:
     """Решение HITL показывает только док карточек, а не второй артефакт в ленте."""
     root = Path(__file__).resolve().parents[3]
-    source = (root / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+    source = _chat_components_source(root)
     panel = _find_component(chat_view(), 'data-chat-panel')
     transcript = _find_component(panel, 'data-transcript')
 
@@ -1852,10 +1963,10 @@ async def test_workspace_decide_and_retry_errors(monkeypatch: pytest.MonkeyPatch
 
     async for _ in state.decide('p1', 'approve'):
         pass
-    assert state.notice
+    assert state.notice != ''
     async for _ in state.retry_resume('r1'):
         pass
-    assert state.notice
+    assert state.notice != ''
 
 
 async def _noop_async(*_: Any, **__: Any) -> None:
@@ -3251,7 +3362,7 @@ async def test_delete_account_failure_keeps_user_logged_in(monkeypatch: pytest.M
     events = [event async for event in state.delete_account({'confirm': 'УДАЛИТЬ'})]
 
     assert events == []
-    assert state.notice
+    assert state.notice != ''
 
 
 async def test_open_conversation_restores_principal_for_follower(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3331,7 +3442,7 @@ async def test_clear_run_id_logs_reason_without_interrupted() -> None:
     await port.clear_run_id('r1', reason='timeout')
 
     # Assert: пользователь видит причину, оператор — код выхода.
-    assert state.notice
+    assert state.notice != ''
     records = [
         item
         for item in _parse_json_lines(buf)
@@ -3504,7 +3615,7 @@ def test_is_known_route_rejects_catch_all_noise(path: str, known: bool) -> None:
 
 
 async def test_workspace_loads_only_current_section(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Переход по навигации не тянет панели других разделов."""
+    """Переход по навигации не тянет панели других разделов, кроме счётчиков рейла."""
     state = _workspace()
     state.section = 'memory'
     calls: list[str] = []
@@ -3529,7 +3640,7 @@ async def test_workspace_loads_only_current_section(monkeypatch: pytest.MonkeyPa
 
     await state._load_section(cast('Any', object()), user_id='usr_1')
 
-    assert calls == ['_load_memories']
+    assert calls == ['_load_pending', '_load_runs', '_load_memories']
 
 
 #: Эскейп строкового литерала в JS-выражении: `\u041e` вместо кириллицы.
@@ -3680,14 +3791,14 @@ def test_today_action_keys_exist_in_both_catalogs() -> None:
 def test_support_rail_item_follows_feature_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """Пункт «Помощь» скрыт при `off`, неактивен при `soon` и работает при `on`."""
     from src.infrastructure.config.features import FeatureState  # noqa: PLC0415 - локальный импорт теста
-    from src.ui_reflex.workspace.components import shell  # noqa: PLC0415 - модуль под monkeypatch
+    from src.ui_reflex.workspace.components import shell, shell_navigation  # noqa: PLC0415 - модуль под monkeypatch
 
     # Arrange + Act: три состояния продуктового флага.
-    monkeypatch.setattr(shell, 'SUPPORT_FEATURE', FeatureState.OFF)
+    monkeypatch.setattr(shell_navigation, 'SUPPORT_FEATURE', FeatureState.OFF)
     hidden = _markup(shell._support_nav_item())
-    monkeypatch.setattr(shell, 'SUPPORT_FEATURE', FeatureState.SOON)
+    monkeypatch.setattr(shell_navigation, 'SUPPORT_FEATURE', FeatureState.SOON)
     soon = _markup(shell._support_nav_item())
-    monkeypatch.setattr(shell, 'SUPPORT_FEATURE', FeatureState.ON)
+    monkeypatch.setattr(shell_navigation, 'SUPPORT_FEATURE', FeatureState.ON)
     enabled = _markup(shell._support_nav_item())
 
     # Assert.

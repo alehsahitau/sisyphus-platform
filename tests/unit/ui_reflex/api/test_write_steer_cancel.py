@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """`POST /runs/{id}/steer` и `/cancel`: гонки статуса и фактический исход отмены."""
 
 from __future__ import annotations

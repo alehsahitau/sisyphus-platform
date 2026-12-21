@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import sys
+from typing import cast
 
 import pytest
 import rxconfig
 
+from src.infrastructure.runtime import RecoveringSelectorEventLoop
 from src.ui_reflex.run import LOOP_FACTORY
 from src.ui_reflex.runtime.framework_config import parse_origins
 from src.ui_reflex.runtime.loop import selector_loop_factory
@@ -18,6 +21,26 @@ def test_selector_loop_factory_returns_selector_loop() -> None:
     loop = selector_loop_factory()
     try:
         assert isinstance(loop, asyncio.SelectorEventLoop)
+        if sys.platform == 'win32':
+            assert isinstance(loop, RecoveringSelectorEventLoop)
+    finally:
+        loop.close()
+
+
+def test_selector_loop_factory_recovers_self_pipe_on_windows() -> None:
+    """На Windows Uvicorn-цикл пересоздаёт self-pipe после EOF."""
+    loop = selector_loop_factory()
+    try:
+        if sys.platform != 'win32':
+            assert not isinstance(loop, RecoveringSelectorEventLoop)
+            return
+        recovering = cast('RecoveringSelectorEventLoop', loop)
+        peer = recovering._csock
+        assert peer is not None
+        peer.close()
+        recovering.call_later(0.05, recovering.stop)
+        recovering.run_forever()
+        assert recovering.self_pipe_recoveries == 1
     finally:
         loop.close()
 

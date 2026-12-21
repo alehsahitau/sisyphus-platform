@@ -329,10 +329,11 @@ def test_visible_dates_go_through_timestamp() -> None:
     оставляют дату неполной, поэтому проверяются по месту вызова.
     """
     modules = (
-        ('chat', 'components.py'),
+        ('chat', 'components_panel.py'),
         ('workspace', 'components', 'history.py'),
         ('workspace', 'components', 'memory.py'),
         ('workspace', 'components', 'today.py'),
+        ('workspace', 'components', 'settings_tokens.py'),
     )
 
     # Act / Assert.

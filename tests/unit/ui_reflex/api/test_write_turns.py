@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """`POST /conversations/{id}/turns`: ключ идемпотентности, форма тела и маппинг ошибок."""
 
 from __future__ import annotations

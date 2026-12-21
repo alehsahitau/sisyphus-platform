@@ -59,7 +59,7 @@ def markdown_style(ui: UiConfig) -> dict[str, Any]:
         tag: {
             'font_size': f'calc({typography.markdown_font_size} * {factor})',
             'font_weight': '600',
-            'line_height': '1.3',
+            'line_height': str(typography.heading_line_height),
             'margin_top': spacing,
             'margin_bottom': '0.3em',
         }

@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """Write-эндпоинты и барьеры входа: principal, cookie-CSRF и Bearer без CSRF.
 
 Cookie-путь закрывает W2, Bearer — W3. Здесь фиксируется, что write-роуты не

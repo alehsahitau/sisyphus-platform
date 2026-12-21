@@ -1,0 +1,13 @@
+/* Активный якорь локальной навигации: тот же язык, что у пунктов рейла. */
+[data-anchor-nav] a[href^='#'] {
+  box-sizing: border-box;
+  border-left: 3px solid transparent;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+[data-anchor-nav] a[href^='#'][data-active='true'] {
+  background: var(--sis-nav-active-bg);
+  color: var(--sis-nav-active-text);
+  border-left-color: var(--sis-accent-solid);
+  font-weight: 600;
+}

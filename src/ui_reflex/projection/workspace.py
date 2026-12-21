@@ -255,6 +255,22 @@ def memory_view(item: MemoryView, *, locale: str = DEFAULT_LOCALE) -> dict[str, 
     }
 
 
+#: Подписи платформенных агентов по серверному `agent_id`; id остаётся в проекции.
+_AGENT_LABEL_KEYS: dict[str, str] = {
+    'default': 'agent_labels.default',
+    'assistant': 'agent_labels.assistant',
+    'support_assistant': 'agent_labels.support_assistant',
+    'research_assistant': 'agent_labels.research_assistant',
+    'support': 'agent_labels.support',
+}
+
+
+def _agent_label(agent_id: str, locale: str) -> str:
+    """Локализованная подпись агента; неизвестный id не показывается сырым."""
+    key = _AGENT_LABEL_KEYS.get(agent_id, _AGENT_LABEL_KEYS['default'])
+    return resolve(key, locale)
+
+
 def run_view(
     run: RunRecord,
     *,
@@ -268,11 +284,12 @@ def run_view(
         run: Запуск из read-модели.
         needs_resume: Все решения batch'а записаны, но worker ещё не продолжил run.
         conversation_title: Пользовательский заголовок разговора (если известен).
-        locale: Язык аккаунта для дат.
+        locale: Язык аккаунта для дат и подписи агента.
 
     Returns:
-        Примитивы для `rx.State`: полный и сокращённый `run_id`, статус с тоном
-        бейджа и флаг ожидания решения HITL.
+        Примитивы для `rx.State`: полный и сокращённый `run_id`, сырой и
+        локализованный `agent_id`, статус с тоном бейджа и флаг ожидания
+        решения HITL.
     """
     return {
         'run_id': run.run_id,
@@ -280,6 +297,7 @@ def run_view(
         'conversation_id': run.conversation_id,
         'conversation_title': conversation_title,
         'agent_id': run.agent_id,
+        'agent_label': _agent_label(run.agent_id, locale),
         'status': run.status.value,
         'status_label': run_status_label(run.status, locale),
         'status_tone': RUN_STATUS_TONES.get(run.status.value, 'neutral'),

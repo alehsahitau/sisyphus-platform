@@ -37,23 +37,12 @@ if TYPE_CHECKING:
 
 _log = get_logger(__name__)
 
-#: Вход выполняет HTTP-роут: пароль уходит в JSON-body, токен возвращается только
-#: заголовком `Set-Cookie`. Ошибку показываем в узле `#login-error`, чтобы не
-#: тащить текст обратно через state. `__NEXT__` сохраняет запрошенный путь.
-_LOGIN_SCRIPT = """
-(async () => {
-  let response;
-  try {
-    response = await fetch('/auth/login', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {'Content-Type': 'application/json', 'X-Sisyphus-CSRF': '1'},
-      body: __BODY__,
-    });
-  } catch (error) {
-    response = null;
-  }
-  if (response && response.ok) {
+#: Общий fetch auth-роута: CSRF-заголовок обязателен, а ошибка показывается в
+#: узле карточки, чтобы текст не ходил через state.
+_JSON_FETCH_HEADERS = "{'Content-Type': 'application/json', 'X-Sisyphus-CSRF': '1'}"
+_CSRF_FETCH_HEADERS = "{'X-Sisyphus-CSRF': '1'}"
+
+_SUCCESS_NEXT = """  if (response && response.ok) {
     if (__NEXT__) {
       window.location.assign(__NEXT__);
     } else {
@@ -61,72 +50,9 @@ _LOGIN_SCRIPT = """
     }
     return;
   }
-  let message = __FALLBACK__;
-  try {
-    const data = response ? await response.json() : null;
-    if (data && data.code && __ERRORS__[data.code]) { message = __ERRORS__[data.code]; }
-    else if (data && data.message) { message = data.message; }
-  } catch (error) {}
-  const target = document.getElementById('login-error');
-  if (target) {
-    target.textContent = message;
-    target.style.display = 'block';
-  }
-})();
 """
 
-#: Регистрация: тот же контракт, что вход, но тело содержит необязательный email.
-_REGISTER_SCRIPT = """
-(async () => {
-  let response;
-  try {
-    response = await fetch('/auth/register', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {'Content-Type': 'application/json', 'X-Sisyphus-CSRF': '1'},
-      body: __BODY__,
-    });
-  } catch (error) {
-    response = null;
-  }
-  if (response && response.ok) {
-    if (__NEXT__) {
-      window.location.assign(__NEXT__);
-    } else {
-      window.location.reload();
-    }
-    return;
-  }
-  let message = __FALLBACK__;
-  try {
-    const data = response ? await response.json() : null;
-    if (data && data.code && __ERRORS__[data.code]) { message = __ERRORS__[data.code]; }
-    else if (data && data.message) { message = data.message; }
-  } catch (error) {}
-  const target = document.getElementById('login-error');
-  if (target) {
-    target.textContent = message;
-    target.style.display = 'block';
-  }
-})();
-"""
-
-#: Запрос восстановления: ответ одинаков для любого аккаунта. На стенде без
-#: почты сервер возвращает `dev_reset_url`; переход по ней сразу открывает reset.
-_RESET_REQUEST_SCRIPT = """
-(async () => {
-  let response;
-  try {
-    response = await fetch('/auth/forgot', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {'Content-Type': 'application/json', 'X-Sisyphus-CSRF': '1'},
-      body: __BODY__,
-    });
-  } catch (error) {
-    response = null;
-  }
-  if (response && response.ok) {
+_SUCCESS_RESET_REQUEST = """  if (response && response.ok) {
     let data = {};
     try { data = await response.json(); } catch (error) {}
     if (data && data.dev_reset_url) {
@@ -140,81 +66,104 @@ _RESET_REQUEST_SCRIPT = """
     }
     return;
   }
-  let message = __FALLBACK__;
-  try {
-    const data = response ? await response.json() : null;
-    if (data && data.code && __ERRORS__[data.code]) { message = __ERRORS__[data.code]; }
-    else if (data && data.message) { message = data.message; }
-  } catch (error) {}
-  const target = document.getElementById('login-error');
-  if (target) {
-    target.textContent = message;
-    target.style.display = 'block';
-  }
-})();
 """
 
-#: Смена пароля: сервер отзывает все сессии, поэтому после успеха снова вход.
-_SET_NEW_CREDENTIAL_SCRIPT = """
-(async () => {
-  let response;
-  try {
-    response = await fetch('/auth/reset', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {'Content-Type': 'application/json', 'X-Sisyphus-CSRF': '1'},
-      body: __BODY__,
-    });
-  } catch (error) {
-    response = null;
-  }
-  if (response && response.ok) {
-    if (__NEXT__) {
-      window.location.assign(__NEXT__);
-    } else {
-      window.location.reload();
-    }
-    return;
-  }
-  let message = __FALLBACK__;
-  try {
-    const data = response ? await response.json() : null;
-    if (data && data.code && __ERRORS__[data.code]) { message = __ERRORS__[data.code]; }
-    else if (data && data.message) { message = data.message; }
-  } catch (error) {}
-  const target = document.getElementById('login-error');
-  if (target) {
-    target.textContent = message;
-    target.style.display = 'block';
-  }
-})();
-"""
-
-#: Выход отзывает сессию на сервере и удаляет HttpOnly-cookie, затем reload.
-_LOGOUT_SCRIPT = """
-(async () => {
-  let response;
-  try {
-    response = await fetch('/auth/logout', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {'X-Sisyphus-CSRF': '1'},
-    });
-  } catch (error) {
-    response = null;
-  }
-  if (response && response.ok) {
+_SUCCESS_RELOAD = """  if (response && response.ok) {
     window.location.reload();
     return;
   }
-  // Молчаливый reload оставил бы пользователя залогиненным без объяснения.
+"""
+
+_ERROR_CARD = """  let message = __FALLBACK__;
+  try {
+    const data = response ? await response.json() : null;
+    if (data && data.code && __ERRORS__[data.code]) { message = __ERRORS__[data.code]; }
+    else if (data && data.message) { message = data.message; }
+  } catch (error) {}
+  const target = document.getElementById('login-error');
+  if (target) {
+    target.textContent = message;
+    target.style.display = 'block';
+  }
+"""
+
+_ERROR_LOGOUT = """  // Молчаливый reload оставил бы пользователя залогиненным без объяснения.
   const target = document.getElementById('logout-error');
   if (target) {
     target.textContent = __FALLBACK__;
     target.style.display = 'block';
   }
-})();
 """
+
+
+def _fetch_script(*, url: str, headers: str, with_body: bool, success: str, error: str) -> str:
+    """Собрать JS-запрос auth-роута вокруг одного fetch/CSRF-шаблона."""
+    body_line = '      body: __BODY__,\n' if with_body else ''
+    return (
+        '\n(async () => {\n'
+        '  let response;\n'
+        '  try {\n'
+        f'    response = await fetch({json.dumps(url)}, {{\n'
+        "      method: 'POST',\n"
+        "      credentials: 'same-origin',\n"
+        f'      headers: {headers},\n'
+        f'{body_line}'
+        '    });\n'
+        '  } catch (error) {\n'
+        '    response = null;\n'
+        '  }\n'
+        f'{success}'
+        f'{error}'
+        '})();\n'
+    )
+
+
+#: Вход выполняет HTTP-роут: пароль уходит в JSON-body, токен возвращается только
+#: заголовком `Set-Cookie`. `__NEXT__` сохраняет запрошенный путь.
+_LOGIN_SCRIPT = _fetch_script(
+    url='/auth/login',
+    headers=_JSON_FETCH_HEADERS,
+    with_body=True,
+    success=_SUCCESS_NEXT,
+    error=_ERROR_CARD,
+)
+
+#: Регистрация: тот же контракт, что вход, но тело содержит необязательный email.
+_REGISTER_SCRIPT = _fetch_script(
+    url='/auth/register',
+    headers=_JSON_FETCH_HEADERS,
+    with_body=True,
+    success=_SUCCESS_NEXT,
+    error=_ERROR_CARD,
+)
+
+#: Запрос восстановления: ответ одинаков для любого аккаунта. На стенде без
+#: почты сервер возвращает `dev_reset_url`; переход по ней сразу открывает reset.
+_RESET_REQUEST_SCRIPT = _fetch_script(
+    url='/auth/forgot',
+    headers=_JSON_FETCH_HEADERS,
+    with_body=True,
+    success=_SUCCESS_RESET_REQUEST,
+    error=_ERROR_CARD,
+)
+
+#: Смена пароля: сервер отзывает все сессии, поэтому после успеха снова вход.
+_SET_NEW_CREDENTIAL_SCRIPT = _fetch_script(
+    url='/auth/reset',
+    headers=_JSON_FETCH_HEADERS,
+    with_body=True,
+    success=_SUCCESS_NEXT,
+    error=_ERROR_CARD,
+)
+
+#: Выход отзывает сессию на сервере и удаляет HttpOnly-cookie, затем reload.
+_LOGOUT_SCRIPT = _fetch_script(
+    url='/auth/logout',
+    headers=_CSRF_FETCH_HEADERS,
+    with_body=False,
+    success=_SUCCESS_RELOAD,
+    error=_ERROR_LOGOUT,
+)
 
 
 #: Допустимые режимы auth-карточки. Одна карточка вместо маршрутов: `/` остаётся

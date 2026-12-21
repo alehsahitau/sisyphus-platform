@@ -20,7 +20,7 @@ _NOW = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
 
 def _workspace() -> NotificationsState:
     """Свежее состояние колокольчика."""
-    return NotificationsState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    return NotificationsState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
 
 
 def _notification(

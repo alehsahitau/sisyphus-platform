@@ -30,6 +30,7 @@ from src.ui_reflex.workspace.state import WorkspaceState
 
 __all__ = [
     'FORM_MAX_WIDTH',
+    '_SKELETON_WIDTHS',
     '_empty_or_skeleton',
     '_empty_row',
     '_empty_state',
@@ -71,9 +72,13 @@ def _notice() -> rx.Component:
     """
     component: rx.Component = rx.cond(
         WorkspaceState.notice != '',
-        _local_notice(WorkspaceState.notice, WorkspaceState.notice_kind),
+        notice(WorkspaceState.notice, WorkspaceState.notice_kind, on_close=WorkspaceState.dismiss_notice),
     )
     return component
+
+
+#: Общие ширины строк скелетона для разделов и стартового кадра.
+_SKELETON_WIDTHS: tuple[str, ...] = ('100%', '92%', '76%')
 
 
 def _skeleton(rows: int = 3) -> rx.Component:
@@ -82,9 +87,11 @@ def _skeleton(rows: int = 3) -> rx.Component:
     Разные ширины не дают блоку читаться как таблица. `aria-busy` сообщает
     скринридеру, что содержимое ещё грузится, а не отсутствует.
     """
-    widths = ('100%', '92%', '76%')
     component: rx.Component = rx.vstack(
-        *[rx.skeleton(height=SIZES.row, width=widths[index % len(widths)]) for index in range(rows)],
+        *[
+            rx.skeleton(height=SIZES.row, width=_SKELETON_WIDTHS[index % len(_SKELETON_WIDTHS)])
+            for index in range(rows)
+        ],
         spacing='2',
         width='100%',
         role='status',
@@ -210,11 +217,20 @@ def _form_field(
     return component
 
 
-def _form_panel(title: Any, body: Any, *, action: Any | None = None, max_width: str = FORM_MAX_WIDTH) -> rx.Component:
+def _form_panel(
+    title: Any,
+    body: Any,
+    *,
+    action: Any | None = None,
+    max_width: str = FORM_MAX_WIDTH,
+    centered: bool = True,
+) -> rx.Component:
     """Карточка формы: заголовок, поля одной колонкой и строка действий.
 
     Ширина ограничена: форма читается сверху вниз, а не растягивается на всю
     рабочую область. Действие вынесено в конец, чтобы у формы был один primary.
+    `centered=False` оставляет карточку на левой направляющей раздела: форма не
+    смещается внутрь колонки и держит общую ось с заголовком и списками.
     """
     rows: list[Any] = [rx.text(title, font_size=TYPE.lead, weight='medium', color=TOKENS.text_primary), body]
     if action is not None:
@@ -227,7 +243,15 @@ def _form_panel(title: Any, body: Any, *, action: Any | None = None, max_width: 
         padding=SPACE.gap_lg,
         width='100%',
     )
-    component: rx.Component = narrow_container(card, width=max_width)
+    if centered:
+        return narrow_container(card, width=max_width)
+    component: rx.Component = rx.box(
+        card,
+        width='100%',
+        max_width=max_width,
+        min_width='0',
+        custom_attrs={'data-narrow-column': 'true'},
+    )
     return component
 
 
@@ -269,8 +293,8 @@ def _list_row(*children: Any, key: Any = None) -> rx.Component:
 def _kv(label: Any, value: Any) -> rx.Component:
     """Строка «параметр — значение» для настроек; подпись может быть `Var`."""
     component: rx.Component = rx.hstack(
-        rx.text(label, size='2', color=TOKENS.text_muted, width='190px'),
-        rx.text(value, size='2', weight='medium'),
+        rx.text(label, font_size=TYPE.body, color=TOKENS.text_muted, width='190px'),
+        rx.text(value, font_size=TYPE.body, weight='medium'),
         spacing='3',
         width='100%',
     )

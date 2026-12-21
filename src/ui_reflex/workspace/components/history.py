@@ -94,7 +94,11 @@ def _run_row(item: Any) -> rx.Component:
         _list_row(
             rx.vstack(
                 rx.text(
-                    rx.cond(item['conversation_title'] != '', item['conversation_title'], item['agent_id']),
+                    rx.cond(
+                        item['conversation_title'] != '',
+                        item['conversation_title'],
+                        item.get('agent_label', item['agent_id']),
+                    ),
                     font_size=TYPE.body_sm,
                     weight='medium',
                     color=TOKENS.text_primary,
@@ -102,7 +106,14 @@ def _run_row(item: Any) -> rx.Component:
                     width='100%',
                 ),
                 rx.hstack(
-                    rx.text(item['agent_id'], font_size=TYPE.micro, color=TOKENS.text_muted, truncate=True),
+                    # Человекочитаемое имя агента; технический id остаётся в подсказке.
+                    rx.text(
+                        item.get('agent_label', item['agent_id']),
+                        font_size=TYPE.micro,
+                        color=TOKENS.text_muted,
+                        truncate=True,
+                        custom_attrs={'title': item['agent_id']},
+                    ),
                     # Полный id остаётся в подсказке: по нему запуск находят в журнале.
                     rx.text(
                         item['run_id_short'],
@@ -290,7 +301,13 @@ def _group_nav() -> rx.Component:
         )
         for key, anchor in _ANCHORS
     ]
-    component: rx.Component = rx.hstack(*links, spacing='1', wrap='wrap', width='100%')
+    component: rx.Component = rx.hstack(
+        *links,
+        spacing='1',
+        wrap='wrap',
+        width='100%',
+        custom_attrs={'data-anchor-nav': 'true'},
+    )
     return component
 
 

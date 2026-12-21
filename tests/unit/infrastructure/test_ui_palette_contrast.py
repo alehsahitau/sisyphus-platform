@@ -22,7 +22,7 @@ def _luminance(hex_color: str) -> float:
     channels = [int(raw[index : index + 2], 16) / 255 for index in (0, 2, 4)]
     linear = [value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4 for value in channels]
     red, green, blue = linear
-    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    return float(0.2126 * red + 0.7152 * green + 0.0722 * blue)
 
 
 def _contrast(foreground: str, background: str) -> float:

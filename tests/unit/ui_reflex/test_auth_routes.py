@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -25,7 +26,7 @@ from src.ui_reflex.auth.routes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
 _TOKEN = 'sid-token-' + 'x' * 32
 
@@ -67,7 +68,8 @@ def _container(*, login: Any = None, logout: Any = None, resolve: Any = None) ->
     )
 
 
-async def _client() -> AsyncIterator[AsyncClient]:
+@asynccontextmanager
+async def _client() -> AsyncGenerator[AsyncClient]:
     """HTTP-клиент поверх ASGI-приложения роутов."""
     async with AsyncClient(transport=ASGITransport(app=auth_app), base_url='https://app.example') as client:
         yield client
@@ -94,7 +96,7 @@ async def test_login_sets_httponly_cookie(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(auth_routes, 'get_app_container', functools.partial(_container, login=_login))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/login', json={'username': 'alice', 'password': 'secret'}, headers=_HEADERS)
 
     assert response.status_code == 200
@@ -120,7 +122,7 @@ async def test_login_info_carries_user_id_without_pii(monkeypatch: pytest.Monkey
     monkeypatch.setattr(auth_routes, 'get_app_container', functools.partial(_container, login=_login))
 
     # Act
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/login', json={'username': 'alice', 'password': 'secret'}, headers=_HEADERS)
 
     # Assert: событие входа имеет уровень INFO и владельца; PII в записи нет.
@@ -140,7 +142,7 @@ async def test_login_rejects_wrong_password(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(auth_routes, 'get_app_container', functools.partial(_container, login=_login))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/login', json={'username': 'alice', 'password': 'bad'}, headers=_HEADERS)
 
     assert response.status_code == 401
@@ -151,7 +153,7 @@ async def test_login_without_csrf_header_is_rejected(monkeypatch: pytest.MonkeyP
     """Без кастомного заголовка запрос не доходит до сервиса сессий."""
     monkeypatch.setattr(auth_routes, 'get_app_container', _container)
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/login', json={'username': 'alice', 'password': 'secret'})
 
     assert response.status_code == 403
@@ -161,7 +163,7 @@ async def test_login_with_foreign_origin_is_rejected(monkeypatch: pytest.MonkeyP
     """Чужой Origin отклоняется даже с CSRF-заголовком."""
     monkeypatch.setattr(auth_routes, 'get_app_container', _container)
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post(
             '/auth/login',
             json={'username': 'alice', 'password': 'secret'},
@@ -179,7 +181,7 @@ async def test_login_surfaces_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(auth_routes, 'get_app_container', functools.partial(_container, login=_login))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/login', json={'username': 'alice', 'password': 'secret'}, headers=_HEADERS)
 
     assert response.status_code == 429
@@ -190,7 +192,7 @@ async def test_login_empty_fields_are_rejected(monkeypatch: pytest.MonkeyPatch) 
     """Пустые поля не вызывают сервис."""
     monkeypatch.setattr(auth_routes, 'get_app_container', _container)
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/login', json={'username': '', 'password': ''}, headers=_HEADERS)
 
     assert response.status_code == 400
@@ -205,7 +207,7 @@ async def test_logout_revokes_session_and_deletes_cookie(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(auth_routes, 'get_app_container', functools.partial(_container, logout=_logout))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/logout', headers={**_HEADERS, 'cookie': f'{SESSION_COOKIE}={_TOKEN}'})
 
     assert response.status_code == 200
@@ -233,7 +235,7 @@ async def test_logout_info_carries_user_id(monkeypatch: pytest.MonkeyPatch) -> N
     )
 
     # Act
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/logout', headers={**_HEADERS, 'cookie': f'{SESSION_COOKIE}={_TOKEN}'})
 
     # Assert: выход выполнен, INFO содержит владельца.
@@ -254,7 +256,7 @@ async def test_logout_failure_is_not_reported_as_success(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(auth_routes, 'get_app_container', functools.partial(_container, logout=_logout))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/logout', headers={**_HEADERS, 'cookie': f'{SESSION_COOKIE}={_TOKEN}'})
 
     assert response.status_code == 503
@@ -282,7 +284,7 @@ async def test_logout_resolve_failure_reports_503_without_dropping_cookie(monkey
     )
 
     # Act
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/logout', headers={**_HEADERS, 'cookie': f'{SESSION_COOKIE}={_TOKEN}'})
 
     # Assert: клиент видит ошибку сервера, cookie остаётся, отзыв не выполнялся.
@@ -301,7 +303,7 @@ async def test_logout_without_csrf_header_is_rejected(monkeypatch: pytest.Monkey
     """CSRF-барьер действует и на выход."""
     monkeypatch.setattr(auth_routes, 'get_app_container', _container)
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/logout', headers={'cookie': f'{SESSION_COOKIE}={_TOKEN}'})
 
     assert response.status_code == 403
@@ -358,7 +360,7 @@ def test_insecure_cookie_name_switches_by_env(monkeypatch: pytest.MonkeyPatch) -
 
 async def test_healthz_is_liveness_without_container() -> None:
     """/healthz отвечает без обращения к БД и контейнеру."""
-    async for client in _client():
+    async with _client() as client:
         response = await client.get('/healthz')
 
     assert response.status_code == 200
@@ -387,7 +389,7 @@ async def test_readyz_checks_db_and_does_not_run_maintenance(monkeypatch: pytest
 
     monkeypatch.setattr(auth_routes, 'get_app_container', _ReadinessContainer)
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.get('/readyz')
 
     assert response.status_code == 200
@@ -411,7 +413,7 @@ async def test_readyz_returns_503_when_schema_is_missing(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(auth_routes, 'get_app_container', _ReadinessContainer)
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.get('/readyz')
 
     assert response.status_code == 503
@@ -436,7 +438,7 @@ async def test_forgot_response_is_uniform_for_any_identifier(monkeypatch: pytest
 
     monkeypatch.setattr(auth_routes, 'get_app_container', _ForgotContainer)
     responses = []
-    async for client in _client():
+    async with _client() as client:
         for identifier in ('alice', 'nobody'):
             responses.append(await client.post('/auth/forgot', json={'identifier': identifier}, headers=_HEADERS))
 
@@ -471,7 +473,7 @@ async def test_forgot_ignores_attacker_host_header(monkeypatch: pytest.MonkeyPat
     seen: list[str] = []
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post(
             '/auth/forgot',
             json={'identifier': 'alice'},
@@ -497,7 +499,7 @@ async def test_forgot_uses_allowed_origin_as_reset_base_url(monkeypatch: pytest.
     seen: list[str] = []
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/auth/forgot', json={'identifier': 'alice'}, headers=_HEADERS)
 
     assert response.status_code == 200
@@ -516,7 +518,7 @@ async def test_forgot_prefers_configured_public_base_url(monkeypatch: pytest.Mon
 
     monkeypatch.setattr('src.infrastructure.config.ui.UiConfig', _FakeUiConfig)
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post(
             '/auth/forgot',
             json={'identifier': 'alice'},

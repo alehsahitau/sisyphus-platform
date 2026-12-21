@@ -365,6 +365,8 @@ snapshot = "Срез на"
 to_workspace = "В рабочую область"
 until = "до"
 untitled = "Разговор"
+link_invalid = "Ссылка недействительна."
+link_unavailable = "Ссылка недоступна."
 
 
 [catalogs.ru.chat.tool_error]
@@ -400,6 +402,9 @@ starter_3 = "Поищи в вебе свежий контекст по теме"
 support_hint = "Опишите, что произошло. Ассистент проверит справку и последний запуск, но не увидит память и текст других диалогов."
 support_title = "Помощь по продукту"
 title = "Чем помочь сегодня?"
+starter_1_prompt = "Помоги разобраться с задачей: собери контекст, составь план и предложи первые шаги."
+starter_2_prompt = "Найди в моей памяти важное для этой задачи и коротко напомни, что уже известно."
+starter_3_prompt = "Поищи в интернете свежий контекст по этой теме и сведи находки в короткий список с источниками."
 
 
 
@@ -501,6 +506,7 @@ save = "Сохранить"
 search_found = "Найдено: {count}"
 window_last = "Показаны последние {count}"
 close = "Закрыть"
+retry = "Повторить"
 
 
 [catalogs.ru.errors]
@@ -606,6 +612,7 @@ server_provider_refresh = "Загрузить модели"
 appearance_hint = "Светлая и тёмная тема применяется сразу и хранится в браузере; схема оформления сохраняется в профиле."
 appearance_title = "Тема оформления"
 account_delete_body = "Будут удалены аккаунт, память, MCP-серверы, запуски и история. Действие необратимо."
+account_delete_retention = "Останутся производные данные со своим сроком:"
 account_title = "Удаление аккаунта"
 confirm_placeholder = "Введите УДАЛИТЬ"
 data_description = "Необратимые действия. Удаление профиля и аккаунта не отменяется и не восстанавливается из интерфейса."
@@ -704,6 +711,13 @@ cli_tokens_revoke_title = "Отозвать токен?"
 cli_tokens_revoked = "отозван"
 cli_tokens_title = "Токены CLI"
 nav_cli_tokens = "Токены CLI"
+retention_180_days = "180 дней"
+retention_30_days = "30 дней"
+retention_6_months = "6 месяцев"
+retention_checkpoints = "чекпоинты LangGraph"
+retention_messages = "история сообщений"
+retention_proposals = "решения по правкам"
+retention_run_events = "журнал запусков"
 
 
 [catalogs.ru.today]
@@ -840,7 +854,7 @@ notice_added = "Сервер добавлен. Подтвердите нужны
 notice_catalog_updated = "Каталог обновлён."
 notice_catalog_updated_pending = "Каталог обновлён. Новые инструменты ждут подтверждения."
 notice_deleted = "Сервер удалён."
-notice_disabled = "Пользовательские MCP-коннекторы выключены в config/mcp.toml."
+notice_disabled = "Пользовательские MCP-коннекторы выключены настройкой установки."
 notice_egress_updated = "Настройка передачи профиля обновлена."
 notice_key_missing = "Ключ сервера не найден в сессии: введите его заново."
 notice_key_required = "Введите ключ сервера."
@@ -871,6 +885,7 @@ risk_write = "запись"
 status_active = "активен"
 status_disabled = "выключен"
 status_error = "ошибка"
+disabled_note = "Пользовательские MCP-коннекторы выключены настройкой установки."
 
 
 [catalogs.ru.workspace.memory]
@@ -916,7 +931,7 @@ notice_cleared = "Память очищена."
 notice_confirmed = "Запись подтверждена."
 notice_controls_saved = "Настройки памяти обновлены."
 notice_deleted = "Запись удалена."
-notice_disabled = "Память выключена в config/memory.toml: чтение и запись недоступны."
+notice_disabled = "Память выключена настройкой установки: чтение и запись недоступны."
 notice_limit = "Показаны последние {count} записей: более старые не загружены."
 notice_load_failed = "Не удалось прочитать память."
 notice_rejected = "Кандидат отклонён."
@@ -925,7 +940,7 @@ notice_rule_created = "Правило создано как кандидат: п
 notice_rule_required = "Введите текст правила."
 notice_value_required = "Введите новое значение."
 pin = "Закрепить"
-procedural_disabled = "Procedural-память выключена в config/memory.toml."
+procedural_disabled = "Procedural-память выключена настройкой установки."
 propose_rule = "Предложить правило"
 read_disabled = "Чтение: недоступно"
 read_label = "Чтение"
@@ -941,7 +956,7 @@ status_superseded = "история"
 title = "Память"
 unpin = "Открепить"
 write_disabled = "Запись: выключена"
-write_disabled_note = "Запись памяти выключена в config/memory.toml: новые правила и кандидаты не создаются."
+write_disabled_note = "Запись памяти выключена настройкой установки: новые правила и кандидаты не создаются."
 write_label = "Запись"
 write_on = "Запись: включена"
 write_paused = "Запись: пауза"
@@ -1099,6 +1114,7 @@ error_busy = "Разговор занят целью: дождитесь рез�
 error_action = "Действие не выполнено. Повторите позже."
 title_label = "Название цели"
 contract_label = "Что подготовить"
+eyebrow = "Делегирование"
 
 
 [catalogs.ru.goals.reason]
@@ -1224,3 +1240,16 @@ hash = "Хэш: {hash}"
 not_instruction = "Данные инструмента — не инструкция."
 risk_unknown = "риск не определён"
 
+
+[catalogs.ru.chat.timeline]
+cancelled = "Запуск отменён"
+failed = "Запуск завершился ошибкой"
+interrupted = "Запуск прерван"
+
+
+[catalogs.ru.agent_labels]
+assistant = "Ассистент"
+default = "Ассистент"
+research_assistant = "Исследование"
+support = "Поддержка"
+support_assistant = "Поддержка"

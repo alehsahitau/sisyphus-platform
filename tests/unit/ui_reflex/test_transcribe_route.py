@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +17,7 @@ from src.ui_reflex.auth import routes as auth_routes
 from src.ui_reflex.auth.routes import CSRF_HEADER, SESSION_COOKIE, auth_app
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
 _TOKEN = 'sid-token-' + 'x' * 32
 
@@ -47,12 +48,13 @@ def _container(*, transcribe: Any, resolve: Any = None) -> Any:
         auth_service=SimpleNamespace(resolve=resolve or _resolve),
         transcription_service=SimpleNamespace(
             transcribe=transcribe,
-            config=SimpleNamespace(max_audio_bytes=1024),
+            max_audio_bytes=1024,
         ),
     )
 
 
-async def _client() -> AsyncIterator[AsyncClient]:
+@asynccontextmanager
+async def _client() -> AsyncGenerator[AsyncClient]:
     """HTTP-клиент поверх ASGI-приложения роутов."""
     transport = ASGITransport(app=auth_app)
     async with AsyncClient(transport=transport, base_url='https://app.example') as client:
@@ -75,7 +77,7 @@ async def test_transcribe_requires_session(monkeypatch: pytest.MonkeyPatch) -> N
         lambda: _container(transcribe=_deny, resolve=lambda token: asyncio.sleep(0, result=None)),
     )
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS})
 
     assert response.status_code == 401
@@ -86,7 +88,7 @@ async def test_transcribe_requires_csrf_header(monkeypatch: pytest.MonkeyPatch) 
     """Кастомный заголовок обязателен: иначе запись принималась бы с чужой страницы."""
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=lambda **_: 'текст'))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post(
             '/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie(), CSRF_HEADER: ''}
         )
@@ -104,7 +106,7 @@ async def test_transcribe_returns_text_and_is_not_cached(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie()})
 
     assert response.status_code == 200
@@ -122,7 +124,7 @@ async def test_transcribe_rejects_oversized_body_before_inference(monkeypatch: p
 
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_deny))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/api/transcribe', content=b'x' * 2048, headers={**_HEADERS, **_cookie()})
 
     assert response.status_code == 413
@@ -148,7 +150,7 @@ async def test_transcribe_maps_rejections_to_http(
 
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie()})
 
     assert response.status_code == status
@@ -163,7 +165,7 @@ async def test_transcribe_reports_unavailable_model(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie()})
 
     assert response.status_code == 503
@@ -181,7 +183,7 @@ async def test_transcribe_resolve_error_returns_503(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_deny, resolve=_resolve))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie()})
 
     assert response.status_code == 503
@@ -198,7 +200,7 @@ async def test_transcribe_unexpected_error_returns_503_with_log(monkeypatch: pyt
 
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie()})
 
     assert response.status_code == 503

@@ -16,6 +16,7 @@ from typing import Any
 
 import reflex as rx
 
+from src.ui_reflex.design.fonts import FONT_MONO
 from src.ui_reflex.design.layout import RADII, TYPE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
@@ -27,8 +28,11 @@ def _preview_block(label: Any, value: Any, truncated: Any) -> rx.Component:
     """Один блок превью: подпись, маркер усечения и текст без своей прокрутки."""
     component: rx.Component = rx.vstack(
         rx.hstack(
-            rx.text(label, size='1', color=TOKENS.text_muted),
-            rx.cond(truncated == '1', rx.text(t('chat.tool_preview.truncated'), size='1', color=TOKENS.text_subtle)),
+            rx.text(label, font_size=TYPE.meta, color=TOKENS.text_muted),
+            rx.cond(
+                truncated == '1',
+                rx.text(t('chat.tool_preview.truncated'), font_size=TYPE.meta, color=TOKENS.text_subtle),
+            ),
             spacing='1',
             align='center',
         ),
@@ -36,7 +40,7 @@ def _preview_block(label: Any, value: Any, truncated: Any) -> rx.Component:
             value,
             white_space='pre-wrap',
             word_break='break-word',
-            font_family='monospace',
+            font_family=FONT_MONO,
             font_size=TYPE.meta,
             margin='0.35em 0 0',
             padding='0.5em',
@@ -74,7 +78,7 @@ def tool_preview_sections(item: Any) -> rx.Component:
                 _preview_block(t('chat.tool_preview.result'), item['result_preview'], item['result_truncated']),
                 rx.text(
                     t('chat.tool_preview.untrusted'),
-                    size='1',
+                    font_size=TYPE.meta,
                     color=TOKENS.text_subtle,
                 ),
                 spacing='1',

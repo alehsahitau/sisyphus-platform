@@ -257,10 +257,11 @@ async def test_superseded_run_stops_before_apply() -> None:
     """Если пользователь начал другой run, старая проекция не обновляется."""
     port = _Port([_snapshot(RunStatus.RUNNING)])
 
-    async def not_current(_run_id: str) -> bool:
+    async def not_current(run_id: str) -> bool:
+        del run_id
         return False
 
-    port.is_current = not_current  # type: ignore[assignment]  # fake-порт
+    port.is_current = not_current  # fake-порт
     outcome = await _follower(port).run()
 
     assert outcome.reason == 'superseded'

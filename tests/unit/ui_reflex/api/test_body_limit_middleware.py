@@ -1,4 +1,4 @@
-# mypy: disable-error-code="arg-type"
+# ty: ignore[invalid-argument-type]
 """Потоковый лимит тела API: отказ до ответа и обрыв после его начала."""
 
 from __future__ import annotations

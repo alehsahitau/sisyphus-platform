@@ -17,6 +17,7 @@ from src.infrastructure.logging import get_logger
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, KEYS, resolve
 from src.ui_reflex.i18n.errors import error_key, translate_error
 from src.ui_reflex.projection import mcp_server_view, mcp_tool_view
+from src.ui_reflex.workspace.sections._common import locale_of, set_section_notice
 from src.ui_reflex.workspace.sections.notices import settle_load_notice
 
 if TYPE_CHECKING:
@@ -57,17 +58,6 @@ class McpStateView(McpView, Protocol):
     _mcp_tokens: dict[str, str]
 
 
-def _locale(view: McpView) -> str:
-    """Язык представления; фейк без поля получает RU-фолбэк."""
-    return str(getattr(view, 'locale', DEFAULT_LOCALE))
-
-
-def _notify(view: McpView, text: str, kind: str = 'info') -> None:
-    """Записать сообщение и его тон одной операцией: иначе цвет отстаёт от текста."""
-    view.mcp_notice = text
-    view.mcp_notice_kind = kind
-
-
 async def load_mcp(
     view: McpView,
     container: AppContainer,
@@ -87,12 +77,15 @@ async def load_mcp(
     try:
         servers = await service.list_servers(UserMCPServersQuery(user_id=user_id))
     except Exception as exc:  # noqa: BLE001 - MCP не должен ломать workspace
-        _log.warning('workspace: MCP-серверы не прочитаны', extra={'error_type': type(exc).__name__})
+        _log.warning(
+            'workspace: MCP-серверы не прочитаны',
+            extra={'user_id': user_id, 'action': 'load_mcp', 'error_type': type(exc).__name__},
+        )
         view.mcp_servers = []
         view.mcp_tools = []
-        _notify(view, resolve('workspace.mcp.notice_load_failed', _locale(view)), 'error')
+        set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_load_failed', locale_of(view)), 'error')
         return
-    locale = _locale(view)
+    locale = locale_of(view)
     view.mcp_servers = [mcp_server_view(item, locale=locale) for item in servers]
     view.mcp_tools = [
         mcp_tool_view(server.server_id, tool, locale=locale) for server in servers for tool in server.tools
@@ -100,7 +93,7 @@ async def load_mcp(
     # Пустота каталога — состояние списка: её показывает пустая карточка раздела.
     explanation = '' if view.mcp_enabled else resolve('workspace.mcp.notice_disabled', locale)
     settle_load_notice(
-        lambda text: _notify(view, text),
+        lambda text: set_section_notice(view, 'mcp', text),
         explanation=explanation,
         keep_notice=keep_notice,
         current_notice=view.mcp_notice,
@@ -119,6 +112,8 @@ async def _apply(
     view: McpStateView,
     mutate: Callable[[], Awaitable[object]],
     *,
+    user_id: str,
+    action: str,
     success: str,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
@@ -130,10 +125,14 @@ async def _apply(
     try:
         await mutate()
     except Exception as exc:  # noqa: BLE001 - граница UI
-        _log.error('workspace: MCP-операция не выполнена', extra={'error_type': type(exc).__name__}, exc_info=True)
-        _notify(view, _mcp_error(exc, _locale(view)), 'error')
+        _log.error(
+            'workspace: MCP-операция не выполнена',
+            extra={'user_id': user_id, 'action': action, 'error_type': type(exc).__name__},
+            exc_info=True,
+        )
+        set_section_notice(view, 'mcp', _mcp_error(exc, locale_of(view)), 'error')
     else:
-        _notify(view, success, 'success')
+        set_section_notice(view, 'mcp', success, 'success')
     await reload()
 
 
@@ -158,12 +157,16 @@ async def add_server(
             )
         )
     except Exception as exc:  # noqa: BLE001 - граница UI
-        _log.error('workspace: MCP-операция не выполнена', extra={'error_type': type(exc).__name__}, exc_info=True)
-        _notify(view, _mcp_error(exc, _locale(view)), 'error')
+        _log.error(
+            'workspace: MCP-операция не выполнена',
+            extra={'user_id': user_id, 'action': 'add_server', 'error_type': type(exc).__name__},
+            exc_info=True,
+        )
+        set_section_notice(view, 'mcp', _mcp_error(exc, locale_of(view)), 'error')
     else:
         if token:
             view._mcp_tokens = {**view._mcp_tokens, server.server_id: token}
-        _notify(view, resolve('workspace.mcp.notice_added', _locale(view)), 'success')
+        set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_added', locale_of(view)), 'success')
     await reload()
 
 
@@ -180,7 +183,7 @@ async def save_token(
     server_id = str(data.get('server_id') or '')
     token = str(data.get('token') or '').strip()
     if not server_id or not token:
-        _notify(view, resolve('workspace.mcp.notice_key_required', _locale(view)), 'error')
+        set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_key_required', locale_of(view)), 'error')
         return
     view._mcp_tokens = {**view._mcp_tokens, server_id: token}
     await _apply(
@@ -188,7 +191,9 @@ async def save_token(
         lambda: container.user_mcp_change_service.refresh_tools(
             RefreshUserMCPToolsCommand(user_id=user_id, server_id=server_id, token=token)
         ),
-        success=resolve('workspace.mcp.notice_catalog_updated_pending', _locale(view)),
+        user_id=user_id,
+        action='save_token',
+        success=resolve('workspace.mcp.notice_catalog_updated_pending', locale_of(view)),
         reload=reload,
     )
 
@@ -204,14 +209,16 @@ async def refresh_tools(
     """Обновить каталог сервера ключом из приватного состояния сессии."""
     token = view._mcp_tokens.get(server_id, '')
     if not token:
-        _notify(view, resolve('workspace.mcp.notice_key_missing', _locale(view)))
+        set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_key_missing', locale_of(view)))
         return
     await _apply(
         view,
         lambda: container.user_mcp_change_service.refresh_tools(
             RefreshUserMCPToolsCommand(user_id=user_id, server_id=server_id, token=token)
         ),
-        success=resolve('workspace.mcp.notice_catalog_updated', _locale(view)),
+        user_id=user_id,
+        action='refresh_tools',
+        success=resolve('workspace.mcp.notice_catalog_updated', locale_of(view)),
         reload=reload,
     )
 
@@ -237,7 +244,9 @@ async def toggle_tool(
                 enabled=str(enabled) != '1',
             )
         ),
-        success=resolve('workspace.mcp.notice_tool_updated', _locale(view)),
+        user_id=user_id,
+        action='toggle_tool',
+        success=resolve('workspace.mcp.notice_tool_updated', locale_of(view)),
         reload=reload,
     )
 
@@ -257,7 +266,9 @@ async def set_server_enabled(
         lambda: container.user_mcp_change_service.set_server_enabled(
             SetMCPServerEnabledCommand(user_id=user_id, server_id=server_id, enabled=bool(enabled))
         ),
-        success=resolve('workspace.mcp.notice_server_updated', _locale(view)),
+        user_id=user_id,
+        action='set_server_enabled',
+        success=resolve('workspace.mcp.notice_server_updated', locale_of(view)),
         reload=reload,
     )
 
@@ -277,7 +288,9 @@ async def set_egress(
         lambda: container.user_mcp_change_service.set_egress(
             SetMCPEgressCommand(user_id=user_id, server_id=server_id, allow=bool(allow))
         ),
-        success=resolve('workspace.mcp.notice_egress_updated', _locale(view)),
+        user_id=user_id,
+        action='set_egress',
+        success=resolve('workspace.mcp.notice_egress_updated', locale_of(view)),
         reload=reload,
     )
 
@@ -296,11 +309,15 @@ async def delete_server(
             DeleteUserMCPServerCommand(user_id=user_id, server_id=server_id)
         )
     except Exception as exc:  # noqa: BLE001 - граница UI
-        _log.error('workspace: MCP-операция не выполнена', extra={'error_type': type(exc).__name__}, exc_info=True)
-        _notify(view, _mcp_error(exc, _locale(view)), 'error')
+        _log.error(
+            'workspace: MCP-операция не выполнена',
+            extra={'user_id': user_id, 'action': 'delete_server', 'error_type': type(exc).__name__},
+            exc_info=True,
+        )
+        set_section_notice(view, 'mcp', _mcp_error(exc, locale_of(view)), 'error')
     else:
         tokens = dict(view._mcp_tokens)
         tokens.pop(server_id, None)
         view._mcp_tokens = tokens
-        _notify(view, resolve('workspace.mcp.notice_deleted', _locale(view)), 'success')
+        set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_deleted', locale_of(view)), 'success')
     await reload()

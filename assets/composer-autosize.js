@@ -23,13 +23,22 @@
   // Док виджета поддержки не участвует: шторка ограничивает полосу чата.
   const DOCK = '[data-chat-panel] [data-composer-card][data-composer-dock]';
   const DOCK_OFFSET_VAR = '--sis-composer-offset';
+  // Корень приложения, а не весь документ: вне него head и порталы, где поле
+  // композера не появляется. Лента чата тоже исключена из фильтра ниже.
+  const APP_ROOT = '[data-is-root-theme="true"], .radix-themes';
+  const TRANSCRIPT = '[data-transcript="true"]';
 
   const observed = new WeakSet();
+  const fitted = new WeakMap();
+  const pendingFit = new WeakSet();
   let dockObserver = null;
   let dockTarget = null;
   let scheduled = false;
 
-  function fit(field) {
+  function fit(field, force = false) {
+    const value = field.value;
+    if (!force && fitted.get(field) === value) return;
+    fitted.set(field, value);
     const rows = Number.parseInt(field.getAttribute(MAX_ROWS_ATTR), 10);
     const maxRows = Number.isFinite(rows) && rows > 0 ? rows : DEFAULT_MAX_ROWS;
     const style = window.getComputedStyle(field);
@@ -51,11 +60,21 @@
   }
 
   function attach(field) {
-    if (observed.has(field)) return;
+    if (observed.has(field)) return false;
     observed.add(field);
     field.addEventListener('input', () => fit(field));
     field.addEventListener('change', () => fit(field));
-    fit(field);
+    fit(field, true);
+    return true;
+  }
+
+  function scheduleFit(field) {
+    if (pendingFit.has(field)) return;
+    pendingFit.add(field);
+    window.requestAnimationFrame(() => {
+      pendingFit.delete(field);
+      if (field.isConnected) fit(field);
+    });
   }
 
   function publishDockOffset() {
@@ -72,7 +91,7 @@
 
   function observeDock() {
     const dock = document.querySelector(DOCK);
-    if (dock === dockTarget) return;
+    if (dock === dockTarget) return false;
     // Узел дока переживает смену раздела и появление виджета: старого
     // наблюдателя отпускаем, иначе он держит удалённый узел.
     if (dockObserver) {
@@ -80,17 +99,21 @@
       dockObserver = null;
     }
     dockTarget = dock;
-    if (!dock) return;
+    if (!dock) return true;
     // Очередь и растущее поле меняют высоту карточки без события input.
     dockObserver = new ResizeObserver(() => publishDockOffset());
     dockObserver.observe(dock);
+    return true;
   }
 
   function sync() {
     scheduled = false;
-    document.querySelectorAll(FIELD).forEach(attach);
-    observeDock();
-    publishDockOffset();
+    let changed = false;
+    document.querySelectorAll(FIELD).forEach((field) => {
+      if (attach(field)) changed = true;
+    });
+    if (observeDock()) changed = true;
+    if (changed) publishDockOffset();
   }
 
   function schedule() {
@@ -99,8 +122,43 @@
     window.requestAnimationFrame(sync);
   }
 
+  function affectsComposer(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return node.matches(FIELD) || node.matches(DOCK) || !!node.querySelector(`${FIELD}, ${DOCK}`);
+  }
+
+  function insideTranscript(node) {
+    return !!(node && node.nodeType === 1 && node.closest && node.closest(TRANSCRIPT));
+  }
+
+  function onMutations(records) {
+    // Дельта ответа меняет только текстовые узлы ленты; childList-мутации
+    // внутри неё не могут добавить композер и пропускаются до обхода поддерева.
+    for (const record of records) {
+      if (record.type !== 'childList') continue;
+      if (insideTranscript(record.target)) continue;
+      for (const node of record.addedNodes) {
+        if (affectsComposer(node)) {
+          schedule();
+          return;
+        }
+      }
+      for (const node of record.removedNodes) {
+        if (affectsComposer(node)) {
+          schedule();
+          return;
+        }
+      }
+    }
+  }
+
+  function appRoot() {
+    return document.querySelector(APP_ROOT) || document.body;
+  }
+
   // Программная запись значения: React ставит `value` напрямую, событие не
-  // приходит, а высота обязана вернуться к одной строке.
+  // приходит, а высота обязана вернуться к одной строке. Повторная запись того
+  // же текста не планирует пересчёт `scrollHeight`.
   const descriptor = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
   if (descriptor && typeof descriptor.set === 'function') {
     Object.defineProperty(window.HTMLTextAreaElement.prototype, 'value', {
@@ -108,8 +166,9 @@
       enumerable: descriptor.enumerable,
       get: descriptor.get,
       set(value) {
+        const previous = descriptor.get.call(this);
         descriptor.set.call(this, value);
-        if (this.hasAttribute(MAX_ROWS_ATTR)) window.requestAnimationFrame(() => fit(this));
+        if (this.hasAttribute(MAX_ROWS_ATTR) && this.value !== previous) scheduleFit(this);
       },
     });
   }
@@ -119,7 +178,7 @@
   window.addEventListener('resize', () => {
     window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => {
-      document.querySelectorAll(FIELD).forEach(fit);
+      document.querySelectorAll(FIELD).forEach((field) => fit(field, true));
       // Высота окна меняет положение дока относительно низа: пересчитываем
       // отступ шторки даже без изменения размера карточки.
       publishDockOffset();
@@ -127,11 +186,17 @@
   });
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', sync, {once: true});
+    document.addEventListener('DOMContentLoaded', start, {once: true});
   } else {
-    sync();
+    start();
   }
-  // Поле появляется после гидратации и переживает смену раздела: наблюдатель
-  // подхватывает новый узел вместо привязки к конкретному рендеру.
-  new MutationObserver(schedule).observe(document.documentElement, {childList: true, subtree: true});
+
+  function start() {
+    sync();
+    // Поле появляется после гидратации и переживает смену раздела: наблюдатель
+    // подхватывает новый узел. Область — корень приложения без ленты и порталов;
+    // без него новый композер остался бы без авторазмера и дока.
+    const root = appRoot();
+    if (root) new MutationObserver(onMutations).observe(root, {childList: true, subtree: true});
+  }
 })();

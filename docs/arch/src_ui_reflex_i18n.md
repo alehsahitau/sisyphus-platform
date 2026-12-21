@@ -16,20 +16,23 @@ src/application/i18n.py  # реестр: CATALOGS/KEYS, install_catalogs, resolv
 src/ui_reflex/i18n/
 ├── __init__.py        # публичная поверхность: t, resolve, translate_error, format_datetime, I18nState
 ├── catalog/
-│   └── __init__.py    # адаптер: I18nConfig → install_catalogs, затем KEYS/LOCALES
+│   └── __init__.py    # адаптер: install_catalog_files → KEYS/LOCALES
 ├── state.py           # I18nState: зеркало локали и словарь подписей для рендера
 ├── dates.py           # format_date / format_datetime / format_short_datetime
 ├── plural.py          # plural(): RU три формы, EN две
 └── errors.py          # translate_error(code, locale) и error_hint(code, locale, reason)
 
-src/infrastructure/config/i18n.py   # I18nConfig: чтение, паритет, плейсхолдеры, коды ошибок
+src/infrastructure/config/i18n.py         # I18nConfig: чтение, паритет, плейсхолдеры, коды ошибок
+src/infrastructure/config/i18n_files.py   # установка файлового каталога в application-реестр
 ```
 
 Реестр каталога живёт в `src/application/i18n.py`, потому что тексты нужны не
 только UI: оговорку к ответу (`answer_caveat`) формирует и worker-процесс,
 которому запрещено импортировать `ui_reflex`. Сервер остаётся авторитетом:
 `I18nConfig` валидирует канон, а `install_catalogs` заменяет каталог процесса.
-Если каталог не установлен (worker), реестр лениво читает `config/i18n/*.toml`;
+UI устанавливает каталог при импорте `src.ui_reflex.i18n.catalog`, worker — на
+старте entrypoint через `install_catalog_files()`. Без установки `resolve` и
+`known_keys` поднимают `RuntimeError`: application-слой файлов не читает,
 отдельной bundled-копии нет — канон один.
 
 ## Хранение
@@ -47,29 +50,43 @@ src/infrastructure/config/i18n.py   # I18nConfig: чтение, паритет, 
 - Оба файла обязательны. Отсутствующий файл — `FileNotFoundError` с путём;
   битый TOML или рассинхрон ключей/плейсхолдеров/кодов ошибок —
   `I18nCatalogError` на старте, а не пустая подпись.
-- Загрузка канона идёт один раз при импорте `src.ui_reflex.i18n.catalog`;
-  `install_catalogs` передаёт валидированный набор реестру
-  `src.application.i18n`, значение канона кэшируется на классе `I18nConfig`,
-  тесты сбрасывают его `clear_config_cache()`. Горячей перезагрузки текстов в
-  процессе нет.
+- UI загружает канон один раз при импорте `src.ui_reflex.i18n.catalog`, worker —
+  на старте entrypoint; `install_catalog_files` через `install_catalogs`
+  передаёт валидированный набор реестру `src.application.i18n`, значение канона
+  кэшируется на классе `I18nConfig`, тесты сбрасывают его
+  `clear_config_cache()`, а каталог ставят session-fixture из `tests/conftest.py`.
+  Горячей перезагрузки текстов в процессе нет.
 
 ## Ключи
 
 Плоские ключи с namespace-префиксом: `nav.*` (оболочка и навигация), `auth.*`
-(вход, регистрация, восстановление), `settings.*`, `today.*`, `chat.*`,
-`workspace.*` (разделы рабочей области: память, MCP, цели, история,
-решения, жизненный цикл, справка, заглушки), `goals.*` (51 ключ), `notifications.*`
-(19 ключей), `common.*` и `errors.*` (машинные коды `ApplicationError`). Точка
-внутри ключа — часть имени (`chat.composer.placeholder`); вложенных словарей нет,
-потому что компонент обращается к словарю по строке. Актуальный объём — около
-1300 leaf-ключей на локаль; сериализованный словарь состояния занимает ~106 КБ
-(RU) и ~77 КБ (EN) при пороге 128 КБ.
+(вход, регистрация, восстановление), `settings.*` (включая подписи сроков
+хранения `retention_*`), `today.*`, `chat.*` (включая `chat.welcome.starter_N_prompt`,
+`chat.timeline.*` и `chat.share.link_*`), `agent_labels.*` (подписи
+платформенных агентов), `workspace.*` (разделы рабочей области: память, MCP,
+цели, история, решения, жизненный цикл, справка, заглушки), `goals.*`,
+`notifications.*`, `research.*`, `common.*` и `errors.*` (машинные коды
+`ApplicationError`). Точка внутри ключа — часть имени
+(`chat.composer.placeholder`); вложенных словарей нет, потому что компонент
+обращается к словарю по строке. Актуальный объём — 1014 leaf-ключей на локаль;
+сериализованный словарь состояния занимает 84 717 Б (RU) и 60 207 Б (EN) при
+пороге 128 КБ.
+
+Пользовательские тексты выключенных MCP и памяти не упоминают несуществующие
+`config/mcp.toml`/`config/memory.toml`: подписи
+`workspace.mcp.disabled_note`/`notice_disabled` и
+`workspace.memory.notice_disabled`/`procedural_disabled`/`write_disabled_note`
+говорят «настройкой установки».
+
+`chat.welcome.starter_1..3` — заголовки нейтральных сценарных подсказок
+платформы, `chat.welcome.starter_1..3_prompt` — их промпты для черновика; клик
+заполняет черновик и не меняет выбранного агента.
 
 
 Проекции рабочей области генерируют подписи на сервере: `mcp_server_view`,
 `mcp_tool_view`, `memory_view`, `approval_view`, `proposal_queue_view`,
-`decision_history_view`, `share_link_view` и `run_view` принимают `locale` и
-форматируют даты тем же языком. Разделы
+`decision_history_view`, `share_link_view` и `run_view` (включая
+`agent_label`) принимают `locale` и форматируют даты тем же языком. Разделы
 передают `view.locale`; отсутствие поля у фейка даёт RU-фолбэк, поэтому
 серверный слой не зависит от Reflex-состояния.
 
@@ -142,8 +159,12 @@ RU. Фактический язык переносит `assets/lang.js`: он ч
   справки, `SECTION_TITLES`/`SECTION_DESCRIPTIONS` в `<title>` и meta остаются
   RU: контент справки — поставка на русском, а заголовок страницы компилируется
   до сессии.
-- **Отказ ссылки на разговор.** `UNIFORM_SHARE_DENIAL` остаётся RU: единый
-  текст отказа не раскрывает существование разговора и не зависит от языка.
+- **Отказ ссылки на разговор.** Серверные `UNIFORM_SHARE_DENIAL` и
+  `EXPIRED_SHARE_MESSAGE` остаются RU в application-слое, но UI
+  `SharedChatState.on_load_share` не показывает `exc.message`: истёкшая ссылка
+  маппится на `chat.share.link_invalid`, остальные `ApplicationError` — на
+  единое `chat.share.link_unavailable`, поэтому существование разговора не
+  раскрывается, а текст зависит от `locale`.
 - **Подтверждающее слово.** Формы удаления проверяют литерал `УДАЛИТЬ` на
   сервере, поэтому EN-подписи честно просят русское слово; это значение
   исключено из проверки «EN без кириллицы».
@@ -195,8 +216,12 @@ Notice-пути чата, терминальный исход запуска (pa
 оболочки, чата, «Сегодня» и всех разделов рабочей области без кириллицы,
 единственный переключатель в Settings, маркер `data-locale` и контракт
 `assets/lang.js` для `<html lang>`.
-`tests/unit/ui_reflex/test_projection.py` — подписи проекций чата/решений и даты
-на языке аккаунта.
+`tests/unit/ui_reflex/test_projection.py` — подписи проекций чата/решений, подписи
+агентов и даты на языке аккаунта.
+`tests/unit/ui_reflex/test_share_localization.py` — локализованный отказ
+просмотра по ссылке (истёкшая/недоступная) без серверного текста.
+`tests/unit/ui_reflex/test_i18n_installation_texts.py` — тексты MCP и памяти не
+ссылаются на `config/`.
 `tests/unit/application/test_user_locale.py` — владелец, допустимые значения,
 неизменность чужого профиля.
 `tests/integration/test_postgres_identity.py` — запись/чтение `locale` на живом

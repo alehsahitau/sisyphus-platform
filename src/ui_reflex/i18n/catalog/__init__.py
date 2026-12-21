@@ -20,10 +20,9 @@ from src.application.i18n import (
     DEFAULT_LOCALE,
     LOCALES,
     catalog_for,
-    install_catalogs,
     resolve,
 )
-from src.infrastructure.config.i18n import I18nConfig
+from src.infrastructure.config.i18n_files import install_catalog_files
 
 __all__ = [
     'CATALOGS',
@@ -34,6 +33,6 @@ __all__ = [
     'resolve',
 ]
 
-install_catalogs(I18nConfig.load().catalogs)
+install_catalog_files()
 
 from src.application.i18n import KEYS  # noqa: E402 - собирается install_catalogs выше

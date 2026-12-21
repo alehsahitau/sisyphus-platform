@@ -10,7 +10,8 @@ from src.application.llm.dto import (
     SetUserLLMProviderEnabledCommand,
 )
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.catalog import resolve
+from src.ui_reflex.workspace.sections._common import locale_of, set_section_notice
 from src.ui_reflex.workspace.sections.errors import llm_error
 from src.ui_reflex.workspace.sections.notices import settle_load_notice
 
@@ -46,20 +47,6 @@ class SettingsView(Protocol):
     locale: str
 
 
-_log = get_logger(__name__)
-
-
-def _locale(view: SettingsView) -> str:
-    """Язык представления; фейк без поля получает RU-фолбэк."""
-    return str(getattr(view, 'locale', DEFAULT_LOCALE))
-
-
-def _notify(view: SettingsView, text: str, kind: str = 'info') -> None:
-    """Записать сообщение и его тон одной операцией: иначе цвет отстаёт от текста."""
-    view.llm_notice = text
-    view.llm_notice_kind = kind
-
-
 async def load_llm_providers(
     view: SettingsView,
     container: AppContainer,
@@ -83,7 +70,7 @@ async def load_llm_providers(
     except Exception as exc:  # noqa: BLE001 - каталог не должен ломать настройки
         _log.warning('workspace: LLM-провайдеры не прочитаны', extra={'error_type': type(exc).__name__})
         view.llm_providers = []
-        _notify(view, resolve('workspace.settings.notice_load_failed', _locale(view)), 'error')
+        set_section_notice(view, 'llm', resolve('workspace.settings.notice_load_failed', locale_of(view)), 'error')
         return
     view.llm_providers = [
         {
@@ -100,13 +87,13 @@ async def load_llm_providers(
         for item in views
     ]
     if not view.llm_enabled:
-        explanation = resolve('workspace.settings.notice_disabled', _locale(view))
+        explanation = resolve('workspace.settings.notice_disabled', locale_of(view))
     elif not view.llm_providers:
-        explanation = resolve('workspace.settings.notice_empty', _locale(view))
+        explanation = resolve('workspace.settings.notice_empty', locale_of(view))
     else:
         explanation = ''
     settle_load_notice(
-        lambda text: _notify(view, text),
+        lambda text: set_section_notice(view, 'llm', text),
         explanation=explanation,
         keep_notice=keep_notice,
         current_notice=view.llm_notice,
@@ -142,7 +129,7 @@ async def refresh_server_models(
     """
     service = container.user_llm_service
     if service.server_provider() is None:
-        _notify(view, resolve('workspace.settings.notice_server_missing', _locale(view)), 'error')
+        set_section_notice(view, 'llm', resolve('workspace.settings.notice_server_missing', locale_of(view)), 'error')
         return
     try:
         models = await service.server_models(refresh=True)
@@ -151,12 +138,13 @@ async def refresh_server_models(
             'workspace: каталог моделей не прочитан',
             extra={'error_type': type(exc).__name__, 'code': str(getattr(exc, 'code', '') or '')},
         )
-        _notify(view, llm_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'llm', llm_error(exc, locale_of(view)), 'error')
         return
     view.server_models = list(models)
-    _notify(
+    set_section_notice(
         view,
-        resolve('workspace.settings.notice_server_models', _locale(view), count=len(models)),
+        'llm',
+        resolve('workspace.settings.notice_server_models', locale_of(view), count=len(models)),
         'success',
     )
     if reload is not None:
@@ -191,11 +179,11 @@ async def add_provider(
             'провайдер не добавлен',
             extra={'error_type': type(exc).__name__, 'code': str(getattr(exc, 'code', '') or '')},
         )
-        _notify(view, llm_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'llm', llm_error(exc, locale_of(view)), 'error')
         return
     if api_key:
         view._llm_keys = {**view._llm_keys, result.provider_id: api_key}
-    _notify(view, resolve('workspace.settings.notice_added', _locale(view)), 'success')
+    set_section_notice(view, 'llm', resolve('workspace.settings.notice_added', locale_of(view)), 'success')
     await reload()
 
 
@@ -210,10 +198,10 @@ async def save_key(
     provider_id = str(data.get('provider_id') or '').strip()
     api_key = str(data.get('api_key') or '').strip()
     if not provider_id or not api_key:
-        _notify(view, resolve('workspace.settings.notice_key_required', _locale(view)), 'error')
+        set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_required', locale_of(view)), 'error')
         return
     view._llm_keys = {**view._llm_keys, provider_id: api_key}
-    _notify(view, resolve('workspace.settings.notice_key_saved', _locale(view)), 'success')
+    set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_saved', locale_of(view)), 'success')
     await reload()
 
 
@@ -225,7 +213,7 @@ async def clear_key(
 ) -> None:
     """Удалить ключ провайдера из приватного состояния сессии."""
     view._llm_keys = {key: value for key, value in view._llm_keys.items() if key != provider_id}
-    _notify(view, resolve('workspace.settings.notice_key_cleared', _locale(view)), 'success')
+    set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_cleared', locale_of(view)), 'success')
     if reload is not None:
         await reload()
 
@@ -253,11 +241,11 @@ async def test_key(view: SettingsView, container: AppContainer, *, user_id: str,
     """Проверить ключ провайдера дешёвым запросом."""
     key = view._llm_keys.get(provider_id, '')
     if not key:
-        _notify(view, resolve('workspace.settings.notice_key_missing', _locale(view)))
+        set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_missing', locale_of(view)))
         return
     provider = await container.user_llm_service.get_owned(user_id=user_id, provider_id=provider_id)
     if provider is None:
-        _notify(view, resolve('workspace.settings.notice_provider_missing', _locale(view)), 'error')
+        set_section_notice(view, 'llm', resolve('workspace.settings.notice_provider_missing', locale_of(view)), 'error')
         return
     try:
         ok, reason = await container.user_llm_service.probe(
@@ -267,16 +255,20 @@ async def test_key(view: SettingsView, container: AppContainer, *, user_id: str,
         )
     except Exception as exc:  # noqa: BLE001 - граница UI
         _log.warning('workspace: проверка ключа упала', extra={'error_type': type(exc).__name__})
-        _notify(view, resolve('workspace.settings.notice_probe_failed', _locale(view)), 'error')
+        set_section_notice(view, 'llm', resolve('workspace.settings.notice_probe_failed', locale_of(view)), 'error')
         return
-    locale = _locale(view)
+    locale = locale_of(view)
     detail = _probe_detail(ok, reason, locale)
     if ok is None:
-        _notify(view, detail)
+        set_section_notice(view, 'llm', detail)
     elif ok:
-        _notify(view, f'{resolve("workspace.settings.notice_key_accepted", locale)} {detail}', 'success')
+        set_section_notice(
+            view, 'llm', f'{resolve("workspace.settings.notice_key_accepted", locale)} {detail}', 'success'
+        )
     else:
-        _notify(view, f'{resolve("workspace.settings.notice_key_rejected", locale)} {detail}', 'error')
+        set_section_notice(
+            view, 'llm', f'{resolve("workspace.settings.notice_key_rejected", locale)} {detail}', 'error'
+        )
 
 
 async def toggle_provider(
@@ -294,10 +286,10 @@ async def toggle_provider(
             SetUserLLMProviderEnabledCommand(user_id=user_id, provider_id=provider_id, enabled=enabled)
         )
     except Exception as exc:  # noqa: BLE001 - граница UI
-        _notify(view, llm_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'llm', llm_error(exc, locale_of(view)), 'error')
         return
     # У переключения нет своего сообщения: прошлый исход к нему не относится.
-    _notify(view, '')
+    set_section_notice(view, 'llm', '')
     await reload()
 
 
@@ -313,9 +305,9 @@ async def delete_provider(
     try:
         await container.user_llm_service.delete(DeleteUserLLMProviderCommand(user_id=user_id, provider_id=provider_id))
     except Exception as exc:  # noqa: BLE001 - граница UI
-        _notify(view, llm_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'llm', llm_error(exc, locale_of(view)), 'error')
         return
     view._llm_keys = {key: value for key, value in view._llm_keys.items() if key != provider_id}
     # У удаления нет своего сообщения: прошлый исход к нему не относится.
-    _notify(view, '')
+    set_section_notice(view, 'llm', '')
     await reload()

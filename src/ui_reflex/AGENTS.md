@@ -47,12 +47,41 @@
 - **Периметр:** `backend_host` — loopback, CORS — явный allowlist из
   `SISYPHUS_CORS_ALLOWED_ORIGINS` (без `*`), причём effective-значение после
   `REFLEX_*`-override проверяется повторно; `state_auto_setters` не задаём —
-  в 0.12.0 это дефолт `False`, явная передача deprecated. TLS, HSTS, CSP и
+  в 0.12.1 это дефолт `False`, явная передача deprecated. TLS, HSTS, CSP и
   лимиты — на reverse proxy; `X-Forwarded-For` учитывается только при
   `REFLEX_TRUSTED_PROXY_HOPS`. Auth в UI — только с серверной session
   (`PrincipalState.ensure_valid`), без доверия к клиентским полям.
 
-## Версия и характерные грабли (`reflex==0.12.0`)
+## Секции и внешний вид
+
+- Компоненты чата разбиты на секции `chat/components_<раздел>.py` (activity,
+  approvals, history, messages, panel, support), настройки — на
+  `workspace/components/settings_<раздел>.py`, оболочка — на `shell_*.py`, а
+  хелперы `WorkspaceState` вынесены в `workspace/state_helpers.py` (mixin).
+  Публичные фасады `chat/components.py`, `workspace/components/settings.py`,
+  `workspace/components/shell.py`, `workspace/state.py` и `projection/chat.py`
+  сохраняют прежние импорты; секции не импортируют фасад и принимают состояние
+  параметром.
+- `chat/wire.py` ведёт публикацию ленты: `timeline` — плоская лента, растущий
+  текст потокового ответа — отдельный скаляр `streaming_text` (и
+  `streaming_reasoning`), `_sync` сравнивает скалярные поля перед присваиванием.
+- `assets/visible-poll.js` останавливает таймеры скрытой вкладки: опрос
+  разделов идёт скрытым триггером `data-visible-poll` (`data-poll-interval`), а
+  при возврате на вкладку срабатывает сразу. `assets/anchors.js`/`anchors.css`
+  подсвечивают активный якорь локальной навигации (`data-anchor-nav`).
+- Единый конфиг внешнего вида — `config/ui.toml`/`UiConfig`
+  (`src/infrastructure/config/ui.py`): `TYPE.*` (включая `eyebrow_tracking`,
+  `title_tracking`, `title_line_height`, `heading_line_height`), `LAYOUT.drawer_padding`,
+  `COMPONENTS.popover_width`, `inline_field_width`, `template_field_width`,
+  `support_widget_width`/`_height`. Литеральные размеры и `size='1…9'` у
+  текстовых компонентов запрещены — кегль только из `TYPE.*`, `FONT_MONO` — из
+  `design/fonts.py`.
+- Стартовые подсказки — сценарии (`use_starter(scenario_id)`): клик заполняет
+  черновик локализованным промптом из i18n и не меняет выбранного агента;
+  `show_agent_switcher = len(agent_options) > 1` скрывает переключатель при
+  одном агенте.
+
+## Версия и характерные грабли (`reflex==0.12.1`)
 
 - Явные сеттеры (`set_draft`); неявных `set_<var>` нет.
 - Origin-checks в prod: `deploy_url` по умолчанию `None`, backend отвечает CORS
@@ -179,7 +208,7 @@
 - Кегль текста берётся только из `TYPE` (`hero` 44, `display` 36, `lead` 15,
   `body` 14, `body_sm` 13, `meta` 12, `micro` 11). Литеральный `font_size` в
   компоненте запрещён, а Radix `size='1…9'` — это **другая** шкала: он остаётся
-  у контролов (кнопка, поле) и не должен задавать кегль текста в новой разметке.
+  у контролов (кнопка, поле) и не задаёт кегль текстовым компонентам.
 - `t()` бросает `KeyError` при сборке, поэтому ключи каталога добавляются
   раньше кода; каталог общий на оба языка — паритет обязателен.
 - Видимые даты собираются только через `components/time.py::timestamp`

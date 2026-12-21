@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg"
+# ty: ignore[unknown-argument]
 """Negative-тесты: прямой вызов handler'а без сессии не должен давать side effect.
 
 Кнопку в браузере можно не показывать, но handler остаётся публичной callable-

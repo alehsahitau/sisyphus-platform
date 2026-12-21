@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from http.cookies import CookieError, SimpleCookie
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from starlette.responses import JSONResponse
 
@@ -28,8 +28,8 @@ __all__ = [
     'SESSION_MAX_AGE',
     'cookie_secure',
     'error_response',
+    'json_body',
     'read_session_cookie',
-    'retry_after',
     'retry_after_seconds',
     'same_origin',
     'session_cookie_name',
@@ -104,7 +104,7 @@ def read_session_cookie(cookie_header: str) -> str:
         item = jar.get(name)
         if item is None:
             continue
-        value = item.value.strip()
+        value = str(item.value).strip()
         if _MIN_TOKEN_LEN <= len(value) <= _MAX_TOKEN_LEN:
             return value
     # Заголовок есть, но пригодного токена нет: битое значение или чужая cookie.
@@ -153,12 +153,16 @@ def error_response(
     return response
 
 
+async def json_body(request: Request) -> dict[str, object]:
+    """Прочитать JSON-объект тела; не-JSON/не объект трактуется как пустой ввод."""
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001 - не-JSON тело обрабатывается как пустой ввод
+        return {}
+    return cast('dict[str, object]', payload) if isinstance(payload, dict) else {}
+
+
 def retry_after_seconds(exc: TooManyAttemptsError) -> int | None:
     """Достать `retry_after_seconds` из деталей ошибки лимита."""
     value = exc.details.get('retry_after_seconds')
     return value if isinstance(value, int) else None
-
-
-def retry_after(exc: TooManyAttemptsError) -> int | None:
-    """Совместимый псевдоним `retry_after_seconds` для существующих вызовов."""
-    return retry_after_seconds(exc)

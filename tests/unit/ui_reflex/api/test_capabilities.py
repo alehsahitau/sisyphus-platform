@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """`GET /api/v1/capabilities`: версии протокола, лимиты и фичи."""
 
 from __future__ import annotations

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _ROOT = Path(__file__).resolve().parents[3]
-_COMPONENTS = _ROOT / 'src' / 'ui_reflex' / 'chat' / 'components.py'
+_COMPONENTS = _ROOT / 'src' / 'ui_reflex' / 'chat' / 'components_messages.py'
 _MOTION_CSS = _ROOT / 'assets' / 'motion.css'
 
 #: Строка действия с `is_subagent='1'`: те же поля, что отдаёт проекция.

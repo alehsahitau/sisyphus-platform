@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.auth.http import error_response
+from src.ui_reflex.runtime.body_limit import content_length
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -47,7 +48,7 @@ class AuthBodyLimitMiddleware:
         if not _is_limited(scope):
             await self._app(scope, receive, send)
             return
-        declared = _content_length(scope)
+        declared = content_length(scope, log=_log, event='auth: Content-Length не число')
         if declared is not None and declared > self._max_bytes:
             _log.warning(
                 'auth: тело запроса отклонено по размеру',
@@ -115,21 +116,6 @@ def _is_limited(scope: Scope) -> bool:
     method = str(scope.get('method', '') or '').upper()
     path = str(scope.get('path', '') or '')
     return method in _LIMITED_METHODS and path.startswith(_AUTH_PREFIX)
-
-
-def _content_length(scope: Scope) -> int | None:
-    """Прочитать числовой `Content-Length`, иначе None."""
-    for name, value in scope.get('headers', []):
-        if name.lower() == b'content-length':
-            try:
-                return int(value)
-            except ValueError:
-                _log.debug(
-                    'auth: Content-Length не число',
-                    extra={'stage': 'content_length', 'error_type': 'ValueError'},
-                )
-                return None
-    return None
 
 
 async def _reject(scope: Scope, receive: Receive, send: Send) -> None:

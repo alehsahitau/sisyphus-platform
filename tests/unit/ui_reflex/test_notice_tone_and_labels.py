@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg"
+# ty: ignore[unknown-argument]
 """Честный тон ошибок HITL/resume и подписи, скрывающие текст без title.
 
 Дефект J2: ветки отказа писали только `notice`, поэтому плашка наследует тон

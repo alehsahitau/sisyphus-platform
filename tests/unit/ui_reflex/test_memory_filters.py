@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """Память: фильтр списка, тумблеры чтения/записи и блокировка подтверждения.
 
 Проверки фиксируют три контракта кластера: фильтр — производная от уже
@@ -330,7 +330,7 @@ def test_confirmed_card_uses_success_status() -> None:
 
 def _title_formats(markup: str) -> list[str]:
     """Форматы полного `title` из обеих веток локали."""
-    return re.findall(r'titleFormat:"([^"]+)"', markup)
+    return [str(item) for item in re.findall(r'titleFormat:"([^"]+)"', markup)]
 
 
 def test_card_date_is_a_timestamp_with_full_title_and_numeric_figures() -> None:

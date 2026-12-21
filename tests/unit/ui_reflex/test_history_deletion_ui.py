@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """UI удаления разговора: список, подтверждение и поведение открытой ленты.
 
 Проверяется именно адаптер: успех перечитывает список и уводит из удалённого

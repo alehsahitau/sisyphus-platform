@@ -8,6 +8,9 @@ response → cookie → rate-limit → body → routes. Cookie-аутентиф�
 
 from __future__ import annotations
 
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
+
 from starlette.applications import Starlette
 from starlette.routing import Route
 
@@ -30,7 +33,11 @@ from src.ui_reflex.api.reads import (
 from src.ui_reflex.api.tokens_routes import token_routes
 from src.ui_reflex.api.writes import write_routes
 
-__all__ = ['READ_ROUTES', 'WRITE_ROUTES', 'api_app', 'build_api_app']
+__all__ = ['READ_ROUTES', 'WRITE_ROUTES', 'api_app', 'build_api_app', 'get_api_app', 'reset_api_app']
+
+if TYPE_CHECKING:
+    # Ленивый атрибут через module-level `__getattr__`; объявление нужно статике.
+    api_app: Starlette
 
 
 READ_ROUTES: tuple[Route, ...] = (
@@ -74,4 +81,24 @@ def build_api_app(settings: ApiSettings | None = None) -> Starlette:
     return app
 
 
-api_app = build_api_app(ApiSettings.load())
+@lru_cache(maxsize=1)
+def _singleton_api_app() -> Starlette:
+    """Собрать процессный singleton API-приложения отложенно."""
+    return build_api_app()
+
+
+def get_api_app() -> Starlette:
+    """Вернуть API-приложение, создав его при первом обращении."""
+    return _singleton_api_app()
+
+
+def reset_api_app() -> None:
+    """Сбросить singleton API-приложения (тесты и смена настроек)."""
+    _singleton_api_app.cache_clear()
+
+
+def __getattr__(name: str) -> Any:
+    """Ленивый `api_app`: импорт модуля не читает `ApiSettings` и не строит приложение."""
+    if name == 'api_app':
+        return get_api_app()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

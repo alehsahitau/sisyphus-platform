@@ -1,4 +1,4 @@
-# mypy: disable-error-code="arg-type,unused-ignore"
+# ty: ignore[invalid-argument-type]
 """Лимит тела `/_upload` до парсинга multipart."""
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ async def test_upload_with_declared_oversize_is_rejected() -> None:
     messages: list[dict[str, Any]] = []
     middleware = UploadSizeLimitMiddleware(app, max_bytes=10)
 
-    await middleware(_scope(content_length=11), _receive([]), _send(messages))  # type: ignore[arg-type]
+    await middleware(_scope(content_length=11), _receive([]), _send(messages))
 
     assert called is False
     assert messages[0]['status'] == 413
@@ -55,7 +55,7 @@ async def test_upload_stream_over_limit_is_rejected() -> None:
     messages: list[dict[str, Any]] = []
     middleware = UploadSizeLimitMiddleware(app, max_bytes=10)
 
-    await middleware(  # type: ignore[arg-type]
+    await middleware(
         _scope(),
         _receive(
             [
@@ -94,7 +94,7 @@ async def test_upload_stream_over_limit_after_response_started_is_not_swallowed(
     middleware = UploadSizeLimitMiddleware(app, max_bytes=10)
 
     with pytest.raises(upload_guard_module._PayloadTooLargeError):
-        await middleware(  # type: ignore[arg-type]
+        await middleware(
             _scope(),
             _receive([{'type': 'http.request', 'body': b'123456789012', 'more_body': False}]),
             _send(messages),

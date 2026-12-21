@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """`POST /proposals/{id}/decision`: повтор, конфликт и best-effort продолжение."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
+# ty: ignore[invalid-argument-type]
 """DTO-сериализаторы: allow-list и ISO-время с offset."""
 
 from __future__ import annotations

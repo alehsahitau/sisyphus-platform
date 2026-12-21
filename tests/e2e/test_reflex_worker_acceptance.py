@@ -125,7 +125,7 @@ def _schema_ready() -> bool:
     async def _check() -> bool:
         try:
             connection = await asyncpg.connect(dsn=_plain_dsn(), timeout=3.0)
-        except (OSError, asyncpg.PostgresError):
+        except OSError, asyncpg.PostgresError:
             return False
         try:
             row = await connection.fetchrow(
@@ -178,6 +178,7 @@ def _cleanup_database() -> None:
         try:
             await connection.execute('DELETE FROM app.sessions WHERE user_id = $1', _E2E_USER)
             await connection.execute('DELETE FROM app.message_feedback WHERE user_id = $1', _E2E_USER)
+            await connection.execute('DELETE FROM app.user_llm_providers WHERE user_id = $1', _E2E_USER)
             await connection.execute(
                 'DELETE FROM app.conversation_shares WHERE owner_user_id = $1',
                 _E2E_USER,
@@ -746,7 +747,7 @@ def _current_conversation_id(page: Page) -> str | None:
     """
     match = _CHAT_URL.search(page.url)
     if match:
-        return match.group(1)
+        return str(match.group(1))
     page.locator('[data-history-trigger]').click()
     conversation = page.locator('[data-conversation]').first
     expect(conversation).to_be_visible()
@@ -1008,6 +1009,7 @@ def _assert_activity_block(page: Page) -> None:
     # Раскрытие показывает именно шаги: строка адресуема `data-step`.
     expect(details.locator('[data-step]')).to_have_count(1)
     details.get_by_text('Поиск в памяти завершён', exact=False).first.click()
+    expect(details.get_by_text('Поиск в памяти завершён', exact=False).first).to_be_visible()
     expect(details.get_by_text('проверка действий', exact=False).first).to_be_visible()
     expect(details.get_by_text('Найдено 2 подтверждённые записи.', exact=False).first).to_be_visible()
 
@@ -1458,7 +1460,8 @@ def _assert_terminal_status_survives_reload(
     if cancel:
         expect(page.get_by_text('работа ещё идёт', exact=False)).to_be_visible()
         _cancel_run(page).click()
-    expect(page.get_by_text(notice, exact=True)).to_be_visible(timeout=60_000)
+    alert_notice = page.get_by_role('alert').get_by_text(notice, exact=True)
+    expect(alert_notice).to_be_visible(timeout=60_000)
     badge_node = page.locator('[data-status-badge]')
     expect(badge_node).to_contain_text(badge)
 
@@ -1466,7 +1469,7 @@ def _assert_terminal_status_survives_reload(
 
     expect(page.get_by_role('log').get_by_text(prompt, exact=True)).to_have_count(1)
     expect(page.locator('[data-status-badge]')).to_contain_text(badge)
-    expect(page.get_by_text(notice, exact=True)).to_be_visible()
+    expect(alert_notice).to_be_visible()
 
 
 def _assert_mobile_navigation(page: Page) -> None:
@@ -1742,6 +1745,11 @@ def _assert_chat_welcome_visual_modes(page: Page) -> None:
     new_chat.click()
     welcome = page.locator('[data-mode="welcome"]')
     expect(welcome).to_be_visible()
+    # При включённом support_assistant продукт показывает две опции — переключатель
+    # виден; модель ждём до снимка, её подпись приходит тем же on_load.
+    expect(page.locator('[data-agent-switcher]')).to_be_visible()
+    expect(page.locator('[data-agent-pill]')).to_have_count(2)
+    expect(page.locator('[data-composer-settings]')).to_contain_text('·')
 
     assert_screenshot(page, 'chat-welcome-light')
     page.emulate_media(color_scheme='dark')
@@ -2051,7 +2059,7 @@ async def _recv_socketio(socket: Any, prefix: str) -> str:
             raise AssertionError(not_received) from exc
         text = packet.decode() if isinstance(packet, bytes) else packet
         if text.startswith(prefix):
-            return text
+            return str(text)
         if text == '2':
             await socket.send('3')
     raise AssertionError(not_received)
@@ -2103,6 +2111,38 @@ def test_socket_handshake_rejects_foreign_origin(stack: subprocess.Popen[str]) -
 
     assert _run(_socket_handshake('https://evil.example')) == 'rejected'
     assert _run(_socket_handshake(_BASE_URL)) == 'accepted'
+
+
+def test_welcome_scenario_starter_fills_draft_without_switching_agent(stack: subprocess.Popen[str]) -> None:
+    """Карточка-сценарий заполняет черновик промптом и не переключает агента."""
+    del stack
+    with sync_playwright() as playwright:
+        browser, _context, page, console_errors = _open_page(playwright)
+        try:
+            page.goto(_BASE_URL, wait_until='domcontentloaded')
+            _login(page)
+            _nav(page, 'chat').click()
+            page.locator('[data-action="new-chat"]').click()
+            expect(page.locator('[data-mode="welcome"]')).to_be_visible()
+
+            expect(page.locator('[data-agent-switcher]')).to_be_visible()
+            expect(page.locator('[data-agent-pill]')).to_have_count(2)
+            support_pill = page.locator('[data-agent-pill="support_assistant"]')
+            support_pill.click()
+            expect(support_pill).to_have_attribute('aria-pressed', 'true')
+
+            starter = page.locator('[data-starter-scenario="plan"]')
+            expect(starter).to_be_visible()
+            starter.click()
+            field = _composer(page)
+            expect(field).to_have_value(
+                'Помоги разобраться с задачей: собери контекст, составь план и предложи первые шаги.'
+            )
+            expect(support_pill).to_have_attribute('aria-pressed', 'true')
+            expect(page.locator('[data-agent-pill="assistant"]')).to_have_attribute('aria-pressed', 'false')
+            assert not console_errors, console_errors[:5]
+        finally:
+            browser.close()
 
 
 def test_sections_smoke_mobile_layout_and_shortcuts(stack: subprocess.Popen[str]) -> None:

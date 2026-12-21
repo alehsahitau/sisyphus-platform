@@ -10,12 +10,12 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Protocol
 
-from src.application.i18n import DEFAULT_LOCALE
 from src.application.runs.turn import MAX_TURN_PROMPT_CHARS
 from src.ui_reflex.i18n import format_short_datetime, resolve, translate_error
 from src.ui_reflex.i18n.catalog import KEYS
 from src.ui_reflex.i18n.errors import error_key
 from src.ui_reflex.projection.workspace import iso_moment_value
+from src.ui_reflex.workspace.sections._common import locale_of, set_section_notice
 
 if TYPE_CHECKING:
     from src.bootstrap import AppContainer
@@ -76,17 +76,6 @@ class ResearchStateView(Protocol):
     result_question: str
     result_text: str
     result_error: str
-
-
-def _locale(state: ResearchStateView) -> str:
-    """Язык представления; фейк без поля получает RU-фолбэк."""
-    return str(getattr(state, 'locale', DEFAULT_LOCALE))
-
-
-def _notify(state: ResearchStateView, text: str, kind: str) -> None:
-    """Записать сообщение и тон одной операцией, чтобы цвет не отставал."""
-    state.research_notice = text
-    state.research_notice_kind = kind
 
 
 def _flag(value: bool) -> str:
@@ -177,7 +166,7 @@ async def load_research(
     подменяет сообщение действия ошибкой загрузки. `keep_notice` сохраняет
     сообщение только что выполненного действия даже после прошлой ошибки.
     """
-    locale = _locale(state)
+    locale = locale_of(state)
     was_failed = state.research_load_failed
     state.research_loading = True
     state.research_load_failed = False
@@ -195,13 +184,13 @@ async def load_research(
             return
         state.research_tasks = []
         state.research_load_failed = True
-        _notify(state, resolve('research.error_load', locale), 'error')
+        set_section_notice(state, 'research', resolve('research.error_load', locale), 'error')
         return
     state.research_tasks = [_view(task, locale) for task in tasks]
     state.research_loading = False
     state.research_load_failed = False
     if was_failed and not keep_notice and state.research_notice_kind == 'error':
-        _notify(state, '', 'info')
+        set_section_notice(state, 'research', '', 'info')
 
 
 async def start_research(
@@ -213,7 +202,7 @@ async def start_research(
     question: str,
 ) -> None:
     """Создать задачу и принять её durable-запуск; форму очищать только при успехе."""
-    locale = _locale(state)
+    locale = locale_of(state)
     try:
         await container.start_research_task_use_case.execute(user_id=user_id, title=title, question=question)
     except Exception as exc:  # noqa: BLE001 - отказ сценария показывается текстом
@@ -221,11 +210,11 @@ async def start_research(
             'workspace: исследовательская задача не создана',
             extra={'user_id': user_id, 'error_type': type(exc).__name__},
         )
-        _notify(state, _error_text(exc, locale, 'research.error_start'), 'error')
+        set_section_notice(state, 'research', _error_text(exc, locale, 'research.error_start'), 'error')
         return
     state.research_title = ''
     state.research_question = ''
-    _notify(state, resolve('research.started', locale), 'success')
+    set_section_notice(state, 'research', resolve('research.started', locale), 'success')
 
 
 async def cancel_research(
@@ -236,7 +225,7 @@ async def cancel_research(
     research_task_id: str,
 ) -> None:
     """Отменить задачу владельца; кооперативная отмена может ещё идти."""
-    locale = _locale(state)
+    locale = locale_of(state)
     try:
         task = await container.cancel_research_task_use_case.execute(
             user_id=user_id,
@@ -251,12 +240,12 @@ async def cancel_research(
                 'error_type': type(exc).__name__,
             },
         )
-        _notify(state, _error_text(exc, locale, 'research.error_cancel'), 'error')
+        set_section_notice(state, 'research', _error_text(exc, locale, 'research.error_cancel'), 'error')
         return
     if _status_value(task.status) == 'cancelled':
-        _notify(state, resolve('research.cancelled', locale), 'success')
+        set_section_notice(state, 'research', resolve('research.cancelled', locale), 'success')
     else:
-        _notify(state, resolve('research.cancel_requested', locale), 'success')
+        set_section_notice(state, 'research', resolve('research.cancel_requested', locale), 'success')
 
 
 def _still_open(state: ResearchStateView, research_task_id: str) -> bool:
@@ -272,7 +261,7 @@ async def load_result(
     research_task_id: str,
 ) -> None:
     """Загрузить итоговый ответ задачи для открытого read-only диалога."""
-    locale = _locale(state)
+    locale = locale_of(state)
     try:
         await container.reconcile_user_research_tasks_use_case.execute(user_id=user_id)
         task = await container.get_research_task_query.execute(user_id=user_id, research_task_id=research_task_id)

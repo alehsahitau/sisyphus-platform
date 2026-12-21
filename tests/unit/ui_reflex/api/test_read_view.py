@@ -1,4 +1,4 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
+# ty: ignore[invalid-argument-type]
 """`GET /api/v1/conversations/{id}/view`: серверная view-модель разговора.
 
 Клиент — чистый рендерер, поэтому здесь проверяется готовность DTO к

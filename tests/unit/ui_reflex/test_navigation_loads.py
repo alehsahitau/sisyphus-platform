@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """Навигация читает тяжёлые панели только на своём маршруте.
 
 Счётчики стоят на прикладных вызовах (`list_conversations_query.execute` и

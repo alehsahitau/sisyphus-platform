@@ -1,7 +1,7 @@
 """Тонкие помощники write-слоя: тело, `Idempotency-Key` и единый отказ.
 
 Аутентификация и формат ошибки не переопределяются: principal приходит из
-`api.auth`, а `ApplicationError` сериализуется `api.errors.serialize_write_error`.
+`api.auth`, а `ApplicationError` сериализуется `api.errors.application_error_response`.
 Здесь только то, что специфично для POST: обязательный заголовок ключа,
 JSON-объект и запрет служебных полей в теле (владелец — только principal,
 секреты через API v1 не принимаются).
@@ -9,7 +9,6 @@ JSON-объект и запрет служебных полей в теле (в�
 
 from __future__ import annotations
 
-import functools
 import json
 import re
 from typing import TYPE_CHECKING, Any
@@ -19,9 +18,8 @@ from starlette.responses import JSONResponse
 from src.application.errors import ApplicationError
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.api.auth import PRINCIPAL_SCOPE_KEY
 from src.ui_reflex.api.dto import iso_datetime
-from src.ui_reflex.api.errors import request_locale, serialize_write_error
+from src.ui_reflex.api.errors import api_error_guard, application_error_response, log_context
 from src.ui_reflex.api.writes.limits import MAX_IDEMPOTENCY_KEY_CHARS, MAX_WRITE_FIELD_CHARS
 from src.ui_reflex.auth.http import error_response
 from src.ui_reflex.i18n import translate_error
@@ -56,9 +54,6 @@ _log = get_logger(__name__)
 
 _NO_STORE = {'Cache-Control': 'no-store'}
 
-#: Порог серверной ошибки: 5xx логируется ERROR, 4xx — WARNING.
-_SERVER_ERROR_STATUS = 500
-
 #: Допустимые символы ключа идемпотентности: заголовок должен быть безопасен
 #: для логов транспорта и повторной доставки.
 IDEMPOTENCY_KEY_PATTERN = re.compile(r'^[A-Za-z0-9._:-]+$')
@@ -66,9 +61,6 @@ IDEMPOTENCY_KEY_PATTERN = re.compile(r'^[A-Za-z0-9._:-]+$')
 #: Поля, которые нельзя принимать в теле ни при каких условиях: владелец,
 #: контекст графа и кратковременные секреты задаёт сервер.
 FORBIDDEN_BODY_FIELDS: frozenset[str] = frozenset({'user_id', 'thread_id', 'run_secrets', 'secrets', 'idempotency_key'})
-
-#: Идентификаторы отказа, которые не являются PII и помогают корреляции.
-_LOG_IDENTIFIERS = ('conversation_id', 'run_id', 'proposal_id')
 
 
 class WriteRejectionError(Exception):
@@ -100,64 +92,30 @@ def app_container() -> AppContainer:
     return get_app_container()
 
 
-def log_context(request: Request) -> dict[str, object]:
-    """Собрать несекретные идентификаторы для лога отказа.
-
-    `user_id` берётся из проверенного principal в scope, путь — только из
-    известных path-параметров; тело и ключ идемпотентности не логируются.
-    """
-    context: dict[str, object] = {}
-    session = request.scope.get('state', {}).get(PRINCIPAL_SCOPE_KEY)
-    if session is not None:
-        context['user_id'] = str(getattr(session, 'user_id', ''))
-    for name in _LOG_IDENTIFIERS:
-        value = request.path_params.get(name)
-        if value:
-            context[name] = str(value)
-    return context
+def _reject_write(request: Request, locale: str, exc: Exception) -> Response | None:
+    """Обработать отказ write-границы до ветки непредвиденного сбоя."""
+    if not isinstance(exc, WriteRejectionError):
+        return None
+    _log.warning(
+        'api: запрос отклонён',
+        extra={'code': exc.code, 'http_status': exc.status, **log_context(request)},
+    )
+    return error_response(
+        exc.status,
+        exc.code,
+        translate_error(exc.code, locale),
+        params=exc.params or None,
+    )
 
 
 def write_endpoint(handler: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:
     """Перевести отказ в единый JSON-ответ и записать событие по уровню."""
-
-    @functools.wraps(handler)
-    async def wrapper(request: Request) -> Response:
-        locale = request_locale(request)
-        try:
-            return await handler(request)
-        except WriteRejectionError as exc:
-            _log.warning(
-                'api: запрос отклонён',
-                extra={'code': exc.code, 'http_status': exc.status, **log_context(request)},
-            )
-            return error_response(
-                exc.status,
-                exc.code,
-                translate_error(exc.code, locale),
-                params=exc.params or None,
-            )
-        except ApplicationError as exc:
-            if exc.http_status >= _SERVER_ERROR_STATUS:
-                _log.error(
-                    'api: сбой обработчика',
-                    extra={'code': exc.code, 'error_type': type(exc).__name__, **log_context(request)},
-                    exc_info=True,
-                )
-            else:
-                _log.warning(
-                    'api: запрос отклонён',
-                    extra={'code': exc.code, 'http_status': exc.http_status, **log_context(request)},
-                )
-            return serialize_write_error(exc, locale=locale)
-        except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
-            _log.error(
-                'api: непредвиденный сбой',
-                extra={'error_type': type(exc).__name__, **log_context(request)},
-                exc_info=True,
-            )
-            return error_response(500, 'internal', translate_error('internal', locale))
-
-    return wrapper
+    return api_error_guard(
+        handler,
+        serialize_application_error=lambda exc, locale: application_error_response(exc, locale=locale),
+        serialize_internal_error=lambda locale: error_response(500, 'internal', translate_error('internal', locale)),
+        handle_rejection=_reject_write,
+    )
 
 
 def write_response(payload: dict[str, Any], *, status_code: int = 200) -> JSONResponse:
@@ -303,7 +261,7 @@ def optional_string_field(
             f'Поле {name} должно быть строкой.',
             params={'reason': 'invalid_field', 'field': name},
         )
-    value = raw.strip()
+    value = str(raw).strip()
     if len(value) > limit:
         raise WriteRejectionError(
             422,

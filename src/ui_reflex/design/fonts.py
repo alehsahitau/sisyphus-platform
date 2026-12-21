@@ -1,4 +1,4 @@
-"""Гарнитура интерфейса: один стек с кириллицей и базовый кегль документа.
+"""Гарнитура интерфейса: один стек с кириллицей, моноширинный стек и кегль документа.
 
 Гарнитура не задавалась вовсе, и браузер брал стек пользователя: на разных
 ОС один и тот же текст получал разные начертания, а кириллица — разную ширину.
@@ -11,10 +11,13 @@ from __future__ import annotations
 
 from src.ui_reflex.design.tokens import VAR_PREFIX
 
-__all__ = ['FONT_SANS', 'typography_css']
+__all__ = ['FONT_MONO', 'FONT_SANS', 'typography_css']
 
 #: Системный стек с кириллицей; кавычки внутри CSS обязательны для имён с пробелом.
 FONT_SANS = 'system-ui, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif'
+
+#: Моноширинный стек для кода, хэшей и diff-строк.
+FONT_MONO = 'monospace'
 
 
 def typography_css() -> str:

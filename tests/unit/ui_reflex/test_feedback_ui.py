@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """UI лайков/дизлайков: восстановление после reload и переключение оценки."""
 
 from __future__ import annotations

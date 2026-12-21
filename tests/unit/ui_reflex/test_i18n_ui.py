@@ -263,7 +263,7 @@ def test_locale_switch_lives_only_in_settings() -> None:
         if 'data-locale-switch' in path.read_text(encoding='utf-8')
     ]
 
-    assert [path.name for path in owners] == ['settings.py']
+    assert [path.name for path in owners] == ['settings_appearance.py']
 
 
 def test_settings_renders_both_locale_options() -> None:

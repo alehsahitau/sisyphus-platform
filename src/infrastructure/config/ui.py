@@ -52,6 +52,9 @@ CssLength = Annotated[str, StringConstraints(pattern=r'^(0|\d+(?:\.\d+)?)(?:px|e
 #: давал разные пресс-таргеты у одного токена (тот же довод, что у `[radii]`).
 PxLength = Annotated[str, StringConstraints(pattern=r'^\d+(?:\.\d+)?px$')]
 
+#: Трекинг букв в em: разрядка следует за кеглем роли, а не за пикселями макета.
+LetterSpacing = Annotated[str, StringConstraints(pattern=r'^-?\d+(?:\.\d+)?em$')]
+
 #: Длительность перехода: миллисекунды целым числом, без `s`/`fast`/выражений.
 CssDuration = Annotated[str, StringConstraints(pattern=r'^\d{2,4}ms$')]
 
@@ -433,6 +436,8 @@ class LayoutSection(ConfigSection):
     reading_width: CssLength = '720px'
     #: Ширина выезжающей шторки: история чата и мобильное меню.
     drawer_width: CssLength = '18rem'
+    #: Внутренний отступ шторок: история, инспектор и мобильное меню.
+    drawer_padding: CssLength = '0.75rem'
 
 
 class SizesSection(ConfigSection):
@@ -539,7 +544,8 @@ class TypographySection(ConfigSection):
     `body_sm` — пункт меню и компактные строки, `meta` — метаданные, `micro` —
     только хоткеи. Ответ ассистента читается отдельной парой
     `markdown_font_size`/`markdown_line_height`: плотный интерфейс не задаёт
-    ритм длинному тексту. Гарнитура задаётся `design.fonts.FONT_SANS` — стеком
+    ритм длинному тексту. Трекинг надзаголовков и интерлиньяж заголовков
+    заданы здесь же. Гарнитура задаётся `design.fonts.FONT_SANS` — стеком
     с кириллицей.
     """
 
@@ -551,8 +557,14 @@ class TypographySection(ConfigSection):
     meta: CssLength = '0.75rem'
     micro: CssLength = '0.6875rem'
     markdown_font_size: CssLength = '0.9375rem'
+    #: Трекинг капса-надзаголовка и заголовка экрана в em.
+    eyebrow_tracking: LetterSpacing = '0.1em'
+    title_tracking: LetterSpacing = '-0.02em'
     line_height: float = Field(default=1.6, gt=0.8, le=3.0)
     markdown_line_height: float = Field(default=1.75, gt=0.8, le=3.0)
+    #: Интерлиньяж `h1` экрана и секционного заголовка: плотнее основного текста.
+    title_line_height: float = Field(default=1.2, gt=0.8, le=3.0)
+    heading_line_height: float = Field(default=1.3, gt=0.8, le=3.0)
     paragraph_spacing: CssLength = '0.6em'
     code_font_size: CssLength = '0.875em'
 
@@ -620,6 +632,15 @@ class ComponentsSection(ConfigSection):
     #: Предел роста поля ввода в строках: шестая строка включает прокрутку,
     #: поэтому высота считается от реального line-height в браузере, а не в rem.
     composer_field_max_rows: int = Field(default=5, ge=2, le=12)
+    #: Ширина поповеров контекста и уведомлений: длинные названия переносятся.
+    popover_width: CssLength = '22rem'
+    #: Поля версии/формата и сравнения версий: плотная форма в одну строку.
+    inline_field_width: PxLength = '150px'
+    #: Селект шаблона документа: шире узкого поля, но не на всю колонку.
+    template_field_width: PxLength = '200px'
+    #: Окно поддержки на широком экране; на узком — вьюпорт за вычетом полей.
+    support_widget_width: CssLength = '420px'
+    support_widget_height: CssLength = '640px'
 
 
 #: Токены по умолчанию: коралловый бренд-акцент и холодные нейтрали; Radix-ссылка

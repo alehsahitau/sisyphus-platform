@@ -46,8 +46,9 @@
   let frame = 0;
   let streamNodes = [];
   let streamFrame = 0;
-  // Собственная запись в `nodeValue` не должна запускать маску повторно.
-  let selfWriting = false;
+  // Собственная запись в `nodeValue` не должна возвращаться наблюдателем как
+  // внешняя мутация и заново запускать маску.
+  const selfWrites = new WeakMap();
   let rate = 0;
   let sampleAt = 0;
   let sampleTotal = 0;
@@ -101,19 +102,48 @@
     jumpToBottom();
   }
 
-  function schedule() {
-    if (selfWriting) {
-      // Собственная запись: маску повторим после сброса флага — в одном батче
-      // с ней мог оказаться и новый полный текст React.
-      queueMicrotask(() => {
-        if (!selfWriting) maskStreaming();
-      });
-    } else {
-      // Маска применяется в microtask наблюдателя: полный текст React не успевает
-      // показаться до того, как префикс восстановлен.
-      if (transcriptIdle()) flush();
-      maskStreaming();
+  function isOwnWrite(record) {
+    if (record.type !== 'characterData') return false;
+    const expected = selfWrites.get(record.target);
+    return expected !== undefined && expected === record.target.nodeValue;
+  }
+
+  function containsTranscript(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return node.matches(TRANSCRIPT) || !!node.querySelector(TRANSCRIPT);
+  }
+
+  function insideTranscript(node) {
+    if (!transcript || !node) return false;
+    return node === transcript || transcript.contains(node);
+  }
+
+  function isRelevant(record) {
+    if (record.type === 'characterData') return !isOwnWrite(record) && insideTranscript(record.target);
+    if (record.type === 'attributes') {
+      return insideTranscript(record.target) || (record.target.nodeType === 1 && record.target.matches(TRANSCRIPT));
     }
+    if (record.type === 'childList') {
+      if (insideTranscript(record.target)) return true;
+      for (const node of record.addedNodes) if (containsTranscript(node)) return true;
+      for (const node of record.removedNodes) if (containsTranscript(node)) return true;
+    }
+    return false;
+  }
+
+  function schedule(records) {
+    // Наблюдатель видит весь документ, но реагирует только на ленту: чужие
+    // мутации и собственная запись `nodeValue` не должны планировать кадр.
+    let relevant = false;
+    for (const record of records || []) {
+      if (isRelevant(record)) {
+        relevant = true;
+        break;
+      }
+    }
+    if (!relevant) return;
+    if (streamNodes.length && transcriptIdle()) flush();
+    maskStreaming();
     if (frame) return;
     frame = window.requestAnimationFrame(() => {
       frame = 0;
@@ -197,11 +227,12 @@
 
   function write(node, value) {
     if (node.nodeValue === value) return;
-    selfWriting = true;
+    selfWrites.set(node, value);
     node.nodeValue = value;
-    // Флаг снимается в microtask после observer-callback'а собственной мутации.
+    // Observer-callback этой мутации идёт раньше microtask'а и увидит метку;
+    // затем метка снимается, чтобы старая запись не гасила внешнее изменение.
     queueMicrotask(() => {
-      selfWriting = false;
+      if (selfWrites.get(node) === value) selfWrites.delete(node);
     });
   }
 
@@ -255,7 +286,6 @@
   }
 
   function maskStreaming() {
-    if (selfWriting) return;
     if (reducedMotion.matches) {
       flush();
       return;
@@ -431,4 +461,6 @@
     attributes: true,
     attributeFilter: ['data-streaming', 'aria-busy'],
   });
+  // `sync` находит ленту и после замены маршрута; наблюдатель вызывается
+  // только на значимых изменениях самой ленты, а не на каждом рендере.
 })();

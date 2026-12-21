@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg"
+# ty: ignore[unknown-argument]
 """Wire-состояние workspace: дельта после загрузок не несёт копии списков.
 
 Списки-источники (`pending`, `runs`, `conversations`, `memories`) остаются

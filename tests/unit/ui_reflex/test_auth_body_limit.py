@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -12,7 +13,7 @@ from src.ui_reflex.auth.body_limit import MAX_AUTH_BODY_BYTES, AuthBodyLimitMidd
 from src.ui_reflex.auth.routes import CSRF_HEADER, auth_app
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
     from starlette.types import Message, Receive, Scope, Send
 
@@ -28,7 +29,8 @@ def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS', ('https://app.example',))
 
 
-async def _client() -> AsyncIterator[AsyncClient]:
+@asynccontextmanager
+async def _client() -> AsyncGenerator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=auth_app), base_url='https://app.example') as client:
         yield client
 
@@ -41,7 +43,7 @@ async def test_oversized_content_length_is_rejected_before_handler(monkeypatch: 
 
     monkeypatch.setattr(auth_routes, 'get_app_container', _deny)
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.post(
             '/auth/login',
             content=b'x' * (MAX_AUTH_BODY_BYTES + 1),

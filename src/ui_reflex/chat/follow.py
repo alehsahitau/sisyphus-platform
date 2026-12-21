@@ -19,7 +19,7 @@ from src.ui_reflex.chat.follower import FollowStep, RunFollower
 from src.ui_reflex.chat.hitl import approval_ids
 from src.ui_reflex.chat.watcher import DETACHED
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
-from src.ui_reflex.projection import approval_view
+from src.ui_reflex.projection import STOP_STATUSES, approval_view
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -214,7 +214,8 @@ class _ChatFollowPort(_SessionGuardPort):
     async def cards(self, events: Sequence[RunEventRecord]) -> Mapping[str, dict[str, str]]:
         """Загрузить карточки HITL для страницы (на пустой странице — без запроса)."""
         if not events:
-            return {}
+            empty: dict[str, dict[str, str]] = {}
+            return empty
         proposals = await self._container.get_proposals_query.execute(
             proposal_ids=tuple(approval_ids(list(events))),
             actor_user_id=self._user_id,
@@ -226,6 +227,20 @@ class _ChatFollowPort(_SessionGuardPort):
         async with self._state:
             if self._state._run_id != self._run_id:
                 return FollowStep(True, self._state.status, self._state._cursor, False)
+            current_status = self._state.status
+            if not snapshot.events:
+                # При неизменном статусе холостой тик не меняет ни ленту, ни курсор:
+                # пересобирать `_view()`/`_sync()` значило бы копировать её зря.
+                if current_status in STOP_STATUSES:
+                    if not self._state.notice.startswith('⏳') and not getattr(self._state, 'outbox', None):
+                        return FollowStep(
+                            True,
+                            current_status,
+                            self._state._cursor,
+                            current_status != RunStatus.AWAITING_DECISION.value,
+                        )
+                elif snapshot.run.status.value == current_status:
+                    return FollowStep(False, current_status, self._state._cursor, False)
             view = self._state._view()
             for record in snapshot.events:
                 view.apply(

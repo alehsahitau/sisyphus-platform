@@ -1,9 +1,8 @@
 """Редуктор чата: события запуска → сообщения, HITL-карточки и действия агента.
 
-Правила отображения (дельты, финал, карточки подтверждения, отмена) живут здесь
-как чистые функции и не импортируют UI-фреймворки, поэтому state только
-синхронизирует результат с `rx.State`, а серверный view переиспользует те же
-структуры.
+Публичная граница сохранена: `ChatView` собирает поля и применяет события,
+а activity-трекинг и форматирование строк живут в `chat_activity`/`chat_format`.
+Правила отображения не импортируют UI-фреймворки.
 """
 
 from __future__ import annotations
@@ -11,11 +10,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from time import monotonic
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from src.application.events import (
-    TERMINAL_RUN_STATUSES,
     ApprovalRequestedPayload,
     ApprovalResolvedPayload,
     EventKind,
@@ -27,22 +24,41 @@ from src.application.events import (
     RunTerminalPayload,
     TodosUpdatedPayload,
 )
-from src.application.i18n import DEFAULT_LOCALE, resolve
-from src.application.tool_events import (
-    DelegationDeltaPayload,
-    DelegationReasoningPayload,
-    DelegationResultPayload,
-    DelegationStartPayload,
-    DelegationStatusPayload,
-    ToolDetailPayload,
-    ToolResultPayload,
-    ToolStartPayload,
-    answer_caveat as _caveat_text,
-    normalize_error_code as _normalize_error_code,
-)
+from src.application.i18n import DEFAULT_LOCALE
 from src.ui_reflex.i18n.errors import error_hint, translate_error
-from src.ui_reflex.i18n.plural import plural
+from src.ui_reflex.projection.chat_activity import _ChatActivityMixin
+from src.ui_reflex.projection.chat_common import (
+    _ACTIVITY_EVENTS,
+    _OUTCOME_STATUSES,
+    _TIMELINE_STEPS,
+    ACTIVITY_LIMIT,
+    MAX_CARD_TEXT,
+    STOP_STATUSES,
+    ReducerLogger,
+    _catalog_status,
+    _t,
+)
+from src.ui_reflex.projection.chat_format import (
+    _approval_scope,
+    _message_item,
+    _receipt_item,
+    _terminal_notice,
+    _terminal_status_item,
+    _waiting_notice,
+)
 from src.ui_reflex.projection.types import SubagentCardView
+
+if TYPE_CHECKING:
+    from src.application.tool_events import (
+        DelegationDeltaPayload,
+        DelegationReasoningPayload,
+        DelegationResultPayload,
+        DelegationStartPayload,
+        DelegationStatusPayload,
+        ToolDetailPayload,
+        ToolResultPayload,
+        ToolStartPayload,
+    )
 
 __all__ = [
     'ACTIVITY_LIMIT',
@@ -56,177 +72,9 @@ __all__ = [
     'terminal_restore_notice',
 ]
 
-#: Причина деградации → ключ каталога (машинные коды не показываем).
-_DEGRADED_REASON_KEYS: dict[str, str] = {
-    'budget_finalize': 'chat.degraded.budget_finalize',
-    'model_call_limit': 'chat.degraded.model_call_limit',
-    'tool_call_limit': 'chat.degraded.tool_call_limit',
-    'stuck_loop': 'chat.degraded.stuck_loop',
-    'token_budget': 'chat.degraded.token_budget',
-    'time_budget': 'chat.degraded.time_budget',
-    'cost_budget': 'chat.degraded.cost_budget',
-    'history_write_failed': 'chat.degraded.history_write_failed',
-    'required_tool_unavailable': 'chat.degraded.required_tool_unavailable',
-    'rubric_grader_error': 'chat.degraded.rubric_grader_error',
-    'rubric_max_iterations': 'chat.degraded.rubric_max_iterations',
-    'unconfirmed_write': 'chat.degraded.unconfirmed_write',
-    'tool_error': 'chat.degraded.tool_error',
-    'step_budget': 'chat.degraded.step_budget',
-    'subagent_step_budget': 'chat.degraded.subagent_step_budget',
-}
-_DEGRADED_DEFAULT_KEY = 'chat.degraded.default'
-
-
-#: Статусы, после которых polling прекращается (`awaiting_decision` — пауза).
-#: Терминальный набор берётся у прикладного каталога, чтобы UI не расходился с ним.
-STOP_STATUSES: frozenset[str] = frozenset(status.value for status in TERMINAL_RUN_STATUSES) | frozenset(
-    {RunStatus.AWAITING_DECISION.value}
-)
-
-
-#: Инструменты с собственной подписью; остальные получают `generic`.
-_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        'search_memory',
-        'propose_memory',
-        'propose_procedure',
-        'fetch_public_document',
-        'search_public_web',
-    }
-)
-
-#: Префикс ключей подписи инструмента: `chat.tool.<name>.<stage>`.
-_TOOL_KEY_PREFIX = {name: f'chat.tool.{name}' for name in _TOOL_NAMES}
-_GENERIC_KEY_PREFIX = 'chat.tool.generic'
-_MCP_KEY_PREFIX = 'chat.tool.mcp'
-
-#: Вызов субагента: отдельная формулировка, чтобы не путать с инструментом.
-_DELEGATION_TOOL = 'task'
-_DELEGATION_KEY_PREFIX = 'chat.tool.delegation'
-
-#: Причина сбоя → ключ каталога для интерфейса.
-_ERROR_KEYS: dict[str, str] = {
-    'source_unavailable': 'chat.tool_error.source_unavailable',
-    'timeout': 'chat.tool_error.timeout',
-    'rate_limited': 'chat.tool_error.rate_limited',
-    'not_found': 'chat.tool_error.not_found',
-    'access_denied': 'chat.tool_error.access_denied',
-    'auth_required': 'chat.tool_error.auth_required',
-    'unsupported_format': 'chat.tool_error.unsupported_format',
-    'version_conflict': 'chat.tool_error.version_conflict',
-    'invalid_input': 'chat.tool_error.invalid_input',
-    'unknown_outcome': 'chat.tool_error.unknown_outcome',
-    'limit_reached': 'chat.tool_error.limit_reached',
-    'internal': 'chat.tool_error.internal',
-    'loop_detected': 'chat.tool_error.loop_detected',
-    'screening_blocked': 'chat.tool_error.screening_blocked',
-}
-_ERROR_DEFAULT_KEY = 'chat.tool_error.default'
-
-#: Сколько строк действия держим в чате; остальное уходит в историю запуска.
-#: Публичное имя: capabilities и view берут лимит у владельца значения.
-ACTIVITY_LIMIT = 8
-
-#: Виды элементов плоской ленты: сообщение, группа шагов и квитанция HITL.
-_TIMELINE_MESSAGE = 'message'
-_TIMELINE_STEPS = 'steps'
-_TIMELINE_RECEIPT = 'receipt'
-
-#: События журнала, из которых собирается след шагов одного запуска.
-#: `delegation.interrupt` сюда не входит: он не публикуется в `app.run_events`.
-_ACTIVITY_EVENTS: frozenset[EventKind] = frozenset(
-    {
-        EventKind.TOOL_START,
-        EventKind.TOOL_RESULT,
-        EventKind.TOOL_ERROR,
-        EventKind.TOOL_DETAIL,
-        EventKind.DELEGATION_START,
-        EventKind.DELEGATION_DELTA,
-        EventKind.DELEGATION_REASONING,
-        EventKind.DELEGATION_STATUS,
-        EventKind.DELEGATION_RESULT,
-        EventKind.REASONING_DELTA,
-    }
-)
-
-#: Границы округления длительности: быстрее — «<0,1 с», дольше — целые секунды.
-_FAST_MS = 100
-_TEN_SECONDS_MS = 10_000
-
-#: Статусы строки действия.
-_ROW_RUNNING = 'running'
-_ROW_OK = 'ok'
-_ROW_EMPTY = 'empty'
-_ROW_ERROR = 'error'
-_ROW_CANCELLED = 'cancelled'
-_ROW_UNKNOWN = 'unknown'
-_ROW_WAIT = 'wait'
-
-#: Статус карточки субагента → (статус строки, ключ подписи бейджа).
-_CARD_STATUSES: dict[str, tuple[str, str]] = {
-    'running': (_ROW_RUNNING, 'chat.activity.card_status.running'),
-    'waiting': (_ROW_WAIT, 'chat.activity.card_status.waiting'),
-    'complete': (_ROW_OK, 'chat.activity.card_status.complete'),
-    'error': (_ROW_ERROR, 'chat.activity.card_status.error'),
-    'cancelled': (_ROW_CANCELLED, 'chat.activity.card_status.cancelled'),
-}
-
-#: Итог `delegation.result` → статус карточки (пустой результат — не сбой).
-_CARD_FINAL_STATUSES: dict[str, str] = {
-    _ROW_OK: 'complete',
-    _ROW_EMPTY: 'complete',
-    _ROW_ERROR: 'error',
-    _ROW_CANCELLED: 'cancelled',
-    _ROW_UNKNOWN: 'error',
-}
-
-#: Предел накопленного текста карточки: состояние уходит в браузер целиком,
-#: поэтому показываем голову отчёта, а продолжение заменяем маркером усечения.
-MAX_CARD_TEXT = 4000
-
-
-def _t(key: str, locale: str, **values: object) -> str:
-    """Подпись каталога с подстановкой плейсхолдеров для серверного текста."""
-    return resolve(key, locale, **values)
-
-
-def _catalog_status(raw: object) -> str:
-    """Вернуть статус из `RunStatus` либо пустую строку для неизвестного значения."""
-    try:
-        return RunStatus(str(raw)).value
-    except ValueError:
-        return ''
-
-
-def _card_fields(*, is_subagent: bool, subagent: str, locale: str) -> dict[str, str]:
-    """Поля карточки в строке действия; у обычного инструмента они пустые."""
-    if not is_subagent:
-        return {
-            'is_subagent': '0',
-            'subagent': '',
-            'card_status': '',
-            'card_status_label': '',
-            'content': '',
-            'reasoning': '',
-            'reasoning_collapsed': '0',
-        }
-    return {
-        'is_subagent': '1',
-        'subagent': subagent[:64],
-        'card_status': 'running',
-        'card_status_label': _t(_CARD_STATUSES['running'][1], locale),
-        'content': '',
-        'reasoning': '',
-        'reasoning_collapsed': '1',
-    }
-
-
-#: Логгер, который принимает редуктор: stdlib или прикладной адаптер контекста.
-ReducerLogger = logging.Logger | logging.LoggerAdapter[Any]
-
 
 @dataclass(slots=True)
-class ChatView:
+class ChatView(_ChatActivityMixin):
     """Проекция одного разговора: сообщения, карточки, статус и курсор.
 
     Attributes:
@@ -300,14 +148,24 @@ class ChatView:
         теряют след при отправке следующего сообщения. Группа без ответа
         (текущий ход) замыкает ленту.
         """
+        anchors: dict[str, int] = {}
+        answered_runs: set[str] = set()
+        for index, message in enumerate(self.messages):
+            if message.get('role') != 'assistant':
+                continue
+            run_id = str(message.get('run_id') or '')
+            # Первое совпадение — то же правило, что и у линейного поиска, но
+            # индекс строится один раз на всю ленту, а не для каждой группы.
+            anchors.setdefault(run_id, index)
+            if str(message.get('text') or '').strip():
+                answered_runs.add(run_id)
+        end = len(self.messages)
         slots: dict[int, list[dict[str, str]]] = {}
         for group in self._group_headers():
-            slots.setdefault(_group_anchor(self.messages, group['run_id']), []).append(group)
+            slots.setdefault(anchors.get(group['run_id'], end), []).append(group)
         receipts: dict[int, list[dict[str, str]]] = {}
         for receipt in self.receipts:
-            receipts.setdefault(_group_anchor(self.messages, receipt['run_id']), []).append(
-                _receipt_item(receipt, self.locale)
-            )
+            receipts.setdefault(anchors.get(receipt['run_id'], end), []).append(_receipt_item(receipt, self.locale))
         archived_reasoning = {
             str(group.get('run_id') or ''): str(group.get('reasoning') or '')
             for group in self._archived_groups
@@ -333,9 +191,35 @@ class ChatView:
                     reasoning_collapsed=collapsed,
                 )
             )
-        items.extend(slots.pop(len(self.messages), []))
-        items.extend(receipts.pop(len(self.messages), []))
+            status_item = _terminal_status_item(
+                index,
+                message,
+                self.locale,
+                has_answer=str(message.get('run_id') or '') in answered_runs,
+            )
+            if status_item is not None:
+                items.append(status_item)
+        items.extend(slots.pop(end, []))
+        items.extend(receipts.pop(end, []))
         return items
+
+    def record_terminal_outcome(self, status: str, detail: str = '', *, run_id: str = '') -> None:
+        """Привязать терминальный исход хода к последней реплике пользователя.
+
+        Статус хранится на сообщении пользователя того же `run_id`: после
+        следующего хода он остаётся в истории, а `timeline` рисует под репликой
+        компактную строку причины вместо «осиротевшего» вопроса.
+        """
+        if status not in _OUTCOME_STATUSES:
+            return
+        target = run_id or self.run_id
+        if not target:
+            return
+        for message in reversed(self.messages):
+            if message.get('role') == 'user' and str(message.get('run_id') or '') == target:
+                message['terminal_status'] = status
+                message['terminal_detail'] = detail
+                return
 
     def _streams(self, message: Mapping[str, str]) -> bool:
         """Дописывается ли сейчас именно это сообщение.
@@ -765,6 +649,9 @@ class ChatView:
         if text:
             self.notice = text
             self.notice_kind = kind
+        if self.status in _OUTCOME_STATUSES:
+            detail = '' if self.status == RunStatus.CANCELLED.value else text
+            self.record_terminal_outcome(self.status, detail)
         final_text = payload.get('final_text')
         if final_text:
             self._set_text(str(final_text))
@@ -778,621 +665,6 @@ class ChatView:
         if isinstance(caveat, str) and caveat:
             # Серверная формулировка авторитетнее локальной: она же сохранена.
             self.answer_caveat = caveat
-
-    def _reset_activity(self) -> None:
-        """Очистить след прошлого запуска."""
-        self.activity = []
-        self._activity_rows = []
-        self._activity_calls = {}
-        self.activity_summary = ''
-        self.activity_summary_short = ''
-        self.activity_severity = 'idle'
-        self.activity_announce = ''
-        self.activity_hidden_count = 0
-        self.answer_caveat = ''
-
-    def _tool_start(self, payload: ToolStartPayload) -> None:
-        """Добавить строку действия обычного инструмента."""
-        self._activity_start(
-            call_id=str(payload.get('call_id') or ''),
-            tool=str(payload.get('tool') or ''),
-            subagent='',
-            attempt=int(payload.get('attempt') or 1),
-            affects=str(payload.get('affects') or ''),
-            server_label=str(payload.get('server_label') or ''),
-            scope=str(payload.get('scope') or 'root'),
-            delegation=False,
-        )
-
-    def _delegation_start(self, payload: DelegationStartPayload) -> None:
-        """Добавить карточку субагента по `delegation.start`."""
-        self._activity_start(
-            call_id=str(payload.get('call_id') or ''),
-            tool=_DELEGATION_TOOL,
-            subagent=str(payload.get('subagent') or ''),
-            attempt=1,
-            affects='',
-            server_label='',
-            scope='delegation',
-            delegation=True,
-        )
-
-    def _activity_start(
-        self,
-        *,
-        call_id: str,
-        tool: str,
-        subagent: str,
-        attempt: int,
-        affects: str,
-        server_label: str,
-        scope: str,
-        delegation: bool,
-    ) -> None:
-        """Создать или обновить строку действия по уже разобранным полям."""
-        if not call_id or not tool:
-            return
-        changes = self._activity_calls.get(call_id)
-        row: dict[str, str] | None
-        if changes is None:
-            changes = {
-                'tool': tool,
-                'attempt': attempt,
-                'affects': affects,
-                'server_label': server_label,
-                'started': monotonic(),
-            }
-            self._activity_calls[call_id] = changes
-            row = {
-                'row_id': call_id,
-                'run_id': self.run_id,
-                **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
-                'tool': tool,
-                'label': _action_label(tool, 'running', self.locale, changes['server_label']),
-                'status': _ROW_RUNNING,
-                'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
-                'detail': '',
-                'duration': '',
-                'duration_ms': '0',
-                'attempts': str(attempt),
-                'attempts_label': _attempts_label(attempt, self.locale),
-                'scope': scope,
-                'is_problem': '0',
-                'affects': changes['affects'],
-                'server_label': changes['server_label'],
-                'args_preview': '',
-                'result_preview': '',
-                'args_truncated': '0',
-                'result_truncated': '0',
-                'preview_format': 'text',
-            }
-            self._activity_rows.append(row)
-        else:
-            changes['attempt'] = attempt
-            row = self._row(call_id)
-            if row is not None:
-                row['attempts'] = str(attempt)
-                row['attempts_label'] = _attempts_label(attempt, self.locale)
-                if delegation and subagent and not row.get('subagent'):
-                    row['subagent'] = subagent[:64]
-        self.activity_announce = (
-            _t('chat.activity.announce.started', self.locale, label=_announce_text(row['label']))
-            if row is not None
-            else ''
-        )
-        self._refresh_activity()
-
-    def _tool_finish(self, payload: ToolResultPayload) -> None:
-        """Закрыть строку действия по `tool.result`/`tool.error`."""
-        self._activity_finish(
-            call_id=str(payload.get('call_id') or ''),
-            tool=str(payload.get('tool') or ''),
-            subagent='',
-            attempt=int(payload.get('attempt') or 1),
-            affects=str(payload.get('affects') or ''),
-            scope=str(payload.get('scope') or 'root'),
-            outcome=str(payload.get('outcome') or 'ok'),
-            error_code=str(payload.get('error_code') or ''),
-            duration_ms=int(payload.get('duration_ms') or 0),
-            delegation=False,
-        )
-
-    def _delegation_finish(self, payload: DelegationResultPayload) -> None:
-        """Закрыть карточку субагента по `delegation.result`."""
-        self._activity_finish(
-            call_id=str(payload.get('call_id') or ''),
-            tool=_DELEGATION_TOOL,
-            subagent=str(payload.get('subagent') or ''),
-            attempt=1,
-            affects='',
-            scope=str(payload.get('scope') or 'root'),
-            outcome=str(payload.get('outcome') or 'ok'),
-            error_code=str(payload.get('error_code') or ''),
-            duration_ms=int(payload.get('duration_ms') or 0),
-            delegation=True,
-        )
-
-    def _activity_finish(  # noqa: PLR0913 - поля строки передаются явно, без повторного разбора payload
-        self,
-        *,
-        call_id: str,
-        tool: str,
-        subagent: str,
-        attempt: int,
-        affects: str,
-        scope: str,
-        outcome: str,
-        error_code: str,
-        duration_ms: int,
-        delegation: bool,
-    ) -> None:
-        """Обновить строку действия по уже разобранным полям завершения."""
-        if not call_id:
-            return
-        changes = self._activity_calls.get(call_id, {})
-        tool = str(changes.get('tool') or tool)
-        server_label = str(changes.get('server_label') or '')
-        affects = affects or str(changes.get('affects') or '')
-        started = changes.get('started')
-        if started is not None and not duration_ms:
-            duration_ms = int((monotonic() - float(started)) * 1000)
-
-        row = self._row(call_id)
-        if row is None:
-            row = {
-                'row_id': call_id,
-                'run_id': self.run_id,
-                **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
-                'tool': tool,
-                'label': _action_label(tool, 'running', self.locale, server_label),
-                'status': _ROW_RUNNING,
-                'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
-                'detail': '',
-                'duration': '',
-                'duration_ms': '0',
-                'attempts': str(attempt),
-                'attempts_label': _attempts_label(attempt, self.locale),
-                'scope': scope,
-                'is_problem': '0',
-                'affects': affects,
-                'server_label': server_label,
-                'args_preview': '',
-                'result_preview': '',
-                'args_truncated': '0',
-                'result_truncated': '0',
-                'preview_format': 'text',
-            }
-            self._activity_rows.append(row)
-
-        status = _outcome_row_status(outcome)
-        attempt = attempt or int(row['attempts'])
-        row.update(
-            {
-                'label': _action_label(tool, 'done' if status == _ROW_OK else 'failed', self.locale, server_label),
-                'status': status,
-                'status_label': _t(_ROW_STATUS_KEYS[status], self.locale),
-                'detail': _outcome_detail(outcome, error_code, self.locale),
-                'duration': _format_duration(duration_ms, self.locale),
-                'duration_ms': str(max(0, duration_ms)),
-                'attempts': str(attempt),
-                'attempts_label': _attempts_label(attempt, self.locale),
-                'is_problem': '0' if status in {_ROW_OK, _ROW_EMPTY} else '1',
-                'affects': affects,
-            }
-        )
-        if delegation:
-            card_status = _CARD_FINAL_STATUSES.get(status, 'error')
-            row['card_status'] = card_status
-            row['card_status_label'] = _t(_CARD_STATUSES[card_status][1], self.locale)
-            # Завершённая проверка сворачивает потоковый текст: он уже не меняется.
-            row['reasoning_collapsed'] = '1'
-            if not row.get('subagent'):
-                row['subagent'] = subagent[:64]
-        if status == _ROW_ERROR:
-            self.activity_announce = _t(
-                'chat.activity.announce.failed',
-                self.locale,
-                detail=row['detail'] or _t('chat.activity.detail.failed', self.locale),
-            )
-        elif status == _ROW_EMPTY:
-            self.activity_announce = _t('chat.activity.announce.empty', self.locale)
-        self._refresh_activity()
-
-    def _activity_detail(self, payload: ToolDetailPayload) -> None:
-        """Прикрепить маскированные превью к строке действия."""
-        call_id = str(payload.get('call_id') or '')
-        row = self._row(call_id)
-        if row is None:
-            return
-        row.update(
-            {
-                'args_preview': str(payload.get('args_preview') or ''),
-                'result_preview': str(payload.get('result_preview') or ''),
-                'args_truncated': '1' if payload.get('args_truncated') else '0',
-                'result_truncated': '1' if payload.get('result_truncated') else '0',
-                'preview_format': str(payload.get('preview_format') or 'text'),
-            }
-        )
-        self._refresh_activity()
-
-    def _delegation_row(
-        self,
-        payload: DelegationDeltaPayload | DelegationReasoningPayload | DelegationStatusPayload,
-    ) -> dict[str, str] | None:
-        """Найти или создать строку карточки субагента по `call_id`.
-
-        `delegation.delta`/`delegation.status` могут прийти раньше
-        `delegation.start` (например, журнал читается с середины запуска),
-        поэтому карточка создаётся по первому событию: терять поток из-за
-        порядка доставки нельзя.
-        """
-        call_id = str(payload.get('call_id') or '')
-        if not call_id:
-            return None
-        row = self._row(call_id)
-        if row is not None:
-            if row.get('is_subagent') != '1':
-                self.logger.warning(
-                    'проекция: событие субагента пришло на строку инструмента',
-                    extra={'call_id': call_id, 'run_id': self.run_id},
-                )
-                return None
-            return row
-        self._activity_calls.setdefault(
-            call_id,
-            {
-                'tool': _DELEGATION_TOOL,
-                'attempt': 1,
-                'affects': '',
-                'server_label': '',
-                'started': monotonic(),
-            },
-        )
-        row = {
-            'row_id': call_id,
-            'run_id': self.run_id,
-            **_card_fields(is_subagent=True, subagent=str(payload.get('subagent') or ''), locale=self.locale),
-            'tool': _DELEGATION_TOOL,
-            'label': _action_label(_DELEGATION_TOOL, 'running', self.locale),
-            'status': _ROW_RUNNING,
-            'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
-            'detail': '',
-            'duration': '',
-            'duration_ms': '0',
-            'attempts': '1',
-            'attempts_label': _attempts_label(1, self.locale),
-            'scope': 'delegation',
-            'is_problem': '0',
-            'affects': '',
-            'server_label': '',
-            'args_preview': '',
-            'result_preview': '',
-            'args_truncated': '0',
-            'result_truncated': '0',
-            'preview_format': 'text',
-        }
-        self._activity_rows.append(row)
-        return row
-
-    def _delegation_append(
-        self,
-        payload: DelegationDeltaPayload | DelegationReasoningPayload,
-        *,
-        field: str,
-    ) -> None:
-        """Дописать фрагмент потока субагента в свою секцию карточки.
-
-        Голова сохраняется: заголовок и главный вердикт идут первыми, а
-        продолжение сверх `MAX_CARD_TEXT` заменяется маркером усечения.
-
-        Args:
-            payload: Payload `delegation.delta` или `delegation.reasoning`.
-            field: `content` для видимого ответа, `reasoning` для thinking:
-                смешивать их нельзя, у секций разное место в раскрытии.
-        """
-        text = str(payload.get('text') or '')
-        if not text:
-            return
-        row = self._delegation_row(payload)
-        if row is None:
-            return
-        existing = row.get(field, '')
-        if len(existing) > MAX_CARD_TEXT:
-            # Голова уже заполнена: дальнейшие дельты её не меняют.
-            return
-        combined = existing + text
-        if len(combined) <= MAX_CARD_TEXT:
-            row[field] = combined
-        else:
-            marker = _t('chat.tool.delegation.truncated', self.locale, limit=MAX_CARD_TEXT)
-            row[field] = combined[:MAX_CARD_TEXT] + marker
-        self._refresh_activity()
-
-    def _delegation_status(self, payload: DelegationStatusPayload) -> None:
-        """Обновить статус карточки; неизвестный статус считается сбоем."""
-        status = str(payload.get('status') or '')
-        if status not in _CARD_STATUSES:
-            status = 'error'
-        row = self._delegation_row(payload)
-        if row is None:
-            return
-        row_status, card_label_key = _CARD_STATUSES[status]
-        row['card_status'] = status
-        row['card_status_label'] = _t(card_label_key, self.locale)
-        row['status'] = row_status
-        row['status_label'] = _t(_ROW_STATUS_KEYS[row_status], self.locale)
-        if status in {'complete', 'error', 'cancelled'}:
-            row['reasoning_collapsed'] = '1'
-            row['is_problem'] = '0' if status == 'complete' else '1'
-            row['label'] = _action_label(_DELEGATION_TOOL, 'done' if status == 'complete' else 'failed', self.locale)
-        if not row.get('subagent'):
-            row['subagent'] = str(payload.get('subagent') or '')[:64]
-        self._refresh_activity()
-
-    def _activity_wait(self) -> None:
-        """Показать паузу на подтверждение в сводке."""
-        self.activity_announce = _t('chat.activity.announce.wait', self.locale)
-        self._refresh_activity(waiting=True)
-
-    def _activity_settle(self) -> None:
-        """Закрыть незавершённые строки по терминальному статусу запуска."""
-        status = self.status
-        if status == RunStatus.CANCELLED.value:
-            row_status = _ROW_CANCELLED
-        elif status in {RunStatus.FAILED.value, RunStatus.DEGRADED.value}:
-            row_status = _ROW_ERROR if status == RunStatus.FAILED.value else _ROW_UNKNOWN
-        elif status == RunStatus.INTERRUPTED.value:
-            row_status = _ROW_UNKNOWN
-        else:
-            row_status = ''
-        if row_status:
-            for row in self._activity_rows:
-                if row['status'] not in {_ROW_RUNNING, _ROW_WAIT}:
-                    continue
-                row['status'] = row_status
-                row['status_label'] = _t(_ROW_STATUS_KEYS[row_status], self.locale)
-                row['is_problem'] = '1'
-                row['detail'] = row['detail'] or _settle_detail(row_status, self.locale)
-                if row.get('is_subagent') == '1':
-                    card_status = _CARD_FINAL_STATUSES.get(row_status, 'error')
-                    row['card_status'] = card_status
-                    row['card_status_label'] = _t(_CARD_STATUSES[card_status][1], self.locale)
-                    row['reasoning_collapsed'] = '1'
-        self._refresh_activity()
-
-    def _row(self, call_id: str) -> dict[str, str] | None:
-        """Найти строку по идентификатору вызова."""
-        for row in self._activity_rows:
-            if row['row_id'] == call_id:
-                return row
-        return None
-
-    def _refresh_activity(self, *, waiting: bool = False) -> None:
-        """Пересчитать видимые строки, сводку и оговорку к ответу."""
-        self.activity = _visible_rows(self._activity_rows)
-        self.activity_hidden_count = max(0, len(self._activity_rows) - len(self.activity))
-        summary, short, severity = _activity_summary(
-            self._activity_rows,
-            status=self.status,
-            waiting=waiting or self.status == RunStatus.AWAITING_DECISION.value,
-            has_tool=_approval_scope(self.approvals),
-            locale=self.locale,
-        )
-        self.activity_summary = summary
-        self.activity_summary_short = short
-        self.activity_severity = severity
-        self.answer_caveat = _answer_caveat(self._activity_rows, self.locale)
-
-
-def _group_anchor(messages: list[dict[str, str]], run_id: str) -> int:
-    """Позиция группы в ленте: перед ответом хода, иначе в конце.
-
-    У завершённого хода есть ответ, и шаги читаются до него. Если ответа ещё
-    нет (активный или прерванный ход), группа замыкает ленту — тот же порядок,
-    что и у прежней единственной группы.
-    """
-    for index, message in enumerate(messages):
-        if message.get('role') == 'assistant' and str(message.get('run_id') or '') == run_id:
-            return index
-    return len(messages)
-
-
-def _receipt_tone(approved: int, rejected: int) -> str:
-    """Тон строки-квитанции: подтверждение, отказ или смешанный batch."""
-    if rejected and not approved:
-        return 'rejected'
-    if approved and not rejected:
-        return 'approved'
-    return 'mixed'
-
-
-def _receipt_item(receipt: Mapping[str, str], locale: str) -> dict[str, str]:
-    """Реактивный элемент ленты для журнальной квитанции решения HITL."""
-    approved = _safe_int(receipt.get('approved'))
-    rejected = _safe_int(receipt.get('rejected'))
-    if approved and rejected:
-        label = _t('chat.approval.journal_receipt_mixed', locale, approved=approved, rejected=rejected)
-    elif approved:
-        label = _t('chat.approval.journal_receipt_approved', locale, count=approved)
-    else:
-        label = _t('chat.approval.journal_receipt_rejected', locale, count=rejected)
-    return {
-        'kind': _TIMELINE_RECEIPT,
-        'receipt_id': str(receipt.get('receipt_id') or ''),
-        'run_id': str(receipt.get('run_id') or ''),
-        'index': '',
-        'label': label,
-        'tone': _receipt_tone(approved, rejected),
-    }
-
-
-def _safe_int(raw: object) -> int:
-    """Неотрицательное целое из строки счётчика (битое значение — ноль)."""
-    try:
-        return max(0, int(str(raw)))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _message_item(
-    index: int,
-    message: Mapping[str, str],
-    *,
-    streaming: bool = False,
-    reasoning: str = '',
-    reasoning_collapsed: bool = True,
-) -> dict[str, str]:
-    """Элемент ленты для сообщения: поля пузыря переносятся без потерь.
-
-    `streaming` — признак текущего потока: `'1'` только у ответа, который ещё
-    дописывается. Компонент переводит его в `data-streaming` пузыря.
-    `reasoning` — рассуждения хода, `reasoning_collapsed` — раскрыт ли блок.
-    """
-    return {
-        'kind': _TIMELINE_MESSAGE,
-        'index': str(index),
-        'run_id': str(message.get('run_id') or ''),
-        'role': str(message.get('role') or ''),
-        'text': str(message.get('text') or ''),
-        'caveat': str(message.get('caveat') or ''),
-        'rating': str(message.get('rating') or '0'),
-        'streaming': '1' if streaming else '',
-        'reasoning': reasoning,
-        'reasoning_collapsed': '1' if reasoning_collapsed else '0',
-    }
-
-
-_ROW_STATUS_KEYS: dict[str, str] = {
-    _ROW_RUNNING: 'chat.activity.row_status.running',
-    _ROW_OK: 'chat.activity.row_status.ok',
-    _ROW_EMPTY: 'chat.activity.row_status.empty',
-    _ROW_ERROR: 'chat.activity.row_status.error',
-    _ROW_CANCELLED: 'chat.activity.row_status.cancelled',
-    _ROW_UNKNOWN: 'chat.activity.row_status.unknown',
-    _ROW_WAIT: 'chat.activity.row_status.wait',
-}
-
-
-def _action_label(tool: str, stage: str, locale: str, server_label: str = '') -> str:
-    """Подпись действия: субагент, MCP-инструмент или обычный инструмент."""
-    if tool == _DELEGATION_TOOL:
-        return _t(f'{_DELEGATION_KEY_PREFIX}.{stage}', locale)
-    return _tool_phrase(tool, stage, locale, server_label)
-
-
-def _tool_phrase(tool: str, stage: str, locale: str, server_label: str = '') -> str:
-    """Подпись инструмента без имени API.
-
-    Args:
-        tool: Имя инструмента.
-        stage: `running`, `done` или `failed`.
-        locale: Язык интерфейса аккаунта.
-        server_label: Санитизированное имя MCP-сервера.
-
-    Returns:
-        Готовая строка для интерфейса.
-    """
-    if tool.startswith('mcp__'):
-        label = server_label or _t(f'{_MCP_KEY_PREFIX}.external', locale)
-        return _t(f'{_MCP_KEY_PREFIX}.{stage}', locale, label=label)
-    prefix = _TOOL_KEY_PREFIX.get(tool, _GENERIC_KEY_PREFIX)
-    return _t(f'{prefix}.{stage}', locale)
-
-
-def _attempt_count(row: Mapping[str, str]) -> int:
-    """Номер последней попытки строки: `1` — повтора не было.
-
-    Значение приходит из payload как строка и может отсутствовать у `wait`-строк,
-    поэтому парсинг терпимый: сломанное число считается первой попыткой.
-    """
-    try:
-        return max(1, int(row.get('attempts') or 1))
-    except (TypeError, ValueError):
-        return 1
-
-
-def _attempts_label(attempt: int, locale: str) -> str:
-    """Подпись повтора: `· 2 попытки` / `· 2 attempts`."""
-    return f'· {plural(attempt, "chat.activity.attempts", locale)}'
-
-
-def _outcome_row_status(outcome: str) -> str:
-    """Перевести итог вызова в статус строки."""
-    if outcome == 'ok':
-        return _ROW_OK
-    if outcome == 'empty':
-        return _ROW_EMPTY
-    if outcome == 'cancelled':
-        return _ROW_CANCELLED
-    if outcome == 'error':
-        return _ROW_ERROR
-    return _ROW_UNKNOWN
-
-
-def _outcome_detail(outcome: str, error_code: str, locale: str = DEFAULT_LOCALE) -> str:
-    """Короткая причина для строки действия."""
-    if outcome == 'empty':
-        return _t('chat.activity.detail.empty', locale)
-    if outcome == 'unknown':
-        return _t('chat.activity.detail.unknown', locale)
-    if outcome != 'error':
-        return ''
-    return _t(_ERROR_KEYS.get(_normalize_error_code(error_code), _ERROR_DEFAULT_KEY), locale)
-
-
-def _settle_detail(row_status: str, locale: str = DEFAULT_LOCALE) -> str:
-    """Причина незавершённой строки после остановки запуска."""
-    if row_status == _ROW_CANCELLED:
-        return _t('chat.activity.settle.cancelled', locale)
-    if row_status == _ROW_UNKNOWN:
-        return _t('chat.activity.settle.unknown', locale)
-    return _t('chat.activity.settle.incomplete', locale)
-
-
-def _format_duration(ms: int, locale: str = DEFAULT_LOCALE) -> str:
-    """Длительность в секундах по локали; очень быстрые вызовы не скрываются."""
-    if ms < _FAST_MS:
-        return _t('chat.activity.duration_fast', locale)
-    if ms < _TEN_SECONDS_MS:
-        value = f'{ms / 1000:.1f}'.replace('.', ',') if locale != 'en' else f'{ms / 1000:.1f}'
-        return _t('chat.activity.duration', locale, value=value)
-    return _t('chat.activity.duration', locale, value=str(round(ms / 1000)))
-
-
-def _announce_text(label: str) -> str:
-    """Убрать многоточие из подписи для скринридера."""
-    return label.rstrip('…').strip()
-
-
-def _visible_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Выбрать до лимита строк: сначала проблемы и ожидание, затем последние."""
-    if len(rows) <= ACTIVITY_LIMIT:
-        return [dict(row) for row in rows]
-    indexed = list(enumerate(rows))
-    priority = [item for item in indexed if item[1]['is_problem'] == '1' or item[1]['status'] == _ROW_WAIT]
-    # Свежие проблемы важнее старых: при потоке сбоев нужен последний.
-    chosen = {index for index, _ in priority[-ACTIVITY_LIMIT:]}
-    for index, _ in reversed(indexed):
-        if len(chosen) >= ACTIVITY_LIMIT:
-            break
-        chosen.add(index)
-    return [dict(rows[index]) for index in sorted(chosen)]
-
-
-def _approval_scope(approvals: list[dict[str, str]]) -> bool:
-    """Есть ли среди ожидающих карточек внешние действия.
-
-    Внешним действием считаются вызов MCP-инструмента и обращение в
-    поддержку: оба вида подтверждаются как разрешение side effect.
-    """
-    return any(item.get('kind') in {'mcp_tool', 'support_issue'} for item in approvals)
-
-
-def _waiting_notice(has_tool: bool, locale: str = DEFAULT_LOCALE) -> str:
-    """Текст паузы: пользователь должен понимать, что именно подтверждает."""
-    if has_tool:
-        return _t('chat.waiting.notice.tool', locale)
-    return _t('chat.status_awaiting_decision', locale)
 
 
 def terminal_notice(status: str, payload: Mapping[str, Any], locale: str = DEFAULT_LOCALE) -> tuple[str, str]:
@@ -1433,140 +705,6 @@ def terminal_restore_notice(
         base = translate_error(str(error_code or ''), locale)
         return f'{base} {hint}'.strip(), 'error'
     return '', kind
-
-
-def _terminal_notice(
-    status: str,
-    payload: RunTerminalPayload,
-    locale: str = DEFAULT_LOCALE,
-) -> tuple[str, str]:
-    """Собрать сообщение терминального исхода из объявленных полей payload."""
-    error = payload.get('error')
-    if error:
-        if not isinstance(error, Mapping):
-            return translate_error('', locale), 'error'
-        code = str(error.get('code') or '')
-        details = error.get('details')
-        reason = str(details.get('reason') or '') if isinstance(details, Mapping) else ''
-        text = translate_error(code, locale)
-        hint = error_hint(code, locale, reason=reason) if code else ''
-        return f'{text} {hint}'.strip(), 'error'
-    if status == RunStatus.DEGRADED.value:
-        reason = str(payload.get('degraded_reason') or '')
-        text = _t(_DEGRADED_REASON_KEYS.get(reason, _DEGRADED_DEFAULT_KEY), locale)
-        return _t('chat.notice.degraded', locale, reason=text), 'info'
-    if status == RunStatus.CANCELLED.value:
-        return _t('chat.notice.cancelled', locale), 'info'
-    return '', 'info'
-
-
-def _waiting_summary(has_tool: bool, locale: str = DEFAULT_LOCALE) -> tuple[str, str]:
-    """Короткая и полная сводка блока действий на паузе."""
-    if has_tool:
-        return _t('chat.waiting.summary.tool', locale), _t('chat.waiting.summary.tool_short', locale)
-    return _t('chat.activity.row_status.wait', locale), _t('chat.status_awaiting_decision', locale)
-
-
-def _activity_summary(  # noqa: C901, PLR0911 - линейный разбор статусов запуска
-    rows: list[dict[str, str]],
-    *,
-    status: str,
-    waiting: bool,
-    has_tool: bool = False,
-    locale: str = DEFAULT_LOCALE,
-) -> tuple[str, str, str]:
-    """Собрать сводку, короткую сводку и тональность блока действий."""
-    if waiting:
-        summary, short = _waiting_summary(has_tool, locale)
-        return summary, short, 'wait'
-    if status == RunStatus.CANCELLED.value:
-        cancelled = sum(1 for row in rows if row['status'] == _ROW_CANCELLED)
-        tail = f' · {_t("chat.activity.cancelled_tail", locale, count=cancelled)}' if cancelled else ''
-        return (
-            f'{_t("chat.activity.cancelled", locale)}{tail}',
-            _t('chat.activity.cancelled_short', locale),
-            'unknown',
-        )
-    if status == RunStatus.INTERRUPTED.value:
-        return (
-            _t('chat.activity.interrupted', locale),
-            _t('chat.activity.interrupted_short', locale),
-            'unknown',
-        )
-    if status == RunStatus.FAILED.value:
-        return _t('chat.activity.failed', locale), _t('chat.activity.failed_short', locale), 'error'
-    if status == RunStatus.DEGRADED.value:
-        return _t('chat.activity.degraded', locale), _t('chat.activity.degraded_short', locale), 'warn'
-    if not rows:
-        return '', '', 'idle'
-
-    active = [row for row in rows if row['status'] == _ROW_RUNNING]
-    if active:
-        if len(active) > 1:
-            return (
-                plural(len(active), 'chat.activity.active_many', locale),
-                plural(len(active), 'chat.activity.active_many_short', locale),
-                'running',
-            )
-        last = active[-1]['label']
-        total = _total_duration(rows, locale)
-        suffix = f' · {total}' if total else ''
-        return f'{last}{suffix}', _announce_text(last), 'running'
-
-    failed = [row for row in rows if row['status'] == _ROW_ERROR]
-    total = _total_duration(rows, locale)
-    if failed:
-        reason = failed[-1]['detail'] or _t('chat.activity.detail.failed', locale)
-        return (
-            _t('chat.activity.failed_action', locale, reason=reason),
-            _t('chat.activity.failed_action_short', locale, reason=reason),
-            'error',
-        )
-    if any(row['status'] == _ROW_UNKNOWN for row in rows):
-        return (
-            _t('chat.activity.unknown', locale),
-            _t('chat.activity.unknown_short', locale),
-            'error',
-        )
-    done = sum(1 for row in rows if row['status'] in {_ROW_OK, _ROW_EMPTY})
-    if done:
-        # «Повтор» — это лишняя попытка сверх первой: строка с двумя попытками
-        # даёт один повтор, а не два. Ноль повторов не показывается вовсе.
-        retried = sum(max(0, _attempt_count(row) - 1) for row in rows)
-        suffix = f' · {plural(retried, "chat.activity.retry_suffix", locale)}' if retried else ''
-        summary = plural(done, 'chat.activity.done_many', locale)
-        short = plural(done, 'chat.activity.done_many_short', locale)
-        if total:
-            summary = f'{summary} · {total}'
-            short = f'{short} · {total}'
-        return (f'{summary}{suffix}', f'{short}{suffix}', 'ok')
-    return (
-        _t('chat.activity.processing', locale),
-        _t('chat.activity.processing_short', locale),
-        'running',
-    )
-
-
-def _total_duration(rows: list[dict[str, str]], locale: str = DEFAULT_LOCALE) -> str:
-    """Суммарная длительность завершённых строк (в миллисекундах, а не по тексту)."""
-    total = 0
-    for row in rows:
-        try:
-            total += max(0, int(row.get('duration_ms') or 0))
-        except (TypeError, ValueError):
-            continue
-    return _format_duration(total, locale) if total else ''
-
-
-def _answer_caveat(rows: list[dict[str, str]], locale: str = DEFAULT_LOCALE) -> str:
-    """Сформулировать оговорку к ответу по незавершённым проверкам."""
-    return _caveat_text(
-        [
-            (row['status'] if row['status'] in {_ROW_ERROR, _ROW_UNKNOWN} else '', row.get('affects', ''))
-            for row in rows
-        ],
-        locale=locale,
-    )
 
 
 def _replay_activity(view: ChatView, events: Iterable[Any]) -> None:

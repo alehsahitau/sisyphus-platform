@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING, Protocol
 
 from src.application.identity.api_tokens import MAX_ACTIVE_TOKENS_PER_USER
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.catalog import resolve
 from src.ui_reflex.projection import iso_moment_value
+from src.ui_reflex.workspace.sections._common import locale_of, set_section_notice
 from src.ui_reflex.workspace.sections.errors import token_error
 from src.ui_reflex.workspace.sections.notices import settle_load_notice
 
@@ -44,17 +45,6 @@ class CliTokensView(Protocol):
     cli_tokens_notice_kind: str
     cli_tokens_limit_reached: bool
     locale: str
-
-
-def _locale(view: CliTokensView) -> str:
-    """Язык представления; фейк без поля получает RU-фолбэк."""
-    return str(getattr(view, 'locale', DEFAULT_LOCALE))
-
-
-def _notify(view: CliTokensView, text: str, kind: str = 'info') -> None:
-    """Записать сообщение и его тон одной операцией: иначе цвет отстаёт от текста."""
-    view.cli_tokens_notice = text
-    view.cli_tokens_notice_kind = kind
 
 
 def _row(summary: ApiTokenSummary) -> dict[str, str]:
@@ -97,7 +87,9 @@ async def load_tokens(
         )
         view.cli_tokens = []
         view.cli_tokens_limit_reached = False
-        _notify(view, resolve('workspace.settings.notice_token_load_failed', _locale(view)), 'error')
+        set_section_notice(
+            view, 'cli_tokens', resolve('workspace.settings.notice_token_load_failed', locale_of(view)), 'error'
+        )
         return
     view.cli_tokens = [_row(item) for item in rows]
     # Активный — это и «не отозван», и «не истёк»: срок задаёт API, форма его
@@ -105,9 +97,9 @@ async def load_tokens(
     now = datetime.now(tz=UTC)
     active = sum(1 for item in rows if _is_active(item, now))
     view.cli_tokens_limit_reached = active >= MAX_ACTIVE_TOKENS_PER_USER
-    explanation = resolve('settings.cli_tokens_limit', _locale(view)) if view.cli_tokens_limit_reached else ''
+    explanation = resolve('settings.cli_tokens_limit', locale_of(view)) if view.cli_tokens_limit_reached else ''
     settle_load_notice(
-        lambda text: _notify(view, text),
+        lambda text: set_section_notice(view, 'cli_tokens', text),
         explanation=explanation,
         keep_notice=keep_notice,
         current_notice=view.cli_tokens_notice,
@@ -125,7 +117,9 @@ async def create_token(
     """Создать токен и раскрыть его значение ровно один раз."""
     name = str((form_data or {}).get('name') or '').strip()
     if not name:
-        _notify(view, resolve('workspace.settings.notice_token_name_required', _locale(view)), 'error')
+        set_section_notice(
+            view, 'cli_tokens', resolve('workspace.settings.notice_token_name_required', locale_of(view)), 'error'
+        )
         return
     try:
         issued = await container.create_api_token_use_case.execute(user_id=user_id, name=name)
@@ -134,10 +128,12 @@ async def create_token(
             'CLI-токен не создан',
             extra={'user_id': user_id, 'error_type': type(exc).__name__, 'code': str(getattr(exc, 'code', '') or '')},
         )
-        _notify(view, token_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'cli_tokens', token_error(exc, locale_of(view)), 'error')
         return
     view.new_cli_token = issued.token
-    _notify(view, resolve('workspace.settings.notice_token_created', _locale(view)), 'success')
+    set_section_notice(
+        view, 'cli_tokens', resolve('workspace.settings.notice_token_created', locale_of(view)), 'success'
+    )
     await reload()
 
 
@@ -157,7 +153,9 @@ async def revoke_token(
             'CLI-токен не отозван',
             extra={'user_id': user_id, 'token_id': token_id, 'error_type': type(exc).__name__},
         )
-        _notify(view, token_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'cli_tokens', token_error(exc, locale_of(view)), 'error')
         return
-    _notify(view, resolve('workspace.settings.notice_token_revoked', _locale(view)), 'success')
+    set_section_notice(
+        view, 'cli_tokens', resolve('workspace.settings.notice_token_revoked', locale_of(view)), 'success'
+    )
     await reload()

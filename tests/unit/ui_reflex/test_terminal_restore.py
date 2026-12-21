@@ -23,7 +23,7 @@ def _chat(locale: str = 'ru') -> ChatState:
     """Экземпляр состояния чата без поднятия подсостояний."""
     # Внутренние флаги Reflex не входят в публичную подпись, но без них
     # создаётся лишняя ветка подсостояний.
-    state = ChatState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    state = ChatState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
     state.locale = locale
     return state
 

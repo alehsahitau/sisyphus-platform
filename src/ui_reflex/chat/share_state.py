@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import reflex as rx
 
-from src.application.conversations.sharing import UNIFORM_SHARE_DENIAL
+from src.application.conversations.sharing import EXPIRED_SHARE_MESSAGE
 from src.application.errors import ApplicationError
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger
@@ -31,6 +31,17 @@ def _format_time(value: datetime | None) -> str:
     return value.strftime('%d.%m.%Y %H:%M') if value is not None else ''
 
 
+def _share_denial_notice(exc: ApplicationError, locale: str) -> str:
+    """Локализованный отказ ссылки без серверного текста.
+
+    Истёкшая ссылка сообщает «недействительна»; остальные отказы получают
+    единое «недоступна», чтобы неизвестная, отозванная и удалённая не
+    различались.
+    """
+    key = 'chat.share.link_invalid' if exc.message == EXPIRED_SHARE_MESSAGE else 'chat.share.link_unavailable'
+    return resolve(key, locale)
+
+
 class SharedChatState(rx.State):
     """Просмотр разговора по ссылке без возможности продолжить."""
 
@@ -40,6 +51,7 @@ class SharedChatState(rx.State):
     shared_at_label: str = ''
     loaded: bool = False
     sharing_enabled: bool = True
+    locale: str = DEFAULT_LOCALE
 
     @rx.var
     def has_error(self) -> bool:
@@ -58,11 +70,11 @@ class SharedChatState(rx.State):
         token = str(dict(self.router.page.params or {}).get('token') or '').strip()
         self.sharing_enabled = _sharing_enabled()
         if not token:
-            self.notice = UNIFORM_SHARE_DENIAL
+            self.notice = resolve('chat.share.link_unavailable', self.locale)
             self.loaded = True
             return
         if not self.sharing_enabled:
-            self.notice = resolve('chat.share.disabled', DEFAULT_LOCALE)
+            self.notice = resolve('chat.share.disabled', self.locale)
             self.loaded = True
             return
         try:
@@ -71,19 +83,18 @@ class SharedChatState(rx.State):
             # Ссылка — capability: получателю не нужна сессия.
             page = await container.get_shared_conversation_query.execute(token=token)
         except ApplicationError as exc:
-            # Единый отказ ссылки приходит с сервера: переводить код нельзя,
-            # иначе неизвестная и отозванная ссылки начнут различаться текстом.
-            # Токен в лог не попадает: только код и тип отказа.
+            # Отказ приходит единым: серверный текст не показываем и не
+            # различаем ссылки по коду; токен в лог не попадает.
             _log.warning(
                 'reflex: ссылка отклонена',
                 extra={'code': exc.code, 'error_type': type(exc).__name__},
             )
-            self.notice = exc.message
+            self.notice = _share_denial_notice(exc, self.locale)
         except Exception as exc:  # noqa: BLE001 - граница адаптера
             _log.warning('reflex: ссылка не открыта', extra={'error_type': type(exc).__name__})
-            self.notice = resolve('chat.share.open_failed', DEFAULT_LOCALE)
+            self.notice = resolve('chat.share.open_failed', self.locale)
         else:
-            self.conversation_title = page.title or resolve('chat.share.untitled', DEFAULT_LOCALE)
+            self.conversation_title = page.title or resolve('chat.share.untitled', self.locale)
             self.shared_at_label = _format_time(page.shared_at)
             self.messages = [
                 {'role': message.role, 'text': message.content, 'caveat': message.caveat or ''}

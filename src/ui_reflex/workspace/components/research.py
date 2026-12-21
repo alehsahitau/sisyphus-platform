@@ -97,8 +97,7 @@ def _form() -> rx.Component:
                 align_items='start',
                 width='100%',
             ),
-            on_submit=ResearchTasksState.start_research,
-            reset_on_submit=False,
+            on_submit=ResearchTasksState.start_research,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
             width='100%',
         ),
     )
@@ -126,6 +125,7 @@ def _actions(item: Any) -> rx.Component:
                 aria_label=item['open_result_aria'],
                 size='1',
                 variant='soft',
+                color_scheme='gray',
                 loading=ResearchTasksState.result_loading
                 & (ResearchTasksState.result_task_id == item['research_task_id']),
                 disabled=ResearchTasksState.result_loading,
@@ -141,6 +141,7 @@ def _actions(item: Any) -> rx.Component:
                 aria_label=item['cancel_aria'],
                 size='1',
                 variant='ghost',
+                color_scheme='gray',
                 margin='0',
                 loading=ResearchTasksState.research_action_id == item['research_task_id'],
                 disabled=ResearchTasksState.research_action_id != '',
@@ -250,6 +251,7 @@ def _list_region() -> rx.Component:
             on_click=ResearchTasksState.refresh_research,
             size='1',
             variant='soft',
+            color_scheme='gray',
             custom_attrs={'data-research-retry': 'true'},
         ),
     )
@@ -376,6 +378,7 @@ def _result_dialog() -> rx.Component:
                             on_click=ResearchTasksState.close_result,
                             aria_label=t('research.result_close'),
                             variant='ghost',
+                            color_scheme='gray',
                             size='1',
                             margin='0',
                         )
@@ -399,6 +402,7 @@ def _result_dialog() -> rx.Component:
                             t('common.close'),
                             on_click=ResearchTasksState.close_result,
                             variant='soft',
+                            color_scheme='gray',
                             size='1',
                         )
                     ),
@@ -438,6 +442,7 @@ def research_content() -> rx.Component:
                 disabled=ResearchTasksState.research_submitting | (ResearchTasksState.research_action_id != ''),
                 size='1',
                 variant='ghost',
+                color_scheme='gray',
                 margin='0',
             ),
             spacing='2',

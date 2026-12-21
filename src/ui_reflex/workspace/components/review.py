@@ -90,12 +90,12 @@ def _review_card(item: Any) -> rx.Component:
         rx.card(
             rx.vstack(
                 rx.hstack(
-                    rx.text(_object_label(item), size='4', weight='bold', min_width='0', truncate=True),
+                    rx.text(_object_label(item), font_size=TYPE.lead, weight='bold', min_width='0', truncate=True),
                     rx.spacer(),
                     status_badge(item['kind_label'], 'accent'),
                     rx.cond(
                         (item['kind'] == 'support_issue') & (item['issue_repo'] != ''),
-                        rx.badge(item['issue_repo'], variant='soft'),
+                        status_badge(item['issue_repo'], 'neutral'),
                         rx.fragment(),
                     ),
                     spacing='2',
@@ -106,7 +106,7 @@ def _review_card(item: Any) -> rx.Component:
                 _action_body(item),
                 rx.hstack(
                     rx.box(
-                        width='3px',
+                        width=BORDERS.accent,
                         align_self='stretch',
                         background=TOKENS.accent_text,
                         border_radius=RADII.control,
@@ -230,7 +230,7 @@ def _review_scope(item: Any) -> rx.Component:
     """
     component: rx.Component = rx.card(
         rx.vstack(
-            rx.text(t('workspace.review.scope_title'), size='3', weight='bold'),
+            rx.text(t('workspace.review.scope_title'), font_size=TYPE.lead, weight='bold'),
             _scope_kv(t('workspace.review.scope_object'), _object_label(item)),
             _scope_kv(
                 t('workspace.review.scope_egress'),
@@ -265,7 +265,7 @@ def _review_not_fact() -> rx.Component:
                 border_radius=RADII.control,
                 flex_shrink='0',
             ),
-            rx.text(t('workspace.review.not_fact_title'), size='3', weight='bold'),
+            rx.text(t('workspace.review.not_fact_title'), font_size=TYPE.lead, weight='bold'),
             rx.text(t('workspace.review.not_fact_text'), font_size=TYPE.meta, color=TOKENS.text_muted),
             spacing='2',
             align_items='start',
@@ -302,7 +302,7 @@ def _review_conflict(item: Any) -> rx.Component:
     """
     component: rx.Component = rx.callout(
         rx.vstack(
-            rx.text(t('workspace.review.conflict_title'), size='3', weight='bold'),
+            rx.text(t('workspace.review.conflict_title'), font_size=TYPE.lead, weight='bold'),
             rx.text(t('workspace.review.conflict_text'), font_size=TYPE.body_sm),
             rx.hstack(
                 rx.button(
@@ -310,6 +310,7 @@ def _review_conflict(item: Any) -> rx.Component:
                     t('workspace.review.conflict_reload'),
                     on_click=WorkspaceState.reload_review,
                     variant='soft',
+                    color_scheme='gray',
                     min_height=SIZES.touch_compact,
                     custom_attrs={'data-review-action': 'reload'},
                 ),
@@ -317,6 +318,7 @@ def _review_conflict(item: Any) -> rx.Component:
                     t('workspace.review.back_to_chat'),
                     on_click=WorkspaceState.open_run(item['conversation_id']),
                     variant='ghost',
+                    color_scheme='gray',
                     min_height=SIZES.touch_compact,
                 ),
                 spacing='2',
@@ -347,7 +349,7 @@ def _review_resolved() -> rx.Component:
         rx.vstack(
             rx.hstack(
                 rx.icon('shield_check', size=ICONS.lg, color=TOKENS.text_muted, flex_shrink='0'),
-                rx.text(t('workspace.review.decided_title'), size='3', weight='bold'),
+                rx.text(t('workspace.review.decided_title'), font_size=TYPE.lead, weight='bold'),
                 rx.spacer(),
                 status_badge(decision['status_label'], 'neutral'),
                 spacing='2',
@@ -379,6 +381,7 @@ def _review_resolved() -> rx.Component:
                         t('workspace.review.resume_again'),
                         on_click=WorkspaceState.retry_resume(decision['run_id']),
                         variant='soft',
+                        color_scheme='gray',
                         min_height=SIZES.touch_compact,
                         custom_attrs={'data-review-action': 'resume'},
                     ),

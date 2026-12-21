@@ -16,7 +16,7 @@ from src.ui_reflex.chat.composer import composer_card
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.components import timestamp
 from src.ui_reflex.design.badges import status_badge
-from src.ui_reflex.design.buttons import icon_link
+from src.ui_reflex.design.buttons import icon_button, icon_link
 from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
 from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.links import link_button
@@ -65,7 +65,7 @@ def _zone_card(
         rx.vstack(
             rx.hstack(
                 _zone_icon(icon, tone),
-                rx.text(title, size='3', weight='bold'),
+                rx.text(title, font_size=TYPE.lead, weight='bold'),
                 rx.cond(count > 0, status_badge(count, tone, size='1'), rx.fragment()),
                 spacing='2',
                 align='center',
@@ -88,8 +88,8 @@ def _zone_empty(icon: str, title: Any, hint: Any) -> rx.Component:
     """Пустая зона одной строкой: иконка и короткое объяснение без рамки."""
     component: rx.Component = rx.hstack(
         rx.icon(icon, size=ICONS.md, color=TOKENS.text_subtle, flex_shrink='0'),
-        rx.text(title, size='2', weight='medium'),
-        rx.text(hint, size='2', color=TOKENS.text_muted),
+        rx.text(title, font_size=TYPE.body, weight='medium'),
+        rx.text(hint, font_size=TYPE.body, color=TOKENS.text_muted),
         spacing='2',
         align='center',
         wrap='wrap',
@@ -117,30 +117,28 @@ def _today_head() -> rx.Component:
                     rx.el.span(t('today.hero_accent'), color=TOKENS.accent_text),
                 ),
                 aria_label=t('today.title'),
-                size=TYPE.hero,
+                size=TYPE.display,
             ),
             page_lead(t('today.lead'), max_width=LAYOUT.form_width),
-            rx.hstack(
-                status_badge(t('today.context_personal'), 'neutral'),
-                spacing='2',
-                wrap='wrap',
-            ),
             spacing='3',
             align_items='start',
             flex='1',
             min_width='0',
         ),
         # Экран загружает данные на входе и после решения, а не по таймеру:
-        # ручное обновление остаётся единственным способом увидеть чужой
-        # прогресс запуска, не уходя со страницы.
+        # ручное обновление остаётся единственным способом увидеть чужой прогресс.
         rx.tooltip(
-            rx.button(
-                rx.icon('refresh-cw', size=ICONS.md),
-                on_click=WorkspaceState.refresh,
-                variant='ghost',
-                size='2',
-                aria_label=t('today.refresh_aria'),
+            rx.box(
+                icon_button(
+                    'refresh_cw',
+                    label_key='today.refresh_aria',
+                    on_click=WorkspaceState.refresh,
+                    data_action='refresh-today',
+                    tooltip=False,
+                ),
+                # data-action дублирует data-icon-button для существующих e2e-ожиданий.
                 custom_attrs={'data-action': 'refresh-today'},
+                display='inline-flex',
             ),
             content=t('today.refresh_hint'),
             side='bottom',
@@ -211,7 +209,7 @@ def _continue_block() -> rx.Component:
             rx.text(
                 t('today.continue_heading'),
                 font_size=TYPE.micro,
-                letter_spacing='0.1em',
+                letter_spacing=TYPE.eyebrow_tracking,
                 text_transform='uppercase',
                 color=TOKENS.text_muted,
             ),
@@ -352,6 +350,18 @@ def _open_chat_action(item: Any) -> rx.Component:
     return component
 
 
+def _value_badge(label_key: str, value: Any, *, tone: str = 'neutral') -> rx.Component:
+    """Бейдж очереди с подписью и значением: пара читается как одна строка."""
+    component: rx.Component = status_badge(
+        rx.fragment(
+            rx.text(t(label_key), as_='span'),
+            rx.text(value, as_='span', margin_left='0.25em'),
+        ),
+        tone,
+    )
+    return component
+
+
 def _queue_card(item: Any) -> rx.Component:
     """Карточка решения HITL: внешний вызов или обращение, контекст и действия."""
     is_tool = item['kind'] == 'mcp_tool'
@@ -362,24 +372,16 @@ def _queue_card(item: Any) -> rx.Component:
                 rx.cond(
                     is_tool,
                     status_badge(t('today.external_tool'), 'warning'),
-                    rx.badge(
-                        t('chat.approval.support_issue'),
-                        rx.text(item['issue_title'], as_='span', margin_left='0.25em'),
-                    ),
+                    _value_badge('chat.approval.support_issue', item['issue_title']),
                 ),
                 rx.cond(
-                    (item['kind'] == 'support_issue') & (item['issue_repo'] != ''),
-                    rx.badge(item['issue_repo'], variant='soft'),
+                    is_support & (item['issue_repo'] != ''),
+                    status_badge(item['issue_repo'], 'neutral'),
                     rx.fragment(),
                 ),
                 rx.cond(
                     item['origin_subagent'] != '',
-                    rx.badge(
-                        t('today.subagent_badge'),
-                        rx.text(item['origin_subagent'], as_='span', margin_left='0.25em'),
-                        variant='soft',
-                        color_scheme='violet',
-                    ),
+                    _value_badge('today.subagent_badge', item['origin_subagent'], tone='accent'),
                     rx.fragment(),
                 ),
                 rx.spacer(),
@@ -388,18 +390,18 @@ def _queue_card(item: Any) -> rx.Component:
                 spacing='2',
                 wrap='wrap',
             ),
-            rx.text(item['rationale'], size='2', color=TOKENS.text_secondary),
+            rx.text(item['rationale'], font_size=TYPE.body, color=TOKENS.text_secondary),
             rx.cond(
                 is_tool,
-                rx.text(t('today.call_args'), size='2', weight='bold'),
+                rx.text(t('today.call_args'), font_size=TYPE.body, weight='bold'),
                 rx.cond(
                     is_support,
-                    rx.text(t('chat.approval.issue_body'), size='2', weight='bold'),
+                    rx.text(t('chat.approval.issue_body'), font_size=TYPE.body, weight='bold'),
                     rx.fragment(),
                 ),
             ),
             rx.box(
-                rx.text(item['after_text'], size='2', white_space='pre-wrap'),
+                rx.text(item['after_text'], font_size=TYPE.body, white_space='pre-wrap'),
                 padding='0.5em',
                 background=TOKENS.notice_soft_bg,
                 border_radius=RADII.control,
@@ -407,7 +409,7 @@ def _queue_card(item: Any) -> rx.Component:
             ),
             rx.cond(
                 (item['kind'] == 'support_issue') & (item['issue_labels'] != ''),
-                rx.text(f'{t("chat.approval.issue_labels")}: {item["issue_labels"]}', size='1'),
+                rx.text(f'{t("chat.approval.issue_labels")}: {item["issue_labels"]}', font_size=TYPE.meta),
                 rx.fragment(),
             ),
             rx.hstack(
@@ -464,6 +466,8 @@ def _open_decision_action(item: Any) -> rx.Component:
                 rx.icon('hand', size=ICONS.md),
                 on_click=WorkspaceState.open_run(item['conversation_id']),
                 variant='soft',
+                color_scheme='gray',
+                color=TOKENS.text_secondary,
                 size='1',
                 min_height=SIZES.touch_compact,
                 aria_label=t('today.open_hitl'),
@@ -483,7 +487,7 @@ def _today_run_row(item: Any) -> rx.Component:
     component: rx.Component = rx.hstack(
         rx.vstack(
             rx.hstack(
-                rx.text(_run_title(item), size='2', weight='medium', truncate=True, min_width='0'),
+                rx.text(_run_title(item), font_size=TYPE.body, weight='medium', truncate=True, min_width='0'),
                 status_badge(item['status_label'], item['status_tone'], size='1'),
                 spacing='2',
                 align='center',
@@ -505,7 +509,7 @@ def _today_run_row(item: Any) -> rx.Component:
             # Причина сбоя обязана быть видна: статус без причины бесполезен.
             rx.cond(
                 item['detail'] != '',
-                rx.text(item['detail'], size='1', color=TOKENS.danger_text, truncate=True),
+                rx.text(item['detail'], font_size=TYPE.meta, color=TOKENS.danger_text, truncate=True),
                 rx.fragment(),
             ),
             align_items='start',
@@ -531,7 +535,7 @@ def _chat_notice() -> rx.Component:
     """Служебное сообщение композера: на «Сегодня» панели чата нет, отказ виден здесь."""
     component: rx.Component = rx.cond(
         ChatState.notice != '',
-        notice(ChatState.notice, ChatState.notice_kind),
+        notice(ChatState.notice, ChatState.notice_kind, on_close=ChatState.dismiss_notice),
     )
     return component
 

@@ -14,13 +14,15 @@ from src.application.i18n import DEFAULT_LOCALE, resolve
 
 __all__ = [
     'CONNECTION_STATUSES',
+    'RUN_STATUS_KEYS',
     'RUN_STATUS_TONES',
     'ConnectionStatus',
     'run_status_label',
 ]
 
-#: Человекочитаемые статусы запуска (общие для чата и workspace).
-_RUN_STATUS_KEYS: dict[str, str] = {
+#: Человекочитаемые статусы запуска (общие для чата и workspace); источник
+#: один, `idle` — начальное состояние до первого запуска.
+RUN_STATUS_KEYS: dict[str, str] = {
     'idle': 'chat.status_idle',
     RunStatus.ACCEPTED.value: 'chat.status_accepted',
     RunStatus.RUNNING.value: 'chat.status_running',
@@ -31,6 +33,9 @@ _RUN_STATUS_KEYS: dict[str, str] = {
     RunStatus.CANCELLED.value: 'chat.status_cancelled',
     RunStatus.INTERRUPTED.value: 'chat.status_interrupted',
 }
+
+#: Совместимое имя карты подписей; новые потребители берут `RUN_STATUS_KEYS`.
+_RUN_STATUS_KEYS = RUN_STATUS_KEYS
 
 #: Тон статуса запуска — единственный источник для бейджа и точки в чате.
 RUN_STATUS_TONES: dict[str, str] = {
@@ -60,5 +65,5 @@ CONNECTION_STATUSES: frozenset[str] = frozenset(status.value for status in Conne
 def run_status_label(status: str | RunStatus, locale: str = DEFAULT_LOCALE) -> str:
     """Вернуть человекочитаемый статус запуска на языке интерфейса."""
     value = status.value if isinstance(status, RunStatus) else str(status)
-    key = _RUN_STATUS_KEYS.get(value)
+    key = RUN_STATUS_KEYS.get(value)
     return resolve(key, locale) if key is not None else value

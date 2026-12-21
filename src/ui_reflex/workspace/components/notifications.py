@@ -14,7 +14,7 @@ import reflex as rx
 from src.ui_reflex.components.time import timestamp
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.focus import focus_outline
-from src.ui_reflex.design.layout import BORDERS, ICONS, RADII, SIZES, SPACE, TYPE
+from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.components.helpers import _skeleton
@@ -22,7 +22,6 @@ from src.ui_reflex.workspace.notifications_state import NotificationsState
 
 __all__ = ['notifications_popover']
 
-_PANEL_WIDTH = '22rem'
 _PANEL_MAX_HEIGHT = '32rem'
 
 
@@ -41,12 +40,14 @@ def _trigger() -> rx.Component:
     component: rx.Component = rx.popover.trigger(
         rx.button(
             rx.hstack(
-                rx.icon('bell', size=ICONS.lg),
+                rx.icon('bell', size=ICONS.lg, color=TOKENS.text_secondary),
                 _counter(),
                 spacing='1',
                 align='center',
             ),
             variant='ghost',
+            color_scheme='gray',
+            color=TOKENS.text_secondary,
             size='2',
             aria_label=rx.cond(
                 NotificationsState.notifications_aria != '',
@@ -65,7 +66,7 @@ def _trigger() -> rx.Component:
             margin='0',
             border_radius=RADII.control,
             background='transparent',
-            _hover={'background': TOKENS.surface_muted_bg},
+            _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
             _focus_visible=focus_outline(),
         )
     )
@@ -104,6 +105,8 @@ def _item(item: dict[str, Any]) -> rx.Component:
         ),
         on_click=NotificationsState.navigate_notification(item['notification_id']),
         variant='ghost',
+        color_scheme='gray',
+        color=TOKENS.text_primary,
         style=style,
         custom_attrs={'role': 'link', 'data-notification': item['notification_id']},
     )
@@ -129,6 +132,8 @@ def _panel_body() -> rx.Component:
                     on_click=NotificationsState.retry_notifications,
                     size='1',
                     variant='soft',
+                    color_scheme='gray',
+                    color=TOKENS.text_secondary,
                     custom_attrs={'data-notifications-retry': 'true'},
                 ),
                 spacing='2',
@@ -151,6 +156,8 @@ def _panel_body() -> rx.Component:
                             on_click=NotificationsState.load_more_notifications,
                             size='1',
                             variant='ghost',
+                            color_scheme='gray',
+                            color=TOKENS.text_secondary,
                             custom_attrs={'data-notifications-more': 'true'},
                         ),
                         rx.fragment(),
@@ -169,6 +176,8 @@ def _panel_body() -> rx.Component:
                                 on_click=NotificationsState.mark_all_notifications,
                                 size='1',
                                 variant='soft',
+                                color_scheme='gray',
+                                color=TOKENS.text_secondary,
                             ),
                             spacing='1',
                             align_items='start',
@@ -206,6 +215,8 @@ def _panel() -> rx.Component:
                         on_click=NotificationsState.mark_all_notifications,
                         size='1',
                         variant='ghost',
+                        color_scheme='gray',
+                        color=TOKENS.text_secondary,
                     ),
                     rx.fragment(),
                 ),
@@ -214,6 +225,8 @@ def _panel() -> rx.Component:
                         rx.icon('x', size=ICONS.md),
                         aria_label=t('notifications.close'),
                         variant='ghost',
+                        color_scheme='gray',
+                        color=TOKENS.text_secondary,
                         size='1',
                     )
                 ),
@@ -245,7 +258,7 @@ def _panel() -> rx.Component:
             "|| panel?.querySelector('[data-notification]') "
             "|| document.getElementById('notifications-heading'); target?.focus(); }, 0)"
         ),
-        width=_PANEL_WIDTH,
+        width=COMPONENTS.popover_width,
         max_height=_PANEL_MAX_HEIGHT,
         overflow_y='auto',
         background=TOKENS.surface_card,
@@ -258,17 +271,29 @@ def _panel() -> rx.Component:
     return component
 
 
+def _poll_trigger() -> rx.Component:
+    """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` только на видимой вкладке."""
+    component: rx.Component = rx.el.button(
+        type='button',
+        on_click=NotificationsState.poll_notifications,
+        style={'display': 'none'},
+        custom_attrs={
+            'data-visible-poll': 'notifications',
+            'data-poll-interval': '60000',
+            'data-notifications-poll': 'true',
+            'tabindex': '-1',
+            'aria-hidden': 'true',
+        },
+    )
+    return component
+
+
 def notifications_popover() -> rx.Component:
     """Колокольчик в шапке; при выключенном флаге не рендерится вовсе."""
     component: rx.Component = rx.cond(
         NotificationsState.notifications_enabled,
         rx.fragment(
-            rx.moment(
-                interval=60_000,
-                on_change=NotificationsState.poll_notifications,
-                display='none',
-                custom_attrs={'data-notifications-poll': 'true'},
-            ),
+            _poll_trigger(),
             rx.popover.root(_trigger(), _panel()),
         ),
         rx.fragment(),

@@ -13,7 +13,7 @@ Bearer не является ambient credential, браузер не подст�
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -25,7 +25,7 @@ from src.ui_reflex.api.auth import principal
 from src.ui_reflex.api.dto import iso_datetime
 from src.ui_reflex.api.errors import application_error_response, request_locale
 from src.ui_reflex.auth.bearer import api_auth_source
-from src.ui_reflex.auth.http import error_response
+from src.ui_reflex.auth.http import error_response, json_body
 from src.ui_reflex.i18n import translate_error
 
 if TYPE_CHECKING:
@@ -36,15 +36,6 @@ __all__ = ['token_routes']
 _log = get_logger(__name__)
 
 _NO_STORE = {'Cache-Control': 'no-store'}
-
-
-async def _json_body(request: Request) -> dict[str, Any]:
-    """Прочитать JSON-тело; мусор трактуется как пустой ввод, а не 500."""
-    try:
-        payload = await request.json()
-    except Exception:  # noqa: BLE001 - не-JSON тело обрабатывает валидация сценария
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _cookie_only(request: Request) -> JSONResponse | None:
@@ -63,7 +54,7 @@ async def create_token(request: Request) -> JSONResponse:
     denied = _cookie_only(request)
     if denied is not None:
         return denied
-    body = await _json_body(request)
+    body = await json_body(request)
     try:
         issued = await get_app_container().create_api_token_use_case.execute(
             user_id=principal(request).user_id,

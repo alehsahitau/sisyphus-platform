@@ -23,10 +23,13 @@ if TYPE_CHECKING:
 _ROOT = Path(__file__).resolve().parents[3]
 
 _PORTAL_COMPONENTS = (
-    'chat/components.py',
+    *tuple(f'chat/{path.name}' for path in sorted((_ROOT / 'src' / 'ui_reflex' / 'chat').glob('components*.py'))),
     'chat/composer.py',
     'workspace/components/inspector.py',
-    'workspace/components/shell.py',
+    *tuple(
+        f'workspace/components/{path.name}'
+        for path in sorted((_ROOT / 'src' / 'ui_reflex' / 'workspace' / 'components').glob('shell*.py'))
+    ),
 )
 
 
@@ -107,7 +110,10 @@ def test_portal_overlays_do_not_declare_local_tokens() -> None:
 
 def test_workspace_scroll_establishes_containing_block() -> None:
     """Скроллер — containing block для absolute-потомков: иначе растёт корень."""
-    source = (_ROOT / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'shell.py').read_text(encoding='utf-8')
+    source = '\n'.join(
+        path.read_text(encoding='utf-8')
+        for path in sorted((_ROOT / 'src' / 'ui_reflex' / 'workspace' / 'components').glob('shell*.py'))
+    )
 
     marker = source.index("'data-workspace-scroll': 'true'")
     window = source[max(0, marker - 400) : marker]

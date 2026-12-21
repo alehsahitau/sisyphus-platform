@@ -9,18 +9,53 @@
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 from src.application.errors import ApplicationError, ForbiddenError
+from src.infrastructure.logging import get_logger
 from src.ui_reflex.api.auth import PRINCIPAL_SCOPE_KEY
 from src.ui_reflex.auth.http import error_response
 from src.ui_reflex.i18n import DEFAULT_LOCALE, LOCALES, translate_error
 
 if TYPE_CHECKING:
-    from starlette.requests import Request
-    from starlette.responses import JSONResponse
+    from collections.abc import Awaitable, Callable
 
-__all__ = ['application_error_response', 'error_response', 'request_locale', 'serialize_write_error']
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, Response
+
+__all__ = [
+    'api_error_guard',
+    'application_error_response',
+    'error_response',
+    'log_context',
+    'request_locale',
+]
+
+_log = get_logger(__name__)
+
+#: Порог серверной ошибки: 5xx логируется ERROR, 4xx — WARNING.
+_SERVER_ERROR_STATUS = 500
+
+#: Идентификаторы отказа, которые не являются PII и помогают корреляции.
+_LOG_IDENTIFIERS = ('conversation_id', 'run_id', 'proposal_id')
+
+
+def log_context(request: Request) -> dict[str, object]:
+    """Собрать несекретные идентификаторы для лога отказа.
+
+    `user_id` берётся из проверенного principal в scope, путь — только из
+    известных path-параметров; тело, query-string и тексты не логируются.
+    """
+    context: dict[str, object] = {}
+    session = request.scope.get('state', {}).get(PRINCIPAL_SCOPE_KEY)
+    if session is not None:
+        context['user_id'] = str(getattr(session, 'user_id', ''))
+    for name in _LOG_IDENTIFIERS:
+        value = request.path_params.get(name)
+        if value:
+            context[name] = str(value)
+    return context
 
 
 def request_locale(request: Request) -> str:
@@ -52,8 +87,8 @@ def application_error_response(exc: ApplicationError, *, locale: str | None = No
     """Перевести `ApplicationError` в JSON-ответ того же формата.
 
     Инвариант: `ForbiddenError` **всегда** отображается как `404 not_found` —
-    и в read-эндпоинтах, и через `serialize_write_error`. Причина не
-    раскрывается: клиент не должен отличать чужой ресурс от отсутствующего.
+    и в read-эндпоинтах, и в write-эндпоинтах. Причина не раскрывается: клиент
+    не должен отличать чужой ресурс от отсутствующего.
     Это осознанный контракт среза: решение о `403` вместо `404` для
     write-сценариев W4 принимается отдельно и меняет эту функцию вместе с
     тестом `test_not_found_and_forbidden_read_are_same_404`.
@@ -84,6 +119,55 @@ def application_error_response(exc: ApplicationError, *, locale: str | None = No
     )
 
 
-def serialize_write_error(exc: ApplicationError, *, locale: str | None = None) -> JSONResponse:
-    """Публичный псевдоним для write-эндпоинтов W4 (тот же контракт `ForbiddenError`)."""
-    return application_error_response(exc, locale=locale)
+def api_error_guard(
+    handler: Callable[[Request], Awaitable[Response]],
+    *,
+    serialize_application_error: Callable[[ApplicationError, str], Response],
+    serialize_internal_error: Callable[[str], Response],
+    handle_rejection: Callable[[Request, str, Exception], Response | None] | None = None,
+) -> Callable[[Request], Awaitable[Response]]:
+    """Обернуть обработчик `/api/v1` единым переводом отказа и логированием.
+
+    `ApplicationError` логируется ERROR для 5xx и WARNING для 4xx, затем
+    сериализуется переданным сериализатором с языком запроса. Непредвиденный
+    сбой пишется ERROR с трейсом и отдаётся внутренним сериализатором без
+    деталей. Необязательный `handle_rejection` обрабатывает отказ границы до
+    общей ветки; `None` означает, что исключение ему не принадлежит.
+    """
+
+    @functools.wraps(handler)
+    async def wrapper(request: Request) -> Response:
+        try:
+            return await handler(request)
+        except ApplicationError as exc:
+            _log_application_error(request, exc)
+            return serialize_application_error(exc, request_locale(request))
+        except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
+            locale = request_locale(request)
+            if handle_rejection is not None:
+                rejection = handle_rejection(request, locale, exc)
+                if rejection is not None:
+                    return rejection
+            _log.error(
+                'api: непредвиденный сбой',
+                extra={'error_type': type(exc).__name__, **log_context(request)},
+                exc_info=True,
+            )
+            return serialize_internal_error(locale)
+
+    return wrapper
+
+
+def _log_application_error(request: Request, exc: ApplicationError) -> None:
+    """Залогировать типизированный отказ прикладного слоя по уровню статуса."""
+    if exc.http_status >= _SERVER_ERROR_STATUS:
+        _log.error(
+            'api: сбой обработчика',
+            extra={'code': exc.code, 'error_type': type(exc).__name__, **log_context(request)},
+            exc_info=True,
+        )
+        return
+    _log.warning(
+        'api: запрос отклонён',
+        extra={'code': exc.code, 'http_status': exc.http_status, **log_context(request)},
+    )

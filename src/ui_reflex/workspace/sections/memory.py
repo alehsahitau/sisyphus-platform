@@ -18,8 +18,9 @@ from src.application.memory.dto import (
     SetPinnedCommand,
 )
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.catalog import resolve
 from src.ui_reflex.projection import memory_view
+from src.ui_reflex.workspace.sections._common import locale_of, set_section_notice
 from src.ui_reflex.workspace.sections.errors import memory_error
 from src.ui_reflex.workspace.sections.notices import settle_load_notice
 
@@ -57,17 +58,6 @@ class MemoryStateView(Protocol):
     locale: str
 
 
-def _locale(view: MemoryStateView) -> str:
-    """Язык представления; фейк без поля получает RU-фолбэк."""
-    return str(getattr(view, 'locale', DEFAULT_LOCALE))
-
-
-def _notify(view: MemoryStateView, text: str, kind: str = 'info') -> None:
-    """Записать сообщение и его тон одной операцией: иначе цвет отстаёт от текста."""
-    view.memory_notice = text
-    view.memory_notice_kind = kind
-
-
 async def load_memories(
     view: MemoryStateView,
     container: AppContainer,
@@ -81,7 +71,7 @@ async def load_memories(
     зависят от того, включён ли слой памяти в конфиге. `keep_notice` —
     перечитывание по следам действия: его сообщение остаётся на экране.
     """
-    locale = _locale(view)
+    locale = locale_of(view)
     try:
         items = await container.memory_service.list_memories(
             ListMemoriesQuery(
@@ -94,9 +84,9 @@ async def load_memories(
     except Exception as exc:  # noqa: BLE001 - память не должна ломать workspace
         _log.warning(
             'workspace: память не прочитана',
-            extra={'user_id': user_id, 'error_type': type(exc).__name__},
+            extra={'user_id': user_id, 'action': 'load_memories', 'error_type': type(exc).__name__},
         )
-        _notify(view, resolve('workspace.memory.notice_load_failed', locale), 'error')
+        set_section_notice(view, 'memory', resolve('workspace.memory.notice_load_failed', locale), 'error')
         view.memories = []
         return
     view.memories = [memory_view(item, locale=locale) for item in items]
@@ -111,7 +101,7 @@ async def load_memories(
         # раздела, поэтому notice остаётся только для отказов и лимита.
         explanation = ''
     settle_load_notice(
-        lambda text: _notify(view, text),
+        lambda text: set_section_notice(view, 'memory', text),
         explanation=explanation,
         keep_notice=keep_notice,
         current_notice=view.memory_notice,
@@ -130,6 +120,8 @@ async def _apply(
     view: MemoryStateView,
     mutate: Callable[[], Awaitable[object]],
     *,
+    user_id: str,
+    action: str,
     success: str | None,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
@@ -139,16 +131,16 @@ async def _apply(
     except Exception as exc:  # noqa: BLE001 - граница UI
         _log.error(
             'workspace: операция с памятью не выполнена',
-            extra={'error_type': type(exc).__name__},
+            extra={'user_id': user_id, 'action': action, 'error_type': type(exc).__name__},
             exc_info=True,
         )
-        _notify(view, memory_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'memory', memory_error(exc, locale_of(view)), 'error')
     else:
         if success is None:
             # Действие без собственного сообщения: прошлый исход к нему не относится.
-            _notify(view, '')
+            set_section_notice(view, 'memory', '')
         else:
-            _notify(view, success, 'success')
+            set_section_notice(view, 'memory', success, 'success')
     await reload()
 
 
@@ -173,14 +165,16 @@ async def set_controls(
     except Exception as exc:  # noqa: BLE001 - граница UI
         _log.error(
             'workspace: операция с памятью не выполнена',
-            extra={'user_id': user_id, 'error_type': type(exc).__name__},
+            extra={'user_id': user_id, 'action': 'set_controls', 'error_type': type(exc).__name__},
             exc_info=True,
         )
-        _notify(view, memory_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'memory', memory_error(exc, locale_of(view)), 'error')
     else:
         view.memory_read_paused = state.read_paused
         view.memory_write_paused = state.write_paused
-        _notify(view, resolve('workspace.memory.notice_controls_saved', _locale(view)), 'success')
+        set_section_notice(
+            view, 'memory', resolve('workspace.memory.notice_controls_saved', locale_of(view)), 'success'
+        )
     await reload()
 
 
@@ -203,7 +197,9 @@ async def confirm(
                 expected_revision=int(revision or 0),
             )
         ),
-        success=resolve('workspace.memory.notice_confirmed', _locale(view)),
+        user_id=user_id,
+        action='confirm',
+        success=resolve('workspace.memory.notice_confirmed', locale_of(view)),
         reload=reload,
     )
 
@@ -220,7 +216,9 @@ async def reject(
     await _apply(
         view,
         lambda: container.memory_service.reject(RejectMemoryCommand(user_id=user_id, memory_id=_memory_id(memory_id))),
-        success=resolve('workspace.memory.notice_rejected', _locale(view)),
+        user_id=user_id,
+        action='reject',
+        success=resolve('workspace.memory.notice_rejected', locale_of(view)),
         reload=reload,
     )
 
@@ -244,6 +242,8 @@ async def toggle_pin(
                 pinned=pinned != '1',
             )
         ),
+        user_id=user_id,
+        action='toggle_pin',
         success=None,
         reload=reload,
     )
@@ -261,7 +261,9 @@ async def delete(
     await _apply(
         view,
         lambda: container.memory_service.delete(DeleteMemoryCommand(user_id=user_id, memory_id=_memory_id(memory_id))),
-        success=resolve('workspace.memory.notice_deleted', _locale(view)),
+        user_id=user_id,
+        action='delete',
+        success=resolve('workspace.memory.notice_deleted', locale_of(view)),
         reload=reload,
     )
 
@@ -276,20 +278,23 @@ async def forget_all(
 ) -> None:
     """Полностью забыть память после явного подтверждения."""
     if str((form_data or {}).get('confirm') or '').strip() != 'УДАЛИТЬ':
-        _notify(view, resolve('workspace.memory.notice_clear_required', _locale(view)), 'error')
+        set_section_notice(view, 'memory', resolve('workspace.memory.notice_clear_required', locale_of(view)), 'error')
         return
     try:
         await container.memory_service.forget_all(ForgetAllMemoryCommand(user_id=user_id))
     except Exception as exc:  # noqa: BLE001 - граница UI
         _log.error(
             'workspace: операция с памятью не выполнена',
-            extra={'user_id': user_id, 'error_type': type(exc).__name__},
+            extra={'user_id': user_id, 'action': 'forget_all', 'error_type': type(exc).__name__},
             exc_info=True,
         )
-        _notify(view, memory_error(exc, _locale(view)), 'error')
+        set_section_notice(view, 'memory', memory_error(exc, locale_of(view)), 'error')
     else:
-        _notify(view, resolve('workspace.memory.notice_cleared', _locale(view)), 'success')
-        _log.info('workspace: память пользователя очищена', extra={'user_id': user_id})
+        set_section_notice(view, 'memory', resolve('workspace.memory.notice_cleared', locale_of(view)), 'success')
+        _log.info(
+            'workspace: память пользователя очищена',
+            extra={'user_id': user_id, 'action': 'forget_all'},
+        )
     await reload()
 
 
@@ -304,12 +309,14 @@ async def create_procedure(
     """Создать procedural-правило как кандидата."""
     content = str((form_data or {}).get('content') or '').strip()
     if not content:
-        _notify(view, resolve('workspace.memory.notice_rule_required', _locale(view)), 'error')
+        set_section_notice(view, 'memory', resolve('workspace.memory.notice_rule_required', locale_of(view)), 'error')
         return
     await _apply(
         view,
         lambda: container.memory_service.propose_procedure(ProposeProcedureCommand(user_id=user_id, content=content)),
-        success=resolve('workspace.memory.notice_rule_created', _locale(view)),
+        user_id=user_id,
+        action='create_procedure',
+        success=resolve('workspace.memory.notice_rule_created', locale_of(view)),
         reload=reload,
     )
 
@@ -328,7 +335,7 @@ async def revise(
     value = str(data.get('value') or '').strip()
     slot_key = str(data.get('slot_key') or '')
     if not memory_id or not value:
-        _notify(view, resolve('workspace.memory.notice_value_required', _locale(view)), 'error')
+        set_section_notice(view, 'memory', resolve('workspace.memory.notice_value_required', locale_of(view)), 'error')
         return
     await _apply(
         view,
@@ -341,6 +348,8 @@ async def revise(
                 content=None if slot_key else value,
             )
         ),
-        success=resolve('workspace.memory.notice_revised', _locale(view)),
+        user_id=user_id,
+        action='revise',
+        success=resolve('workspace.memory.notice_revised', locale_of(view)),
         reload=reload,
     )

@@ -30,7 +30,7 @@ _RESULT = {
 
 def test_activity_survives_separate_poll_pages() -> None:
     """Строки старта и результата, пришедшие в разных страницах, — одна строка."""
-    state = ChatState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    state = ChatState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
 
     first = state._view()
     first.start_turn('привет', run_id='run-1')
@@ -48,7 +48,7 @@ def test_activity_survives_separate_poll_pages() -> None:
 
 def test_hidden_problem_rows_survive_next_page_and_keep_caveat() -> None:
     """Проблема за лимитом не теряется при следующей странице опроса."""
-    state = ChatState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    state = ChatState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
     view = state._view()
     view.start_turn('много', run_id='run-1')
     for index in range(10):
@@ -82,7 +82,7 @@ def test_hidden_problem_rows_survive_next_page_and_keep_caveat() -> None:
 
 def test_short_activity_summary_reaches_client_state() -> None:
     """Короткая сводка — живая переменная для узкого экрана, а не дубль полной."""
-    state = ChatState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    state = ChatState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
     view = state._view()
     view.start_turn('привет', run_id='run-1')
     view.apply(seq=0, kind=EventKind.TOOL_START, payload=_START)
@@ -131,7 +131,7 @@ def test_json_roundtrip_of_activity_payload_has_no_call_args() -> None:
 def test_activity_collapse_honours_expanded_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Настройка «всегда раскрывать» переживает новый ход и открытие страницы."""
     monkeypatch.setattr(activity_module, '_activity_expanded_default', lambda: True)
-    ui = ActivityUiState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    ui = ActivityUiState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
     ui.expanded = False
 
     ui.apply_default()
@@ -147,7 +147,7 @@ def test_activity_collapse_honours_expanded_by_default(monkeypatch: pytest.Monke
 def test_activity_collapse_stays_closed_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Без настройки блок остаётся свёрнутым."""
     monkeypatch.setattr(activity_module, '_activity_expanded_default', lambda: False)
-    ui = ActivityUiState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    ui = ActivityUiState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
     ui.expanded = True
 
     ui.collapse()

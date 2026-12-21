@@ -5,6 +5,17 @@
 DTO-allow-list — здесь; write-эндпоинты добавляет W4 поверх тех же конвенций.
 """
 
-from src.ui_reflex.api.router import api_app, build_api_app
+from __future__ import annotations
 
-__all__ = ['api_app', 'build_api_app']
+from typing import Any
+
+from src.ui_reflex.api.router import build_api_app, get_api_app, reset_api_app
+
+__all__ = ['api_app', 'build_api_app', 'get_api_app', 'reset_api_app']
+
+
+def __getattr__(name: str) -> Any:
+    """Ленивый `api_app`: не строит приложение при импорте пакета."""
+    if name == 'api_app':
+        return get_api_app()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

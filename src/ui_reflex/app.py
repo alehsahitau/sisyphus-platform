@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import reflex as rx
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
 from src.infrastructure.config.env import load_env_file
 
@@ -101,7 +101,7 @@ app = rx.App(
         'fontSize': UI.typography.body,
         'lineHeight': str(UI.typography.line_height),
     },
-    stylesheets=['/reduced-motion.css', '/motion.css', '/time-of-day.css'],
+    stylesheets=['/reduced-motion.css', '/motion.css', '/time-of-day.css', '/anchors.css'],
     head_components=[
         # `shortcuts.js` — статический asset: keydown не гоняет событие на сервер.
         rx.script(src='/shortcuts.js'),
@@ -109,6 +109,8 @@ app = rx.App(
         # операции браузерные, серверное состояние для них не нужно.
         rx.script(src='/transcript.js'),
         rx.script(src='/docs-links.js'),
+        # Активный якорь локальной навигации (профиль, настройки, история).
+        rx.script(src='/anchors.js'),
         # `composer-autosize.js` растит поле ввода до предела строк: высоту знает
         # только браузер, сервер её не вычисляет.
         rx.script(src='/composer-autosize.js'),
@@ -118,6 +120,9 @@ app = rx.App(
         rx.script(src='/lang.js'),
         # Иконка темы зависит от часов устройства: сервер их не знает.
         rx.script(src='/time-of-day.js'),
+        # Опрос разделов останавливается на скрытой вкладке: `document.hidden`
+        # знает только браузер.
+        rx.script(src='/visible-poll.js'),
         # Холст документа: при выключенном Radix-фоне роль `surface_page`.
         rx.el.style(page_background_css(UI)),
         # Токены на корне документа: порталы Radix не наследуют узел темы.
@@ -155,7 +160,7 @@ app = rx.App(
 # Coroutine-задачу Reflex планирует через create_task и не ждёт до
 # `startup.complete`, поэтому регистрируем контекстный менеджер.
 @asynccontextmanager
-async def _bootstrap_lifespan() -> AsyncIterator[None]:
+async def _bootstrap_lifespan() -> AsyncGenerator[None]:
     """Дождаться PG-контейнера до старта обработки запросов."""
     await bootstrap_app_container()
     yield

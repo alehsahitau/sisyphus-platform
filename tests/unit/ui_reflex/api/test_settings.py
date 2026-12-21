@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """Настройки HTTP API v1 (`ApiSettings`): env-only лимит без файла."""
 
 from __future__ import annotations

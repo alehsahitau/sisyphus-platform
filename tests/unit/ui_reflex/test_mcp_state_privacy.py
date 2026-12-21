@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore,arg-type"
+# ty: ignore[unknown-argument]
 """Ключи MCP не должны попадать в публичное состояние Reflex."""
 
 from __future__ import annotations

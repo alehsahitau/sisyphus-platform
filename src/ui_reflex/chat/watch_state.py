@@ -13,9 +13,10 @@ from src.application.errors import ApplicationError
 from src.application.events import RunStatus
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.chat import feedback as chat_feedback, hitl as chat_hitl
+from src.ui_reflex.chat.follow import BUSY_STATUSES
 from src.ui_reflex.chat.watcher import CONNECTED
 from src.ui_reflex.i18n import resolve
-from src.ui_reflex.projection import approval_view
+from src.ui_reflex.projection import approval_view, terminal_restore_notice
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -28,7 +29,9 @@ __all__ = [
     'reload_history_messages',
     'restart_stream',
     'restore_terminal',
+    'restore_terminal_view',
     'resume_stream',
+    'retry_turn',
     'stop_watcher',
     'sync_pending_cards',
 ]
@@ -120,6 +123,17 @@ async def reload_history_messages(state: Any, container: Any, *, user_id: str) -
         }
         for item in page.messages
     ]
+    # Исходы ходов (отмена/ошибка) не хранятся в app.messages: переносим их из
+    # уже показанной ленты, чтобы перечитывание истории не теряло строку статуса.
+    local_outcomes = {
+        str(row.get('run_id') or ''): (str(row.get('terminal_status') or ''), str(row.get('terminal_detail') or ''))
+        for row in state._messages
+        if row.get('role') == 'user' and row.get('terminal_status')
+    }
+    for row in page_rows:
+        outcome = local_outcomes.get(str(row.get('run_id') or ''))
+        if outcome is not None:
+            row['terminal_status'], row['terminal_detail'] = outcome
     rows = merge_history_rows(page_rows, [dict(item) for item in state._messages])
     message_seq = page.messages[-1].seq if page.messages else 0
     async with state:
@@ -282,6 +296,51 @@ async def attach_run(state: Any, container: Any, *, user_id: str, run_id: str) -
     return outcome
 
 
+async def retry_turn(state: Any, run_id: str) -> Any:
+    """Повторить ход: отправить тот же текст реплики новым запуском."""
+    if state._run_id and state.status in BUSY_STATUSES:
+        return
+    prompt = next(
+        (
+            str(item.get('text') or '')
+            for item in reversed(state._messages)
+            if item.get('role') == 'user' and str(item.get('run_id') or '') == run_id
+        ),
+        '',
+    )
+    if not prompt:
+        return
+    async for event in state._send_prompt(prompt):
+        yield event
+
+
+def restore_terminal_view(state: Any, terminal: Any) -> None:
+    """Вернуть исход разговора из durable-записей после reload.
+
+    Статус читается из `app.runs`, причина — из кода payload `run.terminal`
+    или кода записи запуска; сырой серверный текст не показывается. Ответ не
+    переигрывается: он уже в `app.messages` с оговоркой. Статус не
+    «улучшается»: `failed`/`cancelled`/`degraded` остаются собой.
+    """
+    run = terminal.run
+    payload: dict[str, Any] = dict(terminal.event.payload) if terminal.event is not None else {}
+    state.status = run.status.value
+    state._run_id = run.run_id
+    # Терминальный запуск не имеет ожидающих решений: карточка, решённая
+    # другим клиентом, не должна остаться кликабельной.
+    state.approvals = []
+    text, kind = terminal_restore_notice(
+        state.status, payload, run.error_code or '', run.error_message or '', state.locale
+    )
+    if text:
+        state._notify(text, kind)
+    view = state._view()
+    if state.status in {RunStatus.CANCELLED.value, RunStatus.FAILED.value, RunStatus.INTERRUPTED.value}:
+        detail = '' if state.status == RunStatus.CANCELLED.value else text
+        view.record_terminal_outcome(state.status, detail, run_id=run.run_id)
+    state._sync(view)
+
+
 async def restore_terminal(state: Any, container: Any, *, user_id: str) -> bool:
     """Восстановить терминальный исход, когда активный запуск исчез."""
     conversation_id = state._conversation_id
@@ -301,7 +360,7 @@ async def restore_terminal(state: Any, container: Any, *, user_id: str) -> bool:
     async with state:
         if state._conversation_id != conversation_id:
             return False
-        state._restore_terminal(run_state.terminal)
+        restore_terminal_view(state, run_state.terminal)
     return True
 
 

@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """Анонимный доступ ко всем маршрутам `/api/v1` и auth-границе: единый 401.
 
 Матрица строится из фактических таблиц `READ_ROUTES`/`WRITE_ROUTES`: новый

@@ -102,7 +102,7 @@ def _token_form(item: Any) -> rx.Component:
                 align_items='start',
                 width='100%',
             ),
-            on_submit=McpState.save_mcp_token,
+            on_submit=McpState.save_mcp_token,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
             width='100%',
         ),
         width='100%',
@@ -191,6 +191,7 @@ def _mcp_tool_row(item: Any) -> rx.Component:
                         rx.cond(item['enabled'] == '1', t('workspace.mcp.revoke'), t('workspace.mcp.approve')),
                         size='1',
                         variant='soft',
+                        color_scheme='gray',
                         on_click=McpState.toggle_mcp_tool(item['server_id'], item['name'], item['enabled']),
                     ),
                     width='100%',
@@ -295,7 +296,7 @@ def _add_server_panel() -> rx.Component:
                 width='100%',
             ),
             id='mcp-add',
-            on_submit=McpState.add_mcp_server,
+            on_submit=McpState.add_mcp_server,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
             width='100%',
         ),
         max_width='520px',

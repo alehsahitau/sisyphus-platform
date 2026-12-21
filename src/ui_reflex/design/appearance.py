@@ -13,14 +13,15 @@ from typing import Literal
 import reflex as rx
 from reflex.style import set_color_mode
 
-from src.ui_reflex.design.layout import SIZES
+from src.ui_reflex.design.layout import BORDERS, SIZES
+from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 
 __all__ = ['theme_option_button']
 
 
 def theme_option_button(mode: Literal['light', 'dark', 'system'], label_key: str) -> rx.Component:
-    """Кнопка темы: активная залита акцентом, неактивная остаётся soft.
+    """Кнопка темы: активный и неактивный варианты на нейтральных токенах.
 
     Args:
         mode: `light`, `dark` или `system` — значение для `set_color_mode`.
@@ -34,9 +35,19 @@ def theme_option_button(mode: Literal['light', 'dark', 'system'], label_key: str
         t(label_key),
         on_click=set_color_mode(mode),
         type='button',
-        variant=rx.cond(active, 'solid', 'soft'),
+        variant='soft',
+        color_scheme='gray',
         size='2',
         min_height=SIZES.touch_min,
+        background=rx.cond(active, TOKENS.nav_active_bg, TOKENS.surface_muted_bg),
+        color=rx.cond(active, TOKENS.text_primary, TOKENS.text_secondary),
+        border=rx.cond(
+            active,
+            f'{BORDERS.hairline} solid {TOKENS.border_control}',
+            f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        ),
+        font_weight=rx.cond(active, '600', '500'),
+        _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
         aria_pressed=rx.cond(active, 'true', 'false'),
         custom_attrs={
             'data-theme-option': mode,

@@ -16,7 +16,9 @@ from src.ui_reflex.chat.share_components import _transcript as _shared_transcrip
 
 _ROOT = Path(__file__).resolve().parents[3]
 _SCRIPT = (_ROOT / 'assets' / 'transcript.js').read_text(encoding='utf-8')
-_COMPONENTS = (_ROOT / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+_COMPONENTS = '\n'.join(
+    path.read_text(encoding='utf-8') for path in sorted((_ROOT / 'src' / 'ui_reflex' / 'chat').glob('components*.py'))
+)
 
 
 def _nodes(node: Any) -> list[dict[str, Any]]:

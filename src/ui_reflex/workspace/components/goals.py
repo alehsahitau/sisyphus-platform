@@ -12,11 +12,12 @@ from typing import Any, cast
 import reflex as rx
 
 from src.ui_reflex.design.badges import status_badge
-from src.ui_reflex.design.headings import page_lead, page_title
+from src.ui_reflex.design.buttons import icon_button
+from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
 from src.ui_reflex.design.layout import BORDERS, RADII, SPACE, TYPE
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
-from src.ui_reflex.workspace.components.helpers import _empty_or_skeleton, _local_notice
+from src.ui_reflex.workspace.components.helpers import _empty_or_skeleton, _form_field, _local_notice
 from src.ui_reflex.workspace.goals_state import GoalsState
 
 __all__ = ['goals_content']
@@ -43,37 +44,52 @@ def _form() -> rx.Component:
     component: rx.Component = rx.card(
         rx.vstack(
             rx.text(t('goals.form_title'), font_size=TYPE.meta, weight='medium', color=TOKENS.text_primary),
-            rx.input(
-                value=GoalsState.goal_title,
-                on_change=GoalsState.set_goal_title,
-                placeholder=t('goals.title_placeholder'),
-                aria_label=t('goals.title_label'),
-                width='100%',
+            _form_field(
+                t('goals.title_label'),
+                rx.input(
+                    value=GoalsState.goal_title,
+                    on_change=GoalsState.set_goal_title,
+                    placeholder=t('goals.title_placeholder'),
+                    id='goal-title',
+                    width='100%',
+                ),
+                for_id='goal-title',
             ),
-            rx.text_area(
-                value=GoalsState.goal_contract,
-                on_change=GoalsState.set_goal_contract,
-                placeholder=t('goals.contract_placeholder'),
-                aria_label=t('goals.contract_label'),
-                min_height='5rem',
-                width='100%',
+            _form_field(
+                t('goals.contract_label'),
+                rx.text_area(
+                    value=GoalsState.goal_contract,
+                    on_change=GoalsState.set_goal_contract,
+                    placeholder=t('goals.contract_placeholder'),
+                    id='goal-contract',
+                    min_height='5rem',
+                    width='100%',
+                ),
+                for_id='goal-contract',
             ),
-            rx.text_area(
-                value=GoalsState.goal_steps,
-                on_change=GoalsState.set_goal_steps,
-                placeholder=t('goals.steps_placeholder'),
-                aria_label=t('goals.steps_label'),
-                min_height='4rem',
-                width='100%',
+            _form_field(
+                t('goals.steps_label'),
+                rx.text_area(
+                    value=GoalsState.goal_steps,
+                    on_change=GoalsState.set_goal_steps,
+                    placeholder=t('goals.steps_placeholder'),
+                    id='goal-steps',
+                    min_height='4rem',
+                    width='100%',
+                ),
+                for_id='goal-steps',
             ),
             rx.button(
                 t('goals.create'),
                 on_click=GoalsState.create_goal,
                 variant='solid',
+                background=TOKENS.accent_solid,
+                color=TOKENS.on_accent,
+                _hover={'background': TOKENS.accent_solid_hover},
                 size='2',
                 is_disabled=~GoalsState.can_create_goal,
             ),
-            spacing='2',
+            spacing='4',
             align_items='start',
             width='100%',
         ),
@@ -98,7 +114,7 @@ def _notice() -> rx.Component:
 
 
 def _actions(item: dict[str, Any]) -> rx.Component:
-    """Действия карточки: запуск, решение и отмена."""
+    """Действия карточки: запуск, решение, отмена и ссылка на артефакт."""
     component: Any = rx.hstack(
         rx.cond(
             item['can_start'] == 'true',
@@ -107,6 +123,9 @@ def _actions(item: dict[str, Any]) -> rx.Component:
                 on_click=GoalsState.start_goal(item['goal_id']),
                 size='1',
                 variant='solid',
+                background=TOKENS.accent_solid,
+                color=TOKENS.on_accent,
+                _hover={'background': TOKENS.accent_solid_hover},
                 is_disabled=GoalsState.goal_action_id == item['goal_id'],
             ),
             rx.fragment(),
@@ -118,14 +137,18 @@ def _actions(item: dict[str, Any]) -> rx.Component:
                     t('goals.accept'),
                     on_click=GoalsState.accept_goal(item['goal_id']),
                     size='1',
-                    variant='soft',
+                    background=TOKENS.success_solid,
+                    color=TOKENS.on_success,
+                    _hover={'background': TOKENS.success_solid_hover},
                     is_disabled=GoalsState.goal_action_id == item['goal_id'],
                 ),
                 rx.button(
                     t('goals.reject'),
                     on_click=GoalsState.reject_goal(item['goal_id']),
                     size='1',
-                    variant='ghost',
+                    background=TOKENS.danger_bg,
+                    color=TOKENS.danger_text,
+                    _hover={'background': TOKENS.surface_muted_bg},
                     is_disabled=GoalsState.goal_action_id == item['goal_id'],
                 ),
             ),
@@ -138,6 +161,8 @@ def _actions(item: dict[str, Any]) -> rx.Component:
                 on_click=GoalsState.cancel_goal(item['goal_id']),
                 size='1',
                 variant='ghost',
+                color_scheme='gray',
+                color=TOKENS.text_secondary,
                 is_disabled=GoalsState.goal_action_id == item['goal_id'],
             ),
             rx.fragment(),
@@ -189,14 +214,36 @@ def _empty() -> rx.Component:
     return component
 
 
+def _poll_trigger() -> rx.Component:
+    """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` только на видимой вкладке."""
+    component: rx.Component = rx.el.button(
+        type='button',
+        on_click=GoalsState.poll_goals,
+        style={'display': 'none'},
+        custom_attrs={
+            'data-visible-poll': 'goals',
+            'data-poll-interval': '10000',
+            'tabindex': '-1',
+            'aria-hidden': 'true',
+        },
+    )
+    return component
+
+
 def goals_content() -> rx.Component:
     """Раздел «Цели»: форма и список владельца."""
     component: Any = rx.vstack(
-        rx.moment(interval=10_000, on_change=GoalsState.poll_goals, display='none'),
+        _poll_trigger(),
+        eyebrow(t('goals.eyebrow')),
         page_title(t('goals.page_title')),
         page_lead(t('goals.page_lead')),
         rx.hstack(
-            rx.button(t('goals.refresh'), on_click=GoalsState.load_goals, size='1', variant='ghost'),
+            icon_button(
+                'refresh_cw',
+                label_key='goals.refresh',
+                on_click=GoalsState.load_goals,
+                data_action='refresh-goals',
+            ),
             rx.cond(GoalsState.goals_loading, rx.spinner(size='1'), rx.fragment()),
             spacing='2',
             align='center',

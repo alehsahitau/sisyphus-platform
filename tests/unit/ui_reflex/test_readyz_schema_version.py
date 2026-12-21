@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +19,7 @@ from src.ui_reflex.auth import routes as auth_routes
 from src.ui_reflex.auth.routes import auth_app
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
 _EXPECTED = '190_future/010_schema_head.sql'
 _APPLIED = '182_deletion/010_deleted_users.sql'
@@ -31,7 +32,8 @@ def _reset_readiness_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(auth_routes, '_LAST_SCHEMA_MISMATCH', None)
 
 
-async def _client() -> AsyncIterator[AsyncClient]:
+@asynccontextmanager
+async def _client() -> AsyncGenerator[AsyncClient]:
     """HTTP-клиент поверх ASGI-приложения роутов."""
     async with AsyncClient(transport=ASGITransport(app=auth_app), base_url='https://app.example') as client:
         yield client
@@ -62,7 +64,7 @@ async def test_readyz_ok_when_ledger_matches_build(monkeypatch: pytest.MonkeyPat
     """Совпадение версий — готовность 200."""
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(_EXPECTED, _EXPECTED))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.get('/readyz')
 
     assert response.status_code == 200
@@ -77,7 +79,7 @@ async def test_readyz_returns_503_when_ledger_head_differs(
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(_EXPECTED, _APPLIED))
     caplog.set_level(logging.ERROR, logger='src.ui_reflex.auth.routes')
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.get('/readyz')
 
     assert response.status_code == 503
@@ -92,7 +94,7 @@ async def test_readyz_returns_503_when_ledger_is_empty(monkeypatch: pytest.Monke
     """Пустой ledger не может совпасть с непустой сборкой."""
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(_EXPECTED, None))
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.get('/readyz')
 
     assert response.status_code == 503
@@ -111,7 +113,7 @@ async def test_readyz_returns_503_when_build_version_is_unavailable(
     )
     caplog.set_level(logging.ERROR, logger='src.ui_reflex.auth.routes')
 
-    async for client in _client():
+    async with _client() as client:
         response = await client.get('/readyz')
 
     assert response.status_code == 503

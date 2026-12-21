@@ -36,7 +36,7 @@ __all__ = ['inspector_body', 'inspector_drawer', 'inspector_panel']
 #: Подпись панели: те же 11 px капсом, что у eyebrow макета.
 _LABEL_STYLE: dict[str, Any] = {
     'font_size': TYPE.micro,
-    'letter_spacing': '0.08em',
+    'letter_spacing': TYPE.eyebrow_tracking,
     'text_transform': 'uppercase',
     'color': TOKENS.text_muted,
     'white_space': 'nowrap',
@@ -368,7 +368,7 @@ def inspector_drawer() -> rx.Component:
             rx.drawer.content(
                 rx.vstack(
                     rx.hstack(
-                        rx.text(t('chat.inspector.title'), size='4', weight='bold'),
+                        rx.text(t('chat.inspector.title'), font_size=TYPE.lead, weight='bold'),
                         rx.spacer(),
                         rx.drawer.close(
                             rx.icon('x', size=ICONS.lg),
@@ -385,7 +385,7 @@ def inspector_drawer() -> rx.Component:
                     min_height='0',
                     overflow_y='auto',
                     spacing='3',
-                    padding='0.75rem',
+                    padding=LAYOUT.drawer_padding,
                     align_items='start',
                     custom_attrs={'data-inspector-drawer': 'true'},
                 ),

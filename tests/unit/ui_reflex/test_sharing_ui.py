@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """UI-состояние просмотра по ссылке и создание ссылки владельцем."""
 
 from __future__ import annotations

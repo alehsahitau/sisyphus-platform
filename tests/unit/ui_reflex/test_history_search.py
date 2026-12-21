@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """История: поиск по названию разговора.
 
 Проверки фиксируют контракт кластера: поиск — производная от уже загруженного

@@ -30,8 +30,7 @@ from src.ui_reflex.i18n import t
 
 __all__ = ['composer_card']
 
-#: Ширина меню контекста: длинные названия объектов переносятся.
-_CONTEXT_PANEL_WIDTH = '22rem'
+#: Высота меню контекста: длинный список прокручивается внутри.
 _CONTEXT_PANEL_MAX_HEIGHT = '26rem'
 
 #: Строка меню контекста: та же геометрия, что у пунктов меню списков.
@@ -138,7 +137,7 @@ def _mode_menu(*, show_label: bool = False, state: Any = ChatState) -> rx.Compon
         ),
         rx.popover.content(
             rx.vstack(
-                rx.text(t('chat.model'), size='1', color=TOKENS.text_muted),
+                rx.text(t('chat.model'), font_size=TYPE.meta, color=TOKENS.text_muted),
                 _mode_chip(
                     state.model_labels,
                     value=state.selected_model_label,
@@ -148,7 +147,7 @@ def _mode_menu(*, show_label: bool = False, state: Any = ChatState) -> rx.Compon
                     width='100%',
                     state=state,
                 ),
-                rx.text(t('chat.reasoning'), size='1', color=TOKENS.text_muted),
+                rx.text(t('chat.reasoning'), font_size=TYPE.meta, color=TOKENS.text_muted),
                 _mode_chip(
                     list(REASONING_ORDER),
                     value=state.selected_reasoning,
@@ -277,7 +276,7 @@ def _context_panel(*, state: Any) -> rx.Component:
         ),
         side='top',
         align='start',
-        width=_CONTEXT_PANEL_WIDTH,
+        width=COMPONENTS.popover_width,
         max_height=_CONTEXT_PANEL_MAX_HEIGHT,
         overflow_y='auto',
         padding=SPACE.gap_sm,
@@ -363,6 +362,8 @@ def _context_attachment_chip(*, state: Any = ChatState) -> rx.Component:
             type='button',
             on_click=state.clear_context,
             variant='ghost',
+            color_scheme='gray',
+            color=TOKENS.text_secondary,
             size='1',
             aria_label=t('chat.composer.context_remove'),
             title=t('chat.composer.context_remove'),
@@ -372,6 +373,7 @@ def _context_attachment_chip(*, state: Any = ChatState) -> rx.Component:
             min_width=SIZES.touch_compact,
             min_height=SIZES.touch_compact,
             flex_shrink='0',
+            _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
         ),
         spacing='1',
         align='center',
@@ -426,8 +428,12 @@ def _submit_slot(*, state: Any = ChatState) -> rx.Component:
                     rx.icon('square', size=ICONS.sm, fill='currentColor'),
                     type='button',
                     on_click=state.cancel_run,
-                    variant='solid',
-                    color_scheme='red',
+                    variant='soft',
+                    color_scheme='gray',
+                    background=TOKENS.surface_muted_bg,
+                    color=TOKENS.text_primary,
+                    border=f'{BORDERS.hairline} solid {TOKENS.border_control}',
+                    _hover={'background': TOKENS.surface_sunken},
                     aria_label=t('chat.stop'),
                     custom_attrs={'data-action': 'cancel-run'},
                     border_radius=RADII.control,
@@ -538,6 +544,7 @@ def _outbox(*, state: Any = ChatState) -> rx.Component:
                     type='button',
                     size='1',
                     variant='soft',
+                    color_scheme='gray',
                     on_click=state.deliver_queued_now,
                     custom_attrs={'data-action': 'send-now'},
                 ),

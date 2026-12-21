@@ -1,4 +1,3 @@
-# mypy: disable-error-code="call-arg"
 """Нативные контролы Reflex вместо самописных: popover, segmented control, code block.
 
 Каждый тест фиксирует то, что раньше приходилось писать руками: меню профиля

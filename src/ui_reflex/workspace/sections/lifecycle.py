@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.catalog import resolve
+from src.ui_reflex.workspace.sections._common import locale_of
 from src.ui_reflex.workspace.sections.errors import memory_error
 
 if TYPE_CHECKING:
@@ -25,11 +26,6 @@ class LifecycleStateView(Protocol):
     def _reset_after_auth(self) -> None:
         """Очистить персональные read-модели после удаления аккаунта."""
         ...
-
-
-def _locale(view: LifecycleStateView) -> str:
-    """Язык представления; фейк без поля получает RU-фолбэк."""
-    return str(getattr(view, 'locale', DEFAULT_LOCALE))
 
 
 _RESET_HOOKS = (
@@ -67,7 +63,7 @@ async def delete_account(
         выполнено, причина остаётся в `notice` и сессия сохраняется.
     """
     if str((form_data or {}).get('confirm') or '').strip().upper() != 'УДАЛИТЬ':
-        view.notice = resolve('workspace.lifecycle.notice_account_confirm', _locale(view))
+        view.notice = resolve('workspace.lifecycle.notice_account_confirm', locale_of(view))
         return False
     try:
         await container.delete_account_use_case.execute(user_id=user_id, actor_user_id=user_id)
@@ -78,10 +74,10 @@ async def delete_account(
             extra={'user_id': user_id, 'error_type': type(exc).__name__},
             exc_info=True,
         )
-        view.notice = memory_error(exc, _locale(view))
+        view.notice = memory_error(exc, locale_of(view))
         return False
     view._reset_after_auth()
     await _reset_substates(view)
-    view.notice = resolve('workspace.lifecycle.notice_account_deleted', _locale(view))
+    view.notice = resolve('workspace.lifecycle.notice_account_deleted', locale_of(view))
     _log.info('workspace: аккаунт удалён', extra={'user_id': user_id})
     return True

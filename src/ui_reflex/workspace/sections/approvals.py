@@ -13,7 +13,8 @@ from src.application.approvals.dto import approval_status_text
 from src.application.approvals.resume_run import ResumeCommand
 from src.application.events import RunStatus
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.catalog import resolve
+from src.ui_reflex.workspace.sections._common import locale_of
 from src.ui_reflex.workspace.sections.errors import decision_error
 
 if TYPE_CHECKING:
@@ -36,11 +37,6 @@ class ApprovalsStateView(Protocol):
     async def _run_secrets(self, container: AppContainer, *, user_id: str) -> dict[str, str] | None:
         """Ключи сессии для resume: только нужные выбранному запуску."""
         ...
-
-
-def _locale(view: ApprovalsStateView) -> str:
-    """Язык представления; фейк без поля получает RU-фолбэк."""
-    return str(getattr(view, 'locale', DEFAULT_LOCALE))
 
 
 async def resume_run(
@@ -101,7 +97,7 @@ async def decide(
             extra={'user_id': user_id, 'error_type': type(exc).__name__, 'proposal_id': proposal_id},
             exc_info=True,
         )
-        view.notice = decision_error(exc, _locale(view))
+        view.notice = decision_error(exc, locale_of(view))
         if on_error is not None:
             on_error(exc)
         await after()
@@ -111,7 +107,7 @@ async def decide(
         str(getattr(result, 'status_message', '') or ''),
         getattr(result, 'status_params', None),
         pending=not result.resume_decisions,
-        locale=_locale(view),
+        locale=locale_of(view),
     )
     await after()
     view.section = 'chat'
@@ -122,7 +118,7 @@ async def decide(
     if status.execution_mode != 'worker':
         # UI не исполняет граф: в inprocess-режиме длинный resume заблокировал
         # бы event-loop, поэтому продолжение должно идти через worker.
-        view.notice = resolve('workspace.approvals.notice_worker_required', _locale(view))
+        view.notice = resolve('workspace.approvals.notice_worker_required', locale_of(view))
         return conversation_id
 
     try:
@@ -143,7 +139,7 @@ async def decide(
             },
             exc_info=True,
         )
-        view.notice = resolve('workspace.approvals.notice_resume_failed', _locale(view))
+        view.notice = resolve('workspace.approvals.notice_resume_failed', locale_of(view))
         return conversation_id
 
     return conversation_id
@@ -174,18 +170,18 @@ async def retry_resume(
             'workspace: план продолжения не построен',
             extra={'error_type': type(exc).__name__, 'run_id': run_id},
         )
-        view.notice = decision_error(exc, _locale(view))
+        view.notice = decision_error(exc, locale_of(view))
         await reload_pending()
         await reload_runs()
         return None
     if plan is None:
-        view.notice = resolve('workspace.approvals.notice_resume_pending', _locale(view))
+        view.notice = resolve('workspace.approvals.notice_resume_pending', locale_of(view))
         await reload_pending()
         await reload_runs()
         return None
     status = await container.get_runtime_status_query.execute()
     if status.execution_mode != 'worker':
-        view.notice = resolve('workspace.approvals.notice_worker_required', _locale(view))
+        view.notice = resolve('workspace.approvals.notice_worker_required', locale_of(view))
         return None
     try:
         await resume_run(
@@ -205,17 +201,17 @@ async def retry_resume(
         except Exception:  # noqa: BLE001 - диагностика не должна скрывать исход resume
             snapshot = None
         if snapshot is not None and snapshot.run.status is not RunStatus.AWAITING_DECISION:
-            view.notice = resolve('workspace.approvals.notice_resume_already', _locale(view))
+            view.notice = resolve('workspace.approvals.notice_resume_already', locale_of(view))
             view.section = 'chat'
             return plan.conversation_id
         _log.warning(
             'workspace: повторный resume не выполнен',
             extra={'error_type': type(exc).__name__, 'run_id': plan.run_id},
         )
-        view.notice = resolve('workspace.approvals.notice_resume_refused', _locale(view))
+        view.notice = resolve('workspace.approvals.notice_resume_refused', locale_of(view))
         await reload_pending()
         await reload_runs()
         return None
-    view.notice = resolve('workspace.approvals.notice_resume_started', _locale(view))
+    view.notice = resolve('workspace.approvals.notice_resume_started', locale_of(view))
     view.section = 'chat'
     return plan.conversation_id

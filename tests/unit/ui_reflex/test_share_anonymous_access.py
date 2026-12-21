@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """Негативная проверка: ссылка на разговор открывается без сессии и principal."""
 
 from __future__ import annotations

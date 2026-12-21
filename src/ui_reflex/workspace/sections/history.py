@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from src.application.conversations.queries import MAX_CONVERSATION_PAGE
 from src.application.events import RunStatus
@@ -138,33 +138,51 @@ async def load_runs(
         notify(resolve('workspace.history.notice_runs_failed', view.locale), 'error')
         view.runs = []
         return
+    if not runs:
+        # Пустая история не нуждается ни в планах, ни в заголовках разговоров:
+        # два лишних запроса на каждом открытии раздела у нового пользователя.
+        view.runs = []
+        return
     awaiting = [run for run in runs if run.status is RunStatus.AWAITING_DECISION]
-    plans = await asyncio.gather(
-        *(container.get_run_resume_plan_query.execute(run_id=run.run_id, actor_user_id=user_id) for run in awaiting),
+    awaiting_ids = [run.run_id for run in awaiting]
+    titles = {item['conversation_id']: item['title'] for item in view.conversations}
+    title_query: Any = None
+    if not titles:
+        title_query = container.list_conversations_query.execute(
+            user_id=user_id,
+            limit=view.conversations_limit,
+        )
+    plan_query: Any = (
+        container.get_run_resume_plan_query.execute_many(run_ids=awaiting_ids, actor_user_id=user_id)
+        if awaiting_ids
+        else None
+    )
+    # Пакет планов и запасные заголовки независимы: два запроса вместо N+1.
+    results = await asyncio.gather(
+        *([plan_query] if plan_query is not None else []),
+        *([title_query] if title_query is not None else []),
         return_exceptions=True,
     )
     needs_resume: dict[str, bool] = {}
-    for run, plan in zip(awaiting, plans, strict=True):
-        if isinstance(plan, BaseException):
-            # Флаг продолжения не должен ломать историю: причина — в лог.
+    result_index = 0
+    if plan_query is not None:
+        plans = results[result_index]
+        result_index += 1
+        if isinstance(plans, BaseException):
             _log.warning(
-                'workspace: план продолжения не проверен',
-                extra={'user_id': user_id, 'error_type': type(plan).__name__, 'run_id': run.run_id},
+                'workspace: планы продолжения не проверены',
+                extra={'user_id': user_id, 'error_type': type(plans).__name__},
             )
-            needs_resume[run.run_id] = False
-            continue
-        needs_resume[run.run_id] = plan is not None
-    titles = {item['conversation_id']: item['title'] for item in view.conversations}
-    if not titles:
-        try:
-            records = await container.list_conversations_query.execute(
-                user_id=user_id,
-                limit=view.conversations_limit,
-            )
-        except Exception as exc:  # noqa: BLE001 - заголовок не должен ломать историю
+        else:
+            plans_by_run = plans if isinstance(plans, dict) else {}
+            for run_id in awaiting_ids:
+                needs_resume[run_id] = plans_by_run.get(run_id) is not None
+    if title_query is not None:
+        records = results[result_index]
+        if isinstance(records, BaseException):
             _log.warning(
                 'workspace: заголовки разговоров не прочитаны',
-                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+                extra={'user_id': user_id, 'error_type': type(records).__name__},
             )
         else:
             titles = {

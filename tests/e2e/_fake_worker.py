@@ -257,7 +257,7 @@ async def _main() -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
-        except (ValueError, OSError):
+        except ValueError, OSError:
             continue
     try:
         await worker.run_forever(stop)

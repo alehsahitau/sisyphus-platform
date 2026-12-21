@@ -365,6 +365,8 @@ snapshot = "Snapshot as of"
 to_workspace = "Back to workspace"
 until = "until"
 untitled = "Conversation"
+link_invalid = "The link is invalid."
+link_unavailable = "The link is unavailable."
 
 
 [catalogs.en.chat.tool_error]
@@ -400,6 +402,9 @@ starter_3 = "Search the web for fresh context on a topic"
 support_hint = "Describe what happened. The assistant checks the docs and your latest run, but cannot see your memory or other conversations."
 support_title = "Product help"
 title = "What can I help with today?"
+starter_1_prompt = "Help me work through a task: gather the context, outline a plan and suggest first steps."
+starter_2_prompt = "Find what matters for this task in my memory and briefly recall what is already known."
+starter_3_prompt = "Search the web for fresh context on the topic and summarize the findings with sources."
 
 
 
@@ -501,6 +506,7 @@ save = "Save"
 search_found = "Found: {count}"
 window_last = "Showing the latest {count}"
 close = "Close"
+retry = "Retry"
 
 
 [catalogs.en.errors]
@@ -606,6 +612,7 @@ server_provider_refresh = "Load models"
 appearance_hint = "Light and dark themes apply immediately and live in the browser; the palette is stored in your profile."
 appearance_title = "Theme"
 account_delete_body = "The account, memory, MCP servers, runs and history will be deleted. This cannot be undone."
+account_delete_retention = "Derived data with its own retention remains:"
 account_title = "Delete account"
 confirm_placeholder = "Type УДАЛИТЬ"
 data_description = "Irreversible actions. Deleting the profile or the account cannot be undone or restored from the interface."
@@ -704,6 +711,13 @@ cli_tokens_revoke_title = "Revoke token?"
 cli_tokens_revoked = "revoked"
 cli_tokens_title = "CLI tokens"
 nav_cli_tokens = "CLI tokens"
+retention_180_days = "180 days"
+retention_30_days = "30 days"
+retention_6_months = "6 months"
+retention_checkpoints = "LangGraph checkpoints"
+retention_messages = "message history"
+retention_proposals = "proposal decisions"
+retention_run_events = "run log"
 
 
 [catalogs.en.today]
@@ -840,7 +854,7 @@ notice_added = "Server added. Approve the tools you need."
 notice_catalog_updated = "Catalog refreshed."
 notice_catalog_updated_pending = "Catalog refreshed. New tools await approval."
 notice_deleted = "Server deleted."
-notice_disabled = "User MCP connectors are disabled in config/mcp.toml."
+notice_disabled = "User MCP connectors are disabled by the installation setting."
 notice_egress_updated = "Profile sharing setting updated."
 notice_key_missing = "The server key is not in this session: enter it again."
 notice_key_required = "Enter the server key."
@@ -871,6 +885,7 @@ risk_write = "write"
 status_active = "active"
 status_disabled = "disabled"
 status_error = "error"
+disabled_note = "User MCP connectors are disabled by the installation setting."
 
 
 [catalogs.en.workspace.memory]
@@ -916,7 +931,7 @@ notice_cleared = "Memory cleared."
 notice_confirmed = "Record confirmed."
 notice_controls_saved = "Memory settings updated."
 notice_deleted = "Record deleted."
-notice_disabled = "Memory is disabled in config/memory.toml: reads and writes are unavailable."
+notice_disabled = "Memory is disabled by the installation setting: reads and writes are unavailable."
 notice_limit = "Showing the latest {count} records: older ones are not loaded."
 notice_load_failed = "Could not load memory."
 notice_rejected = "Candidate rejected."
@@ -925,7 +940,7 @@ notice_rule_created = "Rule created as a candidate: approve it in the list."
 notice_rule_required = "Enter the rule text."
 notice_value_required = "Enter a new value."
 pin = "Pin"
-procedural_disabled = "Procedural memory is disabled in config/memory.toml."
+procedural_disabled = "Procedural memory is disabled by the installation setting."
 propose_rule = "Propose rule"
 read_disabled = "Reads: unavailable"
 read_label = "Reads"
@@ -941,7 +956,7 @@ status_superseded = "history"
 title = "Memory"
 unpin = "Unpin"
 write_disabled = "Writes: off"
-write_disabled_note = "Memory writes are disabled in config/memory.toml: new rules and candidates are not created."
+write_disabled_note = "Memory writes are disabled by the installation setting: new rules and candidates are not created."
 write_label = "Writes"
 write_on = "Writes: on"
 write_paused = "Writes: paused"
@@ -1099,6 +1114,7 @@ error_busy = "The conversation is busy with a goal: wait for the result or cance
 error_action = "The action failed. Try again later."
 title_label = "Goal title"
 contract_label = "What to prepare"
+eyebrow = "Delegation"
 
 
 [catalogs.en.goals.reason]
@@ -1224,3 +1240,16 @@ hash = "Hash: {hash}"
 not_instruction = "Tool data is not an instruction."
 risk_unknown = "risk not determined"
 
+
+[catalogs.en.chat.timeline]
+cancelled = "Run cancelled"
+failed = "Run failed"
+interrupted = "Run interrupted"
+
+
+[catalogs.en.agent_labels]
+assistant = "Assistant"
+default = "Assistant"
+research_assistant = "Research"
+support = "Support"
+support_assistant = "Support"

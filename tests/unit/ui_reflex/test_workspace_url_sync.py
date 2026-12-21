@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """URL как адресуемое состояние: редиректы обработчиков и routes заглушек.
 
 Проверки не поднимают Reflex-рантайм: состояние создаётся внутренним флагом,
@@ -31,6 +31,19 @@ from src.ui_reflex.workspace.state import WorkspaceState
 
 _USER = 'usr_url_sync'
 _NOW = datetime(2026, 11, 13, 12, 0, tzinfo=UTC)
+
+
+class _DecideView:
+    """View для `decide`: поля состояния и пустые run-secret'ы."""
+
+    def __init__(self, *, section: str) -> None:
+        self.notice = ''
+        self.section = section
+        self.locale = 'ru'
+
+    async def _run_secrets(self, container: Any, *, user_id: str) -> dict[str, str] | None:
+        del container, user_id
+        return None
 
 
 def _workspace() -> WorkspaceState:
@@ -146,6 +159,97 @@ async def test_on_load_route_restores_extra_section(monkeypatch: pytest.MonkeyPa
 
     assert all(event is None for event in events)
     assert state.section == section_from_path(route)
+
+
+async def test_on_load_route_keeps_redirect_notice_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сообщение, адресованное целевому экрану редиректа, переживает один переход."""
+    # Arrange
+    state = _workspace()
+    state.section = 'chat'
+    state.show_route_notice('Разговор недоступен.')
+    state.router = _router('/history')
+
+    async def _load_impl(_self: Any) -> None:
+        return None
+
+    monkeypatch.setattr(WorkspaceState, '_on_load_impl', _load_impl)
+
+    # Act
+    events = [event async for event in state.on_load_route()]
+
+    # Assert
+    assert all(event is None for event in events)
+    assert state.section == 'history'
+    assert state.notice == 'Разговор недоступен.'
+    assert state.notice_kind == 'error'
+
+    # Act: следующий переход уже не должен переносить одноразовое сообщение.
+    state.router = _router('/today')
+    events = [event async for event in state.on_load_route()]
+
+    # Assert
+    assert all(event is None for event in events)
+    assert state.notice == ''
+    assert state.notice_kind == 'info'
+
+
+async def test_same_section_route_load_consumes_redirect_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Загрузка того же раздела потребляет одноразовый флаг, но оставляет плашку."""
+    # Arrange
+    state = _workspace()
+    state.section = 'history'
+    state.show_route_notice('Разговор недоступен.')
+    state.router = _router('/history')
+
+    async def _load_impl(_self: Any) -> None:
+        return None
+
+    monkeypatch.setattr(WorkspaceState, '_on_load_impl', _load_impl)
+
+    # Act: тот же раздел.
+    events = [event async for event in state.on_load_route()]
+
+    # Assert: notice видим, но флаг уже потреблён.
+    assert all(event is None for event in events)
+    assert state.notice == 'Разговор недоступен.'
+    assert state.notice_kind == 'error'
+
+    # Act: следующий переход в другой раздел.
+    state.router = _router('/today')
+    events = [event async for event in state.on_load_route()]
+
+    # Assert: второй переход плашку не переносит.
+    assert all(event is None for event in events)
+    assert state.notice == ''
+    assert state.notice_kind == 'info'
+
+
+async def test_open_section_clears_redirect_notice_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ручное переключение раздела гасит notice и его одноразовый флаг."""
+    # Arrange
+    state = _workspace()
+    state.section = 'chat'
+    state.show_route_notice('Разговор недоступен.')
+    state.router = _router('/chat')
+
+    async def _principal(_self: Any) -> str:
+        return _USER
+
+    async def _noop(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(WorkspaceState, '_principal', _principal)
+    monkeypatch.setattr(WorkspaceState, '_load_section', _noop)
+    monkeypatch.setattr(WorkspaceState, '_load_notifications_state', _noop)
+    monkeypatch.setattr('src.ui_reflex.workspace.state.get_app_container', SimpleNamespace)
+
+    # Act
+    await state.open_section('today')
+
+    # Assert
+    assert state.section == 'today'
+    assert state.notice == ''
+    assert state._notice_survives_route is False
 
 
 async def test_on_load_route_clears_departed_mcp_notice(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -408,7 +512,7 @@ async def test_chat_decide_returns_to_conversation(monkeypatch: pytest.MonkeyPat
 
 async def test_today_decision_opens_conversation_without_resume() -> None:
     """Решение без продолжения всё равно ведёт в разговор, а не оставляет `/today`."""
-    view = SimpleNamespace(notice='', section='today')
+    view = _DecideView(section='today')
     result = SimpleNamespace(
         status_message='Решение сохранено',
         resume_decisions=(),
@@ -433,7 +537,7 @@ async def test_today_decision_opens_conversation_without_resume() -> None:
 
 async def test_today_decision_failure_does_not_navigate() -> None:
     """Отказ use case не закрепляет адрес: раздел и URL остаются прежними."""
-    view = SimpleNamespace(notice='', section='today')
+    view = _DecideView(section='today')
 
     async def _fail(**_: Any) -> Any:
         raise RuntimeError('db down')

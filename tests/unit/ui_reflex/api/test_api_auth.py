@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """Cookie-барьер `/api/v1`: CSRF, Origin, сессия и Bearer-задел."""
 
 from __future__ import annotations

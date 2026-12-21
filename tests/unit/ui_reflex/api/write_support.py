@@ -121,7 +121,7 @@ def approval_result(
             decision_id='dec-1',
             proposal_id=PROPOSAL_ID,
             actor_id=OWNER,
-            decision=decision,  # type: ignore[arg-type]  # тест выбирает одно из двух допустимых значений
+            decision=decision,  # ty: ignore[invalid-argument-type]  # тест выбирает одно из двух допустимых значений
             created_at=NOW,
         ),
         applied=applied,

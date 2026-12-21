@@ -1,4 +1,4 @@
-# mypy: disable-error-code="arg-type,unused-ignore"
+# ty: ignore[invalid-argument-type]
 """Политика `Cache-Control` для статики и служебных маршрутов."""
 
 from __future__ import annotations
@@ -33,9 +33,9 @@ async def _run(
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     messages: list[dict[str, Any]] = []
-    middleware = StaticCacheMiddleware(app)  # type: ignore[arg-type]
+    middleware = StaticCacheMiddleware(app)
     scope = {'type': scope_type, 'path': path, 'method': method}
-    await middleware(scope, _receive(), _send(messages))  # type: ignore[arg-type]
+    await middleware(scope, _receive(), _send(messages))
     return messages, seen
 
 

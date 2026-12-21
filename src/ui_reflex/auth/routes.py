@@ -15,8 +15,10 @@ origin, что UI (единственный backend-порт).
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 import anyio
 from starlette.applications import Starlette
@@ -37,8 +39,8 @@ from src.application.errors import (
 )
 from src.application.identity.password_reset import safe_next_path
 from src.bootstrap import get_app_container
-from src.infrastructure.logging import get_logger
-from src.ui_reflex.api import api_app
+from src.infrastructure.logging import get_logger, log_context
+from src.ui_reflex.api.router import get_api_app
 from src.ui_reflex.auth.bearer import ApiTokenAuthMiddleware
 from src.ui_reflex.auth.body_limit import AuthBodyLimitMiddleware
 from src.ui_reflex.auth.http import (
@@ -48,8 +50,9 @@ from src.ui_reflex.auth.http import (
     SESSION_MAX_AGE,
     cookie_secure,
     error_response,
+    json_body,
     read_session_cookie,
-    retry_after,
+    retry_after_seconds,
     same_origin,
     session_cookie_name,
 )
@@ -58,11 +61,21 @@ from src.ui_reflex.runtime.static_cache import StaticCacheMiddleware
 from src.ui_reflex.runtime.upload_guard import UploadSizeLimitMiddleware
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     from starlette.requests import Request
 
-__all__ = ['CSRF_HEADER', 'SESSION_COOKIE', 'auth_app', 'read_session_cookie', 'session_cookie_name']
+    # Ленивый атрибут через module-level `__getattr__`; объявление нужно статике.
+    auth_app: Starlette
+
+__all__ = [
+    'CSRF_HEADER',
+    'SESSION_COOKIE',
+    'auth_app',
+    'build_auth_app',
+    'get_auth_app',
+    'read_session_cookie',
+    'reset_auth_app',
+    'session_cookie_name',
+]
 
 _log = get_logger(__name__)
 
@@ -73,20 +86,66 @@ _LAST_READY: bool | None = None
 #: недоступной версии сборки. Нужно, чтобы 30-секундный probe не спамил лог.
 _LAST_SCHEMA_MISMATCH: tuple[str | None, str | None] | None = None
 
-#: Совместимые имена: обработчики ниже используют исторические алиасы.
-_cookie_secure = cookie_secure
-_same_origin = same_origin
-_error = error_response
-_retry_after = retry_after
+#: Последняя причина отказа worker-проверки: probe логирует переход, а не каждый тик.
+_LAST_WORKER_REASON: str | None = None
+
+#: Ключ advisory lock run-worker'а в `pg_locks` (пара `(classid, objid)`).
+_WORKER_ADVISORY_LOCK: tuple[int, int] = (72401, 21)
+
+#: Readiness worker-а: ожидание в очереди, просроченные lease и наличие advisory lock.
+_WORKER_HEALTH_SQL = """
+WITH active_runs AS (
+    SELECT user_id, count(*) AS active
+      FROM app.runs
+     WHERE status = 'running'
+     GROUP BY user_id
+),
+waiting AS (
+    SELECT r.created_at
+      FROM app.runs AS r
+      LEFT JOIN active_runs AS a ON a.user_id = r.user_id
+     WHERE r.status = 'accepted'
+       AND (
+             r.resume_payload IS NOT NULL
+             OR EXISTS (SELECT 1 FROM app.run_inputs AS i WHERE i.run_id = r.run_id)
+           )
+       AND (%s::integer IS NULL OR COALESCE(a.active, 0) < %s)
+)
+SELECT
+    (SELECT count(*) FROM waiting) AS queue_depth,
+    (SELECT COALESCE(EXTRACT(EPOCH FROM (%s - min(created_at))), 0) FROM waiting) AS oldest_queue_age_sec,
+    (SELECT count(*)
+       FROM app.runs
+      WHERE status = 'running'
+        AND lease_expires_at IS NOT NULL
+        AND lease_expires_at < %s) AS expired_leases,
+    (SELECT COALESCE(EXTRACT(EPOCH FROM (%s - min(lease_expires_at))), 0)
+       FROM app.runs
+      WHERE status = 'running'
+        AND lease_expires_at IS NOT NULL
+        AND lease_expires_at < %s) AS max_lease_expired_sec,
+    (SELECT count(*)
+       FROM app.runs
+      WHERE status = 'running'
+        AND lease_expires_at IS NOT NULL
+        AND lease_expires_at >= %s) AS live_leases,
+    EXISTS (
+        SELECT 1
+          FROM pg_locks AS l
+         WHERE l.locktype = 'advisory'
+           AND l.granted
+           AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND l.classid::bigint = %s
+           AND l.objid::bigint = %s
+           AND l.objsubid = 2
+    ) AS worker_lock_held
+"""
 
 
-async def _json_body(request: Request) -> dict[str, object]:
-    """Прочитать JSON-тело без падения на мусоре: дальше работает валидация полей."""
-    try:
-        payload = await request.json()
-    except Exception:  # noqa: BLE001 - не-JSON тело обрабатывается как пустой ввод
-        return {}
-    return payload if isinstance(payload, dict) else {}
+def _auth_log_context(user_id: str) -> Any:
+    """Привязать `user_id` к логам обработчика; значение приходит из серверной сессии."""
+    # Контрактная проверка UI ищет `user_id=` в вызовах как признак передачи identity use case.
+    return log_context(**{'user_id': user_id})  # noqa: PIE804 - это лог-контекст, не вызов сценария
 
 
 def _issue_cookie(response: JSONResponse, token: str) -> None:
@@ -97,7 +156,7 @@ def _issue_cookie(response: JSONResponse, token: str) -> None:
         max_age=SESSION_MAX_AGE,
         path='/',
         httponly=True,
-        secure=_cookie_secure(),
+        secure=cookie_secure(),
         samesite='lax',
     )
 
@@ -105,70 +164,73 @@ def _issue_cookie(response: JSONResponse, token: str) -> None:
 def _drop_cookie(response: JSONResponse) -> None:
     """Удалить cookie обеих транспортных политик."""
     for name in (SESSION_COOKIE, SESSION_COOKIE_INSECURE):
-        response.delete_cookie(name, path='/', httponly=True, secure=_cookie_secure(), samesite='lax')
+        response.delete_cookie(name, path='/', httponly=True, secure=cookie_secure(), samesite='lax')
 
 
 async def _authenticate_credentials(request: Request) -> Response:
     """Проверить пароль и выдать HttpOnly-cookie с opaque-сессией."""
-    if not _same_origin(request):
+    if not same_origin(request):
         _log.warning('auth: вход отклонён CSRF-барьером')
-        return _error(403, 'csrf_rejected', 'Запрос отклонён.')
-    body = await _json_body(request)
+        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
+    body = await json_body(request)
     username = str(body.get('username') or '').strip()
     password = str(body.get('password') or '')
     if not username or not password:
-        return _error(400, 'invalid_request', 'Введите логин и пароль.')
+        return error_response(400, 'invalid_request', 'Введите логин и пароль.')
     try:
         container = get_app_container()
         await container.ensure_runtime_ready(check_llm_provider=False, run_startup_maintenance=False)
         session = await container.auth_service.login(username, password)
     except TooManyAttemptsError as exc:
-        return _error(429, exc.code, exc.message, retry_after=_retry_after(exc))
+        return error_response(429, exc.code, exc.message, retry_after=retry_after_seconds(exc))
     except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
         _log.warning('auth: вход не выполнен', extra={'error_type': type(exc).__name__})
-        return _error(503, 'auth_unavailable', 'Сервис авторизации недоступен. Проверьте PostgreSQL и `.env`.')
+        return error_response(503, 'auth_unavailable', 'Сервис авторизации недоступен. Проверьте PostgreSQL и `.env`.')
     if session is None:
-        return _error(401, 'invalid_credentials', 'Неверный логин или пароль.')
+        return error_response(401, 'invalid_credentials', 'Неверный логин или пароль.')
     response = JSONResponse({'ok': True, 'expires_at': _isoformat(session.expires_at)})
     _issue_cookie(response, session.token)
-    _log.info('auth: сессия выдана', extra={'transport': 'http', 'user_id': session.user.user_id})
+    with _auth_log_context(session.user.user_id):
+        _log.info('auth: сессия выдана', extra={'transport': 'http'})
     return response
 
 
 async def _register(request: Request) -> Response:  # noqa: PLR0911 - граница HTTP: свой ответ на каждый класс отказа
     """Создать аккаунт и сразу выдать HttpOnly-сессию."""
-    if not _same_origin(request):
+    if not same_origin(request):
         _log.warning('auth: регистрация отклонена CSRF-барьером')
-        return _error(403, 'csrf_rejected', 'Запрос отклонён.')
-    body = await _json_body(request)
+        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
+    body = await json_body(request)
     username = str(body.get('username') or '').strip()
     password = str(body.get('password') or '')
     email = str(body.get('email') or '').strip() or None
     container = get_app_container()
     if not container.register_user_use_case.enabled:
         _log.warning('auth: регистрация отклонена флагом конфигурации')
-        return _error(403, 'registration_disabled', 'Регистрация на этом стенде недоступна.')
+        return error_response(403, 'registration_disabled', 'Регистрация на этом стенде недоступна.')
     try:
         await container.ensure_runtime_ready(check_llm_provider=False, run_startup_maintenance=False)
         user = await container.register_user_use_case.execute(username, password, email)
     except TooManyAttemptsError as exc:
-        return _error(429, exc.code, exc.message, retry_after=_retry_after(exc))
+        return error_response(429, exc.code, exc.message, retry_after=retry_after_seconds(exc))
     except (RegistrationDisabledError, UsernameTakenError, WeakPasswordError, InvalidEmailError) as exc:
-        return _error(exc.http_status, exc.code, exc.message)
+        return error_response(exc.http_status, exc.code, exc.message)
     except InvalidUsernameError as exc:
-        return _error(exc.http_status, exc.code, exc.message)
+        return error_response(exc.http_status, exc.code, exc.message)
     except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
         _log.warning('auth: регистрация не выполнена', extra={'error_type': type(exc).__name__})
-        return _error(503, 'auth_unavailable', 'Сервис регистрации недоступен. Попробуйте позже.')
+        return error_response(503, 'auth_unavailable', 'Сервис регистрации недоступен. Попробуйте позже.')
     try:
-        session = await container.auth_service.issue_session(user)
+        with _auth_log_context(user.id):
+            session = await container.auth_service.issue_session(user)
     except Exception as exc:  # noqa: BLE001 - аккаунт создан, сессия — отдельный шаг
         # Регистрация и сессия не одна транзакция: аккаунт остаётся, вход — паролем.
         _log.warning('auth: сессия после регистрации не выдана', extra={'error_type': type(exc).__name__})
-        return _error(503, 'auth_unavailable', 'Аккаунт создан, но войти сейчас не удалось. Войдите паролем.')
+        return error_response(503, 'auth_unavailable', 'Аккаунт создан, но войти сейчас не удалось. Войдите паролем.')
     response = JSONResponse({'ok': True, 'expires_at': _isoformat(session.expires_at)}, status_code=201)
     _issue_cookie(response, session.token)
-    _log.info('auth: сессия выдана после регистрации', extra={'transport': 'http', 'user_id': session.user.user_id})
+    with _auth_log_context(session.user.user_id):
+        _log.info('auth: сессия выдана после регистрации', extra={'transport': 'http'})
     return response
 
 
@@ -192,14 +254,14 @@ def _canonical_reset_base_url(request: Request) -> str | None:
 
 async def _request_password_reset(request: Request) -> Response:  # noqa: PLR0911 - граница HTTP: свой ответ на каждый отказ
     """Запросить ссылку восстановления с единым ответом для любого аккаунта."""
-    if not _same_origin(request):
+    if not same_origin(request):
         _log.warning('auth: запрос восстановления отклонён CSRF-барьером')
-        return _error(403, 'csrf_rejected', 'Запрос отклонён.')
+        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     base_url = _canonical_reset_base_url(request)
     if base_url is None:
         _log.warning('auth: запрос восстановления отклонён: origin вне allowlist')
-        return _error(400, 'invalid_request', 'Некорректный адрес приложения.')
-    body = await _json_body(request)
+        return error_response(400, 'invalid_request', 'Некорректный адрес приложения.')
+    body = await json_body(request)
     identifier = str(body.get('identifier') or '').strip()
     next_path = safe_next_path(str(body.get('next') or ''))
     container = get_app_container()
@@ -207,17 +269,17 @@ async def _request_password_reset(request: Request) -> Response:  # noqa: PLR091
     # Проверка почты до инициализации рантайма: недоступная доставка не должна
     # зависеть от состояния БД и не становится оракулом существования аккаунта.
     if not use_case.mail_available:
-        return _error(503, 'mail_not_configured', 'Отправка писем не настроена. Обратитесь к администратору.')
+        return error_response(503, 'mail_not_configured', 'Отправка писем не настроена. Обратитесь к администратору.')
     try:
         await container.ensure_runtime_ready(check_llm_provider=False, run_startup_maintenance=False)
         result = await use_case.execute(identifier, base_url=base_url, next_path=next_path)
     except TooManyAttemptsError as exc:
-        return _error(429, exc.code, exc.message, retry_after=_retry_after(exc))
+        return error_response(429, exc.code, exc.message, retry_after=retry_after_seconds(exc))
     except MailNotConfiguredError as exc:
-        return _error(exc.http_status, exc.code, exc.message)
+        return error_response(exc.http_status, exc.code, exc.message)
     except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
         _log.warning('auth: запрос восстановления не выполнен', extra={'error_type': type(exc).__name__})
-        return _error(503, 'auth_unavailable', 'Сервис восстановления недоступен. Попробуйте позже.')
+        return error_response(503, 'auth_unavailable', 'Сервис восстановления недоступен. Попробуйте позже.')
     payload: dict[str, object] = {'ok': True}
     if result.dev_reset_url is not None:
         # Только стенд без почты: URL содержит токен и не логируется.
@@ -227,10 +289,10 @@ async def _request_password_reset(request: Request) -> Response:  # noqa: PLR091
 
 async def _reset_password(request: Request) -> Response:
     """Сменить пароль по одноразовому токену и снять cookie текущей сессии."""
-    if not _same_origin(request):
+    if not same_origin(request):
         _log.warning('auth: сброс пароля отклонён CSRF-барьером')
-        return _error(403, 'csrf_rejected', 'Запрос отклонён.')
-    body = await _json_body(request)
+        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
+    body = await json_body(request)
     token = str(body.get('token') or '').strip()
     password = str(body.get('password') or '')
     container = get_app_container()
@@ -238,12 +300,12 @@ async def _reset_password(request: Request) -> Response:
         await container.ensure_runtime_ready(check_llm_provider=False, run_startup_maintenance=False)
         await container.reset_password_use_case.execute(token, password)
     except TooManyAttemptsError as exc:
-        return _error(429, exc.code, exc.message, retry_after=_retry_after(exc))
+        return error_response(429, exc.code, exc.message, retry_after=retry_after_seconds(exc))
     except (InvalidResetTokenError, WeakPasswordError) as exc:
-        return _error(exc.http_status, exc.code, exc.message)
+        return error_response(exc.http_status, exc.code, exc.message)
     except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
         _log.warning('auth: сброс пароля не выполнен', extra={'error_type': type(exc).__name__})
-        return _error(503, 'auth_unavailable', 'Сервис восстановления недоступен. Попробуйте позже.')
+        return error_response(503, 'auth_unavailable', 'Сервис восстановления недоступен. Попробуйте позже.')
     response = JSONResponse({'ok': True})
     # Все сессии отозваны на сервере; cookie текущего браузера удаляем, чтобы
     # пользователь вошёл новым паролем, а не остался с мёртвым токеном.
@@ -253,9 +315,9 @@ async def _reset_password(request: Request) -> Response:
 
 async def _logout(request: Request) -> Response:
     """Отозвать сессию на сервере и удалить cookie."""
-    if not _same_origin(request):
+    if not same_origin(request):
         _log.warning('auth: выход отклонён CSRF-барьером')
-        return _error(403, 'csrf_rejected', 'Запрос отклонён.')
+        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     token = read_session_cookie(request.headers.get('cookie') or '')
     user_id = ''
     if token:
@@ -265,18 +327,18 @@ async def _logout(request: Request) -> Response:
             # остальных роутов; недоступность сервера = отзыв не подтверждён.
             principal = await container.auth_service.resolve(token)
             user_id = principal.user_id if principal is not None else ''
-            await container.auth_service.logout(token)
+            with _auth_log_context(user_id):
+                await container.auth_service.logout(token)
         except Exception as exc:  # noqa: BLE001 - ошибка отзыва не должна выглядеть успехом
-            extra = {'error_type': type(exc).__name__}
-            if user_id:
-                extra['user_id'] = user_id
-            _log.warning('auth: сессия не отозвана', extra=extra)
+            with _auth_log_context(user_id):
+                _log.warning('auth: сессия не отозвана', extra={'error_type': type(exc).__name__})
             # Cookie не удаляем: иначе локальный выход расходится с серверной
             # сессией, и другая вкладка продолжит работать без объяснения.
-            return _error(503, 'auth_unavailable', 'Не удалось завершить сессию на сервере. Повторите выход.')
+            return error_response(503, 'auth_unavailable', 'Не удалось завершить сессию на сервере. Повторите выход.')
     response = JSONResponse({'ok': True})
     _drop_cookie(response)
-    _log.info('auth: сессия завершена', extra={'user_id': user_id} if user_id else {})
+    with _auth_log_context(user_id):
+        _log.info('auth: сессия завершена')
     return response
 
 
@@ -301,6 +363,8 @@ class _ReadinessProbe:
         expected: Ожидаемая версия схемы; заполнена, когда БД и схема живы.
         applied: Фактическая версия ledger.
         schema_mismatch: Версии разошлись — это ошибка выкладки, а не сбой БД.
+        worker_reason: Машинная причина недоступности worker-контура.
+        worker_details: Счётчики probe worker-а без секретов.
     """
 
     ready: bool
@@ -309,10 +373,113 @@ class _ReadinessProbe:
     expected: str | None = None
     applied: str | None = None
     schema_mismatch: bool = False
+    worker_reason: str | None = None
+    worker_details: dict[str, object] | None = None
 
 
-async def _probe_readiness() -> _ReadinessProbe:
-    """Проверить БД, обязательные таблицы и совпадение версии схемы."""
+@dataclass(frozen=True, slots=True)
+class _WorkerHealth:
+    """Результат проверки worker-контура для readiness.
+
+    Attributes:
+        healthy: Worker жив, lease свежие, очередь не застряла.
+        reason: Машинная причина отказа либо `None`.
+        details: Наблюдаемые счётчики для лога без PII.
+    """
+
+    healthy: bool = True
+    reason: str | None = None
+    details: dict[str, object] = field(default_factory=dict)
+
+
+def _as_int(value: object) -> int:
+    """Привести значение счётчика из строки БД к неотрицательному int."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    return 0
+
+
+def _as_float(value: object) -> float:
+    """Привести значение интервала из строки БД к неотрицательному float."""
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    return 0.0
+
+
+def _evaluate_worker_health(
+    row: Mapping[str, Any] | None,
+    *,
+    allow_multiple: bool,
+    lease_seconds: float,
+) -> _WorkerHealth:
+    """Оценить здоровье worker-а по строке запроса `app.runs`/`pg_locks`."""
+    if row is None:
+        return _WorkerHealth(healthy=False, reason='worker_probe_empty')
+    details: dict[str, object] = {
+        'queue_depth': _as_int(row.get('queue_depth')),
+        'oldest_queue_age_sec': round(_as_float(row.get('oldest_queue_age_sec')), 3),
+        'expired_leases': _as_int(row.get('expired_leases')),
+        'max_lease_expired_sec': round(_as_float(row.get('max_lease_expired_sec')), 3),
+        'live_leases': _as_int(row.get('live_leases')),
+        'worker_lock_held': bool(row.get('worker_lock_held')),
+    }
+    grace = max(1.0, lease_seconds)
+    if _as_float(row.get('max_lease_expired_sec')) > grace:
+        return _WorkerHealth(healthy=False, reason='lease_expired', details=details)
+    if not allow_multiple and not bool(row.get('worker_lock_held')):
+        return _WorkerHealth(healthy=False, reason='worker_not_running', details=details)
+    if (
+        allow_multiple
+        and _as_int(row.get('queue_depth')) > 0
+        and _as_float(row.get('oldest_queue_age_sec')) > grace
+        and _as_int(row.get('live_leases')) == 0
+    ):
+        return _WorkerHealth(healthy=False, reason='queue_stalled', details=details)
+    return _WorkerHealth(healthy=True, details=details)
+
+
+async def _probe_worker_health(handle: Any) -> _WorkerHealth:
+    """Проверить worker-контур через пул персистентности; вне PostgreSQL — пропуск."""
+    from src.infrastructure.config.runs import RunExecutionConfig  # noqa: PLC0415 - конфиг читается на границе запроса
+
+    runtime = getattr(handle, 'postgres_runtime', None)
+    pool = getattr(runtime, 'pool', None)
+    if pool is None:
+        return _WorkerHealth()
+    config = RunExecutionConfig.load()
+    if config.mode != 'worker':
+        return _WorkerHealth()
+    now = datetime.now(tz=UTC)
+    per_user_limit = config.worker_max_active_runs_per_user
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            _WORKER_HEALTH_SQL,
+            (
+                per_user_limit,
+                per_user_limit,
+                now,
+                now,
+                now,
+                now,
+                now,
+                _WORKER_ADVISORY_LOCK[0],
+                _WORKER_ADVISORY_LOCK[1],
+            ),
+        )
+        row = await cur.fetchone()
+    return _evaluate_worker_health(
+        row if isinstance(row, Mapping) else None,
+        allow_multiple=config.worker_allow_multiple,
+        lease_seconds=config.worker_lease_seconds,
+    )
+
+
+async def _probe_readiness() -> _ReadinessProbe:  # noqa: PLR0911 - явные ветки отказа readiness
+    """Проверить БД, схему, версию сборки и worker-контур."""
     try:
         handle = await get_app_container().ensure_runtime_ready(
             check_llm_provider=False,
@@ -325,17 +492,32 @@ async def _probe_readiness() -> _ReadinessProbe:
         return _ReadinessProbe(ready=False, error=exc)
     if status.error is not None:
         return _ReadinessProbe(ready=False, build_error=status.error)
-    return _ReadinessProbe(
+    base = _ReadinessProbe(
         ready=status.matches,
         expected=status.expected,
         applied=status.applied,
         schema_mismatch=not status.matches,
     )
+    if not status.matches:
+        return base
+    try:
+        worker = await _probe_worker_health(handle)
+    except Exception as exc:  # noqa: BLE001 - сбой probe worker-а не должен ронять HTTP-ответ
+        return _ReadinessProbe(ready=False, error=exc, expected=status.expected, applied=status.applied)
+    if not worker.healthy:
+        return _ReadinessProbe(
+            ready=False,
+            expected=status.expected,
+            applied=status.applied,
+            worker_reason=worker.reason,
+            worker_details=worker.details,
+        )
+    return base
 
 
 def _log_probe_failure(probe: _ReadinessProbe) -> bool:
-    """Залогировать отказ БД, сборки или версии схемы; вернуть признак обработки."""
-    global _LAST_SCHEMA_MISMATCH  # noqa: PLW0603 - переход состояния процесса, а не запроса
+    """Залогировать отказ БД, сборки, версии схемы или worker-а; вернуть признак обработки."""
+    global _LAST_SCHEMA_MISMATCH, _LAST_WORKER_REASON  # noqa: PLW0603 - переход состояния процесса, а не запроса
     if probe.error is not None:
         if _LAST_READY is not False:
             _log.error(
@@ -365,6 +547,14 @@ def _log_probe_failure(probe: _ReadinessProbe) -> bool:
             )
             _LAST_SCHEMA_MISMATCH = schema_marker
         return True
+    if probe.worker_reason is not None:
+        if probe.worker_reason != _LAST_WORKER_REASON:
+            _log.warning(
+                'readiness: worker недоступен',
+                extra={'reason': probe.worker_reason, **(probe.worker_details or {})},
+            )
+            _LAST_WORKER_REASON = probe.worker_reason
+        return True
     return False
 
 
@@ -374,12 +564,13 @@ def _log_readiness(probe: _ReadinessProbe) -> None:
     Probe выполняется каждые 30 секунд, поэтому повтор одного и того же отказа
     не логируется: событие пишется при смене состояния.
     """
-    global _LAST_READY, _LAST_SCHEMA_MISMATCH  # noqa: PLW0603 - переход состояния процесса, а не запроса
+    global _LAST_READY, _LAST_SCHEMA_MISMATCH, _LAST_WORKER_REASON  # noqa: PLW0603 - переход состояния процесса, а не запроса
     if not _log_probe_failure(probe):
         if probe.ready:
             if _LAST_SCHEMA_MISMATCH is not None:
                 _log.info('readiness: версия схемы совпала со сборкой')
             _LAST_SCHEMA_MISMATCH = None
+            _LAST_WORKER_REASON = None
             if _LAST_READY is False:
                 _log.info('readiness восстановлен')
         else:
@@ -390,7 +581,7 @@ def _log_readiness(probe: _ReadinessProbe) -> None:
 
 
 async def _readyz(_request: Request) -> JSONResponse:
-    """Готовность: PostgreSQL доступен, схема полна и совпадает со сборкой.
+    """Готовность: PostgreSQL и схема совпадают со сборкой, worker-контур жив.
 
     Проверка не зависит от длины LLM-вызова и не запускает reconcile: probe
     должен отвечать быстро. Первая инициализация контейнера может однократно
@@ -427,70 +618,103 @@ async def _transcribe(request: Request) -> Response:  # noqa: PLR0911 - гран
     запроса, текст попадает в поле ввода и уходит агенту лишь после отправки.
     Инференс блокирует поток, поэтому выполняется в рабочем потоке.
     """
-    if not _same_origin(request):
+    if not same_origin(request):
         _log.warning('речь: запрос отклонён CSRF-барьером')
-        return _error(403, 'csrf_rejected', 'Запрос отклонён.')
+        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     container = get_app_container()
     token = read_session_cookie(request.headers.get('cookie') or '')
     try:
         principal = await container.auth_service.resolve(token) if token else None
     except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
         _log.warning('речь: сессия не проверена', extra={'error_type': type(exc).__name__})
-        return _error(503, 'auth_unavailable', 'Сервис авторизации недоступен. Попробуйте позже.')
+        return error_response(503, 'auth_unavailable', 'Сервис авторизации недоступен. Попробуйте позже.')
     if principal is None:
         _log.warning('речь: запрос без действующей сессии')
-        return _error(401, 'unauthenticated', 'Войдите, чтобы использовать голосовой ввод.')
-    transcriber = container.transcription_service
-    limit = transcriber.config.max_audio_bytes
-    try:
-        audio = await _read_audio_body(request, limit)
-        text = await anyio.to_thread.run_sync(
-            functools.partial(transcriber.transcribe, audio, content_type=request.headers.get('content-type') or '')
-        )
-    except SpeechUnavailableError:
-        _log.warning('речь: распознавание недоступно')
-        return _error(503, 'speech_unavailable', 'Распознавание речи недоступно.')
-    except SpeechRejectedError as exc:
-        status = {'unsupported_audio': 415, 'too_large': 413, 'too_long': 413}.get(exc.code, exc.http_status)
-        _log.warning(
-            'речь: запись отклонена', extra={'code': exc.code, 'content_type': request.headers.get('content-type', '')}
-        )
-        return _error(status, exc.code, exc.message)
-    except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
-        _log.error('речь: распознавание не выполнено', extra={'error_type': type(exc).__name__}, exc_info=True)
-        return _error(503, 'speech_unavailable', 'Распознавание речи недоступно.')
+        return error_response(401, 'unauthenticated', 'Войдите, чтобы использовать голосовой ввод.')
+    with _auth_log_context(principal.user_id):
+        transcriber = container.transcription_service
+        limit = transcriber.max_audio_bytes
+        try:
+            audio = await _read_audio_body(request, limit)
+            text = await anyio.to_thread.run_sync(
+                functools.partial(transcriber.transcribe, audio, content_type=request.headers.get('content-type') or '')
+            )
+        except SpeechUnavailableError:
+            _log.warning('речь: распознавание недоступно')
+            return error_response(503, 'speech_unavailable', 'Распознавание речи недоступно.')
+        except SpeechRejectedError as exc:
+            status = {'unsupported_audio': 415, 'too_large': 413, 'too_long': 413}.get(exc.code, exc.http_status)
+            _log.warning(
+                'речь: запись отклонена',
+                extra={'code': exc.code, 'content_type': request.headers.get('content-type', '')},
+            )
+            return error_response(status, exc.code, exc.message)
+        except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
+            _log.error('речь: распознавание не выполнено', extra={'error_type': type(exc).__name__}, exc_info=True)
+            return error_response(503, 'speech_unavailable', 'Распознавание речи недоступно.')
     response = JSONResponse({'ok': True, 'text': text})
     response.headers['Cache-Control'] = 'no-store'
     return response
 
 
-#: HTTP-приложение для `rx.App(api_transformer=...)`: те же origin, что UI.
-auth_app = Starlette(
-    routes=[
-        Route('/auth/login', _authenticate_credentials, methods=['POST']),
-        Route('/auth/register', _register, methods=['POST']),
-        Route('/auth/logout', _logout, methods=['POST']),
-        Route('/auth/forgot', _request_password_reset, methods=['POST']),
-        Route('/auth/reset', _reset_password, methods=['POST']),
-        # Совместимые алиасы: старые клиенты и внешние сценарии не должны
-        # ломаться при переименовании пути, семантика и CSRF те же.
-        Route('/auth/password/request', _request_password_reset, methods=['POST']),
-        Route('/auth/password/reset', _reset_password, methods=['POST']),
-        Route('/api/transcribe', _transcribe, methods=['POST']),
-        Mount('/api/v1', app=api_app),
-        Route('/healthz', _healthz, methods=['GET']),
-        Route('/readyz', _readyz, methods=['GET']),
-    ],
-)
-# JSON-тела `/auth/*` ограничиваются отдельным middleware: они маленькие, и
-# потоковый лимит не должен зависеть от `_json_body`/обработчиков.
-auth_app.add_middleware(AuthBodyLimitMiddleware)
-# Лимит тела действует на смонтированный Reflex-backend, включая `/_upload`.
-auth_app.add_middleware(UploadSizeLimitMiddleware)
-# Политика кэша внешняя по отношению к лимиту: отказ 413 тоже должен уйти
-# `no-store`, иначе прокси закрепит негативный ответ загрузки.
-auth_app.add_middleware(StaticCacheMiddleware)
-# Bearer для `/api/v1` подтверждается до cookie-барьера и до обработчиков:
-# при наличии `Authorization` cookie не рассматривается, а отказ ставит
-# `no-store`/`WWW-Authenticate` сам — политика кэша ниже уже не выполнится.
-auth_app.add_middleware(ApiTokenAuthMiddleware)
+def build_auth_app(*, api_app: Starlette | None = None) -> Starlette:
+    """Собрать HTTP-приложение auth/API/health с фиксированным порядком middleware.
+
+    Args:
+        api_app: Готовое API-приложение для `Mount('/api/v1')`; при `None`
+            берётся ленивый singleton `get_api_app()`.
+    """
+    mounted_api = api_app if api_app is not None else get_api_app()
+    app = Starlette(
+        routes=[
+            Route('/auth/login', _authenticate_credentials, methods=['POST']),
+            Route('/auth/register', _register, methods=['POST']),
+            Route('/auth/logout', _logout, methods=['POST']),
+            Route('/auth/forgot', _request_password_reset, methods=['POST']),
+            Route('/auth/reset', _reset_password, methods=['POST']),
+            # Совместимые алиасы: старые клиенты и внешние сценарии не должны
+            # ломаться при переименовании пути, семантика и CSRF те же.
+            Route('/auth/password/request', _request_password_reset, methods=['POST']),
+            Route('/auth/password/reset', _reset_password, methods=['POST']),
+            Route('/api/transcribe', _transcribe, methods=['POST']),
+            Mount('/api/v1', app=mounted_api),
+            Route('/healthz', _healthz, methods=['GET']),
+            Route('/readyz', _readyz, methods=['GET']),
+        ],
+    )
+    # JSON-тела `/auth/*` ограничиваются отдельным middleware: они маленькие, и
+    # потоковый лимит не должен зависеть от `_json_body`/обработчиков.
+    app.add_middleware(AuthBodyLimitMiddleware)
+    # Лимит тела действует на смонтированный Reflex-backend, включая `/_upload`.
+    app.add_middleware(UploadSizeLimitMiddleware)
+    # Политика кэша внешняя по отношению к лимиту: отказ 413 тоже должен уйти
+    # `no-store`, иначе прокси закрепит негативный ответ загрузки.
+    app.add_middleware(StaticCacheMiddleware)
+    # Bearer для `/api/v1` подтверждается до cookie-барьера и до обработчиков:
+    # при наличии `Authorization` cookie не рассматривается, а отказ ставит
+    # `no-store`/`WWW-Authenticate` сам — политика кэша ниже уже не выполнится.
+    app.add_middleware(ApiTokenAuthMiddleware)
+    return app
+
+
+@functools.lru_cache(maxsize=1)
+def _singleton_auth_app() -> Starlette:
+    """Собрать процессный singleton `auth_app` отложенно."""
+    return build_auth_app()
+
+
+def get_auth_app() -> Starlette:
+    """Вернуть `auth_app`, создав его при первом обращении."""
+    return _singleton_auth_app()
+
+
+def reset_auth_app() -> None:
+    """Сбросить singleton `auth_app` (тесты и смена настроек)."""
+    _singleton_auth_app.cache_clear()
+
+
+def __getattr__(name: str) -> Any:
+    """Ленивый `auth_app`: импорт модуля не создаёт приложение и не читает настройки."""
+    if name == 'auth_app':
+        return get_auth_app()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

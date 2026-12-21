@@ -67,7 +67,11 @@ def test_defaults_are_brand_palette() -> None:
     assert ui.typography.display == '2.25rem'
     assert ui.typography.hero == '2.75rem'
     assert ui.typography.meta == '0.75rem'
+    assert ui.typography.eyebrow_tracking == '0.1em'
+    assert ui.typography.title_tracking == '-0.02em'
     assert ui.typography.line_height == 1.6
+    assert ui.typography.title_line_height == 1.2
+    assert ui.typography.heading_line_height == 1.3
     assert ui.typography.markdown_font_size == '0.9375rem'
     assert ui.typography.markdown_line_height == 1.75
     assert ui.spacing.gap_xs == '4px'
@@ -128,6 +132,7 @@ def test_defaults_hold_one_content_axis() -> None:
     assert ui.layout.page_padding == '24px'
     assert ui.layout.inspector_width == '320px'
     assert ui.layout.drawer_width == '18rem'
+    assert ui.layout.drawer_padding == '0.75rem'
 
 
 def test_shipped_toml_matches_code_defaults() -> None:
@@ -185,6 +190,11 @@ def test_component_defaults_hold_shared_block_geometry() -> None:
     assert ui.components.approvals_max_height == '40vh'
     assert ui.components.bubble_max_width == '90%'
     assert ui.components.composer_field_max_rows == 5
+    assert ui.components.popover_width == '22rem'
+    assert ui.components.inline_field_width == '150px'
+    assert ui.components.template_field_width == '200px'
+    assert ui.components.support_widget_width == '420px'
+    assert ui.components.support_widget_height == '640px'
 
 
 def test_datetime_defaults_match_server_short_style() -> None:
@@ -420,6 +430,31 @@ def test_invalid_scale_values_rejected(monkeypatch: pytest.MonkeyPatch, key: str
 def test_invalid_line_height_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     """Интерлиньяж остаётся в разумных пределах и обязан быть числом."""
     monkeypatch.setenv('SISYPHUS_UI_TYPOGRAPHY__LINE_HEIGHT', value)
+
+    with pytest.raises(ValidationError):
+        UiConfig()
+
+
+@pytest.mark.parametrize(
+    ('key', 'value'),
+    [
+        ('TYPOGRAPHY__EYEBROW_TRACKING', '0.1px'),
+        ('TYPOGRAPHY__TITLE_TRACKING', '0.02'),
+        ('TYPOGRAPHY__TITLE_LINE_HEIGHT', '0.5'),
+        ('TYPOGRAPHY__HEADING_LINE_HEIGHT', 'too-much'),
+        ('COMPONENTS__INLINE_FIELD_WIDTH', '150'),
+        ('COMPONENTS__TEMPLATE_FIELD_WIDTH', '200em'),
+        ('COMPONENTS__POPOVER_WIDTH', 'wide'),
+        ('COMPONENTS__SUPPORT_WIDGET_HEIGHT', '640'),
+    ],
+)
+def test_invalid_tracking_and_component_values_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    value: str,
+) -> None:
+    """Трекинг — em-число, компактные поля — px, окно поддержки — CSS-длина."""
+    monkeypatch.setenv(f'SISYPHUS_UI_{key}', value)
 
     with pytest.raises(ValidationError):
         UiConfig()

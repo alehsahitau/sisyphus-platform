@@ -7,16 +7,14 @@ unexpected-сбой логируется ERROR и не раскрывает де
 
 from __future__ import annotations
 
-import functools
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 from starlette.responses import JSONResponse, Response
 
-from src.application.errors import ApplicationError, InvalidCommandError
+from src.application.errors import InvalidCommandError
 from src.bootstrap import get_app_container
-from src.infrastructure.logging import get_logger
-from src.ui_reflex.api.auth import PRINCIPAL_SCOPE_KEY, principal
+from src.ui_reflex.api.auth import principal
 from src.ui_reflex.api.dto import (
     serialize_conversation,
     serialize_conversation_summary,
@@ -27,7 +25,7 @@ from src.ui_reflex.api.dto import (
     serialize_run,
     serialize_state,
 )
-from src.ui_reflex.api.errors import application_error_response, request_locale
+from src.ui_reflex.api.errors import api_error_guard, application_error_response
 from src.ui_reflex.api.limits import DEFAULT_CONVERSATION_PAGE, DEFAULT_EVENT_PAGE, DEFAULT_RUN_PAGE
 from src.ui_reflex.api.view import build_view, capabilities_payload, etag_value, view_locale
 from src.ui_reflex.auth.http import error_response
@@ -50,61 +48,18 @@ __all__ = [
     'list_runs',
 ]
 
-_log = get_logger(__name__)
-
-#: Порог серверной ошибки: 5xx логируется ERROR, 4xx — WARNING.
-_SERVER_ERROR_STATUS = 500
-
-#: Идентификаторы отказа, которые не являются PII и помогают корреляции.
-_LOG_IDENTIFIERS = ('conversation_id', 'run_id')
-
-
-def _log_context(request: Request) -> dict[str, object]:
-    """Собрать несекретные идентификаторы для лога отказа.
-
-    `user_id` берётся из проверенного principal в scope, путь — только из
-    известных path-параметров; тело, query-string и тексты не логируются.
-    """
-    context: dict[str, object] = {}
-    session = request.scope.get('state', {}).get(PRINCIPAL_SCOPE_KEY)
-    if session is not None:
-        context['user_id'] = str(getattr(session, 'user_id', ''))
-    for name in _LOG_IDENTIFIERS:
-        value = request.path_params.get(name)
-        if value:
-            context[name] = str(value)
-    return context
-
 
 def _read(handler: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:
     """Перевести `ApplicationError` в единый JSON-ответ и залогировать отказ."""
-
-    @functools.wraps(handler)
-    async def wrapper(request: Request) -> Response:
-        try:
-            return await handler(request)
-        except ApplicationError as exc:
-            if exc.http_status >= _SERVER_ERROR_STATUS:
-                _log.error(
-                    'api: сбой обработчика',
-                    extra={'code': exc.code, 'error_type': type(exc).__name__, **_log_context(request)},
-                    exc_info=True,
-                )
-            else:
-                _log.warning(
-                    'api: запрос отклонён',
-                    extra={'code': exc.code, 'http_status': exc.http_status, **_log_context(request)},
-                )
-            return application_error_response(exc, locale=request_locale(request))
-        except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
-            _log.error(
-                'api: непредвиденный сбой',
-                extra={'error_type': type(exc).__name__, **_log_context(request)},
-                exc_info=True,
-            )
-            return error_response(500, 'internal', 'Внутренняя ошибка. Попробуйте ещё раз.')
-
-    return wrapper
+    return api_error_guard(
+        handler,
+        serialize_application_error=lambda exc, locale: application_error_response(exc, locale=locale),
+        serialize_internal_error=lambda _locale: error_response(
+            500,
+            'internal',
+            'Внутренняя ошибка. Попробуйте ещё раз.',
+        ),
+    )
 
 
 def _int_param(request: Request, name: str, default: int) -> int:

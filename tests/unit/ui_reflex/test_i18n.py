@@ -42,15 +42,15 @@ _MOMENT = datetime(2026, 11, 14, 13, 30, tzinfo=UTC)
 #: канонический JSON (`sort_keys`, компактные разделители). Меняется только
 #: вместе с осознанной правкой текстов и новыми ключами раздела.
 _SNAPSHOT: dict[str, tuple[int, int, str]] = {
-    'ru': (990, 82_738, '0b39bf14fee278b3a3198c22d16a12125d9bbdbf52e6fcac1e84370835e3b203'),
-    'en': (990, 58_843, '2a5e0c71c139085ada5f1cad19b087059495e989be7623e579e55bd98d7d34e4'),
+    'ru': (1014, 84_717, '79f2d4ef37f9cb180e0ce0c3bfe99f76feaf64931d9b3368a99df6193a9ea5fb'),
+    'en': (1014, 60_207, 'd8f1300af846e072d995484efff4013ca65a77e5df26e3fb3dff0ca9ff079c46'),
 }
 
 
 def _error_codes() -> set[str]:
     """Все машинные коды иерархии `ApplicationError` (включая вложенные классы)."""
     codes: set[str] = set()
-    pending = [ApplicationError]
+    pending: list[type[ApplicationError]] = [ApplicationError]
     while pending:
         current = pending.pop()
         codes.add(current.code)
@@ -205,7 +205,7 @@ def test_format_short_datetime_replaces_strftime_drop_in() -> None:
 
 def test_state_switches_locale_and_messages() -> None:
     """Зеркало стартует с RU, переключается на EN и игнорирует неизвестную локаль."""
-    state = I18nState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    state = I18nState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
     assert state.locale == DEFAULT_LOCALE
     assert state.messages == CATALOGS['ru']
 

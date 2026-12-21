@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator"
+# ty: ignore[unknown-argument]
 """Первый кадр UI: сессия проверена до показа оболочки или карточки входа.
 
 Пререндер HTML не знает cookie-сессию, поэтому `authenticated=False` в нём

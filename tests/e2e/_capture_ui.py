@@ -23,7 +23,7 @@ from playwright.sync_api import Page, expect, sync_playwright
 
 from tests.e2e import test_reflex_worker_acceptance as e2e
 
-OUT = Path('.project_docs/ui_audit')
+OUT = Path(os.environ.get('SISYPHUS_UI_AUDIT_OUT', '.project_docs/ui_audit'))
 
 #: Маршрут и имя файла для каждого раздела.
 SECTIONS: tuple[tuple[str, str], ...] = (
@@ -111,12 +111,13 @@ def _capture_chat_states(page: Page) -> str:
     expect(page.locator('[data-activity="true"]')).to_have_count(1)
     expect(page.get_by_text(f'e2e-ответ: {tool_prompt}', exact=False)).to_be_visible(timeout=30_000)
     _shot(page, 'chat_tool_call')
-    bar = page.locator('[data-transcript] [data-activity="true"]')
+    bar = page.locator('[data-transcript] [data-activity="true"]').first
+    group = bar.locator('xpath=ancestor::details[1]')
     bar.click()
-    expect(bar).to_have_attribute('aria-expanded', 'true')
+    expect(group).to_have_js_property('open', True)
     _shot(page, 'chat_tool_expanded')
     bar.click()
-    expect(bar).to_have_attribute('aria-expanded', 'false')
+    expect(group).to_have_js_property('open', False)
 
     e2e._send_message(page, f'hitl: снимок подтверждения {int(time.time() * 1000)}')
     expect(page.get_by_text('Требуется подтверждение', exact=True)).to_be_visible(timeout=60_000)
@@ -141,14 +142,14 @@ def _capture_chat_states(page: Page) -> str:
     expect(
         page.get_by_text(
             'Провайдер модели недоступен. Проверьте ключ и модель в настройках или выберите другую модель.', exact=True
-        )
+        ).first
     ).to_be_visible(timeout=30_000)
     expect(page.locator('[data-status-badge]')).to_contain_text('ошибка')
     _shot(page, 'chat_error')
 
     match = _CHAT_URL.search(page.url)
     assert match is not None, page.url
-    return match.group(1)
+    return str(match.group(1))
 
 
 def _capture_chat_dark_portals(page: Page) -> None:
@@ -179,7 +180,7 @@ def _capture_history_states(page: Page) -> None:
     expect(page.locator('[data-status-badge]')).to_contain_text('выполняется')
     match = _CHAT_URL.search(page.url)
     assert match is not None, page.url
-    conversation_id = match.group(1)
+    conversation_id = str(match.group(1))
 
     e2e._nav(page, 'history').click()
     expect(page.get_by_role('heading', name='История', exact=True)).to_be_visible()

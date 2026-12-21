@@ -26,7 +26,7 @@ _NOW = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
 
 def _workspace() -> GoalsState:
     """Свежее состояние целей."""
-    return GoalsState(_reflex_internal_init=True, init_substates=False)  # type: ignore[call-arg]
+    return GoalsState(_reflex_internal_init=True, init_substates=False)  # ty: ignore[unknown-argument]  # внутренние флаги Reflex State в тестах
 
 
 def test_goals_state_reset_content_clears_identity_fields() -> None:
@@ -167,7 +167,7 @@ async def test_load_goals_error_keeps_screen_alive() -> None:
         async def execute(self, **_: Any) -> Any:
             raise RuntimeError('db down')
 
-    await load_goals(state, SimpleNamespace(list_goals_query=_Failing()), user_id='user-a')  # type: ignore[arg-type]
+    await load_goals(state, SimpleNamespace(list_goals_query=_Failing()), user_id='user-a')  # ty: ignore[invalid-argument-type]  # тестовый двойник SimpleNamespace
 
     assert state.goals == []
     assert state.goal_notice_kind == 'error'
@@ -190,6 +190,7 @@ async def test_create_goal_requires_fields_and_clears_form() -> None:
     # Assert
     assert created is True
     assert service.created[0].title == 'Подготовить документ'
+    assert service.created[0].agent_id == 'assistant'
     assert state.goal_title == ''
     assert state.goal_contract == ''
     assert state.goal_notice == 'Цель создана.'

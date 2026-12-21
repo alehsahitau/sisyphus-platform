@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
@@ -55,10 +56,23 @@ _ROOT = Path(__file__).resolve().parents[3]
 
 _WORKSPACE_COMPONENTS = sorted((_ROOT / 'src' / 'ui_reflex' / 'workspace' / 'components').glob('*.py'))
 
+_CHAT_COMPONENTS = sorted((_ROOT / 'src' / 'ui_reflex' / 'chat').glob('components*.py'))
+_SHELL_COMPONENTS = sorted((_ROOT / 'src' / 'ui_reflex' / 'workspace' / 'components').glob('shell*.py'))
+
 
 def _workspace_component_source() -> str:
     """Исходники компонентов workspace одним текстом для проверок контракта разметки."""
     return '\n'.join(path.read_text(encoding='utf-8') for path in _WORKSPACE_COMPONENTS)
+
+
+def _chat_component_source() -> str:
+    """Исходники секций чата одним текстом для проверок контракта разметки."""
+    return '\n'.join(path.read_text(encoding='utf-8') for path in _CHAT_COMPONENTS)
+
+
+def _shell_component_source() -> str:
+    """Исходники секций оболочки одним текстом для проверок контракта разметки."""
+    return '\n'.join(path.read_text(encoding='utf-8') for path in _SHELL_COMPONENTS)
 
 
 def _literal(value: Any) -> Any:
@@ -267,7 +281,7 @@ def _rendered_nodes(node: Any) -> list[dict[str, Any]]:
 
 def _rendered_css(node: dict[str, Any]) -> str:
     """Inline-стили узла: Reflex складывает их в единственный `css:`-prop."""
-    return ' '.join(prop for prop in node['props'] if isinstance(prop, str) and prop.startswith('css:'))
+    return ' '.join(str(prop) for prop in node['props'] if isinstance(prop, str) and prop.startswith('css:'))
 
 
 def test_welcome_starter_cards_share_row_height() -> None:
@@ -348,7 +362,7 @@ def test_starter_tile_is_one_look_for_two_actions() -> None:
 
 def test_nav_item_uses_menu_scale() -> None:
     """Пункт меню — 14 px/500 при строке из `SIZES.row`."""
-    source = (_ROOT / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'shell.py').read_text(encoding='utf-8')
+    source = _shell_component_source()
 
     assert 'TYPE.body_sm' in source
     # Radix-вес `medium` = 500; литерал '500' отклоняется валидацией props.
@@ -358,7 +372,7 @@ def test_nav_item_uses_menu_scale() -> None:
 
 def test_nav_active_uses_dedicated_tokens_weight_and_bar() -> None:
     """Активный пункт: своя заливка, вес 600 и полоса левого края."""
-    source = (_ROOT / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'shell.py').read_text(encoding='utf-8')
+    source = _shell_component_source()
 
     assert 'TOKENS.nav_active_bg' in source
     assert 'TOKENS.nav_active_text' in source
@@ -447,7 +461,7 @@ def test_token_vars_match_registry() -> None:
 @pytest.mark.parametrize(
     'filename',
     [
-        'chat/components.py',
+        *[f'chat/{path.name}' for path in _CHAT_COMPONENTS],
         'chat/composer.py',
         'chat/welcome.py',
         *[f'workspace/components/{path.name}' for path in _WORKSPACE_COMPONENTS],
@@ -474,7 +488,7 @@ def test_scale_aliases_match_config() -> None:
     assert (UI.layout, UI.radii, UI.typography, UI.spacing, UI.brand) == (LAYOUT, RADII, TYPE, SPACE, BRAND)
 
 
-#: Литералы, перенесённые в размерные секции: значение обязано читаться из токена,
+#: Литералы, перенесённые в секции конфига: значение обязано читаться из токена,
 #: а строка с маркером `# token-exempt: <причина>` — осознанное исключение.
 _TOKENISED_LITERALS: tuple[tuple[str, str], ...] = (
     (r"min_width='44px'", 'SIZES.touch_min'),
@@ -493,6 +507,11 @@ _TOKENISED_LITERALS: tuple[tuple[str, str], ...] = (
     (r"height='36px'", 'COMPONENTS.icon_tile'),
     (r"max_height='40vh'", 'COMPONENTS.approvals_max_height'),
     (r"'90%'", 'COMPONENTS.bubble_max_width'),
+    (r"padding='0\.75rem'", 'LAYOUT.drawer_padding'),
+    (r"width='22rem'", 'COMPONENTS.popover_width'),
+    (r"width='150px'", 'COMPONENTS.inline_field_width'),
+    (r"width='200px'", 'COMPONENTS.template_field_width'),
+    (r"width='3px'", 'BORDERS.accent'),
 )
 
 #: Маркер осознанного исключения: строка пропускается и попадает в вывод.
@@ -514,6 +533,31 @@ def test_no_tokenised_literals_left_in_components() -> None:
             else:
                 offenders.append(f'{location}: {", ".join(hits)}')
     assert offenders == [], f'{offenders}; помечены маркером: {exempt}'
+
+
+def _dotted_name(node: ast.AST) -> str:
+    """Полное имя вызова вида `rx.alert_dialog.description`."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _dotted_name(node.value)
+        return f'{prefix}.{node.attr}' if prefix else node.attr
+    return ''
+
+
+def test_text_components_receive_size_only_from_type_scale() -> None:
+    """Текстовые узлы не задают кегль Radix-шкалой `size='1…9'`: только `TYPE.*`."""
+    text_components = frozenset({'rx.text', 'rx.heading', 'rx.link', 'rx.alert_dialog.description'})
+    offenders: list[str] = []
+    for path in sorted((_ROOT / 'src' / 'ui_reflex').rglob('*.py')):
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or _dotted_name(node.func) not in text_components:
+                continue
+            if any(keyword.arg == 'size' for keyword in node.keywords):
+                offenders.append(f'{path.relative_to(_ROOT)}:{node.lineno}')
+
+    assert offenders == [], offenders
 
 
 def test_focus_ring_has_single_source() -> None:
@@ -595,7 +639,7 @@ def test_markdown_component_map_keeps_code_block() -> None:
 def test_shortcuts_asset_declares_dom_contract() -> None:
     """JS-обработчик опирается на те же атрибуты, что и компоненты."""
     source = (_ROOT / 'assets' / 'shortcuts.js').read_text(encoding='utf-8')
-    components = (_ROOT / 'src' / 'ui_reflex' / 'chat' / 'components.py').read_text(encoding='utf-8')
+    components = _chat_component_source()
     composer = (_ROOT / 'src' / 'ui_reflex' / 'chat' / 'composer.py').read_text(encoding='utf-8')
     workspace = _workspace_component_source()
     markup = components + composer + workspace

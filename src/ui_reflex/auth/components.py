@@ -17,6 +17,7 @@ from typing import Any, Literal
 import reflex as rx
 
 from src.ui_reflex.auth.state import PrincipalState
+from src.ui_reflex.design.headings import page_title
 from src.ui_reflex.design.layout import BORDERS, BRAND, LAYOUT, RADII, SPACE, TYPE
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
@@ -26,14 +27,14 @@ __all__ = ['auth_page']
 _ERROR_STYLE: dict[str, str] = {
     'display': 'none',
     'color': TOKENS.danger_text,
-    'font_size': '0.875rem',
+    'font_size': TYPE.body,
     'text_align': 'center',
 }
 
 _NOTICE_STYLE: dict[str, str] = {
     'display': 'none',
     'color': TOKENS.text_muted,
-    'font_size': '0.875rem',
+    'font_size': TYPE.body,
     'text_align': 'center',
 }
 
@@ -58,7 +59,7 @@ def _state_error() -> rx.Component:
     """
     component: rx.Component = rx.cond(
         PrincipalState.login_error != '',
-        rx.text(PrincipalState.login_error, size='2', color=TOKENS.danger_text, role='alert'),
+        rx.text(PrincipalState.login_error, font_size=TYPE.body, color=TOKENS.danger_text, role='alert'),
         rx.fragment(),
     )
     return component
@@ -112,7 +113,7 @@ def _mode_link(label: Any, mode: str) -> rx.Component:
     component: rx.Component = rx.link(
         label,
         on_click=PrincipalState.open_auth_mode(mode),
-        size='2',
+        font_size=TYPE.body,
         color=TOKENS.text_muted,
         cursor='pointer',
     )
@@ -130,7 +131,7 @@ def _login_form() -> rx.Component:
                 spacing='3',
                 width='100%',
             ),
-            on_submit=PrincipalState.login,
+            on_submit=PrincipalState.login,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
             reset_on_submit=False,
             width='100%',
         ),
@@ -168,11 +169,11 @@ def _register_form() -> rx.Component:
                 spacing='3',
                 width='100%',
             ),
-            on_submit=PrincipalState.register,
+            on_submit=PrincipalState.register,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
             reset_on_submit=False,
             width='100%',
         ),
-        rx.text(t('auth.password_rule'), size='1', color=TOKENS.text_muted),
+        rx.text(t('auth.password_rule'), font_size=TYPE.meta, color=TOKENS.text_muted),
         _error_slot('login-error'),
         _state_error(),
         rx.hstack(_mode_link(t('auth.have_account'), 'login'), spacing='3', justify='center', width='100%'),
@@ -193,13 +194,13 @@ def _forgot_form() -> rx.Component:
                 spacing='3',
                 width='100%',
             ),
-            on_submit=PrincipalState.request_reset,
+            on_submit=PrincipalState.request_reset,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
             reset_on_submit=False,
             width='100%',
         ),
         rx.text(
             t('auth.forgot_hint'),
-            size='1',
+            font_size=TYPE.meta,
             color=TOKENS.text_muted,
         ),
         _error_slot('login-error'),
@@ -228,13 +229,13 @@ def _reset_form() -> rx.Component:
                     spacing='3',
                     width='100%',
                 ),
-                on_submit=PrincipalState.submit_reset,
+                on_submit=PrincipalState.submit_reset,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
                 reset_on_submit=False,
                 width='100%',
             ),
             rx.text(
                 t('auth.reset_hint'),
-                size='1',
+                font_size=TYPE.meta,
                 color=TOKENS.text_muted,
             ),
             _error_slot('login-error'),
@@ -246,7 +247,7 @@ def _reset_form() -> rx.Component:
         rx.vstack(
             rx.text(
                 t('auth.reset_link_invalid'),
-                size='2',
+                font_size=TYPE.body,
                 color=TOKENS.danger_text,
                 role='alert',
             ),
@@ -263,10 +264,10 @@ def _subtitle() -> rx.Component:
     """Подзаголовок зависит от режима, но остаётся одной строкой."""
     component: rx.Component = rx.match(
         PrincipalState.auth_mode,
-        ('register', rx.text(t('auth.subtitle_register'), size='2', color=TOKENS.text_muted)),
-        ('forgot', rx.text(t('auth.subtitle_forgot'), size='2', color=TOKENS.text_muted)),
-        ('reset', rx.text(t('auth.subtitle_reset'), size='2', color=TOKENS.text_muted)),
-        rx.text(t('auth.title'), size='2', color=TOKENS.text_muted),
+        ('register', rx.text(t('auth.subtitle_register'), font_size=TYPE.body, color=TOKENS.text_muted)),
+        ('forgot', rx.text(t('auth.subtitle_forgot'), font_size=TYPE.body, color=TOKENS.text_muted)),
+        ('reset', rx.text(t('auth.subtitle_reset'), font_size=TYPE.body, color=TOKENS.text_muted)),
+        rx.text(t('auth.title'), font_size=TYPE.body, color=TOKENS.text_muted),
     )
     return component
 
@@ -277,7 +278,7 @@ def auth_page() -> rx.Component:
         rx.center(
             rx.card(
                 rx.vstack(
-                    rx.heading(BRAND.name, as_='h1', size='7'),
+                    page_title(BRAND.name),
                     _subtitle(),
                     rx.match(
                         PrincipalState.auth_mode,

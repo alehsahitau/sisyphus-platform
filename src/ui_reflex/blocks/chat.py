@@ -94,13 +94,17 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
     Args:
         item: Строка сообщения (`role`, `text`, `caveat`).
         **options: `feedback` — ряд оценок под ответом (`None` — страница только
-            для чтения); `attrs` — дополнительные `data-*` пузыря.
+            для чтения); `attrs` — дополнительные `data-*` пузыря; `text` —
+            переопределение текста, когда потоковый ответ живёт отдельной
+            переменной состояния.
 
     Returns:
         Разметка реплики с копией ответа и переданными действиями.
     """
     feedback = options.get('feedback')
     attrs = options.get('attrs')
+    text_override = options.get('text')
+    text = item['text'] if text_override is None else text_override
     is_user = item['role'] == 'user'
     actions: list[Any] = [copy_button()]
     if feedback is not None:
@@ -125,7 +129,7 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
                 item.get('caveat', '') != '',
                 rx.text(
                     item.get('caveat', ''),
-                    size='1',
+                    font_size=TYPE.meta,
                     color=TOKENS.text_muted,
                     role='note',
                     padding='0.4em 0.6em',
@@ -135,7 +139,7 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
                 ),
             ),
             rx.markdown(
-                item['text'],
+                text,
                 width='100%',
                 # Ответ модели — недоверенный контент: сырой HTML не рендерим.
                 use_raw=False,

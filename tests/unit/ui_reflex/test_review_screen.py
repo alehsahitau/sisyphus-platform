@@ -1,4 +1,4 @@
-# mypy: disable-error-code="call-arg,operator,unused-ignore"
+# ty: ignore[unknown-argument]
 """Экран проверки изменений: адресуемость, отбор предложения и состав карточки.
 
 Проверки не поднимают Reflex-рантайм: состояние создаётся внутренним флагом,
@@ -311,7 +311,7 @@ async def test_version_conflict_blocks_actions_on_review(monkeypatch: pytest.Mon
 
     assert events == []
     assert runs.review_conflict == 'p1'
-    assert state.notice
+    assert state.notice != ''
 
 
 async def test_version_conflict_in_chat_does_not_mark_review(monkeypatch: pytest.MonkeyPatch) -> None:

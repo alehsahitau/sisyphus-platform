@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Protocol
 
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.catalog import resolve
+from src.ui_reflex.workspace.sections._common import locale_of, set_section_notice
 
 if TYPE_CHECKING:
     from src.application.support.docs import UserDocsService
@@ -30,21 +31,10 @@ class DocsView(Protocol):
     locale: str
 
 
-def _locale(view: DocsView) -> str:
-    """Язык представления; фейк без поля получает RU-фолбэк."""
-    return str(getattr(view, 'locale', DEFAULT_LOCALE))
-
-
-def _notify(view: DocsView, text: str, kind: str = 'info') -> None:
-    """Записать сообщение справки и его тон одной операцией."""
-    view.docs_notice = text
-    view.docs_notice_kind = kind
-
-
 async def refresh_documents(view: DocsView, service: UserDocsService) -> None:
     """Перечитать навигацию по справке без блокировки event loop."""
     view.docs = await asyncio.to_thread(service.load_documents)
-    _notify(view, '' if view.docs else resolve('workspace.docs.notice_unavailable', _locale(view)))
+    set_section_notice(view, 'docs', '' if view.docs else resolve('workspace.docs.notice_unavailable', locale_of(view)))
 
 
 async def open_document(view: DocsView, service: UserDocsService, path: str) -> None:
@@ -58,13 +48,13 @@ async def open_document(view: DocsView, service: UserDocsService, path: str) -> 
         view.docs_selected = ''
         view.docs_title = ''
         view.docs_body = ''
-        _notify(view, resolve('workspace.docs.notice_not_found', _locale(view)), 'error')
+        set_section_notice(view, 'docs', resolve('workspace.docs.notice_not_found', locale_of(view)), 'error')
         return
     title, body = document
     view.docs_selected = path
     view.docs_title = title
     view.docs_body = body
-    _notify(view, '')
+    set_section_notice(view, 'docs', '')
 
 
 def close_document(view: DocsView) -> None:
@@ -72,4 +62,4 @@ def close_document(view: DocsView) -> None:
     view.docs_selected = ''
     view.docs_title = ''
     view.docs_body = ''
-    _notify(view, '')
+    set_section_notice(view, 'docs', '')

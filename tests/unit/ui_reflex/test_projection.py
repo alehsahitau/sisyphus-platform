@@ -519,6 +519,8 @@ def test_run_view_marks_active_and_terminal_runs() -> None:
 
     assert active['is_active'] == '1'
     assert active['needs_resume'] == '0'
+    assert active['agent_id'] == 'assistant'
+    assert active['agent_label'] == CATALOGS['ru']['agent_labels.assistant']
     assert active['status_label'] == 'выполняется'
     assert failed['is_active'] == '0'
     assert failed['status_label'] == 'ошибка'
@@ -541,6 +543,7 @@ def test_run_view_marks_active_and_terminal_runs() -> None:
     )
     assert legacy['detail'] == CATALOGS['en']['errors.internal']
     assert 'Старый серверный текст' not in legacy['detail']
+    assert legacy['agent_label'] == CATALOGS['en']['agent_labels.default']
     assert (
         run_view(
             RunRecord(
@@ -577,6 +580,7 @@ def test_run_view_shortens_run_id_and_marks_pending_decision() -> None:
 
     assert row['run_id'] == 'e08f5c96a2f04dc39623e615e2bfab96'
     assert row['run_id_short'] == 'e08f5c96…'
+    assert row['agent_label'] == CATALOGS['ru']['agent_labels.assistant']
     assert row['status_tone'] == 'warning'
     assert row['is_hitl'] == '1'
     assert row['is_active'] == '1'

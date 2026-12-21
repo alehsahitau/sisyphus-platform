@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import reflex as rx
 
@@ -66,6 +66,7 @@ def _memory_actions(item: Any) -> rx.Component:
                 t('common.reject'),
                 size='1',
                 variant='soft',
+                color_scheme='gray',
                 on_click=MemoryState.reject_memory(item['memory_id']),
             ),
             spacing='2',
@@ -149,7 +150,7 @@ def _memory_edit_form(item: Any) -> rx.Component:
                 align_items='start',
                 width='100%',
             ),
-            on_submit=MemoryState.revise_memory,
+            on_submit=MemoryState.revise_memory,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
             reset_on_submit=False,
             width='100%',
         ),
@@ -195,7 +196,7 @@ def _memory_card(item: Any) -> rx.Component:
             ),
             # Длинное значение без пробелов (URL, идентификатор) переносится:
             # иначе слово задаёт ширину карточке и выносит её из колонки.
-            rx.text(item['content'], size='2', color=TOKENS.text_primary, overflow_wrap='anywhere'),
+            rx.text(item['content'], font_size=TYPE.body, color=TOKENS.text_primary, overflow_wrap='anywhere'),
             rx.cond(
                 item['source_refs_text'] != '',
                 rx.text(
@@ -270,8 +271,9 @@ def _memory_controls() -> rx.Component:
     component: rx.Component = rx.hstack(
         _memory_switch(
             label=t('workspace.memory.read_label'),
-            checked=~MemoryState.memory_read_paused,
-            disabled=~MemoryState.memory_read_enabled,
+            # Reflex-поле — Var[bool], но ty видит bool и ругается на устаревший `~`.
+            checked=~cast('rx.Var[bool]', MemoryState.memory_read_paused),
+            disabled=~cast('rx.Var[bool]', MemoryState.memory_read_enabled),
             on_change=MemoryState.set_memory_read_paused,
             status=rx.cond(
                 MemoryState.memory_read_enabled,
@@ -283,7 +285,7 @@ def _memory_controls() -> rx.Component:
                 t('workspace.memory.read_disabled'),
             ),
             tone=rx.cond(
-                ~MemoryState.memory_read_enabled,
+                ~cast('rx.Var[bool]', MemoryState.memory_read_enabled),
                 'neutral',
                 rx.cond(MemoryState.memory_read_paused, 'warning', 'success'),
             ),
@@ -291,8 +293,8 @@ def _memory_controls() -> rx.Component:
         ),
         _memory_switch(
             label=t('workspace.memory.write_label'),
-            checked=~MemoryState.memory_write_paused,
-            disabled=~MemoryState.memory_write_enabled,
+            checked=~cast('rx.Var[bool]', MemoryState.memory_write_paused),
+            disabled=~cast('rx.Var[bool]', MemoryState.memory_write_enabled),
             on_change=MemoryState.set_memory_write_paused,
             status=rx.cond(
                 MemoryState.memory_write_enabled,
@@ -304,7 +306,7 @@ def _memory_controls() -> rx.Component:
                 t('workspace.memory.write_disabled'),
             ),
             tone=rx.cond(
-                ~MemoryState.memory_write_enabled,
+                ~cast('rx.Var[bool]', MemoryState.memory_write_enabled),
                 'neutral',
                 rx.cond(MemoryState.memory_write_paused, 'warning', 'success'),
             ),
@@ -314,6 +316,7 @@ def _memory_controls() -> rx.Component:
         rx.button(
             MemoryState.memory_history_label,
             variant='soft',
+            color_scheme='gray',
             size='1',
             on_click=MemoryState.toggle_memory_history,
         ),
@@ -339,7 +342,8 @@ def _memory_filters() -> rx.Component:
             rx.tabs.root(
                 rx.tabs.list(*(rx.tabs.trigger(label, value=value) for value, label in _MEMORY_FILTER_ITEMS)),
                 value=MemoryState.memory_filter,
-                on_change=MemoryState.set_memory_filter,
+                # tabs присылает str, а общий обработчик принимает и list[str] от segmented_control.
+                on_change=MemoryState.set_memory_filter,  # ty: ignore[invalid-argument-type]
                 orientation='vertical',
                 width='100%',
             ),
@@ -526,7 +530,7 @@ def _rule_panel() -> rx.Component:
                 align_items='start',
                 width='100%',
             ),
-            on_submit=MemoryState.create_procedure,
+            on_submit=MemoryState.create_procedure,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
             width='100%',
         ),
     )
@@ -574,7 +578,7 @@ def _danger_section() -> rx.Component:
                         wrap='wrap',
                         width='100%',
                     ),
-                    on_submit=MemoryState.forget_all_memory,
+                    on_submit=MemoryState.forget_all_memory,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
                     width='100%',
                 ),
                 spacing='2',

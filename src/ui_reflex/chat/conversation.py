@@ -22,7 +22,7 @@ from src.application.errors import ApplicationError
 from src.application.events import RunStatus, is_terminal_run_status
 from src.application.identity.user_locale import DEFAULT_LOCALE, normalize_locale
 from src.application.runs.lifecycle import CancelRunCommand
-from src.application.runs.queue import _QUEUEABLE_STATUSES, EnqueueRunMessageCommand, RequestSteerCommand
+from src.application.runs.queue import QUEUEABLE_RUN_STATUSES, EnqueueRunMessageCommand, RequestSteerCommand
 from src.application.shared.dto import SubmitTurnCommand
 from src.bootstrap import get_app_container
 from src.infrastructure.config.reflex import ReflexSettings
@@ -41,8 +41,9 @@ from src.ui_reflex.chat.composer_actions import ComposerContextState
 from src.ui_reflex.chat.follow import BUSY_STATUSES
 from src.ui_reflex.chat.watch_state import AttachOutcome, merge_history_rows
 from src.ui_reflex.chat.watcher import CONNECTED
+from src.ui_reflex.chat.wire import split_streaming_timeline, sync_text, sync_wire_timeline
 from src.ui_reflex.i18n import resolve, translate_error
-from src.ui_reflex.projection import STOP_STATUSES, ChatView, terminal_restore_notice
+from src.ui_reflex.projection import STOP_STATUSES, ChatView
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -51,7 +52,15 @@ if TYPE_CHECKING:
 
 _log = get_logger(__name__)
 
-__all__ = ['BUSY_STATUSES', 'FOLLOW_POLICY', 'WATCH_POLICY', 'ConversationCore', 'merge_history_rows']
+__all__ = [
+    'BUSY_STATUSES',
+    'FOLLOW_POLICY',
+    'WATCH_POLICY',
+    'ConversationCore',
+    'merge_history_rows',
+    'split_streaming_timeline',
+]
+
 
 #: Политика сопровождения запуска: интервал, страница, stall, timeout и лимит ошибок.
 FOLLOW_POLICY = ReflexSettings.load().follower
@@ -60,14 +69,13 @@ FOLLOW_POLICY = ReflexSettings.load().follower
 WATCH_POLICY = ReflexSettings.load().watcher
 
 #: Статусы, в которых сервер принимает сообщение в очередь запуска.
-_QUEUEABLE_STATUS_VALUES: frozenset[str] = frozenset(status.value for status in _QUEUEABLE_STATUSES)
+_QUEUEABLE_STATUS_VALUES: frozenset[str] = frozenset(status.value for status in QUEUEABLE_RUN_STATUSES)
 
 
 class ConversationCore(ComposerContextState, rx.State, mixin=True):
     """Один диалог: проекция ленты, приём хода, HITL, очередь и отмена."""
 
-    #: Сообщения для оценок и очереди: backend-only, в браузер не уходит.
-    #: Клиент рендерит `timeline`, иначе один текст уходил бы дважды.
+    #: Сообщения для оценок и очереди: backend-only, клиент рендерит `timeline`.
     _messages: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
     #: Журнальные квитанции HITL: переживают ходы и пересобирают timeline.
     _receipts: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
@@ -75,6 +83,10 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
     outbox: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     #: Плоская лента сообщений и групп шагов: шаги идут перед ответом своего запуска.
     timeline: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    #: Растущий текст потокового ответа: отдельно от ленты, чтобы не слать историю.
+    streaming_text: str = ''
+    #: Рассуждения потокового ответа: отдельно от ленты, полный текст — в проекции.
+    streaming_reasoning: str = ''
     approvals: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     todos: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     status: str = 'idle'
@@ -97,9 +109,7 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
     #: Модели для селектора: встроенные провайдеры + пользовательские.
     model_options: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     selected_model: str = ''
-    #: Агент текущего разговора; пусто — серверный дефолт. Нужен, чтобы второй
-    #: ход не уезжал в дефолтного агента и поддержка не смешивалась с
-    #: основным разговором.
+    #: Агент разговора; пусто — серверный дефолт (нужен для второго хода и поддержки).
     selected_agent_id: str = ''
     #: Модель выбрана пользователем вручную — автопредвыбор её не перебивает.
     model_manual: bool = False
@@ -239,6 +249,18 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         self.draft = value
 
     @rx.event
+    def dismiss_notice(self) -> None:
+        """Закрыть сообщение панели кнопкой пользователя."""
+        self._notify('', 'info')
+        self.notice_kind = 'info'
+
+    @rx.event
+    async def retry_turn(self, run_id: str) -> Any:
+        """Повторить ход: отправить тот же текст реплики новым запуском."""
+        async for event in chat_watch_state.retry_turn(self, run_id):
+            yield event
+
+    @rx.event
     def set_selected_model(self, value: str) -> None:
         """Выбрать модель для следующих запусков."""
         chat_models.set_selected_model(self, value)
@@ -272,13 +294,16 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         return merged or None
 
     @rx.event
-    async def send(  # noqa: C901, PLR0911, PLR0915 - ветки очередь/новый ход
-        self, form_data: dict[str, str] | None = None
-    ) -> Any:
+    async def send(self, form_data: dict[str, str] | None = None) -> Any:
         """Принять ход durable-запуском и начать чтение журнала."""
         prompt = str((form_data or {}).get('prompt') or self.draft).strip()
         if not prompt:
             return
+        async for event in self._send_prompt(prompt):
+            yield event
+
+    async def _send_prompt(self, prompt: str) -> Any:  # noqa: C901, PLR0911 - ветки очередь/новый ход
+        """Отправить непустой текст хода: новый запуск или durable-очередь."""
         user_id = await self._principal()
         if user_id is None:
             self._notify(resolve('chat.notice.auth_required', self.locale), 'error')
@@ -497,6 +522,7 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
             view = self._view()
             view.status = RunStatus.CANCELLED.value
             view.notice = resolve('chat.notice.cancelled', self.locale)
+            view.record_terminal_outcome(RunStatus.CANCELLED.value, '', run_id=run_id)
             view.run_id = ''
             view.approvals = []
             self._sync(view)
@@ -540,7 +566,7 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         ]
         if 0 <= self._assistant_index >= insert_at:
             self._assistant_index += 1
-        self.timeline = [dict(item) for item in self._view().timeline]
+        sync_wire_timeline(self._view(), self)
         self.draft = ''
         self._notify(resolve('chat.notice.queued', self.locale), 'info')
 
@@ -599,7 +625,16 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
                 run_id=self._run_id,
                 actor_user_id=user_id,
             )
-        except ApplicationError:
+        except ApplicationError as exc:
+            _log.warning(
+                'reflex: очередь запуска не прочитана',
+                extra={
+                    'user_id': user_id,
+                    'conversation_id': self._conversation_id,
+                    'run_id': self._run_id,
+                    'code': exc.code,
+                },
+            )
             self.outbox = []
             return
         self.outbox = [{'message_id': item.message_id, 'text': item.content} for item in pending]
@@ -651,7 +686,7 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         except Exception as exc:  # noqa: BLE001 - вне event-контекста (юнит-тесты) ключей нет
             _log.debug('reflex: MCP-ключи недоступны', extra={'error_type': type(exc).__name__})
             return None
-        tokens = await mcp._enabled_secrets_for_run(container, user_id=user_id)
+        tokens: dict[str, str] | None = await mcp._enabled_secrets_for_run(container, user_id=user_id)
         return tokens or None
 
     async def _principal(self) -> str | None:
@@ -808,26 +843,8 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         self._sync(view)
 
     def _restore_terminal(self, terminal: TerminalRun) -> None:
-        """Вернуть исход разговора из durable-записей после reload.
-
-        Статус читается из `app.runs`, причина — из кода payload `run.terminal`
-        или кода записи запуска; сырой серверный текст не показывается. Ответ не
-        переигрывается: он уже в `app.messages` с оговоркой. Статус не
-        «улучшается»: `failed`/`cancelled`/`degraded` остаются собой.
-        """
-        run = terminal.run
-        payload: dict[str, Any] = dict(terminal.event.payload) if terminal.event is not None else {}
-        self.status = run.status.value
-        self._run_id = run.run_id
-        # Терминальный запуск не имеет ожидающих решений: карточка, решённая
-        # другим клиентом, не должна остаться кликабельной.
-        self.approvals = []
-        text, kind = terminal_restore_notice(
-            self.status, payload, run.error_code or '', run.error_message or '', self.locale
-        )
-        if text:
-            self._notify(text, kind)
-        self._sync(self._view())
+        """Вернуть исход разговора из durable-записей после reload."""
+        chat_watch_state.restore_terminal_view(self, terminal)
 
     @rx.event
     async def rate_message(self, run_id: str, rating: str) -> None:
@@ -849,7 +866,7 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         )
         # Лента — источник рендера, а оценка меняет только backend-ленту:
         # без пересборки кнопка осталась бы в прежнем состоянии.
-        self.timeline = [dict(item) for item in self._view().timeline]
+        sync_wire_timeline(self._view(), self)
 
     async def _refresh_history(self, container: Any, *, user_id: str) -> None:  # noqa: ARG002 - переопределяет ChatState
         """Обновить список разговоров после финала; у базы списка нет."""
@@ -892,7 +909,7 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         Присваивание помечает переменную изменённой и отправляет дельту клиенту,
         поэтому значения сравниваются: холостой опрос не должен гнать весь чат.
         """
-        self._sync_text(view)
+        sync_text(view, self)
         # Строки групп публикуются раньше `timeline`: лента ссылается на
         # `activity_groups[run_id]`, и клиент не должен увидеть группу без строк.
         step_groups = view.group_headers()
@@ -902,29 +919,32 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         if group_rows != self.activity_groups:
             self.activity_groups = group_rows
         self._sync_lists(view)
-        receipts = [dict(item) for item in view.receipts]
+        receipts = view.receipts
         if receipts != self._receipts:
-            self._receipts = receipts
-        self._activity_rows = [dict(item) for item in view._activity_rows]
-        self._activity_calls = {key: dict(value) for key, value in view._activity_calls.items()}
+            self._receipts = [dict(item) for item in receipts]
+        if view._activity_rows != self._activity_rows:
+            self._activity_rows = [dict(item) for item in view._activity_rows]
+        if view._activity_calls != self._activity_calls:
+            self._activity_calls = {key: dict(value) for key, value in view._activity_calls.items()}
         self._cursor = view.cursor
         self._run_id = view.run_id
-        if is_terminal_run_status(view.status):
+        if is_terminal_run_status(view.status) and self.outbox:
             self.outbox = []
         self._assistant_index = view.assistant_index
 
     def _sync_lists(self, view: ChatView) -> None:
         """Списки: сообщения (backend-only), карточки, план, строки действий и лента."""
         changed: list[str] = []
-        message_rows = [dict(item) for item in view.messages]
-        if message_rows != self._messages:
-            self._messages = message_rows
+        if view.messages != self._messages:
+            self._messages = [dict(item) for item in view.messages]
             changed.append('_messages')
-        for name in ('approvals', 'todos', 'activity', 'timeline'):
-            value = [dict(item) for item in getattr(view, name)]
+        for name in ('approvals', 'todos', 'activity'):
+            value = getattr(view, name)
             if value != getattr(self, name):
-                setattr(self, name, value)
+                setattr(self, name, [dict(item) for item in value])
                 changed.append(name)
+        if sync_wire_timeline(view, self):
+            changed.append('timeline')
         if changed:
             _log.debug('reflex: состояние экрана обновлено', extra={'fields': changed})
         has_activity = bool(view.activity)
@@ -932,37 +952,18 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
             self.has_activity = has_activity
 
     def _notify(self, text: str, kind: str = 'info') -> None:
-        """Показать служебное сообщение с тоном.
-
-        Тон отделён от текста: «разговор занят» и «не удалось отправить» — разные
-        события, а заливка единственный визуальный признак этой разницы.
-        """
+        """Показать служебное сообщение с тоном: заливка — единственный признак."""
         self.notice = text
         if text:
             self.notice_kind = kind
-
-    def _sync_text(self, view: ChatView) -> None:
-        """Скалярные поля проекции."""
-        for name in (
-            'status',
-            'notice',
-            'notice_kind',
-            'activity_summary',
-            'activity_summary_short',
-            'activity_severity',
-            'activity_announce',
-            'activity_hidden_count',
-            'answer_caveat',
-        ):
-            value = getattr(view, name)
-            if value != getattr(self, name):
-                setattr(self, name, value)
 
     def _reset_view(self) -> None:
         """Очистить проекцию перед новым/загруженным разговором."""
         self._messages = []
         self._receipts = []
         self.timeline = []
+        self.streaming_text = ''
+        self.streaming_reasoning = ''
         self.outbox = []
         self.approvals = []
         self.todos = []

@@ -1,8 +1,9 @@
 """Заголовочный ряд экрана: надзаголовок, `h1` страницы и заголовок секции.
 
-Одна шкала на весь продукт. До этого eyebrow копировался одиннадцать раз с
-тремя разными `letter-spacing` (0.06/0.08/0.1em), а `h1` — с трекингом -0.02 и
--0.03em, поэтому два раздела одной и той же роли выглядели по-разному.
+Одна шкала на весь продукт: трекинг капса и заголовка, интерлиньяж `h1` и
+секций приходят из `[typography]` (`TYPE.eyebrow_tracking`, `TYPE.title_tracking`,
+`TYPE.title_line_height`, `TYPE.heading_line_height`), поэтому роль не выглядит
+по-разному в двух разделах.
 
 Уровни заголовков задаются здесь же: Radix `Heading` без `as_` рендерится как
 `h1`, поэтому секционные заголовки обязаны получать `as_='h2'` — иначе страница
@@ -20,16 +21,13 @@ from src.ui_reflex.design.tokens import TOKENS
 
 __all__ = ['eyebrow', 'page_lead', 'page_title', 'section_title']
 
-_EYEBROW_TRACKING = '0.1em'
-_TITLE_TRACKING = '-0.02em'
-
 
 def eyebrow(text: Any) -> rx.Component:
     """Надзаголовок капсом над `h1`: роль раздела, а не украшение."""
     component: rx.Component = rx.text(
         text,
         font_size=TYPE.micro,
-        letter_spacing=_EYEBROW_TRACKING,
+        letter_spacing=TYPE.eyebrow_tracking,
         text_transform='uppercase',
         color=TOKENS.text_muted,
     )
@@ -50,8 +48,8 @@ def page_title(text: Any, *, aria_label: Any | None = None, size: str = TYPE.dis
         text,
         as_='h1',
         font_size=size,
-        line_height='1.2',
-        letter_spacing=_TITLE_TRACKING,
+        line_height=TYPE.title_line_height,
+        letter_spacing=TYPE.title_tracking,
         **props,
     )
     return component
@@ -76,6 +74,6 @@ def section_title(text: Any) -> rx.Component:
         as_='h2',
         font_size=TYPE.lead,
         weight='medium',
-        line_height='1.3',
+        line_height=TYPE.heading_line_height,
     )
     return component

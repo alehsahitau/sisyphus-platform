@@ -68,7 +68,7 @@ def _sidebar_link(item: Any, *, locale_var: Any, on_open: Any, active: Any) -> r
             # в css невалидным полем, поэтому многоточие задаётся явно.
             rx.text(
                 item['title'],
-                size='2',
+                font_size=TYPE.body,
                 weight='medium',
                 flex='1',
                 min_width='0',

@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """Per-user rate-limit `/api/v1`: 429 с `Retry-After` и границы лимитера."""
 
 from __future__ import annotations
