@@ -92,6 +92,10 @@ def commit_files(
             target.write_bytes(content)
         else:
             target.write_bytes(content.encode('utf-8'))
+    for relative in executable:
+        target = repo / relative
+        if target.exists():
+            target.chmod(0o755)
     git(repo, 'add', '-A')
     if executable:
         git(repo, 'update-index', '--chmod=+x', '--', *executable)
