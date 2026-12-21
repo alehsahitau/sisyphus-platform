@@ -221,7 +221,7 @@ def import_run(  # noqa: PLR0913 - CLI-совместимый импорт с я
 def _read_manifest(run_dir: Path) -> dict[str, Any] | None:
     try:
         loaded = json.loads((run_dir / 'manifest.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     if not isinstance(loaded, dict) or not loaded.get('run_id'):
         return None

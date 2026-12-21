@@ -124,7 +124,7 @@ _ADAPTERS: dict[str, NativeAdapter] = {
             '{run_id}',
         ),
         install_hint=(
-            'Нужен официальный CLI tau2 (sierra-research/tau2-bench, отдельное окружение Python 3.12); '
+            'Нужен официальный CLI tau2 (sierra-research/tau2-bench, отдельное окружение Python <3.14, требование tau2); '
             'можно передать --command со своим wrapper-ом, который пишет канонический JSONL в {output}.'
         ),
         placeholders=('model', 'run_id', 'output'),
@@ -184,7 +184,7 @@ def _split_command(command: str) -> tuple[str, ...]:
         except ValueError as exc:
             raise AdapterUnavailableError('команда в JSON-виде некорректна') from exc
         if isinstance(loaded, list) and all(isinstance(item, str) for item in loaded) and loaded:
-            return tuple(loaded)
+            return tuple(str(item) for item in loaded)
         raise AdapterUnavailableError('JSON-команда должна быть непустым списком строк')
     raw = shlex.split(command, posix=os.name != 'nt')
     tokens = tuple(
@@ -250,7 +250,7 @@ def _write_error_run(
     try:
         loaded = json.loads(path.read_text(encoding='utf-8'))
         source_manifest = loaded if isinstance(loaded, dict) else {}
-    except (OSError, ValueError):
+    except OSError, ValueError:
         source_manifest = {}
     manifest: dict[str, Any] = {
         'schema_version': 1,
@@ -299,7 +299,7 @@ def run_native_benchmark(  # noqa: C901, PLR0911, PLR0915 - линейный с�
     source_manifest_path = paths.dataset_manifest(options.benchmark_id)
     try:
         source_manifest = json.loads(source_manifest_path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         source_manifest = {}
     if not isinstance(source_manifest, dict) or source_manifest.get('status') != 'available':
         return _write_error_run(

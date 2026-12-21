@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import json
 import os
 import shlex
@@ -33,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 __all__ = [
     'WrapperOptions',
@@ -57,7 +58,7 @@ def _is_bench_internal(relative: str) -> bool:
 
 
 @contextmanager
-def _shell_execute_scope(enabled: bool) -> Iterator[None]:
+def _shell_execute_scope(enabled: bool) -> Generator[None]:
     """Включить execute в harness-профиле только на время sandbox-прогона."""
     from src.agent_core.harness.profiles import set_shell_execute_allowed  # noqa: PLC0415 - нужен только runner-у
 
@@ -94,8 +95,8 @@ def _load_pinchbench(payload_dir: Path) -> tuple[Any, Any]:
     scripts_text = str(scripts_dir)
     if scripts_text not in sys.path:
         sys.path.insert(0, scripts_text)
-    import lib_grading  # noqa: PLC0415 - модули читаются из локального payload набора
-    import lib_tasks  # noqa: PLC0415 - модули читаются из локального payload набора
+    lib_grading: Any = importlib.import_module('lib_grading')
+    lib_tasks: Any = importlib.import_module('lib_tasks')
 
     return lib_tasks, lib_grading
 

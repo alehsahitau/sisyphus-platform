@@ -208,7 +208,7 @@ def _count_tau2_tasks(payload: Path) -> tuple[int, list[str]]:
                 continue
             try:
                 loaded = json.loads(tasks_file.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 continue
             if isinstance(loaded, list):
                 total += len(loaded)
@@ -290,7 +290,7 @@ def _pull_one(
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         loaded = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     return loaded if isinstance(loaded, dict) else None
 

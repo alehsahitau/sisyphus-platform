@@ -73,7 +73,7 @@ def _instructions_parts(task: dict[str, Any]) -> tuple[str, str]:
     scenario = raw_scenario if isinstance(raw_scenario, dict) else {}
     instructions = scenario.get('instructions')
     if isinstance(instructions, str):
-        return instructions.strip(), ''
+        return str(instructions).strip(), ''
     if isinstance(instructions, dict):
         initial = ' '.join(
             str(instructions.get(key) or '').strip()
@@ -178,7 +178,7 @@ class Tau2Environment:
             for path in sorted(directory.glob('*.json')):
                 try:
                     loaded = json.loads(path.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
+                except OSError, ValueError:
                     continue
                 if isinstance(loaded, dict):
                     documents.append({'id': loaded.get('id') or path.stem, **loaded})

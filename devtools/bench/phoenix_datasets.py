@@ -115,7 +115,7 @@ def _read_manifest(paths: BenchPaths, benchmark_id: str) -> dict[str, Any] | Non
     path = paths.dataset_manifest(benchmark_id)
     try:
         loaded = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     return loaded if isinstance(loaded, dict) else None
 
@@ -235,7 +235,7 @@ def _tau2_payload(paths: BenchPaths, manifest: dict[str, Any]) -> DatasetPayload
                 continue
             try:
                 tasks = json.loads(tasks_path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 continue
             if not isinstance(tasks, list):
                 continue

@@ -120,7 +120,7 @@ def _strip_code_fence(raw: str) -> str:
     text = raw.strip()
     fence = re.search(r'```(?:html)?\s*(.*?)```', text, re.IGNORECASE | re.DOTALL)
     if fence:
-        return fence.group(1).strip()
+        return str(fence.group(1)).strip()
     start = text.lower().find('<!doctype')
     if start == -1:
         start = text.lower().find('<html')

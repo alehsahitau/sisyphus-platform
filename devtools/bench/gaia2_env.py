@@ -14,6 +14,7 @@ GAIA2 должны по-прежнему считаться официальны
 from __future__ import annotations
 
 import copy
+import importlib
 import json
 import re
 from datetime import UTC, datetime
@@ -76,7 +77,7 @@ def extract_user_prompt(scenario: dict[str, Any]) -> str:
             continue
         action = _action_dict(event)
         if action.get('app') == 'AgentUserInterface' and action.get('function') == 'send_message_to_agent':
-            content = _action_args(event).get('content')
+            content: object = _action_args(event).get('content')
             if isinstance(content, str) and content.strip():
                 return content.strip()
     return ''
@@ -95,7 +96,7 @@ def load_gaia2_scenarios(
         loaded_scenarios = load_gaia2_scenario_file(scenario_file)
         return _filter_scenarios(loaded_scenarios, task_ids=task_ids, limit=limit)
     try:
-        import pyarrow.parquet as pq  # noqa: PLC0415 - опциональная зависимость benchmark-адаптера
+        pq: Any = importlib.import_module('pyarrow.parquet')
     except ImportError as exc:  # pragma: no cover - зависит от окружения
         raise RuntimeError(
             'GAIA2 parquet требует pyarrow: установите его в окружение benchmark-а или '

@@ -60,7 +60,7 @@ def _list_phoenix_datasets() -> tuple[list[dict[str, str]], str]:
             import json  # noqa: PLC0415 - локальный fallback без Phoenix
 
             manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             continue
         if not isinstance(manifest, dict) or manifest.get('status') != 'available':
             continue
