@@ -32,7 +32,7 @@ def _matches_managed_layout(relative: str) -> bool:
 def test_db_manager_exposes_expected_commands() -> None:
     """Скрипт поддерживает полный цикл и не хранит ручной список файлов."""
     content = _SCRIPT.read_text(encoding='utf-8')
-    for cmd in ('setup', 'init', 'migrate', 'cron', 'cleanup', 'status', 'verify-sql'):
+    for cmd in ('setup', 'init', 'migrate', 'cron', 'cleanup', 'retention-lag', 'status', 'verify-sql'):
         assert f'{cmd})' in content
     assert 'MIGRATION_GLOB' in content
     assert 'db/migrations/add_' not in content
@@ -53,6 +53,57 @@ def test_db_manager_cleanup_covers_all_retention_functions() -> None:
     # Интервал checkpoint задаёт pg_cron; ручной прогон повторяет 6 месяцев,
     # а не удаляет данные раньше расписания.
     assert "purge_old_checkpoints(INTERVAL '6 months'" in content
+
+
+def test_db_manager_cleanup_distinguishes_busy_lock_and_measures_duration() -> None:
+    """Занятый advisory-lock виден как `lock_busy`, а не пустая ячейка; длительность измеряется в SQL."""
+    content = _SCRIPT.read_text(encoding='utf-8')
+
+    assert "'lock_busy'" in content
+    assert 'clock_timestamp()' in content
+    assert 'run_cleanup_call' in content
+    assert content.count('run_cleanup_call purge_') == 15
+    assert 'SELECT maintenance.purge_' not in content
+
+
+def test_db_manager_exposes_read_only_retention_lag() -> None:
+    """`retention-lag` читает backlog через maintenance.retention_lag(), не меняя данные."""
+    content = _SCRIPT.read_text(encoding='utf-8')
+
+    assert 'retention-lag)' in content
+    assert 'maintenance.retention_lag()' in content
+    assert 'ORDER BY zone' in content
+
+
+def test_retention_lag_function_covers_retention_tables_and_intervals() -> None:
+    """Lag-функция читает те же таблицы и интервалы, что purge_* из 010/030/050."""
+    lag = (_DB / 'maintenance' / '060_retention_lag.sql').read_text(encoding='utf-8')
+
+    assert 'CREATE OR REPLACE FUNCTION maintenance.retention_lag()' in lag
+    assert 'RETURNS TABLE' in lag
+    assert 'SET search_path' in lag
+    assert 'pg_try_advisory_xact_lock' not in lag
+    for table in (
+        'app.run_events',
+        'app.conversations',
+        'app.deleted_conversations',
+        'app.sessions',
+        'app.password_reset_tokens',
+        'app.memories',
+        'app.memory_suppressions',
+        'app.memory_jobs',
+        'app.runs',
+        'app.mcp_call_events',
+        'app.memory_events',
+        'app.run_messages',
+        'app.api_tokens',
+        'app.notifications',
+    ):
+        assert table in lag, f'{table} не покрыта retention_lag'
+    for interval in ("'30 days'", "'6 months'", "'7 days'", "'1 day'", "'180 days'", "'90 days'"):
+        assert interval in lag
+    assert "'langgraph'" in lag
+    assert "'public'" in lag
 
 
 def test_pg_cron_unschedules_every_registered_job() -> None:
@@ -82,7 +133,7 @@ def test_db_manager_lists_sql_files_without_word_splitting() -> None:
 
 
 def test_db_manager_tracks_applied_migrations() -> None:
-    """Bootstrap и миграции пропускаются по checksum; maintenance применяется повторно."""
+    """Bootstrap и миграции пропускаются по checksum; maintenance версионируется отдельно."""
     content = _SCRIPT.read_text(encoding='utf-8')
 
     assert 'app.schema_migrations' in content
@@ -93,7 +144,22 @@ def test_db_manager_tracks_applied_migrations() -> None:
     assert 'Миграция вставлена перед уже применённой' in content
     assert 'apply_glob "$INIT_GLOB" yes' in content
     assert 'apply_glob "$MIGRATION_GLOB" yes' in content
-    assert 'apply_glob "$CRON_GLOB" no' in content
+    assert 'apply_repeatable_glob "$CRON_GLOB"' in content
+
+
+def test_db_manager_versions_repeatable_maintenance_by_checksum() -> None:
+    """Maintenance ведёт ledger path/checksum/applied_count: unchanged skip, changed update."""
+    content = _SCRIPT.read_text(encoding='utf-8')
+
+    assert 'app.maintenance_migrations' in content
+    assert 'maintenance_ledger_snapshot' in content
+    assert 'apply_repeatable_glob()' in content
+    assert 'apply_repeatable_sql_file()' in content
+    assert '[skip] $f (unchanged)' in content
+    assert '[update] $f (checksum changed)' in content
+    assert 'applied_count = app.maintenance_migrations.applied_count + 1' in content
+    assert 'ON CONFLICT (path) DO UPDATE' in content
+    assert 'maintenance_versions' in content
 
 
 def test_every_sql_file_is_in_managed_layout() -> None:

@@ -97,6 +97,10 @@ async def _assert_runtime_permissions(
     assert not await _has_table_privilege(connection, role, 'app.schema_migrations', 'INSERT')
     assert not await _has_table_privilege(connection, role, 'app.schema_migrations', 'UPDATE')
     assert not await _has_table_privilege(connection, role, 'app.schema_migrations', 'DELETE')
+    assert await _has_table_privilege(connection, role, 'app.maintenance_migrations', 'SELECT')
+    assert not await _has_table_privilege(connection, role, 'app.maintenance_migrations', 'INSERT')
+    assert not await _has_table_privilege(connection, role, 'app.maintenance_migrations', 'UPDATE')
+    assert not await _has_table_privilege(connection, role, 'app.maintenance_migrations', 'DELETE')
 
     cursor = await connection.execute(
         "SELECT has_sequence_privilege(%s, pg_get_serial_sequence(%s, 'id'), 'USAGE')",
@@ -117,6 +121,8 @@ async def _assert_runtime_permissions(
         await connection.execute(sql.SQL('DELETE FROM public.{}').format(sql.Identifier(table)))
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             await connection.execute('DELETE FROM app.schema_migrations')
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            await connection.execute('DELETE FROM app.maintenance_migrations')
         for schema in ('public', 'app', 'langgraph'):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 await connection.execute(

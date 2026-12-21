@@ -19,8 +19,6 @@ DSN берётся только из `--dsn` или `REPLAY_DELETIONS_DATABASE_U
         uv run python scripts/db/replay_deletions.py
 """
 
-# ruff: noqa: E402 - sys.path расширяется до импорта src.*
-
 from __future__ import annotations
 
 import argparse
@@ -31,14 +29,10 @@ from typing import TYPE_CHECKING
 
 from psycopg_pool import AsyncConnectionPool
 
-# Прямой запуск (`uv run python scripts/db/replay_deletions.py`) не имеет корня
-# репозитория в sys.path, а импорты проекта — абсолютные `src.*`.
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
+# Прямой запуск не имеет корня репозитория в sys.path, а импорты проекта —
+# абсолютные `src.*`; bootstrap возвращает проверенный корень.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from src.application.errors import DeletionLedgerError
 from src.infrastructure.logging import setup_logging
 from src.infrastructure.persistence.identity.account_data_postgres import PostgresAccountData

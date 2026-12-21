@@ -32,9 +32,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if not (REPO_ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {REPO_ROOT}')
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts._bootstrap import REPO_ROOT
+
 CATALOG_PATH = REPO_ROOT / 'db' / 'catalog.toml'
 SCHEMA_SOURCES = (REPO_ROOT / 'db' / 'migrations', REPO_ROOT / 'db' / 'bootstrap')
 SECURITY_DOC = REPO_ROOT / 'docs' / 'arch' / 'security.md'

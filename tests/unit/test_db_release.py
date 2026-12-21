@@ -100,6 +100,7 @@ def test_windows_migration_command_runs_setup_through_wsl(tmp_path: Path) -> Non
     # Инфраструктурные сбои WSL-обёртка ловит до первого SQL.
     assert 'command -v psql' in release._WSL_SETUP_SCRIPT
     assert 'read -r DATABASE_URL' in release._WSL_SETUP_SCRIPT
+    assert 'tr -d' in release._WSL_SETUP_SCRIPT
 
 
 def test_windows_migration_command_strips_dsn_from_child_env(tmp_path: Path) -> None:

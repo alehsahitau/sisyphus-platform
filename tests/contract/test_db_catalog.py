@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import scripts.db.db_catalog as catalog_tool
 
-from src.infrastructure.config.retention import RETENTION_LABELS, RETENTION_NOTES
+from src.infrastructure.config.retention import RETENTION_DURATION_KEYS, RETENTION_NOTES
 from src.infrastructure.persistence.identity.account_data_registry import (
     DELETION_PATHS,
     DeletionPath,
@@ -85,7 +85,8 @@ def test_ui_retention_notes_match_catalog() -> None:
         assert entries[note.table].retention == note.retention, (
             f'{note.table}: в UI {note.retention}, в каталоге {entries[note.table].retention}'
         )
-        assert note.retention in RETENTION_LABELS, f'нет подписи для срока {note.retention}'
+        assert note.retention in RETENTION_DURATION_KEYS, f'нет подписи для срока {note.retention}'
+        assert note.label_key
 
 
 def test_account_deletion_registry_matches_catalog() -> None:

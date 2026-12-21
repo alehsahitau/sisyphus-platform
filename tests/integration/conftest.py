@@ -231,11 +231,12 @@ def pg_pool_factory(test_dsn: str) -> Callable[..., Awaitable[AsyncConnectionPoo
 
 
 @pytest.fixture
-def asyncpg_connect(test_dsn: str) -> Callable[[], Awaitable[asyncpg.Connection[Any]]]:
+def asyncpg_connect(test_dsn: str) -> Callable[[], Awaitable[asyncpg.Connection]]:
     """Подключение asyncpg к тестовой БД (создаётся в loop вызывающего)."""
 
-    async def _connect() -> asyncpg.Connection[Any]:
-        return await asyncpg.connect(dsn=test_dsn, timeout=3.0)
+    async def _connect() -> asyncpg.Connection:
+        connection: asyncpg.Connection = await asyncpg.connect(dsn=test_dsn, timeout=3.0)
+        return connection
 
     return _connect
 

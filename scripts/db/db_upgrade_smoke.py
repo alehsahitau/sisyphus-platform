@@ -12,8 +12,6 @@ ledger создаёт сам скрипт; создание и удаление 
 стороной (`createdb`/`dropdb`, CI service).
 """
 
-# ruff: noqa: E402 - sys.path расширяется до импорта src.*
-
 from __future__ import annotations
 
 import argparse
@@ -21,17 +19,13 @@ import hashlib
 import os
 import sys
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from psycopg import AsyncConnection
 from pydantic import SecretStr
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts._bootstrap import REPO_ROOT as ROOT
 from scripts._errors import sanitize_error
 from src.agent_core.persistence import (
     MIGRATIONS_DIR,
@@ -46,6 +40,7 @@ from src.infrastructure.runtime import run_compatible
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import LiteralString
 
 #: Переменная DSN: отдельное имя не даёт smoke случайно взять рабочую БД.
 _DSN_ENV = 'UPGRADE_SMOKE_DATABASE_URL'
@@ -102,7 +97,7 @@ async def _apply_untracked(conn: AsyncConnection[Any], path: Path) -> None:
     if not sql.strip():
         raise UpgradeSmokeError(f'пустой SQL-файл: {path}')
     async with conn.transaction():
-        await conn.execute(sql)
+        await conn.execute(cast('LiteralString', sql))  # SQL читается из доверенной миграции репозитория
 
 
 async def _apply_tracked(conn: AsyncConnection[Any], relative: str, path: Path) -> None:
@@ -111,7 +106,7 @@ async def _apply_tracked(conn: AsyncConnection[Any], relative: str, path: Path) 
     if not sql.strip():
         raise UpgradeSmokeError(f'пустой SQL-файл: {path}')
     async with conn.transaction():
-        await conn.execute(sql)
+        await conn.execute(cast('LiteralString', sql))  # SQL читается из доверенной миграции репозитория
         await conn.execute(
             'INSERT INTO app.schema_migrations (path, checksum) VALUES (%s, %s)',
             (_ledger_path(relative), _checksum(path)),

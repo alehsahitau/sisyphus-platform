@@ -18,9 +18,9 @@ import asyncpg
 import pytest
 
 
-async def _connect(dsn: str) -> asyncpg.Connection[Any]:
+async def _connect(dsn: str) -> asyncpg.Connection:
     """Подключиться к тестовой БД или пропустить тест (схема не готова)."""
-    connection = await asyncpg.connect(dsn=dsn, timeout=3.0)
+    connection: asyncpg.Connection = await asyncpg.connect(dsn=dsn, timeout=3.0)
     exists = await connection.fetchval(
         "SELECT to_regclass('app.runs') IS NOT NULL AND to_regclass('app.run_events') IS NOT NULL"
     )

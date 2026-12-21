@@ -54,7 +54,7 @@ async def _database_available() -> bool:
     """Проверить, что PostgreSQL доступен и роль может создавать базы."""
     try:
         connection = await asyncpg.connect(dsn=await _admin_dsn(), timeout=3.0)
-    except (OSError, asyncpg.PostgresError):
+    except OSError, asyncpg.PostgresError:
         return False
     await connection.close()
     return True

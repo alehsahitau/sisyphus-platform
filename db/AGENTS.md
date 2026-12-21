@@ -10,7 +10,7 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
 
 - `db/`: `bootstrap/*.sql` → `migrations/<NNN_домен>/<порядок>_*.sql` →
   `maintenance/*.sql`. `bootstrap` создаёт только схему LangGraph;
-  `app.*` — миграции; `maintenance` — retention и pg_cron.
+  `app.*` — миграции; `maintenance` — retention, lag-срез и pg_cron.
 - **LangGraph только в `langgraph`.** Копии таблиц в `public` — legacy:
   миграция `183_public_schema/010_drop_public_langgraph_copies.sql` удаляет
   пустые копии (и таблицы версий) и останавливается, если в копии есть строки;
@@ -23,8 +23,14 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
   DSN `options` не должен переопределять `search_path`.
 - Bootstrap и миграции учитываются в `app.schema_migrations` по SHA-256:
   повторный `db-setup` их пропускает; изменённый применённый файл
-  останавливает применение — нужна новая миграция. `maintenance/*.sql`
-  применяется повторно.
+  останавливает применение — нужна новая миграция. `maintenance/*.sql` —
+  repeatable-миграции: `db_manager.sh cron`/`db-release` ведёт
+  `app.maintenance_migrations(path, checksum, applied_at, applied_count)`;
+  неизменённый файл пропускается, новый или изменённый checksum применяется
+  той же транзакцией, что и запись версии (`applied_count` растёт). Удалённый
+  записанный maintenance-файл останавливает `cron`; сама функция по-прежнему
+  обязана быть идемпотентной (`tests/integration/test_db_maintenance_ledger.py`,
+  `test_db_maintenance_idempotent.py`).
 - **Глобальный порядок.** Файлы применяются сортировкой путей, и новая
   миграция обязана сортироваться **после последней применённой**:
   `db_manager.sh` отклоняет вклинивание («Миграция вставлена перед уже
@@ -33,8 +39,14 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
   Приёмку миграции проверяй применением к **существующей** БД с живым
   ledger (`make.exe db-release`), а не только к свежей: свежая БД не
   ловит нарушение порядка.
-- Раскладку проверяют `make.exe db-verify` и
-  `tests/unit/infrastructure/test_db_inventory.py` (офлайн, без `sh`).
+- Раскладку и синтаксис SQL проверяют `make.exe db-verify`
+  (`scripts/db/db_manager.sh verify-sql`): `scripts/db/sql_syntax.py` разбирает
+  все управляемые файлы `db/` офлайн через `sqlglot` (диалект PostgreSQL,
+  dev-зависимость); PL/pgSQL-блоки и неподдерживаемые DDL-конструкции sqlglot
+  разбирает как `Command`, поэтому их семантику по-прежнему доказывает
+  применение к живой БД в CI job `schema`. `setup` также запускает парсер,
+  если `scripts/db/sql_syntax.py` есть в корне. Раскладку дополнительно
+  проверяет `tests/unit/infrastructure/test_db_inventory.py` (офлайн, без `sh`).
   На Windows без `sh` в PATH `make.exe db-verify` сам выполняет скрипт в WSL
   (`SISYPHUS_WSL_DISTRO`, по умолчанию `Ubuntu`); прямой вызов —
   `wsl.exe -d Ubuntu -e sh scripts/db/db_manager.sh verify-sql`.
@@ -49,10 +61,30 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
   `purge_mcp_call_events`, `purge_memory_events`,
   `purge_deleted_conversations` (tombstone удалённых разговоров, 30 дней),
   `purge_expired_notifications` (транспорт уведомлений, 30 дней).
+- В `db/maintenance/` шесть файлов: `010_retention`, `020_cooling`,
+  `030_versions_checkpoints`, `040_drop_public_langgraph_copies`,
+  `050_notifications_retention`, `060_retention_lag`. Все они — repeatable
+  с checksum в `app.maintenance_migrations`: `cron`/`db-release` пропускает
+  неизменённые и переприменяет изменённые файлы (`make db-status` показывает
+  `maintenance_versions`); функции обязаны быть идемпотентными
+  (`tests/integration/test_db_maintenance_idempotent.py`), ledger проверяет
+  `tests/integration/test_db_maintenance_ledger.py` на одноразовой БД.
 - При занятом advisory-lock `010_retention.sql`, `030_versions_checkpoints.sql`
   и `050_notifications_retention.sql` возвращают `NULL` (проход не
-  выполнялся), а `0`/N — число удалённых строк; `make db-cleanup` печатает
-  NULL пустой ячейкой. `RETURN 0` остаётся только законным «чистить нечего».
+  выполнялся), а `0`/N — число удалённых строк. `make db-cleanup` печатает
+  `result=<N|lock_busy> duration_ms=<ms>`: `NULL` отображается как `lock_busy`,
+  поэтому занятый lock отличим от `0`, а длительность считается по
+  `clock_timestamp()`. Контракт функций (`NULL` при занятом lock) сохранён;
+  `RETURN 0` остаётся только законным «чистить нечего».
+- `maintenance.retention_lag()` (`060_retention_lag.sql`) — read-only
+  `STABLE`-функция без advisory-lock: возвращает `zone`, `eligible_count`,
+  `oldest_eligible_at`, `lag_seconds` по 15 возрастным retention-зонам
+  `010/030/050`, `checkpoints_threads` (единица — тред, а не строка) и
+  `checkpoint_orphan_rows` (без возраста). Условия и интервалы совпадают с
+  `purge_*`; при изменении retention-условий обновляй и функцию. Команда
+  `sh scripts/db/db_manager.sh retention-lag` печатает backlog по зонам
+  (`ORDER BY zone`) и не меняет данные; `060` должен быть применён
+  (`make db-cron`/`db-release`) до её использования.
 - Advisory-ключи retention разведены: `010` — `(72401, 4–14)`, `030` —
   `(72401, 18–19)`, `050` — `(72401, 15)`. Worker (`21`/`22`) и release (`30`)
   живут в отдельных ключах, поэтому параллельные проходы не дают ложный
@@ -67,9 +99,9 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
   `make.exe db-release` под advisory lock, UI/worker DDL не выполняют.
 - **Роли release/runtime:** `sisyphus_migrator` делает DDL и LangGraph
   setup; `sisyphus_user` получает DML после release (`RUNTIME_DB_USER`).
-  `app.schema_migrations` для runtime read-only; DDL от runtime должен
-  падать с `permission denied`. Подробности и команды —
-  `docs/arch/deployment.md`.
+  `app.schema_migrations` и `app.maintenance_migrations` для runtime
+  read-only; DDL от runtime должен падать с `permission denied`. Подробности
+  и команды — `docs/arch/deployment.md`.
 - **Backup/restore:** `make.exe db-backup` (custom-format + checksum) и
   `make.exe db-restore FILE=<dump>` с явным подтверждением. В compose-режиме
   restore перезаписывает БД стенда (`--clean --if-exists`); для restore drill

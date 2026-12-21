@@ -15,8 +15,6 @@ Target создаёт и удаляет вызывающая сторона. К�
 1 — проверка не прошла, 2 — конфигурация или внешняя команда.
 """
 
-# ruff: noqa: E402 - sys.path расширяется до импорта src.*
-
 from __future__ import annotations
 
 import argparse
@@ -30,19 +28,15 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.types.json import Jsonb
 
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts._bootstrap import REPO_ROOT as ROOT
 from scripts._errors import sanitize_error
 from src.agent_core.persistence import (
     REQUIRED_SCHEMA_TABLES,
@@ -54,6 +48,7 @@ from src.infrastructure.config.env import load_env_file
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from typing import LiteralString
 
 _SOURCE_ENV = 'RESTORE_DRILL_SOURCE_DATABASE_URL'
 _TARGET_ENV = 'RESTORE_DRILL_TARGET_DATABASE_URL'
@@ -404,7 +399,10 @@ def _database_size(dsn: str) -> int:
 
 def _count(cur: psycopg.Cursor[Any], table: str, column: str, pattern: str) -> int:
     """Посчитать строки таблицы по префиксу."""
-    cur.execute(f'SELECT count(*) FROM {table} WHERE {column} LIKE %s', (pattern,))  # noqa: S608 - таблица и колонка из статического кода
+    cur.execute(
+        cast('LiteralString', f'SELECT count(*) FROM {table} WHERE {column} LIKE %s'),  # noqa: S608 - таблица и колонка из статического кода
+        (pattern,),
+    )
     row = cur.fetchone()
     return int(row[0]) if row is not None else 0
 

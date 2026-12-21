@@ -128,7 +128,8 @@ async def _refuse_non_empty_copy(dsn: str) -> None:
                     await connection.execute(_INSERT_CHECKPOINT)
                 with pytest.raises(asyncpg.PostgresError) as exc_info:
                     await connection.execute(_MAINTENANCE)
-                assert exc_info.value.sqlstate == 'P0001'
+                error: Any = exc_info.value
+                assert error.sqlstate == 'P0001'
                 assert 'langgraph' in str(exc_info.value)
                 raise _RollbackError
         except _RollbackError:

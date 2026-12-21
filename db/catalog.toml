@@ -16,12 +16,12 @@
 # retention: account | conversation | run | 1 day after run | 6 months | 180 days | 90 days |
 # 30 days | 1 day after expiry | ttl | lifetime | retained.
 # Scope: app.* из миграций и langgraph.* из bootstrap; public.* не входит — LangGraph
-# пишет только в схему langgraph. app.schema_migrations — ledger миграций db_manager.sh,
-# пользовательских данных не содержит.
+# пишет только в схему langgraph. app.schema_migrations и app.maintenance_migrations —
+# ledger'ы db_manager.sh, пользовательских данных не содержат.
 
 [meta]
 scope = 'app.* + langgraph.*'
-excluded = 'public.* (LangGraph пишет в langgraph); app.schema_migrations (ledger миграций)'
+excluded = 'public.* (LangGraph пишет в langgraph); app.schema_migrations, app.maintenance_migrations (ledger-ы миграций)'
 
 # --- identity -----------------------------------------------------------
 

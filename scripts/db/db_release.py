@@ -10,8 +10,6 @@
 `AsyncPostgresSaver/Store.setup()` и минимальную проверку обязательных таблиц.
 """
 
-# ruff: noqa: E402 - sys.path расширяется до импорта src.*
-
 from __future__ import annotations
 
 import os
@@ -26,15 +24,10 @@ from typing import TYPE_CHECKING
 from psycopg import AsyncConnection, sql
 from pydantic import SecretStr
 
-# Прямой запуск (`uv run python scripts/db/db_release.py`) не имеет корня
-# репозитория в sys.path, а импорты проекта — абсолютные `src.*`: без
-# расширения пути импорт падает вне pytest (у него `pythonpath = .`).
-ROOT = Path(__file__).resolve().parents[2]
-if not (ROOT / 'pyproject.toml').is_file():
-    raise SystemExit(f'не найден корень репозитория: {ROOT}')
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
+# Прямой запуск не имеет корня репозитория в sys.path, а импорты проекта —
+# абсолютные `src.*`; bootstrap возвращает проверенный корень.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts._bootstrap import REPO_ROOT as ROOT
 from scripts._errors import sanitize_error
 from src.agent_core.persistence import (
     REQUIRED_SCHEMA_TABLES,
@@ -80,7 +73,7 @@ _WSL_SETUP_SCRIPT = '; '.join(
             'command -v psql >/dev/null 2>&1 || '
             '{ echo "[ERROR] release: в WSL-дистрибутиве нет psql; установите postgresql-client" >&2; exit 98; }'
         ),
-        'IFS= read -r DATABASE_URL',
+        'IFS= read -r DATABASE_URL; DATABASE_URL=$(printf "%s" "$DATABASE_URL" | tr -d "\\r")',
         '[ -n "$DATABASE_URL" ] || { echo "[ERROR] release: не передан DATABASE_URL" >&2; exit 97; }',
         'DB_MODE=direct; export DATABASE_URL DB_MODE',
         'exec sh scripts/db/db_manager.sh setup',
@@ -297,6 +290,12 @@ async def _grant_runtime(dsn: str, role: str) -> None:
             # Ledger миграций — read-only для runtime: checksum-инвариант
             # не должен зависеть от приложения.
             await cur.execute(sql.SQL('REVOKE INSERT, UPDATE, DELETE ON app.schema_migrations FROM {}').format(ident))
+            await cur.execute("SELECT to_regclass('app.maintenance_migrations') IS NOT NULL")
+            maintenance_ledger = await cur.fetchone()
+            if maintenance_ledger is not None and bool(maintenance_ledger[0]):
+                await cur.execute(
+                    sql.SQL('REVOKE INSERT, UPDATE, DELETE ON app.maintenance_migrations FROM {}').format(ident)
+                )
         await connection.commit()
     except Exception:
         await connection.rollback()
