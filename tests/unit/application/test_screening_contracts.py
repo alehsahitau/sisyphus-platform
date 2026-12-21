@@ -17,6 +17,7 @@ from src.application.screening import (
     DecisionAnswer,
     DecisionRequest,
     DecisionResult,
+    Question,
     ScoreQuestion,
     ScreeningContractError,
     validate_result,
@@ -64,11 +65,11 @@ def _result(*answers: DecisionAnswer) -> DecisionResult:
     )
 
 
-def _request(*questions: object, state: dict[str, object] | None = None) -> DecisionRequest:
+def _request(*questions: Question, state: dict[str, object] | None = None) -> DecisionRequest:
     return DecisionRequest(
         task_id='reviewer_gate',
         state=state or {'tool': 'read_document'},
-        questions=questions,  # type: ignore[arg-type]
+        questions=questions,
         context_digest='digest',
     )
 

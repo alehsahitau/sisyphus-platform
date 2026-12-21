@@ -40,7 +40,7 @@ def _duration_of(info: Any) -> float:
     """Извлечь общую длительность записи из ответа модели; `0` — неизвестна."""
     try:
         return float(getattr(info, 'duration', 0.0) or 0.0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0.0
 
 

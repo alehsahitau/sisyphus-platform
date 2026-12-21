@@ -219,7 +219,7 @@ def build_mistral(profile: ProviderProfile) -> BaseChatModel:
             'rate_limiter': resolve_rate_limiter(api),
         }
     )
-    return ChatMistralAI(  # type: ignore[call-arg]  # SDK принимает transport не из типа
+    return ChatMistralAI(
         model=api.model,
         api_key=_resolve_api_key(api),
         timeout=int(api.timeout),

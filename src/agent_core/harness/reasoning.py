@@ -150,7 +150,7 @@ def _is_openai_chat_completions(model: BaseChatModel) -> bool:
     getter = getattr(model, '_get_ls_params', None)
     params = getter() if callable(getter) else {}
     provider = params.get('ls_provider') if isinstance(params, dict) else None
-    return provider == 'openai' and not bool(getattr(model, 'use_responses_api', False))
+    return bool(provider == 'openai' and not bool(getattr(model, 'use_responses_api', False)))
 
 
 def _model_name(model: BaseChatModel) -> str:

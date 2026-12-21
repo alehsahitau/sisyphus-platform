@@ -57,7 +57,7 @@ class _Fetcher:
 
 async def test_web_search_tool_uses_generic_name_and_untrusted_envelope() -> None:
     """`web_search` сохраняет поисковый envelope, provenance и не раскрывает провайдера."""
-    tool = build_web_search_tool(_SearchService())  # type: ignore[arg-type]
+    tool = build_web_search_tool(_SearchService())  # ty: ignore[invalid-argument-type]  # тестовый двойник _SearchService
 
     envelope = await tool.ainvoke({'query': 'current prices'}, config=_CONFIG)
 

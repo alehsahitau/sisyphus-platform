@@ -135,6 +135,7 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         # Без резолвера `required_credentials` остаётся пустым (fail-open приёма):
         # имена ключей — подсказка клиенту, а не условие запуска.
         credentials=RequiredCredentialsResolver(llm=deps.llm_providers, mcp=deps.mcp_servers),
+        trace_context=run_span_context,
     )
     resolve = ResolveApprovalUseCase(
         uow=deps.decision_uow,

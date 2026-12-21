@@ -21,7 +21,7 @@ from src.application.screening.service import (
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Mapping
     from contextlib import AbstractContextManager
 
     from src.application.screening.contracts import ScreeningEvent
@@ -113,7 +113,7 @@ class ScreeningObserver:
         _log.log(level, message, extra=extra)
 
     @contextlib.contextmanager
-    def evaluate_span(self, attributes: Mapping[str, object]) -> Iterator[SpanAttributeUpdater]:
+    def evaluate_span(self, attributes: Mapping[str, object]) -> Generator[SpanAttributeUpdater]:
         """Открыть дочерний спан оценки и фильтровать атрибуты по allowlist."""
         tracer = self._resolve_tracer()
         if tracer is None:

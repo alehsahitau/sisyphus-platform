@@ -231,8 +231,10 @@ def _snippet(item: dict[str, Any]) -> str:
             return ' '.join(parts)[:MAX_RESULT_SNIPPET_CHARS]
     for key in ('summary', 'text'):
         value = item.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()[:MAX_RESULT_SNIPPET_CHARS]
+        if isinstance(value, str):
+            text = str(value).strip()
+            if text:
+                return text[:MAX_RESULT_SNIPPET_CHARS]
     return ''
 
 

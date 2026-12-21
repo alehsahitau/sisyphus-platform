@@ -329,7 +329,7 @@ def test_workspace_queries_validate_input_on_postgres(
             )
             for query, kwargs, expected in cases:
                 with pytest.raises(InvalidCommandError, match=expected):
-                    await query.execute(**kwargs)
+                    await query.execute(**kwargs)  # ty: ignore[invalid-argument-type]  # табличные кейсы с разными типами query
             return [expected for _, _, expected in cases]
         finally:
             await pool.close()

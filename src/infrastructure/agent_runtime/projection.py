@@ -118,10 +118,12 @@ class _ProjectionAccumulator:
     _interrupt_origin_subagent: str = field(default='', init=False)
     _attempts: dict[str, int] = field(default_factory=dict, init=False)
     _think_emitted: dict[str, str] = field(default_factory=dict, init=False)
+    _generated_call_open: bool = field(default=False, init=False)
+    _generated_call_text: str = field(default='', init=False)
 
     def events_for(self, mode: str | None, payload: Any) -> list[RuntimeEvent]:
         """Превратить один чанк стрима в ноль или более событий."""
-        self._collect_usage(payload)
+        self._collect_usage(payload, mode=mode)
         if self.prime_existing and mode == 'values' and not self._primed:
             # Возобновлённый граф присылает всю историю сообщений: её нельзя
             # выдавать за новые действия, но прежние сбои должны попасть в оговорку.
@@ -172,7 +174,7 @@ class _ProjectionAccumulator:
             'total_tokens': self.total_tokens,
         }
 
-    def _collect_usage(self, payload: Any) -> None:
+    def _collect_usage(self, payload: Any, *, mode: str | None = None) -> None:
         """Сложить usage-метаданные без двойного счёта.
 
         Usage может прийти только в последнем чанке с тем же `message.id`, а
@@ -194,13 +196,13 @@ class _ProjectionAccumulator:
                     str(getattr(message, 'content', ''))[:200],
                     tuple(sorted((str(k), str(v)) for k, v in usage_map.items())),
                 )
-            if key not in self._seen_messages:
+            first_seen = key not in self._seen_messages
+            if first_seen:
                 self._seen_messages.add(key)
-                if getattr(message, 'type', None) == 'ai':
-                    self.model_call_count += 1
                 self._collect_tool_outcome(message)
                 for call in getattr(message, 'tool_calls', None) or ():
                     self._log_tool_digest(call)
+            self._register_model_call(message, mode=mode, first_seen=first_seen)
 
             if not usage_map or not any(usage_key in usage_map for usage_key in _USAGE_KEYS):
                 continue
@@ -213,6 +215,46 @@ class _ProjectionAccumulator:
             self.input_tokens += input_tokens
             self.output_tokens += output_tokens
             self.total_tokens += total
+
+    def _register_model_call(self, message: Any, *, mode: str | None, first_seen: bool) -> None:  # noqa: PLR0911 - явные ветки классификации
+        """Посчитать вызов модели один раз на потоковый ответ.
+
+        Сгенерированный `lc_<uuid>` не переносится со стрима в снимок, поэтому
+        один ответ считается по группе: продолжение текста или дельта-чанки не
+        дают нового вызова, а смена ответа после границы — даёт.
+        """
+        message_type = str(getattr(message, 'type', None) or '')
+        is_ai = message_type in {'ai', 'AIMessageChunk'}
+        if not is_ai:
+            self._generated_call_open = False
+            self._generated_call_text = ''
+            return
+        content = _tool_content_text(getattr(message, 'content', ''))
+        message_id = getattr(message, 'id', None)
+        stable_id = isinstance(message_id, str) and bool(message_id) and not _is_generated_message_id(message_id)
+        if stable_id:
+            if first_seen and not (self._generated_call_open and _text_continues(self._generated_call_text, content)):
+                self.model_call_count += 1
+            self._generated_call_open = False
+            self._generated_call_text = ''
+            return
+        if not self._generated_call_open:
+            if not first_seen:
+                return
+            self.model_call_count += 1
+            self._generated_call_open = True
+            self._generated_call_text = content
+            return
+        if not first_seen:
+            return
+        if mode == 'messages' and message_type != 'ai':
+            self._generated_call_text = _merge_stream_text(self._generated_call_text, content)
+            return
+        if _text_continues(self._generated_call_text, content):
+            self._generated_call_text = _merge_stream_text(self._generated_call_text, content)
+            return
+        self.model_call_count += 1
+        self._generated_call_text = content
 
     def last_tool_name(self) -> str:
         """Вернуть имя последнего запущенного инструмента (пусто, если вызовов не было)."""
@@ -250,7 +292,7 @@ class _ProjectionAccumulator:
             return None
         try:
             parsed = json.loads(content)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return None
         return parsed if isinstance(parsed, Mapping) else None
 
@@ -466,7 +508,7 @@ class _ProjectionAccumulator:
         try:
             args_text = json.dumps(masker.mask_any(args), ensure_ascii=False, default=str, indent=2, sort_keys=True)
             preview_format = 'json'
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             args_text = masker.mask(str(args))
             preview_format = 'text'
         return RuntimeEvent(
@@ -587,6 +629,22 @@ class _ProjectionAccumulator:
             },
         )
         return True
+
+
+def _text_continues(previous: str, current: str) -> bool:
+    """Проверить, продолжает ли текущий текст уже открытый потоковый ответ."""
+    if current == previous or not previous or not current:
+        return True
+    return current.startswith(previous) or previous.startswith(current)
+
+
+def _merge_stream_text(previous: str, current: str) -> str:
+    """Обновить накопленный текст ответа снимком или дельта-чанком."""
+    if current.startswith(previous):
+        return current
+    if previous.startswith(current):
+        return previous
+    return previous + current
 
 
 def _tool_content_text(content: Any) -> str:

@@ -164,7 +164,7 @@ async def provision_user(
     del handle  # handle остаётся в сигнатуре composition root; репозиторий уже собран в нём
     existing = await container.user_repo.get_by_username(username)
     if existing is not None:
-        return cast('User', existing)
+        return existing
     return await _register_user(
         container.user_repo,
         user_id=user_id,

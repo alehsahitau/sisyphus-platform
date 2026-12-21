@@ -45,7 +45,7 @@ async def test_llm_extractor_slots_and_prompt_match_domain_registry() -> None:
         for key, spec in DEFAULT_SLOT_REGISTRY.items()
     ]
     captured: list[object] = []
-    extractor = LLMMemoryExtractor(model=_RecordingModel(SimpleNamespace(items=items), captured))  # type: ignore[arg-type]
+    extractor = LLMMemoryExtractor(model=_RecordingModel(SimpleNamespace(items=items), captured))  # ty: ignore[invalid-argument-type]  # тестовый двойник BaseChatModel
 
     extracted = await extractor.aextract('Запомни: мои предпочтения')
 

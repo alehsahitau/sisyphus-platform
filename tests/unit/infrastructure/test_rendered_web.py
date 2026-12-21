@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,7 @@ import pytest
 
 from src.application.errors import SourceUnavailableError
 from src.application.search.dto import FetchedDocument
+from src.infrastructure.http import rendered_web
 from src.infrastructure.http.public_web import HttpPublicWeb
 from src.infrastructure.http.rendered_web import (
     PlaywrightPublicWeb,
@@ -20,9 +22,20 @@ from src.infrastructure.http.rendered_web import (
     _guard_request,
 )
 from src.infrastructure.http.url_guard import UrlGuard
+from src.infrastructure.runtime import run_compatible
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
+
+
+@pytest.fixture(autouse=True)
+def _reset_shared_browser(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Изолировать общий Chromium и browser loop процесса между тестами."""
+    monkeypatch.setattr(rendered_web, '_shared', None)
+    yield
+    if rendered_web._browser_runtime is not None:
+        asyncio.run(rendered_web._shutdown_browser_runtime())
+
 
 #: Страница, которая отдаёт требования только после выполнения JS.
 _JS_PAGE = """<!DOCTYPE html>
@@ -56,13 +69,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *args: object) -> None:
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - сигнатура BaseHTTPRequestHandler
         """Не засорять вывод тестов."""
-        del args
+        del format, args
 
 
 @contextmanager
-def _local_page() -> Iterator[str]:
+def _local_page() -> Generator[str]:
     """Поднять локальный сервер и вернуть URL страницы."""
     server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -169,6 +182,21 @@ async def test_composite_keeps_http_text_when_browser_is_shorter() -> None:
     assert 'http_text_chars' not in document.metadata
 
 
+async def test_composite_aclose_closes_browser_renderer() -> None:
+    """Закрытие композита передаёт `aclose()` браузерному адаптеру."""
+    closed: list[str] = []
+
+    class _ClosableWeb(_FakeWeb):
+        async def aclose(self) -> None:
+            closed.append('browser')
+
+    web = RenderedPublicWeb(http=_FakeWeb(text='short'), browser=_ClosableWeb(text='R'), min_text_chars=600)
+
+    await web.aclose()
+
+    assert closed == ['browser']
+
+
 async def test_browser_rejects_private_host_without_allowlist() -> None:
     """SSRF: localhost запрещён до запуска браузера."""
     web = PlaywrightPublicWeb()
@@ -178,15 +206,29 @@ async def test_browser_rejects_private_host_without_allowlist() -> None:
 
 
 @pytest.mark.browser
-async def test_browser_renders_js_page_end_to_end() -> None:
-    """Страница, требующая JS, читается браузером, а не httpx."""
+def test_browser_renders_js_page_end_to_end() -> None:
+    """Страница, требующая JS, читается браузером поверх рабочего SelectorLoop."""
     with _local_page() as url:
         allowed = frozenset({urlsplit(url).netloc})
-        http_text = (await HttpPublicWeb(extra_allowed_hosts=allowed).fetch(url)).text
-        try:
-            rendered = await PlaywrightPublicWeb(extra_allowed_hosts=allowed).fetch(url)
-        except SourceUnavailableError as exc:
-            pytest.skip(f'Chromium недоступен: {exc.message}')
+
+        async def _scenario() -> tuple[str, FetchedDocument | None, str | None]:
+            http_text = (await HttpPublicWeb(extra_allowed_hosts=allowed).fetch(url)).text
+            web = PlaywrightPublicWeb(extra_allowed_hosts=allowed)
+            rendered: FetchedDocument | None = None
+            failure: str | None = None
+            try:
+                try:
+                    rendered = await web.fetch(url)
+                except SourceUnavailableError as exc:
+                    failure = exc.message
+            finally:
+                await web.aclose()
+            return http_text, rendered, failure
+
+        http_text, rendered, failure = run_compatible(_scenario())
+        if failure is not None:
+            pytest.skip(f'Chromium недоступен: {failure}')
+        assert rendered is not None
 
     assert 'Kubernetes' not in http_text
     assert len(rendered.text) > len(http_text)
@@ -210,7 +252,7 @@ async def test_browser_blocks_non_readonly_request() -> None:
             self.continued = True
 
     route = _Route()
-    await _guard_request(route, UrlGuard(), request_url=route.request.url)  # type: ignore[arg-type]
+    await _guard_request(route, UrlGuard(), request_url=route.request.url)  # ty: ignore[invalid-argument-type]  # тестовый двойник Route
 
     assert route.aborted is True
     assert route.continued is False
@@ -239,6 +281,7 @@ class _FakePage:
 
     def __init__(self) -> None:
         self.url = 'https://example.com/job'
+        self.closed = False
 
     async def goto(self, url: str, *, wait_until: str, timeout: int) -> SimpleNamespace:  # noqa: ASYNC109
         """Вернуть успешный ответ навигации."""
@@ -258,6 +301,10 @@ class _FakePage:
         """Заголовок страницы."""
         return 'Job'
 
+    async def close(self) -> None:
+        """Закрыть страницу."""
+        self.closed = True
+
 
 class _FakeContext:
     """Контекст браузера: фиксирует HTTP- и WebSocket-маршруты."""
@@ -267,6 +314,7 @@ class _FakeContext:
         self.websocket_calls: list[tuple[str, Any]] = []
         self.page = _FakePage()
         self.page_created = False
+        self.closed = False
 
     async def route(self, pattern: str, handler: Any) -> None:
         """Запомнить HTTP-обработчик."""
@@ -281,6 +329,10 @@ class _FakeContext:
         self.page_created = True
         return self.page
 
+    async def close(self) -> None:
+        """Закрыть контекст."""
+        self.closed = True
+
 
 class _FakeBrowser:
     """Браузер с одним контекстом."""
@@ -288,6 +340,10 @@ class _FakeBrowser:
     def __init__(self, context: _FakeContext) -> None:
         self.context = context
         self.closed = False
+
+    def is_connected(self) -> bool:
+        """Браузер считается живым, пока его не закрыли."""
+        return not self.closed
 
     async def new_context(self, *, java_script_enabled: bool) -> _FakeContext:
         """Вернуть контекст."""
@@ -340,6 +396,11 @@ async def test_browser_registers_websocket_blocker(monkeypatch: pytest.MonkeyPat
     await handler(web_socket)
     assert web_socket.connected is False
     assert web_socket.closed == (1008, 'websocket blocked')
+    assert context.closed is True
+    assert context.page.closed is True
+    assert browser.closed is False
+
+    await web.aclose()
     assert browser.closed is True
 
 
@@ -364,6 +425,7 @@ async def test_browser_fails_closed_without_websocket_route_api(monkeypatch: pyt
         await web.fetch('https://example.com/job')
 
     assert context.page_created is False
+    assert context.closed is True
     assert browser.closed is True
 
 

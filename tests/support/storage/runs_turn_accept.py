@@ -34,7 +34,7 @@ class InMemoryTurnAcceptUnitOfWork:
         self._runs = runs
 
     @asynccontextmanager
-    async def begin(self) -> AsyncGenerator[TurnAcceptContext, None]:
+    async def begin(self) -> AsyncGenerator[TurnAcceptContext]:
         """Открыть транзакцию и отдать транзакционно-связанные порты."""
         async with self._conversations.transaction(), self._runs.transaction():
             yield TurnAcceptContext(conversations=self._conversations, runs=self._runs)

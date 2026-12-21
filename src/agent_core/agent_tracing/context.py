@@ -106,7 +106,7 @@ def trace_context(
     user_id: str = '',
     metadata: dict[str, Any] | None = None,
     tags: Sequence[str] | None = None,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Привязать атрибуты к спанам и логам, создаваемым внутри блока.
 
     Синхронизирует OpenInference (`using_attributes`) и контекст логгера
@@ -140,6 +140,8 @@ def trace_context(
             'subagent_depth',
             'worker_id',
             'attempt',
+            'prompt_name',
+            'prompt_version',
         ):
             if key in merged_metadata:
                 log_fields[key] = merged_metadata[key]
@@ -166,7 +168,7 @@ def run_span_context(
     user_id: str = '',
     metadata: dict[str, Any] | None = None,
     tags: Sequence[str] | None = None,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Создать спан запуска и привязать к нему `log_context`.
 
     `run.claim` и `run.execute` — отдельные спаны с общими атрибутами
@@ -191,6 +193,9 @@ def run_span_context(
             'run.worker_id': safe_metadata.get('worker_id'),
             'run.attempt': safe_metadata.get('attempt'),
             'run.phase': phase,
+            'run.status': safe_metadata.get('status'),
+            'run.queue_wait_ms': safe_metadata.get('queue_wait_ms'),
+            'run.checkpoint_ms': safe_metadata.get('checkpoint_ms'),
         }
         for name, value in attributes.items():
             if isinstance(value, (str, bool, int, float)):
@@ -226,7 +231,7 @@ def current_trace_id() -> str | None:
 
 
 @contextlib.contextmanager
-def suppressed_tracing() -> Generator[None, None, None]:
+def suppressed_tracing() -> Generator[None]:
     """Подавить создание спанов внутри блока.
 
     Полезно для служебных LLM-вызовов, которые не должны попадать в трейсы:

@@ -30,6 +30,11 @@ from psycopg.rows import dict_row
 from src.application.errors import IdempotencyConflictError, InvalidCommandError
 from src.application.runs.dto import QueuedRunMessage
 from src.application.runs.queue import QUEUEABLE_RUN_STATUSES, queued_message_fingerprint
+from src.infrastructure.persistence.runs.message_redaction import (
+    CANCEL_QUEUED_MESSAGES_SQL,
+    REDACT_MESSAGES_SQL,
+    REDACTED_CONTENT,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -42,8 +47,6 @@ if TYPE_CHECKING:
 __all__ = ['PostgresRunMessageQueue']
 
 _COLUMNS = 'message_id, run_id, conversation_id, user_id, content, created_at'
-
-_REDACTED = '[redacted]'
 
 
 def _to_message(row: dict[str, Any]) -> QueuedRunMessage:
@@ -229,12 +232,6 @@ class PostgresRunMessageQueue:
         хранить нельзя.
         """
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
-            await cur.execute(
-                'UPDATE app.run_messages SET content = %s, redacted_at = COALESCE(redacted_at, %s) WHERE run_id = %s',
-                (_REDACTED, now, run_id),
-            )
-            await cur.execute(
-                "UPDATE app.run_messages SET state = 'cancelled' WHERE run_id = %s AND state = 'queued'",
-                (run_id,),
-            )
+            await cur.execute(REDACT_MESSAGES_SQL, (REDACTED_CONTENT, now, run_id))
+            await cur.execute(CANCEL_QUEUED_MESSAGES_SQL, (run_id,))
             return int(cur.rowcount or 0)

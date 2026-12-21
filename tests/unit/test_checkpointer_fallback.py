@@ -73,7 +73,7 @@ async def test_persistence_fallback_to_inmemory_when_postgres_connection_fails()
     mock_pool.open = AsyncMock(side_effect=OSError('Connection refused'))
     mock_pool.close = AsyncMock()
 
-    with patch('src.agent_core.persistence.checkpointer.AsyncConnectionPool', return_value=mock_pool):
+    with patch('src.infrastructure.persistence.postgres_pool.AsyncConnectionPool', return_value=mock_pool):
         async with create_persistence_with_fallback(config=cfg) as handle:
             assert handle.backend == PersistenceBackend.IN_MEMORY
             assert isinstance(handle.checkpointer, InMemorySaver)
@@ -116,7 +116,7 @@ async def test_production_unavailable_postgres_fails_instead_of_memory() -> None
     mock_pool.close = AsyncMock()
 
     with (
-        patch('src.agent_core.persistence.checkpointer.AsyncConnectionPool', return_value=mock_pool),
+        patch('src.infrastructure.persistence.postgres_pool.AsyncConnectionPool', return_value=mock_pool),
         pytest.raises(PersistenceUnavailableError, match='OSError'),
     ):
         await init_persistence_with_fallback(config=cfg)
@@ -142,7 +142,7 @@ async def test_persistence_postgres_success_path_with_mocked_pool() -> None:
     mock_store.setup = AsyncMock()
 
     with (
-        patch('src.agent_core.persistence.checkpointer.AsyncConnectionPool', return_value=mock_pool),
+        patch('src.infrastructure.persistence.postgres_pool.AsyncConnectionPool', return_value=mock_pool),
         patch('langgraph.checkpoint.postgres.aio.AsyncPostgresSaver', return_value=mock_saver),
         patch('langgraph.store.postgres.aio.AsyncPostgresStore', return_value=mock_store),
     ):

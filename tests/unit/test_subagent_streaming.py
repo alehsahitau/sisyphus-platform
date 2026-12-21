@@ -102,7 +102,7 @@ def _subagent_entry(
     handle = SimpleNamespace(graph=graph, base_metadata={})
     spec = SubAgentSpec(name='reviewer', description='Проверяет правку документа', system_prompt='Ты ревьюер.')
     return _wrap_compiled_subagent(
-        handle,  # type: ignore[arg-type]  # тестовая подмена AgentHandle
+        handle,  # ty: ignore[invalid-argument-type]  # тестовая подмена AgentHandle
         spec=spec,
         config=AgentRuntimeConfig(),
         depth=0,
@@ -174,7 +174,7 @@ async def test_tool_subagent_interrupt_reports_origin_without_call_id() -> None:
     token = bind_delegation_sink(sink)
     try:
         with pytest.raises(GraphBubbleUp):
-            await _run_subagent(handle, spec=spec, config=AgentRuntimeConfig(), task='проверь', depth=0)  # type: ignore[arg-type]
+            await _run_subagent(handle, spec=spec, config=AgentRuntimeConfig(), task='проверь', depth=0)  # ty: ignore[invalid-argument-type]  # тестовый двойник SimpleNamespace
     finally:
         reset_delegation_sink(token)
 

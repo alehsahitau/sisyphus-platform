@@ -202,5 +202,5 @@ async def test_publish_logs_event_without_artifact_text(caplog: pytest.LogCaptur
     records = [record for record in caplog.records if record.getMessage() == 'уведомление создано']
     assert len(records) == 1
     assert records[0].levelname == 'INFO'
-    assert records[0].kind == 'goal.ready'  # type: ignore[attr-defined]
+    assert records[0].__dict__['kind'] == 'goal.ready'
     assert 'goal-1' not in caplog.text

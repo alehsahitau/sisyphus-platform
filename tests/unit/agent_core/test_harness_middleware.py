@@ -171,8 +171,8 @@ async def test_think_middleware_budget_and_turn_reset() -> None:
     )
 
     cmd = await mw.awrap_tool_call(
-        stub_req,  # type: ignore[arg-type]
-        lambda _: ToolMessage(content='fallback', tool_call_id='call-think-1'),  # type: ignore[arg-type, return-value]
+        stub_req,  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
+        lambda _: ToolMessage(content='fallback', tool_call_id='call-think-1'),  # ty: ignore[invalid-argument-type]  # синхронный двойник callback в тесте
     )
     assert isinstance(cmd, Command)
     assert cmd.update is not None

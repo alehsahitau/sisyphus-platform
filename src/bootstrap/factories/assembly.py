@@ -59,6 +59,7 @@ from src.bootstrap.factories.agent_options import product_agent_options
 from src.bootstrap.factories.agent_stack import build_agent_stack
 from src.bootstrap.factories.auth import build_auth
 from src.bootstrap.factories.engagement import build_engagement, build_support
+from src.bootstrap.factories.internal_mcp import build_internal_mcp
 from src.bootstrap.factories.persistence import resolve_execution_mode
 from src.bootstrap.factories.research import build_research_progress, build_research_services
 from src.bootstrap.factories.runs import RunStackDeps, build_run_stack, memory_context_provider
@@ -81,6 +82,7 @@ from src.infrastructure.support.user_docs import FileDocsCatalog
 
 if TYPE_CHECKING:
     from src.agent_core.persistence import PersistenceHandle
+    from src.application.identity.ports import IdentityUserRepositoryPort
     from src.bootstrap.container import AppContainer
     from src.bootstrap.factories.storage import StorageBundle
 
@@ -148,7 +150,9 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         store=effective_store,
     )
     backend = storage.backend
-    user_repo: Any = storage.users
+    # StorageBundle хранит доменный порт хранения; auth/identity нужен составной
+    # прикладной порт, который реализует тот же адаптер.
+    user_repo = cast('IdentityUserRepositoryPort', storage.users)
     memory_repo = storage.memory
     memory_jobs_repo = storage.memory_jobs
     sessions = storage.sessions
@@ -206,7 +210,8 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     list_goals_query = engagement.list_goals_query
     search_usage = storage.search_usage
     web_search_service = build_web_search_service(usage=search_usage)
-    fetch_tool = build_fetch_document_tool(web=build_public_web())
+    public_web = build_public_web()
+    fetch_tool = build_fetch_document_tool(web=public_web)
     tool_map: dict[str, Any] = {
         **{tool.name: tool for tool in memory_tools},
         **({'search_public_web': build_search_tool(web_search_service)} if web_search_service is not None else {}),
@@ -215,11 +220,14 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     mcp_config = MCPConfig.load()
     mcp_manager = MCPClientManager(mcp_config) if mcp_config.enabled else None
     llm_config = LLMConfig.load()
+    # Шлюз собирается до спек агентов: его scoped-обёртки попадают в spec.tools,
+    # а поздняя support-регистрация добавляет отдельный scope до сборки поддержки.
+    internal_mcp = build_internal_mcp(tool_map)
     agent_stack = build_agent_stack(
         registry=active_registry,
-        tool_map=tool_map,
         llm_config=llm_config,
         mcp_config=mcp_config,
+        internal_mcp=internal_mcp,
         user_llm=storage.user_llm,
         user_mcp=storage.user_mcp,
         mcp_audit=storage.mcp_audit,
@@ -263,6 +271,7 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         journal=operation_journal,
         runs=run_repository,
         events=run_events,
+        internal_mcp=internal_mcp,
     )
     list_agent_options_query = ListAgentOptionsQuery(options=product_agent_options(active_registry))
     # Файловый адаптер справки собирается в composition root: UI и инструменты
@@ -452,6 +461,7 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         run_fallback_reason=fallback_reason,
         product_tools=tuple(tool_map.values()),
         screening_runtime=screening.runtime if screening is not None else None,
+        public_web=public_web,
         mcp_manager=mcp_manager,
         user_mcp_repo=user_mcp_repo,
         user_mcp_service=user_mcp_service,

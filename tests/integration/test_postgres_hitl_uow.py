@@ -568,7 +568,7 @@ def test_decision_survives_requeue_failure(
             )
             result = await resolve.execute(actor_user_id=user_id, proposal_id=proposal_id, decision='approve')
             stored_run = await PostgresRunRepository(pool=pool).get(run_id)
-            failing = ResumeRunUseCase(runs=_FailingRequeueCoordinator(stored_run))  # type: ignore[arg-type]  # двойник читает get и падает на requeue
+            failing = ResumeRunUseCase(runs=_FailingRequeueCoordinator(stored_run))  # ty: ignore[invalid-argument-type]  # двойник читает get и падает на requeue
             with pytest.raises(RuntimeError):
                 await _drain(
                     failing.execute(

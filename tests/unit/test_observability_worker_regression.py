@@ -23,7 +23,7 @@ async def test_worker_guarded_task_logs_unexpected_failure() -> None:
     worker = SimpleNamespace(process=_boom, worker_id='worker-1')
     record = SimpleNamespace(run_id='run-9', attempt=2)
 
-    await RunWorker._process_guarded(worker, record, stop=object())  # type: ignore[arg-type]
+    await RunWorker._process_guarded(worker, record, stop=object())  # ty: ignore[invalid-argument-type]  # тестовый двойник SimpleNamespace
 
     logged = _find(_records(buf), 'запуск завершился сбоем worker-а')
     assert logged['level'] == 'ERROR'

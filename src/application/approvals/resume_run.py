@@ -55,7 +55,7 @@ class ResumeRunUseCase:
         """
         self._runs = runs
 
-    async def execute(self, command: ResumeCommand) -> AsyncGenerator[EventEnvelope, None]:
+    async def execute(self, command: ResumeCommand) -> AsyncGenerator[EventEnvelope]:
         """Зафиксировать решения и секреты, перевести запуск в `accepted`.
 
         Переход в очередь и кратковременные секреты resume пишутся одной

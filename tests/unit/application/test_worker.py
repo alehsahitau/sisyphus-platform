@@ -99,17 +99,19 @@ class _Resumer:
 
 
 class _TerminalThenSlowExecutor(_Executor):
-    """Отдаёт терминал и медленно закрывает поток: окно для «отправить сейчас»."""
+    """Отдаёт терминал и держит поток открытым до внешней отмены."""
 
-    def __init__(self, *, pause: float) -> None:
+    def __init__(self) -> None:
         super().__init__([])
-        self._pause = pause
+        self.terminal_sent = asyncio.Event()
+        self._hold = asyncio.Event()
 
     async def stream(self, request: Any) -> AsyncIterator[RuntimeEvent]:
-        """Терминал сразу, конец потока — с задержкой."""
+        """Терминал сразу, затем поток остаётся открытым до отмены pump."""
         self.requests.append(request)
         yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
-        await asyncio.sleep(self._pause)
+        self.terminal_sent.set()
+        await self._hold.wait()
 
 
 class _TracingExecutor:
@@ -153,18 +155,20 @@ class _PauseThenContinueExecutor(_Executor):
 
 
 class _SlowResumer(_Resumer):
-    """Resume, который отдаёт дельту, «думает» и затем завершает ход."""
+    """Resume, который отдаёт дельту и держит ход открытым до отмены."""
 
-    def __init__(self, events: list[RuntimeEvent], *, delay: float) -> None:
+    def __init__(self, events: list[RuntimeEvent]) -> None:
         super().__init__(events)
-        self._pause = delay
+        self.started = asyncio.Event()
+        self._hold = asyncio.Event()
 
     async def resume(self, request: Any) -> AsyncIterator[RuntimeEvent]:
-        """Отдать первое событие, подождать и продолжить сценарий."""
+        """Отдать первое событие и замолчать, пока поток не прервут."""
         self.requests.append(request)
         first, *rest = self._events
         yield first
-        await asyncio.sleep(self._pause)
+        self.started.set()
+        await self._hold.wait()
         for event in rest:
             yield event
 
@@ -371,7 +375,7 @@ async def test_worker_skips_memory_jobs_after_deletion() -> None:
         resumer=_Resumer([]),
         worker_id='worker-a',
         tombstones=tombstones,
-        memory_jobs=memory_jobs,  # type: ignore[arg-type]
+        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _RecordingMemoryJobs
     )
 
     assert await worker.tick() == 1
@@ -391,7 +395,7 @@ async def test_history_failure_downgrades_completed_run() -> None:
         executor=_Executor(_completed_events()),
         resumer=_Resumer([]),
         worker_id='worker-a',
-        history=_FailingHistory(),  # type: ignore[arg-type]
+        history=_FailingHistory(),  # ty: ignore[invalid-argument-type]  # тестовый двойник _FailingHistory
     )
 
     assert await worker.tick() == 1
@@ -781,7 +785,7 @@ async def test_steer_after_terminal_does_not_cancel_finalize() -> None:
         idempotency_key='k-late',
         limit=3,
     )
-    executor = _TerminalThenSlowExecutor(pause=0.4)
+    executor = _TerminalThenSlowExecutor()
     worker = RunWorker(
         runs=coordinator,
         executor=executor,
@@ -792,7 +796,7 @@ async def test_steer_after_terminal_does_not_cancel_finalize() -> None:
 
     # Act: терминал уже получен, поток ещё не закрыт, приходит «сейчас».
     task = asyncio.create_task(worker.process(claimed))
-    await asyncio.sleep(0.1)
+    await asyncio.wait_for(executor.terminal_sent.wait(), timeout=1.0)
     await coordinator.request_steer(record.run_id)
     await asyncio.wait_for(task, timeout=3.0)
 
@@ -843,7 +847,6 @@ async def test_worker_delivers_queue_during_hitl_resume() -> None:
             RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'продолжаю'}),
             RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value}),
         ],
-        delay=0.5,
     )
     queue = InMemoryRunMessageQueue()
     worker = RunWorker(
@@ -879,7 +882,7 @@ async def test_worker_delivers_queue_during_hitl_resume() -> None:
 
     # Act: «отправить сейчас» приходит во время возобновлённого хода.
     task = asyncio.create_task(worker.process(claimed))
-    await asyncio.sleep(0.1)
+    await asyncio.wait_for(resumer.started.wait(), timeout=1.0)
     assert await coordinator.request_steer(record.run_id) is not None
     await asyncio.wait_for(task, timeout=3.0)
 
@@ -1334,6 +1337,7 @@ async def test_worker_does_not_swallow_control_flow_exception() -> None:
 async def test_run_forever_survives_transient_tick_failure() -> None:
     """Сбой БД в одном тике не останавливает worker: цикл продолжает опрос."""
     calls = {'count': 0}
+    second_call = asyncio.Event()
 
     class _FlakyCoordinator(_LostLeaseCoordinator):
         async def claimable(self, *, limit: int = 10, max_active_per_user: int | None = None) -> list[str]:
@@ -1341,6 +1345,8 @@ async def test_run_forever_survives_transient_tick_failure() -> None:
             calls['count'] += 1
             if calls['count'] == 1:
                 raise RuntimeError('database unavailable')
+            if calls['count'] >= 2:
+                second_call.set()
             return []
 
     flaky, _runs2, _events2, _clock2 = _coordinator(coordinator_type=_FlakyCoordinator)
@@ -1354,7 +1360,7 @@ async def test_run_forever_survives_transient_tick_failure() -> None:
     stop = asyncio.Event()
 
     task = asyncio.create_task(worker.run_forever(stop))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(second_call.wait(), timeout=1.0)
     stop.set()
     await asyncio.wait_for(task, timeout=1.0)
 
@@ -1416,7 +1422,7 @@ async def test_failed_run_does_not_enqueue_memory_jobs() -> None:
         executor=_FailingExecutor(),
         resumer=_Resumer([]),
         worker_id='worker-a',
-        memory_jobs=memory_jobs,  # type: ignore[arg-type]
+        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobs
     )
 
     assert await worker.tick() == 1
@@ -1443,7 +1449,7 @@ async def test_atomic_history_failure_falls_back_to_degraded() -> None:
         resumer=_Resumer([]),
         worker_id='worker-a',
         delta_flush_chars=1,
-        memory_jobs=memory_jobs,  # type: ignore[arg-type]
+        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobs
     )
 
     assert await worker.tick() == 1
@@ -1565,7 +1571,7 @@ async def test_full_db_outage_on_first_finalize_logs_lost_final_reply(
         resumer=_Resumer([]),
         worker_id='worker-a',
         delta_flush_chars=1,
-        memory_jobs=memory_jobs,  # type: ignore[arg-type]
+        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobs
     )
 
     with caplog.at_level(logging.ERROR):
@@ -1589,15 +1595,18 @@ class _SilentExecutor:
     """Исполнитель, который замолкает после первой дельты."""
 
     def __init__(self) -> None:
-        """Инициализировать флаг закрытия потока."""
+        """Инициализировать флаг закрытия потока и событие старта."""
         self.closed = False
+        self.started = asyncio.Event()
+        self._hold = asyncio.Event()
 
     async def stream(self, request: Any) -> AsyncIterator[RuntimeEvent]:
-        """Отдать дельту и замолчать на длительное время."""
+        """Отдать дельту и замолчать до отмены потока."""
         del request
         try:
             yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'думаю'})
-            await asyncio.sleep(5)
+            self.started.set()
+            await self._hold.wait()
             yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
         finally:
             self.closed = True
@@ -1617,7 +1626,7 @@ async def test_cancel_stops_silent_stream_without_next_event() -> None:
     )
 
     task = asyncio.create_task(worker.tick())
-    await asyncio.sleep(0.2)
+    await asyncio.wait_for(executor.started.wait(), timeout=1.0)
     await coordinator.request_cancel(record.run_id)
     await asyncio.wait_for(task, timeout=2.0)
 
@@ -1670,7 +1679,7 @@ async def test_external_cancel_closes_stream_and_child_anext() -> None:
     )
 
     task = asyncio.create_task(worker.tick())
-    await asyncio.sleep(0.2)
+    await asyncio.wait_for(executor.started.wait(), timeout=1.0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -1698,7 +1707,7 @@ async def test_shutdown_stops_silent_stream_without_finalizing() -> None:
     stop = asyncio.Event()
 
     task = asyncio.create_task(worker.tick(stop=stop))
-    await asyncio.sleep(0.2)
+    await asyncio.wait_for(executor.started.wait(), timeout=1.0)
     stop.set()
     await asyncio.wait_for(task, timeout=2.0)
 
@@ -1863,7 +1872,7 @@ async def test_run_worker_does_not_process_memory_jobs_inline() -> None:
         executor=_Executor(_completed_events()),
         resumer=_Resumer([]),
         worker_id='worker-a',
-        memory_jobs=memory_jobs,  # type: ignore[arg-type]
+        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobs
     )
 
     await worker.tick()
@@ -1974,6 +1983,19 @@ async def test_stale_attempt_cannot_write_or_finalize() -> None:
     assert all(item.payload.get('text') != 'чужое' for item in stored_events)
 
 
+def _signal_delta_push(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Разбудить тест после того, как worker положил дельту в буфер."""
+    pushed = asyncio.Event()
+    original = worker_execution._DeltaBuffer.push
+
+    async def _push(buffer: Any, text: str) -> None:
+        await original(buffer, text)
+        pushed.set()
+
+    monkeypatch.setattr(worker_execution._DeltaBuffer, 'push', _push)
+    return pushed
+
+
 class _BarrierExecutor:
     """Исполнитель, который держит запуск до общего сигнала."""
 
@@ -1983,6 +2005,7 @@ class _BarrierExecutor:
         self.active = 0
         self.max_active = 0
         self._guard = asyncio.Lock()
+        self._started_event = asyncio.Event()
 
     async def stream(self, request: Any) -> AsyncIterator[RuntimeEvent]:
         del request
@@ -1990,11 +2013,20 @@ class _BarrierExecutor:
             self.started += 1
             self.active += 1
             self.max_active = max(self.max_active, self.active)
+        self._started_event.set()
         await self.release.wait()
         async with self._guard:
             self.active -= 1
         yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': 'готово'})
         yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+    async def wait_started(self, count: int) -> None:
+        """Дождаться, пока стартует не меньше `count` запусков."""
+        while self.started < count:
+            self._started_event.clear()
+            if self.started >= count:
+                return
+            await self._started_event.wait()
 
 
 async def _accept_many(coordinator: RunCoordinator, count: int) -> list[Any]:
@@ -2027,10 +2059,7 @@ async def test_tick_runs_only_free_slots_and_finishes_them_concurrently() -> Non
     )
 
     first = asyncio.create_task(worker.tick())
-    for _ in range(100):
-        if executor.started >= 2:
-            break
-        await asyncio.sleep(0.01)
+    await asyncio.wait_for(executor.wait_started(2), timeout=2.0)
     assert executor.started == 2
     assert executor.max_active == 2
 
@@ -2098,7 +2127,7 @@ async def test_claim_candidates_hook_limits_tick_to_selected_runs() -> None:
 
     class _PinnedWorker(RunWorker):
         async def _claim_candidates(self, limit: int) -> list[str]:
-            return [records[1].run_id][:limit]
+            return [str(records[1].run_id)][:limit]
 
     worker = _PinnedWorker(
         runs=coordinator,
@@ -2122,6 +2151,7 @@ class _TerminalBeforeShutdown:
 
     def __init__(self, shutdown: asyncio.Event) -> None:
         self._shutdown = shutdown
+        self._hold = asyncio.Event()
 
     async def stream(self, request: Any) -> AsyncIterator[RuntimeEvent]:
         del request
@@ -2130,7 +2160,7 @@ class _TerminalBeforeShutdown:
         # Стрим ещё не закрыт: SIGTERM успевает сработать между терминалом и
         # StopAsyncIteration. Ранний возврат SHUTDOWN потерял бы ответ.
         self._shutdown.set()
-        await asyncio.sleep(0.05)
+        await self._hold.wait()
 
 
 async def test_terminal_is_finalized_when_shutdown_wins_after_terminal() -> None:
@@ -2181,10 +2211,7 @@ async def test_user_run_limit_holds_sixth_run_in_accepted() -> None:
     )
 
     first = asyncio.create_task(worker.tick())
-    for _ in range(100):
-        if executor.started >= 5:
-            break
-        await asyncio.sleep(0.01)
+    await asyncio.wait_for(executor.wait_started(5), timeout=2.0)
     assert executor.started == 5
     running = [await runs.get(record.run_id) for record in records]
     assert sum(1 for item in running if item is not None and item.status is RunStatus.RUNNING) == 5
@@ -2552,9 +2579,10 @@ class _LostLeaseRecordingCoordinator(_RecordingRecordCoordinator):
         return False
 
 
-async def test_cancel_flushes_buffered_delta_tail() -> None:
+async def test_cancel_flushes_buffered_delta_tail(monkeypatch: pytest.MonkeyPatch) -> None:
     """Отмена закрывает батч: хвост доходит до журнала раньше терминала."""
     # Arrange: таймер выключен и порог не достигнут — без хвостового флаша текст потерялся бы.
+    pushed = _signal_delta_push(monkeypatch)
     coordinator, _runs, events, _clock = _coordinator(
         persist_deltas=True,
         lease_seconds=0.3,
@@ -2573,7 +2601,7 @@ async def test_cancel_flushes_buffered_delta_tail() -> None:
 
     # Act
     task = asyncio.create_task(worker.tick())
-    await asyncio.sleep(0.2)
+    await asyncio.wait_for(pushed.wait(), timeout=1.0)
     await coordinator.request_cancel(record.run_id)
     await asyncio.wait_for(task, timeout=2.0)
 
@@ -2594,6 +2622,8 @@ class _SteerableSilentExecutor:
     def __init__(self) -> None:
         """Начать с первого потока."""
         self.streams = 0
+        self.started = asyncio.Event()
+        self._hold = asyncio.Event()
 
     async def inject_messages(self, request: Any, *, messages: tuple[tuple[str, str], ...]) -> int:
         """Подтвердить приём сообщений (порт «отправить сейчас»)."""
@@ -2608,12 +2638,14 @@ class _SteerableSilentExecutor:
             yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
             return
         yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'думаю'})
-        await asyncio.sleep(5)
+        self.started.set()
+        await self._hold.wait()
 
 
-async def test_steer_flushes_buffered_delta_tail() -> None:
+async def test_steer_flushes_buffered_delta_tail(monkeypatch: pytest.MonkeyPatch) -> None:
     """«Отправить сейчас» закрывает батч, не теряя уже полученный текст."""
     # Arrange
+    pushed = _signal_delta_push(monkeypatch)
     coordinator, _runs, events, _clock = _coordinator(
         persist_deltas=True,
         lease_seconds=0.3,
@@ -2634,7 +2666,7 @@ async def test_steer_flushes_buffered_delta_tail() -> None:
 
     # Act
     task = asyncio.create_task(worker.tick())
-    await asyncio.sleep(0.2)
+    await asyncio.wait_for(pushed.wait(), timeout=1.0)
     await coordinator.request_steer(record.run_id)
     await asyncio.wait_for(task, timeout=2.0)
 
@@ -2653,14 +2685,16 @@ async def test_steer_flushes_buffered_delta_tail() -> None:
 class _StreamOnlyExecutor:
     """Исполнитель без способности `RunSteeringPort`: только поток событий."""
 
-    def __init__(self, *, pause: float) -> None:
-        self._pause = pause
+    def __init__(self) -> None:
         self.requests: list[Any] = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
 
     async def stream(self, request: Any) -> AsyncIterator[RuntimeEvent]:
-        """Записать запрос, выдержать паузу и завершить ход."""
+        """Записать запрос, дождаться разрешения и завершить ход."""
         self.requests.append(request)
-        await asyncio.sleep(self._pause)
+        self.started.set()
+        await self.release.wait()
         yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
 
 
@@ -2688,7 +2722,7 @@ async def test_steer_ignored_by_executor_without_steering_capability() -> None:
         idempotency_key='k-no-steering',
         limit=3,
     )
-    executor = _StreamOnlyExecutor(pause=1.0)
+    executor = _StreamOnlyExecutor()
     worker = RunWorker(
         runs=coordinator,
         executor=executor,
@@ -2699,8 +2733,9 @@ async def test_steer_ignored_by_executor_without_steering_capability() -> None:
 
     # Act: «отправить сейчас» приходит, пока поток ещё читается.
     task = asyncio.create_task(worker.tick())
-    await asyncio.sleep(0.1)
+    await asyncio.wait_for(executor.started.wait(), timeout=1.0)
     assert await coordinator.request_steer(record.run_id) is True
+    executor.release.set()
     await asyncio.wait_for(task, timeout=3.0)
 
     # Assert: поток один, запуск завершён, очередь снята финалом.

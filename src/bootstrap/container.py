@@ -83,18 +83,22 @@ if TYPE_CHECKING:
         ListApiTokensQuery,
         RevokeApiTokenUseCase,
     )
-    from src.application.identity.auth import SessionAuthService
     from src.application.identity.data_lifecycle import DeleteAccountUseCase
     from src.application.identity.lifecycle import DisableUserUseCase
     from src.application.identity.password_reset import RequestPasswordResetUseCase, ResetPasswordUseCase
-    from src.application.identity.ports import DeletionLedgerPort
+    from src.application.identity.ports import (
+        DeclarativeMemoryStorePort,
+        DeletionLedgerPort,
+        IdentityUserRepositoryPort,
+        SessionAuthPort,
+    )
     from src.application.identity.registration import RegisterUserUseCase
     from src.application.identity.selection import ResolveAgentSelectionUseCase
     from src.application.identity.user_locale import SetLocaleUseCase
     from src.application.identity.user_palette import SetPaletteUseCase
     from src.application.llm.ports import UserLLMProviderRepositoryPort
     from src.application.llm.service import UserLLMProviderService
-    from src.application.mcp.ports import MCPAuditPort, UserMCPRepositoryPort
+    from src.application.mcp.ports import MCPAuditPort, MCPCredentialStorePort, UserMCPRepositoryPort
     from src.application.mcp.service import UserMCPService
     from src.application.memory.jobs import MemoryJobService
     from src.application.memory.jobs_ports import MemoryJobRepositoryPort
@@ -135,16 +139,15 @@ if TYPE_CHECKING:
     )
     from src.application.runs.turn import AcceptTurnUseCase
     from src.application.runs.worker import RunWorker
-    from src.application.search.ports import WebSearchUsagePort
+    from src.application.search.ports import PublicWebPort, WebSearchUsagePort
     from src.application.search.service import WebSearchService
+    from src.application.shared.ports import AgentRuntimeCachePort
+    from src.application.speech.service import SpeechTranscriptionService
     from src.application.support.docs import UserDocsService
-    from src.bootstrap.agents.user_agents import UserAgentProvider
     from src.domain.entities import User
     from src.infrastructure.config import MemoryConfig, RunExecutionConfig
-    from src.infrastructure.mcp import InMemoryMCPCredentialStore, MCPClientManager
-    from src.infrastructure.persistence import DeclarativeMemoryStoreAdapter
+    from src.infrastructure.mcp import MCPClientManager
     from src.infrastructure.screening.policy import ScreeningRuntimePolicy
-    from src.infrastructure.speech.transcriber import WhisperTranscriber
 
 _log = get_logger(__name__)
 
@@ -203,9 +206,9 @@ class AppContainer:
 
     Attributes:
         registry: Единый реестр спецификаций и графов агентов (`AgentRegistry`).
-        user_repo: Учётные записи из storage-bundle; `Any` покрывает auth и provisioning API.
-        memory_store: Адаптер декларативной памяти (`DeclarativeMemoryStoreAdapter`).
-        auth_service: Сервис аутентификации и серверных сессий (`SessionAuthService`).
+        user_repo: Составной прикладной порт учётной записи (`IdentityUserRepositoryPort`).
+        memory_store: Порт очистки legacy-копии пользовательских данных в Store (`DeclarativeMemoryStorePort`).
+        auth_service: Порт сессионной аутентификации для UI (`SessionAuthPort`).
         api_token_auth_service: Проверка CLI-токена для Bearer-запросов `/api/v1`.
         create_api_token_use_case: Выдача CLI-токена владельцу cookie-сессии.
         list_api_tokens_query: Список токенов владельца без хеша и сырого значения.
@@ -257,12 +260,13 @@ class AppContainer:
         cancel_run_use_case: Durable-отмена запуска (сразу или кооперативно).
         expire_stale_proposals_use_case: TTL/погашение proposals зависших запусков.
         screening_runtime: Рантайм screening-слоя (kill switch); `None`, если слой выключен.
+        public_web: Публичный веб-адаптер процесса; закрывается в `aclose()`.
     """
 
     registry: AgentRegistry
-    user_repo: Any
-    memory_store: DeclarativeMemoryStoreAdapter
-    auth_service: SessionAuthService
+    user_repo: IdentityUserRepositoryPort
+    memory_store: DeclarativeMemoryStorePort
+    auth_service: SessionAuthPort
     #: Проверка CLI-токена (Bearer `/api/v1`); используется только ASGI-barrier'ом.
     api_token_auth_service: ApiTokenAuthService
     create_api_token_use_case: CreateApiTokenUseCase
@@ -339,10 +343,12 @@ class AppContainer:
     user_mcp_service: UserMCPService
     user_llm_repo: UserLLMProviderRepositoryPort
     user_llm_service: UserLLMProviderService
-    mcp_credentials: InMemoryMCPCredentialStore
+    #: Сессионные ключи MCP (только память процесса); очистка — прикладным сценарием.
+    mcp_credentials: MCPCredentialStorePort
     mcp_audit_repo: MCPAuditPort
-    user_agent_provider: UserAgentProvider
-    transcription_service: WhisperTranscriber
+    user_agent_provider: AgentRuntimeCachePort
+    #: Прикладной фасад локального STT: лимит записи и распознавание без деталей адаптера.
+    transcription_service: SpeechTranscriptionService
     proposals: ProposalRepositoryPort
     proposal_service: ProposalService
     resolve_approval_use_case: ResolveApprovalUseCase
@@ -366,6 +372,8 @@ class AppContainer:
     mcp_manager: MCPClientManager | None = None
     #: Рантайм screening-слоя: kill switch и снимок политики; `None` — слой выключен.
     screening_runtime: ScreeningRuntimePolicy | None = None
+    #: Публичный веб-адаптер процесса; `aclose()` закрывает его браузерный fallback.
+    public_web: PublicWebPort | None = None
     #: Инструменты, обнаруженные у MCP-серверов (пусто, если слой выключен).
     mcp_tools: tuple[Any, ...] = ()
     #: Диагностика рантайма для UI без доступа к адаптерам.
@@ -507,9 +515,13 @@ class AppContainer:
         await process_memory_jobs(self)
 
     async def aclose(self) -> None:
-        """Закрыть ресурсы MCP и персистентности (идемпотентно)."""
+        """Закрыть ресурсы MCP, браузерного веба и персистентности (идемпотентно)."""
         if self.mcp_manager is not None:
             await self.mcp_manager.aclose()
+        if self.public_web is not None:
+            close = getattr(self.public_web, 'aclose', None)
+            if close is not None:
+                await close()
         await self.persistence_handle.aclose()
         self._runtime_initialized = False
 

@@ -54,7 +54,7 @@ def _command(**overrides: object) -> CreateGoalCommand:
         'profile_version': 3,
     }
     values.update(overrides)
-    return CreateGoalCommand(**values)  # type: ignore[arg-type]
+    return CreateGoalCommand(**values)  # ty: ignore[invalid-argument-type]  # динамический payload теста
 
 
 async def test_create_requires_complete_card() -> None:

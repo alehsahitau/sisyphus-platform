@@ -11,7 +11,7 @@ from langgraph.checkpoint.postgres.base import BasePostgresSaver
 from langgraph.store.postgres.base import BasePostgresStore
 
 from src.agent_core.persistence import PersistenceConfig
-from src.agent_core.persistence.checkpointer import _connection_kwargs
+from src.infrastructure.persistence.postgres_pool import connection_kwargs
 
 _ADVISORY_LOCK_RE = re.compile(r'pg_try_advisory_xact_lock\(72401,\s*(\d+)\)')
 _BUSY_BRANCH_RE = re.compile(r'IF NOT pg_try_advisory_xact_lock\(72401,\s*\d+\) THEN\s*RETURN\s+(\w+);')
@@ -215,5 +215,5 @@ def test_prepared_statements_env_overrides_nested_pool(monkeypatch: pytest.Monke
 
 def test_connection_kwargs_disable_prepared_statements() -> None:
     """Флаг пула доводится до kwargs соединения, а не только до конфига."""
-    assert _connection_kwargs(prepared_statements=True)['prepare_threshold'] == 0
-    assert _connection_kwargs(prepared_statements=False)['prepare_threshold'] is None
+    assert connection_kwargs(prepared_statements=True)['prepare_threshold'] == 0
+    assert connection_kwargs(prepared_statements=False)['prepare_threshold'] is None

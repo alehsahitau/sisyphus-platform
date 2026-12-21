@@ -97,7 +97,7 @@ async def test_forget_all_logs_updated_memory_rowcount(monkeypatch: pytest.Monke
     """В лог попадает число удалённых записей, а не `rowcount` UPSERT состояния."""
     # Arrange
     cursor = _FakeCursor(update_count=4, epoch_row={'memory_epoch': 7})
-    repository = PostgresMemoryRepository(pool=_FakePool(_FakeConnection(cursor)))  # type: ignore[arg-type]
+    repository = PostgresMemoryRepository(pool=_FakePool(_FakeConnection(cursor)))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
     recorder = _LogRecorder()
     monkeypatch.setattr(memory_module, '_log', recorder)
 
@@ -119,7 +119,7 @@ async def test_state_returns_default_without_creating_row() -> None:
     """Отсутствие строки состояния читается как дефолт и не пишет в БД."""
     # Arrange
     cursor = _FakeCursor()
-    repository = PostgresMemoryRepository(pool=_FakePool(_FakeConnection(cursor)))  # type: ignore[arg-type]
+    repository = PostgresMemoryRepository(pool=_FakePool(_FakeConnection(cursor)))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     # Act
     state = await repository.state(user_id='usr_new')

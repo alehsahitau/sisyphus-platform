@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 from tests.support.storage import (
@@ -20,9 +21,9 @@ from src.application.memory.extraction import DeterministicMemoryExtractor
 from src.application.memory.jobs import MemoryJobService
 from src.application.memory.service import MemoryPolicy, MemoryService
 from src.application.runs.coordinator import RunCoordinator
-from src.application.tasks import NullOutcomeSink, TaskLease, TaskOutcome, TaskOutcomeKind, TaskType
+from src.application.tasks import NullOutcomeSink, RunTaskHandler, TaskLease, TaskOutcome, TaskOutcomeKind, TaskType
 from src.application.tasks.memory_queue import MemoryOutcomeSink, MemoryTaskHandler, MemoryTaskQueue
-from src.application.tasks.run_queue import RunTaskQueue
+from src.application.tasks.run_queue import RunTaskLease, RunTaskQueue
 from src.infrastructure.logging import clear_log_context
 
 _NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
@@ -107,6 +108,77 @@ async def test_run_queue_maps_claim_heartbeat_and_reconcile() -> None:
     assert await queue.backfill(now=clock.now, limit=10) == 0
 
 
+async def test_run_queue_removes_per_run_reads_and_reuses_claim_record() -> None:
+    """Очередь читает кандидатов одним батчем, а handler получает запись из claim."""
+
+    class _CountingCoordinator(RunCoordinator):
+        def __init__(self, *, runs: Any, events: Any, clock: Any) -> None:
+            super().__init__(runs=runs, events=events, clock=clock)
+            self.get_calls: list[str] = []
+            self.get_many_calls: list[list[str]] = []
+            self.claim_calls: list[str] = []
+
+        async def get(self, run_id: str) -> Any:
+            self.get_calls.append(run_id)
+            return await super().get(run_id)
+
+        async def get_many(self, run_ids: Any) -> Any:
+            self.get_many_calls.append(list(run_ids))
+            return await super().get_many(run_ids)
+
+        async def claim(self, run_id: str, **kwargs: Any) -> Any:
+            self.claim_calls.append(run_id)
+            return await super().claim(run_id, **kwargs)
+
+    class _Worker:
+        def __init__(self) -> None:
+            self.processed: list[Any] = []
+
+        async def process(self, record: Any, *, stop: Any = None) -> None:
+            del stop
+            self.processed.append(record)
+
+    # Arrange: два accepted-запуска с сохранённым входом.
+    clock = _Clock(_NOW)
+    repo = InMemoryRunRepository()
+    coordinator = _CountingCoordinator(
+        runs=repo,
+        events=InMemoryRunEventStore(runs=repo),
+        clock=clock,
+    )
+    accepted = []
+    for index in range(2):
+        record = await coordinator.accept(
+            conversation_id=f'conv-{index}',
+            thread_id=f'conv-{index}',
+            user_id='usr-1',
+            agent_id='assistant',
+            run_id=f'run-{index}',
+        )
+        await coordinator.save_input(run_id=record.run_id, prompt=f'ход {index}')
+        accepted.append(record)
+    queue = RunTaskQueue(runs=coordinator, worker_id='worker-a')
+
+    # Act: список кандидатов, claim и handler.
+    tasks = await queue.list_claimable(now=_NOW, limit=10)
+    leases = [await queue.claim(task, now=_NOW, lease_seconds=30) for task in tasks]
+    worker = _Worker()
+    handler = RunTaskHandler(runs=coordinator, worker=worker)  # ty: ignore[invalid-argument-type]  # тестовый двойник _Worker
+    assert leases[0] is not None
+    await handler.execute(tasks[0], leases[0], NullOutcomeSink())
+
+    # Assert: ни одного одиночного get; одна пачка на список и запись из claim.
+    assert [task.task_id for task in tasks] == ['run-0', 'run-1']
+    assert coordinator.get_calls == []
+    assert coordinator.get_many_calls == [['run-0', 'run-1']]
+    assert coordinator.claim_calls == ['run-0', 'run-1']
+    assert isinstance(leases[0], RunTaskLease)
+    assert leases[0].record is not None
+    assert [record.run_id for record in worker.processed] == ['run-0']
+    assert await queue.claim(tasks[0], now=_NOW, lease_seconds=30) is None
+    assert coordinator.get_calls == []
+
+
 async def test_memory_queue_precheck_claim_and_outcome() -> None:
     """Memory-адаптер: write_paused не claim'ится, CAS не даёт второго claim."""
     clock = _Clock(_NOW)
@@ -157,7 +229,7 @@ async def test_memory_queue_backfill_delegates_to_service() -> None:
             assert limit == 7
             return 3
 
-    queue = MemoryTaskQueue(service=_Service())  # type: ignore[arg-type]
+    queue = MemoryTaskQueue(service=_Service())  # ty: ignore[invalid-argument-type]  # тестовый двойник _Service
 
     assert await queue.backfill(now=_NOW, limit=7) == 3
     assert await queue.reconcile_ownership(now=_NOW) == 0

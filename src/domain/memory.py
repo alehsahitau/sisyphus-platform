@@ -216,12 +216,15 @@ class SlotRegistry:
     @staticmethod
     def _validate_scalar(spec: SlotSpec, value: Any) -> str:
         """Проверить скалярное значение по простой схеме."""
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str):
+            raise ValueError(f'Слот {spec.key!r} ожидает непустую строку')
+        text = str(value).strip()
+        if not text:
             raise ValueError(f'Слот {spec.key!r} ожидает непустую строку')
         allowed = spec.value_schema.get('enum')
         if isinstance(allowed, list) and value not in allowed:
             raise ValueError(f'Слот {spec.key!r}: допустимые значения {allowed}')
-        return value.strip()
+        return text
 
     @staticmethod
     def _as_list(value: Any) -> list[str]:

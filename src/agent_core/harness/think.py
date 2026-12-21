@@ -29,7 +29,7 @@ from src.infrastructure.logging import get_logger
 from src.infrastructure.masking import mask_text
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from langchain.agents.middleware.types import ExtendedModelResponse, ToolCallRequest
 
@@ -163,7 +163,7 @@ class ThinkMiddleware(AgentMiddleware[Any, Any, Any]):
         self.max_thought_chars = max_thought_chars
         self.ack_message = ack_message
         self._tool_description = tool_description
-        self.tools: list[BaseTool] = [self._build_tool()] if self.enabled else []
+        self.tools: Sequence[BaseTool] = [self._build_tool()] if self.enabled else []
 
     def _build_tool(self) -> StructuredTool:
         """Собрать клиентский no-op инструмент `think`."""

@@ -60,7 +60,7 @@ async def delete_thread_state(cur: Any, thread_ids: Sequence[str]) -> int:
                 f'DELETE FROM {schema}.{table} WHERE thread_id = ANY(%s)',  # noqa: S608 - схема и таблица из статических кортежей
                 (list(thread_ids),),
             )
-            removed += max(cur.rowcount, 0)
+            removed += max(int(cur.rowcount or 0), 0)
     return removed
 
 
@@ -87,5 +87,5 @@ async def delete_store_prefix(cur: Any, prefix: str) -> int:
             f'DELETE FROM {schema}.store WHERE starts_with(prefix, %s)',  # noqa: S608 - схема из статического кортежа
             (prefix,),
         )
-        removed += max(cur.rowcount, 0)
+        removed += max(int(cur.rowcount or 0), 0)
     return removed

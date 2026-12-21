@@ -8,15 +8,11 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 from pydantic import Field, SecretStr
 
 from src.infrastructure.config.app_config import BaseAppConfig, ConfigSection
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
 
 __all__ = ['GithubSection', 'SupportConfig']
 
@@ -38,7 +34,7 @@ class SupportConfig(BaseAppConfig):
     """Настройки поддержки; файл существует, когда включает GitHub-обращения."""
 
     model_config = BaseAppConfig.build_config(env_prefix='SUPPORT_')
-    config_files: ClassVar[Sequence[str | Path]] = ('config/support.toml',)
+    config_files: ClassVar[tuple[str, ...]] = ('config/support.toml',)
 
     github: GithubSection = Field(default_factory=GithubSection)
 

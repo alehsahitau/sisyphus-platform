@@ -38,7 +38,7 @@ async def test_worker_dispatches_to_unified_mode_through_shared_flag(monkeypatch
     monkeypatch.setattr(task_worker, 'run_task_worker', _run_task)
     container = object()
 
-    assert await worker.run_worker(container) == 7  # type: ignore[arg-type]
+    assert await worker.run_worker(container) == 7  # ty: ignore[invalid-argument-type]  # тестовый двойник object
     assert calls == [container]
 
 

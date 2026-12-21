@@ -67,7 +67,7 @@ async def test_list_context_records_filters_and_limits_in_sql() -> None:
     """Pinned-проекция фильтрует status/confirmed/pinned/scope и LIMIT в SQL."""
     # Arrange
     cursor = _FakeCursor(rows=[])
-    repository = PostgresMemoryRepository(pool=_FakePool(cursor))  # type: ignore[arg-type]
+    repository = PostgresMemoryRepository(pool=_FakePool(cursor))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     # Act
     records = await repository.list_context_records(
@@ -93,7 +93,7 @@ async def test_record_projection_event_is_idempotent_in_single_statement() -> No
     """Событие проекции вставляется только через NOT EXISTS по ревизии/эпохе."""
     # Arrange
     cursor = _FakeCursor(one={'event_id': 'e-1'})
-    repository = PostgresMemoryRepository(pool=_FakePool(cursor))  # type: ignore[arg-type]
+    repository = PostgresMemoryRepository(pool=_FakePool(cursor))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     # Act
     inserted = await repository.record_projection_event(
@@ -118,7 +118,7 @@ async def test_record_projection_event_reports_not_inserted() -> None:
     """Пустой RETURNING означает, что событие этой ревизии уже записано."""
     # Arrange
     cursor = _FakeCursor(one=None)
-    repository = PostgresMemoryRepository(pool=_FakePool(cursor))  # type: ignore[arg-type]
+    repository = PostgresMemoryRepository(pool=_FakePool(cursor))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     # Act
     inserted = await repository.record_projection_event(
@@ -137,7 +137,7 @@ async def test_memory_jobs_list_claimable_filters_write_paused_in_sql() -> None:
     """Claimable-выборка memory jobs отсекает паузу записи подзапросом."""
     # Arrange
     cursor = _FakeCursor(rows=[])
-    repository = PostgresMemoryJobRepository(pool=_FakePool(cursor))  # type: ignore[arg-type]
+    repository = PostgresMemoryJobRepository(pool=_FakePool(cursor))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     # Act
     jobs = await repository.list_claimable(now=_NOW, limit=5)
@@ -154,7 +154,7 @@ async def test_memory_jobs_suppress_many_is_single_unnest_statement() -> None:
     """Пакетный suppression выполняется одним INSERT ... SELECT FROM unnest."""
     # Arrange
     cursor = _FakeCursor()
-    repository = PostgresMemoryJobRepository(pool=_FakePool(cursor))  # type: ignore[arg-type]
+    repository = PostgresMemoryJobRepository(pool=_FakePool(cursor))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     # Act
     await repository.suppress_many(

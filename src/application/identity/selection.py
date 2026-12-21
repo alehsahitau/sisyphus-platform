@@ -10,9 +10,8 @@ from src.domain.llm_provider import PROVIDER_ID_PATTERN
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from typing import Any
 
-    from src.application.identity.ports import AgentRegistryPort
+    from src.application.identity.ports import AgentRegistryPort, AgentSpecView
 
 #: Префикс команды выбора агента (`agent.select.<agent_id>`).
 STARTER_AGENT_COMMAND_PREFIX = 'agent.select.'
@@ -39,13 +38,25 @@ class ResolveAgentSelectionUseCase:
         default_provider: str = 'ollama',
         default_models: Mapping[str, str] | None = None,
         allow_user_providers: bool = True,
+        legacy_agent_aliases: Mapping[str, str] | None = None,
     ) -> None:
-        """Инициализировать `ResolveAgentSelectionUseCase`."""
+        """Инициализировать `ResolveAgentSelectionUseCase`.
+
+        Args:
+            registry: Реестр спек агентов.
+            allowed_providers: Разрешённые профили моделей.
+            default_provider: Профиль провайдера по умолчанию.
+            default_models: Модель по умолчанию для провайдера.
+            allow_user_providers: Разрешать ли пользовательские провайдеры.
+            legacy_agent_aliases: Карта старых `agent_id` → актуальный агент;
+                применяется к выбору любого источника до ACL-проверки.
+        """
         self._registry = registry
-        self._allowed_providers = frozenset(allowed_providers)
-        self._default_provider = default_provider
-        self._default_models = dict(default_models or {})
+        self._allowed_providers: frozenset[str] = frozenset(allowed_providers)
+        self._default_provider: str = default_provider
+        self._default_models: dict[str, str] = dict(default_models or {})
         self._allow_user_providers = allow_user_providers
+        self._legacy_agent_aliases: dict[str, str] = dict(legacy_agent_aliases or {})
 
     def execute(self, request: SelectionRequest) -> SelectionResult:
         """Разрешить и провалидировать выбор агента, провайдера и уровня reasoning.
@@ -62,6 +73,8 @@ class ResolveAgentSelectionUseCase:
             ValueError: Если передан недопустимый провайдер или режим reasoning.
         """
         candidate_agent, source = self._pick_agent_candidate(request)
+        if candidate_agent:
+            candidate_agent = self._legacy_agent_aliases.get(candidate_agent, candidate_agent)
         spec = self._registry.check_access(candidate_agent, user_role=request.user_role)
         resolved_agent_id = spec.name
 
@@ -79,7 +92,7 @@ class ResolveAgentSelectionUseCase:
             source=source,
         )
 
-    def _resolve_model(self, modes: dict[str, str], spec: Any) -> tuple[str, str]:
+    def _resolve_model(self, modes: dict[str, str], spec: AgentSpecView) -> tuple[str, str]:
         """Разобрать `modes.model` как `provider` или `provider:model`.
 
         Raises:
@@ -89,7 +102,8 @@ class ResolveAgentSelectionUseCase:
         raw = (modes.get('model') or '').strip()
         provider, model = raw, ''
         if ':' in raw:
-            provider, model = (part.strip() for part in raw.split(':', 1))
+            provider_part, _, model_part = raw.partition(':')
+            provider, model = provider_part.strip(), model_part.strip()
         if not provider:
             provider = (spec.provider or self._default_provider).strip().lower()
         provider = 'ollama' if provider in {'qwen3', 'ollama'} else provider

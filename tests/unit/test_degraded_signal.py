@@ -55,7 +55,7 @@ def test_model_call_limit_marks_degradation(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(_BaseModelCallLimit, 'before_model', lambda self, state, runtime: {'jump_to': 'end'})
 
-    result = middleware.before_model({}, None)  # type: ignore[arg-type]
+    result = middleware.before_model({}, None)  # ty: ignore[invalid-argument-type]  # middleware не использует runtime в этом тесте
 
     assert result == {'jump_to': 'end'}
     assert degraded_reason() == 'model_call_limit'
@@ -69,7 +69,7 @@ def test_tool_call_limit_marks_degradation(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(_BaseToolCallLimit, 'after_model', lambda self, state, runtime: {'messages': []})
 
-    middleware.after_model({}, None)  # type: ignore[arg-type]
+    middleware.after_model({}, None)  # ty: ignore[invalid-argument-type]  # middleware не использует runtime в этом тесте
 
     assert degraded_reason() == 'tool_call_limit'
     reset_degraded()

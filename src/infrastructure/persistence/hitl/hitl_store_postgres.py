@@ -109,7 +109,7 @@ class _PoolBound:
         self._conn = conn
 
     @asynccontextmanager
-    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any], None]:
+    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any]]:
         """Вернуть транзакционное соединение либо взять новое из пула."""
         if self._conn is not None:
             yield self._conn
@@ -118,7 +118,7 @@ class _PoolBound:
             yield conn
 
     @asynccontextmanager
-    async def _transaction(self, conn: AsyncConnection[Any]) -> AsyncGenerator[None, None]:
+    async def _transaction(self, conn: AsyncConnection[Any]) -> AsyncGenerator[None]:
         """Открыть транзакцию только для самостоятельного соединения."""
         if self._conn is not None:
             yield
@@ -410,6 +410,27 @@ class PostgresProposalRepository(_PoolBound):
             rows = await cur.fetchall()
         return tuple(_to_proposal(row) for row in rows)
 
+    async def list_by_runs(self, *, run_ids: Sequence[str]) -> dict[str, tuple[Proposal, ...]]:
+        """Вернуть предложения набора запусков одним SELECT с группировкой по run_id."""
+        ids = list(dict.fromkeys(run_ids))
+        if not ids:
+            return {}
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT {_PROPOSAL_COLUMNS} FROM app.proposals
+                 WHERE run_id = ANY(%s)
+                 ORDER BY run_id, created_at, action_index
+                """,
+                (ids,),
+            )
+            rows = await cur.fetchall()
+        grouped: dict[str, list[Proposal]] = {}
+        for row in rows:
+            proposal = _to_proposal(row)
+            grouped.setdefault(proposal.run_id, []).append(proposal)
+        return {run_id: tuple(grouped[run_id]) for run_id in ids if run_id in grouped}
+
     async def expire_pending_by_run(self, *, run_id: str, now: datetime) -> int:
         """Погасить все `pending`-предложения запуска."""
         async with self._connection() as conn, conn.cursor() as cur:
@@ -434,6 +455,46 @@ class PostgresProposalRepository(_PoolBound):
                  LIMIT %s
                 """,
                 (ProposalStatus.PENDING.value, max(0, limit)),
+            )
+            rows = await cur.fetchall()
+        return tuple(_to_proposal(row) for row in rows)
+
+    async def list_run_ids_with_pending(self, *, run_ids: Sequence[str]) -> tuple[str, ...]:
+        """Вернуть id запусков набора, у которых есть `pending`-предложение."""
+        ids = list(dict.fromkeys(run_ids))
+        if not ids:
+            return ()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT DISTINCT run_id FROM app.proposals
+                 WHERE run_id = ANY(%s) AND status = %s
+                 ORDER BY run_id
+                """,
+                (ids, ProposalStatus.PENDING.value),
+            )
+            rows = await cur.fetchall()
+        return tuple(str(row['run_id']) for row in rows)
+
+    async def expire_pending_many(self, proposal_ids: Sequence[str], *, now: datetime) -> tuple[Proposal, ...]:
+        """Погасить перечисленные `pending`-предложения одним UPDATE."""
+        ids = list(dict.fromkeys(proposal_ids))
+        if not ids:
+            return ()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                UPDATE app.proposals
+                   SET status = %s, updated_at = %s
+                 WHERE proposal_id = ANY(%s) AND status = %s
+                RETURNING {_PROPOSAL_COLUMNS}
+                """,
+                (
+                    ProposalStatus.EXPIRED.value,
+                    now,
+                    ids,
+                    ProposalStatus.PENDING.value,
+                ),
             )
             rows = await cur.fetchall()
         return tuple(_to_proposal(row) for row in rows)
@@ -565,7 +626,7 @@ class PostgresProposalDecisionUnitOfWork:
         self._pool = pool
 
     @asynccontextmanager
-    async def begin(self, *, proposal_id: str) -> AsyncGenerator[ProposalDecisionContext, None]:
+    async def begin(self, *, proposal_id: str) -> AsyncGenerator[ProposalDecisionContext]:
         """Открыть транзакцию и заблокировать proposal и его run."""
         from src.application.errors import NotFoundError  # noqa: PLC0415 - локально: модуль не тянет errors на импорте
         from src.application.events import RunStatus  # noqa: PLC0415 - локально: модуль не тянет events на импорте

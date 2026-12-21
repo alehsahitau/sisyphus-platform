@@ -97,7 +97,7 @@ def _source_location(obj: Any) -> str:
         path = Path(source)
     try:
         line = inspect.getsourcelines(obj)[1]
-    except (OSError, TypeError):
+    except OSError, TypeError:
         line = 0
     return f'{path.as_posix()}:{line}'
 

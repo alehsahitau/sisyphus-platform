@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
@@ -93,12 +93,14 @@ def _conversation() -> ConversationRecord:
     return ConversationRecord(conversation_id=_CONVERSATION, user_id=_USER, thread_id=_CONVERSATION)
 
 
-def _message(*, conversation_id: str = _CONVERSATION, role: str = 'assistant') -> MessageRecord:
+def _message(
+    *, conversation_id: str = _CONVERSATION, role: Literal['user', 'assistant'] = 'assistant'
+) -> MessageRecord:
     return MessageRecord(
         conversation_id=conversation_id,
         message_id=f'{_RUN}:{role}',
         run_id=_RUN,
-        role=role,  # type: ignore[arg-type]
+        role=role,
         content='Текст ответа ассистента',
     )
 

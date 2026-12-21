@@ -27,7 +27,7 @@ class PostgresMemoryJobRepository:
         self._pool = pool
 
     @asynccontextmanager
-    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any], None]:
+    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any]]:
         """Открыть соединение пула."""
         async with self._pool.connection() as conn:
             yield conn

@@ -266,7 +266,7 @@ async def test_start_failure_pauses_goal() -> None:
             result_contract='Подготовить вариант',
         )
     )
-    start = StartGoalUseCase(goals=repository, service=service, accept_turn=_FailingAccept())  # type: ignore[arg-type]
+    start = StartGoalUseCase(goals=repository, service=service, accept_turn=_FailingAccept())  # ty: ignore[invalid-argument-type]  # тестовый двойник _FailingAccept
 
     # Act
     with contextlib.suppress(RuntimeError):
@@ -294,7 +294,7 @@ async def test_start_goal_emits_run_with_goal_and_marks_running() -> None:
         )
     )
     accept = _AcceptTurn()
-    start = StartGoalUseCase(goals=repository, service=service, accept_turn=accept)  # type: ignore[arg-type]
+    start = StartGoalUseCase(goals=repository, service=service, accept_turn=accept)  # ty: ignore[invalid-argument-type]  # тестовый двойник _AcceptTurn
 
     # Act
     record = await start.execute(user_id='user-a', user_role='user', goal_id=goal.goal_id)
@@ -384,7 +384,7 @@ async def test_start_rejects_exhausted_budget_for_running_goal() -> None:
         replace(stored, budget=GoalBudget(tokens=1, consumed_tokens=1)),
         expected_status=GoalStatus.RUNNING,
     )
-    start = StartGoalUseCase(goals=repository, service=service, accept_turn=_AcceptTurn())  # type: ignore[arg-type]
+    start = StartGoalUseCase(goals=repository, service=service, accept_turn=_AcceptTurn())  # ty: ignore[invalid-argument-type]  # тестовый двойник _AcceptTurn
 
     with pytest.raises(InvalidCommandError, match='Бюджет'):
         await start.execute(user_id='user-a', user_role='user', goal_id=goal.goal_id)
@@ -457,7 +457,7 @@ async def test_reconcile_pauses_stuck_goal_without_active_run() -> None:
     )
     reconcile = ReconcileStuckGoalsUseCase(
         goals=repository,
-        runs=_Runs(None),  # type: ignore[arg-type]
+        runs=_Runs(None),  # ty: ignore[invalid-argument-type]  # тестовый двойник _Runs
         service=service,
         clock=lambda: _NOW,
     )
@@ -484,7 +484,7 @@ async def test_reconcile_keeps_goal_with_active_run() -> None:
     )
     reconcile = ReconcileStuckGoalsUseCase(
         goals=repository,
-        runs=_Runs(SimpleNamespace(run_id='run-1')),  # type: ignore[arg-type]
+        runs=_Runs(SimpleNamespace(run_id='run-1')),  # ty: ignore[invalid-argument-type]  # тестовый двойник _Runs
         service=service,
         clock=lambda: _NOW,
     )
@@ -500,7 +500,7 @@ async def test_user_reconcile_pauses_goal_after_interrupted_run() -> None:
     progress = GoalProgressService(goals=repository, service=service)
     reconcile = ReconcileUserGoalsUseCase(
         goals=repository,
-        runs=_Runs(None, _record(goal_id=goal.goal_id, status=RunStatus.INTERRUPTED)),  # type: ignore[arg-type]
+        runs=_Runs(None, _record(goal_id=goal.goal_id, status=RunStatus.INTERRUPTED)),  # ty: ignore[invalid-argument-type]  # тестовый двойник _Runs
         service=service,
         progress=progress,
     )
@@ -522,7 +522,7 @@ async def test_user_reconcile_keeps_goal_with_active_run() -> None:
     goal = await _draft(repository, service)
     reconcile = ReconcileUserGoalsUseCase(
         goals=repository,
-        runs=_Runs(_record(goal_id=goal.goal_id, status=RunStatus.RUNNING), None),  # type: ignore[arg-type]
+        runs=_Runs(_record(goal_id=goal.goal_id, status=RunStatus.RUNNING), None),  # ty: ignore[invalid-argument-type]  # тестовый двойник _Runs
         service=service,
         progress=GoalProgressService(goals=repository, service=service),
     )

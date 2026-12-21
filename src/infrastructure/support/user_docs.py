@@ -133,7 +133,9 @@ def _first_heading(text: str) -> str:
     for line in text.splitlines():
         title = _DOC_TITLE.match(line)
         if title:
-            return title.group(1)
+            heading = title.group(1)
+            if isinstance(heading, str):
+                return str(heading)
     return ''
 
 

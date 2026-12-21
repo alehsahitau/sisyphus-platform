@@ -199,3 +199,63 @@ async def test_stale_confirmation_reports_infrastructure_error_without_cache(
     assert confirmation.status == 'revoked'
     assert confirmation.infrastructure_error is True
     assert confirmation.error_type == 'RuntimeError'
+
+
+async def test_session_cache_is_shared_confirmation_cache_and_forget_by_hash_requeries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cookie-сессия живёт в общем `ConfirmationCache`; forget по хешу снимает запись."""
+    # Arrange
+    service, _users, sessions = _service()
+    session = await service.login('alice', 'correct-pass')
+    assert session is not None
+    reset_session_checks()
+    monkeypatch.setattr(auth_module, '_monotonic', lambda: 700.0)
+    key = auth_module._token_key(session.token)
+
+    # Act
+    first = await confirm_session(service, session.token)
+    stored = auth_module._SESSION_CHECKS.get(key)
+    auth_module.forget_session_hash(key)
+    second = await confirm_session(service, session.token)
+
+    # Assert
+    assert first.status == second.status == 'ok'
+    assert stored is not None
+    assert auth_module._SESSION_CHECKS is auth_module._SESSION_CACHE.entries
+    assert sessions.get_calls == 2
+
+
+async def test_forget_user_confirmations_removes_only_owner_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Инвалидация пользователя снимает его сессии и не трогает чужие записи кэша."""
+    # Arrange
+    users = _SpyUsers()
+    users.register_user(user_id='usr_1', username='alice', password='correct-pass')  # noqa: S106 - тестовый пароль
+    users.register_user(user_id='usr_2', username='bob', password='correct-pass')  # noqa: S106 - тестовый пароль
+    sessions = _SpySessions()
+    tokens = iter(['token-a', 'token-b'])
+    service = SessionAuthService(
+        users=users,
+        sessions=sessions,
+        throttle=InMemoryLoginThrottle(),
+        clock=lambda: _NOW,
+        token_factory=lambda: next(tokens),
+    )
+    first = await service.login('alice', 'correct-pass')
+    second = await service.login('bob', 'correct-pass')
+    assert first is not None
+    assert second is not None
+    reset_session_checks()
+    monkeypatch.setattr(auth_module, '_monotonic', lambda: 800.0)
+    assert (await confirm_session(service, first.token)).status == 'ok'
+    assert (await confirm_session(service, second.token)).status == 'ok'
+
+    # Act
+    removed = auth_module.forget_user_confirmations('usr_1')
+    after_forget = await confirm_session(service, second.token)
+
+    # Assert
+    assert removed == 1
+    assert after_forget.status == 'ok'
+    assert auth_module._token_key(second.token) in auth_module._SESSION_CHECKS
+    assert auth_module._token_key(first.token) not in auth_module._SESSION_CHECKS

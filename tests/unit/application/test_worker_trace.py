@@ -11,7 +11,7 @@ from src.application.runs.dto import RunRecord
 from src.application.runs.worker import RunWorker
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 
 class _RecordingTrace:
@@ -27,7 +27,7 @@ class _RecordingTrace:
         trace = self
 
         @contextlib.contextmanager
-        def _scope() -> Iterator[None]:
+        def _scope() -> Generator[None]:
             trace.entered += 1
             try:
                 yield

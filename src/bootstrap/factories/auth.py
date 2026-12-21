@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from src.application.identity.api_tokens import (
     ApiTokenAuthService,
@@ -27,24 +27,10 @@ from src.infrastructure.security import InMemoryLoginThrottle
 if TYPE_CHECKING:
     from src.application.identity.ports import (
         ApiTokenStorePort,
+        IdentityUserRepositoryPort,
         PasswordResetStorePort,
         SessionStorePort,
-        UserCredentialPort,
-        UserLocalePort,
-        UserLookupPort,
-        UserPalettePort,
-        UserRegistrationPort,
     )
-
-    class _IdentityUserRepository(
-        UserCredentialPort,
-        UserLocalePort,
-        UserLookupPort,
-        UserPalettePort,
-        UserRegistrationPort,
-        Protocol,
-    ):
-        """Составной порт учётных записей, нужный auth- и identity-сценариям."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +52,7 @@ class AuthServices:
 
 def build_auth(
     *,
-    users: _IdentityUserRepository,
+    users: IdentityUserRepositoryPort,
     sessions: SessionStorePort,
     password_resets: PasswordResetStorePort,
     api_tokens: ApiTokenStorePort,

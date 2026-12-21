@@ -79,6 +79,8 @@ class RunRecord:
         finished_at: Время терминального статуса.
         trace_id: 32-hex trace id активного OTel-спана запуска для внешних
             аннотаций Phoenix; `None`, если трейса нет. В публичный API не входит.
+        claim_latency_ms: Длительность операции claim текущей попытки в
+            миллисекундах; заполняется координатором в памяти, в БД не хранится.
     """
 
     run_id: str
@@ -109,6 +111,7 @@ class RunRecord:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     trace_id: str | None = None
+    claim_latency_ms: int | None = field(default=None, compare=False, repr=False)
 
     @property
     def is_terminal(self) -> bool:
@@ -287,6 +290,11 @@ class RunMetrics:
         first_token_ms: Время до первого видимого токена ответа.
         tool_calls: Число вызовов инструментов за запуск.
         tool_failures: Число вызовов с исходом `error`.
+        claim_latency_ms: Длительность операции claim, миллисекунды.
+        finalize_ms: Длительность подготовки финальной транзакции, миллисекунды.
+        checkpoint_ms: Длительность записи checkpoint; `None` — не измерялось.
+        checkpoint_bytes: Размер checkpoint-хранилища треда на момент финала;
+            `None` — не измерялось.
     """
 
     run_id: str
@@ -303,9 +311,13 @@ class RunMetrics:
     first_token_ms: int | None = None
     tool_calls: int = 0
     tool_failures: int = 0
+    claim_latency_ms: int = 0
+    finalize_ms: int = 0
+    checkpoint_ms: int | None = None
+    checkpoint_bytes: int | None = None
 
     @classmethod
-    def from_terminal_payload(
+    def from_terminal_payload(  # noqa: PLR0913 - контракт метрик собран из именованных полей
         cls,
         *,
         run_id: str,
@@ -313,6 +325,10 @@ class RunMetrics:
         status: RunStatus,
         payload: dict[str, Any],
         queue_wait_ms: int = 0,
+        claim_latency_ms: int | None = None,
+        finalize_ms: int | None = None,
+        checkpoint_ms: int | None = None,
+        checkpoint_bytes: int | None = None,
     ) -> RunMetrics:
         """Собрать метрики из `run.terminal` payload (usage/cost/причина/латентность)."""
         usage = payload.get('usage')
@@ -335,6 +351,22 @@ class RunMetrics:
             first_token_ms=_optional_int(metrics_map.get('first_token_ms')),
             tool_calls=_int(metrics_map.get('tool_calls')),
             tool_failures=_int(metrics_map.get('tool_failures')),
+            claim_latency_ms=max(
+                0,
+                claim_latency_ms if claim_latency_ms is not None else _int(metrics_map.get('claim_latency_ms')),
+            ),
+            finalize_ms=max(
+                0,
+                finalize_ms if finalize_ms is not None else _int(metrics_map.get('finalize_ms')),
+            ),
+            checkpoint_ms=(
+                max(0, checkpoint_ms) if checkpoint_ms is not None else _optional_int(metrics_map.get('checkpoint_ms'))
+            ),
+            checkpoint_bytes=(
+                max(0, checkpoint_bytes)
+                if checkpoint_bytes is not None
+                else _optional_int(metrics_map.get('checkpoint_bytes'))
+            ),
         )
 
 
@@ -352,7 +384,7 @@ def _int(value: object) -> int:
             return int(value)
         if isinstance(value, (int, float, str)):
             return max(0, int(value))
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return 0
     return 0
 
@@ -366,7 +398,7 @@ def _optional_int(value: object) -> int | None:
             return int(value)
         if isinstance(value, (int, float, str)):
             return max(0, int(value))
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     return None
 

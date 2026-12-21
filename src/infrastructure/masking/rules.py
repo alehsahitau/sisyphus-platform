@@ -6,9 +6,11 @@
 `MaskingConfig` через `strict` и `disabled_tags` (`config/masking.toml`).
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def luhn_valid(digits: str) -> bool:

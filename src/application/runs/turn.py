@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RequiredCredentialsResolverPort, TurnAcceptUnitOfWorkPort
+    from src.application.shared.observability import TraceContextFactory
 
 # Прикладной слой не импортирует `src.infrastructure`, поэтому здесь стандартный
 # `logging`; namespace `src.*` подключается к тому же обработчику и фильтру масок.
@@ -207,6 +209,7 @@ class AcceptTurnUseCase:
         history: ConversationHistoryService | None = None,
         conversations: ConversationRepositoryPort | None = None,
         credentials: RequiredCredentialsResolverPort | None = None,
+        trace_context: TraceContextFactory | None = None,
     ) -> None:
         """Собрать сценарий.
 
@@ -220,6 +223,7 @@ class AcceptTurnUseCase:
             history: Запись истории разговора (при `None` история не ведётся).
             conversations: Репозиторий разговоров для проверки владельца.
             credentials: Вывод несекретных имён ключей для resume; при `None` пусто.
+            trace_context: Фабрика спана/лог-контекста приёма; `None` — без трейсинга.
         """
         self._preparer = TurnPreparer(selection=selection)
         self._runs = runs
@@ -228,6 +232,7 @@ class AcceptTurnUseCase:
         self._history = history
         self._conversations = conversations
         self._credentials = credentials
+        self._trace_context = trace_context
 
     async def _required_credentials(self, *, user_id: str, provider: str) -> tuple[str, ...]:
         """Вернуть имена требуемых ключей; сбой вывода не блокирует приём."""
@@ -295,6 +300,55 @@ class AcceptTurnUseCase:
             execution_class=command.execution_class,
             required_credentials=required,
         )
+        trace_scope = (
+            self._trace_context(
+                session_id=command.conversation_id,
+                user_id=command.user_id,
+                metadata={
+                    'run_id': record.run_id,
+                    'conversation_id': command.conversation_id,
+                    'agent': selection.agent_id,
+                    'phase': 'accept',
+                },
+                tags=['run', 'accept'],
+            )
+            if self._trace_context is not None
+            else contextlib.nullcontext()
+        )
+        with trace_scope:
+            stored, created = await self._accept_transaction(
+                command=command,
+                record=record,
+                fingerprint=fingerprint,
+                conversation_kind=conversation_kind,
+            )
+            if created:
+                _log.info(
+                    'ход принят durable worker-ом',
+                    extra={
+                        'run_id': stored.run_id,
+                        'conversation_id': command.conversation_id,
+                        'agent': selection.agent_id,
+                        'selection_source': selection.source.value,
+                        'user_id': command.user_id,
+                    },
+                )
+            else:
+                _log.info(
+                    'повторная команда: возвращён существующий запуск',
+                    extra={'run_id': stored.run_id, 'conversation_id': command.conversation_id},
+                )
+        return stored
+
+    async def _accept_transaction(
+        self,
+        *,
+        command: SubmitTurnCommand,
+        record: RunRecord,
+        fingerprint: str | None,
+        conversation_kind: str,
+    ) -> tuple[RunRecord, bool]:
+        """Зафиксировать запуск, вход и сообщение одной транзакцией приёма."""
         stored: RunRecord | None = None
         created = False
         try:
@@ -357,23 +411,7 @@ class AcceptTurnUseCase:
                 'Ход не принят: хранилище не зафиксировало транзакцию. Повторите запрос с тем же ключом.',
                 details={'conversation_id': command.conversation_id},
             )
-        if created:
-            _log.info(
-                'ход принят durable worker-ом',
-                extra={
-                    'run_id': stored.run_id,
-                    'conversation_id': command.conversation_id,
-                    'agent': selection.agent_id,
-                    'selection_source': selection.source.value,
-                    'user_id': command.user_id,
-                },
-            )
-        else:
-            _log.info(
-                'повторная команда: возвращён существующий запуск',
-                extra={'run_id': stored.run_id, 'conversation_id': command.conversation_id},
-            )
-        return stored
+        return stored, created
 
 
 __all__ = ['MAX_TURN_PROMPT_CHARS', 'AcceptTurnUseCase', 'TurnPreparer', 'command_fingerprint']

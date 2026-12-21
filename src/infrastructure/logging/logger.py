@@ -47,7 +47,7 @@ import logging
 import sys
 import traceback
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from src.infrastructure.config.app_config import detect_profile
 from src.infrastructure.logging.settings import LoggingConfig
@@ -137,7 +137,7 @@ def clear_log_context() -> None:
 
 
 @contextlib.contextmanager
-def log_context(**fields: Any) -> Generator[None, None, None]:
+def log_context(**fields: Any) -> Generator[None]:
     """Временно привязать структурированные поля к записям лога внутри блока.
 
     Безопасен для вложенных вызовов и асинхронных корутин: при выходе из блока
@@ -644,7 +644,7 @@ def _ensure_app_logger(logger: logging.Logger) -> AppLogger:
     """Гарантировать наличие метода `.fatal()` даже на логгерах, созданных до `setLoggerClass`."""
     if not isinstance(logger, AppLogger):
         logger.__class__ = AppLogger
-    return logger  # type: ignore[return-value]  # LoggerAdapter приводится к AppLogger
+    return cast('AppLogger', logger)
 
 
 def get_logger(module: str | None = None, /, **context: Any) -> AppLogger | ContextLogger:

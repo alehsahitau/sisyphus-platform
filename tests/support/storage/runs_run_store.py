@@ -40,6 +40,7 @@ from src.application.runs.policy import (
     STALE_INPUT_AFTER,
     terminal_payload,
 )
+from src.application.runs.ports import RunHeartbeatStatus
 from src.application.runs.queue import QUEUEABLE_RUN_STATUSES, queued_message_fingerprint
 from src.infrastructure.logging import get_logger
 from tests.support.storage._locks import ReentrantLock
@@ -127,7 +128,7 @@ class InMemoryRunRepository:
         self._events = events
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncGenerator[None, None]:
+    async def transaction(self) -> AsyncGenerator[None]:
         """Откатить изменения при исключении, сохранив их при успешном выходе.
 
         Снимок берётся целиком: приём пишет запуск, вход и секреты, и частичное
@@ -256,6 +257,10 @@ class InMemoryRunRepository:
     async def get(self, run_id: str) -> RunRecord | None:
         """Вернуть запуск по идентификатору."""
         return self._runs.get(run_id)
+
+    async def get_many(self, run_ids: Sequence[str]) -> dict[str, RunRecord]:
+        """Вернуть запуски по набору id; отсутствующие пропускаются."""
+        return {run_id: self._runs[run_id] for run_id in dict.fromkeys(run_ids) if run_id in self._runs}
 
     async def get_run_snapshot(
         self,
@@ -526,7 +531,7 @@ class InMemoryRunRepository:
             if run is None or run.is_terminal or run.status is RunStatus.AWAITING_DECISION:
                 return None
             lease_alive = run.lease_expires_at is not None and run.lease_expires_at > now
-            if run.status is RunStatus.RUNNING and lease_alive and run.leased_by != worker_id:
+            if lease_alive:
                 return None
             # Повторный claim собственного запуска не должен упираться в свой же счётчик.
             limit = max_active_per_user if max_active_per_user and max_active_per_user > 0 else None
@@ -612,6 +617,39 @@ class InMemoryRunRepository:
                 updated_at=now,
             )
             return True
+
+    async def heartbeat_status(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        lease_seconds: float,
+        now: datetime,
+        attempt: int | None = None,
+    ) -> RunHeartbeatStatus:
+        """Продлить lease и вернуть durable-флаги одной операцией."""
+        async with self._lock:
+            run = self._runs.get(run_id)
+            if run is None or run.is_terminal or run.leased_by != worker_id:
+                return RunHeartbeatStatus(alive=False)
+            if attempt is not None and run.attempt != attempt:
+                return RunHeartbeatStatus(alive=False)
+            updated = _replace(
+                run,
+                lease_expires_at=now + timedelta(seconds=lease_seconds),
+                updated_at=now,
+            )
+            self._runs[run_id] = updated
+            user_id = updated.user_id
+            cancel_requested = updated.cancel_requested_at is not None
+            steer_requested = updated.steer_requested_at is not None
+        user_deleted = await self._tombstones.is_user_deleted(user_id=user_id) if self._tombstones is not None else None
+        return RunHeartbeatStatus(
+            alive=True,
+            user_deleted=user_deleted,
+            cancel_requested=cancel_requested,
+            steer_requested=steer_requested,
+        )
 
     async def transition(
         self,

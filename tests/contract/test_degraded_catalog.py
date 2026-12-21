@@ -12,7 +12,7 @@ import tomllib
 from pathlib import Path
 
 from src.application.runs.dto import DEGRADED_REASONS
-from src.ui_reflex.projection.chat import _DEGRADED_REASON_KEYS
+from src.ui_reflex.projection.chat_common import _DEGRADED_REASON_KEYS
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

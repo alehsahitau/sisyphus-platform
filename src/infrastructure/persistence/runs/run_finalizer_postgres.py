@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from psycopg import OperationalError
@@ -19,6 +21,11 @@ from src.application.errors import (
     RunFinalizeUnavailableError,
 )
 from src.application.events import TRANSIENT_EVENT_KINDS, RunStatus
+from src.infrastructure.persistence.runs.message_redaction import (
+    REDACT_TERMINAL_MESSAGES_SQL,
+    REDACTED_CONTENT,
+)
+from src.infrastructure.persistence.runs.run_metrics_sql import upsert_run_metrics
 from src.infrastructure.persistence.runs.run_store_postgres import (
     _COLUMNS,
     _OWNERLESS_FINALIZE_STATUSES,
@@ -113,6 +120,7 @@ class PostgresRunFinalizer:
             )
         finished = status.value in _TERMINAL_STATUSES
         release_lease = status.value in _RELEASE_LEASE_STATUSES
+        finalize_started = time.monotonic()
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             # Порядок блокировок как у удаления/приёма: сначала advisory по user_id,
             # потом строка запуска. Обратный порядок дал бы дедлок с delete_user_data.
@@ -237,15 +245,8 @@ class PostgresRunFinalizer:
                 # обнуляется: доставка зафиксирована метаданными, PII после
                 # терминала не хранится.
                 await cur.execute(
-                    """
-                    UPDATE app.run_messages
-                       SET state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
-                           content = '[redacted]',
-                           redacted_at = COALESCE(redacted_at, %s)
-                     WHERE run_id = %s
-                       AND (state = 'queued' OR redacted_at IS NULL)
-                    """,
-                    (now, run_id),
+                    REDACT_TERMINAL_MESSAGES_SQL,
+                    (REDACTED_CONTENT, now, run_id),
                 )
                 # Транзитные дельты не переживают терминал: финальный текст уже
                 # в `message.final`/`app.messages`, а журнал остаётся T3.
@@ -254,56 +255,11 @@ class PostgresRunFinalizer:
                     (run_id, [kind.value for kind in TRANSIENT_EVENT_KINDS]),
                 )
             if metrics is not None:
-                await cur.execute(
-                    """
-                    INSERT INTO app.run_metrics (
-                        run_id, agent_id, status, provider, model,
-                        input_tokens, output_tokens, total_tokens, cost_usd,
-                        degraded_reason, wall_clock_ms, queue_wait_ms,
-                        first_token_ms, tool_calls, tool_failures
-                    )
-                    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                           GREATEST(
-                               0,
-                               EXTRACT(EPOCH FROM (%s - COALESCE(started_at, created_at))) * 1000
-                           )::BIGINT,
-                           %s, %s, %s, %s
-                      FROM app.runs
-                     WHERE run_id = %s
-                    ON CONFLICT (run_id) DO UPDATE
-                       SET status = EXCLUDED.status,
-                           provider = EXCLUDED.provider,
-                           model = EXCLUDED.model,
-                           input_tokens = EXCLUDED.input_tokens,
-                           output_tokens = EXCLUDED.output_tokens,
-                           total_tokens = EXCLUDED.total_tokens,
-                           cost_usd = EXCLUDED.cost_usd,
-                           degraded_reason = EXCLUDED.degraded_reason,
-                           wall_clock_ms = EXCLUDED.wall_clock_ms,
-                           queue_wait_ms = EXCLUDED.queue_wait_ms,
-                           first_token_ms = EXCLUDED.first_token_ms,
-                           tool_calls = EXCLUDED.tool_calls,
-                           tool_failures = EXCLUDED.tool_failures
-                    """,
-                    (
-                        metrics.run_id,
-                        metrics.agent_id,
-                        metrics.status.value,
-                        metrics.provider,
-                        metrics.model,
-                        metrics.input_tokens,
-                        metrics.output_tokens,
-                        metrics.total_tokens,
-                        metrics.cost_usd,
-                        metrics.degraded_reason,
-                        now,
-                        metrics.queue_wait_ms,
-                        metrics.first_token_ms,
-                        metrics.tool_calls,
-                        metrics.tool_failures,
-                        run_id,
-                    ),
+                measured = replace(
+                    metrics,
+                    finalize_ms=max(0, int((time.monotonic() - finalize_started) * 1000)),
                 )
+                await upsert_run_metrics(cur, measured, now=now, run_id=run_id)
             if finished and final_reply is not None:
                 # Тот же connection/transaction: сбой записи ответа откатывает
                 # terminal run, а не оставляет completed без истории.

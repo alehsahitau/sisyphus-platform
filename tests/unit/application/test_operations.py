@@ -9,7 +9,7 @@ import pytest
 from tests.support.storage import InMemoryWriteOperationJournal
 
 from src.application.errors import InvalidCommandError
-from src.application.shared.operations import WriteOperationRunner
+from src.application.shared.operations import WriteOperationRunner, payload_hash
 
 
 async def _runner() -> tuple[WriteOperationRunner, InMemoryWriteOperationJournal, list[int]]:
@@ -52,7 +52,7 @@ async def test_pending_operation_without_retry_returns_busy() -> None:
         operation_id='run-1:patch:abc',
         run_id='run-1',
         tool_name='patch',
-        payload_hash='abc',
+        payload_hash=payload_hash({'a': 1}),
         request={'a': 1},
         now=datetime(2026, 10, 28, tzinfo=UTC),
     )

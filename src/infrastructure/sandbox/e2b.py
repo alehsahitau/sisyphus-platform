@@ -153,7 +153,7 @@ class E2BWorkspaceProvider:
         if self._sdk_factory is not None:
             return self._sdk_factory()
         try:
-            from e2b import Sandbox  # noqa: PLC0415 - опциональная зависимость
+            from e2b import Sandbox  # ty: ignore[import-not-found]  # noqa: PLC0415 - опциональная зависимость
         except ImportError as exc:
             raise SandboxUnavailableError(
                 'E2B SDK не установлен; установите пакет e2b или выберите SANDBOX_PROVIDER=docker'
@@ -172,7 +172,7 @@ class E2BWorkspaceProvider:
         """Прочитать state-файл; битый/отсутствующий файл — пустая карта."""
         try:
             raw = json.loads(self._state_file.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             _log.debug('state E2B-сессий отсутствует или повреждён; берётся пустая карта')
             return {}
         sessions = raw.get('sessions') if isinstance(raw, dict) else None

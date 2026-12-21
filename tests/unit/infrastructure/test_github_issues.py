@@ -18,7 +18,7 @@ def _client(handler: object) -> GitHubIssuesClient:
         token=_TOKEN,
         repo=_REPO,
         api_url='https://api.github.test',
-        transport=httpx.MockTransport(handler),  # type: ignore[arg-type]
+        transport=httpx.MockTransport(handler),  # ty: ignore[invalid-argument-type]  # тестовый двойник object
     )
 
 

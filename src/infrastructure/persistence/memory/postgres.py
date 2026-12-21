@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
@@ -25,6 +25,7 @@ from src.infrastructure.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from datetime import datetime
+    from typing import LiteralString
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
@@ -92,7 +93,7 @@ class PostgresMemoryRepository:
         self._pool = pool
 
     @asynccontextmanager
-    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any], None]:
+    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any]]:
         """Открыть соединение пула (или использовать внешнюю транзакцию)."""
         async with self._pool.connection() as conn:
             yield conn
@@ -226,7 +227,7 @@ class PostgresMemoryRepository:
             sql += ' LIMIT %s'
             params.append(limit)
         async with self._connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, params)
+            await cur.execute(cast('LiteralString', sql), params)
             return [_to_record(row) for row in await cur.fetchall()]
 
     async def list_context_records(
@@ -287,6 +288,7 @@ class PostgresMemoryRepository:
     ) -> list[MemoryRecord]:
         """Поиск: FTS/ILIKE по content + exact slot; current/historical."""
         needle = f'%{_escape_like(query.strip())}%'
+        params: list[Any]
         if time_intent == 'current':
             clauses = [
                 'user_id = %s',
@@ -295,7 +297,7 @@ class PostgresMemoryRepository:
                 "(kind NOT IN ('semantic', 'procedural') OR confirmation_state = 'confirmed')",
                 '(expires_at IS NULL OR expires_at > %s)',
             ]
-            params: list[Any] = [user_id, now]
+            params = [user_id, now]
         else:
             clauses = [
                 'user_id = %s',
@@ -312,7 +314,10 @@ class PostgresMemoryRepository:
         params.append(limit)
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                f'SELECT {_COLUMNS} FROM app.memories WHERE {" AND ".join(clauses)} ORDER BY observed_at DESC LIMIT %s',
+                cast(
+                    'LiteralString',
+                    f'SELECT {_COLUMNS} FROM app.memories WHERE {" AND ".join(clauses)} ORDER BY observed_at DESC LIMIT %s',
+                ),
                 params,
             )
             return [_to_record(row) for row in await cur.fetchall()]
@@ -375,8 +380,10 @@ class PostgresMemoryRepository:
                 (current.memory_id if current else candidate.supersedes_id, now, memory_id),
             )
             row = await cur.fetchone()
+            if row is None:
+                raise NotFoundError('Запись памяти не найдена.')
             await self._bump(conn, user_id)
-            return _to_record(row)  # type: ignore[arg-type]
+            return _to_record(row)
 
     async def revise(
         self,
@@ -431,8 +438,10 @@ class PostgresMemoryRepository:
                 ),
             )
             row = await cur.fetchone()
+            if row is None:
+                raise NotFoundError('Запись памяти не найдена.')
             await self._bump(conn, user_id)
-            return _to_record(row)  # type: ignore[arg-type]
+            return _to_record(row)
 
     async def set_pinned(self, *, user_id: str, memory_id: UUID, pinned: bool, now: datetime) -> MemoryRecord:
         """Закрепить/открепить запись (изменение и revision — одной транзакцией)."""

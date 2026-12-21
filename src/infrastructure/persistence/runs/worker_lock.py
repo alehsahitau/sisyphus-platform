@@ -40,11 +40,17 @@ MEMORY_WORKER_LOCK_KEY = (72401, 22)
 
 async def _connect(conninfo: str) -> Any:
     """Открыть отдельное автокоммит-соединение с `dict_row`."""
-    return await AsyncConnection.connect(conninfo, autocommit=True, row_factory=dict_row)
+    # Generic `Row` у classmethod `connect` по умолчанию TupleRow, поэтому dict_row
+    # не проходит статическую проверку; runtime возвращает строки по именам колонок.
+    return await AsyncConnection.connect(
+        conninfo,
+        autocommit=True,
+        row_factory=dict_row,  # ty: ignore[invalid-argument-type]
+    )
 
 
 @asynccontextmanager
-async def _single_lock(conninfo: str, key: tuple[int, int]) -> AsyncGenerator[bool, None]:
+async def _single_lock(conninfo: str, key: tuple[int, int]) -> AsyncGenerator[bool]:
     """Захватить advisory lock на отдельном соединении."""
     conn = await _connect(conninfo)
     try:
@@ -79,7 +85,7 @@ async def _single_lock(conninfo: str, key: tuple[int, int]) -> AsyncGenerator[bo
 
 
 @asynccontextmanager
-async def single_worker_lock(conninfo: str) -> AsyncGenerator[bool, None]:
+async def single_worker_lock(conninfo: str) -> AsyncGenerator[bool]:
     """Захватить право быть единственным run-worker'ом.
 
     Args:
@@ -93,7 +99,7 @@ async def single_worker_lock(conninfo: str) -> AsyncGenerator[bool, None]:
 
 
 @asynccontextmanager
-async def single_memory_worker_lock(conninfo: str) -> AsyncGenerator[bool, None]:
+async def single_memory_worker_lock(conninfo: str) -> AsyncGenerator[bool]:
     """Захватить право быть единственным memory-worker'ом.
 
     Yields:

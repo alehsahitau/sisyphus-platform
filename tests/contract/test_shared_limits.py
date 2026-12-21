@@ -67,6 +67,7 @@ def test_error_detail_goes_through_one_helper() -> None:
 
 def test_write_limits_reuse_application_bounds() -> None:
     """HTTP-пределы write-слоя — те же объекты, что у прикладных сценариев."""
+    from src.application.approvals import limits as approval_limits  # noqa: PLC0415 - проверяется именно связь модулей
     from src.application.runs import queue, turn  # noqa: PLC0415 - проверяется именно связь модулей
     from src.ui_reflex.api import limits as api_limits  # noqa: PLC0415 - проверяется именно связь модулей
     from src.ui_reflex.api.writes import limits as write_limits  # noqa: PLC0415 - проверяется именно связь модулей
@@ -74,3 +75,4 @@ def test_write_limits_reuse_application_bounds() -> None:
     assert write_limits.MAX_QUEUE_MESSAGE_CHARS is queue.MAX_QUEUED_MESSAGE_CHARS
     assert write_limits.MAX_TURN_PROMPT_CHARS is turn.MAX_TURN_PROMPT_CHARS
     assert write_limits.MAX_IDEMPOTENCY_KEY_CHARS is api_limits.MAX_IDEMPOTENCY_KEY_CHARS
+    assert write_limits.MAX_DECISION_COMMENT_CHARS is approval_limits.MAX_DECISION_COMMENT_CHARS

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 #: Протоколы, которые намеренно не являются портами-контрактами хранилищ/сервисов.
@@ -168,11 +169,34 @@ def _imports_protocol_name(tree: ast.AST, name: str) -> bool:
     return False
 
 
-def _ast_uses_protocol(source: str, name: str) -> bool:
+@lru_cache(maxsize=1024)
+def _protocol_reference_names(source: str) -> frozenset[str]:
+    """Собрать имена, на которые ссылается модуль импортом или аннотацией.
+
+    Разбор исходника один раз на файл: поиск потребителя иначе повторно
+    парсит AST каждого модуля для каждого порта и на большом `src` выходит за
+    предел времени теста.
+    """
     tree = ast.parse(source)
-    if _imports_protocol_name(tree, name):
-        return True
-    return any(_expression_mentions(expression, name) for expression in _annotation_expressions(tree))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names.update(alias.asname or alias.name for alias in node.names if alias.name != '*')
+        elif isinstance(node, ast.Import):
+            names.update((alias.asname or alias.name).split('.')[-1] for alias in node.names)
+    for expression in _annotation_expressions(tree):
+        for node in ast.walk(expression):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.add(node.attr)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names.add(node.value)
+    return frozenset(names)
+
+
+def _ast_uses_protocol(source: str, name: str) -> bool:
+    return name in _protocol_reference_names(source)
 
 
 def _port_consumers(

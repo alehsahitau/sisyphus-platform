@@ -48,7 +48,7 @@ class I18nCatalogError(RuntimeError):
 def _application_error_codes() -> set[str]:
     """Собрать машинные коды всей иерархии `ApplicationError`."""
     codes: set[str] = set()
-    pending = [ApplicationError]
+    pending: list[type[ApplicationError]] = [ApplicationError]
     while pending:
         current = pending.pop()
         codes.add(current.code)

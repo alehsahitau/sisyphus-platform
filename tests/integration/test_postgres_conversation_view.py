@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from psycopg import AsyncConnection
@@ -122,13 +122,14 @@ def test_view_history_matches_messages(
             conversations = PostgresConversationRepository(pool=pool)
             await _seed_conversation(conversations, conversation_id=conversation, user_id=user)
             _register_cleanup(cleanup_registry, ns)
-            for index, role in enumerate(('user', 'assistant', 'user')):
+            roles: tuple[Literal['user', 'assistant'], ...] = ('user', 'assistant', 'user')
+            for index, role in enumerate(roles):
                 await conversations.append(
                     MessageRecord(
                         conversation_id=conversation,
                         message_id=f'{conversation}-m{index}',
                         run_id=ns.run(f'r{index}'),
-                        role=role,  # type: ignore[arg-type]
+                        role=role,
                         content=f'text-{index}',
                         created_at=_NOW,
                     ),

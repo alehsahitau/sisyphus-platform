@@ -1,4 +1,4 @@
-"""Политики PostgreSQL-адаптера: неизменяемый input и корректный resume-бюджет."""
+"""Политики PostgreSQL-адаптера: неизменяемый input, resume-бюджет и владение transition."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ from typing import TYPE_CHECKING, Any
 
 from psycopg import AsyncConnection
 
-from src.application.events import RunStatus
+from src.application.events import EventFactory, EventKind, RunStatus
 from src.application.runs.coordinator import RunCoordinator
-from src.infrastructure.persistence import PostgresRunEventStore, PostgresRunRepository
+from src.application.runs.dto import RunEventRecord
+from src.infrastructure.persistence import PostgresRunEventStore, PostgresRunFinalizer, PostgresRunRepository
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -39,6 +40,7 @@ class _Fixture:
             runs=repository,
             events=PostgresRunEventStore(pool=pool),
             clock=lambda: datetime(2026, 11, 5, 12, 0, tzinfo=UTC),
+            finalizer=PostgresRunFinalizer(pool=pool),
         )
 
 
@@ -55,18 +57,85 @@ async def _resume_payload(fixture: _Fixture, run_id: str) -> dict[str, Any]:
     return dict(row['resume_payload'] or {})
 
 
-def test_save_resume_budget_works_with_null_and_existing_payload(
+def test_finalize_merges_resume_budget_with_null_and_existing_payload(
     run_namespace: Any,
     pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
     cleanup_registry: Any,
     selector_run: Callable[[Any], Any],
 ) -> None:
-    """SQL бюджета применяется к NULL-payload и не стирает уже сохранённые решения."""
+    """Финал паузы пишет бюджет в `resume_payload` и не стирает уже сохранённые решения."""
     ns = run_namespace
-    conversation = ns.conversation('budget')
-    run_id = ns.run('budget')
 
     async def _scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        fixture = await _open(pg_pool_factory)
+        try:
+            _register_cleanup(cleanup_registry, ns)
+            empty = await fixture.coordinator.accept(
+                conversation_id=ns.conversation('budget-empty'),
+                thread_id=ns.conversation('budget-empty'),
+                user_id=ns.user('a'),
+                agent_id='agent',
+                run_id=ns.run('budget-empty'),
+            )
+            existing = await fixture.coordinator.accept(
+                conversation_id=ns.conversation('budget-existing'),
+                thread_id=ns.conversation('budget-existing'),
+                user_id=ns.user('a'),
+                agent_id='agent',
+                run_id=ns.run('budget-existing'),
+            )
+            claimed_empty = await fixture.coordinator.claim(empty.run_id, worker_id='worker-a')
+            claimed_existing = await fixture.coordinator.claim(existing.run_id, worker_id='worker-a')
+            assert claimed_empty is not None
+            assert claimed_existing is not None
+            async with fixture.pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    'UPDATE app.runs SET resume_payload = %s::jsonb WHERE run_id = %s',
+                    ('{"decisions": [{"tool": "x", "type": "approve"}]}', existing.run_id),
+                )
+            cases = (
+                (empty, claimed_empty, {'usage': None, 'elapsed_sec': 0.0}),
+                (existing, claimed_existing, {'usage': {'total_tokens': 5}, 'elapsed_sec': 1.5}),
+            )
+            for record, claimed, budget in cases:
+                factory = EventFactory(run_id=record.run_id, conversation_id=record.conversation_id)
+                event = RunEventRecord.from_envelope(
+                    factory.emit(EventKind.RUN_TERMINAL, {'status': RunStatus.AWAITING_DECISION.value})
+                )
+                await fixture.coordinator.finalize(
+                    record.run_id,
+                    status=RunStatus.AWAITING_DECISION,
+                    event=event,
+                    worker_id='worker-a',
+                    attempt=claimed.attempt,
+                    resume_payload={'budget': budget},
+                )
+            return await _resume_payload(fixture, empty.run_id), await _resume_payload(fixture, existing.run_id)
+        finally:
+            await fixture.pool.close()
+
+    without_decisions, with_decisions = selector_run(_scenario())
+
+    assert without_decisions['budget']['elapsed_sec'] == 0.0
+    assert 'decisions' not in without_decisions
+    assert with_decisions['decisions'] == [{'tool': 'x', 'type': 'approve'}]
+    assert with_decisions['budget']['elapsed_sec'] == 1.5
+    assert with_decisions['budget']['usage'] == {'total_tokens': 5}
+
+
+def test_idempotent_transition_checks_lease_owner_when_lease_is_present(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Повтор перехода в тот же статус отклоняется для чужого worker'а, пока lease установлен."""
+    ns = run_namespace
+    conversation = ns.conversation('owner')
+    run_id = ns.run('owner')
+    now = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
+
+    async def _scenario() -> tuple[bool, bool, str | None]:
         fixture = await _open(pg_pool_factory)
         try:
             _register_cleanup(cleanup_registry, ns)
@@ -77,35 +146,32 @@ def test_save_resume_budget_works_with_null_and_existing_payload(
                 agent_id='agent',
                 run_id=run_id,
             )
-            now = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
-            await fixture.repository.save_resume_budget(
+            claimed = await fixture.coordinator.claim(record.run_id, worker_id='worker-a')
+            assert claimed is not None
+            foreign = await fixture.repository.transition(
                 run_id=record.run_id,
-                budget={'usage': None, 'elapsed_sec': 0.0},
+                status=RunStatus.RUNNING,
                 now=now,
+                worker_id='worker-b',
+                attempt=claimed.attempt,
             )
-            without_decisions = await _resume_payload(fixture, record.run_id)
-
-            async with fixture.pool.connection() as conn, conn.cursor() as cur:
-                await cur.execute(
-                    'UPDATE app.runs SET resume_payload = %s::jsonb WHERE run_id = %s',
-                    ('{"decisions": [{"tool": "x", "type": "approve"}]}', record.run_id),
-                )
-            await fixture.repository.save_resume_budget(
+            owner = await fixture.repository.transition(
                 run_id=record.run_id,
-                budget={'usage': {'total_tokens': 5}, 'elapsed_sec': 1.5},
+                status=RunStatus.RUNNING,
                 now=now,
+                worker_id='worker-a',
+                attempt=claimed.attempt,
             )
-            with_decisions = await _resume_payload(fixture, record.run_id)
-            return without_decisions, with_decisions
+            stored = await fixture.repository.get(record.run_id)
+            return foreign is None, owner is not None, stored.leased_by if stored is not None else 'missing'
         finally:
             await fixture.pool.close()
 
-    without_decisions, with_decisions = selector_run(_scenario())
+    foreign_rejected, owner_accepted, leased_by = selector_run(_scenario())
 
-    assert without_decisions['budget']['elapsed_sec'] == 0.0
-    assert with_decisions['decisions'] == [{'tool': 'x', 'type': 'approve'}]
-    assert with_decisions['budget']['elapsed_sec'] == 1.5
-    assert with_decisions['budget']['usage'] == {'total_tokens': 5}
+    assert foreign_rejected is True
+    assert owner_accepted is True
+    assert leased_by == 'worker-a'
 
 
 def test_repeated_input_does_not_overwrite_prompt_or_secrets(

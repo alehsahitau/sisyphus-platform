@@ -27,7 +27,7 @@ def test_postgres_storage_bundle_has_no_inmemory_adapters(
         pool = await pg_pool_factory(max_size=2)
         try:
             storage = build_postgres_storage(pool)
-            adapter_types = {type(getattr(storage, item.name)).__name__ for item in fields(storage)}
+            adapter_types: set[str] = {type(getattr(storage, item.name)).__name__ for item in fields(storage)}
             removed = await storage.deleted_user_sweep() if storage.deleted_user_sweep is not None else -1
             return adapter_types, storage.account_data.durable, removed
         finally:
@@ -63,6 +63,7 @@ def test_container_uses_prebuilt_storage_without_rebinding(
                 check_llm_provider=False,
                 run_startup_maintenance=False,
             )
+            memory_store: Any = container.memory_store
             return (
                 container.persistence_handle is handle,
                 container.memory_store is adapter_before,
@@ -71,7 +72,7 @@ def test_container_uses_prebuilt_storage_without_rebinding(
                 container.storage_backend == 'postgres',
                 container.run_execution_mode,
                 container.run_worker is not None,
-                container.memory_store._purge is not None,
+                memory_store._purge is not None,
             )
         finally:
             await container.aclose()

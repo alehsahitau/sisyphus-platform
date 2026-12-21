@@ -166,11 +166,11 @@ def extract_think_tags(text: str) -> tuple[str, str]:
     Returns:
         Кортеж `(clean_content, extracted_reasoning)`.
     """
-    matches = _THINK_TAG_RE.findall(text)
+    matches: list[str] = _THINK_TAG_RE.findall(text)
     if not matches:
         return text, ''
     cleaned = _THINK_TAG_RE.sub('', text).strip()
-    reasoning = '\n\n'.join(part.strip() for part in matches if part.strip())
+    reasoning = '\n\n'.join(str(part).strip() for part in matches if str(part).strip())
     return cleaned, reasoning
 
 

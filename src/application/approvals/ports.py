@@ -101,6 +101,10 @@ class ProposalRepositoryPort(Protocol):
         """Вернуть все предложения запуска (для восстановления продолжения)."""
         ...
 
+    async def list_by_runs(self, *, run_ids: Sequence[str]) -> dict[str, tuple[Proposal, ...]]:
+        """Вернуть предложения по набору запусков одним запросом; отсутствующие пропускаются."""
+        ...
+
     async def expire_pending_by_run(self, *, run_id: str, now: datetime) -> int:
         """Перевести все `pending`-предложения запуска в `expired` (отмена/сбой).
 
@@ -155,6 +159,31 @@ class ProposalRepositoryPort(Protocol):
         ...
 
 
+@runtime_checkable
+class BatchProposalRepositoryPort(Protocol):
+    """Пакетные чтения и expiry предложений для фоновых TTL-проходов.
+
+    Выделены отдельным протоколом: узкие двойники порта без пакетных методов
+    остаются валидными для одиночных сценариев и проверяются через `isinstance`.
+    """
+
+    async def list_run_ids_with_pending(self, *, run_ids: Sequence[str]) -> tuple[str, ...]:
+        """Вернуть id запусков из набора, у которых ещё есть `pending`-предложение.
+
+        Один запрос вместо `list_by_run` на каждый запуск: TTL-проверка не
+        должна масштабировать число round-trip с размером пачки.
+        """
+        ...
+
+    async def expire_pending_many(self, proposal_ids: Sequence[str], *, now: datetime) -> tuple[Proposal, ...]:
+        """Перевести перечисленные `pending`-предложения в `expired` одним запросом.
+
+        Returns:
+            Фактически изменённые предложения; уже решённые и отсутствующие не входят.
+        """
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class ProposalDecisionContext:
     """Транзакционно связанные порты и зафиксированные под lock'ом данные решения.
@@ -186,6 +215,7 @@ class ProposalDecisionUnitOfWorkPort(Protocol):
 
 
 __all__ = [
+    'BatchProposalRepositoryPort',
     'ProposalDecisionContext',
     'ProposalDecisionUnitOfWorkPort',
     'ProposalRepositoryPort',

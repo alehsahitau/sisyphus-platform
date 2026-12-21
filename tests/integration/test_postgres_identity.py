@@ -181,7 +181,7 @@ def test_retention_returns_null_when_advisory_lock_is_busy(
                 unblocked = (await cur.fetchone())['n']
                 await cur.execute('SELECT 1 FROM app.sessions WHERE session_id = %s', (session_id,))
                 kept_after = (await cur.fetchone()) is not None
-            return blocked, kept_while_locked, unblocked, kept_after
+            return blocked, kept_while_locked, unblocked, kept_after  # ty: ignore[unsound-return]  # строки БД не типизированы
         finally:
             await blocker.close()
             await pool.close()

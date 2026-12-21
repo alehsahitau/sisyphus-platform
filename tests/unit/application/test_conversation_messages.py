@@ -1,4 +1,3 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
 """Тесты курсорной страницы истории (`GetConversationMessagesQuery`).
 
 Порядок стабилен по `seq`, `has_more`/`next_before_seq` считаются запросом

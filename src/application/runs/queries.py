@@ -16,6 +16,8 @@ from src.application.runs.dto import ConversationRunState, ResumePlan, RunSnapsh
 from src.application.shared.query_limits import MAX_EVENT_PAGE, MAX_WORKSPACE_PAGE
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from src.application.approvals.dto import Proposal
     from src.application.approvals.ports import ProposalRepositoryPort
     from src.application.runs.dto import RunRecord
@@ -266,7 +268,7 @@ class GetRunResumePlanQuery:
         self._runs = runs
         self._proposals = proposals
 
-    async def execute(  # noqa: C901, PLR0911, PLR0912 - линейный протокол выбора batch'а
+    async def execute(
         self,
         *,
         run_id: str,
@@ -296,45 +298,8 @@ class GetRunResumePlanQuery:
             return None
 
         proposals = await self._proposals.list_by_run(run_id=run.run_id)
-        if not proposals:
-            return None
-
-        batches: dict[str, list[Proposal]] = {}
-        for proposal in proposals:
-            if proposal.batch_id:
-                batches.setdefault(proposal.batch_id, []).append(proposal)
-        if not batches:
-            return None
-
-        def _latest_moment(items: list[Proposal]) -> datetime | None:
-            moments = [item.created_at for item in items if item.created_at is not None]
-            return max(moments) if moments else None
-
-        ranked = sorted(
-            batches.items(),
-            key=lambda item: (
-                _latest_moment(item[1]) is not None,
-                _latest_moment(item[1]) or datetime.min.replace(tzinfo=UTC),
-                item[0],
-            ),
-            reverse=True,
-        )
-        latest_batch_id, batch = ranked[0]
-        latest_moment = _latest_moment(batch)
-
-        # Не угадываем текущий interrupt: предложение или batch с тем же
-        # временем может оказаться новее выбранного; автоматический resume
-        # безопасен только для строго последнего batch.
-        for proposal in proposals:
-            if proposal.batch_id == latest_batch_id:
-                continue
-            if latest_moment is None:
-                return None
-            if proposal.created_at is not None and proposal.created_at >= latest_moment:
-                return None
-
-        ordered = sorted(batch, key=lambda proposal: (proposal.action_index, proposal.proposal_id))
-        if len({proposal.action_index for proposal in ordered}) != len(ordered):
+        ordered = _select_resume_batch(proposals)
+        if ordered is None:
             return None
         stored = await self._proposals.get_decisions([proposal.proposal_id for proposal in ordered])
         decisions: list[dict[str, str]] = []
@@ -344,6 +309,110 @@ class GetRunResumePlanQuery:
                 return None
             decisions.append({'type': decision.decision})
         return ResumePlan(run_id=run.run_id, conversation_id=run.conversation_id, decisions=tuple(decisions))
+
+    async def execute_many(  # noqa: C901 - линейный батч-протокол планов продолжения
+        self,
+        *,
+        run_ids: Sequence[str],
+        actor_user_id: str,
+    ) -> dict[str, ResumePlan]:
+        """Вернуть планы продолжения для набора запусков одним батчем.
+
+        Неизвестные, чужие и не ожидающие решения запуски пропускаются: пакетный
+        запрос для истории не раскрывает чужие id и не теряет планы остальных.
+        """
+        if not isinstance(actor_user_id, str) or not actor_user_id.strip():
+            raise InvalidCommandError('Не указан пользователь для продолжения запуска.')
+        ids = list(dict.fromkeys(item.strip() for item in run_ids if isinstance(item, str) and item.strip()))
+        if not ids:
+            return {}
+        actor = actor_user_id.strip()
+        runs = await self._runs.get_many(ids)
+        awaiting = {
+            run_id: run
+            for run_id in ids
+            if (run := runs.get(run_id)) is not None
+            and run.user_id == actor
+            and run.status is RunStatus.AWAITING_DECISION
+        }
+        if not awaiting:
+            return {}
+        proposals_by_run = await self._proposals.list_by_runs(run_ids=list(awaiting))
+        selected: list[tuple[RunRecord, tuple[Proposal, ...]]] = []
+        proposal_ids: list[str] = []
+        for run_id, run in awaiting.items():
+            ordered = _select_resume_batch(proposals_by_run.get(run_id, ()))
+            if ordered is None:
+                continue
+            selected.append((run, ordered))
+            proposal_ids.extend(proposal.proposal_id for proposal in ordered)
+        if not selected:
+            return {}
+        stored = await self._proposals.get_decisions(proposal_ids)
+        plans: dict[str, ResumePlan] = {}
+        for run, ordered in selected:
+            decisions: list[dict[str, str]] = []
+            for proposal in ordered:
+                decision = stored.get(proposal.proposal_id)
+                if decision is None:
+                    decisions = []
+                    break
+                decisions.append({'type': decision.decision})
+            if decisions:
+                plans[run.run_id] = ResumePlan(
+                    run_id=run.run_id,
+                    conversation_id=run.conversation_id,
+                    decisions=tuple(decisions),
+                )
+        return plans
+
+
+def _select_resume_batch(proposals: Sequence[Proposal]) -> tuple[Proposal, ...] | None:  # noqa: C901 - линейный выбор batch'а
+    """Выбрать строго последний batch с полными решениями в порядке `action_index`.
+
+    Возвращает `None`, если предложений нет, у последнего batch'а пустой id,
+    есть более свежие предложения или дублируются `action_index`.
+    """
+    if not proposals:
+        return None
+    batches: dict[str, list[Proposal]] = {}
+    for proposal in proposals:
+        if proposal.batch_id:
+            batches.setdefault(proposal.batch_id, []).append(proposal)
+    if not batches:
+        return None
+
+    def _latest_moment(items: list[Proposal]) -> datetime | None:
+        moments = [item.created_at for item in items if item.created_at is not None]
+        return max(moments) if moments else None
+
+    ranked = sorted(
+        batches.items(),
+        key=lambda item: (
+            _latest_moment(item[1]) is not None,
+            _latest_moment(item[1]) or datetime.min.replace(tzinfo=UTC),
+            item[0],
+        ),
+        reverse=True,
+    )
+    latest_batch_id, batch = ranked[0]
+    latest_moment = _latest_moment(batch)
+
+    # Не угадываем текущий interrupt: предложение или batch с тем же
+    # временем может оказаться новее выбранного; автоматический resume
+    # безопасен только для строго последнего batch.
+    for proposal in proposals:
+        if proposal.batch_id == latest_batch_id:
+            continue
+        if latest_moment is None:
+            return None
+        if proposal.created_at is not None and proposal.created_at >= latest_moment:
+            return None
+
+    ordered = sorted(batch, key=lambda proposal: (proposal.action_index, proposal.proposal_id))
+    if len({proposal.action_index for proposal in ordered}) != len(ordered):
+        return None
+    return tuple(ordered)
 
 
 __all__ = [

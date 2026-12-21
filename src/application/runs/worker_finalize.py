@@ -333,6 +333,7 @@ class WorkerFinalizeMixin:
             status=status,
             payload=payload,
             queue_wait_ms=_queue_wait_ms(record),
+            claim_latency_ms=record.claim_latency_ms,
         )
         fallback_event = RunEventRecord.from_envelope(factory.emit(EventKind.RUN_TERMINAL, payload))
         await self._finalize_with_retry(
@@ -418,6 +419,7 @@ class WorkerFinalizeMixin:
                 status=status,
                 payload=terminal,
                 queue_wait_ms=_queue_wait_ms(record),
+                claim_latency_ms=record.claim_latency_ms,
             )
             if terminal_status
             else None

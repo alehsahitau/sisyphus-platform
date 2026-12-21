@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -35,7 +36,7 @@ from src.application.shared.dto import RunRequest
 from src.application.shared.ports import ResumeRequest, RunSteeringPort
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from typing import Any
 
     from src.application.approvals.ports import ProposalRepositoryPort
@@ -50,15 +51,14 @@ _log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def _closing(stream: AsyncIterator[RuntimeEvent]) -> AsyncGenerator[AsyncIterator[RuntimeEvent], None]:
+async def _closing(stream: AsyncIterator[RuntimeEvent]) -> AsyncGenerator[AsyncIterator[RuntimeEvent]]:
     """Закрыть асинхронный поток при выходе (в том числе при потере lease)."""
     try:
         yield stream
     finally:
-        aclose = getattr(stream, 'aclose', None)
-        if aclose is not None:
+        if isinstance(stream, AsyncGenerator):
             with suppress(Exception):
-                await aclose()
+                await stream.aclose()
 
 
 #: Размер очереди насоса: держит поток в одной задаче и даёт backpressure.
@@ -939,7 +939,11 @@ class WorkerExecutionMixin:
         while True:
             await asyncio.sleep(interval)
             try:
-                alive = await self._runs.heartbeat(run_id, worker_id=self.worker_id, attempt=attempt)
+                status = await self._runs.heartbeat_status(
+                    run_id,
+                    worker_id=self.worker_id,
+                    attempt=attempt,
+                )
             except Exception as exc:  # noqa: BLE001 - транзиентный сбой БД не равен потере lease
                 failed_for = time.monotonic() - last_ok
                 if failed_for >= self._runs.lease_seconds:
@@ -960,35 +964,22 @@ class WorkerExecutionMixin:
                     extra={'run_id': run_id, 'error_type': type(exc).__name__},
                 )
                 continue
-            if not alive:
+            if not status.alive:
                 lost.set()
                 return
             last_ok = time.monotonic()
-            if await self._user_deleted(user_id):
+            user_deleted = status.user_deleted
+            if user_deleted is None:
+                user_deleted = await self._user_deleted(user_id)
+            if user_deleted:
                 # Удаление аккаунта остановило доступ: следующий шаг графа и
                 # инструменты не должны выполняться от имени удалённого пользователя.
                 deleted.set()
                 return
-            try:
-                cancel_requested = await self._runs.is_cancel_requested(run_id)
-            except Exception as exc:  # noqa: BLE001 - проверим флаг на следующем тике
-                _log.warning(
-                    'не удалось проверить флаг отмены',
-                    extra={'run_id': run_id, 'error_type': type(exc).__name__},
-                )
-                continue
-            if cancel_requested:
+            if status.cancel_requested:
                 cancelled.set()
                 return
-            try:
-                steer_requested = await self._runs.is_steer_requested(run_id)
-            except Exception as exc:  # noqa: BLE001 - проверим флаг на следующем тике
-                _log.warning(
-                    'не удалось проверить флаг немедленной доставки',
-                    extra={'run_id': run_id, 'error_type': type(exc).__name__},
-                )
-                continue
-            if steer_requested:
+            if status.steer_requested:
                 # Цикл продолжается: lease нужно продлевать и во время resume.
                 steer.set()
 

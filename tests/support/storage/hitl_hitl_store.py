@@ -11,12 +11,14 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from psycopg.errors import UniqueViolation
+
 from src.application.approvals.dto import OperationRecord, OperationStatus, Proposal, ProposalStatus
 from src.application.approvals.ports import ProposalDecisionContext
 from src.application.errors import NotFoundError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Mapping, Sequence
     from datetime import datetime
 
     from src.application.approvals.dto import Decision
@@ -43,13 +45,19 @@ class InMemoryWriteOperationJournal:
         request: Mapping[str, object],
         now: datetime,
     ) -> tuple[OperationRecord, bool]:
-        """Создать операцию либо вернуть существующую с тем же ключом/payload."""
+        """Создать операцию либо вернуть существующую с тем же payload."""
         async with self._lock:
-            existing_id = self._by_payload.get((run_id, tool_name, payload_hash))
+            key = (run_id, tool_name, payload_hash)
+            existing_by_id = self._operations.get(operation_id)
+            if existing_by_id is not None:
+                if (existing_by_id.run_id, existing_by_id.tool_name, existing_by_id.payload_hash) != key:
+                    # PostgreSQL упирается в PK `operation_id` и не ловит конфликт
+                    # целевым `ON CONFLICT (run_id, tool_name, payload_hash)`.
+                    raise UniqueViolation('operation_id уже занят другой операцией')
+                return existing_by_id, False
+            existing_id = self._by_payload.get(key)
             if existing_id is not None:
                 return self._operations[existing_id], False
-            if operation_id in self._operations:
-                return self._operations[operation_id], False
             record = OperationRecord(
                 operation_id=operation_id,
                 run_id=run_id,
@@ -119,6 +127,14 @@ class InMemoryWriteOperationJournal:
             self._operations[operation_id] = updated
             return updated
 
+    def checkpoint(self) -> tuple[dict[str, OperationRecord], dict[tuple[str, str, str], str]]:
+        """Снимок состояния журнала для отката транзакции UoW."""
+        return dict(self._operations), dict(self._by_payload)
+
+    def rollback(self, checkpoint: tuple[dict[str, OperationRecord], dict[tuple[str, str, str], str]]) -> None:
+        """Вернуть журнал к снимку на входе транзакции."""
+        self._operations, self._by_payload = checkpoint
+
 
 class InMemoryProposalRepository:
     """Хранилище предложений и решений в памяти процесса."""
@@ -181,6 +197,26 @@ class InMemoryProposalRepository:
             )
         )
 
+    async def list_by_runs(self, *, run_ids: Sequence[str]) -> dict[str, tuple[Proposal, ...]]:
+        """Вернуть предложения набора запусков; отсутствующие не попадают в словарь."""
+        ids = list(dict.fromkeys(run_ids))
+        if not ids:
+            return {}
+        grouped: dict[str, list[Proposal]] = {}
+        for proposal in self._proposals.values():
+            if proposal.run_id in ids:
+                grouped.setdefault(proposal.run_id, []).append(proposal)
+        return {
+            run_id: tuple(
+                sorted(
+                    grouped[run_id],
+                    key=lambda proposal: (proposal.created_at is None, proposal.created_at, proposal.action_index),
+                )
+            )
+            for run_id in ids
+            if run_id in grouped
+        }
+
     def _sorted_batch(self, run_id: str, batch_id: str) -> tuple[Proposal, ...]:
         """Предложения batch'а в порядке `action_index` (порядок action_requests)."""
         return tuple(
@@ -212,6 +248,33 @@ class InMemoryProposalRepository:
             key=lambda proposal: (proposal.created_at is not None, proposal.created_at),
         )
         return tuple(pending[: max(0, limit)])
+
+    async def list_run_ids_with_pending(self, *, run_ids: Sequence[str]) -> tuple[str, ...]:
+        """Вернуть id запусков набора, у которых ещё есть `pending`-предложение."""
+        wanted = set(run_ids)
+        return tuple(
+            sorted(
+                {
+                    proposal.run_id
+                    for proposal in self._proposals.values()
+                    if proposal.run_id in wanted and proposal.status is ProposalStatus.PENDING
+                }
+            )
+        )
+
+    async def expire_pending_many(self, proposal_ids: Sequence[str], *, now: datetime) -> tuple[Proposal, ...]:
+        """Погасить перечисленные `pending`-предложения одним проходом."""
+        ids = list(dict.fromkeys(proposal_ids))
+        expired: list[Proposal] = []
+        async with self._lock:
+            for proposal_id in ids:
+                proposal = self._proposals.get(proposal_id)
+                if proposal is None or proposal.status is not ProposalStatus.PENDING:
+                    continue
+                updated = replace(proposal, status=ProposalStatus.EXPIRED, updated_at=now)
+                self._proposals[proposal_id] = updated
+                expired.append(updated)
+        return tuple(expired)
 
     async def list_pending_for_user(self, *, user_id: str, limit: int = 200) -> tuple[Proposal, ...]:
         """Вернуть `pending`-предложения владельца в порядке создания."""
@@ -271,6 +334,17 @@ class InMemoryProposalRepository:
             self._decisions[decision.proposal_id] = decision
             return updated
 
+    def checkpoint(self) -> tuple[dict[str, Proposal], dict[tuple[str, str, str], str], dict[str, Decision]]:
+        """Снимок предложений и решений для отката транзакции UoW."""
+        return dict(self._proposals), dict(self._by_run_batch_hash), dict(self._decisions)
+
+    def rollback(
+        self,
+        checkpoint: tuple[dict[str, Proposal], dict[tuple[str, str, str], str], dict[str, Decision]],
+    ) -> None:
+        """Вернуть предложения и решения к снимку на входе транзакции."""
+        self._proposals, self._by_run_batch_hash, self._decisions = checkpoint
+
 
 class InMemoryProposalDecisionUnitOfWork:
     """UoW решения HITL в памяти: один lock на чтение proposal/run и мутации."""
@@ -289,19 +363,32 @@ class InMemoryProposalDecisionUnitOfWork:
         self._lock = asyncio.Lock()
 
     @asynccontextmanager
-    async def begin(self, *, proposal_id: str) -> AsyncIterator[ProposalDecisionContext]:
-        """Захватить lock и отдать порты с прочитанными proposal/run."""
+    async def begin(self, *, proposal_id: str) -> AsyncGenerator[ProposalDecisionContext]:
+        """Захватить lock, отдать порты и откатить мутации при исключении."""
         async with self._lock:
             proposal = await self._proposals.get(proposal_id)
             if proposal is None:
                 raise NotFoundError('Предложение не найдено.', details={'proposal_id': proposal_id})
             run = await self._runs.get(proposal.run_id)
-            yield ProposalDecisionContext(
-                proposal=proposal,
-                run_status=run.status if run is not None else None,
-                proposals=self._proposals,
-                journal=self._journal,
+            proposals_checkpoint = (
+                self._proposals.checkpoint() if isinstance(self._proposals, InMemoryProposalRepository) else None
             )
+            journal_checkpoint = (
+                self._journal.checkpoint() if isinstance(self._journal, InMemoryWriteOperationJournal) else None
+            )
+            try:
+                yield ProposalDecisionContext(
+                    proposal=proposal,
+                    run_status=run.status if run is not None else None,
+                    proposals=self._proposals,
+                    journal=self._journal,
+                )
+            except BaseException:
+                if journal_checkpoint is not None and isinstance(self._journal, InMemoryWriteOperationJournal):
+                    self._journal.rollback(journal_checkpoint)
+                if proposals_checkpoint is not None and isinstance(self._proposals, InMemoryProposalRepository):
+                    self._proposals.rollback(proposals_checkpoint)
+                raise
 
 
 __all__ = [

@@ -200,8 +200,9 @@ def test_events_append_list_and_dedup_on_postgres(
             # Повторная вставка тех же событий не создаёт дубликатов.
             await fixture.coordinator.record([final, terminal])
             stored = await fixture.coordinator.events_after(run.run_id)
-            last_seq = (await fixture.coordinator.get(run.run_id)).last_seq  # type: ignore[union-attr]
-            return [item.kind.value for item in stored], len(stored), last_seq
+            stored_run = await fixture.coordinator.get(run.run_id)
+            assert stored_run is not None
+            return [item.kind.value for item in stored], len(stored), stored_run.last_seq
         finally:
             await fixture.pool.close()
 
@@ -371,7 +372,7 @@ def test_container_binds_postgres_run_store_when_database_available(
         container = await pg_container_factory()
         handle = await container.ensure_runtime_ready(check_llm_provider=False)
         try:
-            return (
+            return (  # ty: ignore[unsound-return]  # строки БД не типизированы
                 handle.is_postgres,
                 isinstance(container.run_repository, PostgresRunRepository),
                 isinstance(container.run_events, PostgresRunEventStore),
@@ -421,7 +422,7 @@ def test_ensure_runtime_ready_reconciles_stale_postgres_runs(
             await container.ensure_runtime_ready(check_llm_provider=False)
             restored = await container.run_coordinator.get(run_id)
             assert restored is not None
-            return restored.status.value, bool((restored.resume_payload or {}).get('checkpoint_resume'))
+            return restored.status.value, bool((restored.resume_payload or {}).get('checkpoint_resume'))  # ty: ignore[unsound-return]  # строки БД не типизированы
         finally:
             await container.aclose()
 
@@ -475,7 +476,7 @@ def test_run_input_requeue_and_resume_payload_on_postgres(
             await fixture.coordinator.finish(run.run_id, status=RunStatus.COMPLETED, worker_id='worker-a')
             await fixture.coordinator.drop_input(run.run_id)
             finished = await fixture.coordinator.get(run.run_id)
-            return (
+            return (  # ty: ignore[unsound-return]  # строки БД не типизированы
                 before_input,
                 after_input,
                 payload_after_claim['decisions'][0]['type'] if payload_after_claim else None,

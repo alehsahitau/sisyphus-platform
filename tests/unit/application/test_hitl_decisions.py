@@ -19,6 +19,7 @@ from tests.support.storage import (
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
 from src.application.approvals.dto import Decision
+from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
 from src.application.approvals.proposal_service import ProposalService
 from src.application.approvals.resolve_approval import ResolveApprovalUseCase, code_for
 from src.application.errors import (
@@ -28,7 +29,7 @@ from src.application.errors import (
 )
 from src.application.events import RunStatus
 from src.application.runs.coordinator import RunCoordinator
-from src.application.shared.operations import UNKNOWN_CODE, WriteOperationRunner
+from src.application.shared.operations import UNKNOWN_CODE, WriteOperationRunner, payload_hash as compute_payload_hash
 from src.infrastructure.logging import clear_log_context
 
 _USER = 'usr_1'
@@ -133,6 +134,25 @@ async def test_decision_requires_awaiting_run() -> None:
     assert (await stack.proposals.get_decision(proposal_id)) is None
 
 
+async def test_decision_rejects_overlong_comment_before_transaction() -> None:
+    """Предел комментария держит сценарий и не оставляет частичных мутаций."""
+    # Arrange
+    stack = await _stack()
+    proposal_id = await _propose(stack)
+
+    # Act / Assert
+    with pytest.raises(InvalidCommandError) as raised:
+        await stack.resolve.execute(
+            actor_user_id=_USER,
+            proposal_id=proposal_id,
+            decision='approve',
+            comment='x' * (MAX_DECISION_COMMENT_CHARS + 1),
+        )
+
+    assert raised.value.details == {'reason': 'comment_too_long', 'limit': MAX_DECISION_COMMENT_CHARS}
+    assert await stack.proposals.get_decision(proposal_id) is None
+
+
 def test_resolve_approval_does_not_depend_on_store() -> None:
     """Решение HITL не синхронизирует память: ни порта Store, ни пост-коммитного hook'а."""
     assert 'memory_store' not in inspect.signature(ResolveApprovalUseCase).parameters
@@ -151,7 +171,7 @@ async def test_unknown_write_outcome_is_not_a_client_error() -> None:
         operation_id=operation_id,
         run_id=_RUN,
         tool_name='mcp__user_tools__send_message',
-        payload_hash='hash',
+        payload_hash=compute_payload_hash({}),
         request={},
         now=datetime(2026, 10, 30, 12, 0, tzinfo=UTC),
     )
@@ -190,7 +210,7 @@ async def test_pending_write_is_reported_as_operation_in_progress() -> None:
         operation_id=operation_id,
         run_id=_RUN,
         tool_name='mcp__user_tools__send_message',
-        payload_hash='hash',
+        payload_hash=compute_payload_hash({}),
         request={},
         now=datetime(2026, 10, 30, 12, 0, tzinfo=UTC),
     )

@@ -250,7 +250,7 @@ def test_revoked_tool_is_denied_on_each_call_on_postgres(
                 )
                 second = json.loads(await tool.ainvoke({'limit': 1}))
                 remaining_secret = await store.get(user_id=user_id, run_id=run_id, server_id=server.server_id)
-            return first['status'], second['error_code'], len(_FakeMCPManager.calls), remaining_secret
+            return first['status'], second['error_code'], len(_FakeMCPManager.calls), remaining_secret  # ty: ignore[unsound-return]  # строки БД не типизированы
         finally:
             await pool.close()
 

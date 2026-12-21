@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from src.application.approvals.dto import ProposalStatus
+from src.application.approvals.ports import BatchProposalRepositoryPort
 from src.application.errors import ForbiddenError, NotFoundError
 from src.application.events import EventFactory, EventKind, RunStatus
 from src.application.runs.dto import RunEventRecord
@@ -31,7 +32,7 @@ from src.application.runs.policy import CANCELLED_MESSAGE, terminal_payload
 from src.application.shared.time_limits import ONE_DAY_TTL
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from src.application.approvals.dto import Proposal
     from src.application.approvals.ports import ProposalRepositoryPort
@@ -215,30 +216,55 @@ class ExpireStaleProposalsUseCase:
         now = self._clock()
         cutoff = now - self._ttl
         expired = 0
-        awaiting_runs: set[str] = set()
-        for proposal in await self._proposals.list_pending(limit=self._batch_size):
-            run = await self._runs.get(proposal.run_id)
-            terminal = run is None or run.is_terminal
-            stale = (
-                run is not None
-                and run.status is RunStatus.AWAITING_DECISION
-                and proposal.created_at is not None
-                and proposal.created_at <= cutoff
-            )
-            if not (terminal or stale):
-                continue
-            updated = await self._expire(proposal, now)
-            if updated is None:
-                continue
-            expired += 1
-            if stale:
-                awaiting_runs.add(proposal.run_id)
-        for run_id in awaiting_runs:
-            await self._fail_expired(run_id)
+        stale_run_ids: set[str] = set()
+        pending = await self._proposals.list_pending(limit=self._batch_size)
+        if pending:
+            runs = await self._runs.get_many(tuple({proposal.run_id for proposal in pending}))
+            candidates: list[Proposal] = []
+            stale_proposals: set[str] = set()
+            for proposal in pending:
+                run = runs.get(proposal.run_id)
+                terminal = run is None or run.is_terminal
+                stale = (
+                    run is not None
+                    and run.status is RunStatus.AWAITING_DECISION
+                    and proposal.created_at is not None
+                    and proposal.created_at <= cutoff
+                )
+                if not (terminal or stale):
+                    continue
+                candidates.append(proposal)
+                if stale:
+                    stale_proposals.add(proposal.proposal_id)
+            if candidates:
+                expired_ids = await self._expire_batch(candidates, now=now)
+                expired = len(expired_ids)
+                stale_run_ids = {
+                    proposal.run_id
+                    for proposal in candidates
+                    if proposal.proposal_id in expired_ids and proposal.proposal_id in stale_proposals
+                }
+        if stale_run_ids:
+            await self._fail_expired_runs((await self._runs.get_many(tuple(stale_run_ids))).values())
         await self._fail_awaiting_without_pending(cutoff=cutoff)
         if expired:
             _log.info('погашены устаревшие предложения', extra={'count': expired})
         return expired
+
+    async def _expire_batch(self, proposals: list[Proposal], *, now: datetime) -> set[str]:
+        """Погасить кандидатов батчем; вернуть id фактически погашенных."""
+        if isinstance(self._proposals, BatchProposalRepositoryPort):
+            updated = await self._proposals.expire_pending_many(
+                [proposal.proposal_id for proposal in proposals],
+                now=now,
+            )
+            return {item.proposal_id for item in updated if item.status is ProposalStatus.EXPIRED}
+        # Узкие двойники порта без пакетного метода доходят поэлементным путём.
+        expired_ids: set[str] = set()
+        for proposal in proposals:
+            if await self._expire(proposal, now) is not None:
+                expired_ids.add(proposal.proposal_id)
+        return expired_ids
 
     async def _fail_awaiting_without_pending(self, *, cutoff: datetime) -> None:
         """Закрыть запуски, у которых все решения приняты, но продолжение не стартовало.
@@ -246,11 +272,24 @@ class ExpireStaleProposalsUseCase:
         Без этого `awaiting_decision` без pending-предложений не видит ни TTL, ни
         reconcile, и разговор остаётся занятым до ручного продолжения.
         """
-        for run in await self._runs.list_awaiting_before(cutoff=cutoff, limit=self._batch_size):
-            proposals = await self._proposals.list_by_run(run_id=run.run_id)
-            if any(item.status is ProposalStatus.PENDING for item in proposals):
-                continue
-            await self._fail_expired(run.run_id)
+        awaiting = await self._runs.list_awaiting_before(cutoff=cutoff, limit=self._batch_size)
+        if not awaiting:
+            return
+        if isinstance(self._proposals, BatchProposalRepositoryPort):
+            run_ids = tuple(run.run_id for run in awaiting)
+            with_pending = set(await self._proposals.list_run_ids_with_pending(run_ids=run_ids))
+            candidates = [run for run in awaiting if run.run_id not in with_pending]
+        else:
+            candidates = []
+            for run in awaiting:
+                proposals = await self._proposals.list_by_run(run_id=run.run_id)
+                if any(item.status is ProposalStatus.PENDING for item in proposals):
+                    continue
+                candidates.append(run)
+        if not candidates:
+            return
+        fresh = await self._runs.get_many(tuple(run.run_id for run in candidates))
+        await self._fail_expired_runs(tuple(fresh[run.run_id] for run in candidates if run.run_id in fresh))
 
     async def _expire(self, proposal: Proposal, now: datetime) -> Proposal | None:
         """Погасить предложение; вернуть его, если статус действительно изменился."""
@@ -260,23 +299,23 @@ class ExpireStaleProposalsUseCase:
             return None
         return updated
 
-    async def _fail_expired(self, run_id: str) -> None:
-        """Перевести зависший `awaiting_decision` в `failed(approval_expired)`."""
-        record = await self._runs.get(run_id)
-        if record is None or record.status is not RunStatus.AWAITING_DECISION:
-            return
-        payload = terminal_payload(RunStatus.FAILED, 'approval_expired', EXPIRED_MESSAGE)
-        updated = await _finalize_terminal(
-            self._runs,
-            record,
-            payload,
-            RunStatus.FAILED,
-            id_factory=self._id_factory,
-        )
-        if updated is None or updated.error_code != 'approval_expired':
-            _log.warning('статус истёкшего подтверждения не применён', extra={'run_id': run_id})
-            return
-        _log.warning('подтверждение истекло, запуск завершён', extra={'run_id': run_id})
+    async def _fail_expired_runs(self, records: Iterable[RunRecord]) -> None:
+        """Перевести зависшие `awaiting_decision` в `failed(approval_expired)`."""
+        for record in records:
+            if record.status is not RunStatus.AWAITING_DECISION:
+                continue
+            payload = terminal_payload(RunStatus.FAILED, 'approval_expired', EXPIRED_MESSAGE)
+            updated = await _finalize_terminal(
+                self._runs,
+                record,
+                payload,
+                RunStatus.FAILED,
+                id_factory=self._id_factory,
+            )
+            if updated is None or updated.error_code != 'approval_expired':
+                _log.warning('статус истёкшего подтверждения не применён', extra={'run_id': record.run_id})
+                continue
+            _log.warning('подтверждение истекло, запуск завершён', extra={'run_id': record.run_id})
 
 
 __all__ = [

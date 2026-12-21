@@ -560,7 +560,7 @@ async def test_worker_finalizes_task_and_skips_memory_jobs_for_research() -> Non
         resumer=_EmptyResumer(),
         worker_id='worker-a',
         history=stack.history,
-        memory_jobs=memory_jobs,  # type: ignore[arg-type]
+        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _RecordingMemoryJobs
         terminal_hooks=(stack.progress,),
     )
 

@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
+from psycopg.errors import UniqueViolation
 
 from src.application.approvals.dto import Decision, OperationStatus, Proposal, ProposalStatus
 from src.application.approvals.resolve_approval import ResolveApprovalUseCase
@@ -869,6 +870,21 @@ def test_hitl_proposal_store_parity(  # noqa: PLR0915 - линейный parity-
             )
             is None
         )
+
+        # Arrange/Act: тот же `operation_id` с другим payload — PK-конфликт, как в PostgreSQL.
+        with pytest.raises(UniqueViolation):
+            await journal.begin(
+                operation_id=first_op.operation_id,
+                run_id=run.run_id,
+                tool_name='mcp__user_tools__send_message',
+                payload_hash=ns.name('payload-conflict'),
+                request={},
+                now=done_at,
+            )
+        stored_first = await journal.get(first_op.operation_id)
+        assert stored_first is not None
+        assert stored_first.payload_hash == ns.name('payload-1')
+        assert stored_first.status is OperationStatus.COMMITTED
 
     async def _run() -> None:
         if registry is not None:

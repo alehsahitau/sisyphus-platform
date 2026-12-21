@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -58,6 +59,19 @@ _MAX_SCHEMA_TEXT = 4000
 #: Безопасное сообщение об ошибке discovery (без URL, токена и текста SDK).
 _DISCOVERY_ERROR = 'MCP-сервер недоступен: проверьте URL и ключ доступа.'
 
+#: Короткий TTL снимка каталога: отзыв между процессами вступает в силу не позже
+#: этого окна, а горячий путь запуска и вызовов инструментов не читает join каждый раз.
+_CATALOG_CACHE_TTL_SEC = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class _ExposedCacheEntry:
+    """Снимок разрешённых инструментов пользователя на время TTL."""
+
+    tools: tuple[ExposedMCPTool, ...]
+    keys: frozenset[tuple[str, str]]
+    expires_at: float
+
 
 def _require_user(user_id: str) -> None:
     """Отказать, если владелец MCP-каталога не указан."""
@@ -85,6 +99,8 @@ class UserMCPService:
         policy: UserMCPPolicy | None = None,
         clock: Callable[[], datetime] | None = None,
         id_factory: Callable[[], str] | None = None,
+        catalog_cache_ttl_sec: float = _CATALOG_CACHE_TTL_SEC,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         """Собрать сервис.
 
@@ -94,12 +110,17 @@ class UserMCPService:
             policy: Флаги и лимиты.
             clock: Источник времени.
             id_factory: Генератор идентификаторов.
+            catalog_cache_ttl_sec: TTL снимка каталога; `0` отключает кэш.
+            monotonic: Часы для TTL (тесты).
         """
         self._repository = repository
         self._discovery = discovery
         self._policy = policy or UserMCPPolicy()
         self._clock = clock or (lambda: datetime.now(tz=UTC))
         self._id_factory = id_factory or (lambda: uuid4().hex)
+        self._catalog_cache_ttl_sec = max(0.0, float(catalog_cache_ttl_sec))
+        self._monotonic = monotonic or time.monotonic
+        self._exposed_cache: dict[str, _ExposedCacheEntry] = {}
 
     @property
     def policy(self) -> UserMCPPolicy:
@@ -154,6 +175,7 @@ class UserMCPService:
         stored = await self._repository.create_server(server)
         tools = _tools_from_discovery(user_id=command.user_id, server_id=stored.server_id, discovered=discovered)
         await self._repository.replace_tools(user_id=command.user_id, server_id=stored.server_id, tools=tools)
+        self.invalidate(command.user_id)
         _log.info(
             'MCP-сервер добавлен',
             extra={'server_id': stored.server_id, 'count': len(tools), 'user_id': command.user_id},
@@ -174,9 +196,11 @@ class UserMCPService:
             discovered = await self._discover(url=server.url, token=command.token)
         except MCPUnavailableError as exc:
             await self._mark_error(server, exc.message)
+            self.invalidate(command.user_id)
             raise
         tools = _tools_from_discovery(user_id=command.user_id, server_id=server.server_id, discovered=discovered)
         await self._repository.replace_tools(user_id=command.user_id, server_id=server.server_id, tools=tools)
+        self.invalidate(command.user_id)
         updated = await self._repository.update_server(
             replace(server, status=UserMCPServerStatus.ACTIVE, last_error=None),
             expected_revision=server.revision,
@@ -195,6 +219,7 @@ class UserMCPService:
             tool_name=command.tool_name,
             enabled=command.enabled,
         )
+        self.invalidate(command.user_id)
         _log.info(
             'MCP-инструмент подтверждён или отозван',
             extra={
@@ -218,6 +243,7 @@ class UserMCPService:
             replace(server, status=status, last_error=None if command.enabled else server.last_error),
             expected_revision=server.revision,
         )
+        self.invalidate(command.user_id)
         _log.info(
             'MCP-сервер включён или выключен',
             extra={'user_id': command.user_id, 'server_id': command.server_id, 'enabled': command.enabled},
@@ -234,6 +260,7 @@ class UserMCPService:
             replace(server, allow_data_egress=command.allow),
             expected_revision=server.revision,
         )
+        self.invalidate(command.user_id)
         _log.info(
             'изменён egress данных на MCP-сервер',
             extra={'user_id': command.user_id, 'server_id': command.server_id, 'allow': command.allow},
@@ -246,6 +273,7 @@ class UserMCPService:
         self._require_enabled()
         _require_user(command.user_id)
         await self._repository.delete_server(user_id=command.user_id, server_id=command.server_id)
+        self.invalidate(command.user_id)
         _log.info(
             'MCP-сервер удалён',
             extra={'user_id': command.user_id, 'server_id': command.server_id},
@@ -256,8 +284,35 @@ class UserMCPService:
         _require_user(user_id)
         if not self._policy.enabled:
             return []
+        entry = await self._exposed_snapshot(user_id)
+        return list(entry.tools)
+
+    async def tool_allowed(self, user_id: str, server_id: str, tool_name: str) -> bool:
+        """Проверить перед вызовом: сервер активен, а инструмент подтверждён.
+
+        Вызывается на каждом обращении: отзыв прав посреди run не должен
+        исполняться из уже собранного графа. Снимок короткоживущий; локальная
+        мутация каталога сбрасывает его сразу, другой процесс — по TTL.
+        """
+        _require_user(user_id)
+        if not self._policy.enabled:
+            return False
+        entry = await self._exposed_snapshot(user_id)
+        return (server_id, tool_name) in entry.keys
+
+    async def _exposed_snapshot(self, user_id: str) -> _ExposedCacheEntry:
+        """Вернуть снимок каталога из TTL-кэша или перечитать его.
+
+        Истёкшая запись удаляется до чтения: сбой чтения не должен оставлять
+        старый снимок доступным как свежий.
+        """
+        now = self._monotonic()
+        cached = self._exposed_cache.get(user_id)
+        if cached is not None and cached.expires_at > now:
+            return cached
+        self._exposed_cache.pop(user_id, None)
         pairs = await self._repository.list_exposed(user_id=user_id)
-        return [
+        exposed = [
             ExposedMCPTool(
                 user_id=user_id,
                 server_id=server.server_id,
@@ -269,18 +324,22 @@ class UserMCPService:
             )
             for server, tool in pairs
         ]
+        entry = _ExposedCacheEntry(
+            tools=tuple(exposed),
+            keys=frozenset((item.server_id, str(item.tool.name)) for item in exposed),
+            expires_at=now + self._catalog_cache_ttl_sec,
+        )
+        if self._catalog_cache_ttl_sec > 0:
+            self._exposed_cache[user_id] = entry
+        return entry
 
-    async def tool_allowed(self, user_id: str, server_id: str, tool_name: str) -> bool:
-        """Проверить перед вызовом: сервер активен, а инструмент подтверждён.
+    def invalidate(self, user_id: str) -> None:
+        """Сбросить закэшированный снимок каталога пользователя."""
+        self._exposed_cache.pop(user_id, None)
 
-        Вызывается на каждом обращении: отзыв прав посреди run не должен
-        исполняться из уже собранного графа.
-        """
-        _require_user(user_id)
-        if not self._policy.enabled:
-            return False
-        pairs = await self._repository.list_exposed(user_id=user_id)
-        return any(server.server_id == server_id and tool.name == tool_name for server, tool in pairs)
+    def clear_cache(self) -> None:
+        """Очистить кэш снимков каталога (остановка/тесты)."""
+        self._exposed_cache.clear()
 
     @staticmethod
     def revision_for(exposed: list[ExposedMCPTool]) -> str:
@@ -338,7 +397,7 @@ class UserMCPService:
     def _require_enabled(self) -> None:
         """Проверить флаг пользовательских коннекторов."""
         if not self._policy.enabled:
-            raise InvalidCommandError('Пользовательские MCP-коннекторы выключены в config/mcp.toml.')
+            raise InvalidCommandError('Пользовательские MCP-коннекторы выключены настройкой установки.')
 
 
 def _tools_from_discovery(

@@ -228,4 +228,7 @@ def local_session_url() -> str | None:
     Returns:
         Адрес UI либо `None`, если локальная сессия не запускалась.
     """
-    return getattr(_LOCAL_SESSION, 'url', None) if _LOCAL_SESSION is not None else None
+    if _LOCAL_SESSION is None:
+        return None
+    url = getattr(_LOCAL_SESSION, 'url', None)
+    return url if isinstance(url, str) else None

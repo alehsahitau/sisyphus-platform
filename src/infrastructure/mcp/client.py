@@ -375,7 +375,7 @@ def _bounded_json_text(value: Any) -> str:
     bounded = _bounded_structured(value)
     try:
         serialized = json.dumps(bounded, ensure_ascii=False)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         serialized = str(bounded)
     return serialized[:MAX_MCP_RESULT_CHARS]
 

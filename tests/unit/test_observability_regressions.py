@@ -246,7 +246,7 @@ async def test_follower_logs_session_revocation_reason() -> None:
             del status, reason
 
     follower = RunFollower(
-        port=_Port(),  # type: ignore[arg-type]
+        port=_Port(),  # ty: ignore[invalid-argument-type]  # тестовый двойник _Port
         run_id='run-1',
         cursor=3,
         page_size=50,

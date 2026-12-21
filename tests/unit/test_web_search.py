@@ -172,7 +172,7 @@ async def test_tool_envelope_hides_provider_and_marks_untrusted() -> None:
                 ordinal=1,
             )
 
-    tool = build_search_tool(_Service())  # type: ignore[arg-type]
+    tool = build_search_tool(_Service())  # ty: ignore[invalid-argument-type]  # тестовый двойник _Service
     envelope = await tool.ainvoke(
         {'query': 'python async patterns', 'freshness': 'any'},
         config={'configurable': {'user_id': _USER, 'thread_id': _CHAT, 'run_id': 'run-1'}},
@@ -188,7 +188,7 @@ async def test_tool_requires_identity() -> None:
         async def search(self, **_: Any) -> SearchResponse:
             raise AssertionError('не должен вызываться')
 
-    tool = build_search_tool(_Service())  # type: ignore[arg-type]
+    tool = build_search_tool(_Service())  # ty: ignore[invalid-argument-type]  # тестовый двойник _Service
     envelope = await tool.ainvoke({'query': 'python'}, config={'configurable': {}})
     assert envelope['status'] == 'denied'
 
@@ -335,7 +335,7 @@ async def test_tool_passes_search_type_to_service() -> None:
                 results=(SearchResult(title='T', url='https://example.com', snippet='S'),), provider='ddg', ordinal=1
             )
 
-    tool = build_search_tool(_Service())  # type: ignore[arg-type]
+    tool = build_search_tool(_Service())  # ty: ignore[invalid-argument-type]  # тестовый двойник _Service
 
     await tool.ainvoke(
         {'query': 'python'},

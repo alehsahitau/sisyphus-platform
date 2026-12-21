@@ -27,7 +27,7 @@ from src.infrastructure.screening.gateway import ScreeningTaskDefinition, ToolSc
 from src.infrastructure.screening.observer import EVENT_BUDGET_EXHAUSTED, EVENT_KILLED
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
 _TOOL = 'task_reviewer'
 _QUESTION_ID = 'reviewer_gate'
@@ -44,7 +44,7 @@ class _Telemetry:
         self.events.append(event)
 
     @contextlib.contextmanager
-    def evaluate_span(self, attributes: Mapping[str, object]) -> Iterator[Callable[[Mapping[str, object]], None]]:
+    def evaluate_span(self, attributes: Mapping[str, object]) -> Generator[Callable[[Mapping[str, object]], None]]:
         updates: dict[str, object] = {}
         self.spans.append({'attributes': dict(attributes), 'updates': updates})
         yield updates.update

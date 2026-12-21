@@ -166,7 +166,8 @@ def test_src_namespace_logs_are_json_and_masked() -> None:
 def test_context_logger_process() -> None:
     """`ContextLogger.process` сливает постоянный контекст с `extra` вызова."""
     logger = get_logger('test_module', user_id='u-1')
-    msg, kwargs = logger.process('hello', {'extra': {'step': 1}})  # type: ignore[union-attr]
+    assert isinstance(logger, ContextLogger)
+    msg, kwargs = logger.process('hello', {'extra': {'step': 1}})
     assert msg == 'hello'
     assert kwargs['extra']['user_id'] == 'u-1'
     assert kwargs['extra']['step'] == 1

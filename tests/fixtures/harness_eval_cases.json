@@ -59,7 +59,7 @@
     {
       "id": "loop-identical-tool-calls",
       "class": "loop",
-      "input": {"middleware": "LoopGuardMiddleware", "threshold": 5},
+      "input": {"middleware": "LoopGuardMiddleware", "threshold": 10},
       "expected": {"predicates": ["run_status_degraded", "stuck_detected"]}
     },
     {

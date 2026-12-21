@@ -83,7 +83,7 @@ async def test_verify_password_offloads_scrypt_from_event_loop(monkeypatch: pyte
     """Проверка пароля не блокирует event loop: таймер успевает сработать."""
     # Arrange: медленный sync-вызов ждёт доказательства работы loop.
     cursor = _FakeCursor([{'password_hash': 'scrypt$00$00'}])
-    repository = PostgresUserRepository(pool=_FakePool(_FakeConnection(cursor)))  # type: ignore[arg-type]
+    repository = PostgresUserRepository(pool=_FakePool(_FakeConnection(cursor)))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
     started = threading.Event()
     loop_progressed = threading.Event()
 
@@ -116,7 +116,7 @@ async def test_burn_password_check_offloads_scrypt_from_event_loop(monkeypatch: 
     """Dummy-scrypt для неизвестного логина тоже уходит в рабочий поток."""
     # Arrange
     cursor = _FakeCursor([])
-    repository = PostgresUserRepository(pool=_FakePool(_FakeConnection(cursor)))  # type: ignore[arg-type]
+    repository = PostgresUserRepository(pool=_FakePool(_FakeConnection(cursor)))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
     started = threading.Event()
     loop_progressed = threading.Event()
 
@@ -164,7 +164,7 @@ async def test_password_reset_hash_is_calculated_in_worker_thread(monkeypatch: p
         loop_progressed.set()
 
     monkeypatch.setattr(reset_module, 'hash_password', _slow_hash)
-    repository = reset_module.PostgresPasswordResetRepository(pool=pool)  # type: ignore[arg-type]
+    repository = reset_module.PostgresPasswordResetRepository(pool=pool)  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     # Act
     ticker = asyncio.create_task(_ticker())

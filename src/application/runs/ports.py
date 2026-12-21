@@ -70,6 +70,24 @@ class TurnAcceptUnitOfWorkPort(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class RunHeartbeatStatus:
+    """Результат одного heartbeat-опроса попытки запуска.
+
+    Attributes:
+        alive: Lease всё ещё принадлежит этой попытке и продлён.
+        user_deleted: Tombstone удалённого аккаунта; `None` — адаптер не владеет
+            источником tombstone, проверку делает вызывающий.
+        cancel_requested: Durable-флаг отмены выставлен.
+        steer_requested: Durable-флаг немедленной доставки очереди выставлен.
+    """
+
+    alive: bool
+    user_deleted: bool | None = None
+    cancel_requested: bool = False
+    steer_requested: bool = False
+
+
 @runtime_checkable
 class RequiredCredentialsResolverPort(Protocol):
     """Серверный вывод несекретных имён ключей, нужных запуску на resume.
@@ -133,6 +151,10 @@ class RunRepositoryPort(Protocol):
 
     async def get(self, run_id: str) -> RunRecord | None:
         """Вернуть запуск по идентификатору либо `None`."""
+        ...
+
+    async def get_many(self, run_ids: Sequence[str]) -> dict[str, RunRecord]:
+        """Вернуть запуски по набору id одним запросом; отсутствующие пропускаются."""
         ...
 
     async def get_run_snapshot(
@@ -258,10 +280,6 @@ class RunRepositoryPort(Protocol):
         """
         ...
 
-    async def save_resume_budget(self, *, run_id: str, budget: dict[str, object], now: datetime) -> None:
-        """Сохранить накопленный бюджет паузы HITL рядом с будущими решениями."""
-        ...
-
     async def claim(
         self,
         *,
@@ -276,6 +294,8 @@ class RunRepositoryPort(Protocol):
         Это низкоуровневая операция над одной записью, а не выбор кандидатов:
         `running` с истёкшим lease она **разрешает** перехватить, потому что
         решение «считать ли такой запуск брошенным» принимает вызывающий код.
+        Живой lease (в том числе выданный тому же `worker_id`) не перехватывается:
+        проверка входит в атомарный `UPDATE`, а не в отдельное чтение перед ним.
         Политика worker'а (`list_claimable` + `reconcile_stale`) истёкший `running`
         сначала возвращает в очередь на checkpoint-resume, а после лимита попыток
         помечает `interrupted` и повторно не исполняет.
@@ -334,6 +354,24 @@ class RunRepositoryPort(Protocol):
 
         Если передан `attempt`, продление разрешено только этой попытке: протухший
         процесс не должен выглядеть владельцем после перехвата.
+        """
+        ...
+
+    async def heartbeat_status(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        lease_seconds: float,
+        now: datetime,
+        attempt: int | None = None,
+    ) -> RunHeartbeatStatus:
+        """Продлить lease и одним чтением вернуть tombstone, cancel и steer.
+
+        Ownership проверяется той же операцией, что и `heartbeat`: чужая
+        попытка получает `alive=False` и флаги не читает. `user_deleted=None`
+        означает отсутствие источника tombstone в адаптере (in-memory без
+        подключённого порта) — тогда tombstone проверяет вызывающий код.
         """
         ...
 
@@ -533,6 +571,7 @@ __all__ = [
     'RequiredCredentialsResolverPort',
     'RunEventStorePort',
     'RunFinalizerPort',
+    'RunHeartbeatStatus',
     'RunMessageQueuePort',
     'RunRepositoryPort',
     'TurnAcceptContext',

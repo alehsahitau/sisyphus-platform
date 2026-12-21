@@ -25,6 +25,7 @@ from src.bootstrap.entrypoints._common import (
     unified_task_worker_enabled,
 )
 from src.infrastructure.config.env import load_env_file
+from src.infrastructure.config.i18n_files import install_catalog_files
 from src.infrastructure.config.runs import EXECUTION_MODE_ENV
 from src.infrastructure.llm.memory_extraction import LLMMemoryExtractor
 from src.infrastructure.logging import get_logger, setup_logging
@@ -183,6 +184,7 @@ def main() -> None:
     load_env_file()
     os.environ[EXECUTION_MODE_ENV] = 'worker'
     setup_logging()
+    install_catalog_files()
 
     async def _run() -> int:
         container = await create_bootstrap_container()

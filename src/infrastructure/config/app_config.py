@@ -55,10 +55,9 @@ import os
 import re
 import tomllib
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import (
@@ -245,8 +244,8 @@ class BaseAppConfig(BaseSettings, ABC):
         app_env: Активный профиль запуска.
     """
 
-    config_files: ClassVar[Sequence[str | Path]] = ()
-    env_files: ClassVar[Sequence[str | Path]] = ('environment/.env',)
+    config_files: ClassVar[tuple[str, ...]] = ()
+    env_files: ClassVar[tuple[str, ...]] = ('environment/.env',)
     env_base_dir: ClassVar[Path] = repo_root()
     use_profile_env_files: ClassVar[bool] = True
     base_dir: ClassVar[Path | None] = None
@@ -292,7 +291,7 @@ class BaseAppConfig(BaseSettings, ABC):
         Returns:
             Готовый `SettingsConfigDict` для присваивания в `model_config`.
         """
-        return SettingsConfigDict(**{**cls.model_config, **overrides})  # type: ignore[typeddict-item]  # слияние metadata в TypedDict RunnableConfig
+        return SettingsConfigDict(**{**cls.model_config, **overrides})
 
     # Loads
 
@@ -322,7 +321,7 @@ class BaseAppConfig(BaseSettings, ABC):
             cached = cls()
             _INSTANCES[cls] = cached
             _log.debug('конфигурация загружена', extra={'config': cls.__name__})
-        return cached  # type: ignore[return-value]  # TypedDict LangGraph строже фактического словаря
+        return cast('Self', cached)
 
     @classmethod
     def reload(cls, **overrides: Any) -> Self:

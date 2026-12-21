@@ -108,7 +108,7 @@ def test_create_list_revoke_round_trip(
                 token_id=issued.summary.token_id,
             )
             after = await ListApiTokensQuery(tokens=tokens).execute(user_id=user_id)
-            return (
+            return (  # ty: ignore[unsound-return]  # строки БД не типизированы
                 len(rows),
                 {item.name for item in dataclass_fields(rows[0])},
                 total == 1 and issued.token not in str(stored),
@@ -468,7 +468,7 @@ def test_purge_keeps_active_and_young_revoked_tokens(
                 purged = (await cur.fetchone())['purged']
                 await cur.execute('SELECT token_id FROM app.api_tokens WHERE user_id = %s', (user_id,))
                 remaining = {str(item['token_id']) for item in await cur.fetchall()}
-            return remaining, purged
+            return remaining, purged  # ty: ignore[unsound-return]  # строки БД не типизированы
         finally:
             await pool.close()
 
@@ -513,7 +513,7 @@ def test_purge_returns_null_when_advisory_lock_is_busy(
             async with pool.connection() as conn, conn.cursor() as cur:
                 await cur.execute("SELECT maintenance.purge_revoked_api_tokens(INTERVAL '30 days', 5000) AS n")
                 unblocked = (await cur.fetchone())['n']
-            return blocked, unblocked
+            return blocked, unblocked  # ty: ignore[unsound-return]  # строки БД не типизированы
         finally:
             await blocker.close()
             await pool.close()

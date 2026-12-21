@@ -23,7 +23,7 @@ from src.infrastructure.logging import clear_log_context
 _NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 
 class _Queue:
@@ -208,7 +208,7 @@ async def test_run_handler_delegates_claimed_run_to_worker() -> None:
             self.processed.append(record)
 
     worker = _Worker()
-    handler = RunTaskHandler(runs=_Runs(), worker=worker)  # type: ignore[arg-type]
+    handler = RunTaskHandler(runs=_Runs(), worker=worker)  # ty: ignore[invalid-argument-type]  # тестовый двойник _Runs
     task = _task('run-1')
     lease = TaskLease(task_id='run-1', task_type=TaskType.AGENT_RUN, owner='worker-a', attempt=1)
 
@@ -229,7 +229,7 @@ async def test_run_handler_uses_worker_scope() -> None:
             self.events: list[str] = []
 
         @contextlib.contextmanager
-        def run_scope(self, record: object, *, phase: str = 'execute') -> Iterator[None]:
+        def run_scope(self, record: object, *, phase: str = 'execute') -> Generator[None]:
             self.events.append(f'enter:{phase}')
             try:
                 yield
@@ -241,7 +241,7 @@ async def test_run_handler_uses_worker_scope() -> None:
             self.events.append('process')
 
     worker = _Worker()
-    handler = RunTaskHandler(runs=_Runs(), worker=worker)  # type: ignore[arg-type]
+    handler = RunTaskHandler(runs=_Runs(), worker=worker)  # ty: ignore[invalid-argument-type]  # тестовый двойник _Runs
     task = _task('run-1')
     lease = TaskLease(task_id='run-1', task_type=TaskType.AGENT_RUN, owner='worker-a', attempt=1)
 

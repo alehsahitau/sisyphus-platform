@@ -215,7 +215,7 @@ def _retry_after_seconds(exc: BaseException) -> int | None:
         return None
     try:
         return max(0, int(float(raw)))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -309,7 +309,7 @@ def _payload_messages(payload: Any) -> tuple[Any, ...]:
     return (payload,) if payload is not None else ()
 
 
-def _run_span_attributes(  # noqa: C901 - плоский набор необязательных атрибутов
+def _run_span_attributes(  # noqa: C901, PLR0912, PLR0913 - плоский набор необязательных атрибутов
     usage: dict[str, float | int] | None,
     *,
     provider: str,
@@ -317,6 +317,9 @@ def _run_span_attributes(  # noqa: C901 - плоский набор необяз
     degraded_reason: str | None,
     run_metrics: Mapping[str, int] | None = None,
     error_code: str | None = None,
+    run_status: str | None = None,
+    queue_wait_ms: int | None = None,
+    checkpoint_ms: int | None = None,
 ) -> dict[str, str | int | float]:
     """Собрать OTel-атрибуты экономики и латентности запуска."""
     attributes: dict[str, str | int | float] = {}
@@ -328,11 +331,17 @@ def _run_span_attributes(  # noqa: C901 - плоский набор необяз
         attributes['run.degraded_reason'] = degraded_reason
     if error_code:
         attributes['run.error_code'] = error_code
+    if run_status:
+        attributes['run.status'] = run_status
+    if isinstance(queue_wait_ms, int) and not isinstance(queue_wait_ms, bool) and queue_wait_ms >= 0:
+        attributes['run.queue_wait_ms'] = queue_wait_ms
+    if isinstance(checkpoint_ms, int) and not isinstance(checkpoint_ms, bool) and checkpoint_ms >= 0:
+        attributes['run.checkpoint_ms'] = checkpoint_ms
     if run_metrics:
-        for key in ('first_token_ms', 'tool_calls', 'tool_failures'):
+        for key in ('first_token_ms', 'tool_calls', 'tool_failures', 'queue_wait_ms', 'checkpoint_ms'):
             value = run_metrics.get(key)
-            if isinstance(value, int):
-                attributes[f'run.{key}'] = value
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                attributes.setdefault(f'run.{key}', value)
     if not usage:
         return attributes
     for key in ('input_tokens', 'output_tokens', 'total_tokens'):
@@ -345,7 +354,7 @@ def _run_span_attributes(  # noqa: C901 - плоский набор необяз
     return attributes
 
 
-def _set_span_metrics(
+def _set_span_metrics(  # noqa: PLR0913 - единый набор атрибутов запуска
     usage: dict[str, float | int] | None,
     *,
     provider: str,
@@ -353,6 +362,9 @@ def _set_span_metrics(
     degraded_reason: str | None,
     run_metrics: Mapping[str, int] | None = None,
     error_code: str | None = None,
+    run_status: str | None = None,
+    queue_wait_ms: int | None = None,
+    checkpoint_ms: int | None = None,
 ) -> None:
     """Добавить экономику запуска в текущий OTel-спан (Phoenix), если он есть.
 
@@ -373,12 +385,32 @@ def _set_span_metrics(
         degraded_reason=degraded_reason,
         run_metrics=run_metrics,
         error_code=error_code,
+        run_status=run_status,
+        queue_wait_ms=queue_wait_ms,
+        checkpoint_ms=checkpoint_ms,
     )
     try:
         for attribute_name, attribute_value in attributes.items():
             span.set_attribute(attribute_name, attribute_value)
     except Exception:  # noqa: BLE001 - наблюдаемость не должна ронять run
         _log.debug('не удалось записать метрики запуска в спан', extra={'run_span_error': True})
+
+
+def _set_span_status(status: str) -> None:
+    """Записать терминальный статус запуска в текущий OTel-спан (best-effort)."""
+    if not status:
+        return
+    try:
+        from opentelemetry import trace  # noqa: PLC0415 - опциональная зависимость наблюдаемости
+    except Exception:  # noqa: BLE001 - отсутствие SDK не является ошибкой запуска
+        return
+    span = trace.get_current_span()
+    if not span.is_recording():
+        return
+    try:
+        span.set_attribute('run.status', status)
+    except Exception:  # noqa: BLE001 - наблюдаемость не должна ронять run
+        _log.debug('не удалось записать статус запуска в спан', extra={'run_span_error': True})
 
 
 def _set_span_error(code: str) -> None:
@@ -404,6 +436,8 @@ def _batch_failure_events(
     proposals: int,
     agent_id: str,
     interrupts: int,
+    run_id: str = '',
+    user_id: str = '',
 ) -> list[RuntimeEvent]:
     """Собрать терминальный отказ, если HITL-batch нельзя подтвердить целиком.
 
@@ -412,6 +446,8 @@ def _batch_failure_events(
         proposals: Сколько durable-предложений удалось создать.
         agent_id: Агент запуска (для лога).
         interrupts: Число interrupt'ов (для лога).
+        run_id: Запуск для корреляции лога.
+        user_id: Владелец запуска для корреляции лога.
 
     Returns:
         Одно терминальное событие `failed` с честной причиной.
@@ -426,6 +462,8 @@ def _batch_failure_events(
         'HITL-прерывание не может быть подтверждено целиком',
         extra={
             'agent': agent_id,
+            'run_id': run_id,
+            'user_id': user_id,
             'interrupts': interrupts,
             'actions': actions,
             'proposals': proposals,

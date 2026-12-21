@@ -655,7 +655,9 @@ class LLMConfig(BaseAppConfig):
         """
         return (*self.builtin_profiles(), *self.custom)
 
-    def profile(self, name: str | None = None) -> ProviderProfile:  # type: ignore[override]  # сигнатура сужена до имени профиля
+    # Свойство базового конфига возвращает Environment; здесь сигнатура сужена
+    # до профиля провайдера по имени — осознанное переопределение.
+    def profile(self, name: str | None = None) -> ProviderProfile:  # ty: ignore[incompatible-property-override]
         """Вернуть профиль провайдера по имени.
 
         Args:

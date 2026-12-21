@@ -1,10 +1,10 @@
 """Каталог подписей: плоские ключи, установка набора и серверный резолв.
 
 Тексты — данные поставки (`config/i18n/*.toml`), а не настройка стенда. Модуль
-не зависит от UI-фреймворка и infrastructure: каталог может быть установлен
-валидированным `I18nConfig` на старте UI, а без установки читается с диска
-лениво. Поэтому оговорка к ответу работает и в worker-процессе, который не
-поднимает UI.
+не читает файлы и не зависит от UI-фреймворка и infrastructure: валидированный
+каталог устанавливает точка входа (UI или worker) через `install_catalogs` до
+первого `resolve`/`known_keys`. Поэтому оговорка к ответу работает и в
+worker-процессе, который не поднимает UI.
 
 Каталог — мутабельное состояние процесса: `KEYS` пересобирается при установке,
 поэтому потребители читают его после `install_catalogs`, а не захватывают
@@ -14,8 +14,6 @@
 from __future__ import annotations
 
 import re
-import tomllib
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.domain.entities.models import DEFAULT_LOCALE, USER_LOCALES
@@ -41,7 +39,7 @@ __all__ = [
 LOCALES: tuple[str, ...] = ('ru', 'en')
 SUPPORTED_LOCALES: frozenset[str] = USER_LOCALES
 
-#: Каталоги по локали; наполняются `install_catalogs` или ленивым чтением файлов.
+#: Каталоги по локали; наполняются `install_catalogs`.
 CATALOGS: dict[str, dict[str, str]] = {}
 
 #: Полный набор ключей (одинаков в обеих локалях); пересобирается при установке.
@@ -51,9 +49,6 @@ _installed = False
 
 #: Тот же шаблон, что у серверной проверки `I18nConfig`: имена без формата.
 _PLACEHOLDER = re.compile(r'\{(\w+)\}')
-
-#: Каталог лежит рядом с кодом, поэтому база не зависит от cwd стенда.
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def flatten_catalog(locale: str, node: Mapping[str, Any], *, prefix: tuple[str, ...] = ()) -> dict[str, str]:
@@ -88,20 +83,6 @@ def flatten_catalog(locale: str, node: Mapping[str, Any], *, prefix: tuple[str, 
     return target
 
 
-def _read_catalog_files(base_dir: Path | None = None) -> dict[str, dict[str, str]]:
-    """Прочитать оба TOML каталога из `config/i18n`.
-
-    Returns:
-        Каталоги по локалям с плоскими ключами.
-    """
-    root = (base_dir or _REPO_ROOT) / 'config' / 'i18n'
-    catalogs: dict[str, dict[str, str]] = {}
-    for locale in LOCALES:
-        data = tomllib.loads((root / f'{locale}.toml').read_text(encoding='utf-8'))
-        catalogs[locale] = flatten_catalog(locale, data['catalogs'][locale])
-    return catalogs
-
-
 def install_catalogs(catalogs: Mapping[str, Mapping[str, str]]) -> None:
     """Заменить каталог процесса валидированным серверным набором.
 
@@ -115,23 +96,21 @@ def install_catalogs(catalogs: Mapping[str, Mapping[str, str]]) -> None:
     _installed = True
 
 
-def _ensure_loaded() -> None:
-    """Лениво прочитать `config/i18n`, если каталог ещё не установлен."""
+def _require_loaded() -> None:
+    """Требовать установленный каталог до серверного резолва."""
     if not _installed:
-        catalogs = _read_catalog_files()
-        validate_catalogs(catalogs)
-        install_catalogs(catalogs)
+        raise RuntimeError('каталог подписей не установлен: вызовите install_catalogs до первого resolve')
 
 
 def known_keys() -> frozenset[str]:
     """Вернуть набор ключей, гарантированно загрузив каталог."""
-    _ensure_loaded()
+    _require_loaded()
     return KEYS
 
 
 def catalog_for(locale: str) -> dict[str, str]:
     """Вернуть копию каталога локали; неизвестная локаль сводится к `DEFAULT_LOCALE`."""
-    _ensure_loaded()
+    _require_loaded()
     return dict(CATALOGS.get(locale, CATALOGS[DEFAULT_LOCALE]))
 
 
@@ -147,7 +126,7 @@ def resolve(key: str, locale: str = DEFAULT_LOCALE, **values: object) -> str:
         KeyError: Ключа нет в каталоге: это ошибка программиста, а не ввод
             пользователя, поэтому отказ явный.
     """
-    _ensure_loaded()
+    _require_loaded()
     if key not in KEYS:
         raise KeyError(f'Неизвестный ключ каталога: {key!r}')
     template = CATALOGS.get(locale, CATALOGS[DEFAULT_LOCALE])[key]

@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
     from typing import Any
 
     from psycopg_pool import AsyncConnectionPool
@@ -35,7 +35,7 @@ async def parity_storage(
     backend: ParityBackend,
     *,
     pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]] | None = None,
-) -> AsyncIterator[StorageBundle]:
+) -> AsyncGenerator[StorageBundle]:
     """Собрать `StorageBundle` на фейках или на PostgreSQL.
 
     Args:

@@ -405,7 +405,7 @@ async def test_store_adapter_purges_all_schemas_through_cleaner() -> None:
     """Адаптер Store вызывает полную очистку, а не только adelete в search_path."""
     store = _FakeStore()
     purge = _RecordingPurge()
-    adapter = DeclarativeMemoryStoreAdapter(store=store, purge=purge)  # type: ignore[arg-type]
+    adapter = DeclarativeMemoryStoreAdapter(store=store, purge=purge)  # ty: ignore[invalid-argument-type]  # тестовый двойник BaseStore
 
     await adapter.delete_user_legacy_memory(user_id=_USER)
 
@@ -416,7 +416,7 @@ async def test_store_adapter_purges_all_schemas_through_cleaner() -> None:
 async def test_store_adapter_reports_cleaner_failure() -> None:
     """Сбой полной очистки Store не маскируется: сценарий увидит незакрытую цель."""
     adapter = DeclarativeMemoryStoreAdapter(
-        store=_FakeStore(),  # type: ignore[arg-type]
+        store=_FakeStore(),  # ty: ignore[invalid-argument-type]  # тестовый двойник BaseStore
         purge=_RecordingPurge(failure=RuntimeError('purge down')),
     )
 
@@ -477,7 +477,7 @@ class _FakePool:
 async def test_store_cleaner_deletes_both_langgraph_and_public_schemas() -> None:
     """Очистка Store чистит langgraph.store и public.store, а не одну схему search_path."""
     cursor = _FakeCursor({'langgraph.store', 'public.store'})
-    cleaner = PostgresStoreCleaner(pool=_FakePool(cursor))  # type: ignore[arg-type]
+    cleaner = PostgresStoreCleaner(pool=_FakePool(cursor))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     removed = await cleaner.delete_user_store(user_id=_USER)
 

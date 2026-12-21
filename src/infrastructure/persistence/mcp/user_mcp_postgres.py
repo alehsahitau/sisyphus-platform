@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, LiteralString
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -69,7 +69,9 @@ class PostgresUserMCPRepository:
         """Привязать репозиторий к общему пулу."""
         self._pool = pool
 
-    async def _fetch_one(self, conn: AsyncConnection[Any], sql: str, params: tuple[Any, ...]) -> dict[str, Any] | None:
+    async def _fetch_one(
+        self, conn: AsyncConnection[Any], sql: LiteralString, params: tuple[Any, ...]
+    ) -> dict[str, Any] | None:
         """Выполнить запрос и вернуть одну строку как dict."""
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(sql, params)

@@ -6,6 +6,7 @@ import inspect
 from typing import Any, Literal
 
 from src.agent_core.mcp.run_context import current_run_id
+from src.application.shared.envelope import build_envelope
 from src.infrastructure.logging import get_logger
 
 __all__ = ['fail_envelope', 'ok_envelope', 'status_for_code']
@@ -27,7 +28,7 @@ def status_for_code(code: str) -> Literal['error', 'unavailable', 'denied']:
     return 'error'
 
 
-def ok_envelope(
+def ok_envelope(  # noqa: PLR0913 - полный набор полей ACI-envelope
     data: dict[str, Any],
     *,
     provenance: dict[str, Any] | None = None,
@@ -37,22 +38,24 @@ def ok_envelope(
     warnings: list[str] | None = None,
     truncated: bool = False,
     next_cursor: str | None = None,
+    artifact_ref: str | None = None,
+    status: Literal['ok', 'degraded'] = 'ok',
+    error_code: str | None = None,
 ) -> dict[str, Any]:
-    """Собрать успешный envelope."""
-    return {
-        'status': 'ok',
-        'data': data,
-        'error_code': None,
-        'retryable': False,
-        'impact': impact,
-        'alternatives': alternatives,
-        'hint': hint,
-        'warnings': warnings or [],
-        'truncated': truncated,
-        'next_cursor': next_cursor,
-        'provenance': provenance or {},
-        'artifact_ref': None,
-    }
+    """Собрать успешный envelope; `degraded` сохраняет данные с причиной ограничения."""
+    return build_envelope(
+        status=status,
+        data=data,
+        error_code=error_code,
+        impact=impact,
+        alternatives=alternatives,
+        hint=hint,
+        warnings=warnings,
+        truncated=truncated,
+        next_cursor=next_cursor,
+        provenance=provenance,
+        artifact_ref=artifact_ref,
+    )
 
 
 def _calling_tool_name() -> str | None:
@@ -109,15 +112,12 @@ def fail_envelope(
         _log.warning('инструмент вернул ошибку', extra=context)
     else:
         _log.debug('инструмент вернул отказ', extra=context)
-    return {
-        'status': status,
-        'data': None,
-        'error_code': code,
-        'retryable': retryable,
-        'impact': impact,
-        'alternatives': alternatives,
-        'hint': hint,
-        'message': message,
-        'provenance': {},
-        'artifact_ref': None,
-    }
+    return build_envelope(
+        status=status,
+        error_code=code,
+        retryable=retryable,
+        impact=impact,
+        alternatives=alternatives,
+        hint=hint,
+        message=message,
+    )

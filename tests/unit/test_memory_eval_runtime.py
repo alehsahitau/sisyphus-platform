@@ -558,9 +558,9 @@ def _scenario_failed_action() -> dict[str, bool]:
         worker = RunWorker(
             runs=coordinator,
             executor=_FailingExecutor(),
-            resumer=_UnusedResumer(),  # type: ignore[arg-type]
+            resumer=_UnusedResumer(),  # ty: ignore[invalid-argument-type]  # тестовый двойник _UnusedResumer
             worker_id='worker-eval',
-            memory_jobs=jobs,  # type: ignore[arg-type]
+            memory_jobs=jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobsSpy
         )
         await worker.tick()
         stored = await coordinator.get(record.run_id)

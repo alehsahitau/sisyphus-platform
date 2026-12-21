@@ -154,13 +154,16 @@ def parse_host_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | 
     layout = _IPV4_LAYOUT.get(len(parts))
     if layout is None:
         return None
-    numbers = [_parse_ipv4_part(part) for part in parts]
-    if any(number is None for number in numbers):
-        return None
+    numbers: list[int] = []
+    for part in parts:
+        number = _parse_ipv4_part(part)
+        if number is None:
+            return None
+        numbers.append(number)
     shifts, limits = layout
-    if any(number > limit for number, limit in zip(numbers, limits, strict=True)):  # type: ignore[operator]
+    if any(number > limit for number, limit in zip(numbers, limits, strict=True)):
         return None
     value = 0
     for number, shift in zip(numbers, shifts, strict=True):
-        value |= number << shift  # type: ignore[operator]
+        value |= number << shift
     return ipaddress.IPv4Address(value)

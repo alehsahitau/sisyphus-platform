@@ -31,7 +31,7 @@ def test_persistence_uses_postgres_when_available(test_dsn: str, selector_run: A
     async def _scenario() -> tuple[PersistenceBackend, bool, str | None, bool]:
         handle = await _open_handle(test_dsn)
         try:
-            return (
+            return (  # ty: ignore[unsound-return]  # строки БД не типизированы
                 handle.backend,
                 handle.is_postgres,
                 handle.fallback_reason,

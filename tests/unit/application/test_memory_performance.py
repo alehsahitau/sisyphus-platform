@@ -269,7 +269,7 @@ async def test_memory_queue_filters_write_paused_without_per_job_state_reads() -
     )
     assert await jobs.enqueue(paused_job) is not None
     assert await jobs.enqueue(ready_job) is not None
-    queue = MemoryTaskQueue(service=service)  # type: ignore[arg-type]
+    queue = MemoryTaskQueue(service=service)  # ty: ignore[invalid-argument-type]  # тестовый двойник SimpleNamespace
 
     # Act
     tasks = await queue.list_claimable(now=_NOW, limit=10)

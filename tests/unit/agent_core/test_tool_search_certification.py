@@ -95,7 +95,7 @@ def test_direct_official_models_are_certified(factory: Callable[[], Any], expect
         ),
         pytest.param(lambda: ChatOllama(model='qwen3:8b', validate_model_on_init=False), id='ollama'),
         pytest.param(
-            lambda: ChatMistralAI(model='mistral-large-latest', api_key=SecretStr('test')),  # type: ignore[call-arg]
+            lambda: ChatMistralAI(model='mistral-large-latest', api_key=SecretStr('test')),
             id='mistral',
         ),
         pytest.param(

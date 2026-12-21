@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 __all__ = ['WorkspaceContext', 'current_workspace', 'workspace_scope']
 
@@ -36,7 +36,7 @@ _CURRENT_WORKSPACE: ContextVar[WorkspaceContext | None] = ContextVar('sisyphus_s
 
 
 @contextmanager
-def workspace_scope(conversation_id: str, user_id: str = '') -> Iterator[None]:
+def workspace_scope(conversation_id: str, user_id: str = '') -> Generator[None]:
     """Привязать workspace к разговору на время исполнения.
 
     Восстанавливается previous-value, а не `Token`: async-генератор может

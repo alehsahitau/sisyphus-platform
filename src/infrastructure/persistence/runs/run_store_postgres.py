@@ -114,10 +114,10 @@ def _to_record(row: dict[str, Any]) -> RunRecord:
     """Преобразовать строку `app.runs` в `RunRecord`."""
     from src.application.runs.dto import RunRecord  # noqa: PLC0415 - локально: модуль не тянет DTO на импорте
 
-    payload = {key: row.get(key) for key in _ROW_TO_RECORD_KEYS}
+    payload: dict[str, Any] = {key: row.get(key) for key in _ROW_TO_RECORD_KEYS}
     payload['status'] = RunStatus(str(row['status']))
     payload['required_credentials'] = tuple(str(item) for item in (row.get('required_credentials') or ()))
-    return RunRecord(**payload)  # type: ignore[arg-type]  # payload из JSON-строки БД
+    return RunRecord(**payload)
 
 
 def _positive_or_none(value: int | None) -> int | None:

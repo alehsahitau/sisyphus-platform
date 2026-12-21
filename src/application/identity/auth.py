@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from src.application.identity.confirmation import ConfirmationCache
 from src.application.identity.dto import AuthSessionDTO, SessionRecord
 from src.application.identity.registration import MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH
 from src.application.shared.dto import AuthenticatedSessionDTO
@@ -55,10 +56,6 @@ SESSION_STALE_LIMIT_SECONDS = 60.0
 #: Верхняя граница кэша подтверждений (защита от роста памяти).
 _MAX_CHECK_ENTRIES = 1024
 
-#: Последнее успешное подтверждение: `sha256(token) -> (monotonic, principal)`.
-#: Ключ — хеш, а не сам токен: модульный кэш не должен хранить credential.
-_SESSION_CHECKS: dict[str, tuple[float, AuthenticatedSessionDTO]] = {}
-
 
 @dataclass(frozen=True, slots=True)
 class SessionConfirmation:
@@ -82,51 +79,48 @@ class SessionConfirmation:
     error_type: str = ''
 
 
-def reset_session_checks() -> None:
-    """Очистить кэш подтверждений (тесты и смена конфигурации)."""
-    _SESSION_CHECKS.clear()
-
-
-def _token_key(token: str) -> str:
-    """Хеш opaque-токена для ключа кэша."""
-    return hashlib.sha256(token.encode('utf-8')).hexdigest()
-
-
 def _monotonic() -> float:
     """Монотонное время (подменяется в тестах, чтобы не трогать `time` глобально)."""
     return time.monotonic()
 
 
-def _prune_checks(now: float) -> None:
-    """Не дать кэшу расти неограниченно при массовых сессиях."""
-    if len(_SESSION_CHECKS) <= _MAX_CHECK_ENTRIES:
-        return
-    stale = [key for key, (checked, _) in _SESSION_CHECKS.items() if now - checked > SESSION_STALE_LIMIT_SECONDS]
-    for key in stale:
-        _SESSION_CHECKS.pop(key, None)
-    if len(_SESSION_CHECKS) > _MAX_CHECK_ENTRIES:
-        _SESSION_CHECKS.clear()
+#: Последнее успешное подтверждение: `sha256(token) -> (monotonic, principal)`.
+#: Ключ — хеш, а не сам токен: модульный кэш не должен хранить credential.
+_SESSION_CACHE: ConfirmationCache[AuthenticatedSessionDTO] = ConfirmationCache(
+    recheck_seconds=SESSION_RECHECK_SECONDS,
+    stale_limit_seconds=SESSION_STALE_LIMIT_SECONDS,
+    max_entries=_MAX_CHECK_ENTRIES,
+    # Модульная функция читается лямбдой на каждый вызов: тесты подменяют `_monotonic`.
+    clock=lambda: _monotonic(),  # noqa: PLW0108 - обёртка сохраняет подмену модульной функции
+)
+_SESSION_CHECKS: dict[str, tuple[float, AuthenticatedSessionDTO]] = _SESSION_CACHE.entries
+
+
+def reset_session_checks() -> None:
+    """Очистить кэш подтверждений (тесты и смена конфигурации)."""
+    _SESSION_CACHE.clear()
+
+
+def _token_key(token: str) -> str:
+    """Хеш opaque-токена для ключа кэша."""
+    return _SESSION_CACHE.token_key(token)
 
 
 def forget_session_hash(session_id: str) -> None:
     """Сбросить кэш подтверждения по уже вычисленному `sha256(token)`."""
-    _SESSION_CHECKS.pop(session_id, None)
+    _SESSION_CACHE.entries.pop(session_id, None)
 
 
 def forget_session_confirmation(token: str) -> None:
     """Сбросить кэш конкретного opaque-токена (logout/отзыв)."""
-    if token:
-        forget_session_hash(_token_key(token))
+    _SESSION_CACHE.forget(token)
 
 
 def forget_user_confirmations(user_id: str) -> int:
     """Сбросить кэш всех сессий пользователя (disable/reset/revoke)."""
     if not user_id:
         return 0
-    keys = [key for key, (_, principal) in _SESSION_CHECKS.items() if principal.user_id == user_id]
-    for key in keys:
-        _SESSION_CHECKS.pop(key, None)
-    return len(keys)
+    return _SESSION_CACHE.forget_where(lambda principal: principal.user_id == user_id)
 
 
 async def confirm_session(auth_service: Any, token: str) -> SessionConfirmation:
@@ -139,32 +133,20 @@ async def confirm_session(auth_service: Any, token: str) -> SessionConfirmation:
     """
     if not token:
         return SessionConfirmation('revoked')
-    key = _token_key(token)
-    now = _monotonic()
-    cached = _SESSION_CHECKS.get(key)
-    if cached is not None and 0.0 <= now - cached[0] < SESSION_RECHECK_SECONDS:
-        principal = cached[1]
-        return SessionConfirmation('ok', user_id=principal.user_id, principal=principal)
-    try:
-        principal = await auth_service.resolve(token)
-    except Exception as exc:  # noqa: BLE001 - сбой БД не равен отзыву сессии
-        _log.warning('auth: сессия не перепроверена', extra={'error_type': type(exc).__name__})
-        if cached is not None and now - cached[0] < SESSION_STALE_LIMIT_SECONDS:
-            return SessionConfirmation(
-                'unverified',
-                user_id=cached[1].user_id,
-                principal=cached[1],
-            )
-        if _SESSION_CHECKS.get(key) is cached:
-            # Не удалять запись, которую параллельная проверка уже обновила.
-            _SESSION_CHECKS.pop(key, None)
-        return SessionConfirmation('revoked', infrastructure_error=True, error_type=type(exc).__name__)
-    if principal is None:
-        if _SESSION_CHECKS.get(key) is cached:
-            _SESSION_CHECKS.pop(key, None)
+    outcome = await _SESSION_CACHE.confirm(token, auth_service.resolve)
+    if outcome.error is not None:
+        error_type = type(outcome.error).__name__
+        _log.warning('auth: сессия не перепроверена', extra={'error_type': error_type})
+        if outcome.value is None:
+            return SessionConfirmation('revoked', infrastructure_error=True, error_type=error_type)
+        return SessionConfirmation(
+            'unverified',
+            user_id=outcome.value.user_id,
+            principal=outcome.value,
+        )
+    if outcome.value is None:
         return SessionConfirmation('revoked')
-    _SESSION_CHECKS[key] = (now, principal)
-    _prune_checks(now)
+    principal = outcome.value
     return SessionConfirmation('ok', user_id=principal.user_id, principal=principal)
 
 

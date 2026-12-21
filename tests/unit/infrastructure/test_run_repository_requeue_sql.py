@@ -72,7 +72,7 @@ async def test_requeue_clears_cancel_and_steer_flags_in_sql() -> None:
     """Возобновление HITL не наследует отмену или «доставить сейчас» прошлой фазы."""
     # Arrange
     cursor = _FakeCursor()
-    repository = PostgresRunRepository(pool=_FakePool(_FakeConnection(cursor)))  # type: ignore[arg-type]
+    repository = PostgresRunRepository(pool=_FakePool(_FakeConnection(cursor)))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     # Act
     result = await repository.requeue(run_id='run-1', decisions=[{'type': 'approve'}], now=_NOW)

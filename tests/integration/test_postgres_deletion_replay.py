@@ -12,7 +12,7 @@ LangGraph, tombstone), sentinel-данные B остаются нетронут
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import scripts.db.replay_deletions as replay
@@ -26,6 +26,7 @@ from src.infrastructure.persistence.identity.deletion_ledger import FileDeletion
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
+    from typing import LiteralString
 
     from psycopg import AsyncCursor
 
@@ -106,7 +107,7 @@ async def _counts(cur: AsyncCursor[Any], ids: dict[str, str]) -> dict[str, int]:
     result: dict[str, int] = {}
     for label, statement in _APP_COUNTS:
         param = ids['conversation'] if label == 'messages' else ids['user']
-        await cur.execute(statement, (param,))
+        await cur.execute(cast('LiteralString', statement), (param,))
         row = await cur.fetchone()
         result[label] = int(row['n']) if row is not None else -1
     return result
@@ -117,7 +118,7 @@ async def _graph_counts(cur: AsyncCursor[Any], ids: dict[str, str]) -> dict[str,
     result: dict[str, int] = {}
     for label, statement in _GRAPH_COUNTS:
         param = f'{ids["user"]}.profile' if label == 'store' else ids['thread']
-        await cur.execute(statement, (param,))
+        await cur.execute(cast('LiteralString', statement), (param,))
         row = await cur.fetchone()
         result[label] = int(row['n']) if row is not None else -1
     return result

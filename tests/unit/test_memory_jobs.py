@@ -187,7 +187,7 @@ async def test_reconcile_restores_job_for_completed_run_once() -> None:
             del created_after, limit
             return [(_USER, 'run-lost', _NOW)]
 
-    jobs_repo.list_completed_without_job = _RunsWithoutJob().list_completed_without_job.__get__(jobs_repo)  # type: ignore[method-assign]
+    jobs_repo.list_completed_without_job = _RunsWithoutJob().list_completed_without_job.__get__(jobs_repo)
 
     assert await jobs.reconcile() == 1
     assert await jobs.reconcile() == 0
@@ -281,7 +281,7 @@ async def test_write_pause_skips_enqueue_and_reconcile_until_unpaused() -> None:
             del created_after, limit
             return [(_USER, 'run-paused-enqueue', _NOW)]
 
-    jobs_repo.list_completed_without_job = _RunsWithoutJob().list_completed_without_job.__get__(jobs_repo)  # type: ignore[method-assign]
+    jobs_repo.list_completed_without_job = _RunsWithoutJob().list_completed_without_job.__get__(jobs_repo)
     await memory.set_controls(SetMemoryControlsCommand(user_id=_USER, read_paused=False, write_paused=True))
 
     assert await jobs.enqueue_from_run(user_id=_USER, run_id='run-paused-enqueue') is False
@@ -447,7 +447,7 @@ async def test_llm_extractor_maps_structured_output_and_filters_slots() -> None:
             SimpleNamespace(slot_key='unknown.slot', value='x', values=[], content=''),
         ]
     )
-    extractor = LLMMemoryExtractor(model=_FakeModel(result))  # type: ignore[arg-type]
+    extractor = LLMMemoryExtractor(model=_FakeModel(result))  # ty: ignore[invalid-argument-type]  # тестовый двойник BaseChatModel
 
     extracted = await extractor.aextract('Запомни: работаем без внешних сервисов')
 
@@ -464,7 +464,7 @@ async def test_llm_extractor_falls_back_on_error() -> None:
             del schema
             raise RuntimeError('model down')
 
-    extractor = LLMMemoryExtractor(model=_BrokenModel())  # type: ignore[arg-type]
+    extractor = LLMMemoryExtractor(model=_BrokenModel())  # ty: ignore[invalid-argument-type]  # тестовый двойник BaseChatModel
 
     extracted = await extractor.aextract('Запомни: общаемся на английском языке')
 
@@ -482,7 +482,7 @@ async def test_llm_extractor_skips_without_memory_signal() -> None:
             calls += 1
             return _Structured(SimpleNamespace(items=[]))
 
-    extractor = LLMMemoryExtractor(model=_CountingModel())  # type: ignore[arg-type]
+    extractor = LLMMemoryExtractor(model=_CountingModel())  # ty: ignore[invalid-argument-type]  # тестовый двойник BaseChatModel
 
     assert await extractor.aextract('Обычный разговор без просьбы') == ()
     assert calls == 0

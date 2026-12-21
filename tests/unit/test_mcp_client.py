@@ -198,7 +198,7 @@ async def test_structured_result_is_bounded() -> None:
         content=[types.TextContent(type='text', text='ok')],
         structured_content={'items': ['x' * 5000 for _ in range(100)]},
     )
-    bounded = await _call_tool(_FakeSession(result=result), 'tool', {})  # type: ignore[arg-type]
+    bounded = await _call_tool(_FakeSession(result=result), 'tool', {})  # ty: ignore[invalid-argument-type]  # тестовый двойник MCP-сессии
 
     assert bounded.text == 'ok'
     assert bounded.structured is not None
@@ -215,7 +215,7 @@ async def test_discovery_stops_on_repeated_cursor() -> None:
         ]
     )
 
-    specs = await _list_all_tools(session)  # type: ignore[arg-type]
+    specs = await _list_all_tools(session)  # ty: ignore[invalid-argument-type]  # тестовый двойник MCP-сессии
 
     assert [spec.name for spec in specs] == ['one', 'two']
 
@@ -228,7 +228,7 @@ async def test_discovery_stops_at_tool_limit() -> None:
         ]
     )
 
-    specs = await _list_all_tools(session)  # type: ignore[arg-type]
+    specs = await _list_all_tools(session)  # ty: ignore[invalid-argument-type]  # тестовый двойник MCP-сессии
 
     assert len(specs) == _MAX_DISCOVERY_TOOLS
 
@@ -242,7 +242,7 @@ async def test_cancelled_request_is_not_executed() -> None:
     worker._queue.put_nowait(_Request(op='call_tool', future=future, tool='echo', cancelled=True))
     worker._queue.put_nowait(None)
 
-    await worker._serve(session)  # type: ignore[arg-type]
+    await worker._serve(session)  # ty: ignore[invalid-argument-type]  # тестовый двойник MCP-сессии
 
     assert session.calls == []
 

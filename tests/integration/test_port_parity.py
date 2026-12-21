@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 import asyncpg
@@ -136,7 +136,7 @@ def _message(
     conversation_id: str,
     suffix: str,
     run_id: str,
-    role: str,
+    role: Literal['user', 'assistant'],
     content: str,
     created_at: datetime,
 ) -> MessageRecord:
@@ -145,7 +145,7 @@ def _message(
         conversation_id=conversation_id,
         message_id=ns.name(suffix),
         run_id=run_id,
-        role=role,  # type: ignore[arg-type]  # литерал приходит только из сценария теста
+        role=role,
         content=content,
         created_at=created_at,
     )

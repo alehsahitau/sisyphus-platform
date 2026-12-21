@@ -12,6 +12,8 @@ from src.application.identity.ports import (
     AgentRegistryPort,
     AuthPort,
     DeclarativeMemoryStorePort,
+    IdentityUserRepositoryPort,
+    SessionAuthPort,
 )
 from src.application.mcp.ports import MCPCredentialStorePort, UserMCPMutationPort
 from src.application.shared.ports import (
@@ -19,8 +21,10 @@ from src.application.shared.ports import (
     RunExecutorPort,
     RunSteeringPort,
 )
+from src.application.speech.service import SpeechTranscriptionService
 from src.domain.ports import UserRepositoryPort
 from src.infrastructure.agent_runtime import RegistryRunExecutor
+from tests.contract.test_protocol_contracts import _declared_ports as _ast_declared_ports
 from tests.support.container import build_test_container
 from tests.support.coverage_ast import missing_integration_adapters, read_sources
 
@@ -49,7 +53,7 @@ def _disallowed_layer_imports(source: str, layer: str) -> list[str]:
 #: Операции контейнера, которые UI вызывает как прикладной фасад.
 _UI_CONTAINER_LIFECYCLE: frozenset[str] = frozenset({'ensure_runtime_ready'})
 
-#: Суффиксы прикладных операций: use case, запрос или сервис, а не адаптер.
+#: Поля, имя которых начинается с операции прикладного слоя, а не адаптера.
 _UI_CONTAINER_OPERATION_SUFFIXES: tuple[str, ...] = (
     '_use_case',
     '_use_cases',
@@ -59,8 +63,15 @@ _UI_CONTAINER_OPERATION_SUFFIXES: tuple[str, ...] = (
     '_services',
 )
 
+#: Модуль-владелец аннотаций `AppContainer` для проверки типа поля UI-операции.
+_APP_CONTAINER_PATH = Path('src/bootstrap/container.py')
+
+#: Слои, чьи типы допустимы в поле `AppContainer`, доступном UI. UI видит только
+#: прикладной фасад (`src.application.*`), а не порты домена и не адаптеры.
+_UI_CONTAINER_TYPE_PACKAGE = 'src.application'
+
 #: Матрица внутренних зависимостей `src.<layer>`; composition root связывает все.
-#: Остальные слои видят себя и узкие контракты: `agent_core` — `config`/`logging`/`masking`/`http`.
+#: Узкие контракты: `agent_core` — `config`/`logging`/`masking`/`http`/владелец пула `persistence.postgres_pool`, `ui_reflex` — `config`/`logging`/`runtime`.
 _LAYER_MATRIX: dict[str, tuple[str, ...]] = {
     'domain': ('src.domain',),
     'application': ('src.application', 'src.domain'),
@@ -70,6 +81,7 @@ _LAYER_MATRIX: dict[str, tuple[str, ...]] = {
         'src.infrastructure.http',
         'src.infrastructure.logging',
         'src.infrastructure.masking',
+        'src.infrastructure.persistence.postgres_pool',
     ),
     'infrastructure': ('src.infrastructure', 'src.domain', 'src.application', 'src.agent_core'),
     'bootstrap': ('src.bootstrap', 'src.domain', 'src.application', 'src.agent_core', 'src.infrastructure'),
@@ -79,6 +91,7 @@ _LAYER_MATRIX: dict[str, tuple[str, ...]] = {
         'src.bootstrap',
         'src.infrastructure.config',
         'src.infrastructure.logging',
+        'src.infrastructure.runtime',
     ),
 }
 
@@ -363,13 +376,141 @@ def _ui_container_attributes(source: str) -> list[str]:
     return attributes
 
 
+def _app_container_annotations(container_source: str) -> dict[str, str]:
+    """Собрать аннотации полей класса `AppContainer` из исходника."""
+    tree = ast.parse(container_source)
+    annotations: dict[str, str] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name != _CONTAINER_TYPE:
+            continue
+        for statement in node.body:
+            if (
+                isinstance(statement, ast.AnnAssign)
+                and isinstance(statement.target, ast.Name)
+                and statement.annotation is not None
+            ):
+                annotations[statement.target.id] = ast.unparse(statement.annotation)
+        break
+    return annotations
+
+
+def _app_container_type_imports(container_source: str) -> dict[str, str]:
+    """Сопоставить локальное имя типа из модуля контейнера полному пути модуля."""
+    tree = ast.parse(container_source)
+    imports: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for alias in node.names:
+                if alias.name != '*':
+                    imports[alias.asname or alias.name] = f'{node.module}.{alias.name}'
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imports[alias.asname or alias.name.split('.')[0]] = alias.name
+    return imports
+
+
+def _attribute_type_name(annotation: ast.Attribute, imports: dict[str, str]) -> str:
+    """Вернуть полное имя типа из `module.Type`/`module.sub.Type`."""
+    parts: list[str] = []
+    current: ast.expr = annotation
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        root = imports.get(current.id, current.id)
+        return f'{root}.{".".join(reversed(parts))}'
+    return '<unresolved>'
+
+
+def _parsed_string_type_names(annotation: ast.expr, imports: dict[str, str]) -> list[str] | None:
+    """Разобрать строковую аннотацию; `None`, если это не строка."""
+    if not isinstance(annotation, ast.Constant) or not isinstance(annotation.value, str):
+        return None
+    try:
+        parsed = ast.parse(annotation.value, mode='eval').body
+    except SyntaxError:
+        return ['<unresolved>']
+    return _annotation_type_names(parsed, imports)
+
+
+def _annotation_type_names(annotation: ast.expr, imports: dict[str, str]) -> list[str]:
+    """Развернуть аннотацию в полностью квалифицированные имена типов.
+
+    Поддерживаются `Name`, `Attribute`, `Union`/`|`, подписки и строковые
+    аннотации; нераспознанная форма возвращает маркер, который отклоняется
+    проверкой fail-closed.
+    """
+    parsed = _parsed_string_type_names(annotation, imports)
+    if parsed is not None:
+        return parsed
+    if isinstance(annotation, ast.Name):
+        result = [] if annotation.id == 'None' else [imports.get(annotation.id, annotation.id)]
+    elif isinstance(annotation, ast.Attribute):
+        result = [_attribute_type_name(annotation, imports)]
+    elif isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        result = _annotation_type_names(annotation.left, imports) + _annotation_type_names(annotation.right, imports)
+    elif isinstance(annotation, ast.Subscript):
+        result = _annotation_type_names(annotation.value, imports) + _annotation_type_names(annotation.slice, imports)
+    elif isinstance(annotation, (ast.Tuple, ast.List)):
+        result = [name for element in annotation.elts for name in _annotation_type_names(element, imports)]
+    else:
+        result = ['<unresolved>']
+    return result
+
+
+def _ui_container_annotation_allowed(annotation: str, imports: dict[str, str]) -> bool:
+    """Разрешить полю UI-контракта только тип из `src.application` без `Any`."""
+    try:
+        parsed = ast.parse(annotation, mode='eval').body
+    except SyntaxError:
+        return False
+    names = _annotation_type_names(parsed, imports)
+    if not names:
+        return False
+    return all(
+        name.startswith(f'{_UI_CONTAINER_TYPE_PACKAGE}.') or name == _UI_CONTAINER_TYPE_PACKAGE for name in names
+    )
+
+
+def _container_surface(container_source: str | None = None) -> tuple[dict[str, str], dict[str, str]]:
+    """Вернуть аннотации и импорты `AppContainer` (реального или переданного)."""
+    source = container_source if container_source is not None else _APP_CONTAINER_PATH.read_text(encoding='utf-8')
+    return _app_container_annotations(source), _app_container_type_imports(source)
+
+
 def _ui_container_offenders(source: str) -> list[str]:
-    """Атрибуты контейнера из UI-модуля, выходящие за прикладной фасад."""
-    return [
-        attribute
-        for attribute in _ui_container_attributes(source)
-        if attribute not in _UI_CONTAINER_LIFECYCLE and not attribute.endswith(_UI_CONTAINER_OPERATION_SUFFIXES)
-    ]
+    """Атрибуты контейнера из UI-модуля, выходящие за прикладной фасад.
+
+    Суффикс имени (`_use_case`/`_query`/`_service`) — только первичный фильтр:
+    итоговое решение принимает аннотация поля в `AppContainer`. Поле с `Any`
+    или инфраструктурным/доменным типом (даже с суффиксом `_service`), как и
+    неизвестное поле, отклоняется: UI не должен получать адаптер через
+    контейнер под прикладным именем.
+    """
+    annotations, imports = _container_surface()
+    return _ui_container_offenders_for(source, annotations, imports)
+
+
+def _ui_container_offenders_for(
+    source: str,
+    annotations: dict[str, str],
+    imports: dict[str, str],
+) -> list[str]:
+    """Проверить атрибуты UI-модуля против переданной поверхности контейнера."""
+    offenders: list[str] = []
+    for attribute in _ui_container_attributes(source):
+        if attribute in _UI_CONTAINER_LIFECYCLE:
+            continue
+        if attribute == _CONTAINER_DYNAMIC_ATTRIBUTE:
+            offenders.append(attribute)
+            continue
+        annotation = annotations.get(attribute)
+        if annotation is None or not attribute.endswith(_UI_CONTAINER_OPERATION_SUFFIXES):
+            offenders.append(attribute)
+            continue
+        if not _ui_container_annotation_allowed(annotation, imports):
+            offenders.append(attribute)
+    return offenders
 
 
 #: Конструкторы, которые entrypoint не вызывает: пул и Postgres-адаптеры
@@ -537,15 +678,28 @@ def _static_adapter_conformance(container: AppContainer) -> None:
 
     Вызывается из `test_concrete_adapters_satisfy_domain_and_application_protocols`:
     рантайм доказывает только структурное наличие и доступность полей. Совпадение
-    сигнатур методов — зона `make typecheck`: mypy разбирает эти присваивания.
+    сигнатур методов — зона `make typecheck`: ty разбирает эти присваивания.
     """
     users: UserRepositoryPort = container.user_repo
+    identity_users: IdentityUserRepositoryPort = container.user_repo
     registry: AgentRegistryPort = container.registry
     auth: AuthPort = container.auth_service
+    session_auth: SessionAuthPort = container.auth_service
+    transcription: SpeechTranscriptionService = container.transcription_service
     memory: DeclarativeMemoryStorePort = container.memory_store
     executor: RunExecutorPort = RegistryRunExecutor(registry=container.registry)
     steering: RunSteeringPort = RegistryRunExecutor(registry=container.registry)
-    _ = (users, registry, auth, memory, executor, steering)
+    _ = (
+        users,
+        identity_users,
+        registry,
+        auth,
+        session_auth,
+        transcription,
+        memory,
+        executor,
+        steering,
+    )
 
 
 def test_import_extractor_sees_both_ast_forms() -> None:
@@ -600,6 +754,8 @@ def test_dependency_matrix_keeps_declared_edges() -> None:
     assert _module_allowed('src.domain.entities', _LAYER_MATRIX['application'])
     assert _module_allowed('src.application.runs.dto', _LAYER_MATRIX['infrastructure'])
     assert _module_allowed('src.infrastructure.logging', _LAYER_MATRIX['agent_core'])
+    assert _module_allowed('src.infrastructure.persistence.postgres_pool', _LAYER_MATRIX['agent_core'])
+    assert _module_allowed('src.infrastructure.runtime', _LAYER_MATRIX['ui_reflex'])
     assert _module_allowed('src.infrastructure.persistence.runs.run_store_postgres', _LAYER_MATRIX['bootstrap'])
 
 
@@ -662,6 +818,50 @@ async def load(view: HistoryView, container: AppContainer) -> None:
 """
 
     assert _ui_container_offenders(source) == []
+
+
+def test_ui_container_contract_rejects_infra_adapter_even_with_service_suffix() -> None:
+    """Суффикс `_service` не пропускает адаптер: тип поля берётся из `AppContainer`."""
+    container_source = """
+from typing import Any
+
+from src.application.support.docs import UserDocsService
+from src.infrastructure.speech.transcriber import WhisperTranscriber
+
+class AppContainer:
+    infra_service: WhisperTranscriber
+    any_service: Any
+    good_service: UserDocsService
+"""
+    source = """
+async def load(container):
+    view.infra = container.infra_service
+    view.any = container.any_service
+    view.docs = container.good_service
+"""
+    annotations, imports = _container_surface(container_source)
+
+    assert _ui_container_offenders_for(source, annotations, imports) == ['infra_service', 'any_service']
+
+
+def test_ui_container_contract_rejects_unknown_and_domain_port_fields() -> None:
+    """Неизвестное поле и доменный порт под `_service` не считаются фасадом UI."""
+    container_source = """
+from src.application.support.docs import UserDocsService
+from src.domain.ports import UserRepositoryPort
+
+class AppContainer:
+    good_service: UserDocsService
+    repo_service: UserRepositoryPort
+"""
+    source = """
+async def load(container):
+    view.repo = container.repo_service
+    view.missing = container.missing_service
+"""
+    annotations, imports = _container_surface(container_source)
+
+    assert _ui_container_offenders_for(source, annotations, imports) == ['repo_service', 'missing_service']
 
 
 def test_ui_container_extractor_catches_aliased_import_from_container_module() -> None:
@@ -793,13 +993,16 @@ def test_concrete_adapters_satisfy_domain_and_application_protocols() -> None:
     `isinstance` проверяет структурное наличие членов протокола, а не сигнатуры
     методов. Поэтому здесь же исполняется статическая проба присваивания
     адаптеров переменным типа порта, а конформность сигнатур доказывает
-    `make typecheck` (mypy с `--explicit-package-bases src tests`).
+    `make typecheck` (`ty check src tests scripts devtools/audit`).
     """
     container = build_test_container()
 
     assert isinstance(container.user_repo, UserRepositoryPort)
+    assert isinstance(container.user_repo, IdentityUserRepositoryPort)
     assert isinstance(container.registry, AgentRegistryPort)
     assert isinstance(container.auth_service, AuthPort)
+    assert isinstance(container.auth_service, SessionAuthPort)
+    assert isinstance(container.transcription_service, SpeechTranscriptionService)
     assert isinstance(container.memory_store, DeclarativeMemoryStorePort)
     assert isinstance(container.user_agent_provider, AgentRuntimeCachePort)
     assert isinstance(container.mcp_credentials, MCPCredentialStorePort)
@@ -1169,6 +1372,26 @@ def test_ui_reflex_uses_only_application_container_surface() -> None:
     assert not offenders, f'UI читает внутренние поля контейнера: {sorted(set(offenders))}'
 
 
+def test_internal_mcp_gateway_has_no_network_or_process_transport_imports() -> None:
+    """Внутренний in-process шлюз не тянет сеть, сокеты, subprocess и MCP SDK."""
+    source = Path('src/agent_core/mcp/internal.py').read_text(encoding='utf-8')
+    forbidden_roots = {'socket', 'subprocess', 'http', 'httpx', 'aiohttp', 'requests', 'mcp', 'uvicorn', 'starlette'}
+    offenders = sorted(
+        module
+        for module in _imported_modules(source)
+        if module.split('.')[0] in forbidden_roots or module.startswith('src.infrastructure.mcp')
+    )
+
+    assert offenders == [], f'запрещённые импорты внутреннего шлюза: {offenders}'
+
+
+def test_internal_mcp_gateway_is_not_public_container_surface() -> None:
+    """`AppContainer` не отдаёт внутренний шлюз как прикладную поверхность UI/API."""
+    annotations = _app_container_annotations(Path('src/bootstrap/container.py').read_text(encoding='utf-8'))
+
+    assert not [name for name in annotations if 'internal_mcp' in name]
+
+
 def test_no_private_deepagents_imports() -> None:
     """Продакшн-код не импортирует приватные модули `deepagents._*`."""
     offenders = [
@@ -1406,89 +1629,23 @@ def test_no_late_binding_symbols_outside_tests() -> None:
     assert not offenders, f'Позднее связывание осталось в runtime: {sorted(offenders)}'
 
 
-def _port_declaration_files() -> list[Path]:
-    """Модули, объявляющие порты домена и прикладного слоя."""
-    contracts = Path('src/domain/ports/contracts.py')
-    files = [py_file for py_file in Path('src').rglob('ports.py') if '__pycache__' not in py_file.parts]
-    if contracts.is_file():
-        files.append(contracts)
-    return sorted(files)
-
-
-def _declared_ports() -> dict[str, tuple[Path, frozenset[str]]]:
-    """Собрать `*Port`-протоколы: файл объявления и публичные методы (способности).
-
-    Соглашение репозитория: порт — `Protocol` с суффиксом `Port`; вложенные
-    view-протоколы (`AgentSpecView`) и handler-контракты портами не считаются.
-    """
-    declared: dict[str, tuple[Path, frozenset[str]]] = {}
-    for py_file in _port_declaration_files():
-        for node in ast.parse(py_file.read_text(encoding='utf-8')).body:
-            if not isinstance(node, ast.ClassDef) or not node.name.endswith('Port'):
-                continue
-            if not any(ast.unparse(base).split('.')[-1] == 'Protocol' for base in node.bases):
-                continue
-            capabilities = frozenset(
-                member.name
-                for member in node.body
-                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and not member.name.startswith('_')
-            )
-            declared[node.name] = (py_file, capabilities)
-    return declared
-
-
-#: Порты без собственного потребителя вне модуля объявления.
-_PORT_CONSUMER_EXCEPTIONS: dict[str, str] = {
-    'SessionAuthPort': 'агрегат `AuthPort`; реализуется тем же адаптером сессий, отдельных вызывающих нет',
-    'TurnAcceptRunsPort': (
-        'узкий вид run-порта: поле `TurnAcceptContext`, реализуется '
-        '`_TransactionBoundRunRepository` структурно и вызывается как `tx.runs`'
-    ),
-}
-
-
-def test_every_declared_port_has_consumer() -> None:
-    """Порт без потребителя вне своего модуля — мёртвая абстракция.
-
-    Реэкспорт в `__init__.py` потребителем не считается: он не связывает
-    контракт ни с адаптером, ни с вызывающим кодом. Порт, который объявлен, но
-    нигде не упомянут, нельзя проверить ни тестом адаптера, ни заменой
-    реализации, поэтому он удаляется. Исключение допускается только с
-    причиной в `_PORT_CONSUMER_EXCEPTIONS`.
-    """
-    sources = {
-        py_file: py_file.read_text(encoding='utf-8')
-        for py_file in Path('src').rglob('*.py')
-        if '__pycache__' not in py_file.parts
-    }
-    offenders: list[str] = []
-    for name, (declared_in, _capabilities) in _declared_ports().items():
-        if name in _PORT_CONSUMER_EXCEPTIONS:
-            continue
-        consumed = any(
-            py_file != declared_in and py_file.name != '__init__.py' and re.search(rf'\b{name}\b', source)
-            for py_file, source in sources.items()
-        )
-        if not consumed:
-            offenders.append(f'{name} ({declared_in.as_posix()})')
-
-    assert not offenders, f'Порт без потребителя — мёртвая абстракция: {sorted(offenders)}'
-
-
-#: Имена, которыми проверяют чужие объекты (`LangChain`-сообщение, handle), а не
-#: способность порта; строковая проба по ним не доказывает зависимость от порта.
-_AMBIGUOUS_PROBE_CAPABILITIES: frozenset[str] = frozenset({'get', 'status'})
+#: Общие имена чужих объектов/потоков/кэшей, а не уникальная способность `*Port`:
+#: строковая проба по ним не доказывает зависимость от порта.
+_AMBIGUOUS_PROBE_CAPABILITIES: frozenset[str] = frozenset({'aclose', 'get', 'invalidate', 'status'})
 
 
 def test_no_string_probe_of_declared_port_capability() -> None:
     """Способность порта не проверяется строкой: `isinstance` или параметр сборки.
 
     `getattr(executor, 'inject_messages', None)` переживает переименование
-    метода: mypy строку не видит, и исполнитель молча теряет доставку. Проверка
+    метода: ty строку не видит, и исполнитель молча теряет доставку. Проверка
     ловит `getattr`/`hasattr` по имени, объявленному портом, кроме имён из
-    `_AMBIGUOUS_PROBE_CAPABILITIES`, где строка адресует не порт.
+    `_AMBIGUOUS_PROBE_CAPABILITIES`, где строка адресует не порт. Каталог портов
+    и их способностей — общий AST-разбор `test_protocol_contracts`.
     """
-    capabilities = {capability for _path, caps in _declared_ports().values() for capability in caps}
+    capabilities = {
+        capability for declaration in _ast_declared_ports().values() for capability in declaration.capabilities
+    }
     probed = capabilities - _AMBIGUOUS_PROBE_CAPABILITIES
     offenders: list[str] = []
     for py_file in Path('src').rglob('*.py'):

@@ -96,7 +96,7 @@ class _Pool:
 async def test_user_run_list_sql_excludes_research() -> None:
     """Обычный список запусков пользователя не содержит research-класс."""
     sqls: list[str] = []
-    repository = PostgresRunRepository(pool=_Pool(sqls))  # type: ignore[arg-type]
+    repository = PostgresRunRepository(pool=_Pool(sqls))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     assert await repository.list_for_user(user_id='user-a', limit=10) == ()
 
@@ -107,7 +107,7 @@ async def test_user_run_list_sql_excludes_research() -> None:
 async def test_memory_job_reconcile_sql_excludes_research() -> None:
     """Reconcile памяти не ставит job для research-запусков."""
     sqls: list[str] = []
-    repository = PostgresMemoryJobRepository(pool=_Pool(sqls))  # type: ignore[arg-type]
+    repository = PostgresMemoryJobRepository(pool=_Pool(sqls))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     assert (
         await repository.list_completed_without_job(

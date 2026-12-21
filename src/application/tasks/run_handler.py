@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from src.application.tasks.dto import TaskType
+from src.application.tasks.run_queue import RunTaskLease
 
 if TYPE_CHECKING:
     import asyncio
@@ -40,8 +41,10 @@ class RunTaskHandler:
 
     async def execute(self, task: TaskRecord, lease: TaskLease, outcome: TaskOutcomeSink) -> None:
         """Передать захваченный run в `RunWorker.process`."""
-        del lease, outcome
-        record = await self._runs.get(task.task_id)
+        del outcome
+        record = lease.record if isinstance(lease, RunTaskLease) else None
+        if record is None:
+            record = await self._runs.get(task.task_id)
         if record is None:
             return
         scope_factory = getattr(self._worker, 'run_scope', None)

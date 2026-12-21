@@ -1,4 +1,4 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
+# ty: ignore[invalid-argument-type]
 """Тесты read-модели разговора: режим транзакции и семантика state/snapshot.
 
 SQL-согласованность проверяется интеграционным контуром; здесь фиксируются

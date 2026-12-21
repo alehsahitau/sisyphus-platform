@@ -150,7 +150,7 @@ class UrlGuard:
         try:
             # `to_thread` не отменяется: общий дедлайн прекращает ожидание, но уже
             # запущенный `getaddrinfo` дорабатывает в фоне и результат не используется.
-            infos: Iterable[tuple[object, ...]] = await asyncio.to_thread(
+            infos: Iterable[tuple[int, int, int, str, tuple[object, ...]]] = await asyncio.to_thread(
                 socket.getaddrinfo,
                 host,
                 None,
@@ -182,7 +182,9 @@ class UrlGuard:
         if self._cached(host, now):
             return
         try:
-            infos: Iterable[tuple[object, ...]] = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            infos: Iterable[tuple[int, int, int, str, tuple[object, ...]]] = socket.getaddrinfo(
+                host, None, type=socket.SOCK_STREAM
+            )
         except OSError as exc:
             _log.warning(
                 'SSRF-гард: хост не разрешился',
@@ -206,9 +208,9 @@ class UrlGuard:
         return checked_at is not None and now - checked_at < _VERIFIED_TTL_SEC
 
     @staticmethod
-    def _verify_infos(host: str, infos: Iterable[tuple[object, ...]]) -> None:
+    def _verify_infos(host: str, infos: Iterable[tuple[int, int, int, str, tuple[object, ...]]]) -> None:
         """Проверить все адреса DNS-ответа на публичность."""
-        addresses = {str(info[4][0]) for info in infos}  # type: ignore[index]  # кортеж getaddrinfo
+        addresses = {str(info[4][0]) for info in infos}
         if not addresses:
             _log.warning('SSRF-гард: хост не разрешился', extra={'reason': 'dns_empty', 'host': host})
             raise SourceUnavailableError('Хост URL не разрешился.')

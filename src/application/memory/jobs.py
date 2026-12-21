@@ -486,7 +486,7 @@ class MemoryJobService:
         )
 
     @contextlib.contextmanager
-    def _extraction_trace(self, job: MemoryJob) -> Generator[None, None, None]:
+    def _extraction_trace(self, job: MemoryJob) -> Generator[None]:
         """Привязать спаны LLM-экстракции к пользователю и запуску.
 
         Без этой привязки спаны memory-worker уходили в Phoenix без `user.id` и

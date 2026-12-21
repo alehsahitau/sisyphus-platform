@@ -61,10 +61,14 @@ def test_metrics_tolerate_missing_or_malformed_usage() -> None:
     assert metrics.queue_wait_ms == 0
     assert metrics.tool_calls == 0
     assert metrics.tool_failures == 0
+    assert metrics.claim_latency_ms == 0
+    assert metrics.finalize_ms == 0
+    assert metrics.checkpoint_ms is None
+    assert metrics.checkpoint_bytes is None
 
 
-def test_metrics_include_latency_and_tool_counts() -> None:
-    """Очередь, первый токен и tool-исходы переносятся в метрики."""
+async def test_metrics_include_latency_and_tool_counts() -> None:
+    """Очередь, первый токен, инструменты и операционные метрики переносятся в метрики."""
     metrics = RunMetrics.from_terminal_payload(
         run_id='run-3',
         agent_id='assistant',
@@ -74,6 +78,10 @@ def test_metrics_include_latency_and_tool_counts() -> None:
                 'first_token_ms': 420,
                 'tool_calls': 3,
                 'tool_failures': 1,
+                'claim_latency_ms': 12,
+                'finalize_ms': 34,
+                'checkpoint_ms': 56,
+                'checkpoint_bytes': 789,
             },
         },
         queue_wait_ms=1500,
@@ -83,6 +91,29 @@ def test_metrics_include_latency_and_tool_counts() -> None:
     assert metrics.first_token_ms == 420
     assert metrics.tool_calls == 3
     assert metrics.tool_failures == 1
+    assert metrics.claim_latency_ms == 12
+    assert metrics.finalize_ms == 34
+    assert metrics.checkpoint_ms == 56
+    assert metrics.checkpoint_bytes == 789
+
+
+async def test_metrics_accept_explicit_timing_overrides() -> None:
+    """Переданные worker-ом тайминги приоритетнее payload-значений."""
+    metrics = RunMetrics.from_terminal_payload(
+        run_id='run-4',
+        agent_id='assistant',
+        status=RunStatus.COMPLETED,
+        payload={'metrics': {'claim_latency_ms': 1, 'finalize_ms': 2}},
+        claim_latency_ms=25,
+        finalize_ms=50,
+        checkpoint_ms=75,
+        checkpoint_bytes=1024,
+    )
+
+    assert metrics.claim_latency_ms == 25
+    assert metrics.finalize_ms == 50
+    assert metrics.checkpoint_ms == 75
+    assert metrics.checkpoint_bytes == 1024
 
 
 def test_metrics_tolerate_malformed_latency() -> None:
@@ -91,7 +122,17 @@ def test_metrics_tolerate_malformed_latency() -> None:
         run_id='run-4',
         agent_id='assistant',
         status=RunStatus.COMPLETED,
-        payload={'metrics': {'first_token_ms': 'bad', 'tool_calls': -2, 'tool_failures': 'x'}},
+        payload={
+            'metrics': {
+                'first_token_ms': 'bad',
+                'tool_calls': -2,
+                'tool_failures': 'x',
+                'claim_latency_ms': 'bad',
+                'finalize_ms': -1,
+                'checkpoint_ms': 'x',
+                'checkpoint_bytes': 'bad',
+            },
+        },
         queue_wait_ms=-10,
     )
 
@@ -99,6 +140,10 @@ def test_metrics_tolerate_malformed_latency() -> None:
     assert metrics.queue_wait_ms == 0
     assert metrics.tool_calls == 0
     assert metrics.tool_failures == 0
+    assert metrics.claim_latency_ms == 0
+    assert metrics.finalize_ms == 0
+    assert metrics.checkpoint_ms is None
+    assert metrics.checkpoint_bytes is None
 
 
 async def test_in_memory_finalizer_persists_metrics() -> None:
@@ -121,6 +166,10 @@ async def test_in_memory_finalizer_persists_metrics() -> None:
         status=RunStatus.COMPLETED,
         total_tokens=42,
         cost_usd=0.0001,
+        claim_latency_ms=7,
+        finalize_ms=11,
+        checkpoint_ms=13,
+        checkpoint_bytes=2048,
     )
     event = RunEventRecord(
         run_id='run-1',

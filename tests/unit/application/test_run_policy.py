@@ -23,7 +23,7 @@ def test_stale_input_window_is_five_minutes() -> None:
 def test_active_statuses_are_exactly_three() -> None:
     """Q1-слот занимают только accepted/running/awaiting_decision."""
     assert frozenset({RunStatus.ACCEPTED, RunStatus.RUNNING, RunStatus.AWAITING_DECISION}) == ACTIVE_RUN_STATUSES
-    assert CANCELLED_MESSAGE
+    assert CANCELLED_MESSAGE != ''
 
 
 def test_terminal_payload_without_error() -> None:

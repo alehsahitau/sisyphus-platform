@@ -68,7 +68,7 @@ async def test_log_levels_in_fallback_retry_and_limit_middlewares() -> None:
             raise TimeoutError('ollama timeout')
         return ModelResponse(result=[AIMessage(content='fallback ok')])
 
-    resp = await fb_mw.awrap_model_call(req, lambda r: retry_mw.awrap_model_call(r, _failing_primary))  # type: ignore[arg-type, return-value]
+    resp = await fb_mw.awrap_model_call(req, lambda r: retry_mw.awrap_model_call(r, _failing_primary))  # ty: ignore[invalid-argument-type]  # синхронный двойник callback в тесте
     assert isinstance(resp, ModelResponse)
 
     async def _always_failing(_r: ModelRequest[Any]) -> ModelResponse[Any]:
@@ -78,12 +78,12 @@ async def test_log_levels_in_fallback_retry_and_limit_middlewares() -> None:
         await fb_mw.awrap_model_call(req, _always_failing)
 
     m_limit_end = create_model_call_limit_middleware(run_limit=1, exit_behavior='end')
-    end_res = m_limit_end.before_model({'run_model_call_count': 1, 'thread_model_call_count': 1}, None)  # type: ignore[arg-type]
+    end_res = m_limit_end.before_model({'run_model_call_count': 1, 'thread_model_call_count': 1}, None)  # ty: ignore[invalid-argument-type]  # middleware не использует runtime в этом тесте
     assert isinstance(end_res, dict)
     assert end_res.get('jump_to') == 'end'
     m_limit_err = create_model_call_limit_middleware(run_limit=1, exit_behavior='error')
     with pytest.raises(Exception, match='limit'):
-        m_limit_err.before_model({'run_model_call_count': 1, 'thread_model_call_count': 1}, None)  # type: ignore[arg-type]
+        m_limit_err.before_model({'run_model_call_count': 1, 'thread_model_call_count': 1}, None)  # ty: ignore[invalid-argument-type]  # middleware не использует runtime в этом тесте
 
     t_limit_cont = create_tool_call_limit_middleware(run_limit=1, exit_behavior='continue')
     ai_with_two_calls = AIMessage(
@@ -95,7 +95,7 @@ async def test_log_levels_in_fallback_retry_and_limit_middlewares() -> None:
     )
     t_res = t_limit_cont.after_model(
         {'messages': [ai_with_two_calls], 'run_tool_call_count': {}, 'thread_tool_call_count': {}},
-        None,  # type: ignore[arg-type]
+        None,  # ty: ignore[invalid-argument-type]  # middleware не использует runtime в этом тесте
     )
     assert isinstance(t_res, dict)
 
@@ -146,7 +146,7 @@ async def test_log_levels_in_harness_policy_registry_and_subagents() -> None:
 
     policy_mw = AgentToolPolicyMiddleware(excluded_tools=frozenset({'execute'}))
     policy_mw.wrap_tool_call(
-        type('Req', (), {'tool_call': {'name': 'execute', 'id': 'ex1'}})(),
+        type('Req', (), {'tool_call': {'name': 'execute', 'id': 'ex1'}})(),  # ty: ignore[invalid-argument-type]  # динамический двойник ToolCallRequest
         lambda _: ToolMessage(content='ok', tool_call_id='ex1'),
     )
 
@@ -206,7 +206,7 @@ def test_tool_error_and_tool_retry_continue_mode_logs_warning() -> None:
     assert '<API_KEY>' in str(msg.content)
 
     res = err_mw.wrap_tool_call(
-        req,
+        req,  # ty: ignore[invalid-argument-type]  # динамический двойник ToolCallRequest
         lambda _: (_ for _ in ()).throw(ValueError('bad input')),
     )
     assert isinstance(res, ToolMessage)

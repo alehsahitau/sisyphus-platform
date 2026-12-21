@@ -38,7 +38,7 @@ from src.application.runs.turn import MAX_TURN_PROMPT_CHARS, AcceptTurnUseCase
 from src.application.shared.dto import SubmitTurnCommand
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
     from src.application.conversations.ports import ConversationRepositoryPort
 
@@ -91,7 +91,7 @@ class _FailingUnitOfWork:
         self._inner = inner
 
     @asynccontextmanager
-    async def begin(self) -> AsyncIterator[TurnAcceptContext]:
+    async def begin(self) -> AsyncGenerator[TurnAcceptContext]:
         async with self._inner.begin() as tx:
             failing = cast('ConversationRepositoryPort', _FailingAppendRepository(tx.conversations))
             yield TurnAcceptContext(conversations=failing, runs=tx.runs)

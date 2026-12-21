@@ -346,7 +346,7 @@ async def _query_metric(
         row = await cur.fetchone()
     if row is None:
         return (None, None, None, None)
-    return (str(row['status']), row['degraded_reason'], row['provider'], row['model'])
+    return (str(row['status']), row['degraded_reason'], row['provider'], row['model'])  # ty: ignore[unsound-return]  # строки БД не типизированы
 
 
 class _ProposalStore:
@@ -690,6 +690,29 @@ def test_hitl_resume_after_crash_keeps_decisions_and_gets_one_checkpoint_attempt
     assert EventKind.RUN_TERMINAL.value in kinds
 
 
+class _DeltaRecordingCoordinator(RunCoordinator):
+    """Сигналит после фактической записи `message.delta` в журнал."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.delta_recorded = asyncio.Event()
+        self.delta_chunks: list[str] = []
+
+    async def record(self, events: Any, *, lease: RunLease | None = None) -> int:
+        """Записать события и разбудить потоковый исполнитель после дельты."""
+        batch = [events] if isinstance(events, RunEventRecord) else list(events)
+        seq = await super().record(events, lease=lease)
+        deltas = [
+            str(event.payload.get('text') or '')
+            for event in batch
+            if event.kind is EventKind.MESSAGE_DELTA and seq != -1
+        ]
+        if deltas:
+            self.delta_chunks.extend(deltas)
+            self.delta_recorded.set()
+        return seq
+
+
 def test_worker_flushes_delta_stream_by_timer_on_postgres(
     run_namespace: Any,
     pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
@@ -701,22 +724,31 @@ def test_worker_flushes_delta_stream_by_timer_on_postgres(
     run_id = ns.run('delta-timer')
     conversation = ns.conversation('delta-timer')
     text = 'abcdefghijklmnopqrst'
-    step = 0.04
-    flush_interval = 0.1
+    group = 4
+    flush_interval = 0.2
 
     class _StreamingExecutor:
-        """Отдаёт по одному символу и держит ход открытым до `release`."""
+        """Отдаёт группы символов и ждёт журнальной записи каждой пачки."""
 
-        def __init__(self, *, streamed: asyncio.Event, release: asyncio.Event) -> None:
+        def __init__(
+            self,
+            *,
+            streamed: asyncio.Event,
+            release: asyncio.Event,
+            recorded: asyncio.Event,
+        ) -> None:
             self._streamed = streamed
             self._release = release
+            self._recorded = recorded
 
         async def stream(self, request: Any) -> Any:
-            """Отдать символы с шагом `step`, затем дождаться разрешения финала."""
+            """Отдать символы группами, дождаться флаша таймером и закрыть ход."""
             del request
-            for char in text:
-                yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': char})
-                await asyncio.sleep(step)
+            for start in range(0, len(text), group):
+                for char in text[start : start + group]:
+                    yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': char})
+                await asyncio.wait_for(self._recorded.wait(), timeout=5.0)
+                self._recorded.clear()
             self._streamed.set()
             await self._release.wait()
             yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': text})
@@ -729,7 +761,7 @@ def test_worker_flushes_delta_stream_by_timer_on_postgres(
 
     async def _scenario() -> tuple[str, list[str], list[int], str]:
         pool = await pg_pool_factory(max_size=1)
-        coordinator = RunCoordinator(
+        coordinator = _DeltaRecordingCoordinator(
             runs=PostgresRunRepository(pool=pool),
             events=PostgresRunEventStore(pool=pool),
             clock=lambda: _T0,
@@ -750,7 +782,11 @@ def test_worker_flushes_delta_stream_by_timer_on_postgres(
 
             streamed = asyncio.Event()
             release = asyncio.Event()
-            executor = _StreamingExecutor(streamed=streamed, release=release)
+            executor = _StreamingExecutor(
+                streamed=streamed,
+                release=release,
+                recorded=coordinator.delta_recorded,
+            )
             worker = RunWorker(
                 runs=coordinator,
                 executor=executor,
@@ -762,14 +798,8 @@ def test_worker_flushes_delta_stream_by_timer_on_postgres(
             task = asyncio.create_task(worker.tick())
             await asyncio.wait_for(streamed.wait(), timeout=10.0)
 
-            # Ждём, пока таймер допишет последний фрагмент: терминал удалит дельты.
-            snapshot: list[RunEventRecord] = []
-            for _ in range(200):
-                snapshot = await coordinator.events_after(run_id)
-                deltas = [event for event in snapshot if event.kind is EventKind.MESSAGE_DELTA]
-                if ''.join(str(event.payload.get('text') or '') for event in deltas) == text:
-                    break
-                await asyncio.sleep(0.02)
+            # Последняя группа уже записана событием `recorded`: снимок не требует опроса.
+            snapshot = await coordinator.events_after(run_id)
             deltas = [event for event in snapshot if event.kind is EventKind.MESSAGE_DELTA]
             replay = await coordinator.events_after(run_id, after_seq=-1)
             replayed = ''.join(
@@ -792,7 +822,7 @@ def test_worker_flushes_delta_stream_by_timer_on_postgres(
 
     assert status == RunStatus.COMPLETED.value
     assert ''.join(chunks) == text
-    assert 4 <= len(chunks) <= 12, chunks  # ~8 пачек за ~0.8 с при интервале 100 мс
+    assert chunks == [text[start : start + group] for start in range(0, len(text), group)]
     assert len(chunks) < len(text)
     assert seqs == list(range(len(seqs)))
     assert len(set(seqs)) == len(seqs)
@@ -836,7 +866,7 @@ def test_reconcile_input_missing_writes_terminal_event_and_metrics(
             metric_status, _, provider, model = await _query_metric(pool, run_id)
             assert stored is not None
             terminal = next(event for event in events if event.kind is EventKind.RUN_TERMINAL)
-            return (
+            return (  # ty: ignore[unsound-return]  # строки БД не типизированы
                 stored.status.value,
                 stored.error_code,
                 metric_status or '',

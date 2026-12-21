@@ -568,3 +568,146 @@ async def test_resume_plan_reads_batch_decisions_in_one_query() -> None:
     assert plan.decisions == ({'type': 'approve'}, {'type': 'reject'}, {'type': 'approve'})
     assert proposals.batch_calls == [['prop-batch-0', 'prop-batch-1', 'prop-batch-2']]
     assert proposals.single_calls == []
+
+
+async def test_resume_plans_batch_reads_runs_proposals_and_decisions_once() -> None:
+    """Пакет планов: один get_many, один list_by_runs, один get_decisions."""
+    # Arrange: два своих awaiting-запуска, один терминальный, чужой и отсутствующий.
+    runs = InMemoryRunRepository()
+    proposals = CountingProposalRepository()
+    for run_id, status in (
+        ('run-a', RunStatus.AWAITING_DECISION),
+        ('run-b', RunStatus.AWAITING_DECISION),
+        ('run-done', RunStatus.COMPLETED),
+    ):
+        await runs.create(
+            RunRecord(
+                run_id=run_id,
+                conversation_id=f'conv-{run_id}',
+                thread_id=f'conv-{run_id}',
+                user_id='usr_1',
+                agent_id='assistant',
+                status=status,
+            )
+        )
+    await runs.create(
+        RunRecord(
+            run_id='run-foreign',
+            conversation_id='conv-foreign',
+            thread_id='conv-foreign',
+            user_id='usr_other',
+            agent_id='assistant',
+            status=RunStatus.AWAITING_DECISION,
+        )
+    )
+    await _decided_batch(proposals, run_id='run-a')
+    outcomes: tuple[DecisionValue, ...] = ('approve', 'reject')
+    for index, decision in enumerate(outcomes):
+        proposal_id = f'prop-run-b-{index}'
+        await proposals.create(
+            Proposal(
+                proposal_id=proposal_id,
+                run_id='run-b',
+                conversation_id='conv-run-b',
+                user_id='usr_1',
+                profile_id='usr_1',
+                section='summary',
+                before_text='old',
+                after_text='new',
+                rationale='batch',
+                base_version=1,
+                proposal_hash=f'hash-b-{index}',
+                batch_id='batch-b',
+                action_index=index,
+                created_at=_now(),
+                updated_at=_now(),
+            )
+        )
+        await proposals.decide(
+            decision=Decision(
+                decision_id=f'dec-run-b-{index}',
+                proposal_id=proposal_id,
+                actor_id='usr_1',
+                decision=decision,
+                created_at=_now(),
+            ),
+            now=_now(),
+        )
+    query = GetRunResumePlanQuery(runs=runs, proposals=proposals)
+
+    # Act
+    plans = await query.execute_many(
+        run_ids=('run-a', 'run-b', 'run-done', 'run-foreign', 'run-missing', 'run-a'),
+        actor_user_id='usr_1',
+    )
+
+    # Assert: планы только своих awaiting-запусков, все чтения батчевые.
+    assert set(plans) == {'run-a', 'run-b'}
+    assert plans['run-a'].decisions == ({'type': 'approve'}, {'type': 'reject'}, {'type': 'approve'})
+    assert plans['run-b'].decisions == ({'type': 'approve'}, {'type': 'reject'})
+    assert len(proposals.run_batch_calls) == 1
+    assert set(proposals.run_batch_calls[0]) == {'run-a', 'run-b'}
+    assert proposals.run_calls == []
+    assert len(proposals.batch_calls) == 1
+    assert set(proposals.batch_calls[0]) == {
+        'prop-batch-0',
+        'prop-batch-1',
+        'prop-batch-2',
+        'prop-run-b-0',
+        'prop-run-b-1',
+    }
+    assert proposals.single_calls == []
+
+
+async def test_resume_plans_batch_skips_incomplete_batch_and_empty_input() -> None:
+    """Неполный batch не получает план; пустой набор id не читает хранилище."""
+    # Arrange: один proposal batch'а решён, второй остаётся pending.
+    runs = InMemoryRunRepository()
+    proposals = CountingProposalRepository()
+    await runs.create(
+        RunRecord(
+            run_id='run-incomplete',
+            conversation_id='conv-incomplete',
+            thread_id='conv-incomplete',
+            user_id='usr_1',
+            agent_id='assistant',
+            status=RunStatus.AWAITING_DECISION,
+        )
+    )
+    for index in range(2):
+        await proposals.create(
+            Proposal(
+                proposal_id=f'prop-incomplete-{index}',
+                run_id='run-incomplete',
+                conversation_id='conv-incomplete',
+                user_id='usr_1',
+                profile_id='usr_1',
+                section='summary',
+                before_text='old',
+                after_text='new',
+                rationale='batch',
+                base_version=1,
+                proposal_hash=f'hash-incomplete-{index}',
+                batch_id='batch-incomplete',
+                action_index=index,
+                created_at=_now(),
+                updated_at=_now(),
+            )
+        )
+    await proposals.decide(
+        decision=Decision(
+            decision_id='dec-incomplete-0',
+            proposal_id='prop-incomplete-0',
+            actor_id='usr_1',
+            decision='approve',
+            created_at=_now(),
+        ),
+        now=_now(),
+    )
+    query = GetRunResumePlanQuery(runs=runs, proposals=proposals)
+
+    # Act / Assert
+    assert await query.execute_many(run_ids=('run-incomplete',), actor_user_id='usr_1') == {}
+    assert await query.execute_many(run_ids=(), actor_user_id='usr_1') == {}
+    with pytest.raises(InvalidCommandError):
+        await query.execute_many(run_ids=('run-incomplete',), actor_user_id=' ')

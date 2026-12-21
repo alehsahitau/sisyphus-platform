@@ -33,7 +33,7 @@ def _catalogs() -> dict[str, dict[str, str]]:
 def _application_error_codes() -> set[str]:
     """Все машинные коды иерархии `ApplicationError`."""
     codes: set[str] = set()
-    pending = [ApplicationError]
+    pending: list[type[ApplicationError]] = [ApplicationError]
     while pending:
         current = pending.pop()
         codes.add(current.code)

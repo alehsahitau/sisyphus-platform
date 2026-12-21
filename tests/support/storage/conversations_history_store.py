@@ -74,7 +74,7 @@ class InMemoryConversationRepository:
         self._runs = runs
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncGenerator[None, None]:
+    async def transaction(self) -> AsyncGenerator[None]:
         """Откатить разговор и сообщения при исключении; сохранить при успехе."""
         async with self._lock:
             conversations_snapshot = dict(self._conversations)

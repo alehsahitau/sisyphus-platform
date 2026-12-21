@@ -106,6 +106,22 @@ async def test_claim_is_exclusive_until_lease_expires() -> None:
     assert second_claim.attempt == 2
 
 
+async def test_claim_tracks_operation_latency_but_keeps_live_lease_for_any_worker() -> None:
+    """Claim измеряет свою длительность в памяти; живой lease не перехватывает даже владелец."""
+    coordinator, runs, _events, _clock = _build(lease_seconds=30)
+
+    record = await _accept(coordinator)
+    claimed = await coordinator.claim(record.run_id, worker_id='worker-a')
+
+    assert claimed is not None
+    assert claimed.claim_latency_ms is not None
+    assert claimed.claim_latency_ms >= 0
+    assert await coordinator.claim(record.run_id, worker_id='worker-a') is None
+    stored = await runs.get(record.run_id)
+    assert stored is not None
+    assert stored.claim_latency_ms is None
+
+
 async def test_heartbeat_requires_lease_owner() -> None:
     """Продлить lease может только его владелец."""
     coordinator, _runs, _events, _clock = _build()
@@ -401,7 +417,9 @@ async def test_cancel_flag_is_idempotent_and_ignores_terminal_runs() -> None:
     await coordinator.finish(record.run_id, status=RunStatus.COMPLETED)
     terminal = await coordinator.request_cancel(record.run_id)
     assert terminal.status is RunStatus.COMPLETED
-    assert (await runs.get(record.run_id)).cancel_requested_at is not None  # type: ignore[union-attr]
+    stored = await runs.get(record.run_id)
+    assert stored is not None
+    assert stored.cancel_requested_at is not None
 
 
 async def test_record_rejects_event_from_another_run() -> None:

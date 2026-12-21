@@ -34,7 +34,7 @@ def unified_task_worker_enabled() -> bool:
 
 
 @asynccontextmanager
-async def _no_lock() -> AsyncGenerator[bool, None]:
+async def _no_lock() -> AsyncGenerator[bool]:
     """Заглушка lock'а для multi-instance режима."""
     yield True
 

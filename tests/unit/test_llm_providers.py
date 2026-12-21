@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -18,19 +19,26 @@ from src.application.shared.dto import SelectionRequest
 from src.domain.llm_provider import validate_user_base_url
 from tests.support.storage import InMemoryUserLLMProviderRepository
 
+if TYPE_CHECKING:
+    from src.application.identity.ports import AgentSpecView
+
 _NOW = datetime(2026, 11, 6, tzinfo=UTC)
 
 
 class _Registry:
     """Минимальный реестр для резолвера выбора."""
 
-    names = ('assistant',)
     default_agent = 'assistant'
 
-    def check_access(self, name: str, *, user_role: str | None = None) -> object:
+    def names(self) -> tuple[str, ...]:
+        return ('assistant',)
+
+    def check_access(self, name: str | None, *, user_role: str | None = None) -> AgentSpecView:
+        del name, user_role
+
         class _Spec:
-            name = 'assistant'
-            provider = None
+            name: str = 'assistant'
+            provider: str | None = None
 
         return _Spec()
 
@@ -45,7 +53,7 @@ def _service() -> UserLLMProviderService:
 
 
 def _command(**overrides: object) -> AddUserLLMProviderCommand:
-    data: dict[str, object] = {
+    data: dict[str, Any] = {
         'user_id': 'u1',
         'label': 'OpenCode Zen',
         'base_url': 'https://opencode.ai/zen/v1',
@@ -54,7 +62,7 @@ def _command(**overrides: object) -> AddUserLLMProviderCommand:
         'models': ('deepseek-v4.1-flash', 'kimi-k3'),
     }
     data.update(overrides)
-    return AddUserLLMProviderCommand(**data)  # type: ignore[arg-type]
+    return AddUserLLMProviderCommand(**data)
 
 
 async def test_add_provider_and_ownership() -> None:
@@ -106,7 +114,7 @@ async def test_unknown_compatibility_rejected() -> None:
 
 def test_resolver_parses_provider_and_model() -> None:
     resolver = ResolveAgentSelectionUseCase(
-        registry=_Registry(),  # type: ignore[arg-type]
+        registry=_Registry(),
         default_models={'ollama': 'qwen3:8b'},
     )
     result = resolver.execute(SelectionRequest(modes={'model': 'opencode:glm-5.3'}))
@@ -115,14 +123,14 @@ def test_resolver_parses_provider_and_model() -> None:
 
 
 def test_resolver_requires_model_for_user_provider() -> None:
-    resolver = ResolveAgentSelectionUseCase(registry=_Registry())  # type: ignore[arg-type]
+    resolver = ResolveAgentSelectionUseCase(registry=_Registry())
     with pytest.raises(ValueError, match='модель'):
         resolver.execute(SelectionRequest(modes={'model': 'opencode'}))
 
 
 def test_resolver_uses_default_model_for_builtin() -> None:
     resolver = ResolveAgentSelectionUseCase(
-        registry=_Registry(),  # type: ignore[arg-type]
+        registry=_Registry(),
         default_models={'ollama': 'qwen3:8b'},
     )
     result = resolver.execute(SelectionRequest(modes={'model': 'ollama'}))

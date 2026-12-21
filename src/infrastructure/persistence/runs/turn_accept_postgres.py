@@ -33,7 +33,7 @@ class PostgresTurnAcceptUnitOfWork:
         self._runs = runs
 
     @asynccontextmanager
-    async def begin(self) -> AsyncGenerator[TurnAcceptContext, None]:
+    async def begin(self) -> AsyncGenerator[TurnAcceptContext]:
         """Открыть транзакцию и отдать транзакционно-связанные порты."""
         async with self._pool.connection() as conn, conn.transaction():
             yield TurnAcceptContext(

@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -22,6 +24,7 @@ from src.application.errors import InvalidCommandError, NotFoundError
 from src.application.events import TRANSIENT_EVENT_KINDS, RunStatus, is_terminal_run_status
 from src.application.runs.dto import RunEventRecord, RunLease, RunMetrics, RunRecord
 from src.application.runs.policy import normalize_required_credentials
+from src.application.runs.ports import RunHeartbeatStatus
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -304,10 +307,6 @@ class RunCoordinator:
         _log.info('запуск поставлен в очередь на возобновление', extra={'run_id': run_id})
         return updated
 
-    async def save_resume_budget(self, run_id: str, *, budget: dict[str, object]) -> None:
-        """Сохранить накопленный бюджет паузы для следующего сегмента."""
-        await self._runs.save_resume_budget(run_id=run_id, budget=budget, now=self._clock())
-
     async def claim(
         self,
         run_id: str,
@@ -317,6 +316,7 @@ class RunCoordinator:
     ) -> RunRecord | None:
         """Захватить запуск worker'ом (accepted/истёкший lease → running)."""
         now = self._clock()
+        claim_started = time.monotonic()
         claimed = await self._runs.claim(
             run_id=run_id,
             worker_id=worker_id,
@@ -324,7 +324,9 @@ class RunCoordinator:
             now=now,
             max_active_per_user=max_active_per_user,
         )
+        claim_latency_ms = max(0, int((time.monotonic() - claim_started) * 1000))
         if claimed is not None:
+            claimed = replace(claimed, claim_latency_ms=claim_latency_ms)
             _log.info(
                 'запуск захвачен worker-ом',
                 extra={
@@ -378,6 +380,35 @@ class RunCoordinator:
     async def heartbeat(self, run_id: str, *, worker_id: str, attempt: int | None = None) -> bool:
         """Продлить lease запуска (с `attempt` — только текущей попытке)."""
         return await self._runs.heartbeat(
+            run_id=run_id,
+            worker_id=worker_id,
+            lease_seconds=self.lease_seconds,
+            now=self._clock(),
+            attempt=attempt,
+        )
+
+    async def heartbeat_status(
+        self,
+        run_id: str,
+        *,
+        worker_id: str,
+        attempt: int | None = None,
+    ) -> RunHeartbeatStatus:
+        """Продлить lease и одним запросом получить tombstone, cancel и steer.
+
+        Наследник, переопределивший `heartbeat` (своя политика lease), сохраняет
+        решение о владении: флаги тогда читаются отдельными портовыми методами.
+        """
+        if type(self).heartbeat is not RunCoordinator.heartbeat:
+            alive = await self.heartbeat(run_id, worker_id=worker_id, attempt=attempt)
+            if not alive:
+                return RunHeartbeatStatus(alive=False)
+            return RunHeartbeatStatus(
+                alive=True,
+                cancel_requested=await self.is_cancel_requested(run_id),
+                steer_requested=await self.is_steer_requested(run_id),
+            )
+        return await self._runs.heartbeat_status(
             run_id=run_id,
             worker_id=worker_id,
             lease_seconds=self.lease_seconds,
@@ -546,6 +577,10 @@ class RunCoordinator:
     async def get(self, run_id: str) -> RunRecord | None:
         """Вернуть запуск по идентификатору."""
         return await self._runs.get(run_id)
+
+    async def get_many(self, run_ids: Sequence[str]) -> dict[str, RunRecord]:
+        """Вернуть запуски по набору id одним запросом."""
+        return await self._runs.get_many(run_ids)
 
     async def events_after(self, run_id: str, *, after_seq: int = -1, limit: int = 500) -> list[RunEventRecord]:
         """Вернуть сохранённые события для replay/восстановления проекции."""

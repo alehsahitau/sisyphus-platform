@@ -26,7 +26,7 @@ async def test_finalize_translates_operational_error_to_typed_unavailable() -> N
     """Worker может отличить сбой БД от дефекта финала и повторить попытку."""
     factory = EventFactory(run_id='run-1', conversation_id='conv-1')
     event = RunEventRecord.from_envelope(factory.emit(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value}))
-    finalizer = PostgresRunFinalizer(pool=_UnavailablePool())  # type: ignore[arg-type]
+    finalizer = PostgresRunFinalizer(pool=_UnavailablePool())  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
 
     with pytest.raises(RunFinalizeUnavailableError) as exc_info:
         await finalizer.finalize(

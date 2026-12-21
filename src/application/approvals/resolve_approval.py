@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from src.application.approvals.dto import ApprovalResult, Decision, Proposal, ProposalStatus
+from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
 from src.application.approvals.proposal_service import SUPPORT_ISSUE_SECTION, proposal_kind
 from src.application.errors import (
     AlreadyResolvedError,
@@ -100,6 +101,11 @@ class ResolveApprovalUseCase:
         """
         if decision not in {'approve', 'reject'}:
             raise InvalidCommandError('Решение должно быть approve или reject.', details={'decision': decision})
+        if len(comment) > MAX_DECISION_COMMENT_CHARS:
+            raise InvalidCommandError(
+                f'Комментарий длиннее {MAX_DECISION_COMMENT_CHARS} символов.',
+                details={'reason': 'comment_too_long', 'limit': MAX_DECISION_COMMENT_CHARS},
+            )
 
         async with self._uow.begin(proposal_id=proposal_id) as context:
             return await self._resolve_locked(

@@ -375,7 +375,8 @@ class SpeechRejectedError(ApplicationError):
         super().__init__(message)
         # Код отказа — часть экземпляра: `unsupported_audio` и `too_long` ведут
         # к разным HTTP-статусам, а класс остаётся один.
-        self.code = code  # type: ignore[misc]  # ClassVar переопределяется экземпляром осознанно
+        # ClassVar переопределяется экземпляром осознанно: код отказа зависит от вызова.
+        self.code = code  # ty: ignore[invalid-attribute-access]
 
 
 #: Коды отказа записи, которые экземпляр `SpeechRejectedError` отдаёт клиенту.

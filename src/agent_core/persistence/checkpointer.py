@@ -1,7 +1,7 @@
 """Управление жизненным циклом `AsyncPostgresSaver` и `AsyncPostgresStore`.
 
-Модуль открывает общий пул `AsyncConnectionPool` (`psycopg`) и отдаёт
-`PersistenceHandle` с checkpointer/store либо честный fallback на in-memory.
+Модуль открывает общий пул через `src.infrastructure.persistence.postgres_pool`
+и отдаёт `PersistenceHandle` с checkpointer/store либо честный fallback на in-memory.
 Пул используется и LangGraph, и `app.*`-адаптерами; второй пул не создаётся.
 LZ4-компрессия и retention в этом модуле не реализованы: retention живёт в
 SQL-функциях `maintenance.purge_*`. Legacy-таблицы рантаймом не используются.
@@ -10,15 +10,11 @@ SQL-функциях `maintenance.purge_*`. Legacy-таблицы рантайм
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse
-
-from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
 
 from src.agent_core.persistence.schema_version import (
     SchemaVersionError,
@@ -28,6 +24,7 @@ from src.agent_core.persistence.schema_version import (
 )
 from src.agent_core.persistence.settings import PersistenceConfig
 from src.infrastructure.logging import get_logger
+from src.infrastructure.persistence.postgres_pool import open_postgres_pool
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
@@ -35,6 +32,7 @@ if TYPE_CHECKING:
 
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     from langgraph.store.postgres.aio import AsyncPostgresStore
+    from psycopg_pool import AsyncConnectionPool
 
 _log = get_logger(__name__)
 
@@ -97,7 +95,8 @@ class _CheckpointGuardMixin:
     ) -> Any:
         """Проверить каналы и вызвать `aput` базового saver."""
         validate_checkpoint_channel_values(checkpoint.get('channel_values') or {})
-        return await super().aput(config, checkpoint, metadata, new_versions)  # type: ignore[misc]
+        # Миксин подключается к saver динамически: super() без статической базы не виден ty.
+        return await super().aput(config, checkpoint, metadata, new_versions)  # ty: ignore[missing-attribute]
 
 
 def validate_checkpoint_channel_values(channel_values: Mapping[str, Any]) -> None:
@@ -129,19 +128,6 @@ class PersistenceBackend(StrEnum):
 
     POSTGRES = 'postgres'
     IN_MEMORY = 'in_memory'
-
-
-def _connection_kwargs(*, prepared_statements: bool) -> dict[str, Any]:
-    """Собрать kwargs соединения пула.
-
-    `None` отключает server-side prepared statements: это нужно, когда
-    PgBouncer в transaction mode не умеет их разделять между клиентами.
-    """
-    return {
-        'autocommit': True,
-        'row_factory': dict_row,
-        'prepare_threshold': 0 if prepared_statements else None,
-    }
 
 
 @dataclass(slots=True)
@@ -412,7 +398,7 @@ def _fallback_handle(resolved: PersistenceConfig, reason: str) -> PersistenceHan
 @asynccontextmanager
 async def create_persistence_with_fallback(
     config: PersistenceConfig | None = None,
-) -> AsyncGenerator[PersistenceHandle, None]:
+) -> AsyncGenerator[PersistenceHandle]:
     """Открыть персистентность с автоматическим fallback на `InMemorySaver()`.
 
     Контекстный вариант для тестов и короткоживущих процессов: пул PostgreSQL
@@ -494,7 +480,7 @@ async def create_postgres_persistence(
     config: PersistenceConfig | None = None,
     *,
     run_setup: bool | None = None,
-) -> AsyncGenerator[PostgresPersistenceRuntime, None]:
+) -> AsyncGenerator[PostgresPersistenceRuntime]:
     """Открыть пул `AsyncConnectionPool` и инициализировать `AsyncPostgresSaver` и `AsyncPostgresStore`.
 
     Args:
@@ -509,50 +495,7 @@ async def create_postgres_persistence(
     from langgraph.store.postgres.aio import AsyncPostgresStore  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
 
     resolved = config or PersistenceConfig.load()
-    try:
-        conninfo = resolved.psycopg_conninfo()
-    except ValueError as exc:
-        _log.error(
-            'конфигурация персистентности PostgreSQL неполна: отсутствует DSN',
-            extra={'detail': str(exc)},
-        )
-        raise
-
-    connection_kwargs = _connection_kwargs(prepared_statements=resolved.pool.prepared_statements)
-    pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
-        conninfo=conninfo,
-        min_size=resolved.pool.min_size,
-        max_size=resolved.pool.max_size,
-        timeout=resolved.pool.timeout,
-        max_idle=resolved.pool.max_idle,
-        max_lifetime=resolved.pool.max_lifetime,
-        kwargs=connection_kwargs,
-        open=False,
-    )
-
-    opened = False
-    try:
-        try:
-            await pool.open(wait=True)
-        except Exception as exc:
-            _log.error(
-                'не удалось открыть пул соединений PostgreSQL для LangGraph',
-                extra={'schema': resolved.schema_name, 'error_type': type(exc).__name__},
-                exc_info=True,
-            )
-            raise
-        opened = True
-
-        _log.info(
-            'пул персистентности LangGraph PostgreSQL запущен',
-            extra={
-                'schema': resolved.schema_name,
-                'min_size': resolved.pool.min_size,
-                'max_size': resolved.pool.max_size,
-                'auto_setup': resolved.auto_setup,
-            },
-        )
-
+    async with open_postgres_pool(resolved) as pool:
         # В тестах saver подменяется mock-объектом; mixin добавляется только
         # к реальному классу, иначе mock теряет identity и awaitable setup.
         checkpointer = _guarded_saver_class(AsyncPostgresSaver)(conn=pool)
@@ -575,9 +518,3 @@ async def create_postgres_persistence(
             checkpointer=checkpointer,
             store=store,
         )
-    finally:
-        # Закрываем пул в любом исходе, но не маскируем исходную ошибку сбоем закрытия.
-        with contextlib.suppress(Exception):
-            await pool.close()
-        if opened:
-            _log.info('пул персистентности LangGraph PostgreSQL остановлен', extra={'schema': resolved.schema_name})

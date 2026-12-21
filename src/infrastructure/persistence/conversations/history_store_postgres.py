@@ -80,7 +80,7 @@ class PostgresConversationRepository:
         self._conn = conn
 
     @asynccontextmanager
-    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any], None]:
+    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any]]:
         """Вернуть транзакционное соединение либо взять новое из пула."""
         if self._conn is not None:
             yield self._conn

@@ -1,4 +1,4 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
+# ty: ignore[invalid-argument-type]
 """Тесты согласованного открытия разговора (`GetConversationSnapshotQuery`).
 
 Запрос валидирует пагинацию до обращения к read-модели и маппит недоступный

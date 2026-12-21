@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
-import time
 from contextlib import contextmanager
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -17,14 +18,18 @@ from src.infrastructure.http.public_web import HttpPublicWeb
 from src.infrastructure.http.url_guard import UrlGuard
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
-#: Сколько секунд обработчик «зависает» после первого байта тела.
-_SLOW_HOLD_SEC = 1.0
+#: Страховочный срок ожидания обработчика: тест не должен висеть при регрессии.
+_HOLD_TIMEOUT_SEC = 5.0
 
 
 class _SlowHandler(BaseHTTPRequestHandler):
-    """Отдаёт заголовки и первый байт, затем надолго замолкает."""
+    """Отдаёт заголовки и первый байт, затем ждёт явного разрешения."""
+
+    def __init__(self, *args: object, hold: _Hold, **kwargs: object) -> None:
+        self._hold = hold
+        super().__init__(*args, **kwargs)  # ty: ignore[invalid-argument-type]  # тестовый HTTP-обработчик с подменённым конструктором
 
     def do_GET(self) -> None:
         self.send_response(200)
@@ -33,14 +38,26 @@ class _SlowHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b'a')
         self.wfile.flush()
-        time.sleep(_SLOW_HOLD_SEC)
+        self._hold.first_byte_sent.set()
+        self._hold.release.wait(timeout=_HOLD_TIMEOUT_SEC)
         try:
             self.wfile.write(b'b' * 999)
+            self.wfile.flush()
+            self._hold.body_sent.set()
         except OSError:
             return
 
-    def log_message(self, *args: object) -> None:
-        del args
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - сигнатура BaseHTTPRequestHandler
+        del format, args
+
+
+class _Hold:
+    """Управляемые события медленного обработчика без sleep-ожиданий."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.first_byte_sent = threading.Event()
+        self.body_sent = threading.Event()
 
 
 class _ThreadingServer(ThreadingHTTPServer):
@@ -50,30 +67,36 @@ class _ThreadingServer(ThreadingHTTPServer):
 
 
 @contextmanager
-def _slow_page() -> Iterator[str]:
-    """Поднять локальный медленный сервер и вернуть URL."""
-    server = _ThreadingServer(('127.0.0.1', 0), _SlowHandler)
+def _held_page() -> Generator[tuple[str, _Hold]]:
+    """Поднять локальный сервер, тело ответа которого закрывается вручную."""
+    hold = _Hold()
+    server = _ThreadingServer(('127.0.0.1', 0), partial(_SlowHandler, hold=hold))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f'http://127.0.0.1:{server.server_address[1]}/slow'
+        yield f'http://127.0.0.1:{server.server_address[1]}/slow', hold
     finally:
+        hold.release.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
 
 
 async def test_fetch_is_bounded_by_total_deadline() -> None:
-    """Медленный источник обрывается общим дедлайном, а не отдельным таймаутом запроса."""
-    with _slow_page() as url:
+    """Медленный источник обрывается общим дедлайном, не дожидаясь конца тела."""
+    with _held_page() as (url, hold):
         allowed = frozenset({urlsplit(url).netloc})
-        web = HttpPublicWeb(extra_allowed_hosts=allowed, timeout_sec=5.0, total_timeout_sec=0.2)
-        started = time.monotonic()
-        with pytest.raises(SourceUnavailableError):
-            await web.fetch(url)
-        elapsed = time.monotonic() - started
+        web = HttpPublicWeb(extra_allowed_hosts=allowed, timeout_sec=5.0, total_timeout_sec=1.0)
+        completed_before_release = False
+        try:
+            with pytest.raises(SourceUnavailableError):
+                await asyncio.wait_for(web.fetch(url), timeout=3.0)
+            completed_before_release = not hold.body_sent.is_set()
+        finally:
+            hold.release.set()
 
-    assert elapsed < _SLOW_HOLD_SEC
+    assert hold.first_byte_sent.is_set()
+    assert completed_before_release
 
 
 async def test_verified_dns_cache_has_size_bound(monkeypatch: pytest.MonkeyPatch) -> None:

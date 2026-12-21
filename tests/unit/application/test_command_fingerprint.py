@@ -21,7 +21,7 @@ def _command(**overrides: object) -> SubmitTurnCommand:
         'idempotency_key': 'msg-1',
     }
     payload.update(overrides)
-    return SubmitTurnCommand(**payload)  # type: ignore[arg-type]
+    return SubmitTurnCommand(**payload)  # ty: ignore[invalid-argument-type]  # динамический payload теста
 
 
 def test_fingerprint_is_stable_and_content_addressed() -> None:

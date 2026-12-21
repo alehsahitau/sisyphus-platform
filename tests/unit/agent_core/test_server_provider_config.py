@@ -22,7 +22,7 @@ def _section(**overrides: object) -> ServerProviderSection:
         'api_key': SecretStr('secret'),
     }
     data.update(overrides)
-    return ServerProviderSection(**data)  # type: ignore[arg-type]
+    return ServerProviderSection(**data)  # ty: ignore[invalid-argument-type]  # динамический payload теста
 
 
 def test_enabled_server_provider_becomes_profile() -> None:

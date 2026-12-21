@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
 from src.application.errors import ApplicationError
+from src.application.shared.envelope import build_envelope
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -47,16 +48,8 @@ def payload_hash(payload: Mapping[str, Any]) -> str:
 
 
 def operation_error(code: str, message: str, *, retryable: bool) -> dict[str, Any]:
-    """Собрать envelope ошибки операции (совместим с ACI-контрактом инструментов)."""
-    return {
-        'status': 'error',
-        'data': None,
-        'error_code': code,
-        'retryable': retryable,
-        'message': message,
-        'provenance': {},
-        'artifact_ref': None,
-    }
+    """Собрать envelope ошибки операции по общему ACI-формату инструментов."""
+    return build_envelope(status='error', error_code=code, retryable=retryable, message=message)
 
 
 class WriteOperationRunner:

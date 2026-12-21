@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from src.domain.ports import UserRepositoryPort
+
 if TYPE_CHECKING:
     from datetime import datetime, timedelta
 
@@ -26,6 +28,7 @@ __all__ = [
     'DeclarativeMemoryStorePort',
     'DeletionLedgerPort',
     'DeletionTombstonePort',
+    'IdentityUserRepositoryPort',
     'LoginThrottlePort',
     'MailerPort',
     'PasswordResetStorePort',
@@ -44,8 +47,15 @@ __all__ = [
 class AgentSpecView(Protocol):
     """Узкое представление `AgentSpec` для прикладного слоя (без импорта agent_core)."""
 
-    name: str
-    provider: str | None
+    @property
+    def name(self) -> str:
+        """Идентификатор агента."""
+        ...
+
+    @property
+    def provider(self) -> str | None:
+        """Профиль провайдера из спеки либо `None`."""
+        ...
 
 
 @runtime_checkable
@@ -197,6 +207,26 @@ class UserPalettePort(Protocol):
 
 
 @runtime_checkable
+class IdentityUserRepositoryPort(
+    UserRepositoryPort,
+    UserCredentialPort,
+    UserLookupPort,
+    UserLocalePort,
+    UserPalettePort,
+    UserRegistrationPort,
+    Protocol,
+):
+    """Составной порт учётной записи для auth-, identity- и provisioning-контуров.
+
+    Хранилище пользователей одно, но сценарии видят разные срезы; composition
+    root связывает единый адаптер со всеми возможностями сразу. Наследование
+    сохраняет доменный `UserRepositoryPort` (чтение, сохранение и онбординг) и
+    добавляет прикладные операции входа, восстановления доступа, удаления и
+    настроек профиля.
+    """
+
+
+@runtime_checkable
 class PasswordResetStorePort(Protocol):
     """Хранилище одноразовых reset-токенов."""
 
@@ -263,6 +293,10 @@ class SessionAuthPort(AuthPort, Protocol):
 
     async def login(self, username: str, password: str) -> AuthSessionDTO | None:
         """Проверить пароль и создать opaque-сессию."""
+        ...
+
+    async def issue_session(self, user: User) -> AuthSessionDTO:
+        """Выдать opaque-сессию уже созданному пользователю (регистрация)."""
         ...
 
     async def resolve(self, token: str) -> AuthenticatedSessionDTO | None:

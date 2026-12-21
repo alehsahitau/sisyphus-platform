@@ -55,6 +55,7 @@ from src.infrastructure.agent_runtime.stream_helpers import (
     _interrupt_count,
     _set_span_error,
     _set_span_metrics,
+    _set_span_status,
     _split_stream_chunk,
     _translate_runtime_error,
 )
@@ -494,8 +495,14 @@ class RegistryRunExecutor:
             except GraphInterrupt:
                 _log.info(
                     'исполнение приостановлено (HITL)',
-                    extra={'run_id': run_id, 'agent': agent_id, 'conversation_id': conversation_id},
+                    extra={
+                        'run_id': run_id,
+                        'conversation_id': conversation_id,
+                        'user_id': user_id,
+                        'agent': agent_id,
+                    },
                 )
+                _set_span_status(RunStatus.AWAITING_DECISION.value)
                 yield RuntimeEvent(
                     EventKind.RUN_TERMINAL,
                     {
@@ -516,6 +523,7 @@ class RegistryRunExecutor:
                         'elapsed_sec': round(perf_counter() - started, 3),
                     },
                 )
+                _set_span_status(RunStatus.INTERRUPTED.value)
                 yield RuntimeEvent(
                     EventKind.RUN_TERMINAL,
                     {
@@ -696,22 +704,29 @@ class RegistryRunExecutor:
             # Resume передаёт решения позиционно и требует решение на каждый
             # action_request. Частичный batch сломал бы позиционный resume,
             # поэтому отказываем целиком — до показа карточек и без мутаций.
+            _set_span_status(RunStatus.FAILED.value)
             return _batch_failure_events(
                 actions=len(actions),
                 proposals=len(proposal_ids),
                 agent_id=agent_id,
                 interrupts=interrupts,
+                run_id=run_id,
+                user_id=user_id,
             )
 
         _log.info(
             'исполнение приостановлено (HITL)',
             extra={
                 'agent': agent_id,
+                'run_id': run_id,
+                'conversation_id': conversation_id,
+                'user_id': user_id,
                 'interrupts': interrupts,
                 'proposals': len(proposal_ids),
                 'origin_subagent': origin_subagent,
             },
         )
+        _set_span_status(RunStatus.AWAITING_DECISION.value)
         events: list[RuntimeEvent] = []
         if proposal_ids:
             approval: ApprovalRequestedPayload = {'proposal_ids': proposal_ids}
@@ -887,12 +902,14 @@ class RegistryRunExecutor:
             # Срыв предохранителя шагов конкретнее ранее записанной причины:
             # терминальный статус должен назвать именно её.
             degraded = forced_degraded_reason
+        terminal_status = RunStatus.DEGRADED.value if degraded is not None else RunStatus.COMPLETED.value
         _set_span_metrics(
             usage,
             provider=provider,
             model_name=model_name,
             degraded_reason=degraded,
             run_metrics=run_metrics,
+            run_status=terminal_status,
         )
         if degraded is not None:
             events.append(
@@ -942,6 +959,7 @@ class RegistryRunExecutor:
         """Собрать терминальное событие со статусом `failed` и типизированной ошибкой."""
         payload = _translate_runtime_error(exc, details=details).to_payload()
         _set_span_error(str(payload.get('code') or ''))
+        _set_span_status(RunStatus.FAILED.value)
         return RuntimeEvent(
             EventKind.RUN_TERMINAL,
             {

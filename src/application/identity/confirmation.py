@@ -39,11 +39,15 @@ class ConfirmationOutcome[T]:
 
 
 def _window(value: _Window) -> float:
-    return float(value()) if callable(value) else float(value)
+    if isinstance(value, (int, float)):
+        return float(value)
+    return float(value())
 
 
 def _size(value: _Size) -> int:
-    return int(value()) if callable(value) else int(value)
+    if isinstance(value, int):
+        return int(value)
+    return int(value())
 
 
 class ConfirmationCache[T]:

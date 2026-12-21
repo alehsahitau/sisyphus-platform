@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 from deepagents.profiles.harness.harness_profiles import _get_harness_profile
 from langchain.agents.middleware.types import AgentMiddleware
@@ -235,7 +237,8 @@ def test_registered_profile_reflects_changed_think_budget() -> None:
         think_middleware = next(
             item for item in profile.materialize_extra_middleware() if type(item).__name__ == 'ThinkMiddleware'
         )
-        assert think_middleware.max_calls_per_turn == 9  # type: ignore[attr-defined]  # middleware собран фабрикой ThinkMiddleware
+        assert isinstance(think_middleware, ThinkMiddleware)
+        assert think_middleware.max_calls_per_turn == 9
     finally:
         _reset_harness_profiles()
 
@@ -382,7 +385,10 @@ def test_reregistration_drops_previous_extra_middleware() -> None:
         )
         before = _get_harness_profile('test-reregister')
         assert before is not None
-        before_seq = before.extra_middleware() if callable(before.extra_middleware) else before.extra_middleware
+        before_seq = cast(
+            'tuple[Any, ...]',
+            before.extra_middleware() if callable(before.extra_middleware) else before.extra_middleware,
+        )
         assert [type(item) for item in before_seq] == [_MiddlewareA, _MiddlewareB]
 
         _register_profile(
@@ -393,7 +399,10 @@ def test_reregistration_drops_previous_extra_middleware() -> None:
 
         after = _get_harness_profile('test-reregister')
         assert after is not None
-        after_seq = after.extra_middleware() if callable(after.extra_middleware) else after.extra_middleware
+        after_seq = cast(
+            'tuple[Any, ...]',
+            after.extra_middleware() if callable(after.extra_middleware) else after.extra_middleware,
+        )
         assert [type(item) for item in after_seq] == [_MiddlewareA]
     finally:
         _reset_harness_profiles()

@@ -140,6 +140,19 @@ async def test_add_server_errors_and_limits() -> None:
         await disabled.add_server(AddUserMCPServerCommand(user_id=_USER, name='x', url='https://a.example.com/mcp'))
 
 
+async def test_disabled_connectors_error_has_no_missing_config_path() -> None:
+    """Выключенный слой объясняется настройкой установки, без пути к отсутствующему файлу."""
+    # Arrange
+    service = _service(_Discovery(_tools()), enabled=False)
+
+    # Act / Assert
+    with pytest.raises(InvalidCommandError) as exc_info:
+        await service.add_server(AddUserMCPServerCommand(user_id=_USER, name='x', url='https://a.example.com/mcp'))
+    message = str(exc_info.value)
+    assert 'config/' not in message
+    assert 'настройкой установки' in message
+
+
 async def test_confirm_tool_enables_exposure_and_bumps_revision() -> None:
     """Подтверждённый инструмент попадает в снимок запуска, ревизия растёт."""
     service = _service(_Discovery(_tools()))

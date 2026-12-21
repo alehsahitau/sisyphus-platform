@@ -198,12 +198,12 @@ async def _run(
     return [event async for event in executor.stream(request)]
 
 
-def _spec(**overrides: Any) -> AgentSpec:
+def _spec(*, extra_tools: tuple[Any, ...] = (), **overrides: Any) -> AgentSpec:
     """Спека тестового агента с падающим инструментом."""
     return AgentSpec(
         name='fault_agent',
         system_prompt='Ты тестовый агент.',
-        tools=(_flaky_tool(),),
+        tools=(_flaky_tool(), *extra_tools),
         capabilities=AgentCapabilities(
             todo_list=False,
             think=False,
@@ -243,18 +243,65 @@ async def test_model_limit_finalizes_without_tools() -> None:
 
 
 async def test_identical_tool_calls_are_blocked_as_loop() -> None:
-    """Повтор одного и того же вызова 5 раз даёт `stuck_loop`, а не бесконечный цикл."""
+    """Десятый одинаковый вызов блокируется, второй блок даёт `stuck_loop` вместо бесконечного цикла."""
     model = _BudgetAwareModel(messages=iter(itertools.repeat(_tool_call_message())))
 
     events = await _run(
         _spec(),
         model,
-        _runtime(model_call_limit=10, loop_guard=True, loop_guard_threshold=5),
+        _runtime(model_call_limit=20, loop_guard=True, loop_guard_threshold=10),
     )
 
     terminal = events[-1]
     assert terminal.payload['status'] == RunStatus.DEGRADED.value
     assert terminal.payload['degraded_reason'] == 'stuck_loop'
+
+
+async def test_single_loop_block_is_recoverable_without_degradation() -> None:
+    """Первый заблокированный цикл не деградирует run: модель продолжает с инструментами."""
+    messages = iter([*[_tool_call_message() for _ in range(10)], AIMessage(content='итог после блокировки')])
+    model = _RecordingModel(messages=messages)
+
+    events = await _run(_spec(), model, _runtime())
+
+    terminal = events[-1]
+    assert terminal.payload['status'] == RunStatus.COMPLETED.value
+    seen = getattr(model, 'seen', [])
+    tool_messages = [message for message in seen[-1] if isinstance(message, ToolMessage)]
+    loop_messages = [message for message in tool_messages if 'loop_detected' in str(message.content)]
+    assert len(loop_messages) == 1
+
+
+async def test_distinct_tool_arguments_are_not_blocked_as_loop() -> None:
+    """Вариативные вызовы одного инструмента — работа, а не цикл."""
+    calls = [
+        AIMessage(
+            content='',
+            tool_calls=[
+                {
+                    'name': 'ping',
+                    'args': {'offset': index},
+                    'id': f'ping-{index}',
+                    'type': 'tool_call',
+                }
+            ],
+        )
+        for index in range(20)
+    ]
+    model = _RecordingModel(messages=iter([*calls, AIMessage(content='итог')]))
+
+    events = await _run(
+        _spec(extra_tools=(_ping_tool(),)),
+        model,
+        _runtime(loop_guard=True, loop_guard_threshold=2),
+    )
+
+    terminal = events[-1]
+    assert terminal.payload['status'] == RunStatus.COMPLETED.value
+    seen = getattr(model, 'seen', [])
+    tool_messages = [message for message in seen[-1] if isinstance(message, ToolMessage)]
+    assert len(tool_messages) == 20
+    assert all(message.status == 'success' for message in tool_messages)
 
 
 async def test_required_tool_failure_degrades_run() -> None:

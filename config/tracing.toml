@@ -45,7 +45,7 @@ probe_timeout = 2.0
 readiness_attempts = 10
 
 # Локальный in-process Phoenix, если контейнер не поднят: нужен отдельно
-# установленный `arize-phoenix` (`uv pip install arize-phoenix==21.0.0`).
+# установленный `arize-phoenix` (`uv pip install arize-phoenix==23.2.0`).
 # Трейсы живут в памяти процесса и исчезают вместе с ним.
 autostart = false
 autostart_port = 6006

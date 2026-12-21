@@ -24,13 +24,6 @@ _FILE_IO_METHODS: frozenset[str] = frozenset(
 #: Модули разбора файлов, которые не должны импортироваться в ядро напрямую.
 _FILE_IO_MODULES: frozenset[str] = frozenset({'tomllib'})
 
-#: Явные исключения с причиной: миграция на порт вне этого среза.
-_FILE_IO_ALLOWLIST: dict[str, str] = {
-    'src/application/i18n.py': (
-        'каталог подписей поставки читается лениво до установки серверного каталога; перенос на порт — отдельный срез'
-    ),
-}
-
 
 def _import_offense(node: ast.Import | ast.ImportFrom) -> str | None:
     """Вернуть нарушение для импорта файлового модуля."""
@@ -72,15 +65,13 @@ def _file_io_offenses(source: str) -> list[str]:
     return offenses
 
 
-def test_application_has_no_direct_file_io_outside_allowlist() -> None:
+def test_application_has_no_direct_file_io() -> None:
     """Файловый I/O живёт в infrastructure-адаптерах, а не в `src/application`."""
     offenders: list[str] = []
     for py_file in Path('src/application').rglob('*.py'):
         if '__pycache__' in py_file.parts:
             continue
         path = py_file.as_posix()
-        if path in _FILE_IO_ALLOWLIST:
-            continue
         for offense in _file_io_offenses(py_file.read_text(encoding='utf-8')):
             offenders.append(f'{path}: {offense}')
 
@@ -111,9 +102,3 @@ def load(root: Path) -> str:
         '.open(...) (строка 10)',
         '.read_text(...) (строка 11)',
     ]
-
-
-def test_allowlist_points_to_existing_application_modules() -> None:
-    """Исключения не устаревают: файл существует и сам попадает под сканер."""
-    for path in _FILE_IO_ALLOWLIST:
-        assert Path(path).is_file(), f'allowlist ссылается на отсутствующий файл: {path}'

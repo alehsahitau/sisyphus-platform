@@ -151,7 +151,7 @@ class PostgresConversationShareRepository:
                 """,
                 (now, conversation_id, owner_user_id, now),
             )
-            return cur.rowcount or 0
+            return max(int(cur.rowcount or 0), 0)
 
     async def revoke_active_for_user(self, *, owner_user_id: str, now: datetime) -> int:
         """Отозвать все неотозванные и неистёкшие ссылки владельца во всех разговорах."""
@@ -167,7 +167,7 @@ class PostgresConversationShareRepository:
                 """,
                 (now, owner_user_id, now),
             )
-            return cur.rowcount or 0
+            return max(int(cur.rowcount or 0), 0)
 
 
 __all__ = ['PostgresConversationShareRepository']

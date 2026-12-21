@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from src.application.tasks.dto import TaskLease, TaskRecord, TaskType
@@ -12,7 +13,14 @@ if TYPE_CHECKING:
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
 
-__all__ = ['RunTaskQueue']
+__all__ = ['RunTaskLease', 'RunTaskQueue']
+
+
+@dataclass(frozen=True, slots=True)
+class RunTaskLease(TaskLease):
+    """Run-lease с уже захваченной записью: handler не делает повторный `get`."""
+
+    record: RunRecord | None = None
 
 
 class RunTaskQueue:
@@ -31,23 +39,19 @@ class RunTaskQueue:
         self._max_active_per_user = max_active_per_user
 
     async def list_claimable(self, *, now: datetime, limit: int) -> list[TaskRecord]:
-        """Получить claimable-запуски и их метаданные (FIFO)."""
+        """Получить claimable-запуски и их метаданные (FIFO) одним батчем."""
         del now  # время использует координатор; порт передаёт его для единообразия
         run_ids = await self._runs.claimable(limit=limit, max_active_per_user=self._max_active_per_user)
-        tasks: list[TaskRecord] = []
-        for run_id in run_ids:
-            record = await self._runs.get(run_id)
-            if record is not None:
-                tasks.append(_to_task(record))
-        return tasks
+        if not run_ids:
+            return []
+        records = await self._runs.get_many(run_ids)
+        return [_to_task(records[run_id]) for run_id in run_ids if run_id in records]
 
     async def claim(self, task: TaskRecord, *, now: datetime, lease_seconds: float) -> TaskLease | None:
         """Захватить run; живой lease (в том числе свой) не перехватывается."""
+        del now  # время lease задаёт координатор; порт передаёт его для единообразия
         if lease_seconds <= 0:
             raise ValueError('lease_seconds должен быть положительным')
-        current = await self._runs.get(task.task_id)
-        if current is not None and current.lease_expires_at is not None and current.lease_expires_at > now:
-            return None
         record = await self._runs.claim(
             task.task_id,
             worker_id=self._worker_id,
@@ -55,12 +59,13 @@ class RunTaskQueue:
         )
         if record is None:
             return None
-        return TaskLease(
+        return RunTaskLease(
             task_id=record.run_id,
             task_type=TaskType.AGENT_RUN,
             owner=self._worker_id,
             attempt=record.attempt,
             expires_at=record.lease_expires_at,
+            record=record,
         )
 
     async def heartbeat(self, lease: TaskLease) -> bool:

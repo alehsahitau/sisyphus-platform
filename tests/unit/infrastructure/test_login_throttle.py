@@ -88,4 +88,4 @@ async def test_window_expiry_forgets_old_failures() -> None:
 def test_invalid_parameters_are_rejected(kwargs: dict[str, object]) -> None:
     """Некорректная политика падает при создании, а не в рантайме."""
     with pytest.raises(ValueError, match='положительными'):
-        InMemoryLoginThrottle(**kwargs)  # type: ignore[arg-type]
+        InMemoryLoginThrottle(**kwargs)  # ty: ignore[invalid-argument-type]  # тестовый двойник object

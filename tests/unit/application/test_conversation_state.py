@@ -1,4 +1,4 @@
-# mypy: disable-error-code="no-untyped-def,arg-type"
+# ty: ignore[invalid-argument-type]
 """Тесты композитного состояния разговора для live-sync (`GetConversationStateQuery`).
 
 Запрос только проверяет вход и маппит «нет разговора» в единый отказ: семантику

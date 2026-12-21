@@ -43,7 +43,7 @@ from src.infrastructure.persistence import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 
     from psycopg_pool import AsyncConnectionPool
 
@@ -247,7 +247,7 @@ def test_same_key_with_different_fingerprint_conflicts_without_db_change(
             async with pool.connection() as conn, conn.cursor() as cur:
                 await cur.execute('SELECT command_fingerprint FROM app.runs WHERE run_id = %s', (first.run_id,))
                 fingerprint = (await cur.fetchone())['command_fingerprint']
-            return (
+            return (  # ty: ignore[unsound-return]  # строки БД не типизированы
                 stored_run.idempotency_key if stored_run is not None else None,
                 prompt,
                 stored_second.run_id if stored_second is not None else None,
@@ -390,6 +390,33 @@ def test_concurrent_same_key_different_content_yields_one_conflict(
     assert inputs == 1
 
 
+class _SignalingRunRepository(PostgresRunRepository):
+    """Репозиторий, сигналящий о входе в блокирующий `accept_with_input`."""
+
+    def __init__(self, *, pool: AsyncConnectionPool[Any], entered: asyncio.Event) -> None:
+        super().__init__(pool=pool)
+        self._entered = entered
+
+    async def accept_with_input(
+        self,
+        *,
+        run: RunRecord,
+        prompt: str | None,
+        secrets: Mapping[str, str] | None = None,
+        fingerprint: str | None = None,
+        conn: AsyncConnection[Any] | None = None,
+    ) -> tuple[RunRecord, bool]:
+        """Отметить вход в ожидание блокировки и выполнить запись."""
+        self._entered.set()
+        return await super().accept_with_input(
+            run=run,
+            prompt=prompt,
+            secrets=secrets,
+            fingerprint=fingerprint,
+            conn=conn,
+        )
+
+
 def test_repeat_during_claim_returns_current_status(
     run_namespace: Any,
     test_dsn: str,
@@ -411,7 +438,15 @@ def test_repeat_during_claim_returns_current_status(
     _register_cleanup(cleanup_registry, ns)
 
     async def _scenario() -> RunStatus:
-        pool, coordinator = await _open_coordinator(pg_pool_factory)
+        pool = await pg_pool_factory(max_size=1)
+        entered = asyncio.Event()
+        coordinator = RunCoordinator(
+            runs=_SignalingRunRepository(pool=pool, entered=entered),
+            events=PostgresRunEventStore(pool=pool),
+            clock=lambda: _NOW,
+            lease_seconds=_LEASE_SECONDS,
+            finalizer=PostgresRunFinalizer(pool=pool),
+        )
         try:
             first = await coordinator.accept(
                 conversation_id=conversation,
@@ -443,7 +478,7 @@ def test_repeat_during_claim_returns_current_status(
                         fingerprint='fp-1',
                     )
                 )
-                await asyncio.sleep(0.1)
+                await asyncio.wait_for(entered.wait(), timeout=5.0)
                 assert not repeat.done(), 'повтор должен ждать блокировку строки'
                 async with claimer.cursor() as cur:
                     await cur.execute(
@@ -501,7 +536,7 @@ class _FailingUoW:
         self._inner = inner
 
     @asynccontextmanager
-    async def begin(self) -> AsyncIterator[TurnAcceptContext]:
+    async def begin(self) -> AsyncGenerator[TurnAcceptContext]:
         async with self._inner.begin() as tx:
             yield TurnAcceptContext(
                 conversations=cast('ConversationRepositoryPort', _FailingConversations(tx.conversations)),
@@ -669,7 +704,7 @@ def test_retry_same_key_after_history_failure_creates_one_run_and_one_message(
             async with pool.connection() as conn, conn.cursor() as cur:
                 await cur.execute('SELECT command_fingerprint FROM app.runs WHERE run_id = %s', (record.run_id,))
                 fingerprint = (await cur.fetchone())['command_fingerprint']
-            return runs, inputs, messages, stored_conversations, prompt, fingerprint
+            return runs, inputs, messages, stored_conversations, prompt, fingerprint  # ty: ignore[unsound-return]  # строки БД не типизированы
         finally:
             await pool.close()
 

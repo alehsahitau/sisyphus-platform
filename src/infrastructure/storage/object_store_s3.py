@@ -37,7 +37,7 @@ def _is_missing(exc: ClientError) -> bool:
     """
     error = exc.response.get('Error', {})
     status = exc.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
-    return str(error.get('Code', '')) in _MISSING_CODES or status == _HTTP_NOT_FOUND
+    return bool(str(error.get('Code', '')) in _MISSING_CODES or status == _HTTP_NOT_FOUND)
 
 
 class S3ObjectStore:

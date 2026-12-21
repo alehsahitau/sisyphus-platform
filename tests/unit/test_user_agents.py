@@ -11,8 +11,9 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 
 from src.agent_core.agents import AgentCapabilities, AgentSpec, MiddlewareDependencies
+from src.agent_core.mcp.internal import InternalMCPGateway
 from src.agent_core.mcp.tools import mcp_tool_metadata
-from src.agent_core.registry import AgentRegistry
+from src.agent_core.registry import ASSISTANT_ID, AgentRegistry
 from src.agent_core.registry.specs import ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC
 from src.application.mcp.dto import ExposedMCPTool
 from src.application.mcp.service import UserMCPPolicy
@@ -238,6 +239,49 @@ async def test_user_build_strips_tool_search_when_disabled(monkeypatch: Any) -> 
     assert any(getattr(tool, 'name', '') == 'mcp__user_jobs__list_jobs' for tool in spec.tools)
 
 
+async def test_user_build_keeps_internal_tool_search_when_mcp_search_disabled(monkeypatch: Any) -> None:
+    """Внутренние deferred-инструменты остаются скрытыми и ищутся при MCP-выключателе."""
+    # Arrange
+    monkeypatch.setenv('MCP_TOOL_SEARCH_ENABLED', 'false')
+    gateway = InternalMCPGateway()
+    gateway.register_tool(_internal_tool('search_memory'))
+    gateway.register_scope(ASSISTANT_ID, ['search_memory'])
+    wrappers = gateway.tools_for(ASSISTANT_ID, deferred=True)
+    base = AgentSpec(
+        name=ASSISTANT_ID,
+        system_prompt='Ты общий агент.',
+        tools=wrappers,
+        capabilities=AgentCapabilities(todo_list=False, filesystem_mode='none'),
+    )
+    service = _Service(tools=[])
+    provider, built = _provider(monkeypatch, service, spec=base)
+
+    # Act
+    await provider.resolve(ASSISTANT_ID, _USER, provider='ollama')
+
+    # Assert
+    spec = built[0]
+    middlewares = [item for item in spec.capabilities.extra_middleware if isinstance(item, ToolSearchMiddleware)]
+    assert len(middlewares) == 1
+    assert middlewares[0]._static_names == {'search_memory'}
+    tool = next(tool for tool in spec.tools if tool.name == 'search_memory')
+    assert (tool.extras or {}).get('defer_loading') is True
+
+
+def _internal_tool(name: str) -> StructuredTool:
+    """Внутренний инструмент шлюза для per-user сборки."""
+
+    async def _run(**_: Any) -> str:
+        return 'ok'
+
+    return StructuredTool.from_function(
+        coroutine=_run,
+        name=name,
+        description=f'Инструмент {name}.',
+        metadata={'mcp': {'server': 'sisyphus', 'internal': True}},
+    )
+
+
 async def test_support_agent_does_not_receive_user_mcp(monkeypatch: Any) -> None:
     """Агент с `allow_user_mcp=False` собирается без пользовательских MCP-инструментов."""
     service = _Service(tools=[_exposed('list_jobs', MCPToolRisk.READ)])
@@ -360,5 +404,22 @@ async def test_deps_rebinding_rebuilds_cached_user_graph(monkeypatch: Any) -> No
     second = await provider.resolve(_AGENT, _USER)
 
     # Assert: граф пересобран, а не выдан из кэша со старым стеком.
+    assert second is not first
+    assert len(built) == 2
+
+
+async def test_clear_cache_rebuilds_cached_user_graph(monkeypatch: Any) -> None:
+    """Сброс кэша реестра (например, после reload harness) пересобирает граф пользователя."""
+    # Arrange: граф уже в кэше провайдера.
+    service = _Service(tools=[_exposed('list_jobs', MCPToolRisk.READ)])
+    provider, built = _provider(monkeypatch, service)
+    first = await provider.resolve(_AGENT, _USER)
+    assert cast('Any', await provider.resolve(_AGENT, _USER)) is first
+
+    # Act: сброс кэша сдвигает поколение привязки.
+    provider._registry.clear_cache()
+    second = await provider.resolve(_AGENT, _USER)
+
+    # Assert: граф пересобран, а не выдан из кэша со старым harness-профилем.
     assert second is not first
     assert len(built) == 2

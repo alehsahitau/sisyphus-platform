@@ -57,7 +57,7 @@ async def _case(dsn: str, pg_pool_factory: Callable[..., Awaitable[Any]]) -> Non
         await pool.close()
 
 
-async def _seed_store(connection: asyncpg.Connection[Any], user_id: str, *, key: str) -> None:
+async def _seed_store(connection: asyncpg.Connection, user_id: str, *, key: str) -> None:
     """Создать по строке Store в основной и legacy-схеме."""
     for schema in ('langgraph', 'public'):
         await connection.execute(
@@ -67,7 +67,7 @@ async def _seed_store(connection: asyncpg.Connection[Any], user_id: str, *, key:
         )
 
 
-async def _count_prefix(connection: asyncpg.Connection[Any], user_id: str) -> int:
+async def _count_prefix(connection: asyncpg.Connection, user_id: str) -> int:
     """Посчитать Store-строки пользователя в обеих схемах."""
     total = 0
     for schema in ('langgraph', 'public'):
