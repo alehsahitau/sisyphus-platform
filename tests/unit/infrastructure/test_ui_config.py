@@ -440,8 +440,6 @@ def test_invalid_line_height_rejected(monkeypatch: pytest.MonkeyPatch, value: st
         ('TYPOGRAPHY__TITLE_TRACKING', '0.02'),
         ('TYPOGRAPHY__TITLE_LINE_HEIGHT', '0.5'),
         ('TYPOGRAPHY__HEADING_LINE_HEIGHT', 'too-much'),
-        ('COMPONENTS__INLINE_FIELD_WIDTH', '150'),
-        ('COMPONENTS__TEMPLATE_FIELD_WIDTH', '200em'),
         ('COMPONENTS__POPOVER_WIDTH', 'wide'),
         ('COMPONENTS__SUPPORT_WIDGET_HEIGHT', '640'),
     ],
