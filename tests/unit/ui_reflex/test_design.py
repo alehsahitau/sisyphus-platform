@@ -509,8 +509,6 @@ _TOKENISED_LITERALS: tuple[tuple[str, str], ...] = (
     (r"'90%'", 'COMPONENTS.bubble_max_width'),
     (r"padding='0\.75rem'", 'LAYOUT.drawer_padding'),
     (r"width='22rem'", 'COMPONENTS.popover_width'),
-    (r"width='150px'", 'COMPONENTS.inline_field_width'),
-    (r"width='200px'", 'COMPONENTS.template_field_width'),
     (r"width='3px'", 'BORDERS.accent'),
 )
 
