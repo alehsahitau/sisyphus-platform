@@ -59,6 +59,12 @@ Production OIDC/BFF не выбран.
 
 `redacted_at` и частичный индекс по нему добавляет
 `db/migrations/240_run_message_redaction/010_run_message_redaction.sql`.
+`db/migrations/271_run_status_indexes/010_run_status_indexes.sql` добавляет
+частичные индексы фоновых sweep'ов: `proposals_pending_created_idx`
+(`app.proposals(created_at) WHERE status='pending'`),
+`proposals_pending_run_idx` (`(run_id) WHERE status='pending'`) и
+`runs_awaiting_updated_idx` (`app.runs(updated_at)
+WHERE status='awaiting_decision'`).
 
 `role ∈ {user, assistant}`; текст хранится только здесь. `app.run_events` —
 транспорт доставки: его можно чистить раньше, а история живёт по правилу
@@ -117,7 +123,13 @@ In-process путь и in-memory финализатор не атомарны: �
 нет вечного блока «ждут доставки», а PII после терминала не хранится. Reconcile,
 который закрывает запуск мимо финализатора (`interrupted`,
 `failed(input_missing)`), и `transition` в терминал (удаление разговора)
-применяют то же правило в своей транзакции. In-memory очередь — отдельный адаптер, который
+применяют то же правило в своей транзакции. SQL redaction вынесен в единый
+`infrastructure/persistence/runs/message_redaction.py`
+(`REDACT_TERMINAL_MESSAGES_SQL`, `REDACT_TERMINAL_MESSAGES_MANY_SQL`,
+`REDACT_MESSAGES_SQL`, `CANCEL_QUEUED_MESSAGES_SQL`, `REDACTED_CONTENT`);
+параметры — `(content, now, run_id|run_ids)`, поэтому финализатор, `transition`,
+reconcile и `cancel_pending` используют одни и те же присваивания и guard.
+In-memory очередь — отдельный адаптер, который
 финализатор не видит, поэтому worker вызывает `cancel_pending` сам, если
 терминальная реализация не объявила `cancels_pending_messages = True`; сбой
 этого вызова остаётся предупреждением и не отменяет уже зафиксированный финал.
@@ -131,6 +143,41 @@ In-process путь и in-memory финализатор не атомарны: �
 повторно без ошибки. После redaction повтор ключа отклоняется, а не возвращает
 `[redacted]` как исходный ввод: исходного текста уже нет.
 
+### Батчевые порты и cursor-контракт
+
+Фоновые проходы и чтения снимков не делают N+1 round-trip:
+
+- `RunRepositoryPort.get_many(run_ids)` — один `SELECT ... WHERE run_id = ANY`
+  с дедупликацией id; отсутствующие пропускаются;
+- `ProposalRepositoryPort.list_by_runs(run_ids)` — предложения по набору
+  запусков одним запросом; `GetRunResumePlanQuery.execute_many` строит планы
+  продолжения за один `get_many` + `list_by_runs` + `get_decisions`
+  (история workspace не делает N+1);
+- `BatchProposalRepositoryPort.expire_pending_many(proposal_ids, now)` — один
+  `UPDATE ... WHERE proposal_id = ANY AND status = 'pending' RETURNING` (только
+  фактически изменённые строки); `list_run_ids_with_pending(run_ids)` — один
+  `SELECT DISTINCT run_id ... WHERE run_id = ANY AND status = 'pending'`;
+  `ExpireStaleProposalsUseCase` использует их, если адаптер поддерживает
+  протокол, иначе деградирует на поэлементные `expire`/`list_by_run` для узких
+  двойников;
+- `RunRepositoryPort.heartbeat_status` — один `UPDATE ... RETURNING` продлевает
+  lease и возвращает `RunHeartbeatStatus(alive, user_deleted, cancel_requested,
+  steer_requested)` (tombstone проверяется `EXISTS app.deleted_users` в том же
+  запросе); worker тикает по нему вместо отдельных `heartbeat`/`is_cancel`/
+  `is_steer`/`is_user_deleted`.
+
+### Метрики запуска
+
+`app.run_metrics` пишется терминальной транзакцией через общий upsert
+`src/infrastructure/persistence/runs/run_metrics_sql.py` (`UPSERT_RUN_METRICS_SQL`
+для финала и summary-вариант для reconcile), чтобы два адаптера не расходились
+в колонках и порядке параметров. Миграция
+`db/migrations/272_run_metrics_timing/010_run_metrics_timing.sql` добавляет
+`claim_latency_ms`, `finalize_ms`, `checkpoint_ms`, `checkpoint_bytes`;
+`checkpoint_bytes` считается по треду (`langgraph.checkpoints`/`checkpoint_blobs`/
+`checkpoint_writes`) в терминальной транзакции, `checkpoint_ms` пока `NULL` до
+подключения замера записи checkpoint.
+
 ### Приём хода одной транзакцией
 
 `PostgresTurnAcceptUnitOfWork` (`runs/turn_accept_postgres.py`) открывает одно
@@ -141,7 +188,10 @@ In-process путь и in-memory финализатор не атомарны: �
 `user_id` → `conversation_id` → tombstone/цель → `INSERT app.runs` (+колонка
 `required_credentials`) → `INSERT app.run_inputs`, затем upsert разговора и
 `app.messages`. Исключение на любом шаге откатывает всю внешнюю транзакцию,
-поэтому «запуск без хода» и «ход без запуска» не возникают.
+поэтому «запуск без хода» и «ход без запуска» не возникают. `PostgresRunRepository`
+разбит фасадом на тематические mixin-модули `runs/run_repository_{accept,read,queue,reconcile}.py`
+(публичный импорт через `run_store_postgres` сохранён); размер модулей и потолки
+долга проверяет `scripts/quality/module_size.py --check`.
 
 ### 2a. Ссылки на разговор (read-only)
 
@@ -225,8 +275,21 @@ PostgreSQL не создаётся. Для HITL `PostgresProposalDecisionUnitOfW
 файл сверяется по SHA-256 без учёта CRLF/LF. Изменённый применённый файл
 останавливает `db-setup` — нужна новая миграция, а не правка старой. Ledger также
 падает, если применённый файл исчез с диска или новая миграция вставлена перед
-уже применённой. `maintenance/*.sql` не входит в ledger: функции пересоздаются
-через `CREATE OR REPLACE` при каждом `cron`.
+уже применённой. `maintenance/*.sql` — repeatable-миграции с отдельным ledger
+`app.maintenance_migrations (path, checksum, applied_at, applied_count)`:
+`cron`/`db-release` пропускает неизменённый checksum, а новый или изменённый
+применяет в одной транзакции с обновлением версии (`applied_count` растёт).
+В `db/maintenance/` шесть файлов: `010_retention`, `020_cooling`,
+`030_versions_checkpoints`, `040_drop_public_langgraph_copies`,
+`050_notifications_retention`, `060_retention_lag`; функции обязаны быть
+идемпотентными (`tests/integration/test_db_maintenance_idempotent.py`), ledger
+проверяет `tests/integration/test_db_maintenance_ledger.py`. `make db-status`
+показывает `maintenance_versions` — число записанных maintenance-файлов;
+удалённый записанный maintenance-файл останавливает `cron`. Миграция
+`273_redundant_indexes/010_drop_redundant_indexes.sql` удаляет дублирующий
+индекс `memories_current_idx` (рабочие слоты покрывает частичный unique
+`memories_active_slot_uniq`); второй `DROP INDEX IF EXISTS` — безопасный no-op
+для отсутствующего в платформе индекса.
 
 ## 4a. Решение: raw SQL и ledger, без ORM и Python-ревизий
 
@@ -257,10 +320,12 @@ baseline совпадает с текущим ledger, checksum-проверка 
 
 Ledger — миграционный журнал, а не schema-management: он не находит drift после
 ручного изменения схемы, не умеет downgrade и baseline существующей БД (первый
-запуск переприменяет все файлы), не версионирует maintenance-функции. Защиту от
-двух одновременных release даёт advisory lock `scripts/db/db_release.py`, а не сам
-ledger. Версионирование maintenance с checksum остаётся открытым решением:
-сейчас функции применяются повторно и без журнала.
+запуск переприменяет все файлы). Защиту от двух одновременных release даёт
+advisory lock `scripts/db/db_release.py`, а не сам ledger. Версионирование
+maintenance закрыто отдельным repeatable-ledger `app.maintenance_migrations`
+(path, checksum, applied_at, applied_count): неизменённые файлы пропускаются,
+изменённые переприменяются; ledger записывается той же транзакцией, что и
+изменение функций, и остаётся read-only для runtime-роли.
 
 ## 5. Production-политика
 
@@ -285,10 +350,12 @@ ledger. Версионирование maintenance с checksum остаётся 
 - Connection budget считается на инсталляцию: `pool.max_size` одного процесса
   не является лимитом UI + worker + release + maintenance. Перед beta лимит
   managed PostgreSQL проверяется отдельно.
-- Общий пул создаётся в `src/agent_core/persistence/checkpointer.py` и принадлежит
-  LangGraph-слою; отдельного инфраструктурного владельца lifecycle нет. Поэтому
-  storage выбирается до сборки потребителей (§3). Пересмотреть при упрощении
-  инициализации: backend должен выбираться до сборки runtime.
+- Общий пул создаёт и закрывает инфраструктурный владелец lifecycle
+  `src/infrastructure/persistence/postgres_pool.py::open_postgres_pool`;
+  LangGraph-checkpointer (`src/agent_core/persistence/checkpointer.py`) получает
+  уже открытый пул через узкую зависимость `postgres_pool` и не управляет его
+  созданием/закрытием. Storage по-прежнему выбирается до сборки потребителей
+  (§3): backend должен выбираться до сборки runtime.
 - `/readyz` сравнивает последний путь ledger с последним файлом
   `db/migrations/*/*.sql` сборки (`src/agent_core/persistence/schema_version.py`).
   Расхождение — 503 и ERROR-лог с `expected`/`applied`: процесс с кодом и схемой
@@ -348,10 +415,20 @@ ledger. Версионирование maintenance с checksum остаётся 
 
 Функции идемпотентны; без `pg_cron` доступны для ручного запуска.
 
-Функции возвращают число удалённых строк; возраст самой старой подходящей строки
-(oldest eligible), длительность и отставание cleanup не измеряются. Пока метрики
-нет, «удалили 0» неотличимо от «чистить нечего», а отставание видно только
-косвенно — по объёму таблиц.
+Функции возвращают число удалённых строк (при занятом advisory-lock — `NULL`).
+`scripts/db/db_manager.sh cleanup` печатает по каждому проходу
+`result=<N|lock_busy> duration_ms=<ms>`: `NULL` отображается как `lock_busy`, а
+длительность измеряется по `clock_timestamp()`, поэтому занятый lock отличим от
+«чистить нечего».
+
+`maintenance.retention_lag()` (`060_retention_lag.sql`) — read-only `STABLE`
+функция без advisory-lock: возвращает `zone`, `eligible_count`,
+`oldest_eligible_at`, `lag_seconds` по 15 возрастным retention-зонам
+`010/030/050`, `checkpoints_threads` (единица — тред, а не строка) и
+`checkpoint_orphan_rows` (без возраста). Условия и интервалы совпадают с
+`purge_*`; команда `sh scripts/db/db_manager.sh retention-lag` печатает backlog
+(`ORDER BY zone`) и не меняет данные. Функция доступна после применения
+maintenance через `make db-release`/`db-cron`.
 
 ## 7. UI
 
@@ -379,5 +456,11 @@ ledger. Версионирование maintenance с checksum остаётся 
 - `tests/integration/test_postgres_shares.py` — хеш токена, заморозка среза,
   TTL/продление, отзыв, коллизия токена и каскадное удаление ссылок;
 - `tests/integration/test_postgres_feedback.py` — upsert оценки, снятие и каскад;
+- `tests/unit/infrastructure/test_run_heartbeat_status_sql.py`,
+  `test_run_status_indexes_batch_sql.py`, `test_message_redaction_sql.py` — SQL
+  контракт heartbeat, батчевых портов, redaction и миграции 271;
+- `tests/unit/application/test_heartbeat_status_poll.py`,
+  `test_expire_stale_batching.py` — поведение worker-тика и TTL-прохода через
+  батчевые порты;
 - E2E worker'а собирается с `run_startup_maintenance=False`: глобальный
   reconcile/TTL не меняет чужие запуски в dev-БД.

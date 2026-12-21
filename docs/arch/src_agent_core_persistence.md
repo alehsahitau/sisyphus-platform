@@ -120,7 +120,7 @@ fallback остаётся допустимым и должен включать�
 
 ## Типы состояния и checkpoint-сериализация
 
-Версии на проверенном снимке: `langgraph` 1.3.4,
+Версии по `uv.lock` (2026-12-21): `langgraph` 1.3.5,
 `langgraph-checkpoint-postgres` 3.3.0. `checkpoints.checkpoint` — JSONB:
 в него попадают только примитивные значения каналов и служебные поля. Всё
 остальное уходит в `checkpoint_blobs`/`checkpoint_writes` через

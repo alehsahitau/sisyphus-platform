@@ -10,6 +10,16 @@ integration-контур не запускались; выводы статич�
 **Границы:** без UI-эстетики, без повторного аудита только что закрытого P1
 observability; домен и SQL проверялись выборочно.
 
+**Сверка 2026-12-21 (после синка `977243c..6b9693e7 + 32b27719`).**
+Python 3.14.10 — единственный интерпретатор; `mypy`/`typings/`/
+`ty-baseline.json` удалены, type-check — `ty` strict full-scope (blocking),
+CI — 10 job-ов; внедрены `module_size` (порог 1000 строк, `MONOLITHS` пуст) и
+паттерны распила; `WorkspaceState`/UI-компоненты/`projection/chat.py`/
+`run_repository_postgres.py` распилены, `db/catalog.toml` — 39 таблиц
+(33 `app.*` + 6 `langgraph.*`); `save_resume_budget` удалён, бюджет паузы
+сливается в `finalize`. Открытые пункты — по коду на дату сверки и в
+[plan](../plans/plan.md).
+
 ## 1. Итог
 
 Проект архитектурно здоровее, чем выглядит по размеру: слои разделены, contract
@@ -116,7 +126,7 @@ P1-находок нет. P2 — структурные и эксплуатац�
 - Clean-architecture contract проходит; единственный импорт `langchain_core` в
   `application/memory/extraction.py` — `TYPE_CHECKING`, не runtime.
 - Event-каталог `EventKind` (19 видов) совпадает с `docs/reference/events.md`;
-  `db/catalog.toml` (50 таблиц) проходит `db_catalog.py --check`.
+  `db/catalog.toml` (50 таблиц на дату снимка; сверка 2026-12-21 — 39) проходит `db_catalog.py --check`.
 - `run_metrics` P1-срез уже закрыт: миграция применена, unit-тесты и полный
   `make check` зелёные (3283 passed, coverage 77.82%).
 

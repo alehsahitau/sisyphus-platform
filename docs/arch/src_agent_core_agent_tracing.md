@@ -27,7 +27,10 @@ agent_tracing/
    в `run_span_context(...)`: создаются спаны `run.claim` и `run.execute`
    (`execute` включает финализацию), а `run_id`, `conversation_id`,
    `worker_id`, `attempt` попадают и в спан, и в `log_context`; вложенные спаны
-   агента наследуют контекст. Accept и UI-маршруты пока без спанов.
+   агента наследуют контекст. `AcceptTurnUseCase` обёрнут в `trace_context`
+   (`phase='accept'`, wiring `bootstrap/factories/runs.py`); UI auth-маршруты
+   привязывают `log_context` для login/register/logout/transcribe. Спанов UI
+   decide/cancel и отдельного `run.finalize` пока нет.
 3. `shutdown_tracing()` — остановка таймера периодического flush,
    `force_flush()` + `shutdown()` + снятие инструментации + закрытие локальной
    сессии. При `batch=True` обязателен, иначе теряется последний батч.
@@ -181,26 +184,26 @@ TLS и проксирует OTLP в `phoenix:6006` (топология — [depl
 ## Локальный `autostart`
 
 `arize-phoenix` не входит в зависимости приложения: пакет тянет серверный
-стек (включая `anthropic<2`), поэтому ставится только для локальной отладки —
-`uv pip install arize-phoenix==21.0.0`, версия совпадает с образом. Установка
-понижает `anthropic` до 1.x в этом окружении; runtime-экспорт спанов работает
+стек, поэтому ставится только для локальной отладки —
+`uv pip install arize-phoenix==23.2.0`, версия совпадает с образом (Phoenix
+v23.2.0 с закреплённым digest). Runtime-экспорт спанов работает
 на `arize-phoenix-otel` и от этого пакета не зависит.
 
-`px.launch_app(port=...)` — `port` объявлен deprecated в Phoenix 20.x, порт
-задаётся `PHOENIX_PORT`. Сессия живёт в памяти процесса; для постоянного
-инстанса — `make phoenix-up`. Без `px.close_app()` поток сервера печатает
-`PythonFinalizationError` при shutdown — `shutdown_tracing()` закрывает сессию.
-`px.Client` в 20.x удалён: спаны читаются через
-`phoenix.client.Client(base_url=...).spans.get_spans_dataframe(...)`.
+`px.launch_app(port=...)` устарел: порт задаётся окружением `PHOENIX_PORT`.
+Сессия живёт в памяти процесса; для постоянного инстанса — `make phoenix-up`.
+Без `px.close_app()` поток сервера печатает `PythonFinalizationError` при
+shutdown — `shutdown_tracing()` закрывает сессию. `px.Client` не используется:
+спаны читаются официальным клиентом `phoenix.client.Client(base_url=...)`.
 
 ## Открытые вопросы
 
 - `register()` регистрирует глобальный tracer provider; при появлении второго
   источника трейсов нужно решить, кто владеет provider, либо перейти на
   `set_global_tracer_provider=False`.
-- `using_prompt_template` пока не подключён к live-пути; связка «версия
-  промпта → спан» логично добавляется вместе с
-  [prompt management](./src_agent_core_prompts.md).
+- `prompt_trace_context` подключён к live-пути (`AgentHandle.prompt_template`):
+  `prompt.name`/`prompt.version` пишутся в активный спан, а `trace_context`
+  добавляет `prompt_name`/`prompt_version` в `log_context`; ручной LLM-eval
+  промптов остаётся решением владельца ([plan](../plans/plan.md)).
 
 ## Тесты
 
@@ -209,6 +212,9 @@ TLS и проксирует OTLP в `phoenix:6006` (топология — [depl
 `test_tracing_flush.py` (период батча, неблокирующий flush, таймер),
 `test_phoenix_annotations.py` (payload/trace lookup/fail-open),
 `test_middleware_logging.py`, `test_logging.py`,
-`tests/unit/agent_core/test_run_span_context.py` (`current_trace_id`);
+`tests/unit/agent_core/test_run_span_context.py` (`current_trace_id`),
+`tests/unit/agent_core/test_prompt_trace_live_span.py` (prompt.name/version в спане и логах),
+`tests/unit/application/test_observability_accept_span.py` (accept-спан),
+`tests/unit/infrastructure/test_observability_trace_attributes.py` (атрибуты спана и HITL-логи);
 `tests/unit/domain/` и contract-тесты проверяют отсутствие Phoenix/agent_core
 в приложении.

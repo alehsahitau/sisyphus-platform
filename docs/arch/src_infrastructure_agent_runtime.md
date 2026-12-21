@@ -78,7 +78,7 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
 проверяет способность через `isinstance` по `runtime_checkable`-протоколу:
 исполнитель без неё доводит запуск до терминала без немедленной доставки, а
 очередь снимает финал. Строковая проба атрибута запрещена — переименование
-метода осталось бы незамеченным для mypy.
+метода осталось бы незамеченным для статического type-checker'а (`ty`).
 
 ## Режимы стриминга
 
@@ -121,9 +121,11 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
 - `BudgetFinalizeMiddleware` до жёсткого лимита снимает инструменты и просит
   synthesis-итог: run получает `degraded(budget_finalize)`, а не техническое
   сообщение лимитера. Первая причина деградации побеждает (`stuck_loop` не
-  перетирается бюджетом).
+  перетирается бюджетом); первый заблокированный вызов `LoopGuardMiddleware`
+  восстанавливаем и деградацию не ставит, второй в том же scope даёт
+  `stuck_loop`.
 - Перед каждым ходом `memory_context_provider` собирает pinned-проекцию памяти; блок `<memory_context trust_level="untrusted_data">` вставляется до `user_request`. Сбой памяти не отменяет ход.
-- Перед стримом executor сбрасывает `degraded` и счётчики `LoopGuardMiddleware`
+- Перед стримом executor сбрасывает `degraded` и состояние `LoopGuardMiddleware`
   (`reset_loop_guard`): сигналы привязаны к asyncio-задаче запуска и не должны
   протекать между run'ами.
 - При `[pricing.<provider:model>]` в `config/llm.toml` в `usage` добавляется

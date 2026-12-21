@@ -11,12 +11,13 @@ src/infrastructure/
 │   ├── runs.py         # RunExecutionConfig (режим inprocess/worker, lease, TTL)
 │   ├── ui.py           # UiConfig (SISYPHUS_UI_, config/ui.toml): тема, токены, геометрия, размеры
 │   ├── i18n.py         # I18nConfig (config/i18n/*.toml): каталоги RU/EN, без env и профилей
+│   ├── i18n_files.py   # загрузка/установка файлового каталога в application (`install_catalog_files`)
 │   ├── api.py          # ApiSettings (SISYPHUS_API_): лимит запросов `/api/v1`
 │   ├── registration.py # политика публичной регистрации (non-prod on, prod двумя флагами)
 │   ├── features.py     # FeatureConfig (FEATURES_): tri-state off/soon/on
 │   ├── memory.py       # MemoryConfig (MEMORY_): флаги чтения/записи и кандидатов
 │   ├── notifications.py # NotificationsConfig (NOTIFICATIONS_): выключатель и размер страницы
-│   ├── retention.py    # подписи сроков хранения для «Настроек» (метки db/catalog.toml)
+│   ├── retention.py    # метаданные сроков хранения: ключи i18n и метки db/catalog.toml
 │   ├── secrets.py      # шифрование секретов enc: в env-файлах (Fernet + APPLICATION_KEY)
 │   ├── screening.py    # ScreeningConfig (SCREENING_): режим, backend и задачи pre-filter
 │   ├── speech.py       # SpeechConfig (SPEECH_): локальный STT (модель, потоки, пределы)
@@ -49,7 +50,7 @@ src/infrastructure/
 ├── security/           # InMemoryLoginThrottle: лимит попыток входа (окно + блокировка)
 ├── mail/               # доставка reset-ссылок: dev inline / production mail_not_configured
 ├── persistence/        # PostgreSQL-адаптеры app.* и LangGraph-схемы
-└── runtime.py          # run_compatible(): SelectorEventLoop/Runner
+└── runtime.py          # run_compatible(), RecoveringSelectorEventLoop, create_selector_loop()
 ```
 
 ## Канонические импорты
@@ -88,9 +89,20 @@ PlaywrightPublicWeb ─┘
 - `PlaywrightPublicWeb` — headless Chromium: навигация и чтение, **без кликов и
   ввода**. Тот же гард применяется к каждому запросу страницы (включая
   субресурсы и redirect'ы), разрешены только `GET`/`HEAD`/`OPTIONS`; `POST` и
-  другие изменяющие методы обрываются. Контекст одноразовый и без профиля. Возвращает
-  `page_signals` (`closed`, `closed_markers`, `apply_available`) — эвристику по
-  тексту, а не подтверждённый факт о странице.
+  другие изменяющие методы обрываются. Контекст и страница одноразовые и без
+  профиля, но Chromium и Playwright-соединение переиспользуются процессом:
+  связка живёт на выделенном browser loop в отдельном потоке (Proactor на
+  Windows, selector на остальных платформах), чтобы основной selector-loop
+  приложения с async `psycopg` не лишал Playwright subprocess-транспорта.
+  Вызовы уходят туда через `run_coroutine_threadsafe` + `wrap_future` без
+  блокировки вызывающего loop; холодный запуск лениво сериализован, после
+  потери соединения/сбоя навигации браузер сбрасывается и перезапускается.
+  На каждый контекст заново навешиваются HTTP-route и WebSocket-guard
+  (fail-closed без `route_web_socket`); закрытие браузера/контекста/страницы
+  ограничено таймаутом, `aclose()` закрывает браузер и Playwright на browser
+  loop и останавливает поток (идемпотентно), следующий `fetch` поднимает его
+  снова. Возвращает `page_signals` (`closed`, `closed_markers`,
+  `apply_available`) — эвристику по тексту, а не подтверждённый факт о странице.
 - `RenderedPublicWeb` — HTTP-first: браузер включается только когда HTTP-текст
   короче `[browser].min_text_chars`, то есть страница почти наверняка
   клиентская. Сбой браузера не отменяет чтение: остаётся HTTP-текст с
@@ -189,4 +201,5 @@ http/
 ## Тесты
 
 `tests/unit/infrastructure/` (`test_configs_and_masking.py`, `test_logging.py`,
-`test_db_inventory.py`), `tests/unit/test_runtime_event_loop.py`.
+`test_db_inventory.py`, `test_rendered_web_reuse.py`),
+`tests/unit/test_runtime_event_loop.py`.

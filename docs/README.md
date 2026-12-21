@@ -5,7 +5,7 @@
 [README](../README.md); правила разработки, инварианты и гейты — в
 [AGENTS.md](../AGENTS.md) и локальных `AGENTS.md` каталогов.
 
-> Актуализировано: 2026-12-17.
+> Актуализировано: 2026-12-21.
 
 ## С чего начать
 
@@ -119,7 +119,8 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_ui_reflex](arch/src_ui_reflex.md) — чат, история, HITL, остановка, guard клиента, запуск UI + worker.
 - [src_ui_reflex_i18n](arch/src_ui_reflex_i18n.md) — локализация RU/EN: каталоги, `t()`, даты, ошибки.
 - [config](arch/config.md) — классы `BaseAppConfig`, файлы `config/*.toml`, приоритет источников.
-- [lint_policy](arch/lint_policy.md) — подавления ruff `PLC0415`/`S608`, область проверки блоков `#` и политика L2 `observability_lint`.
+- [lint_policy](arch/lint_policy.md) — подавления ruff `PLC0415`/`S608`, область проверки блоков `#` и политика L1/L2/L3 `observability_lint`.
+- [module_size](arch/module_size.md) — порог 1000 строк, паттерны распила монолитов, потолки долга и CI-гейт `module_size.py --check`.
 - [devtools_agent](arch/devtools_agent.md) — read-only dev-toolkit: `doctor`, `check`, `run diagnose/bundle`.
 - [devtools_bench](arch/devtools_bench.md) — локальный benchmark-контур: загрузка наборов в `.bench/`, отчёты/статистика/dev-UI, Phoenix OTLP-sink.
 
@@ -132,9 +133,8 @@ UI — только Reflex (`src/ui_reflex`).
 ## plans
 
 - [plan](plans/plan.md) — единственный источник открытых задач, долгов и операционных заметок.
-- [workspace_state_split](plans/workspace_state_split.md) — staged-разрез `WorkspaceState` на substates; GoalsState уже вынесен.
-- [goal_contract](plans/goal_contract.md) — спека `AgentGoal`: домен, выпуск, прогресс, `goal.ready` и экран реализованы; открыт e2e-сценарий и фоновая проверка доступа.
-- [notifications](plans/notifications.md) — уведомления в шапке: колокольчик, счётчик, список и read-model реализованы (unit/integration); e2e-приёмки нет.
+- [goal_contract](plans/goal_contract.md) — спека `AgentGoal`: домен, выпуск, прогресс, `goal.ready` и экран реализованы; открыты фоновая проверка доступа, `paused(profile_changed)`, хук `artifact_removed`, отдельное удаление цели, e2e и вопрос `goals_enabled`.
+- [notifications](plans/notifications.md) — уведомления в шапке: колокольчик, счётчик, список и read-model реализованы (unit/integration); открыты e2e-приёмка на стенде, UX-NOTIF-010 (удаление артефакта) и проверки RU/EN/375px/a11y.
 - [adr_db_001](plans/adr_db_001.md) — ADR по архитектуре PostgreSQL: нагрузка, фазы, риски.
 - [adr_pii_encryption](plans/adr_pii_encryption.md) — ADR по PII at rest: threat model, слои, ключи.
 

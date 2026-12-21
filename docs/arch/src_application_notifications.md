@@ -56,6 +56,11 @@ advisory-lock 72401/15), при отсутствии `pg_cron` вызывает�
 - Производитель `goal.ready` приходит из среза цели.
 - Удаление аккаунта и retention работают через `user_id`; связь с конкретным
   артефактом задаётся парой `(artifact_type, artifact_id)`.
+- Каскада «удаление артефакта удаляет уведомление» нет: у `213_notifications`
+  нет FK на `app.goals`. Запись удаляется отдельной записью
+  `account_data_registry` при удалении аккаунта и по retention
+  `purge_expired_notifications` (30 дней). Требование UX-NOTIF-010 остаётся
+  открытым.
 
 ## UI
 
@@ -65,19 +70,34 @@ advisory-lock 72401/15), при отсутствии `pg_cron` вызывает�
 «артефакт недоступен» различаются. Загрузка — `NotificationsState` и
 `workspace/sections/notifications.py` (`load_notifications`); `WorkspaceState`
 делегирует `_load_notifications_state`. Переход закрывает панель, отмечает
-запись прочитанной и ставит фокус на `#workspace-main`; счётчик обновляется
-таймером `rx.moment` раз в 60 секунд без перечитывания списка. Тексты — каталог
-`notifications.*` в обоих языках, дата — общий `timestamp`.
+запись прочитанной и ставит фокус на `#workspace-main`. Счётчик обновляется
+скрытым триггером `data-visible-poll="notifications"` с
+`data-poll-interval="60000"` (60 с) через `assets/visible-poll.js`:
+`setInterval` живёт только на видимой вкладке, снимается при `document.hidden`,
+а при возврате вкладки (`visibilitychange`) опрос выполняется сразу. Экран
+«Цели» использует тот же механизм с интервалом 10 с. Тексты — каталог
+`notifications.*` в обоих языках, дата — общий `timestamp`. Таймаута запроса 5 с
+в коде нет: сбой запроса переводит счётчик и список в состояние ошибки.
 
-Ограничения среза: `visibilitychange` не подписан (остаётся таймер); переход к
-цели ведёт на реализованный раздел `/goals`; ширина панели задана локальной
-константой, а не токеном темы.
+Ограничения среза: переход к цели ведёт на реализованный экран «Цели»
+(`/goals`); ширина панели задана локальной константой, а не токеном темы.
+E2e-приёмки нет; PII подтверждён unit-лог-тестом и DTO без контента,
+событий/e2e нет; UX-NOTIF-010 не реализовано.
 
 ## Тесты
 
 - `tests/unit/application/test_notifications.py` — инварианты вида, флаг,
-  владение, идемпотентность, курсор, границы страницы;
+  владение, идемпотентность, курсор, границы страницы, лог без текста
+  артефакта;
+- `tests/unit/ui_reflex/test_notifications_state.py` — состояния панели,
+  прочтение, «прочитать все», устаревшая запись, JSON-примитивы state;
+- `tests/unit/ui_reflex/test_assets_performance.py` — контракт
+  `visible-poll.js` и скрытых триггеров уведомлений/целей;
 - `tests/integration/test_postgres_notifications.py` — порядок, курсор,
   прочтение, изоляция владельцев на живом PostgreSQL;
+- `tests/integration/test_postgres_acl_matrix.py` — A/B и аноним для
+  уведомлений и целей;
+- `tests/integration/test_postgres_account_data.py` — удаление аккаунта
+  очищает `app.notifications` отдельной записью реестра;
 - `tests/contract/test_db_catalog.py` — каталог, retention и путь удаления;
 - `tests/unit/ui_reflex/` — каталог i18n, JSON-примитивы state, палитра.

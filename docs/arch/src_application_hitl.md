@@ -120,6 +120,10 @@ write-инструмента субагента; пустое значение �
   `ExpireStaleProposalsUseCase`; `superseded` пока не используется.
 - Событие `approval.requested` содержит только `proposal_ids` (без текста предложения),
   поэтому в `app.run_events` нет диффа.
+- Логи паузы HITL (`executor._interrupt_events`) и отказа неполного batch'а
+  (`stream_helpers._batch_failure_events`) несут `run_id`/`user_id`/
+  `conversation_id` для корреляции; текст действий и данные пользователя в лог
+  не попадает.
 
 ## Тесты
 
@@ -130,4 +134,6 @@ write-инструмента субагента; пустое значение �
   `pending`, `failed`;
 - `tests/unit/test_run_executor.py` — interrupt создаёт proposal с серверным `before`;
 - `tests/integration/test_postgres_hitl_uow.py` — атомарный approve, откат при
-  `version_conflict`, отказ при неверном статусе run.
+  `version_conflict`, отказ при неверном статусе run;
+- `tests/unit/infrastructure/test_observability_trace_attributes.py` — HITL-логи
+  с `run_id`/`user_id`/`conversation_id`.

@@ -76,6 +76,76 @@
   `context-tree-design`, `skill-engineer`; утилиты валидации перенесены в
   `.skills/tools/`; обновлены `AGENTS.md`, `context-map`, README и lock (21 skill).
 
+## 2026-12-21 — Синк с Sisyphus `977243c..6b9693e7` + remote-only `32b27719`
+
+- Движок синхронизирован с локальной линией источника
+  `977243c9bcfee548619848d312014c7d05eb402a..6b9693e7` (27 коммитов, включая
+  `6b9693e7` — внутренний MCP-шлюз и объединение чата) и remote-only коммитом
+  `32b27719` (шкала TYPE и локализованные подписи экспорта); ветки источника
+  разошлись на общем предке `ffb73781`. Платформенные переименования и
+  контракты сохранены; прикладные домены, спеки, скиллы, промпты и UI-экраны
+  исходного продукта, не входящие в платформу, не переносились; 16 CRLF-файлов
+  источника — шум и проигнорированы.
+- Toolchain и CI: Python 3.14.10 — единственный поддерживаемый
+  (`requires-python >=3.14,<3.15`), `uv sync --locked`, `uv` 0.14.0,
+  `ruff` 0.17.8 (target `py314`), `ty` 1.5.0 strict full-scope
+  (`src tests scripts devtools/audit`) как обязательный blocking type-check;
+  `mypy`/`typings/`/`ty-baseline.json` удалены; CI — 10 job-ов (`gate`,
+  `ty`, `devtools-agent`, `coverage`, `db-gate`, `coverage-db`,
+  `restore-drill`, `browser-acceptance`, `audit`, `schema`) с матрицей до
+  3.14.10; сохранены sha256 checkout, coverage floors, порядок
+  `restore_drill` `restore → release → replay → verify` и digest-ы образов
+  (Python 3.14.10, uv 0.14.0, nginx 1.28, Phoenix v23.2.0 и др.).
+  Добавлены политика размера модулей `scripts/quality/module_size.py`
+  (порог 1000 строк, `MONOLITHS` пуст, паттерны распила), общие примитивы
+  `scripts/quality/_common.py` и `scripts/_bootstrap.py`, `sqlglot`-проверка
+  SQL `scripts/db/sql_syntax.py`, observability lint L1/L2/L3.
+- Агентное ядро: внутренний in-process MCP-шлюз `InternalMCPGateway` со
+  scoped-наборами платформенных `assistant`/`support_assistant`/
+  `research_assistant` и canonical-именами; deferred-раскрытие инструментов
+  через скилл `structured-plan` (`include_tools`) и гибридный
+  `McpToolSearchMiddleware` (bind/native), `DeferredToolGateMiddleware`,
+  защита `native_tool_search` от metadata/config; `required_tools` explicit
+  wins; `LoopGuardMiddleware` — порог 10 накопительных точных вызовов,
+  `tool_call_limit=200`, первая блокировка восстановима, вторая даёт
+  `degraded(stuck_loop)`; канонический ACI-envelope
+  `application/shared/envelope.py`; `binding_generation` в реестре;
+  `prompt_trace_context` на live-пути (`prompt.name`/`prompt.version`).
+- Backend/runtime: типизированный `AppContainer` (application-порты,
+  `SpeechTranscriptionService`/`SpeechTranscriptionPort`) и ленивые
+  `api_app`/`auth_app`; батчевые порты (`get_many`, `expire_pending_many`,
+  `list_run_ids_with_pending`), `heartbeat_status` одним `UPDATE RETURNING`,
+  единый `message_redaction.py`, общий `run_metrics_sql.py`,
+  `resume_payload`-слияние бюджета в `finalize` (без `save_resume_budget`);
+  выделенный browser loop и `RecoveringSelectorEventLoop`/self-pipe на
+  Windows, TTL-кэши каталога MCP (5 с) и discovery; observability:
+  accept-спан и `log_context` на auth-маршрутах, `/readyz` проверяет
+  worker-контур; контракт хранения/ротации логов в `deployment.md`.
+- БД: миграции `271_run_status_indexes`, `272_run_metrics_timing` (claim/
+  finalize/checkpoint-метрики) и `273_redundant_indexes` (безопасный no-op
+  для отсутствующего индекса); `060_retention_lag.sql` с read-only
+  `maintenance.retention_lag()` по 15 возрастным зонам платформы, срез
+  `checkpoints_threads` и `checkpoint_orphan_rows`; repeatable-ledger
+  `app.maintenance_migrations` с checksum, `db-cleanup` печатает
+  `result=<N|lock_busy> duration_ms=<ms>`, `db-verify` проверяет синтаксис
+  SQL через `sqlglot`.
+- UI: `config/ui.toml`/`UiConfig` получил `LetterSpacing`, геометрию
+  `LAYOUT`/`COMPONENTS`/`TYPE`; шкала TYPE только через токены; распилы
+  `chat/components`, `workspace/components/{settings,shell}`, `workspace/state.py`,
+  `projection/chat.py` и `run_repository_postgres.py` сохранены фасадами;
+  `chat/wire.py` + `timeline`/`streaming_text`, `assets/visible-poll.js`,
+  `assets/anchors.{js,css}`, общий `BodyLimitMiddleware`; переключатель
+  агентов скрыт при одном варианте (`show_agent_switcher`), платформенный
+  каталог — `assistant` + `support_assistant` при включённом флаге;
+  нейтральные стартеры `plan`/`memory`/`web` заполняют черновик из i18n;
+  три вкладки инспектора, RU `plan_progress` = «Готово {done} из {total}
+  шагов», локализованные подписи экспорта из `32b27719`.
+- Документация: обновлены `AGENTS.md`, `README.md`, `docs/arch/**`,
+  `docs/plans/plan.md`, реестр `docs/README.md`, `THIRD_PARTY_NOTICES.md`;
+  удалён закрытый план `docs/plans/workspace_state_split.md` и устаревший
+  отчёт о миграции Python 3.14; провенанс источника — только
+  ADR-0001/эта запись.
+
 ## 2026-12-18 — Догон Sisyphus `e8f381b..977243c` (7 коммитов)
 
 - Движок синхронизирован с `sisyphus@977243c9bcfee548619848d312014c7d05eb402a`

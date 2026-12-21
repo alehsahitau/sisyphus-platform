@@ -1,33 +1,38 @@
 # Аудиты и статус исправлений
 
-Индекс срезов. Текущие документы описывают актуальное состояние; закрытые
-циклы удалены, их выводы перенесены в профильные документы и `plan.md`.
+Индекс срезов. Документы описывают состояние на дату снимка и дату последней
+сверки; закрытые циклы удаляются, их выводы переносятся в профильные документы
+и [plan](../plans/plan.md). Сверка индекса и статусов: 2026-12-21.
 
 ## Текущие срезы
 
 - [2026_12_observability_audit](2026_12_observability_audit.md) — сквозной путь
-  run: трейсы, метрики, корреляция логов, silent-ветви, SLO-пробелы.
+  run: трейсы, метрики, корреляция логов, silent-ветви, SLO-пробелы; статусы
+  исправлений и остаток — в [observability_remediation](observability_remediation.md).
 - [2026_12_project_architecture_review](2026_12_project_architecture_review.md) —
-  архитектура, большие файлы, clean-architecture, CI/Docker и оптимизация.
-- [2026_12_python314_migration](2026_12_python314_migration.md) — переход
-  runtime/образов на CPython 3.14.10: изменения, гейты, A/B, границы cutover.
+  архитектура, большие файлы, clean-architecture, CI/Docker и оптимизация;
+  распилы `WorkspaceState`/UI/`run_repository_postgres`, 3.14-only CI и
+  `module_size` (1000 строк) выполнены после снимка.
 
 ## Статусы исправлений
 
 - [observability_remediation](observability_remediation.md) — что закрыто по
-  срезу наблюдаемости 2026-11 и какие L2-пункты остались.
-- [2026_12_quality_remediation](2026_12_quality_remediation.md) — волна 1
-  исправлений аудита качества 2026-12: закрытые пункты с
-  regression-доказательствами и кандидаты волны 2.
+  срезу наблюдаемости и ревизии 2, что осталось открытым.
+- [2026_12_quality_remediation](2026_12_quality_remediation.md) — итоги волн
+  1–3 и документационной сверки по срезу качества 2026-12; открытые
+  owner-решения.
 - [2026_11_global_audit_remediation](2026_11_global_audit_remediation.md) —
-  статус исправлений глобального аудита 2026-11 и отложенные пункты.
+  открытые и отложенные пункты глобального аудита 2026-11; закрытые удалены.
 
 ## История
 
 Архивные срезы 2026-11 (frontend/backend/db_sql, PR #8, clean-arch,
 before-push, external/meta audit, consolidated/global audit, observability)
 удалены как закрытые: их выводы и статусы уже перенесены в профильные
-документы и `plan.md`, полная история — в git.
+документы и `plan.md`, полная история — в git. Закрытый отчёт о миграции
+Python 3.14 (`2026_12_python314_migration`) удалён: Python 3.14.10 —
+единственный поддерживаемый интерпретатор, актуальное состояние —
+[deployment](../arch/deployment.md) и [plan](../plans/plan.md).
 
 ## Правила
 

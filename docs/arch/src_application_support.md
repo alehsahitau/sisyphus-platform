@@ -34,7 +34,7 @@ Read-only контур MLP-1: ответы по пользовательской
 `ui_reflex` — произвольный `infrastructure`; прикладной сервис общий, а
 дисковый адаптер остаётся в infrastructure. Контракт
 `tests/contract/test_application_no_file_io.py` запрещает файловый I/O в
-`src/application` (единственное исключение — `src/application/i18n.py`).
+`src/application` без исключений.
 Логирование — stdlib `logging`, без импорта infrastructure.
 
 ## Диагностика
@@ -63,7 +63,10 @@ Read-only контур MLP-1: ответы по пользовательской
 `RunnableConfig` и не принимает его от модели. Агент
 `SUPPORT_ASSISTANT_SPEC` (`src/agent_core/registry/specs.py`) имеет
 `allow_user_mcp=False`, `filesystem_mode='none'`, `interrupt_on={}` и
-`required_tools=('search_product_docs', 'get_run_diagnostics')`.
+`required_tools=('search_product_docs', 'get_run_diagnostics')`. Инструменты
+поддержки регистрируются в общем внутреннем MCP-шлюзе поздним отдельным scope
+(только `search_product_docs`/`get_run_diagnostics` + `propose_support_issue`
+при настроенном публикаторе), и спека получает его scoped-обёртки.
 
 Регистрация условная: `FeatureConfig.support_assistant is FeatureState.ON` в
 `src/bootstrap/factories/engagement.py` (`build_support`), вызывается из

@@ -127,7 +127,7 @@ in-memory bundle напрямую. Каталог и дубли контроли
 | `LLMConfig` | `default_provider` присутствует среди известных профилей; нет конфликта имён `custom` со встроенными; ключи `[models.*]` и `[capabilities.*]` ссылаются на известный провайдер; аргументы поддержаны его видом; `omit` не выходит за managed-набор; `params` не перекрывает типизированные аргументы и SDK-алиасы; `capabilities.default` входит в `levels`; в `prod` активный внешний `ApiProviderProfile` обязан иметь `api_key` |
 | `MemoryConfig` | `pinned_enabled` требует `read_enabled`; `semantic_candidates_enabled`/`episodic_enabled`/`procedural_enabled`/`llm_extractor_enabled` требуют `write_enabled`; все флаги по умолчанию `false` |
 | `StorageConfig` | в `prod` обязательны `backend='s3'` и `allow_db_fallback=False`; `backend='s3'` требует endpoint, access key и secret key |
-| `UiConfig` | Нативные props темы — только допустимые значения Radix; геометрия/радиусы/размеры шрифта — `CssLength` (число с единицей); тени — `CssShadow` (слои фиксированной формы, без произвольного CSS); `typography.line_height` в `0.8..3`; токены — `"<палитра>.<оттенок 1..12>"`, неизвестное имя токена отклоняется, частичный набор дополняется умолчаниями |
+| `UiConfig` | Нативные props темы — только допустимые значения Radix; геометрия/радиусы/размеры шрифта — `CssLength` (число с единицей); трекинг — `LetterSpacing` (`em`-число); тени — `CssShadow` (слои фиксированной формы, без произвольного CSS); `typography.line_height` в `0.8..3`; токены — `"<палитра>.<оттенок 1..12>"`, неизвестное имя токена отклоняется, частичный набор дополняется умолчаниями |
 | `I18nConfig` | Ровно локали `SUPPORTED_LOCALES`; ключи и `{placeholders}` совпадают между RU/EN; `errors.*` покрывает все коды `ApplicationError`; пустые и необрезанные значения запрещены; оба TOML-файла обязательны, env и профильные оверлеи отключены |
 | `ReflexSettings` | `follow_timeout_seconds > stall_seconds`; `0.05 <= poll_interval_active_seconds <= poll_interval_seconds` (проверяются оба конца: слишком частый опрос и «ускоряющий» интервал, который на деле медленнее базового); `history.page_size` в `1..500` |
 | `MCPConfig` | имена серверов уникальны; `default_deny=false` запрещён; `user_connectors_enabled` не зависит от админского `enabled` |
@@ -316,16 +316,27 @@ statements для PgBouncer без их поддержки. `PHOENIX_CA_CERTIFIC
   плотной строки), `[icons]` (глифы `rx.icon(size=...)`), `[borders]`,
   `[layers]` (порядок наложения, проверяется `check_invariants`),
   `[motion]`. Секции с длиной принимают только px: `em` зависел бы от кегля
-  наследника. Цветовой словарь `TokenName`/`TokenVars` остаётся закрытым —
-  размер туда не входит.
+  наследника; трекинг букв (`[typography].eyebrow_tracking`/`title_tracking`)
+  проверяется отдельным `em`-типом. Цветовой словарь `TokenName`/`TokenVars`
+  остаётся закрытым — размер туда не входит.
+- Геометрия общих блоков — в `[layout].drawer_padding` (шторки истории,
+  инспектора и мобильного меню), `[typography]` (`title_line_height`,
+  `heading_line_height` вместе с трекингом) и `[components]` (`popover_width`,
+  `inline_field_width`, `template_field_width`, `support_widget_width`,
+  `support_widget_height`). Эти поля не переопределяют вёрстку конкретного
+  экрана: их читают `LAYOUT`, `TYPE` и `COMPONENTS` из
+  `src/ui_reflex/design/layout.py`.
 - `config/reflex.toml` не нужен: `ReflexSettings` держит те же значения в
   дефолтах (`follower`, `history`, `activity`, `sharing`). Файл создаётся, только
   если политику нужно зафиксировать в поставке или оверлее. Поля `rx.Config`
   (порты, CORS, state manager, plugins) сюда не переезжают: у них другая граница
   применения и отдельная effective-валидация.
-- `src/infrastructure/config/retention.py` — пользовательские подписи сроков
-  хранения и список таблиц, которые показывает «Настройки». Значения — метки
-  `db/catalog.toml`; contract-тест не даёт тексту UI разойтись с каталогом.
+- `src/infrastructure/config/retention.py` — метаданные сроков хранения для
+  раздела «Настройки»: ключи подписей i18n и метки `db/catalog.toml`; русские и
+  английские тексты — в `config/i18n/*.toml` (`settings.retention_*`),
+  форматирование — в `src/ui_reflex/workspace/components/settings.py`.
+  Contract-тест не даёт срокам разойтись с каталогом, i18n-тест — потерять
+  подписи.
 - Значения по умолчанию в моделях воспроизводят вид приложения до выноса в
   конфиг; тест `tests/unit/infrastructure/test_ui_config.py` сверяет TOML с
   умолчаниями, чтобы источники не расходились.

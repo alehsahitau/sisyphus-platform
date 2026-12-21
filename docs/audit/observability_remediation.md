@@ -57,7 +57,7 @@ fail-closed маскирование, падение задачи worker-а. Т�
 - `make check` — **1160 passed, 76 skipped**, coverage **75.87%**.
 - `make test-ui` — **4 passed** (Playwright + prod-сборка Reflex + worker).
 - `make check-db` с `SISYPHUS_TEST_DATABASE_URL` — **76 passed**.
-- `ruff check .`, `ruff format --check .`, `mypy --explicit-package-bases src tests` —
+- `ruff check .`, `ruff format --check .`, `ty check src tests scripts devtools/audit` —
   зелёные на снимке после завершения параллельных работ.
 - `devtools/agent`: `pytest` — 61 passed.
 - `scripts/quality/semantic_noise.py` — 0 ошибок N1/N2/N9 после устранения
@@ -112,8 +112,10 @@ fail-closed маскирование, падение задачи worker-а. Т�
 - `scripts/quality/observability_lint.py`: L1 — `FATAL` вне разрешённых файлов (error),
   L2 — любой `except` без лога, `raise` и `noqa` (warning; `SILENT_CALLS`
   удалён, поэтому `cleanup()` или уведомление пользователя не скрывают
-  находку). Текущий прогон 2026-12-15: 0 ошибок L1, 102 предупреждения L2
-  (исторические best-effort обработчики, включая ветки уведомления и очистки).
+  находку; импортированные логирующие helper'ы учитываются); L3 (warning) —
+  обработчик только контрольного потока (`CancelledError`/`TimeoutError`/
+  `StopAsyncIteration`) без лога и `contextlib.suppress(...)` без `noqa`.
+  Гейт валит только L1.
 - Devtools: `check` сохраняет хвост лога и помечает `pytest_counts_unavailable`,
   `phoenix trace` отдаёт `truncated`, `load_stand` ловит `psycopg.Error` и
   печатает старт/итог.
@@ -171,13 +173,13 @@ fail-closed маскирование, падение задачи worker-а. Т�
 
 | Пункт | Статус | Причина |
 |---|---|---|
-| Линтер L2: `SILENT_CALLS` удалён — любой `except` без лога/`raise`/`noqa` теперь warning, включая `cleanup()` после `notice`/`_fail`; alias `_fail`, контрольный поток и `contextlib.suppress` не различаются | частично (сверка 2026-12-15) | `scripts/quality/observability_lint.py::_silent_handler` больше не скрывает вызовы из allowlist; `tests/unit/test_observability_lint.py::test_l2_except_with_user_notice_and_cleanup_is_warning`; прогон 2026-12-15 — 0 ошибок L1, 102 предупреждения L2. Открыто: `ImportFrom`-алиасы функций, которые сами логируют, контрольный поток (`CancelledError`/`TimeoutError`/`StopAsyncIteration`) и `suppress` — отдельным правилом L3 |
-| `_interrupt_events`/`_batch_failure_events`: `run_id`/`user_id` в логе паузы HITL | не закрыт | тот же срез, что и линтер (зона HITL-логов), в текущий объём не входил |
+| Линтер L1/L2/L3: `SILENT_CALLS` удалён — любой `except` без лога/`raise`/`noqa` теперь warning, включая `cleanup()` после `notice`/`_fail`; `ImportFrom`-алиасы логирующих helper'ов учитываются, контрольный поток и `contextlib.suppress` — L3 (warning) | закрыт (сверка 2026-12-21) | `scripts/quality/observability_lint.py` (L1 error, L2/L3 warning; импортированный helper считается только если пишет лог вне вложенного `except`); `tests/unit/test_observability_lint.py` покрывает L2/L3/алиасы; счётчик L2/L3 зависит от снимка дерева и гейт не валит |
+| `_interrupt_events`/`_batch_failure_events`: `run_id`/`user_id` в логе паузы HITL | закрыт (сверка 2026-12-21) | логи паузы HITL и отказа batch несут `run_id`/`user_id`/`conversation_id`; `tests/unit/infrastructure/test_observability_trace_attributes.py` |
 | `tool_envelope.fail_envelope`: имя инструмента и `run_id` | закрыт (волна 2, `ceac386`) | `bootstrap/tools/tool_envelope.py::fail_envelope` пишет `tool_name`/`run_id`; `tests/unit/test_observability_regressions.py::test_tool_envelope_log_carries_tool_name_and_run_id` |
 | `memory/jobs`: результат `mark_completed`/`mark_failed` игнорируется (CAS-отказ) | частично | `mark_failed` → WARNING с `job_id`/`user_id` (`ceac386`, `test_cas_conflict_on_mark_failed_is_logged`); `mark_completed` false в `_process` пока не логируется — требует решения по семантике повтора job |
 | workspace-разделы (`history`/`mcp`/`memory`): `user_id`/`action` в логах | частично (сверка 2026-12-15) | `history` и часть `memory` несут `user_id`; `mcp._apply`/`add_server`, `memory._apply` без `user_id`, отдельного `action` нет |
 | вход/выход пользователя на `INFO` с `user_id` | закрыт (волна 2, `ceac386`) | `ui_reflex/auth/routes.py` → INFO с `user_id`; `test_login_info_carries_user_id_without_pii`, `test_logout_info_carries_user_id` |
-| `_closing`/`_consume` (`contextlib.suppress`) и дубль WARNING reconcile | не закрыт | решение по правилу L3 линтера, см. выше |
+| `_closing`/`_consume` (`contextlib.suppress`) и дубль WARNING reconcile | закрыт (сверка 2026-12-21) | `contextlib.suppress` выделен в L3-предупреждение; дубль reconcile на `DEBUG`; см. `scripts/quality/observability_lint.py` |
 
 ### 8.5 Проверки среза
 
@@ -195,8 +197,7 @@ fail-closed маскирование, падение задачи worker-а. Т�
   `clear_run_id`) — зелёные на момент добавления; финальный повторный прогон
   заблокирован рефакторингом `workspace/components` того же параллельного
   среза, файл общий с ним.
-- `ruff check`, `ruff format --check`, `mypy --explicit-package-bases` по
-  затронутым путям — чисто; `scripts/quality/semantic_noise.py` — 0 ошибок;
+- `ruff check`, `ruff format --check`, `ty check` по затронутым путям — чисто; `scripts/quality/semantic_noise.py` — 0 ошибок;
   `scripts/quality/observability_lint.py src/application src/ui_reflex
   src/infrastructure/agent_runtime` — 0 ошибок L1, 6 реальных предупреждений
   снято, остались исторические ложные (контрольный поток, защитный парсинг,
@@ -211,14 +212,14 @@ fail-closed маскирование, падение задачи worker-а. Т�
 
 | Пункт | Статус | Доказательство |
 |---|---|---|
-| O-02 метрики латентности | частично | миграция `241_run_metrics_latency`, `RunMetrics.queue_wait_ms/first_token_ms/tool_calls/tool_failures`; `checkpoint_*` и `finalize_ms` не добавлены |
-| O-03 корреляция логов worker | частично | `RunWorker._trace_scope` вокруг claim/execute; UI/HTTP границы не привязаны |
-| O-05 атрибуты спана | частично | `run.error_code`, `run.first_token_ms`, `run.tool_calls`, `run.tool_failures`; queue/checkpoint/status в спан не добавлены |
-| O-01 сквозной трейс | частично | есть спан claim/execute/finalize worker'а; accept и UI-маршруты без спанов |
+| O-02 метрики латентности | частично/остаток | миграции `241_run_metrics_latency`, `272_run_metrics_timing`; `RunMetrics` получил `claim_latency_ms`, `finalize_ms`, `checkpoint_bytes`; `checkpoint_ms` пока `NULL`; общий SQL — `run_metrics_sql.py` |
+| O-03 корреляция логов worker | частично | `RunWorker._trace_scope` вокруг claim/execute; accept-логи в `trace_context`/`log_context`, auth-маршруты привязывают `log_context`; UI decide/cancel без спанов |
+| O-05 атрибуты спана | частично | `run.error_code`, `run.first_token_ms`, `run.tool_calls`, `run.tool_failures`, `run.status`; `run.queue_wait_ms`/`run.checkpoint_ms` принимаются из metadata, worker их пока не передаёт |
+| O-01 сквозной трейс | частично | есть спаны claim/execute/finalize worker'а и accept-спан (`phase='accept'`); UI decide/cancel и отдельный `run.finalize` без спанов |
 
 Проверки: `tests/unit/test_run_metrics.py`,
 `tests/unit/infrastructure/test_projection_metrics.py`,
 `tests/unit/application/test_worker_trace.py` — 8 passed; migration применена
-к `sisyphus_dev`, `make db-verify` — 68 SQL OK; `ruff`/`mypy` по изменённым
+к `sisyphus_dev`, `make db-verify` — 68 SQL OK; `ruff`/`ty` по изменённым
 файлам чисто. Integration с `--require-db` не запускался: тестовый DSN не
 задан, dev-DSN запрещён контрактом.

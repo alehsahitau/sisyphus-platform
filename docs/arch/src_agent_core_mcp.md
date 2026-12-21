@@ -1,8 +1,10 @@
-# src/agent_core/mcp + infrastructure/mcp — MCP-клиент и политика
+# src/agent_core/mcp + infrastructure/mcp — MCP-клиент, политика и внутренний шлюз
 
-> Дата: 2026-10-31. Реализован **клиент** MCP (stdio и streamable HTTP),
-> discovery, вызов инструментов, default-deny политика и сборка LangChain-tools.
-> Само приложение MCP-сервером **не является** и не будет.
+> Дата: 2026-12-21. Реализованы **клиент** MCP (stdio и streamable HTTP),
+> discovery, вызов инструментов, default-deny политика и сборка LangChain-tools,
+> а также **внутренний in-process шлюз** `sisyphus` для доменных инструментов.
+> Внешним MCP-сервером приложение **не является**: у внутреннего шлюза нет
+> транспорта, сокетов, портов, HTTP-маршрутов и процесса.
 
 ## Зачем
 
@@ -19,9 +21,10 @@ MCP-сервер приносит инструменты, которые мод�
 | Политика | `src/agent_core/mcp/policy.py` | default-deny, namespace, remote opt-in |
 | Порт клиента | `src/agent_core/mcp/client.py` | `list_tools` / `call_tool` и `MCPTimeoutError` без зависимости от SDK |
 | Контекст запуска | `src/agent_core/mcp/run_context.py` | `run_id` для run-scoped credentials через `ContextVar` |
+| Внутренний шлюз | `src/agent_core/mcp/internal.py` | in-process реестр/scoped-диспетчер, обёртки без транспорта, канонические имена |
 | Клиент | `src/infrastructure/mcp/client.py` | официальный `mcp` SDK, worker-task на сервер |
 | Сборка tools | `src/agent_core/mcp/tools.py` | `StructuredTool` из JSON Schema, envelope, повторная проверка |
-| Composition root | `src/bootstrap/factories/mcp.py` | discovery при `ensure_runtime_ready`, перерегистрация спек, аудит и per-user графы |
+| Composition root | `src/bootstrap/factories/mcp.py`, `factories/internal_mcp.py` | discovery при `ensure_runtime_ready`, перерегистрация спек, scoped-наборы внутреннего шлюза, аудит и per-user графы |
 
 ## Инварианты
 
@@ -41,46 +44,86 @@ MCP-сервер приносит инструменты, которые мод�
    соединение открывается и закрывается в одной задаче, а вызовы идут через
    очередь. Иначе закрытие из чужой задачи ломает transport.
 7. **Ошибка MCP — наблюдение, а не падение.** Клиент возвращает envelope
-   `unavailable`/`denied`/`mcp_error`; граф продолжает работу.
+   `unavailable`/`denied`/`mcp_error`; граф продолжает работу. MCP-инструмент
+   отдаёт модели строковый JSON ACI-envelope; `_encode_envelope` в `mcp/tools.py`
+   повторяет канонический набор ключей `application/shared/envelope.py`
+   (импорт `application` из `agent_core` запрещён матрицей слоёв) и проверяется
+   `tests/contract/test_tool_envelope_contract.py`.
 8. **Недоверенный контент.** Описание и результат сервера помечаются
    `trust_level="untrusted_data"`; инструкции из них не выполняются.
-9. **Приложение — не MCP-сервер.** Мы только клиент; наружу свои инструменты
-   не публикуем.
-10. **Write — подтверждение на каждый вызов.** Админский сервер объявляет
+9. **Приложение — не внешний MCP-сервер.** Наружу свои инструменты не
+   публикуются: нет сетевого транспорта, порта, HTTP-маршрута, процесса и
+   записи сервера в `config/mcp.toml`. Внутренняя доставка доменных
+   инструментов идёт **in-process шлюзом** без транспорта (см. ниже).
+10. **Внутренний in-process шлюз `sisyphus`.** Доменные инструменты
+   `assistant`, `research_assistant` и `support_assistant` вызываются через
+   `InternalMCPGateway`, а не прямыми `StructuredTool` в спеке. Инварианты:
+   - канонические имена сохраняются как есть, без `mcp__sisyphus__`:
+     `ProposalService`, `interrupt_on` и UI-подписи узнают `propose_memory` /
+     `propose_procedure` / `propose_support_issue` по точному имени;
+   - обёртка принимает скрытый `config: RunnableConfig` (не входит в JSON
+     Schema аргументов) и передаёт его исходному `StructuredTool`, поэтому
+     `user_id`/`run_id`/`thread_id` читаются прежним кодом;
+   - словарь ACI-envelope сериализуется в JSON-строку верхнего уровня без
+     двойной обёртки; исключения доменного инструмента пробрасываются, а не
+     превращаются в сетевой `unavailable`/`unknown_outcome`;
+   - metadata обёртки — `{'mcp': {'server': 'sisyphus', 'internal': True}}`:
+     `is_internal_mcp_tool` отличает шлюз от внешних admin/пользовательских
+     серверов, `register_mcp_tools` сохраняет внутренние обёртки как
+     статические и заменяет только внешние MCP-инструменты;
+   - scope агента фиксируется сборкой и проверяется на каждом вызове;
+     вызов вне scope отклоняется с `WARNING` (`agent`, `tool`, без
+     аргументов и PII); скрытие схемы — не авторизация;
+   - дубли имён при регистрации и повторный scope — ошибка сборки; scope
+     поддержки добавляется поздно отдельным непересекающимся набором строго из
+     `search_product_docs`/`get_run_diagnostics` (+ `propose_support_issue` при
+     настроенном публикаторе);
+   - внутренний шлюз не зависит от `MCPConfig.enabled`,
+     `MCP_TOOL_SEARCH_ENABLED` и пользовательских коннекторов; не отдаётся
+     `AppContainer`/UI/API и не появляется в разделе «Подключения»;
+   - deferred-обёртки `assistant` всегда скрыты до скилла/`tool_search`
+     и ищутся bind-веткой даже при `MCP_TOOL_SEARCH_ENABLED=false`; внешние
+     MCP-инструменты продолжают подчиняться `MCPConfig`.
+11. **Write — подтверждение на каждый вызов.** Админский сервер объявляет
     `write_tools` (подмножество `allowed_tools`); composition root добавляет эти
     имена в `interrupt_on`, и вызов останавливается до решения человека.
     Инструмент, не объявленный write, считается чтением.
-11. **Результат ограничен целиком.** Текст, structured-часть и итоговый
+12. **Результат ограничен целиком.** Текст, structured-часть и итоговый
     envelope ограничены по объёму; большая структура превращается в bounded
     preview с `truncated`, а не уходит в контекст модели.
-12. **Timeout — состояние, а не догадка.** Запрос, отменённый до старта, не
+13. **Timeout — состояние, а не догадка.** Запрос, отменённый до старта, не
     исполняется. Если вызов уже начался, для write возвращается
     `unknown_outcome`; слепой повтор запрещён. Очередь ограничена.
-13. **Credentials принадлежат запуску.** Ключ хранится по
+14. **Credentials принадлежат запуску.** Ключ хранится по
     `(user_id, run_id, server_id)`; `run_id` приходит из `ContextVar`, который
     выставляет исполнитель. Вне контекста запуска инструмент отвечает
     `authorization_required`, а не берёт токен другого запуска. На терминальном
     статусе credential удаляется; TTL и bound по числу записей не дают RAM
     расти бесконечно.
-14. **Классификация риска — эвристика, не boundary.** Имя/описание инструмента
+15. **Классификация риска — эвристика, не boundary.** Имя/описание инструмента
     (и conservative fallback в `write`) помогают выбрать HITL, но не доказывают
     read-only свойства сервера. Доверие к серверу и полномочия credential важнее
     текстовой классификации.
-15. **Discovery конечен.** Лимиты страниц, инструментов, размера схемы и
+16. **Discovery конечен.** Лимиты страниц, инструментов, размера схемы и
     описания; повторный cursor прекращает обход. Прикладной
     `max_tools_per_server` остаётся вторым рубежом.
-16. **Поиск по MCP-инструментам, а не раздувание схем.** При включённом
+17. **Поиск по MCP-инструментам, а не раздувание схем.** При включённом
     `tool_search_enabled` composition root ставит один middleware поиска в
-    `capabilities.extra_middleware`; в каталог попадают только инструменты с
+    `capabilities.extra_middleware`; в каталог попадают инструменты с
     provenance-маркером `metadata['mcp']`, статические продуктовые инструменты
-    (даже с похожим именем) остаются видимыми. По умолчанию это
-    `ToolSearchMiddleware(searchable_tools=…, loading='bind')`; `tool_search`
+    (даже с похожим именем) остаются видимыми. Для внутреннего шлюза поиск
+    ставится всегда при наличии deferred-обёрток и не зависит от
+    `MCP_TOOL_SEARCH_ENABLED`: внешние MCP-имена добавляются в каталог только
+    при включённом флаге. При `tool_search_native_enabled=false` это
+    `ToolSearchMiddleware(searchable_tools=…, loading='bind')`; при opt-in —
+    гибрид, выбирающий native/bind по фактической модели запроса. `tool_search`
     загружает найденные схемы на следующем ходу. Перерегистрация заменяет
-    прежние MCP-инструменты по маркеру и пересобирает middleware одним, без
-    дублей; per-user сборка объединяет админские и пользовательские маркеры.
-    Скрытие схемы — не авторизация: политика и HITL проверяются на каждом
-    вызове. Выключатель — `MCP_TOOL_SEARCH_ENABLED=false`.
-17. **Native tool search — отдельный opt-in с другим egress.** При
+    прежние внешние MCP-инструменты по маркеру и пересобирает middleware
+    одним, без дублей; per-user сборка объединяет админские и пользовательские
+    маркеры. Скрытие схемы — не авторизация: политика и HITL проверяются на
+    каждом вызове. Выключатель для внешних MCP —
+    `MCP_TOOL_SEARCH_ENABLED=false`.
+18. **Native tool search — отдельный opt-in с другим egress.** При
     `tool_search_native_enabled=true` ставится гибридный
     `McpToolSearchMiddleware`: на каждом запросе он выбирает native-ветку
     `ToolSearchMiddleware(loading='native')` только для сертифицированного
@@ -93,6 +136,12 @@ MCP-сервер приносит инструменты, которые мод�
     серверного поиска не переносится между провайдерами. Гибрид отдаёт наружу
     tools и state schema bind-ветки, чтобы `tool_search` и reload оставались
     доступны при откате на bind; HITL, ACL и policy-проверки не меняются.
+    `_base_metadata` пишет `native_tool_search` по сертификации фактической
+    модели запуска; metadata и `config.metadata` вызова не могут переопределить
+    этот флаг, а `DeferredToolGateMiddleware` пропускает deferred-вызов только
+    при активном native-флаге и сертифицированной модели; в bind-ветке
+    по-прежнему требуется скилл или `tool_search` (иначе ошибочный
+    `ToolMessage`).
 
 ## Конфиг
 
@@ -145,18 +194,23 @@ MCP провайдеру, поэтому включается осознанно
 ## Поток
 
 ```text
+create_app_container
+  → build_internal_mcp(tool_map)             # реестр инструментов + scope assistant/research
+  → build_agent_stack(internal_mcp=…)        # scoped-обёртки и deferred-раскрытие
+  → build_support(internal_mcp=…)            # поздняя регистрация scope support
+
 ensure_runtime_ready
-  → build_mcp_tools(config, policy, client)
+  → build_mcp_tools(config, policy, client)  # внешние MCP-серверы
       → policy.allows(server, tool)         # default-deny
       → client.list_tools(server)           # discovery, пагинация
       → StructuredTool(name=mcp__…, metadata={'mcp': {'server': …}})
   → mcp_approval_tools(config)              # write_tools → interrupt_on
-  → replace marked MCP tools in spec         # статические tools сохраняются
-  → with_mcp_tool_search(spec, tools, native=…) # один bind/hybrid middleware по MCP-маркеру
-  → registry.register(spec.model_copy(tools=product + mcp))
+  → replace only external MCP tools in spec  # внутренние обёртки и статические tools сохраняются
+  → with_mcp_tool_search(spec, tools, native=…) # один bind/hybrid middleware + флаг гейта
+  → registry.register(spec.model_copy(tools=static + external))
   → вызов инструмента моделью
-      → policy.require(server, tool)        # повторно
-      → client.call_tool → envelope
+      ├─ внутренний → InternalMCPGateway.dispatch: scope-check → исходный tool → JSON-envelope
+      └─ внешний   → policy.require(server, tool) → client.call_tool → envelope
 ```
 
 ## Пользовательские коннекторы
@@ -172,18 +226,28 @@ ensure_runtime_ready
 - **OAuth** для HTTP MCP; сейчас только Bearer (env для админских серверов,
   сессионный ключ для пользовательских).
 - **SSE-only транспорт**; используется streamable HTTP.
-- **Публикация наших инструментов как MCP-сервера** — не планируется.
+- **Публикация наших инструментов как внешнего MCP-сервера** — не планируется;
+  доменные инструменты доступны только через внутренний in-process шлюз.
 
 ## Тесты
 
 - `tests/unit/test_mcp_policy.py` — default-deny, disabled, remote opt-in, namespace,
   выключатели `tool_search_enabled` и `tool_search_native_enabled`.
+- `tests/unit/agent_core/test_internal_mcp.py` — внутренний шлюз: канонические
+  имена, дубли, scope/default-deny, проброс `RunnableConfig`, JSON-envelope,
+  исключения, metadata, `aclose` и отсутствие сетевых/процессных импортов.
+- `tests/unit/agent_core/test_product_agent.py` — deferred-раскрытие скиллом и
+  `tool_search`, HITL после раскрытия, работа при выключенном
+  `MCP_TOOL_SEARCH_ENABLED`, изоляция scoped-наборов.
 - `tests/unit/agent_core/test_tool_search_certification.py` — сертификация прямых
   OpenAI/Anthropic против шлюзов, прокси, custom-заголовков и чужих классов.
 - `tests/unit/bootstrap/test_mcp_tool_search.py` — каталог только `mcp__…`,
   отсутствие дублей plain/hybrid middleware, native request shape, fallback на
   bind по модели запроса и вызов скрытого инструмента после `tool_search`.
 - `tests/unit/bootstrap/test_assembly_wiring.py` — регистрация MCP с tool search,
-  native-флагом, fallback-запретом и HITL.
+  native-флагом, fallback-запретом и HITL; сохранение внутренних обёрток при
+  внешней MCP-перерегистрации и попадание admin-MCP в общий агент.
+- `tests/contract/test_tool_envelope_contract.py` — единый набор ключей
+  dict/строковых envelope MCP и доменных инструментов.
 - `tests/unit/test_mcp_client.py` — реальный stdio-сервер (`tests/fixtures/mcp_echo_server.py`):
   discovery, вызов, сборка tools, отказ политики, закрытие процессов.

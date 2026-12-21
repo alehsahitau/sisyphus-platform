@@ -126,6 +126,26 @@ src/agent_core/agents/
   (`step_budget(..., critical_rubric_turns=...)`), чтобы цикл ревизии не упирался
   в `GraphRecursionError`; `model_call_limit` при этом не повышается.
 
+### Раскрытие инструментов общего агента
+
+- `assistant` получает доменные инструменты через внутренний in-process
+  MCP-шлюз (см. [src_agent_core_mcp](./src_agent_core_mcp.md)); композиция
+  помечает их `defer_loading`. `with_deferred_skill_tools` ставит кастомный
+  `SkillsMiddleware` с полным bundle как resolver и
+  `DeferredToolGateMiddleware`, а `with_mcp_tool_search` — один bind/hybrid
+  `ToolSearchMiddleware` (даже при `MCP_TOOL_SEARCH_ENABLED=false` для
+  внутренних имён).
+- `SkillsMiddleware` раскрывает инструменты по `metadata.include_tools` после
+  чтения `SKILL.md` (у `structured-plan` это рабочий набор процедуры); гейт
+  отклоняет вызов скрытого инструмента до скилла или `tool_search` и не
+  ослабляет HITL: подтверждение остаётся за `HumanInTheLoopMiddleware`.
+- При `MCP_TOOL_SEARCH_NATIVE_ENABLED=true` и без fallback-провайдеров общий
+  агент получает гибрид `McpToolSearchMiddleware`; для сертифицированной
+  прямой OpenAI/Anthropic модели работает provider-native поиск, а
+  `native_tool_search` в метаданных запуска разрешает deferred-вызов через
+  гейт. Для остальных моделей/провайдеров выбирается bind-ветка с прежним
+  гейтом до скилла/поиска.
+
 ### Бюджет контекста
 
 - Backend агента выбирается один раз в `build_agent_at_depth`:
@@ -198,21 +218,30 @@ metadata не читает — он приходит только через `tr
   `subagent_recursion_limit`), а не магическую константу; env-дубля в
   `environment/.env.local.sample` нет.
 - Жёсткие предохранители: `recursion_limit`, `model_call_limit`,
-  `tool_call_limit` (`limit_exit_behavior`).
+  `tool_call_limit` (`limit_exit_behavior`). Дефолты бюджетов: у основного
+  агента `model_call_limit=100`, `tool_call_limit=200`,
+  `loop_guard_threshold=10`; у субагента `[subagent_capabilities]` —
+  `model_call_limit=15`, `tool_call_limit=10`.
 - Мягкий выход из цикла: `BudgetFinalizeMiddleware` ставится сразу после
   `ModelCallLimitMiddleware`, читает `run_model_call_count` из state и на
   `budget_warn_fraction` (по умолчанию 0.75) подмешивает эфемерное
   предупреждение, а на предпоследнем вызове снимает `tools`/`tool_choice` и
   просит synthesis-итог. Лимитер остаётся жёстким backstop'ом; такой run
   завершается `degraded(budget_finalize)`.
-- `LoopGuardMiddleware` считает `(agent_scope, thread_id, run_id, tool,
-  sha256(args))` и на пятом одинаковом вызове возвращает модели envelope
-  `loop_detected` вместо исполнения; `agent_scope` не даёт повторам саб-агента
-  расходовать счётчик родителя; run получает `degraded(stuck_loop)`, а `BudgetFinalizeMiddleware`
-  на следующем вызове модели снимает инструменты. Второй счётчик — тот же
-  ключ без аргументов с порогом `loop_guard_threshold * 3` — ловит вариативные
-  циклы («тот же инструмент, другие args»). Side-effect инструменты
-  (`propose_*`, `execute`) guard не блокирует.
+- `LoopGuardMiddleware` накопительно за запуск считает точные вызовы
+  `(agent_scope, thread_id, run_id, tool, sha256(args))` и на десятом одинаковом
+  вызове возвращает модели envelope `loop_detected` вместо исполнения;
+  `agent_scope` не даёт повторам саб-агента расходовать счётчик родителя.
+  Разные аргументы — новая работа: вариативный счётчик по имени инструмента не
+  ведётся. Первая блокировка восстанавливаема: запуск не деградирует, а
+  следующий вызов модели сохраняет инструменты. Второй заблокированный вызов в
+  том же `(agent_scope, thread_id, run_id)` (тот же ключ или другой) помечает
+  run `degraded(stuck_loop)`, и `BudgetFinalizeMiddleware` на следующем вызове
+  модели снимает инструменты. Side-effect инструменты (`propose_*`, `execute`)
+  guard не блокирует. Envelope отказа несёт полный ACI-набор
+  (`status=error`, `error_code=loop_detected`, `retryable=false`, `impact=high`,
+  `hint`, `message`, `warnings=[]`, `truncated=false`,
+  `next_cursor=provenance=artifact_ref=null`), а не усечённый словарь.
 - Бюджеты `max_total_tokens`/`max_wall_clock_sec`/`max_cost_usd` живут в `AgentCapabilities` и
   `[capabilities]`; executor проверяет их по ходу стрима, останавливает его при
   превышении, сохраняет частичный текст и отдаёт `degraded`
@@ -224,6 +253,12 @@ metadata не читает — он приходит только через `tr
   **первая причина побеждает** — `stuck_loop` не перетирается `budget_finalize`.
 - `required_tools` в `AgentCapabilities` включает для этих инструментов
   error-handler, который помечает run `degraded(required_tool_unavailable)`.
+  Явно заданный набор (`required_tools` присутствует в
+  `capabilities.model_fields_set`, включая пустой кортеж общего агента и
+  support/research) не перезаписывается: глобальный каталог
+  `TOOL_CRITICALITY` из composition root дополняет только спеки без явного
+  поля и только инструментами их bundle. Поэтому общий агент не деградирует
+  из-за глобального required-каталога.
   Оценивается и envelope-ошибка инструмента (`status=error/unavailable/denied`),
   а не только исключение; берётся последний результат по имени инструмента, так
   что успешный повтор после сбоя закрывает проблему.
@@ -264,6 +299,12 @@ metadata не читает — он приходит только через `tr
   а не на каждый вызов делегирования.
 - Guard по глубине строгий (`depth >= max_subagent_depth`); при `0`
   делегирование отключено. Дубли `delegation_tool_name` отвергаются.
+- Declarative `build_declarative_subagents`: если у `SubAgentSpec` задан
+  `provider` или непустые `model_params`, модель строится
+  `get_chat_model(provider or config.default_provider, **model_params)` и важнее
+  `default_model` родителя; при `provider is None` и пустых `model_params`
+  наследуется `default_model`. Harness-секция `think` для субагента также
+  учитывает `model_params['model']`.
 - `recursion_limit` саб-агента: явный `SubAgentSpec.recursion_limit`, иначе
   бюджет его собранного графа (`build_agent_at_depth`), иначе
   `AgentRuntimeConfig.subagent_recursion_limit` как пол. Граф субагента
@@ -277,7 +318,9 @@ metadata не читает — он приходит только через `tr
 - `SubAgentSpec.inherit_tool_names` — allow-list инструментов родителя при
   `inherit_tools=True`. Пустой кортеж означает «не наследовать ничего»;
   `reviewer` не может наследовать side-effect/`execute` (валидатор):
-  наследование — только allow-list ∩ read-only.
+  наследование — только allow-list ∩ read-only. Наследование снимает
+  `extras['defer_loading']` с копии инструмента: deferred-флаг — представление
+  родителя, а субагент не получает родительский `ToolSearchMiddleware`/скилл.
 - `AgentCapabilities.allow_shell_execute` субагента передаётся в его
   `AgentToolPolicyMiddleware`: `False` скрывает `execute` даже при shell-бэкенде,
   `True` оставляет инструмент; `filesystem_mode` фильтрует ФС-инструменты
@@ -335,8 +378,16 @@ root'ом из `src/bootstrap/tools/{memory,search,support,user_mcp}_tools.py`.
 Envelope у всех общий; критичность инструментов чтения — `optional`/`required`,
 side-effect — `side-effect`. Наборы задаются `tool_bundles.py` по именам.
 
-Контракт ответа —
-`{status, data, error_code, retryable, impact, alternatives, hint, provenance, artifact_ref}`.
+Контракт ответа — канонический `build_envelope` в
+`src/application/shared/envelope.py`: `ENVELOPE_KEYS` = `status`, `data`,
+`error_code`, `retryable`, `impact`, `alternatives`, `hint`, `warnings`,
+`truncated`, `next_cursor`, `provenance`, `artifact_ref`; `message` добавляется
+только у отказа (`ERROR_ENVELOPE_KEYS`). Dict-инструменты
+(`bootstrap/tools/tool_envelope.py`, `shared/operations.py::operation_error`)
+собирают ответ через этот builder; строковый JSON-протокол MCP в
+`agent_core/mcp/tools.py::_encode_envelope` повторяет ту же форму, потому что
+матрица слоёв запрещает импорт `application` из `agent_core`, и сверяется
+`tests/contract/test_tool_envelope_contract.py`.
 `impact`/`alternatives`/`hint` опциональны: `None` — малозначимый инструмент или
 отсутствие подсказки, а не ошибка. `status` — `ok | error | unavailable | denied`;
 `not_found` даёт `unavailable`, `unauthenticated`/`forbidden` — `denied`.
@@ -354,7 +405,9 @@ LangGraph прерывается до записи, executor создаёт dura
 ## Тесты
 
 - `tests/unit/agent_core/` — сборка, порядок middleware,
-  fallback, наследование deps/инструментов, бюджеты;
+  fallback, наследование deps/инструментов (без `defer_loading`), бюджеты;
+- `tests/unit/agent_core/test_product_agent.py` — общий агент, HITL после
+  раскрытия скиллом, `tool_search` при MCP-выключателе;
 - `tests/unit/agent_core/test_context_budget.py` — общий backend графа и
   суммаризатора, token-aware суммаризация, context editing и сохранение
   HITL-результатов;
@@ -362,7 +415,13 @@ LangGraph прерывается до записи, executor создаёт dura
   фиксированная рубрика, ревизия при `max_iterations=2`, деградация грейдера,
   HITL/resume, флаг, шаг бюджета и отсутствие PII в логах;
 - `tests/unit/agent_core/` — retry-классы, capabilities, декларативные
-  саб-агенты;
+  саб-агенты; `test_subagents.py` — собственная модель субагента по
+  `provider`/`model_params` против `default_model` родителя;
+- `tests/contract/test_tool_envelope_contract.py` — единый набор ключей
+  dict/строковых envelope (`ok`/`degraded`/отказ/`operation_error`/MCP/
+  `loop_detected`);
 - `tests/unit/test_registry_and_ui_orchestration.py` — продуктовые спеки;
+- `tests/unit/test_loop_guard.py` — порог, ключи и полный envelope
+  `loop_detected`;
 - `tests/unit/test_degraded_signal.py`, `test_run_executor.py` — деградация и
   goal-predicate.

@@ -74,9 +74,12 @@ merge `excluded_tools` и `excluded_middleware` принудительно за�
 набором: снятие исключения применяется без рестарта процесса. Уже собранные
 графы нужно инвалидировать через `AgentRegistry.clear_cache()`, а конфиг —
 перечитать через `HarnessConfig.reload()`; перерегистрация профиля сама кэш не
-трогает. Операторский порядок: `HarnessConfig.reload()` →
-`ensure_harness_profiles_registered()` → `AgentRegistry.clear_cache()` — см.
-[plans/plan](../plans/plan.md).
+трогает. `clear_cache()` сдвигает поколение привязки реестра
+(`binding_generation`), поэтому производные per-user кэши графов (ключ включает
+поколение) пересобираются после reload профиля/`excluded_tools`. Автоматического
+файлового hot-reload `HarnessConfig` по-прежнему нет: операторский порядок —
+`HarnessConfig.reload()` → `ensure_harness_profiles_registered()` →
+`AgentRegistry.clear_cache()` (см. [plans/plan](../plans/plan.md)).
 
 ## `ThinkMiddleware`
 
@@ -118,3 +121,5 @@ primary/fallback. У субагента свои `primary_provider` и `fallback
 `test_harness_middleware.py`, `test_reasoning_middleware.py`: регистрация
 профилей, инварианты, sanitizer, reasoning, think-бюджет, privacy-check,
 per-run reasoning и его safety-ограничения.
+`tests/unit/agent_core/test_registry_binding.py`, `tests/unit/test_user_agents.py`:
+`clear_cache()` сдвигает поколение и пересобирает per-user граф после reload.

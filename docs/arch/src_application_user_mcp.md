@@ -49,7 +49,14 @@
    добавляется `interrupt_on`. Read-инструменты не прерывают run.
 8. **Права проверяются перед каждым вызовом.** Инструмент спрашивает каталог:
    сервер активен и инструмент подтверждён. Отзыв посреди run даёт `NOT_ACTIVE`,
-   а не исполнение из устаревшего графа.
+   а не исполнение из устаревшего графа. `UserMCPService` держит TTL-снимок
+   экспонированного каталога на пользователя (5 с, `_CATALOG_CACHE_TTL_SEC`);
+   успешные `exposed_tools`/`tool_allowed` читают один снимок, локальная мутация
+   (`add_server`/`refresh_tools`/`set_tool_enabled`/`set_server_enabled`/
+   `set_egress`/`delete_server`, а также ошибка refresh) вызывает
+   `invalidate(user_id)` сразу, другой процесс — не позже TTL. Истёкшая запись
+   удаляется до чтения, поэтому сбой БД не отдаёт устаревший снимок как свежий;
+   при выключенной политике каталог не читается.
 9. **Таймаут write — `unknown_outcome`.** Если write/destructive не ответил,
    envelope получает `error_code=unknown_outcome`, `retryable=false`,
    `impact=high`: повтор без проверки состояния сервера запрещён.
@@ -94,13 +101,13 @@
 |---|---|---|
 | Домен | `src/domain/mcp.py` | `UserMCPServer`, `UserMCPTool`, риск, валидация URL, `schema_hash` |
 | Порты | `src/application/mcp/ports.py` | `UserMCPRepositoryPort`, `UserMCPMutationPort`, `MCPDiscoveryPort`, `MCPRunCredentialPort`, `MCPCredentialStorePort`, `MCPAuditPort` |
-| Сценарии | `src/application/mcp/service.py` | add/refresh/confirm/egress/delete, снимок для запуска, ревизия |
+| Сценарии | `src/application/mcp/service.py` | add/refresh/confirm/egress/delete, снимок для запуска, TTL-кэш каталога (5 с, инвалидация), ревизия |
 | Оркестрация | `src/application/mcp/changes.py` | мутация + инвалидация кэша графов + очистка ключей удалённого сервера |
 | Хранилище | `src/infrastructure/persistence/mcp/user_mcp_{store,postgres}.py` | каталог, optimistic locking, сохранение подтверждения при неизменной схеме |
 | Discovery | `src/infrastructure/mcp/discovery.py` | один вызов `tools/list` по URL и токену |
 | Ключи | `src/infrastructure/mcp/credentials.py` | TTL-хранилище в памяти процесса |
 | Аудит | `src/infrastructure/persistence/mcp/mcp_audit_*.py` | метаданные вызовов и reason codes |
-| Инструменты | `src/bootstrap/tools/user_mcp_tools.py` | `StructuredTool`, проверка гранта, ключа и схемы на каждом вызове |
+| Инструменты | `src/bootstrap/tools/user_mcp_tools.py` | `StructuredTool`, проверка гранта, ключа и схемы на каждом вызове; TTL-кэш discovery (5 с, ключ включает run/user/revision/url/tool/schema/token digest) |
 | Агенты | `src/bootstrap/agents/user_agents.py` | LRU-кэш графов по `(agent_id, user_id, revision)`, `interrupt_on` и общий tool search |
 | Поиск tools | `src/bootstrap/tools/mcp_tool_search.py` | один plain/hybrid middleware по MCP provenance-маркеру, выключатели `tool_search_enabled` и `tool_search_native_enabled` |
 | UI | `src/ui_reflex/workspace/sections/mcp.py`, `src/ui_reflex/workspace/components/mcp.py`, раздел «Подключения» | форма сервера, ключ сессии, подтверждение инструментов; вызывает `UserMCPChangeService` |
@@ -125,17 +132,26 @@ UI (раздел «Подключения»; ключ в private-state, не у�
       → кэш графа (LRU 16) → build_agent(spec + mcp tools + interrupt_on + tool search)
   → вызов инструмента
       → ключ из памяти сессии по run_id из ContextVar
-      → одноразовый MCP-клиент по HTTPS
-      → tools/list → schema_hash == подтверждённый?
+      → одноразовый MCP-клиент по HTTPS (создаётся и закрывается внутри вызова)
+      → discovery: TTL-кэш 5 с (сброс при сбое/смене схемы/ключа) → иначе tools/list
+      → schema_hash == подтверждённый? (проверяется каждый вызов)
       → call_tool → envelope (untrusted_data)
   → write/destructive → HITL interrupt → карточка «Внешний инструмент»
       → approve/reject → Command(resume=...) без мутации данных
 ```
 
+Кэш discovery локальный для созданного инструмента (`_DISCOVERY_CACHE_TTL_SEC =
+5.0`, не более 16 записей). Ключ — `(run_id, user_id, server_id,
+server_revision, url, tool_name, expected_hash, токен-digest первые 16 hex)`:
+сырой токен в ключ и кэш не попадает и живёт только внутри вызова; смена ключа,
+ревизии, URL, схемы или run даёт промах, а любой сбой/таймаут/`schema_mismatch`
+удаляет запись. `MCPClientManager` всё равно создаётся и закрывается на каждый
+вызов, поэтому credential не переживает вызов даже при попадании в кэш.
+
 ## Конфиг
 
 ```toml
-# фрагмент MCPConfig; файл config/mcp.toml нужен только для фиксации значения
+# фрагмент MCPConfig; в поставке config/mcp.toml нет — значения меняются env (MCP_*)
 user_connectors_enabled = false
 max_servers_per_user = 5
 max_tools_per_server = 40
@@ -170,6 +186,8 @@ UI показывает аргументы как недоверенные да�
 ## Остаточные риски
 
 - DNS-rebinding после статической проверки URL.
+- TTL-кэш каталога (5 с) означает, что отзыв прав из другого процесса виден не
+  позже окна; локальная мутация сбрасывает снимок сразу.
 - Токен проходит через `app.run_inputs` между UI и worker'ом; окно ограничено
   временем до claim и строкой, которая сразу очищается.
 - Очистка ключей при удалении сервера/аккаунта видит только текущий процесс:
@@ -191,6 +209,11 @@ UI показывает аргументы как недоверенные да�
 - `tests/unit/test_user_mcp_tools.py` — ключ сессии, drift схемы, грант,
   `unknown_outcome`, аудит, envelope; отзыв гранта при живом токене в RAM и
   TTL-очистка на фейковых часах.
+- `tests/unit/test_user_mcp_discovery_cache.py` — повторный вызов в окне не
+  повторяет `list_tools`, смена токена/сбой/схема сбрасывают discovery, клиент
+  закрывается, токен не попадает в лог.
+- `tests/unit/application/test_user_mcp_catalog_cache.py` — TTL-снимок каталога
+  (5 с), немедленная инвалидация мутацией, fail-closed на истёкшем снимке.
 - `tests/unit/infrastructure/test_run_store_input_immutability.py` — снимок
   ключа при приёме не переписывается сменой ключа в UI; resume задаёт новый.
 - `tests/unit/test_user_agents.py` — HITL только для write/destructive, кэш по

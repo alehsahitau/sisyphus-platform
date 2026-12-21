@@ -83,7 +83,7 @@ dev-шаблоном (иначе prod-файл получил бы local-зна�
 
 Frontend-сборка печёт предсжатые `.br` и `.gz` рядом с ассетами
 (`frontend_compression_formats=['brotli','gzip']` в `rxconfig.py`).
-`deploy/nginx/nginx.conf` включает `http2 on` (образ nginx 1.27) и `gzip off`:
+`deploy/nginx/nginx.conf` включает `http2 on` (образ nginx 1.28) и `gzip off`:
 сжатие выбирает upstream по `Accept-Encoding` и отдаёт готовый сайдкар, поэтому
 прокси не должен пересобирать тело и ломать `Content-Encoding`/`Vary`.
 `Cache-Control` ставит приложение (`StaticCacheMiddleware`): хешированные
@@ -128,11 +128,14 @@ build занимает несколько минут, потому что UI к�
 Общие правила:
 
 - зависимости ставятся `uv sync --locked --no-dev --no-install-project --no-build`;
-  базовый образ — `python:3.14.10-slim-bookworm` по digest, `uv`/`uvx` копируются
-  из отдельно закреплённого uv-образа; `UV_PYTHON=/usr/local/bin/python` и
-  `UV_PYTHON_DOWNLOADS=never` запрещают подмену интерпретатора;
+  базовый образ — `python:3.14.10-slim-bookworm` по digest `sha256:e60ad028…`;
+  `uv` 0.14.0/`uvx` копируются из отдельно закреплённого
+  `ghcr.io/astral-sh/uv` по digest `sha256:63f07325…`;
+  `UV_PYTHON=/usr/local/bin/python` и `UV_PYTHON_DOWNLOADS=never` запрещают
+  подмену интерпретатора;
 - сборка проверяет `sys.version_info == (3, 14, 10)`, включённый GIL и
   `uv pip check`; wheel-only установка не должна собирать нативные пакеты из sdist;
+  поддерживается только Python 3.14 (`requires-python >=3.14,<3.15`);
 - `browser`-stage ставит `libatomic1` до `playwright install`: bundled Node
   драйвера Playwright не стартует без этой библиотеки в slim-образе;
 - `PYTHONPATH=/app`, код запускается из `/app/src`;
@@ -148,9 +151,24 @@ build занимает несколько минут, потому что UI к�
 - `reflex compile` в stage `ui` идёт на TOML-дефолтах: dotenv-файлов в образе
   нет, поэтому загрузчик обязан молча пропускать их отсутствие;
 - UI-контейнер содержит `docs/user` и HEALTHCHECK на `/healthz`.
-- Reflex 0.12.0 требует Node 22.22.0 для npm-пути, а в UI-образе Node 18 из
+- Reflex 0.12.1 требует Node 22.22.0 для npm-пути, а в UI-образе Node 18 из
   Debian. Сборка проходит, потому что Reflex ставит собственный Bun и не
   вызывает npm; для npm-фолбэка (`REFLEX_USE_NPM=1`) Node придётся обновить.
+
+Зафиксированные образы (digest в `docker-compose.yml`/`compose.prod-like.yml`):
+
+| Компонент | Образ |
+|---|---|
+| PostgreSQL 16 (app и Phoenix) | `postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea` |
+| PgBouncer | `edoburu/pgbouncer@sha256:60da975e9d47dd4785df5f855ee803dd54a185cc9509a6c81497b18756cabc08` |
+| S3 (SeaweedFS) | `chrislusf/seaweedfs@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168` |
+| Phoenix v23.2.0 | `arizephoenix/phoenix@sha256:1da28a01ffc354d504210ba015c8feed2830691ba3b7d7142c55fd803e13aa21` |
+| Reverse proxy | `nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236` |
+| One-shot init-контейнер | `alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2` |
+| База приложения и sandbox | `python:3.14.10-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d` |
+| Донор `uv` 0.14.0 | `ghcr.io/astral-sh/uv@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f` |
+
+Обновление digest — осознанное изменение `Dockerfile`/compose, а не плавающий тег.
 
 ## Доступ с другого устройства (LAN)
 
@@ -508,7 +526,7 @@ RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_drill_tgt \
 
 ### Апгрейд из дампа N-1
 
-Путь «схема прошлого релиза + данные → dump → restore → release → проверки»
+Путь «схема прошлого релиза + данные → dump → restore → release → replay → проверки»
 проверяется тем же drill:
 
 ```sh
@@ -814,6 +832,33 @@ docker compose -f compose.prod-like.yml -f compose.loadtest.yml run --rm loadgen
   отвечает.
 - `docker compose ... config` валиден; после проверки стенд гасится
   (`down`, volumes сохраняются; `down -v` — только осознанно).
+
+## Логи: хранение, ротация и приватность
+
+Приложение пишет только в `sys.stderr` через `StreamHandler`: файлового
+обработчика и встроенной ротации у `setup_logging()` нет. В `local` это текст
+и `DEBUG`, в `test`/`prod` — JSON и `INFO`; в `prod` `format='text'` и
+`mask=False` запрещены инвариантом `LoggingConfig`. Маскирование секретов/PII
+выполняется `MaskingFilter` fail-closed на логгере и namespace `src.*`; реестр
+PII и правило «логи не удаляются tombstone-ом» — [security](./security.md),
+устройство логгера — [src_infrastructure](./src_infrastructure.md).
+
+Текущее состояние стендов:
+
+- `make up` (`scripts/dev/dev_stack.py`) перенаправляет stdout/stderr дочерних
+  процессов в `logs/<name>.<метка>-<pid>.log` и общий `logs/<name>.log`
+  (append-only); ротации и retention у скрипта нет, это локальные dev-логи.
+- `compose.prod-like.yml` не задаёт `logging`-драйвер и его опции: контейнеры
+  пишут в stdout/stderr, Docker складывает их драйвером по умолчанию
+  (`json-file`), а `make stand-logs`/`logs` только следуют за потоком.
+
+Контракт production-развёртывания (рекомендация, в compose не включена):
+приложение остаётся источником stdout/stderr без файлового sink, а хранение,
+ротацию и retention обеспечивает хост или внешний коллектор — драйвер Docker
+(`json-file` с `max-size`/`max-file`, `journald`, `fluentd`, `awslogs`, `gelf`)
+либо сборщик из stdout. Срок хранения логов задаётся там же и согласуется с
+политикой PII и удаления данных; локальный `logs/` не является долговременным
+хранилищем и в production не используется.
 
 ## Принятые решения и триггеры пересмотра
 

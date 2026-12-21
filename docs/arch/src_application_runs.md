@@ -111,25 +111,40 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
    lease → `None`.
 4. **`heartbeat()`** — только владелец lease; `False` означает потерю запуска.
 5. **`finish()`** — чужой lease или `attempt` → `NotFoundError`; терминальный
-   переход снимает `steer_requested_at`, как и `finalize`.
+   переход снимает `steer_requested_at`, как и `finalize`. Идемпотентный повтор
+   `transition` в тот же статус сверяет `attempt` и, пока lease установлен,
+   `worker_id`; после терминала `leased_by` уже `NULL`, поэтому исходный
+   владелец по схеме не восстанавливается (остаточный gap: повтор с тем же
+   `attempt` и другим `worker_id` неотличим).
 6. **`finalize()`** — атомарный финал: статус, `run.terminal` и удаление входа
    применяются одной операцией (`RunFinalizerPort`). В терминальной транзакции
    также удаляются транзитные `message.delta`: финальный текст уже в истории,
    а журнал остаётся транспортом. Там же закрывается остаток очереди сообщений
    (`app.run_messages: queued → cancelled`); если реализация финализатора этого
    не умеет (`cancels_pending_messages = False`), worker вызывает
-   `cancel_pending` сам. При недоступности БД
+   `cancel_pending` сам. На паузе `awaiting_decision` worker передаёт в
+   `finalize` `resume_payload={'budget': {'usage', 'elapsed_sec'}}`; финализатор
+   сливает его с существующим payload в той же транзакции
+   (`COALESCE(resume_payload, '{}') || new`), поэтому сохранённые решения не
+   теряются, а терминальный переход очищает payload. Отдельного
+   `save_resume_budget` в `RunCoordinator`, порте и PostgreSQL-репозитории нет.
+   При недоступности БД
    `PostgresRunFinalizer` отдаёт `RunFinalizeUnavailableError`; worker удерживает
    уже полученный результат и повторяет финал с backoff до 10 с, пока lease жив.
    In-memory сериализует их
    lock'ом, PostgreSQL — одной транзакцией `app.runs` + `app.run_events` +
    `app.run_inputs` + `app.run_metrics`. Чужой lease или `attempt` → `NotFoundError`
    без записи события. `RunMetrics` (usage/cost/degraded_reason/provider/model,
-   queue_wait_ms, first_token_ms, tool_calls, tool_failures) пишутся только для
-   терминального статуса. После фиксации терминального
-   статуса worker просит слой трейсинга дожать буфер спанов запуска: хук
-   вызывается без ожидания экспорта, поэтому сеть коллектора не задерживает
-   финал, а его сбой не меняет статус.
+   queue_wait_ms, first_token_ms, tool_calls, tool_failures, claim_latency_ms,
+   finalize_ms, checkpoint_ms, checkpoint_bytes) пишутся только для
+   терминального статуса. Общий SQL upsert `app.run_metrics` —
+   `src/infrastructure/persistence/runs/run_metrics_sql.py` (финализатор и
+   reconcile-путь); `claim_latency_ms` замеряется в `RunCoordinator.claim`,
+   `finalize_ms` — в финализаторе, `checkpoint_bytes` — в терминальной
+   транзакции; `checkpoint_ms` пока не измеряется (`NULL`). После фиксации
+   терминального статуса worker просит слой трейсинга дожать буфер спанов
+   запуска: хук вызывается без ожидания экспорта, поэтому сеть коллектора не
+   задерживает финал, а его сбой не меняет статус.
 7. **`reconcile_stale()`** — `running` с истёкшим lease: если `resume_count`
    меньше лимита и нет отмены, запуск возвращается в `accepted` с маркером
    `checkpoint_resume`, счётчик увеличивается, а существующие `decisions`
@@ -178,12 +193,20 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 4. `process(record)`:
    - `run.accepted` пишет worker, а не UI (нет двух писателей в один `seq`);
    - heartbeat продлевает lease; потеря lease останавливает чтение потока, и
-     запуск не получает фиктивный терминальный статус;
+     запуск не получает фиктивный терминальный статус. Один порт
+     `heartbeat_status` возвращает `RunHeartbeatStatus` (`alive`, `user_deleted`,
+     `cancel_requested`, `steer_requested`): PostgreSQL делает один
+     `UPDATE ... RETURNING` с проверкой `leased_by`/`status`/`attempt` и
+     `EXISTS app.deleted_users`, поэтому тик не читает tombstone и флаги
+     отдельными запросами. Если наследник `RunCoordinator` переопределил
+     `heartbeat`, флаги читаются отдельными портовыми методами;
    - по `checkpoint_resume` worker продолжает граф через `astream(None)`, не
      добавляя новый пользовательский ход;
    - запись события, heartbeat, смена статуса (`transition`/`finish`) и финал
      проверяют `attempt` вместе с `leased_by`: после перехвата протухшая
-     попытка не дописывает журнал и не меняет статус;
+     попытка не дописывает журнал и не меняет статус. Исключение — идемпотентный
+     повтор `transition` в тот же терминальный статус: он сверяет `attempt`, а
+     `worker_id` — только пока lease ещё установлен;
    - если heartbeat падает дольше `lease_seconds`, worker считает lease
      потерянным и прекращает чтение (reconcile другого процесса уже мог
      вернуть run в очередь или пометить `interrupted`);
@@ -236,9 +259,12 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 переходом. При падении worker'а уже после claim с решениями reconcile делает
 одну checkpoint-resume попытку: решения остаются в payload, а продолжение идёт
 с последнего checkpoint; если граф снова встал на interrupt, решения можно
-подтвердить повторно. При паузе в payload дописывается `budget` (`usage`,
-`elapsed_sec`), а `requeue` сливает решения с существующим payload, поэтому
-бюджет считается по сумме сегментов, а не начинается заново после каждой паузы.
+подтвердить повторно. На паузе worker передаёт в `finalize` (`RunFinalizerPort`)
+`resume_payload` с `budget` (`usage`, `elapsed_sec`), и финализатор сливает его
+с существующим payload в той же транзакции, не стирая решения; `requeue` сливает
+новые решения с существующим payload. Бюджет считается по сумме сегментов, а не
+начинается заново после каждой паузы. Отдельного метода `save_resume_budget` в
+координаторе, порте и PostgreSQL-репозитории нет.
 Подробности HITL — [src_application_hitl](./src_application_hitl.md).
 
 ## Сообщения внутри активного запуска
@@ -313,8 +339,13 @@ advisory-lock берётся в порядке `run_id` → `user_id` (как у
 2. `pending` старше TTL (24 ч, `SISYPHUS_APPROVAL_TTL_HOURS`) → `expired`,
    зависший `awaiting_decision` → `failed(approval_expired)` и снятие Q1-слота.
 
-Вызывается при старте (`ensure_runtime_ready`) и периодически worker'ом; ошибки
-политики не блокируют чат.
+Проход батчевый: запуски пачки читаются `get_many` (`SELECT ... WHERE run_id =
+ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many`,
+а проверка «есть ли ещё pending» для `awaiting_decision` идёт через
+`list_run_ids_with_pending`; узкие двойники без пакетных методов проходят тот
+же сценарий поэлементным fallback'ом. Вызывается при старте
+(`ensure_runtime_ready`) и периодически worker'ом; ошибки политики не блокируют
+чат.
 
 ## Отказы worker'а
 
@@ -360,8 +391,19 @@ advisory-lock берётся в порядке `run_id` → `user_id` (как у
   на следующий номер, поэтому отмена и worker не теряют событие;
 - `app.run_inputs (run_id PK → app.runs ON DELETE CASCADE, prompt, secrets)`;
 - `resume_payload JSONB`;
+- `db/migrations/271_run_status_indexes/010_run_status_indexes.sql` —
+  частичные индексы фоновых sweep'ов: `proposals_pending_created_idx`
+  (`app.proposals(created_at) WHERE status='pending'`),
+  `proposals_pending_run_idx` (`(run_id) WHERE status='pending'`),
+  `runs_awaiting_updated_idx` (`app.runs(updated_at)
+  WHERE status='awaiting_decision'`); TTL/reconcile не сканируют терминальный
+  хвост таблиц;
+- `db/migrations/272_run_metrics_timing/010_run_metrics_timing.sql` —
+  `app.run_metrics.claim_latency_ms`/`finalize_ms` (BIGINT NOT NULL DEFAULT 0)
+  и nullable `checkpoint_ms`/`checkpoint_bytes` с CHECK ≥ 0;
 - `app.run_metrics` — usage/cost/degraded_reason/wall clock, ожидание в очереди,
-  первый токен и число tool-вызовов/сбоев завершённых run'ов;
+  первый токен, число tool-вызовов/сбоев, claim/finalize latency и объём
+  checkpoint-треда завершённых run'ов;
 - `app.run_cost_by_status` — агрегат по `agent/provider/model/status`;
 - `app.run_cost_per_accepted` — весь расход / число `completed`; `degraded`,
   `failed`, `cancelled`, `interrupted` видны отдельно и не считаются accepted.
@@ -424,6 +466,10 @@ advisory-lock берётся в порядке `run_id` → `user_id` (как у
 последнего непустого batch'а в порядке `action_index`. Legacy-batch с пустым
 `batch_id` автоматически не возобновляется; незавершённый batch даёт `None`.
 Повторное применение правок не выполняется — только `RunCoordinator.requeue`.
+`execute_many(run_ids=..., actor_user_id=...)` возвращает планы по набору
+запусков одним `get_many`, `ProposalRepositoryPort.list_by_runs` и
+`get_decisions` (история не делает N+1); неизвестные/чужие/не ожидающие
+решения пропускаются.
 
 `ListRunsQuery` пересоздаётся в `AppContainer._bind_run_storage` после замены
 in-memory репозитория на PostgreSQL. Прокси `Proposals` сохраняет ссылку и
@@ -466,7 +512,9 @@ capability на чтение; он не даёт доступа к запуск�
 | `accept_with_input` | Одна транзакция: `INSERT ... ON CONFLICT DO NOTHING` запуска и `app.run_inputs` с колонкой `required_credentials`; при повторе — `SELECT ... FOR UPDATE` по ключу, сверка `command_fingerprint` и возврат зафиксированного статуса. С `conn` выполняется в уже открытой транзакции приёма (вложенный `conn.transaction()` — savepoint), без него открывает и коммитит свою |
 | `claim` | Один `UPDATE ... WHERE status <> ALL(terminal) AND (leased_by IS NULL OR leased_by = $worker OR lease_expires_at <= now) RETURNING`; при лимите — `pg_advisory_xact_lock` по `user_id` до счётчика |
 | `heartbeat` | `UPDATE ... WHERE leased_by = $worker AND status = 'running' AND attempt = $attempt RETURNING` |
-| `transition` | `UPDATE ... WHERE status <> ALL(terminal) AND ($worker IS NULL OR leased_by = $worker) AND ($attempt IS NULL OR attempt = $attempt)`; терминальный переход снимает `steer_requested_at` |
+| `heartbeat_status` | Один `UPDATE app.runs SET lease_expires_at=..., updated_at=... WHERE run_id=$id AND leased_by=$worker AND status='running' AND ($attempt IS NULL OR attempt=$attempt) RETURNING cancel_requested_at IS NOT NULL, steer_requested_at IS NOT NULL, EXISTS(SELECT 1 FROM app.deleted_users WHERE user_id=r.user_id)` (см. `RunHeartbeatStatus`) |
+| `get_many` | Один `SELECT ... FROM app.runs WHERE run_id = ANY($ids)` с дедупликацией id; отсутствующие пропускаются |
+| `transition` | `UPDATE ... WHERE status <> ALL(terminal) AND ($worker IS NULL OR leased_by = $worker) AND ($attempt IS NULL OR attempt = $attempt)`; терминальный переход снимает `steer_requested_at`. Если строка не обновлена и статус уже равен целевому, идемпотентный повтор сверяет `attempt`, а `worker_id` — только при непустом `leased_by` (после терминала lease уже `NULL`) |
 | `touch_last_seq` | `SET last_seq = GREATEST(last_seq, $seq), updated_at = $now` — отдельный метод порта для прямых обновлений; путь `record` курсор не дублирует |
 | `find_latest_by_conversation` | `WHERE conversation_id = $id ORDER BY created_at DESC, run_id DESC LIMIT 1` — последний запуск в любом статусе |
 | `find_last` | `WHERE run_id = $id AND kind = $kind ORDER BY seq DESC LIMIT 1` — причина терминального исхода из журнала |
@@ -475,6 +523,15 @@ capability на чтение; он не даёт доступа к запуск�
 
 Частичный уникальный индекс требует **того же предиката** в `ON CONFLICT`, иначе
 PostgreSQL отвечает `there is no unique or exclusion constraint matching ...`.
+
+Redaction текста очереди вынесен в единый
+`src/infrastructure/persistence/runs/message_redaction.py`:
+`REDACTED_CONTENT`, `REDACT_TERMINAL_MESSAGES_SQL` (один запуск),
+`REDACT_TERMINAL_MESSAGES_MANY_SQL` (`run_id = ANY` для reconcile),
+`REDACT_MESSAGES_SQL` и `CANCEL_QUEUED_MESSAGES_SQL`. Параметры — `(content,
+now, run_id|run_ids)`; один источник SQL для финализатора, `transition`,
+reconcile и `cancel_pending`, поэтому статус и redaction не расходятся между
+путями.
 
 ## Конфигурация
 
@@ -541,6 +598,17 @@ PostgreSQL отвечает `there is no unique or exclusion constraint matching
 `scripts/load/load_executor.py`/`load_stand.py` дают queue wait, execution и
 throughput на реальном lease и PostgreSQL.
 
+## Наблюдаемость
+
+`AcceptTurnUseCase` получает `trace_context` (в wiring —
+`run_span_context`, `phase='accept'`) и пишет accept-логи в `log_context`;
+`executor.py` записывает `run.status` в спан. `stream_helpers._run_span_attributes`/
+`_set_span_metrics` и `run_span_context` принимают атрибуты
+`run.queue_wait_ms`/`run.checkpoint_ms` (metadata-ключи `queue_wait_ms`/
+`checkpoint_ms`), но worker пока не передаёт их значения в metadata/metrics.
+`run_span_context` создаёт спаны `run.claim`/`run.execute` и привязывает
+`log_context` с `run_id`/`conversation_id`/`worker_id`/`attempt`.
+
 ## Тесты
 
 - `tests/unit/application/test_run_coordinator.py` — accept/lease/heartbeat,
@@ -559,6 +627,9 @@ throughput на реальном lease и PostgreSQL.
 - `tests/integration/test_postgres_run_store.py`, `test_postgres_accept_atomicity.py`,
   `test_durable_runs_schema.py` — живой PostgreSQL: lease, вход, Q1-индекс,
   атомарность accept + input, fingerprint и идемпотентность;
+- `tests/integration/test_postgres_run_store_policies.py` — merge бюджета паузы
+  через `finalize` (пустой и существующий payload) и проверка владельца lease в
+  идемпотентном `transition`, пока lease установлен;
 - `tests/integration/test_postgres_run_queue.py` — очередь сообщений: лимит,
   доставка, `cancelled` после финала, fencing `clear_steer` и `transition`;
 - `tests/integration/test_postgres_run_requeue_flags.py` — requeue сбрасывает
@@ -566,4 +637,17 @@ throughput на реальном lease и PostgreSQL.
 - `tests/integration/test_postgres_run_races.py` — barrier-гонки
   cancel/TTL против claim, HITL-resume после падения и терминал reconcile с
   метрикой;
+- `tests/unit/application/test_heartbeat_status_poll.py` — heartbeat-тик читает
+  lease/tombstone/cancel/steer одним `heartbeat_status`, сбой дольше lease
+  останавливает поток;
+- `tests/unit/application/test_expire_stale_batching.py` — TTL-проход использует
+  `get_many`/`expire_pending_many`/`list_run_ids_with_pending` и сохраняет
+  fallback для узких двойников;
+- `tests/unit/infrastructure/test_run_heartbeat_status_sql.py`,
+  `tests/unit/infrastructure/test_run_status_indexes_batch_sql.py`,
+  `tests/unit/infrastructure/test_message_redaction_sql.py`,
+  `tests/unit/infrastructure/test_run_metrics_sql.py` — SQL-контракт
+  heartbeat/батчей/redaction/метрик и порядок миграций 271–272;
+- `tests/unit/test_run_metrics.py` — поля `RunMetrics`;
+- `tests/unit/application/test_observability_accept_span.py` — accept-спан;
 - `tests/contract/test_clean_architecture_contracts.py` — границы слоя.

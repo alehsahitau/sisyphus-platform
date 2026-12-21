@@ -29,7 +29,7 @@ are distributed with each package (see site-packages/*/LICENSE*) and in the
 | Docker image `postgres:16` | PostgreSQL License | |
 
 ## Development-only (not distributed)
-pytest, pytest-asyncio, mypy, ruff — MIT; playwright, pytest-playwright, asyncpg — Apache-2.0.
+pytest, pytest-asyncio, ruff, ty — MIT; playwright, pytest-playwright, asyncpg — Apache-2.0.
 
 ## LGPL notice
 psycopg is used as an unmodified, dynamically imported library. You may

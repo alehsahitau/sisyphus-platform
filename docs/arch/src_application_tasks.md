@@ -43,7 +43,10 @@ production-подтверждение на реальном объёме.
 ## Адаптеры
 
 - `RunTaskQueue`: `task_id = run_id`, claim/heartbeat/reconcile делегируются
-  `RunCoordinator`; живой lease не перехватывается повторно.
+  `RunCoordinator`; `list_claimable` читает записи одним `get_many`; `claim`
+  без предварительного `get` атомарно отклоняет любой живой lease (включая
+  свой); `RunTaskLease` несёт захваченную запись, `RunTaskHandler` не делает
+  повторный `get`.
 - `MemoryTaskQueue`: `task_id = job_id`, `write_paused` фильтруется в
   claimable-наборе, claim — CAS, `reconcile_ownership` не нужен (истёкший
   `running` снова попадает в `list_pending`), `backfill` — `MemoryJobService.reconcile`.

@@ -115,7 +115,7 @@ Runtime-переопределение reasoning (UI-пикер) в этот с�
 | `langchain-ollama` 1.2.0 | Нет `timeout`/`max_retries`; таймаут — через `client_kwargs`. `num_predict` — аналог `max_tokens`. `validate_model_on_init=False`, иначе синхронный сетевой вызов в конструкторе |
 | `langchain-mistralai` 1.2.1 | Поле `endpoint` (alias `base_url`); `timeout: int`, поэтому `round(profile.timeout)`; ключ читается из `MISTRAL_API_KEY` |
 | `langchain-deepseek` 1.2.1 | `api_base` (alias `base_url`, дефолт `https://api.deepseek.com/v1`); V3 — стандартный JSON `tool_calls`, self-hosted R1 — XML `<thinking>` |
-| `langchain-openai` 1.8.10 | Рабочий путь для OpenAI и `custom`-шлюзов; провайдер-специфичные поля (метаданные роутинга OpenRouter) стандартный класс не разбирает — нужен `register_builder` |
+| `langchain-openai` 1.8.11 | Рабочий путь для OpenAI и `custom`-шлюзов; провайдер-специфичные поля (метаданные роутинга OpenRouter) стандартный класс не разбирает — нужен `register_builder` |
 
 `LocalProviderProfile.reasoning` принимает `bool` или уровень
 (`low`/`medium`/`high`/`max`). Env отдаёт строку, поэтому валидатор

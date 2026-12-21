@@ -14,7 +14,7 @@
   `src/ui_reflex/runtime/framework_config.py`. После создания `rx.Config` проверяется
   **effective** значение: framework применяет `REFLEX_CORS_ALLOWED_ORIGINS` уже
   после наших проверок, поэтому `REFLEX_*=*` не расширяет allowlist, а валит старт.
-- **`state_auto_setters`** — дефолт Reflex 0.12.0 (`False`); явная передача
+- **`state_auto_setters`** — дефолт Reflex 0.12.1 (`False`); явная передача
   аргумента deprecated и не задаётся (инвариант проверяет
   `tests/unit/ui_reflex/test_run.py`).
 - TLS/HSTS/CSP/rate limits — на reverse proxy. Prod-like nginx
@@ -147,6 +147,13 @@ compose: отрицательная LAN-проверка остаётся руч
   `Content-Length` и фактический поток, превышение даёт `413 payload_too_large`
   до обработчика и чтения остатка тела; ответ помечается `no-store`. Тесты —
   `tests/unit/ui_reflex/test_auth_body_limit.py`.
+- **Лимит загрузки файлов.** `UploadSizeLimitMiddleware` на `/_upload`
+  отклоняет тело больше 6 МиБ (5 МиБ файла + запас multipart) по
+  `Content-Length` или фактическому потоку: `413 payload_too_large` с
+  `params: {max_bytes}` до обработчика (общий `BodyLimitMiddleware` в
+  `src/ui_reflex/runtime/body_limit.py`). Лимит действует до парсинга
+  multipart; проверка размера конкретного файла на стороне обработчика
+  остаётся отдельной.
 - **Bootstrap и provisioning.** Пользователь создаётся из `SISYPHUS_BOOTSTRAP_*`;
   в `APP_ENV=prod` роль `admin` без `SISYPHUS_BOOTSTRAP_ALLOW_ADMIN=1` не
   создаётся, а `scripts/ops/production_preflight.py` требует, чтобы

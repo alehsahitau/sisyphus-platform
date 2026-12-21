@@ -6,6 +6,14 @@
 **Срез доказательств:** `2026_11_global_audit.md` (снимок `60e2605`) удалён,
 история — в git.
 
+**Сверка 2026-12-21:** Python 3.14.10 — единственный поддерживаемый
+интерпретатор; `mypy`/`typings/`/`ty-baseline.json` удалены, type-check — `ty`
+strict full-scope (blocking); распилены `WorkspaceState`/UI-компоненты/
+`projection/chat.py`/`run_repository_postgres.py`, внедрены `module_size`
+(порог 1000, `MONOLITHS` пуст) и typed `AppContainer`; добавлены миграции
+`271`–`273`, maintenance checksum-ledger, `retention_lag`, `sqlglot` db-verify
+и L1/L2/L3 observability lint. Ниже — исходный статус среза и что осталось.
+
 ## 1. Закрыто
 
 | ID | Что сделано | Доказательство | Коммит |
@@ -88,13 +96,13 @@ fail-closed. Порт требует проверки попытки, поэто
 | B-10 | Проверка длительности аудио до инференса требует PyAV-пути и теста CPU-нагрузки |
 | B-11–B-16 | Классификация 4xx, backend субагента, config-дубли, `stream_default`, doc `tool_call_limit`, loop-guard |
 | C-03, C-09–C-15 | Нужны продуктовые/эксплуатационные решения: advisory-ключи, TLS S3, scrypt, DSN в argv |
-| D-03 | Дробление `WorkspaceState` — после стабилизации wire-контракта (D-04 закрыт) |
+| D-03 | Закрыт 2026-12-21: `WorkspaceState` и UI-компоненты распилены на substates/секции-фасады, `module_size`-гейт активен |
 | D-11, D-12 | 32 мёртвых i18n-ключа и токены — отдельная чистка со snapshot-тестом |
 | E-03, E-06, E-11, E-12 | Слабый contract адаптеров, `match=` в 225 `pytest.raises`, E2E reconnect, ownership-snapshot |
 | H7, H10, H11, H13 | Фасад runtime, barrel persistence, адаптер памяти, `Any` в composition root |
 | I-2, I-6–I-8 | `RunExecutionConfig` → `BaseAppConfig`, UI-литералы, шаблон env, двойные флаги |
 | F-6 | Дубли `AGENTS.md`↔skills↔docs и split `deployment.md`/`src_ui_reflex.md` |
-| Остаточные блокеры | `av 19` ломает `faster-whisper`, `python-dateutil 4` держит `botocore`, `uuid-utils 1` держит `langsmith`, `tenacity 9.2` держит `google-genai`; Python 3.13/3.14 не проверялся |
+| Остаточные блокеры | `av 19` ломает `faster-whisper` (закреплён `av<19`), `python-dateutil 4` держит `botocore`, `uuid-utils 1` держит `langsmith`, `tenacity 9.2` держит `google-genai`; Python 3.14.10 — единственный поддерживаемый и проверяется CI |
 | Отложенные прикладные домены | Roadmap по решению владельца: механика и расчёт остаются за пределами платформы (H3) |
 
 ## 3.1 Performance baseline

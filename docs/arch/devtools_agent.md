@@ -15,6 +15,16 @@
   функции и `pg_stat_activity`/`pg_stat_statements` в allowlist не попадают.
 - В ответы не попадают пользовательские документы, сообщения, email, ключи, `.env`, DSN и cookies;
   артефакты пишутся в `logs/devtools/` (каталог в `.gitignore`).
+- **DSN и dotenv.** `environment.py` — единственный helper чтения env/dotenv
+  для toolkit: из dotenv допустимы только `DATABASE_URL`, `PHOENIX_URL`,
+  `PHOENIX_PROJECT_NAME` (`DOTENV_ALLOWED_KEYS`), порядок файлов —
+  `environment/.env.local` (кроме `APP_ENV=prod`) → `environment/.env.<profile>`
+  → `environment/.env` → legacy корневой `.env`; прочие строки не читаются и не
+  выводятся. SQLAlchemy-DSN нормализуется `normalize_dsn` к
+  `postgresql://`. `mcp_proxy` использует те же `read_dotenv_value`/
+  `normalize_dsn` и те же файлы, проверяет локальность DSN, а дочернему
+  `postgres-mcp` передаёт только allowlist-окружение (`clean_env`) с
+  `DATABASE_URI`; секреты провайдеров и `.env` в него не наследуются.
 - `skipped` и `blocked` не превращаются в `ok`: пропущенная проверка — не
   пройденная. Недоступный Phoenix — `skipped` (опциональный контур), а занятый
   порт 8913 или активная браузерная сессия в `ui_preflight` — `blocked`.
@@ -37,7 +47,7 @@ devtools/agent/
 │   ├── mcpserver.py                 # stdio MCP: doctor/check/diagnose/phoenix/ui
 │   ├── cli.py, __main__.py          # тот же набор для CI и long-running
 │   ├── report.py                    # envelope и коды выхода
-│   ├── environment.py               # ОС/WSL, инструменты, порты, DSN, Phoenix health
+│   ├── environment.py               # ОС/WSL, инструменты, порты, DSN/dotenv helper и Phoenix health
 │   ├── commands.py                  # doctor, check, clients validate
 │   ├── db.py                        # фиксированные read-only запросы
 │   ├── diagnostics.py               # run diagnose, bundle, ui preflight
@@ -62,7 +72,7 @@ uv.exe run --project devtools/agent --frozen python -m sisyphus_devtools mcp
 | Инструмент | Что делает |
 |---|---|
 | `doctor` | инструменты, lock-файлы, PostgreSQL, Phoenix, порты, клиентские конфиги, git-индекс |
-| `check` | `scope=fast` (ruff/format/mypy/unit+contract) или `scope=ui` (preflight → e2e). Долгий вызов: полный лог шагов — в CLI |
+| `check` | `scope=fast` (ruff/format/ty/unit+contract) или `scope=ui` (preflight → e2e). Долгий вызов: полный лог шагов — в CLI |
 | `run_diagnose` | статус, lease, `seq`, метрики, счётчики событий и proposals |
 | `run_bundle` | санитизированный zip для review |
 | `phoenix_projects` | проекты Phoenix |
@@ -172,10 +182,10 @@ GitHub MCP в шаблоны не входит: это внешний remote-с�
 ## Проверка самого toolkit
 
 ```sh
-make.exe agent-toolkit-check   # ruff + format + mypy (strict) + pytest
+make.exe agent-toolkit-check   # ruff + format + ty (strict) + pytest
 ```
 
-Отдельный контур обязателен: корневой `ruff`/`mypy`/`pytest` не покрывают
+Отдельный контур обязателен: корневой `ruff`/`ty`/`pytest` не покрывают
 `devtools/agent`. В CI это job `devtools-agent`; локальный `make check` его не
 запускает.
 

@@ -17,7 +17,7 @@ UI (Reflex) не разбирает `AIMessageChunk`, `state['todos']` или `i
 
 Возможности собираются в самодостаточные пакеты: `memory/`, `runs/`,
 `approvals/`, `conversations/`, `identity/`, `mcp/`, `llm/`, `search/`,
-`goals/`, `notifications/`, `screening/`, `support/`, `tasks/`,
+`speech/`, `goals/`, `notifications/`, `screening/`, `support/`, `tasks/`,
 `research_tasks/` и `shared/`.
 Внутри пакета — `dto.py`, `ports.py` и сценарии; capability-модули
 импортируются напрямую (`src.application.runs.coordinator`,
@@ -37,20 +37,33 @@ capability не тянут реализации, чтобы не создава�
 `DocsCatalogPort`/`UserDocsService` и read-only диагностика запуска) —
 [src_application_support](./src_application_support.md).
 
+`speech/` — порт `SpeechTranscriptionPort` (`transcribe`) и прикладной фасад
+`SpeechTranscriptionService` (`max_audio_bytes` + `transcribe`) для локального
+голосового ввода: HTTP-граница получает лимит и распознавание, не читая
+настройки инфраструктурного `WhisperTranscriber`.
+
 Файловый I/O не живёт в `application`: `UserDocsService` (`support/docs.py`)
 работает через порт `DocsCatalogPort`, а дисковый адаптер `FileDocsCatalog`
 находится в `src/infrastructure/support/user_docs.py` и собирается контейнером
 как поле `user_docs_service`. Контракт
 `tests/contract/test_application_no_file_io.py` запрещает в `src/application`
-прямые `open`, `Path.read_text`/`write_text`/`rglob`/`stat` и импорт `tomllib`;
-единственное явное исключение — `src/application/i18n.py` (ленивое чтение
-каталога подписей поставки до установки серверного каталога).
+прямые `open`, `Path.read_text`/`write_text`/`rglob`/`stat` и импорт `tomllib`
+без исключений. Каталог подписей устанавливает точка входа через
+`src.infrastructure.config.i18n_files.install_catalog_files` до первого
+`resolve`.
 
 Повторяемые пределы живут рядом с владельцем и объявляются один раз:
 `shared/query_limits.py` — страницы чтения, `approvals/limits.py` — вход
-предложения (правка и обоснование — совпадают со схемой инструмента).
-Contract-тест `tests/contract/test_shared_limits.py` запрещает вторую копию
-объявления.
+предложения (правка и обоснование — совпадают со схемой инструмента) и
+`MAX_DECISION_COMMENT_CHARS` для HITL-решения. Contract-тест
+`tests/contract/test_shared_limits.py` запрещает вторую копию объявления.
+
+`shared/envelope.py` — канонический ACI-envelope инструментов: `ENVELOPE_KEYS`,
+`ERROR_ENVELOPE_KEYS` (добавляет `message` только у отказа) и `build_envelope`.
+Им собирают ответ `bootstrap/tools/tool_envelope.py` и
+`shared/operations.py::operation_error`; `agent_core/mcp/tools.py` повторяет ту
+же форму в строковом протоколе, потому что `agent_core` не импортирует
+`application`.
 
 ## Конверт события
 

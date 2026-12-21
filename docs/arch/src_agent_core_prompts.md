@@ -61,7 +61,8 @@ md-файла с поднятием `version` в frontmatter.
 регистрируется в тот же `PromptRegistry` (`register_subagent_prompt` /
 `subagent_prompt`). `register_default_specs` загружает конфигурацию и
 отвергает неизвестный ключ: опечатка или запись на несуществующего субагента —
-ошибка сборки, а не тихий фолбэк. Без записи поведение не меняется.
+ошибка сборки, а не тихий фолбэк. Проверка покрывает `DEFAULT_PRODUCT_SPECS`
+(пары `<agent>/<subagent>`). Без записи поведение не меняется.
 
 Git остаётся первичным источником истины (код-ревью и тесты); Phoenix может
 использоваться как реестр версий в рантайме. Отсутствие коллектора не должно
@@ -85,15 +86,24 @@ Git остаётся первичным источником истины (ко�
 
 ## Трассировка шаблона
 
+`SystemPromptTemplate` из md-шаблона (`name`/`version`/`description`/`body`)
+индексируется по телу: `resolve_system_template(body)` находит версию,
+`_prompt_template_for_spec` собирает `PromptTemplateSpec` (для
+неверсионированного — `name=spec.name`, `version='unversioned'`), а
+`AgentHandle.prompt_template` хранит шаблон; `_base_metadata` кладёт
+`prompt_name`/`prompt_version` в metadata спана.
 `prompt_trace_context(spec, variables=...)` подключает
-`using_prompt_template` из OpenInference, чтобы в спане появились
-`llm.prompt_template.*`. При `capture_content=False` значения переменных
-заменяются на `<REDACTED>`.
+`using_prompt_template` из OpenInference и пишет `prompt.name`/`prompt.version`
+в активный OTel-спан (`span.set_attribute` best-effort); при
+`capture_content=False` значения переменных заменяются на `<REDACTED>`.
+`trace_context` дополнительно переносит `prompt_name`/`prompt_version` в
+`log_context`, если они есть в metadata спана.
 
 ## Границы
 
-Подключение `using_prompt_template` к live-пути и расширение Phoenix Evals
-(траектория, tool-choice, cost per success) остаются в
+`using_prompt_template` подключён к live-пути; ручной/полуавтоматический
+LLM-eval промптов (success/partial, violations, tokens, cost) и расширение
+Phoenix Evals (траектория, tool-choice, cost per success) остаются в
 [plans/plan](../plans/plan.md).
 
 ## Тесты
@@ -101,4 +111,6 @@ Git остаётся первичным источником истины (ко�
 `tests/unit/agent_core/test_system_prompt_loader.py` (контракт md-шаблонов:
 fail-closed, побайтовое соответствие спекам, CRLF, кэш),
 `tests/unit/agent_core/test_subagent_prompts.py` (PromptRegistry и изоляция),
-`tests/unit/test_run_executor.py` (`compose_runtime_user_prompt` в live-пути).
+`tests/unit/test_run_executor.py` (`compose_runtime_user_prompt` в live-пути),
+`tests/unit/agent_core/test_prompt_trace_live_span.py`
+(`prompt.name`/`prompt.version` в спане и `log_context`).

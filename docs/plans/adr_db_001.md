@@ -2,33 +2,45 @@
 
 | Поле | Значение |
 |---|---|
-| Статус | Accepted (вариант 2; фазы 0–2 реализованы) |
-| Дата | 2026-11-09, актуализация 2026-11-22 |
-| Объект ревью | исходный снимок `ed4d701`; актуализация по `206b248` (ветка `feat/new-sisyphus-capabilities`) |
-| Основа | `db/**` (44 таблицы `app.*` и 6 `langgraph.*` в `db/catalog.toml`), `src/infrastructure/persistence/**` (~9,8 тыс. строк), `docs/arch/*`, `docs/audit/*`, `docs/plans/plan.md` |
+| Статус | Accepted (вариант 2; фазы 0–3 закрыты, кроме WP0.7 и production-гейтов; фаза 4 — по триггерам) |
+| Дата | 2026-11-09, актуализация 2026-12-21 |
+| Объект ревью | исходный снимок `ed4d701`; актуализация по текущему дереву платформы |
+| Основа | `db/**` (39 таблиц в `db/catalog.toml`: 33 `app.*` + 6 `langgraph.*`), `src/infrastructure/persistence/**`, `docs/arch/*`, `docs/audit/*`, `docs/plans/plan.md` |
 | Масштаб | 10–30 одновременных пользователей; чтение ≤ 2 с; потеря данных недопустима |
 
 Ссылки на код даны путями исходного снимка `ed4d701`; после capability-рефакторинга
 пути могли измениться — ищи по символу. Внешние источники указаны полными URL.
 
-## Актуализация 2026-11-22
+## Актуализация 2026-12-21
 
-Фазы 0–2 закрыты: WP0.3–0.7, WP1.1–1.6, WP2.1–2.3. R7 снят: `InMemory*` и
-прокси удалены из `src`, осталась одна PostgreSQL-реализация. Фаза 2 закрыта с
-явным отклонением: владелец пула остался в `src/agent_core/persistence`, в
-infrastructure не переносился; триггер пересмотра — задача, которая уберёт
-знание `app.*`-таблиц из `checkpointer.py`. Актуальные статусы рисков:
+Актуальные открытые задачи, доказательства и прогресс фаз — в
+[plan.md](plan.md) (раздел «DB-план (ADR-DB-001): прогресс»); здесь только
+статусы рисков и отличия от исходного снимка.
+
+Закрыто: WP0.3–0.6, WP1.1–1.6, WP2.1–2.3, WP3.1–3.4. Фазы 0–3 закрыты, кроме
+WP0.7 и production-гейтов; фаза 4 — по триггерам. Фаза 3: общее ядро задач
+(`TaskLoop`, `RunTaskHandler`, `MemoryTaskQueue`, `task_worker`); unified-режим
+`SISYPHUS_UNIFIED_TASK_WORKER` выключен по умолчанию, штатный контур — отдельные
+`make worker` и `make memory-worker`. Фаза 2: общий пул создаёт и закрывает
+инфраструктурный владелец `src/infrastructure/persistence/postgres_pool.py`, а
+LangGraph-checkpointer получает уже открытый пул через узкую зависимость.
+WP0.7 (периметр Phoenix): контракт и процедура LAN-проверки — в
+[security](../arch/security.md), contract-тест compose есть; ручная
+отрицательная LAN-проверка с другого хоста остаётся release gate.
 
 | Риск | Статус |
 |---|---|
 | R1 RPO ≤ 24 ч, нет PITR/standby | открыт, release gate WP0.1/0.2 (production) |
 | R2 checkpoint 6 месяцев = разговор 6 месяцев | закрыт WP1.2: retention выровнен, тред удаляется с разговором |
 | R3 копии `public.*` | закрыт WP0.3: только `langgraph`, startup fail-closed |
-| R4 legacy-копия профиля в `langgraph.store` | закрыт WP1.4: запись/чтение удалены, legacy чистится |
-| R5 `interrupted` терминален | частично: checkpoint-resume на текущем worker (WP3.2); перенос в общее ядро — WP3.1 |
-| R6 потеря финала при недоступной БД | частично: окно удержания 10 с с backoff (WP3.3); production-подтверждение — с синхронной репликой |
-| R7 две реализации хранилищ и прокси | закрыт фазой 2: `InMemory*` и прокси удалены из `src`, одна PostgreSQL-реализация, `StorageBundle` выбирает backend до сборки |
+| R4 legacy-записи в `langgraph.store` | закрыт WP1.4: запись/чтение удалены, legacy-очистка идёт sweep'ом |
+| R5 `interrupted` терминален | закрыт WP3.1–3.2: `reconcile_stale` возвращает запуск в `accepted` с `checkpoint_resume`, worker продолжает `astream(None)`; остаточный лимит — `CHECKPOINT_RESUME_LIMIT = 1` на сегмент (HITL сбрасывает), после исчерпания — `interrupted` |
+| R6 потеря финала при недоступной БД | механика закрыта WP3.3: окно удержания 10 с с backoff, пока жив lease; production-подтверждение (синхронная реплика) — release gate |
+| R7 две реализации хранилищ и прокси | частично: persistence-слой — одна PostgreSQL-реализация (WP2), `InMemory*`-двойники перенесены в `tests/support/storage`, `StorageBundle` выбирает backend до сборки; в рантайме остались `InMemoryMCPCredentialStore`, `InMemoryLoginThrottle`, `InMemoryApiRateLimiter` и fallback `InMemorySaver`/`InMemoryStore` (в production запрещён `allow_in_memory_fallback=false`) |
 | R8 версия схемы не проверялась | закрыт WP0.4: `/readyz` сверяет ledger |
+
+Таблиц в `db/catalog.toml` — 39 (33 `app.*` + 6 `langgraph.*`), сверка —
+`scripts/db/db_catalog.py --check`.
 
 Разделы 0–6 ниже — исходный снимок `ed4d701` с историческими оценками и
 обоснованием варианта 2. При расхождении с текущим кодом верь таблице выше и
@@ -83,7 +95,7 @@ infrastructure не переносился; триггер пересмотра 
 
 Sisyphus Platform — agentic workspace. Пользователь отправляет ход, UI (Reflex) атомарно пишет `app.runs` + `app.run_inputs`. Отдельный worker забирает run по lease, исполняет граф Deep Agents/LangGraph, пишет журнал `app.run_events` и атомарно финализирует статус, terminal-событие, метрики и историю (`app.messages`). UI читает журнал polling'ом по курсору. Подтверждаемые HITL-решения проходят через `PostgresProposalDecisionUnitOfWork` в одной транзакции (`docs/arch/src_application_runs.md`, `docs/arch/src_infrastructure_persistence.md`).
 
-Вся персистентность живёт в одном PostgreSQL, в двух логических слоях. Первый — прикладной `app.*`: 44 таблицы, явный SQL на psycopg, ledger миграций с checksum. Второй — исполняемое состояние LangGraph (`langgraph.*`).
+Вся персистентность живёт в одном PostgreSQL, в двух логических слоях. Первый — прикладной `app.*` (33 таблицы в текущем каталоге), явный SQL на psycopg, ledger миграций с checksum. Второй — исполняемое состояние LangGraph (`langgraph.*`).
 
 ### Ключевой архитектурный вызов
 

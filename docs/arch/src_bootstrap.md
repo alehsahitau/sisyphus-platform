@@ -14,10 +14,11 @@ src/bootstrap/
 │   ├── auth.py       # build_auth: throttle, сессии, пароли, CLI-токены
 │   ├── engagement.py # build_engagement/build_support: уведомления, цели, агент поддержки
 │   ├── agent_stack.py # build_agent_stack: LLM/MCP-сервисы, middleware deps, регистрация спек
+│   ├── internal_mcp.py # build_internal_mcp/register_support_tools: встроенный in-process MCP-шлюз
 │   ├── agent_options.py # продуктовый каталог агентов для UI
 │   ├── research.py   # build_research_services/build_research_progress: фоновые исследования
 │   ├── screening.py  # build_screening: определения задач и wiring middleware
-│   ├── speech.py     # create_transcription_service: локальный STT
+│   ├── speech.py     # create_transcription_service: прикладной фасад локального STT
 │   ├── sandbox_workers.py # сборка code_worker/data/doc-analyst и with_sandbox_workers
 │   ├── web_access.py # build_public_web и build_web_search_service для web-tools/benchmark
 │   ├── storage.py    # StorageBundle и сборка PostgreSQL-хранилищ
@@ -65,9 +66,12 @@ src/bootstrap/
    извлечении памяти логируется `ERROR` и деградирует на детерминированный
    baseline (`assembly._memory_extractor`), не останавливая старт. Доменные блоки собираются
    фабриками в прежнем порядке: `build_auth` → `build_engagement` →
-   `build_agent_stack` (включая `build_screening`) → `build_support` →
-   `build_run_stack`; каждая получает явные порты и возвращает собранные
-   объекты, инлайн-блоков сборки в контейнере нет.
+   `build_internal_mcp(tool_map)` → `build_agent_stack` (включая
+   `build_screening`) → `build_support` → `build_run_stack`; каждая получает
+   явные порты и возвращает собранные объекты, инлайн-блоков сборки в
+   контейнере нет. Внутренний MCP-шлюз создаётся до `build_agent_stack`,
+   передаётся туда и в `build_support` как локальная зависимость: он не поле
+   `AppContainer` и не доступен UI/API как прикладная поверхность.
 4. `ensure_runtime_ready()` выполняет MCP-discovery, bootstrap-пользователя,
    reconcile/TTL и health-check провайдера. Пул и адаптеры он не создаёт и не
    переключает.
@@ -85,6 +89,12 @@ src/bootstrap/
    PostgreSQL-адаптеры identity выполняют scrypt
    (`verify_password`/`burn_password_check`/`hash_password`) через
    `asyncio.to_thread`, не блокируя event loop.
+   Каталог подписей `src/application/i18n.py` файлы не читает: его ставит
+   `src/infrastructure/config/i18n_files.py` (`load_catalog_files`/
+   `install_catalog_files`) из `config/i18n/*.toml`. Установку делают
+   UI-адаптер (`ui_reflex/i18n/catalog`), entrypoints `worker`/`memory_worker`/
+   `task_worker` и session-fixture `tests/conftest.py`; файловый I/O в
+   application запрещён `tests/contract/test_application_no_file_io.py`.
 
 Тестовый контейнер собирается `tests.support.container.build_test_container`:
 он передаёт memory-handle и `StorageBundle` из `tests.support.storage`.
@@ -124,7 +134,20 @@ handle не PostgreSQL: in-memory пользователь не пережива
   `UserMCPChangeService`, справку — `user_docs_service` (`UserDocsService`).
   Контрактный тест запрещает UI читать
   `proposals`/`persistence_handle`/`user_agent_provider` и другие поля
-  адаптеров.
+  адаптеров; проверка идёт по аннотациям полей `AppContainer`, а не только по
+  суффиксу имени: поле, доступное UI, обязано иметь тип из `src.application`
+  (никаких `Any`, `src.infrastructure` или доменных портов).
+- Поля контейнера типизированы контрактами, а не адаптерами: `user_repo` —
+  составной `IdentityUserRepositoryPort` (доменный `UserRepositoryPort` +
+  прикладные возможности входа/профиля/регистрации), `auth_service` —
+  `SessionAuthPort`, `memory_store` — `DeclarativeMemoryStorePort`,
+  `mcp_credentials` — `MCPCredentialStorePort`, `user_agent_provider` —
+  `AgentRuntimeCachePort`; конкретные адаптеры выбирает
+  `create_app_container`.
+- `transcription_service` — прикладной `SpeechTranscriptionService` с
+  `max_audio_bytes` и `transcribe`; `factories/speech.py` оборачивает
+  `WhisperTranscriber` и его `SpeechConfig`, поэтому UI `/api/transcribe` не
+  читает конфигурацию инфраструктурного адаптера.
 - Один run-worker по умолчанию (multi — по флагу) и отдельный memory-worker —
   [worker_instances](./worker_instances.md).
 - Инструменты подключаются здесь, спеки остаются декларативными.
@@ -140,10 +163,23 @@ handle не PostgreSQL: in-memory пользователь не пережива
 - Read-only агент поддержки регистрируется условно: после сборки
   `RunRepositoryPort`/`RunEventStorePort` и только при
   `FeatureConfig.support_assistant is FeatureState.ON`. Инструменты
-  поддержки собираются после run-портов, а не через продуктовый `tool_map`; при
-  `off`/`soon` агента нет в реестре и пункт «Помощь» в UI скрыт или неактивен.
+  поддержки собираются после run-портов, а не через продуктовый `tool_map`, и
+  добавляются в общий внутренний MCP-шлюз отдельным scope строго из
+  `search_product_docs`/`get_run_diagnostics` (+ `propose_support_issue` при
+  настроенном публикаторе); его обёртки — единственное, что видит спека.
+  При `off`/`soon` агента нет в реестре и пункт «Помощь» в UI скрыт или неактивен.
   Если настроен `SupportConfig.github` и есть PAT, в спеку добавляется
   `propose_support_issue` с `interrupt_on`; без токена агент остаётся read-only.
+- Внутренний in-process MCP-шлюз (`factories/internal_mcp.py`) регистрирует
+  все доменные tools `tool_map`, задаёт scope `assistant` (полный bundle) и
+  `research_assistant` (read-only bundle), а позже — отдельный scope
+  `support_assistant`. `build_agent_stack` монтирует обёртки в спеки (общему
+  агенту — с `defer_loading`) и не даёт внешнему MCP вырезать их:
+  `register_mcp_tools` заменяет только внешние admin-MCP инструменты и
+  добавляет их общему агенту.
+- Каталог UI `product_agent_options` содержит `assistant` и добавляет
+  `support_assistant`, только если тот зарегистрирован (флаг фичи включён);
+  переключатель агентов в welcome скрывается при одном варианте.
 - Инструменты регистрируются в `tool_map` до `select_bundle`: bundle выбирает
   их по имени, поэтому пропущенная регистрация валит сборку контейнера, а не
   рантайм. Side-effect инструменты подключаются через `interrupt_on` и

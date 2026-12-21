@@ -16,21 +16,30 @@ resume после HITL), память v1, пользовательские MCP-�
 
 Контракты и инварианты подсистем — `docs/arch/` (маршруты — `docs/README.md`);
 состав гейтов и команды — `AGENTS.md` §1 и `Makefile`; ниже — только открытые
-задачи, решения и операционные заметки. Индекс срезов аудита качества 2026-12
-и remediation-статусов — [audit/README](../audit/README.md), статус трёх волн
-исправлений — [quality_remediation](../audit/2026_12_quality_remediation.md)
-(технические кандидаты исчерпаны, открыты только owner-решения — разделы 7/9
-срезов). Глобальный аудит 2026-11 и его статус — в git (срез закрыт).
+задачи, решения и операционные заметки. Индекс срезов аудита и статусы
+исправлений — [audit/README](../audit/README.md),
+[quality_remediation](../audit/2026_12_quality_remediation.md),
+[observability_remediation](../audit/observability_remediation.md) и
+[2026_11_global_audit_remediation](../audit/2026_11_global_audit_remediation.md):
+закрытые волны и O1–O5 не дублируются, открытые технические остатки — ниже,
+owner-решения — в разделе «Отложено по решению».
 Операционно: `agent-doctor` предупреждает об устаревшем git-индексе
 (`git:index`, `warn`) — перед коммитом разряди
 `git diff --cached HEAD --ignore-space-at-eol` до пустоты.
 
-Python 3.14.10: runtime, Docker и CI переключены (2026-12-05), 3.12 остаётся
-контрольной веткой в CI. Cutover (`requires-python >=3.14,<3.15`, mypy/ruff
-3.14) — после cross-version checkpoint/rollback и canary; отчёт —
-[python314_migration](../audit/2026_12_python314_migration.md). Ruff расширен
-на `RSE/ISC/PTH/G`; `ty 1.2.0` добавлен как non-blocking core-check с baseline
-50 диагностик.
+Python 3.14.10 — единственный поддерживаемый интерпретатор
+(`requires-python >=3.14,<3.15`): runtime, Docker, `devtools/agent` и все
+10 CI job-ов (`gate`, `ty`, `devtools-agent`, `coverage`, `db-gate`,
+`coverage-db`, `restore-drill`, `browser-acceptance`, `audit`, `schema`) идут
+на 3.14.10; отдельной 3.12-ноги нет. `uv` 0.14.0 (`uv sync --locked`);
+ruff 0.17.8 (target `py314`, расширен на `RSE/ISC/PTH/G`); type-check —
+`ty 1.5.0` strict full-scope (`src tests scripts devtools/audit` и отдельный
+`devtools/agent`), обязательный blocking; `mypy`/`typings/`/`ty-baseline.json`
+удалены. Стек по `uv.lock`: Reflex 0.12.1, langchain 1.7.0, langchain-core
+1.9.5, langgraph 1.3.5, deepagents 0.7.53, langchain-openai 1.8.11,
+`arize-phoenix-otel` 0.17.4; Phoenix v23.2.0 (`arize-phoenix==23.2.0` ставится
+отдельно для локального `autostart`). Политика размера модулей —
+1000 строк (`scripts/quality/module_size.py --check`, `MONOLITHS` пуст).
 
 ## Открытые задачи
 
@@ -41,12 +50,15 @@ Python 3.14.10: runtime, Docker и CI переключены (2026-12-05), 3.12 
   `degraded` или повтор в бюджете.
 - **Reconcile `unknown_outcome`.** Неизвестный статус write-операции сверять с
   `app.operations` до повтора; повторная мутация запрещена до подтверждения.
-- **Prompt management + LLM-eval.** Подключить версию шаблона в спан, затем
-  ручной/полуавтоматический прогон success/partial, violations, tokens, cost.
+- **Prompt management + LLM-eval.** Версия шаблона привязана к живому спану
+  (`prompt.name`/`prompt.version`) и `log_context` (`prompt_name`/
+  `prompt_version`) через `prompt_trace_context`; остаётся ручной/
+  полуавтоматический прогон success/partial, violations, tokens, cost.
 - **Default-FAIL проверка результата.** Критерий считается выполненным только
   при предъявленном основании: артефакт, цитата, состояние среды. До этого —
-  `false`, а не «модель сказала, что готово». Сейчас частично закрыто
-  ревьюером и evidence-цитатами в подтверждаемых инструментах, но механики нет.
+  `false`, а не «модель сказала, что готово». Для подтверждаемых инструментов
+  default-FAIL частично закрыт evidence/ревьюером, для read-целей механики нет
+  (B-15).
 
 ### P1 — итоги аудита качества 2026-12 (волны 1–3 закрыты, сверка 2026-12-15)
 
@@ -88,118 +100,56 @@ worker'ом, а без PostgreSQL ход отклоняется fail-closed (т�
   knob падает, а не «шумит»). Осталось: повтор на реальном
   production-объёме/отдельном хосте — DoD релиза.
 
-### P1 — наблюдаемость: остаток ревизии 2 (сверка 2026-12-15)
+### P1 — наблюдаемость: остаток (сверка 2026-12-21)
 
-Два независимых read-only аудита от 2026-11-15 сверены с кодом; закрытые пункты
-и снятые предупреждения — в
-[observability_remediation](../audit/observability_remediation.md). Здесь только
-то, что подтверждено в коде и осталось открытым.
+Срезы и статусы — [observability_audit](../audit/2026_12_observability_audit.md)
+и [observability_remediation](../audit/observability_remediation.md); закрытые
+O1–O5, волны remediation, O-04/O-06/O-09/O-10, HITL-логи, workspace-логи,
+prompt trace и L1/L2/L3 lint не дублируются (история в git). Подтверждено по
+коду: `AcceptTurnUseCase` обёрнут в `trace_context` (`phase='accept'`, wiring
+`factories/runs.py`), accept-логи идут в `log_context`; `auth/routes.py`
+привязывает `log_context` для login/register/logout/transcribe; `executor.py`
+пишет `run.status`; `stream_helpers.py` принимает `run_id`/`user_id` и
+атрибуты `run.queue_wait_ms`/`run.checkpoint_ms`; `run_span_context` пишет их из
+metadata; `RunMetrics`/`app.run_metrics` получили `claim_latency_ms`,
+`finalize_ms`, `checkpoint_bytes` (миграция `272_run_metrics_timing`, общий SQL
+`run_metrics_sql.py`); `/readyz` в worker-режиме проверяет worker-контур
+(advisory lock `72401,21`, просроченные lease, очередь/возраст). Линтер
+различает L1 (error) и L2/L3 (warning), импортированные логирующие helper'ы и
+контрольный поток/`contextlib.suppress`.
 
-- **O1 — закрыт (`aadf08f`, сверка 2026-12-07).** Ключ
-  `chat.degraded.history_write_failed` есть в обеих локалях и в карте причин;
-  тест проекции даёт специфичный notice, не `default`; полнота каталога
-  защищена контрактом `test_degraded_catalog.py`. Статусы —
-  [quality_remediation](../audit/2026_12_quality_remediation.md).
-- **O2 — закрыт (`aadf08f`, сверка 2026-12-07).** Store логирует `DEBUG`,
-  `INFO` остаётся на use case; `caplog`-тест видит на одно удаление ровно
-  одну `INFO`-запись.
-- **O3 — закрыт (`aadf08f`, сверка 2026-12-07).** Неизвестный непустой статус
-  нормализуется в `failed` + `WARNING` с `run_id` и исходным значением; тест
-  проекции подтверждает (статус `paused` рендерится ошибкой, не «готов»).
-- **O4 — закрыт (`dadc0c4` + `132b013`, сверка 2026-12-07).** `run.error_code`
-  пишется (`stream_helpers.py:213-215,269-284`, вызов `executor.py:941`);
-  unit-тест на набор атрибутов — `tests/unit/infrastructure/test_run_span_error.py`.
-- **O5 — закрыт (сверка 2026-12-15).** Граничный ERROR падения handler'а в
-  `TaskLoop._run` (`src/application/tasks/loop.py`) несёт `task_id`, `task_type`,
-  `error_type`, `worker_id` и `attempt` из lease, а для `TaskType.AGENT_RUN` —
-  `run_id`; regression —
-  `tests/unit/application/test_task_loop.py::test_handler_error_log_carries_worker_attempt_and_run`.
-  Владелец и попытка также есть в `run_scope` task/tick-пути и спане.
+Открыто:
 
-Закрыто волной 2 ([quality_remediation](../audit/2026_12_quality_remediation.md),
-`ceac386`; сверка с кодом 2026-12-15):
+- **O-01/O-03/O-05 (частично).** End-to-end трейса accept→claim→execute→
+  finalize→UI нет: спаны UI decide/cancel и отдельный спан `run.finalize` не
+  добавлены; worker пока не передаёт `queue_wait_ms`/`checkpoint_ms` в
+  metadata/metrics спана (реально пишется `run.status`).
+- **O-02 (остаток).** `checkpoint_ms` в `app.run_metrics` остаётся `NULL`:
+  замер записи checkpoint не подключён.
+- **O-07.** Клиентской телеметрии (console/page errors) в backend нет —
+  решение владельца.
+- **O-08.** Высокий WARNING-поток без rate-limit/дедупликации — решение
+  владельца.
+- **CAS-отказ `mark_completed`.** `memory/jobs.py::_process` игнорирует `False`
+  от `mark_completed` (в отличие от `_mark_failed`); нужно решение по семантике
+  повтора job.
 
-- `bootstrap/tools/tool_envelope.py::fail_envelope` добавляет в `extra` лога
-  `tool_name` (аргумент или кадр стека) и `run_id` (аргумент или контекст
-  исполнения); regression —
-  `tests/unit/test_observability_regressions.py::test_tool_envelope_log_carries_tool_name_and_run_id`.
-- CAS-отказ `mark_failed` в memory jobs не глотается: `_mark_failed` пишет
-  WARNING `memory job не помечен failed: владение потеряно` с `job_id`,
-  `user_id`, `error_type=cas_conflict`; regression —
-  `tests/unit/test_memory_jobs.py::test_cas_conflict_on_mark_failed_is_logged`.
-- Вход/выход пользователя логируются на `INFO` с `user_id` без username/email:
-  `src/ui_reflex/auth/routes.py::_authenticate_credentials/_register/_logout`;
-  regression — `test_login_info_carries_user_id_without_pii`,
-  `test_logout_info_carries_user_id`.
+### P1 — J1–J5 и U1/J1–J9: закрыто
 
-Открыто (подтверждено по коду 2026-12-15):
+J1–J5 и U1/J1–J9 закрыты (2026-12-15; история — в git). Остаток: предусловие
+стенда — активные ключи провайдера и `REFLEX_SECRET_KEY` в
+`environment/.env.prod`; `tests/e2e/_capture_ui.py` остаётся ручным helper.
+По триггерам, не сейчас: durable-экспорт в worker (нагрузка на экспорты),
+deletion ledger во внешний immutable-контур (multi-node), HA UI
+(масштабирование); single-replica UI — принятое ограничение
+(`docs/arch/worker_instances.md`, фаза 4 DB-плана).
 
-- **L2-линтер.** `scripts/quality/observability_lint.py` пока не различает
-  импортированные алиасы логирующих функций и контрольный поток
-  (`CancelledError`/`TimeoutError`/`StopAsyncIteration`), а `contextlib.suppress`
-  не выделен в правило; рекомендация владельцу — отдельное изменение линтера и
-  его тестов.
-- **Поля HITL-логов.** `_interrupt_events` (`src/infrastructure/agent_runtime/executor.py`)
-  и `_batch_failure_events` (`.../stream_helpers.py`) не несут `run_id`/`user_id`
-  в логе паузы HITL.
-- **`user_id`/`action` в логах workspace-разделов — частично.** `history` и
-  часть `memory` несут `user_id`; `mcp._apply`/`add_server`, `memory._apply`
-  его не добавляют, отдельного `action` в логах нет.
-- **CAS-отказ `mark_completed`.** В `memory/jobs.py::_process` результат
-  `mark_completed` по-прежнему возвращается без лога (в отличие от
-  `_mark_failed`); требуется решение по семантике повтора job.
-- **`contextlib.suppress` и дубль reconcile.** `_closing`/`_consume`
-  используют подавление без отдельного правила линтера; дубль WARNING
-  периодического reconcile при старте больше не пишется — `reconcile_runs`
-  логирует восстановление на `DEBUG` (`bootstrap/factories/persistence.py`),
-  поэтому пункт закрыт по факту кода (сверка 2026-12-15).
+### P1 — приёмка arch_audit: J1–J5 закрыто
 
-Срез 2026-12: `RunMetrics` получил `queue_wait_ms`/`first_token_ms`/
-`tool_calls`/`tool_failures`, worker оборачивает claim/execute в
-`run_span_context`. Остаются accept/UI-спаны, checkpoint/finalize метрики и
-worker-readiness — статус в [remediation](../audit/observability_remediation.md).
-
-Ревизия 2026-12 ([2026_12_observability_audit](../audit/2026_12_observability_audit.md),
-снимок `b006dc0`) добавила к срезу сквозной путь run: нет end-to-end спана
-accept→claim→finalize→UI, нет метрик очереди/first-token/checkpoint,
-`log_context` не привязан к границам worker/UI/HTTP, readiness не видит worker,
-нет клиентской телеметрии. Статус этих пунктов ведётся в самом срезе, пока
-владелец не выбран.
-
-### P1 — приёмка arch_audit: исполнение J1–J5 (сверка 2026-11-24, HEAD 2205fbe)
-
-Черновик `.project_docs/arch_audit.md` прошёл трёхстороннюю приёмку (2×
-beam-free#max срезами 5–6 и 1–4, deepseek-v4.1-flash#high вычитка, кросс-ревью
-оркестратора); выверенная версия — `.project_docs/arch_audit_verified.md`
-(локальный файл, вне git). Ядро подтверждено; P2#2 «кэш графов» снят по коду:
-ревизия каталога — производный хэш снимка, бамп атомарен в том же UPDATE
-(`user_mcp_postgres.py:130-143,239`), на cache hit провайдер ревалидируется.
-Закрыто 2026-11-24; критерии исполнены (гейты: `make check` 3149 passed /
-coverage 77.65%; db-gate 176 integration по изолированной копии
-`sisyphus_test`; ревью beam-free#max по каждому кластеру, у J4 один
-revise-цикл; полный гейт поймал и закрыл mypy-ошибку в тесте J1):
-
-- **J1 memory-observability — 46f9354.** `trace_context` вокруг
-  `extractor.aextract` (`src/application/memory/jobs.py`): спаны экстракции
-  памяти без хешированного `user.id` и привязки к run. Regression-тест
-  атрибутов контекста трейсинга исполнен.
-- **J2 storage-compensation — e47bbcc.** Компенсирующий best-effort `delete`
-  при сбое INSERT после успешного `put` в объектном хранилище; сбой
-  компенсации не подменяет исходную ошибку. Unit-тесты с фейковым object
-  store исполнены; db-gate прошёл всем остальным контуром.
-- **J3 ingest-threading — 988c28d.** `asyncio.to_thread` вокруг
-  синхронного extract (документы разбираются вне event loop).
-  Unit-тесты: extract вне потока цикла, loop отвечает во время извлечения,
-  ошибка доходит из потока.
-- **J4 prod-like-ops — 9962a9c.** Единый SQL round-trip снимка журнала
-  (`LEFT JOIN LATERAL`), пул ui=8 с overcommit-обоснованием, снятие холостого
-  `PHOENIX_*` env с ui, таблица образов `docs/arch/deployment.md`,
-  `devtools/audit/perf.py` на новой сигнатуре. Семантика NotFound/Forbidden
-  сохранена (unit + integration по живой PG).
-
-По триггерам, не сейчас: deletion ledger во внешний immutable-контур
-(multi-node), HA UI
-(масштабирование). Single-replica UI — принятое ограничение, а не P0
+J1–J5 (memory-observability, storage-compensation, ingest-threading,
+prod-like-ops, browser-reuse) исполнены и приняты 2026-11-24; история — в git.
+Остаток по триггерам: deletion ledger во внешний immutable-контур (multi-node),
+HA UI (масштабирование). Single-replica UI — принятое ограничение, а не P0
 (`docs/arch/worker_instances.md`, Фаза 4 DB-плана).
 
 ### P2 — инфраструктура и качество
@@ -243,24 +193,23 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
   production-приёмка: включить `SISYPHUS_WORKER_ALLOW_MULTIPLE=true` на стенде с
   реальным PostgreSQL и PgBouncer, снять замер очереди и латентности и
   зафиксировать порог «двух worker'ов хватает» до beta.
-- **`db-verify` не проверяет SQL-синтаксис.** `scripts/db/db_manager.sh verify`
-  проверяет раскладку, непустоту и отсутствие stray-файлов; синтаксическая
-  ошибка выявляется только применением к живой или временной базе. Критерий: офлайн-проверка или шаг
-  `check-db` парсит каждый `*.sql` и падает на синтаксисе до release, а не на
-  первом применении.
-- **N+1 на чтении — уточнение аудита 2026-12.** «История решений» уже идёт
-  одним SQL (`hitl_store_postgres.py:428-441`); реальные циклы `get_decision` —
-  batch-подтверждение (`approvals/resolve_approval.py:274-278`) и resume-план
-  (`runs/queries.py:303-307`); MCP-каталог подтверждён
-  (`mcp/service.py:107-109`). Критерий прежний: пакетные запросы + тест
-  числа обращений.
+- **`db-verify` и синтаксис SQL.** Офлайн-парсинг `db/` через `sqlglot` подключён
+  (`scripts/db/sql_syntax.py`, `db_manager.sh verify-sql`); PL/pgSQL и
+  неподдерживаемые DDL-конструкции парсер видит как `Command`, поэтому их
+  семантику по-прежнему доказывает применение к живой БД (CI job `schema` +
+  `test_sql_syntax.py`).
+- **N+1 на чтении — закрыт.** Батчевые порты `get_many`, `list_by_runs`,
+  `expire_pending_many`, `list_run_ids_with_pending`, `get_decisions`,
+  `list_tools_for_servers` покрыты unit/integration-тестами; resume-план,
+  TTL-проход и workspace-чтения не делают N+1.
 - **Границы арендатора.** Workspace остаётся личным: `user_id` — граница
   изоляции, `workspace_id` не вводится; shared-режима между пользователями нет,
   кроме read-only ссылки на разговор. Поэтому миграции `workspace_id` и
   membership не планируются.
-- **Повтор `interrupted`.** Автоповтора нет: запуск с истёкшим lease
-  терминален, повтор — новое действие пользователя. Критерий «нет потерянных
-  runs» означает отсутствие двойной финализации, а не переисполнение.
+- **Повтор `interrupted`.** Автоповтора `interrupted` нет; допускается одна
+  checkpoint-resume попытка на сегмент (`reconcile_stale` → `checkpoint_resume`,
+  HITL сбрасывает счётчик), после лимита — `interrupted`; повтор — новое
+  действие пользователя.
 - **Потеря финала при полной недоступности БД.** Наблюдаемость есть: ERROR-лог
   «финальный ответ не сохранён» с `run_id`. Durable-outbox не реализован;
   триггер — требование durable-сохранности финала; история аудита — в git.
@@ -394,9 +343,10 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
 - **`build_declarative_subagents`** не используется фабрикой (только тест):
   native-режим собирает `CompiledSubAgent`. Решить — удалить или перевести
   `subagent_mode='native'` на декларативные спеки.
-- **Prompt management не подключён.** `PromptRegistry` и
-  `prompt_trace_context` существуют, но сборка агентов их не использует:
-  версия шаблона не попадает в спан. Либо подключить, либо удалить.
+- **Prompt management — подключён.** `PromptRegistry` и
+  `prompt_trace_context` используются сборкой агентов; версия md-шаблона
+  попадает в спан (`prompt.name`/`prompt.version`) и `log_context`.
+  Остаётся ручной/полуавтоматический LLM-eval промптов.
 
 #### DB и SQL: что осталось
 
@@ -405,16 +355,18 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
 
 Открытые решения по контуру:
 
-- **Версионирование maintenance.** `maintenance/*.sql` применяются повторно и вне
-  ledger. Решение — repeatable-миграции с checksum или явно принятое ограничение
-  с проверкой идемпотентности.
-- **Метрика отставания retention.** Функции возвращают только число удалённых
-  строк; oldest eligible row, duration и lag не измеряются. Без этого «удалено 0»
-  неотличимо от «чистить нечего».
-- **Владение пулом.** Пул создаётся в `src/agent_core/persistence/checkpointer.py`;
-  нейтрального инфраструктурного владельца lifecycle нет: `StorageBundle`
-  выбирает backend до сборки потребителей, но сам пул принадлежит
-  LangGraph-слою. Пересмотреть при упрощении инициализации.
+- **Версионирование maintenance — закрыто.** Repeatable-ledger
+  `app.maintenance_migrations(path, checksum, applied_at, applied_count)`:
+  неизменённые файлы пропускаются, изменённые переприменяются в одной
+  транзакции с записью версии; runtime-роль читает ledger только read-only.
+- **Метрика отставания retention — закрыта.** `060_retention_lag.sql` даёт
+  read-only `maintenance.retention_lag()` (15 возрастных зон платформы,
+  `checkpoints_threads`, `checkpoint_orphan_rows`); `db-cleanup` печатает
+  `result=<N|lock_busy> duration_ms=<ms>`.
+- **Владение пулом — закрыто.** Пул создаёт и закрывает
+  `src/infrastructure/persistence/postgres_pool.py::open_postgres_pool`;
+  LangGraph-checkpointer получает уже открытый пул через узкую зависимость и не
+  управляет его lifecycle.
 - **После beta (отложено осознанно):** Flyway spike, SQLAlchemy Core пилот на
   одном контексте, zero-downtime deploy. Решение не переезжать на ORM и условия
   пересмотра — [src_infrastructure_persistence](../arch/src_infrastructure_persistence.md).
@@ -451,9 +403,11 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
   `TurnPreparer` (`AcceptTurnUseCase`); `conversation_id` — глобальный PK,
   поэтому namespace по `user_id` не нужен. Старые данные с расхождением требуют
   отдельного аудита перед изменением контракта.
-- **Advisory lock.** Retention-функции `010_retention.sql` при занятом ключе
-  возвращают NULL (проход не выполнялся), а 0/N — число удалённых строк;
-  `make db-cleanup` печатает NULL пустой ячейкой.
+- **Advisory lock.** Retention-функции `010_retention.sql`,
+  `030_versions_checkpoints.sql` и `050_notifications_retention.sql` при занятом
+  ключе возвращают `NULL` (проход не выполнялся), а `0`/N — число удалённых
+  строк; `make db-cleanup` печатает `result=<N|lock_busy> duration_ms=<ms>` и
+  отличает занятый lock от «чистить нечего».
 - **Операционный контур.** На чистой БД — `make.exe db-setup`; затем один раз
   `make.exe db-cleanup` для проверки функций. Без `pg_cron` retention работает
   только вручную. Bootstrap и миграции применяются по ledger
@@ -462,8 +416,9 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
 - **Аудит без FK.** `memory_events.memory_id`, `mcp_call_events.server_id`
   намеренно не связаны FK, чтобы аудит переживал
   удаление объекта; при отладке это даёт «висячие» идентификаторы.
-- **Избыточные индексы.** `memories_current_idx` дублирует
-  `memories_active_slot_uniq`. Удалять после замера нагрузки на запись.
+- **Избыточные индексы.** `memories_current_idx` дублировал
+  `memories_active_slot_uniq` и удалён миграцией `273_redundant_indexes`
+  (`DROP INDEX IF EXISTS` для отсутствующего в платформе индекса — no-op).
 - **Ссылки на разговор** не имеют retention отозванных строк: они живут до
   удаления разговора. Решить, нужен ли срок хранения аудита ссылок.
 
@@ -477,9 +432,11 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
   и своя effective-валидация, в TOML они не переезжают.
 - **Дизайн-система:** recipes (`primary_action`, `workspace_panel`, `diff_block`,
   `empty_state`), словарь UI-copy, responsive shell и breakpoints.
-- **Stage E:** переключатель схемы и кастомная палитра закрыты; остаются visual
-  regression, проверки zoom/узкого экрана/длинных HITL-карточек и сценарные
-  usability-прогоны (reload, незавершённый batch, unknown-ответ).
+- **Stage E:** шкала TYPE и геометрия общих блоков вынесены в
+  `config/ui.toml` (`LetterSpacing`, `LAYOUT`/`COMPONENTS`), компоненты и
+  настройки распилены на секции-фасады; остаются visual regression, проверки
+  zoom/узкого экрана/длинных HITL-карточек и сценарные usability-прогоны
+  (reload, незавершённый batch, unknown-ответ).
 
 #### Аудит UI: что осталось
 
@@ -505,7 +462,11 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
 
 Ревью 2026-12 ([отчёт](../audit/2026_12_project_architecture_review.md))
 зафиксировало структурный долг: `WorkspaceState`, `run_store_postgres`,
-`create_app_container`, CI/Docker; приоритеты и быстрые победы — в отчёте.
+`create_app_container`, CI/Docker. Распилы `WorkspaceState`, UI-компонентов,
+`projection/chat.py` и `run_repository_postgres.py`, 3.14-only CI и политика
+`module_size` (1000 строк, `MONOLITHS` пуст) выполнены; остаток — не допускать
+новых монолитов и при превышении порога дробить по паттернам
+`docs/arch/module_size.md`.
 
 
 ### P3 — продуктовые срезы
@@ -541,7 +502,7 @@ revise-цикл; полный гейт поймал и закрыл mypy-оши�
 - **Экспорт разговора:** текст и `caveat` по умолчанию, опция «с действиями»
   (подписи, статусы, длительности). Экспорта разговора в продукте нет вообще.
 
-### P2 — U1: апгрейд Reflex 0.11.0 → 0.12.0 (решение владельца, 2026-12-13)
+### P2 — U1: апгрейд Reflex 0.11.0 → 0.12.0 (закрыт; текущая версия — 0.12.1, type-check — ty strict)
 
 Основа — синтез двух read-only исследований (линза A: инвентаризация кода по
 20 пунктам гайда; линза B: зависимости/риски/план) с ревью code-reviewer
@@ -874,6 +835,28 @@ Dockerfile sandbox и документация (`docs/arch`). Локальные
 и др.). Статус — завершён 2026-12-18: локальные гейты (`make check`,
 integration, E2E, визуальный эталон), независимые ревью и CI 12/12 зелёные.
 
+### Синк 2026-12-20/21 (`977243c..6b9693e7` + remote-only `32b27719`)
+
+Перенесены локальная линия источника `977243c..6b9693e7` (27 коммитов, включая
+внутренний MCP-шлюз) и remote-only UI-коммит `32b27719` (шкала TYPE и подписи
+экспорта); ветки источника разошлись на общем предке `ffb73781`. Движковые
+механизмы адаптированы к платформе: `InternalMCPGateway` и deferred-раскрытие
+для `assistant`/`support_assistant`/`research_assistant`, скилл `structured-plan`
+с `include_tools`, `required_tools` explicit, `LoopGuard` 10/200,
+`application/shared/envelope.py`, typed `AppContainer` + speech port + lazy
+apps, батчевые порты/heartbeat/redaction/run metrics, миграции `271`–`273`,
+`060_retention_lag`, maintenance checksum-ledger, `sqlglot` db-verify,
+observability L1/L2/L3, browser loop/Windows self-pipe, TTL-кэши, UI-конфиг
+`config/ui.toml`, `TYPE`-only, visible-poll/anchors, распилы компонентов и
+state/projection, 3 вкладки инспектора, RU `plan_progress`, стартеры
+`plan`/`memory`/`web`, `show_agent_switcher`. Toolchain: Python 3.14.10 only,
+`uv sync --locked`, `ty` strict blocking, CI 10 job-ов, sha256 checkout,
+floors, restore_drill и digest-ы сохранены. Исключены прикладные домены, спеки,
+скиллы, промпты и UI исходного продукта, не входящие в платформу; 16
+CRLF-файлов источника проигнорированы. Статус: локальные гейты (`make check`,
+integration, E2E, visual, browser-unit) зелёные 2026-12-21; CI — финальный
+прогон после push.
+
 ### Промпты и разделения агентов (сверка 2026-11-24, HEAD 981a661)
 
 Системные промпты живут в `src/agent_core/prompts/system/*.md`
@@ -882,12 +865,13 @@ integration, E2E, визуальный эталон), независимые р�
 `PromptRegistry` и `SkillsMiddleware` — канал доставки. Открытые хвосты,
 каждый с триггером:
 
-- **`ui_label`/`ui_starter_*` в `AgentSpec.metadata`** не читаются рантаймом
-  (стартеры — i18n-ключи `chat.welcome.starter_*`): кандидат на удаление или
-  на переименование в trace-метаданные; док уже отражает фактическое
-  состояние.
-- **Phoenix-привязка `prompt_trace_context`** к live-пути системных промптов
-  остаётся отдельной задачей (см. [src_agent_core_prompts](../arch/src_agent_core_prompts.md)).
+- **Метаданные агентов.** `ui_label`/`ui_starter_label`/`ui_starter_message`
+  читает composition root `product_agent_options` для каталога и подписей
+  агентов; сценарные стартеры welcome — i18n-ключи
+  `chat.welcome.starter_*_prompt`, а не метаданные спек.
+- **Phoenix-привязка `prompt_trace_context` — закрыта.** Шаблон подключён к
+  live-пути: `prompt.name`/`prompt.version` пишутся в активный спан, а
+  `trace_context` переносит `prompt_name`/`prompt_version` в `log_context`.
 - **Поведенческие evals промптов** (paired trials на целевой модели по
   лестнице `prompt-and-skill-architect`) не выполнялись: проверены статикой,
   unit-контуром и drift-guard инвариантов; первый запуск — по решению
@@ -912,7 +896,7 @@ ADR. Остаются только следствия, которые нельз
 - **LangGraph живёт в схеме `langgraph`.** Копии в `public` запрещены, startup
   fail-closed при открытии пула не пускает процесс с копией.
 - **`/readyz` сверяет head ledger** с `db/migrations`; каталог данных —
-  `db/catalog.toml` (50 таблиц: 44 `app.*` + 6 `langgraph.*`), сверка —
+  `db/catalog.toml` (39 таблиц: 33 `app.*` + 6 `langgraph.*`), сверка —
   `scripts/db/db_catalog.py --check`.
 - **Удаление не восстанавливается из копии:** append-only реестр удалений пишется
   fail-closed до `delete_user_data`, `scripts/db/replay_deletions.py` обязателен
@@ -1082,7 +1066,8 @@ gate, synthetic нельзя экстраполировать на месяц.
   `Video dependency probe failed` (optional `[video]`).
 - Dotenv стенда — `environment/` (`.env.local` не в git); справочник значений — `environment/.env.local.sample`, prod-шаблон — `environment/.env.prod`, данные поставки — `config/*.toml`.
 - База: `make db-up` → `make db-setup` (init + migrations + cron + status),
-  `db-cleanup` — retention вручную, `db-verify` — офлайн-проверка раскладки SQL.
+  `db-cleanup` — retention вручную, `db-verify` — офлайн-проверка раскладки и
+  синтаксиса SQL (`sqlglot`).
   SQL-файлы живут в управляемой раскладке `db/` с числовыми префиксами.
 - **Весь стек одной командой:** `make up` (`python -m scripts.dev.dev_stack`):
   поднимает Postgres, Phoenix (если `PHOENIX_ENABLED`), применяет схему, запускает
@@ -1148,11 +1133,10 @@ gate, synthetic нельзя экстраполировать на месяц.
   (`config/tracing.prod.toml`) возвращает маскирование, плюс инвариант не даёт
   запуститься с выключенным маскированием. Локально тексты промптов и ответов
   пишутся в спаны (`capture_content = true`); production оставляет их скрытыми.
-- **Образ Phoenix** — `arize-phoenix-v21.0.0` (зафиксирован digest).
-- **Python-пакет `arize-phoenix` — 21.0.0**, как и образ, но ставится отдельно
-  (`uv pip install arize-phoenix==21.0.0`) только для локального `autostart`:
-  extra удалён, потому что пакет капит `anthropic<2` и держал SDK на 1.x
-  (сверено 2026-11-29). Runtime-экспорт — `arize-phoenix-otel`. Вместе с ним `mcp`
+- **Образ Phoenix** — `arizephoenix/phoenix:v23.2.0` (зафиксирован digest).
+- **Пакет `arize-phoenix` — 23.2.0**, как и образ, ставится отдельно
+  (`uv pip install arize-phoenix==23.2.0`) только для локального `autostart`.
+  Runtime-экспорт — `arize-phoenix-otel`. `mcp`
   обновлён до 2.x: клиент переведён на `streamable_http_client` +
   `create_mcp_http_client`, пагинацию через `PaginatedRequestParams` и
   snake_case-поля SDK (`input_schema`, `next_cursor`, `structured_content`,

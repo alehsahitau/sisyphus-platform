@@ -24,7 +24,8 @@ registry/
 | `get_handle(name, ...)` | Ленивая сборка и кэш `AgentHandle` |
 | `warmup(...)` | Прогрев графов (кэш моделей не потокобезопасен по записи) |
 | `bind_persistence(*, checkpointer=None, store=None)` | Привязка общего слоя исполнения |
-| `clear_cache()` / `reset()` | Сброс кэша графов / полная очистка |
+| `binding_generation` | Поколение привязки; входит в ключ производных per-user кэшей графов |
+| `clear_cache()` / `reset()` | Сброс кэша графов и сдвиг поколения привязки / полная очистка |
 
 ## Инварианты
 
@@ -39,6 +40,10 @@ registry/
 - Composition root вызывает привязку дважды: при сборке контейнера
   (`create_in_memory_persistence`) и после `ensure_runtime_ready()`
   (`init_persistence_with_fallback`).
+- `clear_cache()` сдвигает `binding_generation` (без повторной очистки handle'ов):
+  производные кэши ключуются поколением, поэтому per-user графы пересобираются
+  после `HarnessConfig.reload()` и перерегистрации профилей/`excluded_tools`.
+  Handle, собранный параллельно со сдвигом поколения, в кэш не попадает.
 - Реестр сознательно остаётся одним классом и одним файлом (решение владельца
   2026-12-14): правки редкие и атомарные, а распил на facade/cache/ACL создал
   бы три единицы стыков вместо одной. Пересечения параллельных workstream'ов
@@ -85,4 +90,6 @@ CLI `gws`/`gh`): аналитики имеют `filesystem_mode='all'`,
 
 `tests/unit/test_registry_and_ui_orchestration.py`,
 `tests/unit/test_checkpointer_fallback.py`,
+`tests/unit/agent_core/test_registry_binding.py`,
+`tests/unit/test_user_agents.py`,
 `tests/unit/agent_core/`.

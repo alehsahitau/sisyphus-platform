@@ -29,37 +29,34 @@ skills/
 4. Субагенты скиллов не наследуют и источников
    не получают — их контракт целиком в системном промпте.
 
-## Раскрытие action-инструментов по скиллу
+## Раскрытие инструментов по скиллу
 
-Скилл может скрывать свои action-инструменты до прочтения: имена перечисляются
-в `metadata.include_tools` frontmatter (space-separated строка, не YAML-список).
-deepagents `SkillsMiddleware` показывает такой инструмент модели только после
-успешного `read_file` этого `SKILL.md`; вызов до чтения отклоняется как
-неизвестный. Структурные read/статичные инструменты не скрываются — они нужны
-до выбора процедуры.
+`metadata.include_tools` frontmatter (space-separated строка, не YAML-список)
+перечисляет полный рабочий набор процедуры: и чтение, и действия. У
+`structured-plan` это `fetch_public_document propose_memory propose_procedure
+search_memory search_public_web`; контракт-тест проверяет формат, подмножество
+bundle агента и упоминание каждого имени в теле.
 
-Узкую связь задаёт composition root
-(`src/bootstrap/tools/skill_tool_disclosure.py`), а не `agent_core`; в текущей
-платформенной поставке allow-list раскрываемых инструментов пуст — ни один
-продуктовый скилл не скрывает action-инструменты, и все инструменты агента
-остаются видимыми. Механизм готов для будущих скиллов: пара «агент → skill →
-`include_tools`» объявляется в composition root, а не в `agent_core`.
+- **Общий агент `assistant`** использует штатный deferred-механизм deepagents:
+  обёртки внутреннего MCP-шлюза помечены
+  `extras={'defer_loading': True}` в его представлении, в стартовом запросе
+  модели их схем нет. `SkillsMiddleware` получает полный bundle как resolver:
+  после успешного `read_file` скилла перечисленные в `include_tools` обёртки
+  раскрываются, а `DeferredToolGateMiddleware` отклоняет вызов скрытого
+  инструмента до скилла/`tool_search` (`ToolSearchMiddleware` остаётся
+  запасным каналом и работает даже при `MCP_TOOL_SEARCH_ENABLED=false`).
+  При включённом `MCP_TOOL_SEARCH_NATIVE_ENABLED` и без fallback-провайдеров
+  гибридный поиск использует provider-native ветку для сертифицированной
+  прямой модели; гейт в этом режиме пропускает deferred-вызов, поскольку
+  раскрытие схем выполняет провайдер (scope шлюза и HITL сохраняются).
+  HITL (`HumanInTheLoopMiddleware`) не ослабляется: раскрытый write-инструмент
+  всё равно идёт через `interrupt_on`.
 
-`bootstrap/factories/agent_stack.py` до `with_required_tools` делит выбранный
-bundle на видимые и раскрываемые инструменты, снимает прежний
-`SkillsMiddleware` из `extra_middleware` (MCP `ToolSearchMiddleware` и прочие
-записи сохраняются) и ставит ровно один кастомный `SkillsMiddleware` с тем же
-backend'ом и источниками. `create_deep_agent` по-прежнему получает `skills=`,
-поэтому кастомный middleware заменяет встроенный по `.name`.
+`bootstrap/factories/agent_stack.py` для общего агента ставит
+`with_deferred_skill_tools` (кастомный `SkillsMiddleware` с backend'ом,
+источниками и полным bundle + гейт), затем `with_mcp_tool_search`.
 `interrupt_on`, `side_effect_tools`, `backend` и порядок инструментов не
 меняются.
-
-Выключатель — `AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE=false` (поле
-`AgentCapabilities.skill_tool_disclosure`, дефолт `true`, в
-`config/agents.toml` не дублируется). В выключенном режиме все инструменты
-снова видимы, а кастомный `SkillsMiddleware` удаляется: работает встроенный
-каталог скиллов без раскрытия. `true` в спеке — явное переопределение
-runtime-дефолта.
 
 ## Контракты
 
@@ -89,9 +86,9 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
 
 ## Набор скиллов (v1)
 
-| Скилл | Агенты | Назначение | `include_tools` |
+| Скилл | Агенты | Назначение | `include_tools` (рабочий набор) |
 |---|---|---|---|
-| `structured-plan` | assistant | структурированный план многошаговой задачи: наблюдаемые шаги, критерии готовности, честные статусы | — |
+| `structured-plan` | assistant | структурированный план многошаговой задачи: наблюдаемые шаги, критерии готовности, честные статусы | `fetch_public_document`, `propose_memory`, `propose_procedure`, `search_memory`, `search_public_web` |
 
 Каждый скилл сверен с bundle агента: контракт-тест запрещает упоминать
 инструмент, недоступный загрузившему скилл агенту. Поведенческая
@@ -114,9 +111,12 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
 - `tests/unit/agent_core/test_skills_backend.py` — контракт backend'а,
   маршрутизация композита, POSIX-валидация источников, сквозная сборка
   (секция скиллов в системном промпте первого вызова модели).
-- `tests/unit/bootstrap/test_skill_tool_disclosure.py` — mapping action-tools,
-  runtime-флаг и откат, отсутствие дубля middleware, скрытый вызов до чтения
-  и успешный recovery после `read_file`.
+- `tests/unit/agent_core/test_product_agent.py` — deferred-раскрытие скиллом,
+  гейт до чтения, `tool_search` при выключенном MCP-флаге, HITL после раскрытия,
+  native-гибрид для общего агента.
+- `tests/unit/bootstrap/test_skill_tool_disclosure.py` — установка
+  `SkillsMiddleware`/`DeferredToolGateMiddleware`, native-флаг гейта, отсутствие
+  дубля middleware, скрытый вызов до раскрытия.
 - `tests/contract/test_product_skills.py` — формат SKILL.md, layout ↔
-  источники без сирот, `metadata.include_tools` ⊆ bundle агента, упомянутые
-  инструменты ⊆ bundle агента.
+  источники без сирот, `metadata.include_tools` ⊆ bundle общего агента,
+  упомянутые инструменты ⊆ bundle.

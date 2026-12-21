@@ -90,5 +90,8 @@ i18n по `locale`; C-14 — `docs/reference/events.md` перечисляет �
 по сверке с кодом 2026-12-15 (принятое исключение без regression-теста),
 C-12/C-14 проверены. Открыты только
 owner-решения — разделы 7/9 срезов: consent-контур, PII-шифрование, OSV-акцепт
-react-router, visual-baselines CI, push:main, предсборка UI-образа, retention
-отозванных shares, клиентская телеметрия.
+react-router, visual-baselines CI, предсборка UI-образа, retention отозванных
+shares, клиентская телеметрия. Сверка 2026-12-21: `push:main` добавлен в CI
+(`.github/workflows/audit.yml`); Python 3.14.10-only, `ty` strict, `module_size`,
+миграции `271`–`273`, maintenance checksum-ledger и `retention_lag` закрыты
+синком `977243c..6b9693e7 + 32b27719` (детали — `CHANGELOG.md`).

@@ -1,7 +1,10 @@
 # ADR: PII at rest — слои шифрования и управление ключами
 
-**Статус:** proposed (2026-11-12). Код не реализован; документ фиксирует решение
-и границы первого среза.
+**Статус:** proposed (2026-11-12, сверка с кодом 2026-12-21). Шифрование
+PII at rest не начато; документ фиксирует предложенное решение и границы
+первого среза и ждёт owner decision (не удаляется до решения). Единственная
+реализованная часть — runtime-гард primitive string channels checkpoint
+(см. «Слой 2»).
 
 **Связанные документы:** [security](../arch/security.md),
 [deployment](../arch/deployment.md), [database catalog](../../db/catalog.toml),
@@ -170,7 +173,7 @@ sensitive). Затем: `app.run_inputs.prompt` и `secrets`,
 | `app.run_inputs`, `app.run_events` | `app.runs.user_id` по `run_id` |
 | `app.proposals`, `app.operations` | `user_id`, иначе `app.runs.user_id` |
 | `app.memories` | `user_id` |
-| `langgraph.checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, `store` | `app.conversations.user_id` по `thread_id`; Store — namespace обязан начинаться с `user_id`, иначе Store исключается до подтверждённого write-path |
+| `langgraph.checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, `store` | `app.conversations.user_id` по `thread_id`; Store — legacy-очистка, write-path новых пользовательских данных отсутствует; при появлении namespace обязан начинаться с `user_id`, иначе Store исключается |
 
 Если владелец не разрешается, запись/чтение шифрованного поля завершается
 контролируемой ошибкой (**fail-closed**), а не записью под общим ключом.

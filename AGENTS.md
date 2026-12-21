@@ -3,7 +3,8 @@
 Базовый agentic workspace: durable runs, HITL-подтверждения, память, цели,
 веб-поиск, голосовой ввод, поддержка и пользовательские MCP поверх Reflex UI и
 агентного ядра `deepagents.create_deep_agent`
-(LangChain/LangGraph), PostgreSQL, Arize Phoenix. Python 3.14.10 + `uv`.
+(LangChain/LangGraph), PostgreSQL, Arize Phoenix. Python 3.14.10
+(единственный поддерживаемый) + `uv` 0.14.0.
 
 Перед работой: `docs/README.md` (task routes; эксплуатация и роли —
 `docs/arch/deployment.md`) → только документы выбранного маршрута; план —
@@ -118,14 +119,10 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 - Вложенные кавычки через `cmd.exe /c` ломаются (`python -c "..."`). Для inline-кода
   используй `uv.exe run python -c "..."` или временный `.py`-файл.
 - `make.exe` — GNU Make 3.81 (GnuWin32), рецепты выполняются в `cmd.exe`.
-- `make.exe typecheck` использует `mypy --explicit-package-bases`: иначе
-  посторонний `__init__.py` выше репозитория (здесь —
-  `C:\Users\<winuser>\MyPrograms\__init__.py`) даёт `Source file found twice`.
-- **Общий `.mypy_cache` при параллельном workstream даёт фантомные ошибки.**
-  Два процесса с одним кэшем инкрементального mypy ловят десятки ложных
-  `Module not callable` в неизменённых файлах. Красный typecheck в общем
-  дереве сначала повтори с чистым кэшем или изолированным `--cache-dir`:
-  ошибки исчезли — виноват кэш, а не код.
+- `make.exe typecheck` запускает `ty check src tests scripts devtools/audit`:
+  type-check обязателен наравне с `ruff`; отдельного non-blocking обхода и
+  baseline нет. `mypy`/`typings/`/`ty-baseline.json` удалены, `devtools/agent`
+  проверяется своим strict-`ty` как отдельный проект.
 - **Версии библиотек — только факт из `uv.lock`/`.venv`.** Число из памяти
   или из чужого отчёта — гипотеза; в брифы и ревью версия входит вместе с
   командой сверки (например, `grep -A1 'name = "deepagents"' uv.lock`).
@@ -167,10 +164,11 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 
 | Задача | Команда |
 |---|---|
-| Зависимости | `uv.exe sync --frozen` (`make.exe deps`) |
-| Быстрый гейт | `make.exe check` = `ruff check` + `ruff format --check` + `mypy --explicit-package-bases src tests scripts` + semantic noise + observability + policy + `pytest tests/unit tests/contract` + coverage 75% (без БД и браузера) |
+| Зависимости | `uv.exe sync --locked` (`make.exe deps`) |
+| Быстрый гейт | `make.exe check` = `ruff check` + `ruff format --check` + `ty check src tests scripts devtools/audit` + semantic noise + observability + policy (`ruff_policy` + `module_size.py --check`) + `pytest tests/unit tests/contract` + coverage 75% + coverage floors (без БД и браузера) |
 | Полный гейт | `make.exe check-all` = `check` → `check-db` → `test-ui`; перед пушем обязателен |
 | Семантический шум | `uv.exe run python scripts/quality/semantic_noise.py [пути]` (правила — раздел 10) |
+| Политика подавлений и размера | `make.exe policy-check` (`scripts/quality/ruff_policy.py`, `scripts/quality/module_size.py --check`; порог 1000 строк, `MONOLITHS` пуст — `docs/arch/module_size.md`) |
 | Coverage | `make.exe coverage` |
 | Один тест | `uv.exe run pytest tests/unit/test_x.py::test_y -q` |
 | Быстрый контур без браузера | `uv.exe run pytest tests/unit tests/contract` |
@@ -203,8 +201,10 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 - Всё запускай через `uv`, а не системным Python.
 - Раскладка CLI-скриптов — `scripts/README.md`: группы `db/`, `ops/`, `load/`,
   `quality/`, `dev/`. Новый скрипт идёт в группу; в корне `scripts/` остаются
-  только `__init__.py` и общий `_errors.py`.
-- Меняешь `pyproject.toml` — обнови `uv.exe lock`; `uv.exe sync --frozen` намеренно
+  только `__init__.py`, `_errors.py` и bootstrap корня `_bootstrap.py`
+  (`pyproject.toml` + `REPO_ROOT`); общие примитивы quality-скриптов
+  (`Finding`, исключения, `LAYER_MATRIX`) — `scripts/quality/_common.py`.
+- Меняешь `pyproject.toml` — обнови `uv.exe lock`; `uv.exe sync --locked` намеренно
   падает, если lock-файл устарел.
 
 ## 2. Слои и границы
@@ -225,7 +225,27 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   `tests/contract/test_clean_architecture_contracts.py`
   и `tests/unit/domain/` — нарушение валит гейт.
 - Зависимости собираются только в `src/bootstrap/container.py`; UI вызывает
-  use cases, а не репозитории.
+  use cases, а не репозитории. `AppContainer` типизирован прикладными
+  портами/фасадами: поле, доступное UI, обязано иметь тип из `src.application`
+  (проверка по аннотациям, без `Any`, адаптеров и доменных портов);
+  `api_app`/`auth_app` строятся лениво; голосовой ввод идёт через
+  `SpeechTranscriptionService`/`SpeechTranscriptionPort`, а UI не читает
+  инфраструктурный `SpeechConfig`.
+- Канонический ACI-envelope инструментов — `application/shared/envelope.py`
+  (`ENVELOPE_KEYS`, `ERROR_ENVELOPE_KEYS` с `message` только у отказа,
+  `build_envelope`). Им собирают ответ `bootstrap/tools/tool_envelope.py` и
+  `shared/operations.py::operation_error`; `agent_core/mcp/tools.py` повторяет ту
+  же форму в строковом протоколе, потому что `agent_core` не импортирует
+  `application` (контракт — `tests/contract/test_tool_envelope_contract.py`).
+- Каталог подписей i18n ставит точка входа через
+  `src/infrastructure/config/i18n_files.install_catalog_files` до первого
+  `resolve`; файлового I/O и `tomllib` в `src/application` нет (контракт
+  `tests/contract/test_application_no_file_io.py`).
+- Новый модуль `src/**/*.py` — не длиннее 1000 строк; распил монолита сохраняет
+  публичный фасад и паттерн (`component-sections`, `state-facade`,
+  `projection-reducer`, `repository-slices` — `docs/arch/module_size.md`);
+  нарушение валит `make.exe check` и CI `gate`. Временный долг живёт только в
+  `MONOLITHS` с потолком, сейчас список пуст.
 - Три уровня настроек не путать: `AgentSpec` (продуктовый режим, `config/agents.toml`),
   `ProviderProfile` (подключение LLM, `config/llm.toml`), `HarnessProfile`
   (поведение рантайма под семейство моделей, `config/harness.toml`).
@@ -326,7 +346,33 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   подтверждения, права проверяются перед каждым вызовом; write/destructive идут
   через HITL. Ключ не хранится как настройка: только private-state сессии и
   кратковременный `app.run_inputs.secrets` (очищается после claim); в логи и
-  чекпоинт не попадает. `allow_data_egress` — декларация, не технический контроль.
+  чекпоинт не попадает. Каталог пользовательских MCP-инструментов и discovery
+  кэшируются на короткий TTL (5 с); локальная мутация сбрасывает снимок сразу,
+  сбой/смена схемы/ключа сбрасывает discovery, сырой токен в ключ и логи не
+  попадает. `allow_data_egress` — декларация, не технический контроль.
+- **Внутренний MCP-шлюз и deferred-инструменты.** Доменные инструменты
+  продуктовых агентов (`assistant`, `research_assistant`, `support_assistant`)
+  доставляет `InternalMCPGateway` in-process: без сокетов, портов, HTTP,
+  subprocess и записи сервера в `config/mcp.toml`; канонические имена без
+  префикса `mcp__`, скрытый `RunnableConfig`, JSON-envelope верхнего уровня,
+  metadata `{'mcp': {'server': 'sisyphus', 'internal': True}}`. Scope агента
+  фиксируется сборкой и проверяется на каждом вызове; скрытие схемы — не
+  авторизация, HITL и policy сохраняются. Обёртки `assistant` помечаются
+  `defer_loading`: схемы скрыты до чтения скилла (его `metadata.include_tools`)
+  или `tool_search`; `DeferredToolGateMiddleware` отклоняет вызов скрытого
+  инструмента, а в сертифицированной provider-native ветке пропускает только
+  при активном `native_tool_search` фактической модели (metadata/config его не
+  переопределяют). `ToolSearchMiddleware`/гибрид ставится при наличии
+  deferred-обёрток даже при `MCP_TOOL_SEARCH_ENABLED=false`; внешние MCP
+  остаются под `MCPConfig`. Явный `required_tools` (включая пустой кортеж)
+  не перезаписывается глобальным `TOOL_CRITICALITY`.
+- **LoopGuard и бюджеты.** `LoopGuardMiddleware` считает накопительно за запуск
+  точные вызовы `(agent_scope, thread_id, run_id, tool, sha256(args))` и
+  блокирует десятый одинаковый вызов (`loop_guard_threshold=10`); первая
+  блокировка восстановима (run не деградирует, инструменты остаются), вторая в
+  том же scope даёт `degraded(stuck_loop)` и synthesis без tools; side-effect
+  инструменты guard не блокирует. Дефолты — `model_call_limit=100`,
+  `tool_call_limit=200`; у субагента `model_call_limit=15`, `tool_call_limit=10`.
 - Удаление аккаунта — только владельцем; экспорт хранит метаданные, не файл.
 - Браузерный рендер страниц — только чтение (навигация и текст), без кликов и
   ввода; тот же SSRF-гард проверяет каждый запрос, контекст одноразовый и без
@@ -364,6 +410,20 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
 - Режим исполнения (`inprocess`/`worker`) един для инсталляции: не смешивай их на
   одной БД, иначе worker при reconcile вернёт чужие `running` в очередь на
   checkpoint-resume или пометит их `interrupted`.
+- **Порты запусков и очередь.** Heartbeat-тик читает lease/tombstone/cancel/steer
+  одним `heartbeat_status` (`UPDATE ... RETURNING`); фоновые проходы батчевые
+  (`get_many`, `expire_pending_many`, `list_run_ids_with_pending`) с fallback для
+  узких двойников. Redaction текста `app.run_messages` — единый SQL
+  `infrastructure/persistence/runs/message_redaction.py`; метрики
+  `app.run_metrics` — общий `run_metrics_sql.py`. На паузе `finalize` сливает
+  `resume_payload.budget` с существующими решениями в той же транзакции;
+  отдельного `save_resume_budget` нет. Замеры checkpoint/claim/finalize пишутся в
+  `app.run_metrics` (миграции `271`–`272`).
+- **Браузерный рендер** идёт на выделенном browser loop в отдельном потоке
+  (Proactor на Windows, selector на остальных платформах), чтобы selector-loop
+  приложения с async `psycopg` не лишал Playwright subprocess-транспорта; Uvicorn
+  на Windows использует `RecoveringSelectorEventLoop` с восстановлением
+  self-pipe. Синхронная reportlab-раскладка уходит в `asyncio.to_thread`.
 - `run_id` — серверный идентификатор, не `client_token`; `user_id` — из principal,
   не из payload клиента. MCP-серверы и инструменты — пользовательские данные,
   их выбор проверяется по владельцу в БД, а не по имени из запроса.
@@ -406,8 +466,26 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   UI), а не остановка стека. Новые entrypoints следуют тому же правилу.
 - Каталог наблюдаемости и приоритеты — `docs/audit/2026_12_observability_audit.md`;
   статус исправлений — `docs/audit/observability_remediation.md`.
-- Проверка политики: `uv run python scripts/quality/observability_lint.py` (L1 — `FATAL`
-  вне разрешённых файлов, L2 — `except` без лога и `noqa`).
+  `AcceptTurnUseCase` обёрнут в `trace_context` (`phase='accept'`), accept-логи
+  идут в `log_context`; auth-маршруты привязывают `log_context` для
+  login/register/logout/transcribe; `prompt_trace_context` на live-пути пишет
+  `prompt.name`/`prompt.version` в спан и `prompt_name`/`prompt_version` в
+  `log_context`; `/readyz` проверяет worker-контур (lock, lease, очередь) и
+  возвращает 503, если он недоступен.
+- Проверка политики: `uv run python scripts/quality/observability_lint.py`:
+  L1 (error) — `FATAL` вне разрешённых файлов; L2 (warning) — `except` без лога
+  и `noqa`, импортированный алиас логирующего helper'а учитывается; L3
+  (warning) — обработчик только контрольного потока (`CancelledError`/
+  `TimeoutError`/`StopAsyncIteration`) без лога и `contextlib.suppress(...)` без
+  `noqa`; гейт валит только L1.
+- **Хранение логов — вне приложения.** Приложение пишет только в `sys.stderr`
+  (`StreamHandler`), файлового sink и встроенной ротации нет. В `prod` —
+  JSON/`INFO`, `mask=true` fail-closed; `make up` пишет локальные append-only
+  логи в `logs/` без retention, compose отдаёт поток stdout/stderr драйверу
+  Docker. Production-контракт: хранение, ротацию и retention обеспечивает хост
+  или внешний коллектор (драйвер Docker с `max-size`/`max-file`, `journald`,
+  `fluentd`, `awslogs` и т.п.) в согласии с политикой PII; локальный `logs/` —
+  не долговременное хранилище ([deployment](docs/arch/deployment.md#логи-хранение-ротация-и-приватность)).
 - CLI-скрипты (`scripts/*`) с DSN/секретом в env санитизируют stderr: печатают
   `type(exc).__name__` и сообщение через общий санитайзер (DSN → `<dsn>`,
   пароль → `<secret>`); raw `str(exc)` запрещён.
@@ -448,7 +526,28 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   порядок: `db_manager.sh` отклоняет вклинивание). Приёмку миграции проверяй
   применением к существующей БД с живым ledger, а не только к свежей.
   Раскладка, ledger SHA-256, retention, backup/restore, роли release/runtime —
-  `db/AGENTS.md`.
+  `db/AGENTS.md`. `make db-verify` разбирает все SQL-файлы `db/` офлайн через
+  `sqlglot`; PL/pgSQL и unsupported DDL считаются `Command` и проверяются
+  применением к живой БД в CI `schema`.
+- **Maintenance-ledger и retention-lag.** `maintenance/*.sql` — repeatable:
+  `db_manager.sh cron`/`db-release` ведёт
+  `app.maintenance_migrations(path, checksum, applied_at, applied_count)`,
+  пропускает неизменённые файлы, переприменяет изменённые в одной транзакции и
+  останавливается на удалённом записанном файле; функции обязаны быть
+  идемпотентными. `060_retention_lag.sql` даёт read-only
+  `maintenance.retention_lag()` (15 возрастных зон платформы + срез
+  checkpoints/сирот), команда `db_manager.sh retention-lag` печатает backlog.
+  `make db-cleanup` печатает `result=<N|lock_busy> duration_ms=<ms>` (NULL при
+  занятом advisory-lock = `lock_busy`, отличимо от `0`). Runtime-роль читает
+  `app.maintenance_migrations` только read-only.
+- **Порядок restore drill.** `scripts/db/restore_drill.py` сохраняет
+  `restore → release → replay → verify` (release до replay: N-1 дамп ещё не
+  содержит новых таблиц), `db_upgrade_smoke.py` проверяет апгрейд N-1 → head.
+  `db_release.py` выдаёт runtime-роли DML на `app.*`, затем отзывает
+  INSERT/UPDATE/DELETE на `app.schema_migrations` и
+  `app.maintenance_migrations` (ledger read-only). Миграции `271`–`273` —
+  частичные индексы sweep'ов, timing-колонки `app.run_metrics` и удаление
+  дублирующего индекса (второй `DROP IF EXISTS` — безопасный no-op).
 - **Новая user-таблица.** Появление таблицы с данными пользователя — один шаг:
   миграция + запись в `db/catalog.toml` (владелец, tier, PII, retention, путь
   удаления, source) + путь в `account_data_registry` или sweep + contract-тест
@@ -543,16 +642,16 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   проверка прошла; покрытие измерено. Один уровень не означает следующий;
   статический аудит не называй прогоном. Coverage указывай только по
   артефакту измерения с командой, scope и SHA.
-- Не называй контур зелёным по unit/contract-подмножеству: CI разделён на
-  `gate` (lint/types/unit/contract), `devtools-agent` (свой gate toolkit),
-  `coverage` (unit/contract, порог 75), `coverage-db` (unit/contract +
-  integration с PostgreSQL, порог 75), `db-gate` (integration `--require-db`,
-  skip = fail), `restore-drill` (backup/restore в отдельную БД), `schema`
-  (синтаксис миграций, skip = fail), `audit` (зависимости, SBOM, OSV) и
-  `browser-acceptance` (E2E и Chromium-тесты с `--require-ui`) — предусловия
-  у них разные; `gate` и `coverage` идут на 3.12 и 3.14.10, DB/браузер/schema —
-  на 3.14.10, `devtools-agent` остаётся на 3.12; `ty` — core-baseline,
-  non-blocking, mypy остаётся обязательным;
+- Не называй контур зелёным по unit/contract-подмножеству: CI (10 job-ов)
+  разделён на `gate` (lint/format/unit/contract + политики), `ty` (обязательный
+  blocking full-scope type-check), `devtools-agent` (свой gate toolkit),
+  `coverage` (unit/contract, порог 75 и package floors), `coverage-db`
+  (unit/contract + integration с PostgreSQL, порог 75), `db-gate` (integration
+  `--require-db`, skip = fail), `restore-drill` (backup → отдельная БД →
+  restore → release → replay → verify), `schema` (синтаксис миграций, skip =
+  fail), `audit` (зависимости, SBOM, OSV) и `browser-acceptance` (E2E и
+  Chromium-тесты с `--require-ui`) — предусловия у них разные; все jobs идут
+  на 3.14.10 (раньше matrix давал 12 экземпляров из-за 3.12 + 3.14.10);
   `make check` — локальный полный прогон без обязательности БД. В отчёте
   перечисляй выполненные команды и skipped/blocked проверки с причиной.
 - Полный гейт упал на E2E: повтори целевой сценарий отдельно и укажи в отчёте
@@ -597,13 +696,30 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
 
 UI-процесс (`make reflex-run`) только принимает запуски; исполняет
 `make worker`; единственный канал — `app.run_events`. Специфика Reflex
-(`llms.txt`, периметр UI, версия 0.12.0, polling, Windows-рантайм,
+(`llms.txt`, периметр UI, версия 0.12.1, polling, Windows-рантайм,
 `docs/user/` как поставка, приёмка) — `src/ui_reflex/AGENTS.md`.
 
 - Смена типа элемента навигации (ссылка → кнопка меню) — изменение
   JS-контракта: в том же изменении обновляй `assets/*.js` (`data-nav`,
   `data-nav-href`), горячие клавиши и E2E. Иначе хоткей продолжает кликать
   ссылку, а нажимает кнопку меню.
+- **Единый конфиг внешнего вида** — `config/ui.toml`/`UiConfig`
+  (`src/infrastructure/config/ui.py`): тема, токены, `TYPE.*`, `LAYOUT`,
+  `COMPONENTS`; кегль текста берётся только из `TYPE.*` (литеральный
+  `font_size` и Radix `size='1…9'` у текстовых компонентов запрещены).
+  Распилы `chat/components`, `workspace/components/{settings,shell}`,
+  `workspace/state.py`, `projection/chat.py` (и `run_repository_postgres.py`
+  на backend) сохраняют публичные фасады; инспектор имеет 3 вкладки (план,
+  действия, параметры), RU `plan_progress` — «Готово {done} из {total} шагов».
+- **Клиентские оптимизации:** `assets/visible-poll.js` останавливает таймеры
+  скрытой вкладки (`data-visible-poll`, `data-poll-interval`) и опрашивает сразу
+  при возврате; `assets/anchors.{js,css}` подсвечивают активный якорь
+  (`data-anchor-nav`); `chat/wire.py` публикует ленту `timeline`/`streaming_text`
+  без лишних присваиваний. Стартеры `plan`/`memory`/`web` (`use_starter`)
+  заполняют черновик локализованным промптом и не меняют агента; переключатель
+  агентов скрыт при одном варианте (`show_agent_switcher = len(agent_options) > 1`;
+  платформенный каталог — `assistant`, плюс `support_assistant` при включённом
+  флаге).
 - **Геометрия и приёмочные ловушки UI** (Radix-тултипы, ghost-кнопки в
   скроллящихся контейнерах, замеры `scrollWidth`/`clientWidth`,
   `getBoundingClientRect` вместо `locator.bounding_box`) — канон в
@@ -663,7 +779,7 @@ UI-процесс (`make reflex-run`) только принимает запус
   через `git hash-object --stdin --path=<путь>` + `git update-index --cacheinfo`;
   чужие правки остаются в рабочем дереве нетронутыми. Доказательством служит
   только гейт на экспорте индекса (`git checkout-index -a --prefix=<tmp>` +
-  pytest/mypy в экспорте): прогон по рабочему дереву проверяет не то
+  pytest/ty в экспорте): прогон по рабочему дереву проверяет не то
   содержимое, которое попадёт в коммит. Pre-commit hook частичный staging
   блокирует; штатный обход — `git commit --no-verify` (заявлен в самом hook'е),
   и каждое его использование раскрывается в отчёте вместе с результатом
@@ -675,6 +791,31 @@ UI-процесс (`make reflex-run`) только принимает запус
   чужие контейнеры не останавливай и чужие volumes не удаляй.
 - `Makefile` рассчитан на Windows `cmd.exe` + GnuWin32 `make 3.81`: никаких
   bash-конструкций (`&&`, `export`, `rm -rf`) в рецептах. POSIX-скрипты — через `sh`.
+
+## 7.1. Синхронизация с Sisyphus
+
+- Исходный Sisyphus — только чтение; правки и коммиты туда не вносятся.
+  Перед синком фиксируй SHA отсечки и фактический HEAD/снимок источника; ветки
+  источника могут разойтись (`local` ahead/behind `remote` при общем предке),
+  поэтому remote-only коммиты переносятся отдельным учётом, а не теряются.
+- Работай по diff'ам и снимкам: не копируй файлы целиком, если в платформе уже
+  есть эквивалент или адаптация. 16 CRLF-файлов источника — шум, их не переноси.
+- Сохраняй платформенные фиксы и переименования: `context_ref`,
+  `allow_data_egress`, `product_tools`, `storage_backend`, таксономию
+  `task.*`/`communication.*`, namespace `platform.*`, агентов `assistant` /
+  `support_assistant` / `research_assistant`, скилл `structured-plan`,
+  sha256 checkout, 10 CI job-ов/3.14.10, coverage floors, порядок
+  `restore_drill`, `module_size` и локальные UI-фиксы (3 вкладки инспектора,
+  RU `plan_progress`, отсутствие экранов исходного продукта).
+- Прикладные домены, спеки, скиллы, промпты и продуктовые UI-сценарии
+  источника, не входящие в платформу, не переносятся; движковые механизмы
+  адаптируются к платформенным именам. Новые строки документации и кода не
+  должны возвращать удалённую предметную терминологию (кроме провенанса
+  ADR-0001 и genesis-записи `CHANGELOG.md`).
+- После переноса проверяй исключения по контракт-тестам (`test_product_skills`,
+  `test_db_catalog`, `test_agent_capabilities_contract`) и сканом добавленных
+  строк на предметную лексику; гейты и приёмку синка перечисляй в отчёте с
+  командами.
 
 ## 7a. Чистота после работы
 
@@ -750,10 +891,12 @@ release-артефакт). Перед удалением проверь влад
       доказательством.
 - [ ] Временные файлы убраны; оставленные артефакты названы с назначением.
 - [ ] Проведено независимое ревью саб-агентом по области: `code-reviewer`
-      (Beam Contributor `#max`, процедура — skill `platform-code-review`) для backend,
-      агентного рантайма, SQL и архитектуры; `ui-reviewer` (Hy4 Flash Free
-      `#high`, у модели только `none`/`high`) — проверка корректности
-      отображения: состояния экрана, видимость, контраст и темы, адаптивность,
+      (Beam Contributor `#max` — `opencode-go/beam-contributor#max`, процедура —
+      skill `platform-code-review`) для backend, агентного рантайма, SQL и
+      архитектуры; `ui-reviewer` (Hy4 Flash `#high` —
+      `opencode-go/hy4-flash#high`, fallback `opencode/hy4-flash-free#high`;
+      у модели только `none`/`high`) — проверка корректности отображения:
+      состояния экрана, видимость, контраст и темы, адаптивность,
       доступность, тексты. `ui-reviewer` не предлагает рефакторинг и
       перестройку кода. Смешанное изменение ревьюят оба. Beam Contributor всегда
       запускается в варианте `#max`, `#high` для него не используем. Ревьюер
@@ -833,8 +976,9 @@ scripts/quality/semantic_noise.py [пути]`; ошибки (N1, N1b, N2 ≥ 4 �
 
 ## 11. Dev-toolkit агента (`devtools/agent`)
 
-Отдельный read-only проект с собственным gate (`make.exe agent-toolkit-check`);
-основной канал — MCP (`sisyphus`/`playwright`/`phoenix` плюс внешний `github`),
+Отдельный read-only проект на Python 3.14 со своим `uv.lock` и strict-`ty`
+(`make.exe agent-toolkit-check`: ruff + format + ty strict + pytest); основной
+канал — MCP (`sisyphus`/`playwright`/`phoenix` плюс внешний `github`),
 без PII и секретов, честные `skipped`/`blocked`, чужие процессы не убиваются.
 Запись GitHub MCP в удалённый репозиторий — заголовок и тело PR, комментарии,
 review, создание PR — требует ручного подтверждения: правило `github_* → ask`

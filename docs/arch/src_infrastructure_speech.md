@@ -53,5 +53,9 @@ Web Speech API — тоже внешний сервис. Локальная мо
 
 `POST /api/transcribe` (`src/ui_reflex/auth/routes.py`): обязательный
 `X-Sisyphus-CSRF`, серверная сессия, тело-стрим с обрывом на пределе размера,
-ответ `{ok, text}` с `Cache-Control: no-store`. Модель и база не нужны, чтобы
+ответ `{ok, text}` с `Cache-Control: no-store`. HTTP-граница работает с
+прикладным фасадом `SpeechTranscriptionService` (`src/application/speech/`):
+он отдаёт `max_audio_bytes` и `transcribe` через
+`SpeechTranscriptionPort`, поэтому UI не читает `WhisperTranscriber.config` и
+не зависит от инфраструктурного конфига. Модель и база не нужны, чтобы
 отклонить запрос: проверки идут раньше инференса.

@@ -4,8 +4,9 @@
 durable-запуски в отдельном worker, а любые значимые действия предлагает
 как подтверждения и применяет только после вашего решения.
 
-**Стек:** Python 3.14.10 · `uv` · Reflex 0.12.0 · deepagents (LangChain/LangGraph) ·
-PostgreSQL 16 · Arize Phoenix (опционально).
+**Стек:** Python 3.14.10 · `uv` 0.14.0 · Reflex 0.12.1 · deepagents 0.7.53
+(LangChain 1.7.0 / LangGraph 1.3.5) · PostgreSQL 16 · Arize Phoenix v23.2.0
+(опционально).
 **Запуск:** `make.exe up` → <http://localhost:8913> · **Документация:**
 [docs/README.md](docs/README.md)
 
@@ -63,8 +64,8 @@ PostgreSQL 16 · Arize Phoenix (опционально).
 
 ## Быстрый старт
 
-Нужны Python 3.14.10 + `uv`, Docker (PostgreSQL и Phoenix) и Chromium только для
-E2E. Если репозиторий на Windows-хосте, а шелл в WSL — вызывайте `uv.exe`,
+Нужны Python 3.14.10 + `uv` 0.14.0, Docker (PostgreSQL и Phoenix) и Chromium
+только для E2E. Если репозиторий на Windows-хосте, а шелл в WSL — вызывайте `uv.exe`,
 `make.exe`, `git.exe`: голые имена там не резолвятся.
 
 ```sh
@@ -85,15 +86,15 @@ UI). Откройте <http://localhost:8913>; bootstrap-пользовател�
 `make.exe stand-logs` — состояние и логи.
 
 ```sh
-make.exe check     # ruff, format, mypy, policy-линты, unit+contract, coverage ≥ 75%
+make.exe check     # ruff, format, ty, policy-линты, unit+contract, coverage ≥ 75%
 make.exe check-db  # integration на живом PostgreSQL, skip = fail
 make.exe test-ui   # Playwright E2E + Chromium-тесты; нужны PostgreSQL и Chromium
 ```
 
 Перед пушем — `make.exe check-all` (check → check-db → test-ui).
-CI повторяет это job'ами `gate` и `coverage` (матрица 3.12 + 3.14.10),
-`devtools-agent` (3.12), `coverage-db`, `db-gate`, `schema`, `restore-drill`,
-`browser-acceptance`, `audit`; `ty` — дополнительный non-blocking core-check.
+CI повторяет это job'ами `gate` и `coverage` (Python 3.14.10),
+`devtools-agent` (3.14.10), `ty` (blocking full-scope), `coverage-db`,
+`db-gate`, `schema`, `restore-drill`, `browser-acceptance`, `audit`.
 
 ## Как проходит запуск
 
