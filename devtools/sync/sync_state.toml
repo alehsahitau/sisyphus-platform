@@ -1,0 +1,12 @@
+# Состояние последнего синхронизированного среза Sisyphus.
+# Обновляется devtools.sync record после зелёных гейтов и push.
+schema_version = 1
+
+[state]
+updated_at = "2026-12-21"
+source_common_base_commit = "977243c9bcfee548619848d312014c7d05eb402a"
+source_local_commit = "6b9693e70dadc41e82ac3580814d006890f370fc"
+source_remote_commit = "32b2771984eeb7d5a0b07c32368e183dc79fea5a"
+platform_previous_commit = "ce48059aa9c82903af8f8496a46d8228f5c1cffb"
+platform_synced_commit = "5c383360a00935190490680c0f39853c06cb0a3d"
+platform_mirror_commit = "8a20d7b97604d15d2819c73c6bab6bb9b4738ebd82f6af358bc718aa9e443cfd"

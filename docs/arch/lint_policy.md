@@ -36,7 +36,10 @@ uv.exe run pytest tests/unit/test_ruff_policy.py -q # гейт: синтетик
 `project_structure.py` и `REPO_ROOT` через `scripts/_bootstrap.py`.
 `tests/unit/test_scripts_bootstrap_common.py` проверяет общий корень,
 единый вид находки, границы исключений и совпадение `LAYER_MATRIX` с
-контрактной матрицей слоёв.
+контрактной матрицей слоёв. `devtools/sync` входит в тот же охват `ruff`/`ty`,
+что и `devtools/audit`; предметный скан `scripts/quality/domain_trace.py`
+исполняется отдельным quality-гейтом с правилами в
+`devtools/sync/sync_rules.toml` (устройство — `docs/arch/devtools_sync.md`).
 
 ## Что считается статическим источником
 

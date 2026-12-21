@@ -71,6 +71,7 @@ ignore = [
 "scripts/**" = ["T20", "D"]
 "devtools/audit/**" = ["T20"]  # CLI печатает отчёты в stdout
 "devtools/bench/**" = ["T20"]  # CLI печатает локальные отчёты в stdout
+"devtools/sync/**" = ["T20"]  # CLI синка печатает отчёты в stdout
 "**/*.ipynb" = ["T20", "E402", "D"]
 
 [lint.pydocstyle]

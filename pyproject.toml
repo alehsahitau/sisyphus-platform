@@ -112,7 +112,7 @@ precision = 1
 python-version = "3.14"
 
 [tool.ty.src]
-include = ["src", "tests", "scripts", "devtools/audit"]
+include = ["src", "tests", "scripts", "devtools/audit", "devtools/sync"]
 respect-ignore-files = true
 
 [tool.ty.rules]

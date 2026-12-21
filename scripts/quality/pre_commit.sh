@@ -90,7 +90,7 @@ if [ "$mode" = "staged" ]; then
 else
     run "$UV_BIN" run ruff check .
     run "$UV_BIN" run ruff format --check .
-    run "$UV_BIN" run ty check src tests scripts devtools/audit
+    run "$UV_BIN" run ty check src tests scripts devtools/audit devtools/sync
     if [ "$quiet" = "yes" ]; then
         noise=$("$UV_BIN" run python scripts/quality/semantic_noise.py 2>&1) || {
             echo "$noise"
@@ -102,6 +102,7 @@ else
         }
     else
         run "$UV_BIN" run python scripts/quality/semantic_noise.py
+        run "$UV_BIN" run python scripts/quality/domain_trace.py --check
         run "$UV_BIN" run python scripts/quality/observability_lint.py
     fi
 fi

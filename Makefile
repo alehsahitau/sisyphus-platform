@@ -38,6 +38,10 @@ ENV_LOCAL_DOCKER = $(CURDIR)/$(ENV_LOCAL)
 ENV_PROD      = $(ENV_DIR)/.env.prod
 ENV_PROD_DOCKER = $(CURDIR)/$(ENV_PROD)
 
+# Снимки и брифы синка Sisyphus пишутся вне репозитория (devtools.sync это проверяет).
+SYNC_OUT    ?= ../sisyphus-sync-snapshots
+SYNC_BRIEFS ?= ../sisyphus-sync-briefs
+
 # Prod-like стенд целиком в Docker: сборка образов приложения + S3/Phoenix/
 # PostgreSQL/nginx. Отдельно от `up`, который держит инфраструктуру в compose,
 # а UI/worker запускает процессами хоста.
@@ -51,7 +55,7 @@ STAND_WORKERS ?= 1
 
 DB_MGR = $(SH) scripts/db/db_manager.sh
 
-.PHONY: help up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import
+.PHONY: help up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import sync-status sync-plan sync-snapshot sync-briefs sync-verify sync-record sync-mirror sync-domain-trace sync-db-check sync-gates
 
 help:
 	@echo Available targets:
@@ -87,7 +91,7 @@ help:
 	@echo   test               run pytest suite
 	@echo   test-ui            run Playwright E2E acceptance tests for Reflex UI
 	@echo   playwright-install install Chromium browser for Playwright E2E tests
-	@echo   check              ruff check + format --check + ty + semantic noise + observability lint + noqa policy + pytest + coverage
+	@echo   check              ruff check + format --check + ty + semantic noise + domain trace + observability lint + noqa policy + pytest + coverage
 	@echo   policy-check       политика подавлений PLC0415/S608 и размера модулей (scripts/quality/{ruff_policy,module_size}.py)
 	@echo   check-fast         быстрый gate: lint, format, ty, semantic noise, observability lint, contract tests
 	@echo   check-db           обязательный DB-gate: схема + все integration-тесты, skip без БД = fail
@@ -115,6 +119,16 @@ help:
 	@echo   agent-mcp          stdio MCP-сервер dev-toolkit (для клиента, не для человека)
 	@echo   agent-ui-status    preflight UI и активная браузерная сессия
 	@echo   agent-ui-release   снять свой lock браузерной сессии
+	@echo   sync-status        состояние источника Sisyphus относительно sync_state
+	@echo   sync-plan          план переноса: файлы, кластеры, исключения, блокеры
+	@echo   sync-snapshot      read-only снимки refs и diff вне репозитория
+	@echo   sync-briefs        брифы worker/reviewer/кластеров вне репозитория
+	@echo   sync-verify        проверка дерева, diff-check, лексики и гейтов
+	@echo   sync-record        обновить sync_state после зелёных гейтов и push
+	@echo   sync-mirror        перенести коммиты в push-зеркало и запушить
+	@echo   sync-domain-trace  quality-скан предметной лексики и мёртвых UI-токенов
+	@echo   sync-db-check      сверка SQL источника с каталогом и схемой платформы
+	@echo   sync-gates         план затронутых гейтов по изменённым путям
 	@echo   down               stop containers
 	@echo   stand              собрать и поднять весь стек в Docker (s3, phoenix, postgres, UI, workers) на https://localhost:8443
 	@echo   stand-build        только собрать образы prod-like
@@ -251,7 +265,7 @@ fmt:
 	$(UV) run ruff format .
 
 typecheck:
-	$(UV) run ty check src tests scripts devtools/audit
+	$(UV) run ty check src tests scripts devtools/audit devtools/sync
 
 # DB-gate: явная тестовая база. Без переменной — понятная инструкция, а не
 # трейсбек pytest; fallback на dev-DSN запрещён.
@@ -283,6 +297,7 @@ hooks-check:
 check: lint typecheck
 	$(UV) run ruff format --check .
 	$(UV) run python scripts/quality/semantic_noise.py
+	$(UV) run python scripts/quality/domain_trace.py --check
 	$(UV) run python scripts/quality/observability_lint.py
 	$(MAKE) policy-check
 	$(MAKE) coverage
@@ -373,6 +388,36 @@ agent-ui-status:
 
 agent-ui-release:
 	$(UV) run --project devtools/agent --frozen python -m sisyphus_devtools ui release
+
+sync-status:
+	$(UV) run python -m devtools.sync status $(ARGS)
+
+sync-plan:
+	$(UV) run python -m devtools.sync plan $(ARGS)
+
+sync-snapshot:
+	$(UV) run python -m devtools.sync snapshot --out "$(SYNC_OUT)" $(ARGS)
+
+sync-briefs:
+	$(UV) run python -m devtools.sync briefs --out "$(SYNC_BRIEFS)" $(ARGS)
+
+sync-verify:
+	$(UV) run python -m devtools.sync verify $(ARGS)
+
+sync-record:
+	$(UV) run python -m devtools.sync record $(ARGS)
+
+sync-mirror:
+	$(UV) run python -m devtools.sync mirror $(ARGS)
+
+sync-domain-trace:
+	$(UV) run python scripts/quality/domain_trace.py --check
+
+sync-db-check:
+	$(UV) run python -m devtools.sync db-check $(ARGS)
+
+sync-gates:
+	$(UV) run python -m devtools.sync gates $(ARGS)
 
 sandbox-up: env
 	$(UV) run python -m scripts.dev.sandbox_ctl prepare

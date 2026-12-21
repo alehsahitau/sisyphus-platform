@@ -30,6 +30,7 @@
 | Спроектировать или изменить UX/UI | [agentic_ux](reference/agentic_ux.md) — состояния операции, HITL, evidence, a11y и performance |
 | Безопасность и приватность | [security](arch/security.md) → [src_agent_core_mcp](arch/src_agent_core_mcp.md) → [src_application_user_mcp](arch/src_application_user_mcp.md) |
 | Деплой и эксплуатация | [deployment](arch/deployment.md) → [devtools_audit](arch/devtools_audit.md) → [plan](plans/plan.md) |
+| Повторяющийся синк Sisyphus | [devtools_sync](arch/devtools_sync.md) → [CHANGELOG](../CHANGELOG.md) |
 | Скрипты и операторские команды | `scripts/README.md` (группа, назначение, кто вызывает) → [deployment](arch/deployment.md) |
 | Пользовательская справка | [user/README](user/README.md) — это поставка внутри образа UI |
 | Помощь и диагностика запуска | [src_application_support](arch/src_application_support.md) → [src_bootstrap](arch/src_bootstrap.md) → [src_agent_core_agents](arch/src_agent_core_agents.md) |
@@ -83,6 +84,7 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_domain](arch/src_domain.md) — сущности, value objects, порты и инварианты домена.
 - [security](arch/security.md) — периметр UI, auth-вектор, приватность и чек-лист внешнего доступа.
 - [devtools_audit](arch/devtools_audit.md) — контур аудита: зависимости, SBOM, perf, mutation.
+- [devtools_sync](arch/devtools_sync.md) — повторяющийся синк Sisyphus: state, plan/briefs, verify/domain-trace, mirror, db-check и gates.
 - [src_bootstrap](arch/src_bootstrap.md) — composition root, порядок сборки и границы.
 - [src_agent_core_models](arch/src_agent_core_models.md) — `ProviderProfile` → модель, кэш, конструкторы, health-check.
 - [src_agent_core_harness](arch/src_agent_core_harness.md) — `HarnessProfile`, схемы/`think`, fallback, rate limiting.

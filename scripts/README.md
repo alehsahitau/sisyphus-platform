@@ -41,6 +41,7 @@
 | `quality/` | `coverage_floors.py` | Нижние пороги покрытия 75% по критическим пакетам (`runs`, `approvals`, `domain`, `http`, `masking`, `projection`) из `coverage.json`: exit 1 при нарушении порога или отсутствии пакета, exit 2 при нечитаемом/некорректном отчёте | `Makefile coverage`, `Makefile coverage-db`, CI (`coverage`, `coverage-db`) |
 | `quality/` | `ruff_policy.py` | Политика подавлений `PLC0415`/`S608` (AST + `tokenize`) | `Makefile policy-check` (внутри `check`), CI (`gate`), `tests/unit/test_ruff_policy.py` |
 | `quality/` | `module_size.py` | Политика размера модулей `src/`: порог 1000 строк, `MONOLITHS` с потолками и паттернами распила (M1–M4) | `Makefile policy-check` (внутри `check`), CI (`gate`), `tests/contract/test_module_size.py`, `tests/unit/test_module_size.py` |
+| `quality/` | `domain_trace.py` | Обёртка над `devtools.sync.domain_trace`: предметная лексика, исключённые пути и мёртвые ключи `[components]` `config/ui.toml`; провенанс — в `sync_rules.toml` | `Makefile check`, CI (`gate`), полный режим `pre_commit.sh`, `make sync-domain-trace` |
 | `quality/` | `project_structure.py` | Read-only карта `src/`: пакеты и LOC, граф импортов, метрики Martin, циклы, нарушения слоёв, недостижимые модули | агент или оператор вручную |
 | `quality/` | `pre_commit.sh` | Быстрый гейт; `--staged` — режим git-хука | `Makefile check-fast`, git-хук `pre-commit` |
 | `quality/` | `install_hooks.py` | Установка и проверка git-хука | `Makefile hooks-install`, `hooks-check` |
@@ -91,6 +92,13 @@ mutation score через `--min-score`/`--fail-under` (алиасы) или
 `SISYPHUS_MUTATION_MIN_SCORE`; без порога baseline только печатает score и
 завершается успешно, ниже порога — exit 1.
 
+`quality/domain_trace.py --check` — тонкая обёртка над
+`devtools.sync.domain_trace`: сканирует tracked-дерево или добавленные строки
+diff на предметную лексику, исключённые пути и мёртвые ключи `[components]`
+`config/ui.toml`; провенанс ADR-0001, `CHANGELOG.md` и сам конфиг правил
+разрешены `scan.allowed_provenance`. Устройство и команды синка —
+`docs/arch/devtools_sync.md`.
+
 ## Контракты
 
 - **Запуск.** Python-скрипты запускаются и как `python scripts/<группа>/<имя>.py`,
@@ -102,6 +110,6 @@ mutation score через `--min-score`/`--fail-under` (алиасы) или
   зелёный отчёт.
 - **Гейты.** `ruff check .` покрывает подпапки (`db/` в `extend-exclude`
   записан со слэшем — иначе линт молча выпал бы), `ty` проверяет `scripts`
-  наравне с `src`/`tests` (полный охват — `ty check src tests scripts devtools/audit`).
+  наравне с `src`/`tests` (полный охват — `ty check src tests scripts devtools/audit devtools/sync`).
 - **Путь в `Makefile`, CI, `compose*.yml`, `Dockerfile` и документации** меняется
   тем же изменением, что и перенос файла: оператор не должен искать новое имя.

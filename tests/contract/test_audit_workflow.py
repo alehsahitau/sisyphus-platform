@@ -61,17 +61,25 @@ def test_gate_runs_unit_and_contract_tests() -> None:
 def test_gate_typecheck_uses_ty_and_not_mypy() -> None:
     """Обязательный `gate` проверяет типы через ty в полном охвате."""
     commands = '\n'.join(_run_commands(_workflow()['jobs']['gate']))
-    pattern = re.compile(r'\bty\s+check\s+src\s+tests\s+scripts\s+devtools/audit\b')
+    pattern = re.compile(r'\bty\s+check\s+src\s+tests\s+scripts\s+devtools/audit\s+devtools/sync\b')
 
     assert pattern.search(commands), commands
     assert 'mypy' not in commands
+
+
+def test_gate_runs_domain_trace_quality_scan() -> None:
+    """`gate` сканирует предметную лексику, исключённые пути и мёртвые UI-токены."""
+    commands = _run_commands(_workflow()['jobs']['gate'])
+    pattern = re.compile(r'\bpython\s+scripts/quality/domain_trace\.py\s+--check\b')
+
+    assert any(pattern.search(command) for command in commands), commands
 
 
 def test_ty_job_is_blocking_and_covers_full_scope() -> None:
     """Отдельный job `ty` обязателен и проверяет тот же полный охват."""
     job = _workflow()['jobs']['ty']
     commands = '\n'.join(_run_commands(job))
-    pattern = re.compile(r'\bty\s+check\s+src\s+tests\s+scripts\s+devtools/audit\b')
+    pattern = re.compile(r'\bty\s+check\s+src\s+tests\s+scripts\s+devtools/audit\s+devtools/sync\b')
 
     assert not job.get('continue-on-error', False)
     assert pattern.search(commands), commands

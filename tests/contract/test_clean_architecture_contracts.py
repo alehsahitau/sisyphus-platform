@@ -993,7 +993,7 @@ def test_concrete_adapters_satisfy_domain_and_application_protocols() -> None:
     `isinstance` проверяет структурное наличие членов протокола, а не сигнатуры
     методов. Поэтому здесь же исполняется статическая проба присваивания
     адаптеров переменным типа порта, а конформность сигнатур доказывает
-    `make typecheck` (`ty check src tests scripts devtools/audit`).
+    `make typecheck` (`ty check src tests scripts devtools/audit devtools/sync`).
     """
     container = build_test_container()
 

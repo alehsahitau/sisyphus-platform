@@ -119,7 +119,7 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 - Вложенные кавычки через `cmd.exe /c` ломаются (`python -c "..."`). Для inline-кода
   используй `uv.exe run python -c "..."` или временный `.py`-файл.
 - `make.exe` — GNU Make 3.81 (GnuWin32), рецепты выполняются в `cmd.exe`.
-- `make.exe typecheck` запускает `ty check src tests scripts devtools/audit`:
+- `make.exe typecheck` запускает `ty check src tests scripts devtools/audit devtools/sync`:
   type-check обязателен наравне с `ruff`; отдельного non-blocking обхода и
   baseline нет. `mypy`/`typings/`/`ty-baseline.json` удалены, `devtools/agent`
   проверяется своим strict-`ty` как отдельный проект.
@@ -165,7 +165,7 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 | Задача | Команда |
 |---|---|
 | Зависимости | `uv.exe sync --locked` (`make.exe deps`) |
-| Быстрый гейт | `make.exe check` = `ruff check` + `ruff format --check` + `ty check src tests scripts devtools/audit` + semantic noise + observability + policy (`ruff_policy` + `module_size.py --check`) + `pytest tests/unit tests/contract` + coverage 75% + coverage floors (без БД и браузера) |
+| Быстрый гейт | `make.exe check` = `ruff check` + `ruff format --check` + `ty check src tests scripts devtools/audit devtools/sync` + semantic noise + domain trace + observability + policy (`ruff_policy` + `module_size.py --check`) + `pytest tests/unit tests/contract` + coverage 75% + coverage floors (без БД и браузера) |
 | Полный гейт | `make.exe check-all` = `check` → `check-db` → `test-ui`; перед пушем обязателен |
 | Семантический шум | `uv.exe run python scripts/quality/semantic_noise.py [пути]` (правила — раздел 10) |
 | Политика подавлений и размера | `make.exe policy-check` (`scripts/quality/ruff_policy.py`, `scripts/quality/module_size.py --check`; порог 1000 строк, `MONOLITHS` пуст — `docs/arch/module_size.md`) |
@@ -188,6 +188,7 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 | БД | `make.exe db-up`, `db-setup`, `db-release`, `db-backup`, `db-restore FILE=`, `db-status`, `db-verify` |
 | Аудит проекта | `make.exe audit` = deps + deps-all + OSV + SBOM; по видам: `audit-deps`, `audit-osv`, `audit-sbom`, `audit-perf`, `audit-mutation`; артефакты в `logs/devtools/audit/` |
 | Dev-toolkit | `make.exe agent-doctor` / `agent-check` / `agent-diagnose RUN_ID=<id>`; MCP и подключение клиентов — `devtools/agent/AGENTS.md` |
+| Синк Sisyphus | `make.exe sync-status/plan/snapshot/briefs/verify/record/mirror/db-check/gates`; пакет `devtools/sync`, правила — `sync_rules.toml`, состояние — `sync_state.toml`, документ — `docs/arch/devtools_sync.md` |
 | Phoenix | `make.exe phoenix-up` → :6006; хранилище — SQLite в своём volume, не БД приложения |
 
 - `make.exe check` — контур без БД и браузера: `coverage` внутри вызывает
@@ -816,6 +817,20 @@ UI-процесс (`make reflex-run`) только принимает запус
   `test_db_catalog`, `test_agent_capabilities_contract`) и сканом добавленных
   строк на предметную лексику; гейты и приёмку синка перечисляй в отчёте с
   командами.
+- Повторяющийся синк автоматизирован пакетом `devtools/sync` (CLI
+  `python -m devtools.sync`; `make.exe sync-*`). Единый источник правил —
+  `devtools/sync/sync_rules.toml` (исключения, переименования, адаптации,
+  кластеры владения, модели, лексикон и разрешённый провенанс), состояние
+  последнего среза — `devtools/sync/sync_state.toml`.
+- Рабочий порядок: `status` → `plan` → `snapshot`/`briefs` → перенос по
+  кластерам с worker/reviewer-брифами → `verify` и затронутые `gates` →
+  `domain-trace` и `db-check` → зелёные гейты → `mirror` → `record`.
+  `mirror` переносит коммиты снимками деревьев, сверяет SHA-256 сырых blob'ов
+  (включая SHA-256 push-зеркало), проверяет tree parity и пушит только
+  fast-forward после повторной сверки remote SHA; частичный push запрещён.
+  `domain-trace` входит в `make check` и CI `gate`; `db-check` сверяет
+  таблицы, views, индексы, maintenance-функции и retention-зоны источника с
+  каталогом и SQL платформы. Детали — `docs/arch/devtools_sync.md`.
 
 ## 7a. Чистота после работы
 
@@ -987,3 +1002,12 @@ review, создание PR — требует ручного подтвержд
 изменений (`push_files`, `git.exe push`) разрешена решением владельца. Полные
 правила, команды и подключение MCP-клиентов — `devtools/agent/AGENTS.md` и
 `docs/arch/devtools_agent.md`.
+
+Рядом живут самостоятельные devtools-пакеты `devtools/audit`, `devtools/bench`
+и `devtools/sync`: они не импортируются из `src/`, не входят в продуктовый
+образ и проверяются общим `ruff`/`ty` (кроме отдельного проекта
+`devtools/agent`). Для `devtools/sync` quality-гейт
+`scripts/quality/domain_trace.py --check` исполняется в `make check`, CI `gate`
+и полном режиме `pre_commit.sh`; конфиг и состояние —
+`devtools/sync/sync_rules.toml` и `devtools/sync/sync_state.toml`, команды —
+`python -m devtools.sync`. Документ — `docs/arch/devtools_sync.md`.

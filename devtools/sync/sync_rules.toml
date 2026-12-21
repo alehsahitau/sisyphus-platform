@@ -1,0 +1,386 @@
+# Правила синка Sisyphus → sisyphus-platform (devtools.sync).
+# Машиночитаемый источник для plan/verify/mirror/briefs/domain-trace.
+schema_version = 1
+
+[source]
+repo_default = "../sisyphus"
+origin_url = "https://github.com/alehsahitau/sisyphus.git"
+branch = "feat/new-sisyphus-capabilities"
+
+[mirror]
+repo_default = "../../sisyphus-platform-push"
+remote_url = "https://github.com/alehsahitau/sisyphus-platform.git"
+branch = "main"
+commit_name = "byaku"
+commit_email = "byaku@users.noreply.github.com"
+
+[state]
+path = "devtools/sync/sync_state.toml"
+
+[scan]
+allowed_provenance = [
+  "docs/adr/0001-engine-extraction.md",
+  "CHANGELOG.md",
+  "devtools/sync/sync_rules.toml",
+]
+forbidden_lexicon = [
+  "career",
+  "карьер",
+  "ваканс",
+  "резюме",
+  "vacancy",
+  "resume_variant",
+  "cv_versions",
+  "sisyphus-assistant",
+  "holding.",
+  "get_candidate_profile",
+  "propose_cv_patch",
+  "resume_variants",
+  "cv_quality_reviewer",
+  "inline_field_width",
+  "template_field_width",
+]
+
+[plan]
+default_cluster = "R"
+
+[[exclusions]]
+pattern = "src/application/resumes/**"
+reason = "прикладной домен источника, отсутствующий на платформе"
+
+[[exclusions]]
+pattern = "src/application/requirements/**"
+reason = "прикладной домен источника, отсутствующий на платформе"
+
+[[exclusions]]
+pattern = "src/application/profile/**"
+reason = "прикладной домен источника, отсутствующий на платформе"
+
+[[exclusions]]
+pattern = "src/infrastructure/parsers/**"
+reason = "парсеры прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/infrastructure/export/**"
+reason = "экспорт документов прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/infrastructure/persistence/cv/**"
+reason = "persistence прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/infrastructure/persistence/experience/**"
+reason = "persistence прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/infrastructure/persistence/vacancies/**"
+reason = "persistence прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/bootstrap/factories/career_services.py"
+reason = "фабрика прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/bootstrap/tools/career_tools.py"
+reason = "инструменты прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/bootstrap/tools/career_workspace_tools.py"
+reason = "инструменты прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/bootstrap/tools/variant_tools.py"
+reason = "инструменты прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/agent_core/prompts/system/career_*.md"
+reason = "промпты прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/agent_core/prompts/system/sisyphus-assistant.md"
+reason = "продуктовый промпт источника; движковые идеи адаптируются в assistant"
+
+[[exclusions]]
+pattern = "src/agent_core/prompts/system/subagents/career_*/*.md"
+reason = "промпты субагента прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/agent_core/prompts/system/subagents/sisyphus-assistant/*.md"
+reason = "промпты субагента источника"
+
+[[exclusions]]
+pattern = "src/agent_core/skills/library/career_*/**"
+reason = "скиллы прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/agent_core/skills/library/shared/vacancy-gap-analysis/**"
+reason = "скилл прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/agent_core/skills/library/shared/resume-variants-html/**"
+reason = "скилл прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/profile.py"
+reason = "UI прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/resume.py"
+reason = "UI прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/concepts.py"
+reason = "UI прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/sections/profile.py"
+reason = "UI прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/sections/resumes.py"
+reason = "UI прикладного домена источника"
+
+[[exclusions]]
+pattern = "docs/plans/hr-feats/**"
+reason = "документация удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/arch/src_application_career_workspace.md"
+reason = "документация удалённого домена источника"
+
+[[renames]]
+source = "sisyphus-assistant"
+target = "assistant"
+note = "продуктовый агент источника мапится на платформенного assistant"
+
+[[renames]]
+source = "holding."
+target = "platform."
+note = "namespace промптов платформы"
+
+[[renames]]
+source = "career_tools.py"
+target = "tool_catalog.py"
+note = "каталог критичности инструментов платформы"
+
+[[renames]]
+source = "allow_cv_egress"
+target = "allow_data_egress"
+note = "платформенный контракт egress"
+
+[[renames]]
+source = "product_tools"
+target = "product_tools"
+note = "имя поля контейнера сохранено"
+
+[[adaptations]]
+pattern = "src/agent_core/registry/specs.py"
+note = "сохранять assistant/support_assistant/research_assistant и platform.*"
+
+[[adaptations]]
+pattern = "src/bootstrap/factories/assembly.py"
+note = "wire internal_mcp/public_web по platform-интерфейсам, без продуктовых алиасов"
+
+[[adaptations]]
+pattern = "src/bootstrap/tools/tool_bundles.py"
+note = "только платформенные BUNDLES; без инструментов удалённых доменов"
+
+[[adaptations]]
+pattern = "src/bootstrap/tools/tool_catalog.py"
+note = "платформенный каталог критичности/HITL-исключений"
+
+[[adaptations]]
+pattern = "src/agent_core/skills/library/**"
+note = "платформенный structured-plan и include_tools; без чужих скиллов"
+
+[[adaptations]]
+pattern = "db/maintenance/060_retention_lag.sql"
+note = "исключить зоны/таблицы, отсутствующие в db/catalog.toml платформы"
+
+[[adaptations]]
+pattern = "db/migrations/**"
+note = "сверить таблицы/индексы с каталогом и схемой платформы"
+
+[[adaptations]]
+pattern = "config/i18n/*.toml"
+note = "RU/EN паритет и снапшот test_i18n; сохранять платформенные тексты"
+
+[[adaptations]]
+pattern = "src/ui_reflex/**"
+note = "сохранять платформенные UI-контракты (3 вкладки, plan_progress, context_ref)"
+
+[[adaptations]]
+pattern = "scripts/db/restore_drill.py"
+note = "порядок restore → release → replay → verify и regression-тест"
+
+[[clusters]]
+key = "F"
+title = "Toolchain / quality / CI / scripts / devtools"
+patterns = [
+  "pyproject.toml",
+  "uv.lock",
+  "ruff.toml",
+  "Makefile",
+  ".github/**",
+  "Dockerfile",
+  "docker-compose.yml",
+  "compose.prod-like.yml",
+  ".dockerignore",
+  ".gitignore",
+  "deploy/**",
+  "reflex.lock/**",
+  "typings/**",
+  "ty-baseline.json",
+  "scripts/_bootstrap.py",
+  "scripts/quality/**",
+  "scripts/README.md",
+  "scripts/dev/**",
+  "scripts/load/**",
+  "scripts/ops/**",
+  "devtools/agent/**",
+  "devtools/audit/**",
+  "devtools/sync/**",
+  "tests/conftest.py",
+  "tests/unit/test_module_size.py",
+  "tests/unit/test_scripts_*.py",
+  "tests/unit/test_observability_lint.py",
+  "tests/unit/test_check_*.py",
+  "tests/unit/test_checkpoint_metrics.py",
+  "tests/unit/test_dev_stack.py",
+  "tests/unit/test_durability_probe.py",
+  "tests/unit/test_audit_*.py",
+  "tests/unit/test_graph_load.py",
+  "tests/contract/test_audit_workflow.py",
+  "tests/contract/test_module_size.py",
+  "tests/contract/test_config_files.py",
+  "tests/contract/test_devtools_isolation.py",
+  "docs/arch/module_size.md",
+]
+notes = [
+  "Python 3.14-only, uv sync --locked, ty strict, ruff py314",
+  "module_size 1000 строк, policy-check и CI gate",
+  "сохранять sha256 checkout, 10 CI job-ов, floors и restore-drill",
+]
+
+[[clusters]]
+key = "D"
+title = "БД, maintenance, retention"
+patterns = [
+  "db/**",
+  "scripts/db/**",
+  "tests/integration/conftest.py",
+  "tests/integration/test_db_*.py",
+  "tests/integration/test_retention_lag.py",
+  "tests/integration/test_sql_syntax.py",
+  "tests/integration/test_public_langgraph_copies.py",
+  "tests/integration/test_durable_runs_schema.py",
+  "tests/unit/infrastructure/test_db_*.py",
+  "tests/unit/infrastructure/test_sql_syntax.py",
+  "tests/unit/test_db_release.py",
+  "tests/contract/test_db_catalog.py",
+]
+notes = [
+  "миграции и maintenance адаптировать по db/catalog.toml и db/maintenance",
+  "sqlglot db-verify, checksum-ledger, retention-lag, cleanup result/duration",
+  "не возвращать career-purge вызовы и отсутствующие таблицы",
+]
+
+[[clusters]]
+key = "A"
+title = "agent_core / MCP / registry / tools"
+patterns = [
+  "src/agent_core/{agents,mcp,prompts,registry,skills}/**",
+  "src/agent_core/agents/**",
+  "src/agent_core/mcp/**",
+  "src/agent_core/prompts/**",
+  "src/agent_core/registry/**",
+  "src/agent_core/skills/**",
+  "src/bootstrap/agents/**",
+  "src/bootstrap/factories/agent_stack.py",
+  "src/bootstrap/factories/agent_options.py",
+  "src/bootstrap/factories/engagement.py",
+  "src/bootstrap/factories/internal_mcp.py",
+  "src/bootstrap/factories/mcp.py",
+  "src/bootstrap/tools/**",
+  "config/agents.toml",
+  "tests/unit/agent_core/**",
+  "tests/unit/bootstrap/test_mcp_tool_search.py",
+  "tests/unit/bootstrap/test_skill_tool_disclosure.py",
+  "tests/unit/bootstrap/test_tool_provenance_trust.py",
+  "tests/unit/test_loop_guard.py",
+  "tests/contract/test_agent_capabilities_contract.py",
+  "tests/contract/test_product_skills.py",
+]
+notes = [
+  "только платформенные агенты assistant/support_assistant/research_assistant",
+  "platform.* промпты и structured-plan; без продуктовых спек и алиасов",
+  "internal MCP scope, deferred gate, required_tools explicit, native flag protection",
+]
+
+[[clusters]]
+key = "U"
+title = "UI / i18n / assets / E2E"
+patterns = [
+  "src/ui_reflex/**",
+  "src/infrastructure/config/ui.py",
+  "config/ui.toml",
+  "config/i18n/**",
+  "assets/**",
+  "docs/arch/src_ui_reflex*.md",
+  "docs/user/**",
+  "tests/unit/ui_reflex/**",
+  "tests/unit/infrastructure/test_ui_config.py",
+  "tests/unit/infrastructure/test_ui_palette_contrast.py",
+  "tests/e2e/**",
+  "tests/support/visual_baseline.py",
+]
+notes = [
+  "сохранять платформенные UI-контракты: 3 вкладки инспектора, plan_progress, context_ref, однострочная подпись модели",
+  "нейтральные стартеры plan/memory/web; show_agent_switcher при >1 опции",
+  "визуальные эталоны переснимать отдельным прогоном и проверять без флага",
+]
+
+[[clusters]]
+key = "T"
+title = "devtools/bench"
+patterns = [
+  "devtools/bench/**",
+  "tests/unit/devtools/test_bench*.py",
+  "tests/unit/devtools/test_cli_shims.py",
+  "tests/unit/devtools/test_gaia2_tau2_adapters.py",
+]
+notes = [
+  "переносить только применимые Python 3.14/ty-правки и улучшения bench",
+  "не трогать devtools/agent и чужие скрипты",
+]
+
+[[clusters]]
+key = "X"
+title = "docs / AGENTS / CHANGELOG"
+patterns = [
+  "AGENTS.md",
+  "README.md",
+  "THIRD_PARTY_NOTICES.md",
+  "docs/**",
+  "CHANGELOG.md",
+]
+notes = [
+  "обновлять факты под финальный код и platform-гейты",
+  "не возвращать удалённую предметную лексику вне провенанса",
+]
+
+[[clusters]]
+key = "R"
+title = "Runtime / application / infrastructure / domain / shared tests"
+patterns = []
+notes = [
+  "всё, что не отнесено к F/D/A/U/T/X: application, infrastructure, domain, shared tests",
+  "сохранять платформенные контракты слоёв, порты и контрактные тесты",
+]
+
+[models]
+plan_reviewer = "opencode-go/beam-contributor#max"
+worker = "opencode-go/deepseek-v4.1-flash#max"
+per_worker_reviewer = "opencode-go/beam-contributor#max"
+final_acceptor = "opencode-go/hy4-flash#high"
+fallback_acceptor = "opencode/hy4-flash-free#high"
