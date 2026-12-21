@@ -84,7 +84,7 @@ async def test_unmonitored_tool_skips_port_and_continues() -> None:
     port = _FakePort(outcome=ToolScreeningOutcome(action=ScreeningVerdict.BLOCK, message='no'))
     middleware = _middleware(port)
 
-    result = await middleware.awrap_tool_call(_Request(name='other_tool'), _ok_handler)  # type: ignore[arg-type]
+    result = await middleware.awrap_tool_call(_Request(name='other_tool'), _ok_handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
     assert port.requests == []
     assert isinstance(result, ToolMessage)
@@ -101,7 +101,7 @@ async def test_pass_forwards_original_request_unchanged() -> None:
         seen.append(item)
         return await _ok_handler(item)
 
-    await _middleware(port).awrap_tool_call(request, _handler)  # type: ignore[arg-type]
+    await _middleware(port).awrap_tool_call(request, _handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
     assert seen == [request]
     assert request.tool_call['args'] == {'section': 'summary'}
@@ -113,7 +113,7 @@ async def test_block_returns_tool_message_with_original_identity() -> None:
     middleware = _middleware(port)
 
     result = await middleware.awrap_tool_call(
-        _Request(name='read_document', tool_call_id='call-42'),  # type: ignore[arg-type]
+        _Request(name='read_document', tool_call_id='call-42'),  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
         _ok_handler,
     )
 
@@ -134,7 +134,7 @@ async def test_port_error_logs_and_falls_back_to_handler(caplog: pytest.LogCaptu
     port = _FakePort(error=RuntimeError('adapter down'))
     caplog.set_level(logging.ERROR, logger='src.agent_core.agents.middlewares.tool_screening')
 
-    result = await _middleware(port).awrap_tool_call(_Request(), _ok_handler)  # type: ignore[arg-type]
+    result = await _middleware(port).awrap_tool_call(_Request(), _ok_handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
     assert isinstance(result, ToolMessage)
     assert result.content == 'выполнено'
@@ -151,7 +151,7 @@ async def test_graph_bubble_up_from_downstream_propagates() -> None:
         raise GraphBubbleUp
 
     with pytest.raises(GraphBubbleUp):
-        await _middleware(port).awrap_tool_call(_Request(), _bubble)  # type: ignore[arg-type]
+        await _middleware(port).awrap_tool_call(_Request(), _bubble)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
 
 async def test_port_graph_bubble_up_propagates() -> None:
@@ -159,7 +159,7 @@ async def test_port_graph_bubble_up_propagates() -> None:
     port = _FakePort(error=GraphBubbleUp())
 
     with pytest.raises(GraphBubbleUp):
-        await _middleware(port).awrap_tool_call(_Request(), _ok_handler)  # type: ignore[arg-type]
+        await _middleware(port).awrap_tool_call(_Request(), _ok_handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
 
 async def test_cancellation_propagates() -> None:
@@ -167,7 +167,7 @@ async def test_cancellation_propagates() -> None:
     port = _FakePort(error=asyncio.CancelledError())
 
     with pytest.raises(asyncio.CancelledError):
-        await _middleware(port).awrap_tool_call(_Request(), _ok_handler)  # type: ignore[arg-type]
+        await _middleware(port).awrap_tool_call(_Request(), _ok_handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
 
 def test_sync_path_uses_baseline_and_logs_once(caplog: pytest.LogCaptureFixture) -> None:
@@ -179,8 +179,8 @@ def test_sync_path_uses_baseline_and_logs_once(caplog: pytest.LogCaptureFixture)
     def _handler(request: Any) -> ToolMessage:
         return ToolMessage(content='выполнено', tool_call_id=request.tool_call['id'])
 
-    middleware.wrap_tool_call(_Request(), _handler)  # type: ignore[arg-type]
-    middleware.wrap_tool_call(_Request(), _handler)  # type: ignore[arg-type]
+    middleware.wrap_tool_call(_Request(), _handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
+    middleware.wrap_tool_call(_Request(), _handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
     assert port.requests == []
     baseline = [record for record in caplog.records if record.__dict__.get('event') == 'screening_sync_baseline']
@@ -192,7 +192,7 @@ async def test_port_request_contains_only_structural_features() -> None:
     port = _FakePort(outcome=ToolScreeningOutcome(action=ScreeningVerdict.PASS, message=''))
     request = _Request(args={'document_text': _SENTINEL, 'section': 'summary'}, tool_call_id='call-7')
 
-    await _middleware(port).awrap_tool_call(request, _ok_handler)  # type: ignore[arg-type]
+    await _middleware(port).awrap_tool_call(request, _ok_handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
     assert len(port.requests) == 1
     screening_request = port.requests[0]
@@ -208,8 +208,8 @@ async def test_agent_id_comes_from_metadata_with_none_fallback() -> None:
     port = _FakePort(outcome=ToolScreeningOutcome(action=ScreeningVerdict.PASS, message=''))
     middleware = _middleware(port)
 
-    await middleware.awrap_tool_call(_Request(agent_id='reviewer'), _ok_handler)  # type: ignore[arg-type]
-    await middleware.awrap_tool_call(_Request(agent_id=None), _ok_handler)  # type: ignore[arg-type]
+    await middleware.awrap_tool_call(_Request(agent_id='reviewer'), _ok_handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
+    await middleware.awrap_tool_call(_Request(agent_id=None), _ok_handler)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
     assert port.requests[0].agent_id == 'reviewer'
     assert port.requests[1].agent_id is None

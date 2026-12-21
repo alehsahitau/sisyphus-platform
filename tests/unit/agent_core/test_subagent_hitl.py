@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
@@ -71,13 +71,13 @@ def _models(*, native: bool) -> tuple[ToolSupportingFakeModel, ToolSupportingFak
 
 
 @pytest.fixture(params=['tools', 'native'])
-def mode(request: pytest.FixtureRequest) -> str:
+def mode(request: pytest.FixtureRequest) -> Literal['tools', 'native']:
     """Оба способа публикации саб-агента должны поддерживать HITL."""
-    return str(request.param)
+    return cast('Literal["tools", "native"]', str(request.param))
 
 
 async def test_subagent_interrupt_pauses_parent_and_resumes_once(
-    mode: str,
+    mode: Literal['tools', 'native'],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`interrupt_on` саб-агента останавливает родителя; resume применяет вызов ровно один раз."""
@@ -101,7 +101,7 @@ async def test_subagent_interrupt_pauses_parent_and_resumes_once(
             todo_list=False,
             think=False,
             filesystem_mode='none',
-            subagent_mode=mode,  # type: ignore[arg-type]
+            subagent_mode=mode,
             subagents=(_subagent_spec(dangerous),),
         ),
     )

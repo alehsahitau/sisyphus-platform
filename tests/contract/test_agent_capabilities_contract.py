@@ -73,6 +73,17 @@ def test_required_tools_do_not_inject_tools_missing_from_bundle() -> None:
     assert required <= set(BUNDLES[SUPPORT_AGENT_ID])
 
 
+def test_general_agent_explicit_empty_required_tools_is_not_overwritten() -> None:
+    """Явный `required_tools=()` общего агента не дополняется глобальным каталогом."""
+    spec = DEFAULT_PRODUCT_SPECS[0]
+    tools = tuple(SimpleNamespace(name=name) for name in ('search_product_docs', 'search_memory'))
+    mounted = with_required_tools(spec.model_copy(update={'tools': tools}))
+
+    assert spec.capabilities.required_tools == ()
+    assert 'required_tools' in spec.capabilities.model_fields_set
+    assert mounted.capabilities.required_tools == ()
+
+
 def test_support_required_tools_are_in_its_bundle() -> None:
     """Обязательные инструменты support-агента объявлены в его же bundle."""
     required = set(SUPPORT_ASSISTANT_SPEC.capabilities.required_tools)

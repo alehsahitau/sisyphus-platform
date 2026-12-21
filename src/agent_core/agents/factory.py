@@ -11,9 +11,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from langchain_core.messages import BaseMessage, HumanMessage
 from langgraph.errors import GraphBubbleUp, GraphRecursionError
@@ -39,7 +40,13 @@ from src.agent_core.harness import (
     resolve_think_settings,
 )
 from src.agent_core.models import get_chat_model
-from src.agent_core.prompts import load_configured_subagent_prompts
+from src.agent_core.models.tool_search import native_tool_search_provider
+from src.agent_core.prompts import (
+    PromptTemplateSpec,
+    load_configured_subagent_prompts,
+    prompt_trace_context,
+    resolve_system_template,
+)
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -97,9 +104,16 @@ class AgentHandle:
     stream_mode: StreamMode = 'values'
     base_metadata: dict[str, Any] = field(default_factory=dict)
     base_tags: tuple[str, ...] = ()
+    prompt_template: PromptTemplateSpec | None = field(default=None, repr=False)
     max_total_tokens: int | None = None
     max_wall_clock_sec: float | None = None
     max_cost_usd: float | None = None
+
+    def _prompt_trace_scope(self) -> Any:
+        """Вернуть контекст метаданных промпта для текущего спана агента."""
+        if self.prompt_template is None:
+            return nullcontext()
+        return prompt_trace_context(self.prompt_template)
 
     async def ainvoke(  # noqa: PLR0913 - контекст запуска передаётся явно
         self,
@@ -129,7 +143,7 @@ class AgentHandle:
             config=config,
             reasoning=reasoning,
         )
-        with trace_context(**attributes):
+        with trace_context(**attributes), self._prompt_trace_scope():
             started = perf_counter()
             _log.info(
                 'агент запущен',
@@ -218,7 +232,7 @@ class AgentHandle:
         """Стримить обновления графа глубокого агента."""
         run_config, attributes = self._prepare(**kwargs)
         effective_mode = stream_mode or self.stream_mode
-        with trace_context(**attributes):
+        with trace_context(**attributes), self._prompt_trace_scope():
             started = perf_counter()
             chunks_count = 0
             _log.info(
@@ -290,7 +304,7 @@ class AgentHandle:
                 },
             )
 
-    def _prepare(  # noqa: C901, PLR0913 - контекст запуска передаётся явно
+    def _prepare(  # noqa: PLR0913 - контекст запуска передаётся явно
         self,
         *,
         session_id: str = '',
@@ -306,6 +320,9 @@ class AgentHandle:
     ) -> tuple[RunnableConfig, dict[str, Any]]:
         """Собрать `RunnableConfig` и атрибуты трейса для запуска."""
         run_metadata = {**self.base_metadata, **(metadata or {})}
+        # Ключ сертификации native-поиска нельзя переопределить metadata вызова:
+        # иначе гейт deferred-инструментов можно было бы открыть подделкой флага.
+        run_metadata['native_tool_search'] = bool(self.base_metadata.get('native_tool_search', False))
         run_tags = [*self.base_tags, *tags]
         resolved_session = session_id or thread_id or ''
         if thread_id:
@@ -338,13 +355,7 @@ class AgentHandle:
             configurable['reasoning'] = reasoning
         if configurable:
             run_config['configurable'] = configurable
-        if config:
-            override = dict(config)
-            override_configurable = override.pop('configurable', None)
-            run_config.update(override)
-            if isinstance(override_configurable, Mapping):
-                # Внешний config дополняет, но не затирает проверенные identity-поля.
-                run_config['configurable'] = {**override_configurable, **run_config.get('configurable', {})}
+        _apply_config_override(run_config, config, base_metadata=self.base_metadata)
 
         attributes = {
             'session_id': resolved_session,
@@ -352,7 +363,29 @@ class AgentHandle:
             'metadata': run_metadata,
             'tags': run_tags,
         }
-        return run_config, attributes  # type: ignore[return-value]  # TypedDict LangGraph строже фактического словаря
+        return cast('RunnableConfig', run_config), attributes
+
+
+def _apply_config_override(
+    run_config: dict[str, Any],
+    config: dict[str, Any] | None,
+    *,
+    base_metadata: Mapping[str, Any],
+) -> None:
+    """Наложить внешний config, сохранив проверенные identity и флаг native-поиска."""
+    if not config:
+        return
+    override = dict(config)
+    override_configurable = override.pop('configurable', None)
+    run_config.update(override)
+    if isinstance(override_configurable, Mapping):
+        # Внешний config дополняет, но не затирает проверенные identity-поля.
+        run_config['configurable'] = {**override_configurable, **run_config.get('configurable', {})}
+    effective_metadata = run_config.get('metadata')
+    if isinstance(effective_metadata, Mapping):
+        verified_native_search = bool(base_metadata.get('native_tool_search', False))
+        if effective_metadata.get('native_tool_search') is not verified_native_search:
+            run_config['metadata'] = {**effective_metadata, 'native_tool_search': verified_native_search}
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,6 +644,7 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
         stream_mode=runtime.stream_default,
         base_metadata=_base_metadata(spec, runtime, chat_model, harness_sec=harness_sec, depth=depth),
         base_tags=(spec.name, *spec.tags),
+        prompt_template=_prompt_template_for_spec(spec),
         max_total_tokens=spec.capabilities.max_total_tokens,
         max_wall_clock_sec=spec.capabilities.max_wall_clock_sec,
         max_cost_usd=spec.capabilities.max_cost_usd,
@@ -736,6 +770,19 @@ def _resolve_summarization_model(
     return get_chat_model(capabilities.summarization_provider)
 
 
+def _prompt_template_for_spec(spec: AgentSpec) -> PromptTemplateSpec:
+    """Сопоставить системный промпт агента с версией md-шаблона для трейсинга."""
+    resolved = resolve_system_template(spec.system_prompt)
+    if resolved is not None:
+        return PromptTemplateSpec(
+            name=resolved.name,
+            version=resolved.version,
+            description=resolved.description,
+            template=spec.system_prompt,
+        )
+    return PromptTemplateSpec(name=spec.name, version='unversioned', template=spec.system_prompt)
+
+
 def _base_metadata(
     spec: AgentSpec,
     runtime: AgentRuntimeConfig,
@@ -755,9 +802,16 @@ def _base_metadata(
         'tool_call_format': harness_sec.tool_call_format.value,
         'reasoning_mode': harness_sec.reasoning_mode.value,
         **spec.metadata,
+        # Гейт deferred-инструментов пропускает вызов только при активной
+        # сертифицированной native-ветке поиска; метадата читается на tool-call.
+        'native_tool_search': native_tool_search_provider(chat_model) is not None,
     }
     if runtime.capture_prompt_in_metadata:
         metadata['system_prompt_chars'] = len(spec.system_prompt)
+    template = resolve_system_template(spec.system_prompt)
+    if template is not None:
+        metadata['prompt_name'] = template.name
+        metadata['prompt_version'] = template.version
     return metadata
 
 

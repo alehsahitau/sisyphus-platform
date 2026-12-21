@@ -301,7 +301,9 @@ def _is_genuine_human(message: Any) -> bool:
 def _is_grader_message(message: Any) -> bool:
     """Сообщение инжектировано рубрикой, а не пользователем и не моделью."""
     additional = getattr(message, 'additional_kwargs', None)
-    return isinstance(additional, Mapping) and additional.get('lc_source') == RUBRIC_GRADER_MESSAGE_SOURCE
+    if not isinstance(additional, Mapping):
+        return False
+    return bool(additional.get('lc_source') == RUBRIC_GRADER_MESSAGE_SOURCE)
 
 
 def _is_applied_success(content: Any) -> bool:

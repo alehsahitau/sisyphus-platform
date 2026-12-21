@@ -205,7 +205,7 @@ async def test_terminal_tool_error_is_not_retried() -> None:
     async def _inner(r: Any) -> Any:
         return await retry_mw.awrap_tool_call(r, _fail)
 
-    result = await error_mw.awrap_tool_call(request, _inner)  # type: ignore[arg-type]
+    result = await error_mw.awrap_tool_call(request, _inner)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
 
     assert attempts == 1
     assert isinstance(result, ToolMessage)

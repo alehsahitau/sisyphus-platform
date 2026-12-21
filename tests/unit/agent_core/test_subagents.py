@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_core.tools import StructuredTool
 
 from src.agent_core import (
     AgentCapabilities,
@@ -17,6 +18,7 @@ from src.agent_core import (
 )
 from src.agent_core.agents import (
     MiddlewareDependencies,
+    build_declarative_subagents,
     build_subagent_tools,
     middleware_names,
 )
@@ -32,6 +34,43 @@ def test_subagents_module_has_no_runtime_factory_import() -> None:
     from src.agent_core.agents import subagents  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
 
     assert not hasattr(subagents, 'build_agent_at_depth')
+
+
+def test_declarative_subagent_resolves_own_provider_and_model_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Declarative-субагент собирает свою модель по провайдеру и `model_params`."""
+    own_model = _ToolSupportingFakeModel(messages=iter([AIMessage(content='own')]))
+    default_model = _ToolSupportingFakeModel(messages=iter([AIMessage(content='parent')]))
+    captured: list[tuple[str | None, dict[str, Any]]] = []
+
+    def _fake_get_chat_model(provider: str | None = None, **kwargs: Any) -> Any:
+        captured.append((provider, dict(kwargs)))
+        return own_model
+
+    monkeypatch.setattr('src.agent_core.agents.subagents.get_chat_model', _fake_get_chat_model)
+    spec = SubAgentSpec(
+        name='worker',
+        description='Воркер',
+        system_prompt='Ты воркер.',
+        provider='mistral',
+        model_params={'temperature': 0.2},
+    )
+
+    [entry] = build_declarative_subagents([spec], default_model=default_model)
+
+    assert entry['model'] is own_model
+    assert captured == [('mistral', {'temperature': 0.2})]
+
+
+def test_declarative_subagent_without_own_model_keeps_default_model() -> None:
+    """Без своего провайдера и `model_params` declarative-субагент наследует модель родителя."""
+    default_model = _ToolSupportingFakeModel(messages=iter([AIMessage(content='parent')]))
+    spec = SubAgentSpec(name='worker', description='Воркер', system_prompt='Ты воркер.')
+
+    [entry] = build_declarative_subagents([spec], default_model=default_model)
+
+    assert entry['model'] is default_model
 
 
 async def test_subagent_tools_use_injected_agent_builder() -> None:
@@ -128,6 +167,61 @@ async def test_reviewer_inherits_only_read_only_evidence_tool() -> None:
     )
 
     assert [tool.name for tool in captured['spec'].tools] == ['search_memory']
+
+
+async def test_reviewer_inherited_tools_are_deferred_free_and_callable() -> None:
+    """Субагент получает read-only инструменты без `defer_loading`, write — нет."""
+    captured: dict[str, Any] = {}
+
+    async def fake_builder(spec: AgentSpec, **kwargs: Any) -> Any:
+        captured['spec'] = spec
+        captured.update(kwargs)
+        return object()
+
+    called: list[str] = []
+
+    async def _read_memory() -> str:
+        called.append('memory')
+        return 'memory:ok'
+
+    async def _write_memory() -> str:
+        called.append('write')
+        return 'write:ok'
+
+    parent_deferred = StructuredTool.from_function(
+        coroutine=_read_memory,
+        name='search_memory',
+        description='Поиск в памяти.',
+        extras={'defer_loading': True},
+    )
+    parent_write = StructuredTool.from_function(
+        coroutine=_write_memory,
+        name='propose_memory',
+        description='Кандидат памяти.',
+        extras={'defer_loading': True},
+    )
+    reviewer = SubAgentSpec(
+        name='reviewer',
+        description='Проверка вывода',
+        system_prompt='Ты ревьюер.',
+        inherit_tools=True,
+        inherit_tool_names=('search_memory',),
+    )
+
+    await build_subagent_tools(
+        [reviewer],
+        config=AgentRuntimeConfig.load(),
+        depth=0,
+        build_agent=fake_builder,
+        parent_tools=(parent_deferred, parent_write),
+    )
+
+    inherited = {tool.name: tool for tool in captured['spec'].tools}
+    assert set(inherited) == {'search_memory'}
+    assert (inherited['search_memory'].extras or {}).get('defer_loading') is None
+    assert (parent_deferred.extras or {}).get('defer_loading') is True
+    assert await inherited['search_memory'].ainvoke({}) == 'memory:ok'
+    assert called == ['memory']
 
 
 async def test_subagent_resolves_own_fallback_providers(monkeypatch: pytest.MonkeyPatch) -> None:

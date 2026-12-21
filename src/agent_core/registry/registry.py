@@ -376,8 +376,14 @@ class AgentRegistry:
         return warmed
 
     def clear_cache(self) -> None:
-        """Очистить кэш скомпилированных `AgentHandle` без удаления спек."""
+        """Очистить кэш скомпилированных `AgentHandle` и сдвинуть поколение привязки.
+
+        Производные кэши (per-user графы) ключуются поколением: без сдвига после
+        `HarnessConfig.reload()` они продолжали бы отдавать граф со старым
+        набором `excluded_tools` и middleware.
+        """
         self._handles.clear()
+        self._bump_binding_generation(clear_cache=False)
 
     def reset(self) -> None:
         """Полностью очистить реестр спек, кэш графов и привязку персистентности (для тестов)."""

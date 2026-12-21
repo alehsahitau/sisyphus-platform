@@ -85,6 +85,23 @@ class DelegationArgs(BaseModel):
     task: str = Field(description='Законченная подзадача: что сделать, на каких данных, что вернуть.')
 
 
+def _without_defer_loading(tool: Any) -> Any:
+    """Вернуть копию инструмента без `defer_loading` для наследования субагентом.
+
+    Deferred-флаг — представление родителя: субагент не получает внешний
+    `ToolSearchMiddleware`/скилл-раскрытие родителя, поэтому иначе его
+    унаследованные read-only инструменты были бы скрыты без канала раскрытия.
+    """
+    extras = getattr(tool, 'extras', None)
+    if not isinstance(extras, dict) or extras.get('defer_loading') is not True:
+        return tool
+    model_copy = getattr(tool, 'model_copy', None)
+    if not callable(model_copy):
+        return tool
+    rest = {key: value for key, value in extras.items() if key != 'defer_loading'}
+    return model_copy(update={'extras': rest})
+
+
 def _inherited_tools(spec: SubAgentSpec, parent_tools: Sequence[Any]) -> tuple[Any, ...]:
     """Вернуть разрешённые инструменты родителя для субагента (allow-list)."""
     if not spec.inherit_tools:
@@ -92,7 +109,7 @@ def _inherited_tools(spec: SubAgentSpec, parent_tools: Sequence[Any]) -> tuple[A
     if not spec.inherit_tool_names:
         return ()
     allowed = set(spec.inherit_tool_names)
-    return tuple(tool for tool in parent_tools if getattr(tool, 'name', None) in allowed)
+    return tuple(_without_defer_loading(tool) for tool in parent_tools if getattr(tool, 'name', None) in allowed)
 
 
 def _subagent_think_settings(spec: SubAgentSpec, config: AgentRuntimeConfig) -> ThinkSettings:
@@ -194,6 +211,19 @@ def _validate_subagent_specs(
         raise ValueError(f'имена инструментов делегирования не уникальны: {sorted(duplicates)}')
 
 
+def _declarative_model(
+    effective: SubAgentSpec,
+    *,
+    default_model: BaseChatModel | str | None,
+    config: AgentRuntimeConfig,
+) -> BaseChatModel | str | None:
+    """Выбрать модель declarative-субагента: своя спека важнее модели родителя."""
+    if effective.provider is None and not effective.model_params:
+        return default_model
+    provider = effective.provider or config.default_provider
+    return get_chat_model(provider, **effective.model_params)
+
+
 def build_declarative_subagents(
     specs: Sequence[SubAgentSpec],
     *,
@@ -210,7 +240,8 @@ def build_declarative_subagents(
 
     Args:
         specs: Спеки субагентов (`SubAgentSpec`).
-        default_model: Модель по умолчанию, если у субагента не задан свой провайдер.
+        default_model: Модель по умолчанию, если у субагента не заданы свой
+            провайдер и `model_params`.
         parent_tools: Инструменты родителя для спек с `inherit_tools=True`.
         deps: Зависимости middleware родителя (fallback/summarizer), наследуемые субагентом.
         parent_name: Имя родительского агента для ключа промпта `<agent>/<subagent>`.
@@ -241,8 +272,9 @@ def build_declarative_subagents(
             'middleware': sub_middlewares,
             'mode': spec.mode,
         }
-        if default_model is not None and spec.provider is None:
-            entry['model'] = default_model
+        model = _declarative_model(effective, default_model=default_model, config=config)
+        if model is not None:
+            entry['model'] = model
         if spec.capabilities.skills:
             entry['skills'] = list(spec.capabilities.skills)
         if spec.capabilities.permissions:
@@ -434,7 +466,7 @@ def _build_subagent_run_config(
     # один и тот же `run_id` иначе суммировал бы вызовы обоих графов.
     sub_configurable = {**parent_configurable, 'agent_scope': f'subagent:{spec.name}'}
     merged_cfg: RunnableConfig = {
-        **inherited,  # type: ignore[typeddict-item]  # слияние metadata в TypedDict RunnableConfig
+        **inherited,
         'configurable': sub_configurable,
         'recursion_limit': spec.resolve_recursion_limit(
             config,
@@ -798,5 +830,10 @@ def extract_text(state: Any, *, empty_message: str | None = None) -> str:
     if isinstance(content, str):
         return content or fallback
 
-    parts = [block.get('text', '') for block in content if isinstance(block, dict) and block.get('type') == 'text']
-    return '\n'.join(part for part in parts if part) or fallback
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, dict) and block.get('type') == 'text':
+            text = block.get('text', '')
+            if text:
+                parts.append(str(text))
+    return '\n'.join(parts) or fallback

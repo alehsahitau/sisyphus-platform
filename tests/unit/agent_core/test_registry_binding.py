@@ -72,3 +72,16 @@ async def test_same_middleware_deps_keeps_cached_handle() -> None:
     # Assert: кэш не тронут, граф собран один раз.
     assert builds == 1
     assert first is second
+
+
+def test_clear_cache_bumps_binding_generation_for_derived_caches() -> None:
+    """Сброс кэша графов сдвигает поколение: per-user кэш не отдаёт старый профиль."""
+    # Arrange
+    registry = AgentRegistry()
+    before = registry.binding_generation
+
+    # Act
+    registry.clear_cache()
+
+    # Assert
+    assert registry.binding_generation == before + 1

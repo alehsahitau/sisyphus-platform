@@ -28,7 +28,7 @@ def current_run_id() -> str | None:
 
 
 @contextmanager
-def run_credential_scope(run_id: str) -> Generator[None, None, None]:
+def run_credential_scope(run_id: str) -> Generator[None]:
     """Привязать MCP-credentials к запуску на время исполнения графа.
 
     Восстанавливаем previous-value, а не `Token`: async-генератор исполнителя

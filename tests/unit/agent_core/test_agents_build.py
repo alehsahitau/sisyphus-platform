@@ -143,7 +143,7 @@ def test_agent_tool_policy_middleware_rejects_excluded_tool_call() -> None:
     write_req = _StubToolCallRequest(tool_call={'name': 'write_file', 'args': {'path': '/a.txt'}, 'id': 'call-w1'})
 
     res = policy_mw.wrap_tool_call(
-        write_req,  # type: ignore[arg-type]
+        write_req,  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
         lambda _: ToolMessage(content='allowed', tool_call_id='call-w1'),
     )
     assert isinstance(res, ToolMessage)

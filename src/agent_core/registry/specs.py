@@ -44,6 +44,10 @@ ASSISTANT_SPEC = AgentSpec(
         think=True,
         filesystem_mode='read_only',
         skills=AGENT_SKILL_SOURCES[ASSISTANT_ID],
+        # Явный пустой набор: глобальный каталог критичности не превращает
+        # обычный ответ общего агента в degraded.
+        required_tools=(),
+        allow_user_mcp=True,
     ),
     tags=('platform', 'assistant'),
     metadata={

@@ -152,11 +152,13 @@ class CapabilityDefaults(ConfigSection):
         context_editing_trigger_fraction: Доля окна модели, запускающая очистку результатов инструментов.
         context_editing_keep: Сколько последних результатов инструментов не очищать.
         model_call_limit: Предел вызовов модели за запуск; `None` — без предела.
-        tool_call_limit: Предел вызовов одного инструмента за запуск.
+        tool_call_limit: Предел вызовов одного инструмента за запуск (по умолчанию 200).
         budget_finalize: Включать финальный synthesis-вызов до жёсткого лимита.
         budget_warn_fraction: Доля лимита вызовов модели для предупреждения (0..1).
-        loop_guard: Блокировать повторяющиеся вызовы одного инструмента (`LoopGuardMiddleware`).
-        loop_guard_threshold: Число одинаковых вызовов, начиная с которого вызов блокируется.
+        loop_guard: Блокировать повторяющиеся вызовы одного инструмента (`LoopGuardMiddleware`);
+            первый блок восстанавливаем, второй помечает `stuck_loop`.
+        loop_guard_threshold: Число одинаковых вызовов, начиная с которого вызов блокируется
+            (по умолчанию 10).
         max_total_tokens: Мягкий бюджет токенов на запуск; при превышении run помечается `degraded`.
         max_wall_clock_sec: Мягкий бюджет времени на запуск (секунды); при превышении run помечается `degraded`.
         max_cost_usd: Мягкий бюджет стоимости запуска (USD); при превышении run помечается
@@ -172,8 +174,6 @@ class CapabilityDefaults(ConfigSection):
         allow_shell_execute: Разрешать ли инструмент `execute` (требует sandbox backend).
         general_purpose_subagent: Включать ли встроенного `general-purpose` саб-агента.
         subagent_mode: Способ публикации `SubAgentSpec` (`tools`, `native`, `both`).
-        skill_tool_disclosure: Скрывать action-инструменты из `metadata.include_tools`
-            скилла до прочтения его `SKILL.md`; выключатель — `AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE=false`.
     """
 
     todo_list: bool = True
@@ -187,11 +187,11 @@ class CapabilityDefaults(ConfigSection):
     context_editing_trigger_fraction: float = Field(default=0.55, gt=0, lt=1)
     context_editing_keep: int = Field(default=3, ge=1)
     model_call_limit: int | None = Field(default=100, gt=0)
-    tool_call_limit: int | None = Field(default=50, gt=0)
+    tool_call_limit: int | None = Field(default=200, gt=0)
     budget_finalize: bool = True
     budget_warn_fraction: float = Field(default=0.75, gt=0, lt=1)
     loop_guard: bool = True
-    loop_guard_threshold: int = Field(default=5, ge=2)
+    loop_guard_threshold: int = Field(default=10, ge=2)
     max_total_tokens: int | None = Field(default=None, gt=0)
     max_wall_clock_sec: float | None = Field(default=None, gt=0)
     max_cost_usd: float | None = Field(default=None, gt=0)
@@ -206,7 +206,6 @@ class CapabilityDefaults(ConfigSection):
     allow_shell_execute: bool = False
     general_purpose_subagent: bool = False
     subagent_mode: SubAgentDispatchMode = 'tools'
-    skill_tool_disclosure: bool = True
 
     @model_validator(mode='after')
     def _validate_summarization_fractions(self) -> CapabilityDefaults:
@@ -326,15 +325,16 @@ class AgentCapabilities(SpecModel):
         summarization_provider: Провайдер модели-суммаризатора; при `None`
             используется модель самого агента.
         model_call_limit: Предел вызовов модели за запуск; `None` — без предела.
-        tool_call_limit: Предел вызовов одного инструмента за запуск.
+        tool_call_limit: Предел вызовов одного инструмента за запуск (по умолчанию 200).
         budget_finalize: Финальный synthesis-вызов до жёсткого лимита
             (`BudgetFinalizeMiddleware`); при исчерпании run получает `degraded`.
         budget_warn_fraction: Доля лимита вызовов модели, на которой добавляется
             эфемерное предупреждение «сузь план и готовь итог».
         loop_guard: Блокировать повторяющиеся вызовы одного инструмента
-            (`LoopGuardMiddleware`); причина деградации — `stuck_loop`.
+            (`LoopGuardMiddleware`); первый блок восстанавливаем, второй даёт
+            `degraded(stuck_loop)`.
         loop_guard_threshold: Число одинаковых вызовов, начиная с которого
-            инструмент блокируется (по умолчанию 5).
+            инструмент блокируется (по умолчанию 10).
         max_total_tokens: Мягкий бюджет токенов на запуск; превышение даёт `degraded`.
         max_wall_clock_sec: Мягкий бюджет времени на запуск; превышение даёт `degraded`.
         max_cost_usd: Мягкий бюджет стоимости запуска в USD; превышение даёт `degraded(cost_budget)`.
@@ -355,9 +355,6 @@ class AgentCapabilities(SpecModel):
         general_purpose_subagent: Включать ли встроенного `general-purpose` саб-агента.
         subagent_mode: Способ публикации `SubAgentSpec` (`'tools'`, `'native'`, `'both'`).
         skills: POSIX-пути к директориям навыков для `SkillsMiddleware` в `create_deep_agent`.
-        skill_tool_disclosure: Скрывать action-инструменты из `metadata.include_tools`
-            скилла до прочтения его `SKILL.md`; выключатель —
-            `AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE=false`.
         memory: POSIX-пути к файлам памяти (`AGENTS.md`) для `MemoryMiddleware`.
         allow_user_mcp: Подключать ли пользовательские MCP-инструменты к этому
             агенту. `False` — граф собирается только с декларативным набором.
@@ -384,11 +381,11 @@ class AgentCapabilities(SpecModel):
     context_editing_keep: int = Field(default=3, ge=1)
     summarization_provider: str | None = None
     model_call_limit: int | None = Field(default=100, gt=0)
-    tool_call_limit: int | None = Field(default=50, gt=0)
+    tool_call_limit: int | None = Field(default=200, gt=0)
     budget_finalize: bool = True
     budget_warn_fraction: float = Field(default=0.75, gt=0, lt=1)
     loop_guard: bool = True
-    loop_guard_threshold: int = Field(default=5, ge=2)
+    loop_guard_threshold: int = Field(default=10, ge=2)
     max_total_tokens: int | None = Field(default=None, gt=0)
     max_wall_clock_sec: float | None = Field(default=None, gt=0)
     max_cost_usd: float | None = Field(default=None, gt=0)
@@ -408,7 +405,6 @@ class AgentCapabilities(SpecModel):
     general_purpose_subagent: bool = False
     subagent_mode: SubAgentDispatchMode = 'tools'
     skills: tuple[str, ...] = ()
-    skill_tool_disclosure: bool = True
     memory: tuple[str, ...] = ()
     allow_user_mcp: bool = True
     permissions: tuple[Any, ...] = ()
@@ -508,7 +504,6 @@ class AgentCapabilities(SpecModel):
             'allow_shell_execute',
             'general_purpose_subagent',
             'subagent_mode',
-            'skill_tool_disclosure',
         ):
             if field_name not in self.model_fields_set:
                 updates[field_name] = getattr(resolved, field_name)

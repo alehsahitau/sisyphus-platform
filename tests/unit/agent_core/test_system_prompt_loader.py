@@ -18,6 +18,7 @@ from src.agent_core.prompts import (
     load_system_template,
     parse_system_template,
     read_system_template,
+    resolve_system_template,
 )
 from src.agent_core.registry.specs import ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC
 
@@ -62,6 +63,15 @@ def test_registry_templates_match_specs_and_versions() -> None:
         assert template.template == spec.system_prompt == md.body
         assert template.version == md.version
         assert template.description == md.description
+
+
+def test_resolve_system_template_matches_product_spec_body() -> None:
+    """Тело системного промпта продукта сопоставляется с md-шаблоном и версией."""
+    template = resolve_system_template(ASSISTANT_SPEC.system_prompt)
+
+    assert template is not None
+    assert template.name == 'assistant'
+    assert template.version == load_system_template('assistant').version
 
 
 def test_template_loader_caches_by_relpath() -> None:

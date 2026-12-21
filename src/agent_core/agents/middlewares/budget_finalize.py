@@ -166,7 +166,7 @@ def _model_call_count(state: Any) -> int:
     raw = state.get('run_model_call_count', 0)
     try:
         return max(0, int(raw or 0))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0
 
 

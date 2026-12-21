@@ -155,7 +155,7 @@ def _append_resilience_middlewares(  # noqa: PLR0913 - явный DI middleware-
     budget_warn_fraction: float = 0.75,
     budget_finalize: bool = True,
     loop_guard: bool = True,
-    loop_guard_threshold: int = 5,
+    loop_guard_threshold: int = 10,
     side_effect_tools: Sequence[str] = (),
 ) -> None:
     """Добавить лимиты, fallback и retry/error-обёртки в правильном порядке матрёшки."""
@@ -185,7 +185,7 @@ def _append_resilience_middlewares(  # noqa: PLR0913 - явный DI middleware-
         )
 
     if loop_guard:
-        # Прогресс-предикат: одинаковый `tool + args` 5 раз — это цикл, а не работа.
+        # Прогресс-предикат: десятый одинаковый `tool + args` — это цикл, а не работа.
         stack.append(
             LoopGuardMiddleware(
                 threshold=loop_guard_threshold,
@@ -492,7 +492,7 @@ def build_subagent_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
     budget_warn_fraction: float = 0.75,
     budget_finalize: bool = True,
     loop_guard: bool = True,
-    loop_guard_threshold: int = 5,
+    loop_guard_threshold: int = 10,
     think_settings: ThinkSettings | None = None,
 ) -> list[AgentMiddleware[Any, Any, Any]]:
     """Собрать облегчённый стек middleware для рабочего субагента.
@@ -546,7 +546,7 @@ def build_reviewer_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
     budget_warn_fraction: float = 0.75,
     budget_finalize: bool = True,
     loop_guard: bool = True,
-    loop_guard_threshold: int = 5,
+    loop_guard_threshold: int = 10,
     think_settings: ThinkSettings | None = None,
 ) -> list[AgentMiddleware[Any, Any, Any]]:
     """Собрать специализированный стек middleware для субагента-ревьюера / аудитора.

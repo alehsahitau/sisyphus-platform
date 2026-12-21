@@ -24,23 +24,44 @@ from typing import TYPE_CHECKING, Any, cast
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse, ToolSearchMiddleware
 
+from src.agent_core.mcp.internal import is_internal_mcp_tool
 from src.agent_core.mcp.tools import MCP_TOOL_METADATA_KEY
 from src.agent_core.models.tool_search import native_tool_search_provider
+from src.bootstrap.tools.skill_tool_disclosure import with_native_tool_search_flag
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from langchain_core.messages import AIMessage
+    from langchain_core.tools import BaseTool
 
-__all__ = ['McpToolSearchMiddleware', 'is_mcp_tool', 'mcp_tool_names', 'with_mcp_tool_search']
+__all__ = [
+    'McpToolSearchMiddleware',
+    'is_external_mcp_tool',
+    'is_internal_mcp_tool',
+    'is_mcp_tool',
+    'mcp_tool_names',
+    'with_mcp_tool_search',
+]
 
 
 def is_mcp_tool(tool: Any) -> bool:
-    """Отличить MCP-инструмент по явному provenance-маркеру metadata."""
+    """Отличить MCP-инструмент (внешний или внутренний) по provenance-маркеру."""
     metadata = getattr(tool, 'metadata', None)
     if not isinstance(metadata, dict):
         return False
     return MCP_TOOL_METADATA_KEY in metadata and metadata[MCP_TOOL_METADATA_KEY] is not None
+
+
+def is_external_mcp_tool(tool: Any) -> bool:
+    """Отличить внешний admin/пользовательский MCP-инструмент от внутреннего шлюза."""
+    return is_mcp_tool(tool) and not is_internal_mcp_tool(tool)
+
+
+def _is_deferred(tool: Any) -> bool:
+    """Помечен ли инструмент отложенным (`defer_loading`) в представлении агента."""
+    extras = getattr(tool, 'extras', None)
+    return isinstance(extras, dict) and extras.get('defer_loading') is True
 
 
 def mcp_tool_names(tools: Sequence[Any]) -> tuple[str, ...]:
@@ -74,7 +95,7 @@ class McpToolSearchMiddleware(AgentMiddleware[Any, Any, Any]):
         names = list(searchable_tools)
         self.bind = ToolSearchMiddleware(searchable_tools=names, loading='bind')
         self.native = ToolSearchMiddleware(searchable_tools=names, loading='native')
-        self.tools: list[Any] = list(self.bind.tools)
+        self.tools: Sequence[BaseTool] = list(self.bind.tools)
         self.state_schema = cast('type[Any]', self.bind.state_schema)
 
     def _branch(self, request: ModelRequest[Any]) -> ToolSearchMiddleware:
@@ -109,6 +130,31 @@ def _is_tool_search_middleware(item: Any) -> bool:
     return isinstance(item, (ToolSearchMiddleware, McpToolSearchMiddleware))
 
 
+def _build_search_middleware(names: Sequence[str], *, native: bool) -> Any:
+    """Собрать native-гибрид или bind-поиск над одним каталогом имён."""
+    if native:
+        return McpToolSearchMiddleware(searchable_tools=names)
+    return ToolSearchMiddleware(searchable_tools=names, loading='bind')
+
+
+def _install_search_middleware(existing: Sequence[Any], middleware: Any) -> tuple[Any, ...]:
+    """Заменить прежний поиск на его позиции или добавить в конец."""
+    kept: list[Any] = []
+    insert_at: int | None = None
+    for item in existing:
+        if _is_tool_search_middleware(item):
+            if insert_at is None:
+                insert_at = len(kept)
+            continue
+        kept.append(item)
+    if middleware is not None:
+        if insert_at is not None and insert_at <= len(kept):
+            kept.insert(insert_at, middleware)
+        else:
+            kept.append(middleware)
+    return tuple(kept)
+
+
 def with_mcp_tool_search(
     spec: Any,
     tools: Sequence[Any],
@@ -121,44 +167,53 @@ def with_mcp_tool_search(
 
     Старый `ToolSearchMiddleware` или гибридный wrapper удаляется до установки:
     перерегистрация и per-user сборка получают спеку, уже несущую middleware
-    админских инструментов, и второй экземпляр зарегистрировал бы второе
+    административных инструментов, и второй экземпляр зарегистрировал бы второе
     `tool_search`. Остальные записи `extra_middleware` сохраняются в прежнем
-    порядке. Native-режим полностью отключается при непустых
-    `fallback_providers`: нативный поиск не переносит историю между провайдерами.
+    порядке.
+
+    Внутренний in-process шлюз не подчиняется `MCPConfig`: deferred-инструменты
+    общего агента всегда получают поиск/скрытие, даже при
+    `tool_search_enabled=false`; внешние admin/пользовательские MCP остаются
+    видимыми при выключенном флаге. При `tool_search_native_enabled` и без
+    fallback-провайдеров ставится гибрид `McpToolSearchMiddleware`: для
+    сертифицированной прямой модели работает provider-native поиск, для
+    остальных — bind-ветка. Флаг native-ветки синхронизируется с гейтом
+    deferred-инструментов.
 
     Args:
         spec: `AgentSpec`, чьи `capabilities.extra_middleware` пересобираются.
-        tools: Итоговый набор инструментов спеки (админские и пользовательские).
-        tool_search_enabled: Мастер-выключатель `MCPConfig.tool_search_enabled`.
+        tools: Итоговый набор инструментов спеки (внутренние, админские и пользовательские).
+        tool_search_enabled: Мастер-выключатель `MCPConfig.tool_search_enabled`
+            для внешних MCP-инструментов.
         tool_search_native_enabled: Opt-in `MCPConfig.tool_search_native_enabled`.
         fallback_providers: Резервные провайдеры спеки; непустой список
             запрещает native-режим целиком.
     """
     existing = tuple(getattr(spec.capabilities, 'extra_middleware', ()) or ())
-    kept: list[Any] = []
-    insert_at: int | None = None
-    for item in existing:
-        if _is_tool_search_middleware(item):
-            if insert_at is None:
-                insert_at = len(kept)
-            continue
-        kept.append(item)
-
-    names = mcp_tool_names(tools)
+    internal_names = tuple(
+        dict.fromkeys(
+            str(getattr(tool, 'name', '')) for tool in tools if is_internal_mcp_tool(tool) and _is_deferred(tool)
+        )
+    )
+    external_names = tuple(
+        dict.fromkeys(str(getattr(tool, 'name', '')) for tool in tools if is_external_mcp_tool(tool))
+    )
     native_enabled = tool_search_native_enabled and not tuple(fallback_providers)
-    if tool_search_enabled and names:
-        middleware: Any
-        if native_enabled:
-            middleware = McpToolSearchMiddleware(searchable_tools=list(names))
-        else:
-            middleware = ToolSearchMiddleware(searchable_tools=list(names), loading='bind')
-        if insert_at is not None and insert_at <= len(kept):
-            kept.insert(insert_at, middleware)
-        else:
-            kept.append(middleware)
+    # Внутренний шлюз всегда скрывает свои deferred-схемы до скилла/поиска;
+    # внешние MCP добавляются в каталог только при включённом флаге.
+    searchable = (
+        [*internal_names, *(external_names if tool_search_enabled else ())]
+        if internal_names
+        else (list(external_names) if tool_search_enabled else [])
+    )
+    middleware = _build_search_middleware(searchable, native=native_enabled) if searchable else None
+    new_extra = _install_search_middleware(existing, middleware)
 
-    new_extra = tuple(kept)
-    if new_extra == existing:
-        return spec
-    capabilities = spec.capabilities.model_copy(update={'extra_middleware': new_extra})
-    return spec.model_copy(update={'capabilities': capabilities})
+    result = spec
+    if new_extra != existing:
+        capabilities = spec.capabilities.model_copy(update={'extra_middleware': new_extra})
+        result = spec.model_copy(update={'capabilities': capabilities})
+    return with_native_tool_search_flag(
+        result,
+        enabled=bool(internal_names) and native_enabled,
+    )

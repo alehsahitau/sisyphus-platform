@@ -15,6 +15,7 @@ from src.application.goals.service import GoalService
 from src.application.notifications.queries import CountUnreadNotificationsQuery, ListNotificationsQuery
 from src.application.notifications.service import NotificationPolicy, NotificationService
 from src.application.support.diagnostics import SupportDiagnosticsService
+from src.bootstrap.factories.internal_mcp import register_support_tools
 from src.bootstrap.factories.mcp import with_required_tools
 from src.bootstrap.support.proposals import SupportProposalGateway
 from src.bootstrap.tools.support_tools import build_support_tools
@@ -26,6 +27,7 @@ from src.infrastructure.logging import get_logger
 from src.infrastructure.persistence import FailClosedGoalArtifactAdapter
 
 if TYPE_CHECKING:
+    from src.agent_core.mcp.internal import InternalMCPGateway
     from src.agent_core.registry import AgentRegistry
     from src.application.approvals.ports import ProposalRepositoryPort, WriteOperationJournalPort
     from src.application.conversations.ports import ConversationRepositoryPort
@@ -137,6 +139,7 @@ def build_support(
     journal: WriteOperationJournalPort,
     runs: RunRepositoryPort,
     events: RunEventStorePort,
+    internal_mcp: InternalMCPGateway,
 ) -> SupportProposalGateway | None:
     """Зарегистрировать read-only агента поддержки при включённом флаге.
 
@@ -166,6 +169,9 @@ def build_support(
         publisher=publisher,
         labels=support_config.github.labels,
     )
+    # Поздняя регистрация: набор поддержки добавляется в общий шлюз отдельным
+    # scope строго из справки/диагностики (+ обращения при публикаторе).
+    scoped_tools = register_support_tools(internal_mcp, support_tools)
     capabilities = SUPPORT_ASSISTANT_SPEC.capabilities
     if publisher is not None:
         capabilities = capabilities.model_copy(
@@ -176,8 +182,8 @@ def build_support(
         )
     registry.register(
         with_required_tools(
-            SUPPORT_ASSISTANT_SPEC.model_copy(update={'tools': tuple(support_tools), 'capabilities': capabilities})
+            SUPPORT_ASSISTANT_SPEC.model_copy(update={'tools': scoped_tools, 'capabilities': capabilities})
         )
     )
-    _log.info('агент поддержки зарегистрирован', extra={'tools': [tool.name for tool in support_tools]})
+    _log.info('агент поддержки зарегистрирован', extra={'tools': [tool.name for tool in scoped_tools]})
     return support_gateway

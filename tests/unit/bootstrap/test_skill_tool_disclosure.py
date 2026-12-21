@@ -1,214 +1,166 @@
-"""Прогрессивное раскрытие action-инструментов по продуктовым скиллам.
-
-Покрывает нейтральный mapping composition root, runtime-выключатель, откат к
-полному видимому набору и отсутствие дубля `SkillsMiddleware`.
-"""
+"""Deferred-раскрытие инструментов общего агента и gate до скилла/поиска."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from deepagents.middleware.skills import SkillsMiddleware
-from langchain.agents.middleware import ToolSearchMiddleware
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool
 
-from src.agent_core import AgentCapabilities, AgentRuntimeConfig, AgentSpec
-from src.agent_core.agents.settings import CapabilityDefaults
-from src.agent_core.registry import AgentRegistry
+from src.agent_core import AgentCapabilities, AgentSpec
+from src.agent_core.mcp.internal import InternalMCPGateway, internal_mcp_tool_metadata
 from src.agent_core.skills import AGENT_SKILL_SOURCES, build_agent_backend
-from src.bootstrap.tools.skill_tool_disclosure import SKILL_DISCLOSED_TOOLS, with_skill_tool_disclosure
-from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY
-from src.infrastructure.config.app_config import clear_config_cache
-from tests.support.container import build_test_container
+from src.bootstrap.tools.skill_tool_disclosure import (
+    DeferredToolGateMiddleware,
+    with_deferred_skill_tools,
+    with_native_tool_search_flag,
+)
 
-_PRODUCT_AGENTS = frozenset({'assistant', 'support_assistant', 'research_assistant'})
-_ASSISTANT_SKILLS = AGENT_SKILL_SOURCES['assistant']
-_HIDDEN_TOOL = 'propose_memory'
-
-
-def _tool(name: str) -> StructuredTool:
-    """Инструмент-заглушка с проверяемым именем."""
-
-    def _invoke(**_: Any) -> str:
-        return 'ok'
-
-    return StructuredTool.from_function(func=_invoke, name=name, description=f'Инструмент {name}.')
+_SKILLS = AGENT_SKILL_SOURCES['assistant']
 
 
-def _names(tools: tuple[Any, ...]) -> tuple[str, ...]:
-    """Имена инструментов в исходном порядке."""
-    return tuple(str(getattr(tool, 'name', '')) for tool in tools)
+def _deferred_tool(name: str) -> StructuredTool:
+    async def _invoke(**_: Any) -> dict[str, Any]:
+        return {'status': 'ok', 'data': {}, 'error_code': None}
+
+    return StructuredTool.from_function(
+        coroutine=_invoke,
+        name=name,
+        description=f'Инструмент {name}.',
+        metadata=internal_mcp_tool_metadata(),
+        extras={'defer_loading': True},
+    )
 
 
-def _skills_middlewares(spec: AgentSpec) -> list[SkillsMiddleware]:
-    """Кастомные `SkillsMiddleware` спеки."""
-    return [item for item in spec.capabilities.extra_middleware if isinstance(item, SkillsMiddleware)]
-
-
-def _spec(
-    *,
-    tools: tuple[Any, ...],
-    backend: Any,
-    extra: tuple[Any, ...] = (),
-    skills: tuple[str, ...] = _ASSISTANT_SKILLS,
-) -> AgentSpec:
-    """Спека ассистента с action-инструментом и посторонним middleware."""
+def _spec(*, tools: tuple[StructuredTool, ...], extra: tuple[Any, ...] = ()) -> AgentSpec:
     return AgentSpec(
         name='assistant',
-        system_prompt='Ты тестовый ассистент.',
+        system_prompt='Ты общий ассистент.',
         tools=tools,
-        backend=backend,
+        backend=build_agent_backend(),
         capabilities=AgentCapabilities(
             todo_list=False,
             think=False,
             filesystem_mode='read_only',
-            skills=skills,
-            interrupt_on={_HIDDEN_TOOL: True},
-            side_effect_tools=(_HIDDEN_TOOL,),
+            skills=_SKILLS,
             extra_middleware=extra,
         ),
     )
 
 
-def test_mapping_hides_only_side_effect_tools() -> None:
-    """Скрываются только action-инструменты; read/статичные в mapping не попадают."""
-    mapped = {name for names in SKILL_DISCLOSED_TOOLS.values() for name in names}
-    side_effect = {name for name, kind in TOOL_CRITICALITY.items() if kind == 'side-effect'}
-
-    assert mapped <= side_effect
-    assert set(SKILL_DISCLOSED_TOOLS) <= _PRODUCT_AGENTS
+def _skills_middlewares(spec: AgentSpec) -> list[SkillsMiddleware]:
+    return [item for item in spec.capabilities.extra_middleware if isinstance(item, SkillsMiddleware)]
 
 
-def test_capability_flag_defaults_true_and_resolves_runtime_default() -> None:
-    """Флаг по умолчанию включён, а runtime-дефолт выключает его без правки спеки."""
-    runtime = AgentRuntimeConfig(capabilities=CapabilityDefaults(skill_tool_disclosure=False))
-
-    assert CapabilityDefaults().skill_tool_disclosure is True
-    assert AgentCapabilities().skill_tool_disclosure is True
-    assert AgentCapabilities().resolve_with_runtime(runtime).skill_tool_disclosure is False
-    assert AgentCapabilities(skill_tool_disclosure=True).resolve_with_runtime(runtime).skill_tool_disclosure is True
+def _gates(spec: AgentSpec) -> list[DeferredToolGateMiddleware]:
+    return [item for item in spec.capabilities.extra_middleware if isinstance(item, DeferredToolGateMiddleware)]
 
 
-def test_enabled_hides_mapped_tools_and_installs_one_middleware(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Включённый флаг скрывает action-tool и ставит один кастомный middleware."""
-    # Arrange.
-    monkeypatch.setitem(SKILL_DISCLOSED_TOOLS, 'assistant', (_HIDDEN_TOOL,))
-    backend = build_agent_backend()
-    bundle = (_tool('search_memory'), _tool('read_document'), _tool(_HIDDEN_TOOL))
-    other = ToolSearchMiddleware(searchable_tools=['mcp__admin__read_quotes'], loading='bind')
-    stale = SkillsMiddleware(backend=backend, sources=list(_ASSISTANT_SKILLS), tools=[bundle[2]])
-    spec = _spec(tools=bundle, backend=backend, extra=(stale, other))
-
-    # Act.
-    result = with_skill_tool_disclosure(spec, bundle=bundle, enabled=True)
-
-    # Assert.
-    assert _names(result.tools) == ('search_memory', 'read_document')
-    middlewares = _skills_middlewares(result)
-    assert len(middlewares) == 1
-    assert middlewares[0] is not stale
-    assert middlewares[0].sources == list(_ASSISTANT_SKILLS)
-    assert middlewares[0]._backend is backend
-    resolver = cast('Any', middlewares[0]._skill_tool_resolver)
-    assert [tool.name for tool in resolver(_HIDDEN_TOOL, None)] == [_HIDDEN_TOOL]
-    assert any(item is other for item in result.capabilities.extra_middleware)
-    assert result.capabilities.interrupt_on == {_HIDDEN_TOOL: True}
-    assert result.capabilities.side_effect_tools == (_HIDDEN_TOOL,)
-    assert result.backend is backend
-
-
-def test_disabled_keeps_all_tools_and_rolls_back_previous_middleware(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Выключенный флаг возвращает все инструменты и снимает кастомный middleware."""
-    # Arrange.
-    monkeypatch.setitem(SKILL_DISCLOSED_TOOLS, 'assistant', (_HIDDEN_TOOL,))
-    backend = build_agent_backend()
-    bundle = (_tool('search_memory'), _tool('read_document'), _tool(_HIDDEN_TOOL))
+def test_deferred_helper_installs_single_skills_middleware_and_gate() -> None:
+    """Хелпер ставит один SkillsMiddleware и один gate со списком deferred-имён."""
+    tools = (_deferred_tool('search_memory'), _deferred_tool('propose_memory'))
     other = object()
-    spec = _spec(tools=bundle, backend=backend, extra=(other,))
-    enabled = with_skill_tool_disclosure(spec, bundle=bundle, enabled=True)
+    stale = SkillsMiddleware(backend=build_agent_backend(), sources=list(_SKILLS))
+    spec = _spec(tools=tools, extra=(stale, other))
 
-    # Act.
-    rolled_back = with_skill_tool_disclosure(enabled, bundle=bundle, enabled=False)
+    result = with_deferred_skill_tools(spec, bundle=tools, native_tool_search_enabled=True)
+    second = with_deferred_skill_tools(result, bundle=tools, native_tool_search_enabled=True)
 
-    # Assert.
-    assert _names(rolled_back.tools) == _names(bundle)
-    assert _skills_middlewares(rolled_back) == []
-    assert any(item is other for item in rolled_back.capabilities.extra_middleware)
-    assert rolled_back.capabilities.interrupt_on == {_HIDDEN_TOOL: True}
-
-
-def test_reapplying_enabled_keeps_single_middleware(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Повторная установка не дублирует `SkillsMiddleware` и сохраняет порядок."""
-    monkeypatch.setitem(SKILL_DISCLOSED_TOOLS, 'assistant', (_HIDDEN_TOOL,))
-    backend = build_agent_backend()
-    bundle = (_tool('search_memory'), _tool(_HIDDEN_TOOL), _tool('read_document'))
-    other = object()
-    spec = _spec(tools=bundle, backend=backend, extra=(other,))
-
-    first = with_skill_tool_disclosure(spec, bundle=bundle, enabled=True)
-    second = with_skill_tool_disclosure(first, bundle=bundle, enabled=True)
-
-    assert _names(first.tools) == ('search_memory', 'read_document')
-    assert _names(second.tools) == ('search_memory', 'read_document')
-    middlewares = _skills_middlewares(second)
-    assert len(middlewares) == 1
-    assert any(item is other for item in second.capabilities.extra_middleware)
+    for candidate in (result, second):
+        middlewares = _skills_middlewares(candidate)
+        gates = _gates(candidate)
+        assert len(middlewares) == 1
+        assert middlewares[0] is not stale
+        assert middlewares[0].sources == list(_SKILLS)
+        resolver = cast('Any', middlewares[0]._skill_tool_resolver)
+        assert [tool.name for tool in resolver('propose_memory', None)] == ['propose_memory']
+        assert len(gates) == 1
+        assert gates[0].deferred_tools == {'search_memory', 'propose_memory'}
+        assert gates[0].native_tool_search_enabled is True
+        assert any(item is other for item in candidate.capabilities.extra_middleware)
 
 
-def test_missing_action_tool_in_bundle_is_build_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mapping, которого нет в bundle агента, валит сборку, а не молча скрывает чужое."""
-    monkeypatch.setitem(SKILL_DISCLOSED_TOOLS, 'assistant', (_HIDDEN_TOOL,))
-    backend = build_agent_backend()
-    bundle = (_tool('search_memory'),)
-    spec = _spec(tools=bundle, backend=backend)
+def test_deferred_helper_requires_backend_and_skills() -> None:
+    """Без backend или объявленных источников скиллов сборка падает явно."""
+    tools = (_deferred_tool('search_memory'),)
+    no_backend = _spec(tools=tools).model_copy(update={'backend': None})
+    no_skills = _spec(tools=tools, extra=()).model_copy(
+        update={
+            'capabilities': _spec(tools=tools).capabilities.model_copy(update={'skills': ()}),
+        }
+    )
 
-    with pytest.raises(ValueError, match=_HIDDEN_TOOL):
-        with_skill_tool_disclosure(spec, bundle=bundle, enabled=True)
-
-
-def test_empty_mapping_keeps_tools_visible_on_agent_stack() -> None:
-    """Пустой allow-list не скрывает продукты и не ставит кастомный `SkillsMiddleware`."""
-    container = build_test_container(registry=AgentRegistry())
-    spec = container.registry.get_spec('assistant')
-
-    assert set(SKILL_DISCLOSED_TOOLS.get('assistant', ())).isdisjoint(_names(spec.tools))
-    assert _skills_middlewares(spec) == []
-    assert AGENT_SKILL_SOURCES['assistant'] == spec.capabilities.skills
+    with pytest.raises(ValueError, match='backend'):
+        with_deferred_skill_tools(no_backend, bundle=tools)
+    with pytest.raises(ValueError, match='skills'):
+        with_deferred_skill_tools(no_skills, bundle=tools)
 
 
-def test_agent_stack_hides_action_tools_from_visible_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Composition root прячет ровно mapped action-tools и сохраняет HITL/backend."""
-    # Arrange.
-    monkeypatch.setitem(SKILL_DISCLOSED_TOOLS, 'assistant', (_HIDDEN_TOOL,))
-    container = build_test_container(registry=AgentRegistry())
+def test_gate_rejects_hidden_tool_without_disclosure() -> None:
+    """В bind-режиме вызов deferred-инструмента до скилла/поиска отклоняется."""
+    gate = DeferredToolGateMiddleware(deferred_tools=('search_memory',))
+    request = SimpleNamespace(
+        tool_call={'name': 'search_memory', 'args': {}, 'id': 'call-1'},
+        state={'messages': [], 'skills_metadata': []},
+        runtime=SimpleNamespace(config={'metadata': {'native_tool_search': False}}),
+    )
 
-    # Act + Assert.
-    spec = container.registry.get_spec('assistant')
-    visible = set(_names(spec.tools))
-    assert _HIDDEN_TOOL not in visible
-    assert 'search_memory' in visible
-    middlewares = _skills_middlewares(spec)
-    assert len(middlewares) == 1
-    assert middlewares[0].sources == list(spec.capabilities.skills)
-    assert middlewares[0]._backend is spec.backend
-    assert _HIDDEN_TOOL in spec.capabilities.side_effect_tools
+    result = gate.wrap_tool_call(request, lambda _req: {'called': True})
+
+    assert isinstance(result, ToolMessage)
+    assert result.status == 'error'
+    assert 'not a valid tool' in str(result.content)
 
 
-def test_agent_stack_env_kill_switch_keeps_all_tools_visible(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE=false` откатывает спеки к фазе 1."""
-    # Arrange.
-    monkeypatch.setitem(SKILL_DISCLOSED_TOOLS, 'assistant', (_HIDDEN_TOOL,))
-    monkeypatch.setenv('AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE', 'false')
-    clear_config_cache()
+def test_gate_allows_native_search_only_with_runtime_flag() -> None:
+    """Native-ветка пропускает deferred-вызов только при флаге сертифицированной модели."""
+    gate = DeferredToolGateMiddleware(
+        deferred_tools=('search_memory',),
+        native_tool_search_enabled=True,
+    )
+    request = SimpleNamespace(
+        tool_call={'name': 'search_memory', 'args': {}, 'id': 'call-1'},
+        state={'messages': [], 'skills_metadata': []},
+        runtime=SimpleNamespace(config={'metadata': {'native_tool_search': True}}),
+    )
 
-    # Act.
-    try:
-        container = build_test_container(registry=AgentRegistry())
-        spec = container.registry.get_spec('assistant')
-    finally:
-        clear_config_cache()
+    result = gate.wrap_tool_call(request, lambda _req: {'called': True})
 
-    # Assert.
-    assert _HIDDEN_TOOL in _names(spec.tools)
-    assert _skills_middlewares(spec) == []
+    assert result == {'called': True}
+
+    disabled_request = SimpleNamespace(
+        tool_call=request.tool_call,
+        state=request.state,
+        runtime=SimpleNamespace(config={'metadata': {'native_tool_search': True}}),
+    )
+    disabled_gate = DeferredToolGateMiddleware(deferred_tools=('search_memory',))
+    assert isinstance(disabled_gate.wrap_tool_call(disabled_request, lambda _req: {'called': True}), ToolMessage)
+
+
+def test_with_native_tool_search_flag_replaces_gate_without_duplicates() -> None:
+    """Синхронизация native-флага заменяет gate, не дублируя middleware."""
+    tools = (_deferred_tool('search_memory'),)
+    spec = with_deferred_skill_tools(_spec(tools=tools), bundle=tools)
+
+    enabled = with_native_tool_search_flag(spec, enabled=True)
+    disabled = with_native_tool_search_flag(enabled, enabled=False)
+
+    assert len(_gates(enabled)) == 1
+    assert _gates(enabled)[0].native_tool_search_enabled is True
+    assert len(_gates(disabled)) == 1
+    assert _gates(disabled)[0].native_tool_search_enabled is False
+
+
+def test_gate_does_not_depend_on_tool_search_loaded_for_skill_deferred_tool() -> None:
+    """Внутренний шлюз регистрирует обёртку с deferred-флагом и метаданными."""
+    gateway = InternalMCPGateway()
+    source = _deferred_tool('search_memory')
+    gateway.register_tool(source)
+    gateway.register_scope('assistant', ['search_memory'])
+
+    wrapper = gateway.tools_for('assistant', deferred=True)[0]
+    assert (wrapper.extras or {}).get('defer_loading') is True
+    assert wrapper.metadata == internal_mcp_tool_metadata()

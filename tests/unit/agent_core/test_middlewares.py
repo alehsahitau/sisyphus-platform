@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from deepagents.backends import StateBackend
@@ -173,7 +173,7 @@ async def test_tool_error_and_tool_retry_onion_composition() -> None:
     async def _inner_wrapped(r: Any) -> Any:
         return await retry_mw.awrap_tool_call(r, _failing_tool)
 
-    result = await error_mw.awrap_tool_call(req, _inner_wrapped)  # type: ignore[arg-type]
+    result = await error_mw.awrap_tool_call(req, _inner_wrapped)  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
     assert attempts == 3  # 1 основная попытка + 2 ретрая
     assert isinstance(result, ToolMessage)
     assert result.status == 'error'
@@ -188,7 +188,7 @@ async def test_tool_error_and_tool_retry_onion_composition() -> None:
 
     with pytest.raises(GraphBubbleUp):
         await error_mw.awrap_tool_call(
-            req,  # type: ignore[arg-type]
+            req,  # ty: ignore[invalid-argument-type]  # тестовый двойник ToolCallRequest
             lambda r: retry_mw.awrap_tool_call(r, _bubble_up_tool),
         )
 
@@ -236,10 +236,10 @@ async def test_model_fallback_and_model_retry_onion_and_privacy_guard() -> None:
             raise TimeoutError('Primary Ollama timeout')
         return ModelResponse(result=[AIMessage(content='ответ резервной модели')])
 
-    resp = await fb_mw.awrap_model_call(
-        req,
-        lambda r: retry_mw.awrap_model_call(r, _handler),  # type: ignore[arg-type, return-value]
-    )
+    async def _retrying_handler(r: ModelRequest[Any]) -> ModelResponse[Any]:
+        return cast('ModelResponse[Any]', await retry_mw.awrap_model_call(r, _handler))
+
+    resp = await fb_mw.awrap_model_call(req, _retrying_handler)
     assert primary_calls == 2  # 1 основная + 1 ретрай перед переключением на fallback
     assert isinstance(resp, ModelResponse)
     assert resp.result[0].content == 'ответ резервной модели'

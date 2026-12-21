@@ -59,7 +59,7 @@ async def _call(middleware: ModelSteeringMiddleware, request: _Request) -> tuple
         seen.append(value)
         return 'response'
 
-    result = await middleware.awrap_model_call(request, handler)  # type: ignore[arg-type]
+    result = await middleware.awrap_model_call(request, handler)  # ty: ignore[invalid-argument-type]  # тестовые двойники ModelRequest и handler
     return result, seen[0]
 
 

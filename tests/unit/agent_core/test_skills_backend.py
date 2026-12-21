@@ -144,7 +144,7 @@ class _FakeDir:
         return iter(self._children)
 
     def joinpath(self, child: str) -> Traversable:
-        return cast('Traversable', next(item for item in self._children if item.name == child))
+        return next(item for item in self._children if item.name == child)
 
 
 def test_grep_exact_cap_is_complete_and_over_cap_truncates() -> None:

@@ -203,11 +203,17 @@ class UserAgentProvider:
         for key in [key for key in self._entries if key[1] == user_id]:
             self._entries.pop(key, None)
             self._locks.pop(key, None)
+        invalidate_catalog = getattr(self._service, 'invalidate', None)
+        if callable(invalidate_catalog):
+            invalidate_catalog(user_id)
 
     def clear(self) -> None:
         """Очистить кэш (тесты/закрытие контейнера)."""
         self._entries.clear()
         self._locks.clear()
+        clear_catalog = getattr(self._service, 'clear_cache', None)
+        if callable(clear_catalog):
+            clear_catalog()
 
     def _is_user_provider(self, provider: str) -> bool:
         """Отличить пользовательский провайдер от встроенного профиля процесса."""

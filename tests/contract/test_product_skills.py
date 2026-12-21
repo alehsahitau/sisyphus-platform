@@ -16,9 +16,8 @@ from typing import Any
 
 import yaml
 
-from src.agent_core.registry.specs import DEFAULT_PRODUCT_SPECS
+from src.agent_core.registry.specs import ASSISTANT_ID, DEFAULT_PRODUCT_SPECS
 from src.agent_core.skills import AGENT_SKILL_SOURCES, LIBRARY_ROOT, library_dirs
-from src.bootstrap.tools.skill_tool_disclosure import SKILL_DISCLOSED_TOOLS
 from src.bootstrap.tools.tool_bundles import BUNDLES
 
 _NAME_PATTERN = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
@@ -27,6 +26,17 @@ _BACKTICK_TOKEN = re.compile(r'`([a-zA-Z_][a-zA-Z0-9_.]*)')
 _MAX_DESCRIPTION = 1024
 #: Инструменты deepagents, доступные агентам вне продуктовых bundle'ов.
 _BUILTIN_TOOLS = frozenset({'write_todos'})
+#: Маркеры career/HR-домена, которые не должны попасть в платформенные bundles и скиллы.
+_FORBIDDEN_CAREER_TOKENS = (
+    'propose_cv_patch',
+    'get_candidate_profile',
+    'find_candidate_evidence',
+    'create_resume_variant',
+    'generate_resume_html',
+    'resume_variants',
+    'vacancy',
+    'career',
+)
 
 
 def _skill_files() -> list[tuple[str, str, str]]:
@@ -99,11 +109,7 @@ def test_library_layout_matches_declared_sources() -> None:
 
 
 def test_skill_mentions_only_tools_available_to_loading_agents() -> None:
-    """Скилл не обещает инструмент вне bundle загрузившего его агента.
-
-    Модель читает тело по требованию: упоминание недоступного инструмента
-    провоцирует вызов, который закончится ошибкой политики.
-    """
+    """Скилл не обещает инструмент вне bundle загрузившего его агента."""
     subagent_tasks = {
         spec.name: {f'task_{sub.name}' for sub in spec.capabilities.subagents} for spec in DEFAULT_PRODUCT_SPECS
     }
@@ -126,10 +132,8 @@ def test_skill_include_tools_are_bundle_tools_for_loading_agents() -> None:
     """`metadata.include_tools` перечисляет инструменты из bundle каждого агента-потребителя."""
     for source_dir, skill_name, content in _skill_files():
         meta = _parse_skill(source_dir, skill_name, content)
-        metadata = meta.get('metadata') or {}
-        include = metadata.get('include_tools')
-        if not include:
-            continue
+        include = (meta.get('metadata') or {}).get('include_tools')
+        assert include, f'{source_dir}/{skill_name}: пустой include_tools'
         tokens = set(str(include).split())
         for agent, sources in AGENT_SKILL_SOURCES.items():
             if not any(source == f'/skills/{source_dir}/' for source in sources):
@@ -138,20 +142,29 @@ def test_skill_include_tools_are_bundle_tools_for_loading_agents() -> None:
             assert not missing, f'{source_dir}/{skill_name}: вне bundle агента {agent}: {sorted(missing)}'
 
 
-def test_skill_include_tools_match_composition_root_mapping() -> None:
-    """Скилл раскрывает ровно те action-инструменты, которые ждёт composition root."""
-    declared: dict[str, set[str]] = {agent: set() for agent in SKILL_DISCLOSED_TOOLS}
-    for source_dir, skill_name, content in _skill_files():
+def test_skill_include_tools_extend_to_full_working_set() -> None:
+    """`include_tools` общего агента покрывает весь рабочий bundle, включая действия."""
+    spec = DEFAULT_PRODUCT_SPECS[0]
+    assert spec.name == ASSISTANT_ID
+    loaded = [item for item in _skill_files() if item[0] == 'assistant']
+    assert loaded
+    for source_dir, skill_name, content in loaded:
         meta = _parse_skill(source_dir, skill_name, content)
-        include = str((meta.get('metadata') or {}).get('include_tools') or '')
-        if not include:
-            continue
-        for agent, sources in AGENT_SKILL_SOURCES.items():
-            if any(source == f'/skills/{source_dir}/' for source in sources):
-                declared.setdefault(agent, set()).update(include.split())
+        include = set(str((meta.get('metadata') or {}).get('include_tools')).split())
+        assert include == set(BUNDLES[spec.name]), f'{source_dir}/{skill_name}: неполный include_tools'
 
-    expected = {agent: set(names) for agent, names in SKILL_DISCLOSED_TOOLS.items()}
-    assert declared == expected
+
+def test_platform_bundles_and_skills_have_no_career_domain() -> None:
+    """Платформенные bundles и скиллы не содержат career/HR-инструментов и каталогов."""
+    assert set(BUNDLES) == {'assistant', 'support_assistant', 'research_assistant'}
+    assert set(AGENT_SKILL_SOURCES) == {'assistant'}
+    for agent, names in BUNDLES.items():
+        for name in names:
+            lowered = name.lower()
+            assert not any(token in lowered for token in _FORBIDDEN_CAREER_TOKENS), (agent, name)
+    for source_dir, skill_name, content in _skill_files():
+        lowered = f'{source_dir}/{skill_name}\n{content}'.lower()
+        assert not any(token in lowered for token in _FORBIDDEN_CAREER_TOKENS), (source_dir, skill_name)
 
 
 def test_skill_sources_are_absolute_posix_paths() -> None:

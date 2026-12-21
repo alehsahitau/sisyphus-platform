@@ -12,11 +12,31 @@
 """
 
 from src.agent_core.mcp.client import MCPCallResult, MCPClientError, MCPClientPort, MCPToolSpec
+from src.agent_core.mcp.internal import (
+    INTERNAL_MCP_SERVER,
+    InternalMCPAccessDeniedError,
+    InternalMCPClosedError,
+    InternalMCPDuplicateToolError,
+    InternalMCPError,
+    InternalMCPGateway,
+    InternalMCPPolicyError,
+    InternalMCPUnknownToolError,
+    internal_mcp_tool_metadata,
+    is_internal_mcp_tool,
+)
 from src.agent_core.mcp.policy import MCPPolicy, MCPPolicyError, MCPServerPolicy
 from src.agent_core.mcp.settings import MCPConfig, MCPServerConfig
 from src.agent_core.mcp.tools import build_mcp_tools, mcp_approval_tools
 
 __all__ = [
+    'INTERNAL_MCP_SERVER',
+    'InternalMCPAccessDeniedError',
+    'InternalMCPClosedError',
+    'InternalMCPDuplicateToolError',
+    'InternalMCPError',
+    'InternalMCPGateway',
+    'InternalMCPPolicyError',
+    'InternalMCPUnknownToolError',
     'MCPCallResult',
     'MCPClientError',
     'MCPClientPort',
@@ -27,5 +47,7 @@ __all__ = [
     'MCPServerPolicy',
     'MCPToolSpec',
     'build_mcp_tools',
+    'internal_mcp_tool_metadata',
+    'is_internal_mcp_tool',
     'mcp_approval_tools',
 ]

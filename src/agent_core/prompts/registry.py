@@ -18,9 +18,12 @@ from typing import TYPE_CHECKING, Any
 
 from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
 from src.agent_core.prompts.loader import load_system_template
+from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable, Mapping
+
+_log = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,19 +164,47 @@ def compose_runtime_user_prompt(user_message: str, *, memory_context: str | None
     return '\n\n'.join(parts)
 
 
+def _set_prompt_span_attributes(spec: PromptTemplateSpec) -> None:
+    """Записать имя и версию шаблона в текущий OTel-спан, не роняя сборку промпта."""
+    try:
+        from opentelemetry import trace  # noqa: PLC0415 - опциональная зависимость наблюдаемости
+    except Exception:  # noqa: BLE001 - без OTel атрибуты просто не пишутся
+        return
+    span = trace.get_current_span()
+    if span is None or not span.is_recording():
+        return
+    try:
+        if spec.name:
+            span.set_attribute('prompt.name', spec.name)
+        if spec.version:
+            span.set_attribute('prompt.version', spec.version)
+    except Exception:  # noqa: BLE001 - наблюдаемость не должна ломать сборку промпта
+        return
+
+
 @contextmanager
 def prompt_trace_context(
     spec: PromptTemplateSpec,
     *,
     variables: Mapping[str, Any] | None = None,
     capture_content: bool | None = None,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Привязать метаданные `using_prompt_template` (OpenInference) к текущему спану Phoenix.
 
     При `capture_content=False` (настройка приватности PII) значения пользовательских
-    переменных скрываются и заменяются маркером `'<REDACTED>'`.
+    переменных скрываются и заменяются маркером `'<REDACTED>'`. Имя и версия шаблона
+    дублируются атрибутами `prompt.name`/`prompt.version` активного спана.
     """
-    from openinference.instrumentation import using_prompt_template  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
+    try:
+        from openinference.instrumentation import using_prompt_template  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
+    except ImportError:
+        _log.debug(
+            'OpenInference недоступен: метаданные шаблона не привязаны к спанам',
+            extra={'error_type': 'ImportError'},
+        )
+        _set_prompt_span_attributes(spec)
+        yield
+        return
 
     effective_capture = PhoenixTracingConfig.load().capture_content if capture_content is None else capture_content
     safe_vars: dict[str, Any] = {}
@@ -185,6 +216,7 @@ def prompt_trace_context(
         version=spec.version,
         variables=safe_vars,
     ):
+        _set_prompt_span_attributes(spec)
         yield
 
 

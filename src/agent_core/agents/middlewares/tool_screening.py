@@ -112,7 +112,7 @@ class ToolScreeningMiddleware(AgentMiddleware[Any, Any, Any]):
 
         try:
             outcome = await self._port.assess_tool(self._build_request(request, tool_name))
-        except (GraphBubbleUp, asyncio.CancelledError):
+        except GraphBubbleUp, asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - baseline важнее сбоя вероятностного фильтра
             _log.error(
@@ -187,6 +187,6 @@ def _args_digest(args: dict[str, Any]) -> str:
     """Посчитать sha256 от канонической сериализации аргументов."""
     try:
         payload = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         payload = repr(sorted((str(key), str(value)) for key, value in args.items()))
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:_DIGEST_HEX]

@@ -36,16 +36,17 @@ summarization = true
 summarization_trigger = 40
 summarization_keep = 20
 model_call_limit = 100
-tool_call_limit = 50
+tool_call_limit = 200
 # Мягкий выход из цикла: на 75% лимита модель получает предупреждение «сузь план»,
 # на предпоследнем вызове инструменты снимаются и запрашивается synthesis-итог.
 # `ModelCallLimitMiddleware` остаётся жёстким backstop'ом: run завершается `degraded(budget_finalize)`.
 budget_finalize = true
 budget_warn_fraction = 0.75
-# Защита от циклов: одинаковый вызов `tool + args` 5 раз подряд блокируется,
-# run получает `degraded(stuck_loop)`, а следующий вызов модели идёт без tools.
+# Защита от циклов: десятый одинаковый вызов `tool + args` блокируется, первый блок
+# восстанавливаем (инструменты остаются). Второй блок даёт `degraded(stuck_loop)` и
+# synthesis без tools на следующем вызове модели.
 loop_guard = true
-loop_guard_threshold = 5
+loop_guard_threshold = 10
 # Мягкие бюджеты запуска: при превышении run получает статус `degraded`
 # (`token_budget`/`time_budget`), но не обрывается на полуслове.
 # max_total_tokens = 60000

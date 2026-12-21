@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, Any, cast
 from pydantic import ValidationError
 
 from src.agent_core.agents.builders import MiddlewareDependencies
-from src.agent_core.agents.settings import AgentRuntimeConfig, AgentSpec
 from src.agent_core.harness.profiles import set_shell_execute_allowed
 from src.agent_core.models.settings import SERVER_PROVIDER_NAME
 from src.agent_core.registry import (
+    ASSISTANT_ID,
     DEFAULT_PRODUCT_SPECS,
     RESEARCH_SYSTEM_SPECS,
 )
@@ -29,8 +29,8 @@ from src.bootstrap.factories.screening import (
     ScreeningSafetyConflict,
     build_screening,
 )
-from src.bootstrap.tools.skill_tool_disclosure import with_skill_tool_disclosure
-from src.bootstrap.tools.tool_bundles import select_bundle
+from src.bootstrap.tools.mcp_tool_search import with_mcp_tool_search
+from src.bootstrap.tools.skill_tool_disclosure import with_deferred_skill_tools
 from src.bootstrap.tools.tool_catalog import side_effect_tool_names
 from src.infrastructure.agent_runtime.steering_queue import RunMessageQueueSteeringAdapter
 from src.infrastructure.config.screening import ScreeningConfig
@@ -41,10 +41,11 @@ from src.infrastructure.mcp import InMemoryMCPCredentialStore, MCPHttpDiscovery
 from src.infrastructure.sandbox import SandboxCleanupService, SandboxConfig, build_sandbox_workspace
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
-    from src.agent_core.agents.settings import SubAgentSpec
+    from src.agent_core.agents.settings import AgentSpec, SubAgentSpec
     from src.agent_core.mcp import MCPConfig
+    from src.agent_core.mcp.internal import InternalMCPGateway
     from src.agent_core.models.settings import LLMConfig
     from src.agent_core.registry import AgentRegistry
     from src.application.llm.ports import UserLLMProviderRepositoryPort
@@ -96,9 +97,9 @@ class AgentStack:
 def build_agent_stack(
     *,
     registry: AgentRegistry,
-    tool_map: Mapping[str, Any],
     llm_config: LLMConfig,
     mcp_config: MCPConfig,
+    internal_mcp: InternalMCPGateway,
     user_llm: UserLLMProviderRepositoryPort,
     user_mcp: UserMCPRepositoryPort,
     mcp_audit: MCPAuditPort,
@@ -182,16 +183,15 @@ def build_agent_stack(
             workspace_dir=sandbox_config.workspace_dir,
             timeout_sec=sandbox_config.command_timeout_sec,
         )
-    runtime = AgentRuntimeConfig.load()
     # Финальная регистрация стартует от уже собранной спеки: `register_default_specs`
     # инъектировал side-effect набор, а `model_copy` от модульной константы его теряет.
     for idx, product_spec in enumerate(DEFAULT_PRODUCT_SPECS):
         _register_spec(
             registry,
             spec=registry.get_spec(product_spec.name),
-            tool_map=tool_map,
             agent_backend=agent_backend,
-            runtime=runtime,
+            mcp_config=mcp_config,
+            internal_mcp=internal_mcp,
             sandbox_active=sandbox_active,
             sandbox_workers=sandbox_workers,
             is_default=(idx == 0),
@@ -200,9 +200,9 @@ def build_agent_stack(
         _register_spec(
             registry,
             spec=registry.get_spec(system_spec.name),
-            tool_map=tool_map,
             agent_backend=agent_backend,
-            runtime=runtime,
+            mcp_config=mcp_config,
+            internal_mcp=internal_mcp,
             sandbox_active=False,
         )
     return AgentStack(
@@ -221,27 +221,41 @@ def _register_spec(
     registry: AgentRegistry,
     *,
     spec: AgentSpec,
-    tool_map: Mapping[str, Any],
     agent_backend: Any,
-    runtime: AgentRuntimeConfig,
+    mcp_config: MCPConfig,
+    internal_mcp: InternalMCPGateway,
     sandbox_active: bool = False,
     sandbox_workers: Sequence[SubAgentSpec] = (),
     is_default: bool = False,
 ) -> None:
-    """Смонтировать bundle и скиллы, затем вычислить required-инструменты.
+    """Смонтировать внутренний MCP-шлюз и собрать middleware/required-инструменты.
 
-    Флаг раскрытия инструментов берётся из resolved capabilities, поэтому
-    `AGENT_CAPABILITIES__SKILL_TOOL_DISCLOSURE=false` откатывает спека к
-    полному видимому набору.
+    Общий агент получает deferred-раскрытие через скиллы и tool search;
+    research и support — те же scoped-обёртки без deferred-флага.
     """
-    bundle = select_bundle(tool_map, spec.name)
+    bundle = internal_mcp.tools_for(
+        spec.name,
+        deferred=spec.name == ASSISTANT_ID,
+    )
     mounted = spec.model_copy(update={'tools': bundle, 'backend': agent_backend})
     if sandbox_active:
         if sandbox_workers:
             mounted = with_sandbox_workers(mounted, sandbox_workers)
         mounted = with_sandbox_workspace(mounted, agent_backend)
-    enabled = mounted.capabilities.resolve_with_runtime(runtime).skill_tool_disclosure
-    mounted = with_skill_tool_disclosure(mounted, bundle=bundle, enabled=enabled)
+    if spec.name == ASSISTANT_ID:
+        native_enabled = mcp_config.tool_search_native_enabled and not tuple(mounted.capabilities.fallback_providers)
+        mounted = with_deferred_skill_tools(
+            mounted,
+            bundle=bundle,
+            native_tool_search_enabled=native_enabled,
+        )
+        mounted = with_mcp_tool_search(
+            mounted,
+            mounted.tools,
+            tool_search_enabled=mcp_config.tool_search_enabled,
+            tool_search_native_enabled=mcp_config.tool_search_native_enabled,
+            fallback_providers=mounted.capabilities.fallback_providers,
+        )
     registry.register(with_required_tools(mounted), is_default=is_default)
 
 

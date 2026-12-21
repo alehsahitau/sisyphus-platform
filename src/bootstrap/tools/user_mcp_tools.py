@@ -10,7 +10,10 @@
       подтверждён: отзыв прав посреди run не должен исполняться;
     * каждый вызов пишется в durable-аудит (без аргументов и результата);
     * клиент создаётся и закрывается внутри вызова — credentials не переживают
-      запуск и не переиспользуются между пользователями.
+      запуск и не переиспользуются между пользователями;
+    * discovery успешного инструмента кэшируется на короткий TTL в пределах
+      ревизии, схемы и run-scoped ключа: повторный вызов не делает лишний
+      `list_tools`, но схема всё равно сверяется с подтверждённым хешем.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -67,6 +71,16 @@ _WRITE_RISKS = frozenset({'write', 'destructive'})
 
 #: Запас над внутренним таймаутом клиента: он успевает сообщить, начался ли вызов.
 _OUTER_TIMEOUT_GRACE_SEC = 0.5
+
+#: Короткий TTL discovery: между вызовами одного run схема инструмента обычно
+#: не меняется, а отзыв/смена каталога приходит новой ревизией или новым графом.
+_DISCOVERY_CACHE_TTL_SEC = 5.0
+
+#: Предел записей discovery в одном инструменте: длинный worker не растёт.
+_MAX_DISCOVERY_CACHE_ENTRIES = 16
+
+#: Ключ discovery: пользователь, сервер, ревизия, схема, URL, run и digest ключа.
+type _DiscoveryKey = tuple[str, str, str, str, str, str, str, str]
 
 
 def user_server_alias(server_name: str) -> str:
@@ -122,8 +136,9 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
         input_schema=dict(getattr(item.tool, 'input_schema', {}) or {}),
     )
     expected_hash = str(getattr(item.tool, 'schema_hash', '') or '')
+    discovery_cache: dict[_DiscoveryKey, tuple[float, MCPToolSpec]] = {}
 
-    async def _invoke(**kwargs: Any) -> str:  # noqa: C901, PLR0911, PLR0912 - явные ветки отказа
+    async def _invoke(**kwargs: Any) -> str:  # noqa: C901, PLR0911, PLR0912, PLR0915 - явные ветки отказа
         digest = _args_digest(kwargs)
         allowed = await _grant_allowed(grant_check, item, tool_name)
         if allowed is False:
@@ -163,23 +178,39 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                 ),
             ),
         )
+        token_digest = hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]
+        discovery_key: _DiscoveryKey = (
+            run_id or '',
+            item.user_id,
+            item.server_id,
+            str(item.server_revision),
+            str(item.url),
+            tool_name,
+            expected_hash,
+            token_digest,
+        )
         manager = MCPClientManager(config, token=token)
         try:
-            try:
-                live = await _live_spec(manager, server_name, tool_name)
-            except Exception as exc:  # noqa: BLE001 - MCP-сбой не должен ронять граф
-                _log.warning(
-                    'MCP-сервер пользователя недоступен',
-                    extra={'server_id': item.server_id, 'error_type': type(exc).__name__},
-                )
-                await _audit(audit, item, tool_name, status='error', code=REASON_EXECUTOR_UNAVAILABLE, digest=digest)
-                # Discovery читает каталог и не исполняет инструмент: повтор не
-                # повторяет запись, даже если инструмент объявлен write/destructive.
-                return mcp_error_envelope(
-                    'unavailable',
-                    'MCP-сервер временно недоступен. Продолжай без этого инструмента или повтори позже.',
-                    retryable=True,
-                )
+            live = _cached_discovery(discovery_cache, discovery_key)
+            from_cache = live is not None
+            if live is None:
+                try:
+                    live = await _live_spec(manager, server_name, tool_name)
+                except Exception as exc:  # noqa: BLE001 - MCP-сбой не должен ронять граф
+                    _log.warning(
+                        'MCP-сервер пользователя недоступен',
+                        extra={'server_id': item.server_id, 'error_type': type(exc).__name__},
+                    )
+                    await _audit(
+                        audit, item, tool_name, status='error', code=REASON_EXECUTOR_UNAVAILABLE, digest=digest
+                    )
+                    # Discovery читает каталог и не исполняет инструмент: повтор не
+                    # повторяет запись, даже если инструмент объявлен write/destructive.
+                    return mcp_error_envelope(
+                        'unavailable',
+                        'MCP-сервер временно недоступен. Продолжай без этого инструмента или повтори позже.',
+                        retryable=True,
+                    )
             if live is None:
                 await _audit(audit, item, tool_name, status='denied', code=REASON_TOOL_NOT_FOUND, digest=digest)
                 return mcp_error_envelope(
@@ -188,6 +219,7 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                     retryable=False,
                 )
             if expected_hash and canonical_schema_hash(dict(live.input_schema)) != expected_hash:
+                discovery_cache.pop(discovery_key, None)
                 await _audit(
                     audit,
                     item,
@@ -201,12 +233,15 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                     'Схема инструмента изменилась после подтверждения. Обновите и подтвердите его заново.',
                     retryable=False,
                 )
+            if not from_cache:
+                _store_discovery(discovery_cache, discovery_key, live)
             try:
                 result = await asyncio.wait_for(
                     manager.call_tool(server_name, tool_name, kwargs),
                     timeout=timeout_sec + _OUTER_TIMEOUT_GRACE_SEC,
                 )
             except TimeoutError:
+                discovery_cache.pop(discovery_key, None)
                 # Внешний таймаут: клиент не сообщил, начался ли вызов, поэтому
                 # считаем исход неизвестным для write и повторяемым для read.
                 if is_write:
@@ -224,6 +259,7 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                     retryable=True,
                 )
             except MCPTimeoutError as exc:
+                discovery_cache.pop(discovery_key, None)
                 # Таймаут до старта безопасно повторить; после старта исход
                 # write-вызова неизвестен и повтор без подтверждения запрещён.
                 if exc.started and is_write:
@@ -242,6 +278,7 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                     retryable=not exc.started,
                 )
             except Exception as exc:  # noqa: BLE001 - MCP-сбой не должен ронять граф
+                discovery_cache.pop(discovery_key, None)
                 _log.warning(
                     'вызов MCP-инструмента пользователя завершился ошибкой',
                     extra={'server_id': item.server_id, 'error_type': type(exc).__name__},
@@ -342,3 +379,33 @@ async def _live_spec(manager: MCPClientManager, server: str, tool: str) -> MCPTo
         if spec.name == tool:
             return spec
     return None
+
+
+def _cached_discovery(
+    cache: dict[_DiscoveryKey, tuple[float, MCPToolSpec]],
+    key: _DiscoveryKey,
+) -> MCPToolSpec | None:
+    """Вернуть подтверждённое discovery из TTL-кэша, иначе `None`."""
+    entry = cache.get(key)
+    if entry is None:
+        return None
+    expires_at, spec = entry
+    if expires_at <= time.monotonic():
+        cache.pop(key, None)
+        return None
+    return spec
+
+
+def _store_discovery(
+    cache: dict[_DiscoveryKey, tuple[float, MCPToolSpec]],
+    key: _DiscoveryKey,
+    spec: MCPToolSpec,
+) -> None:
+    """Запомнить проверенное discovery, вытесняя истёкшие и лишние записи."""
+    now = time.monotonic()
+    for stale in [candidate for candidate, (expires_at, _) in cache.items() if expires_at <= now]:
+        cache.pop(stale, None)
+    cache[key] = (now + _DISCOVERY_CACHE_TTL_SEC, spec)
+    while len(cache) > _MAX_DISCOVERY_CACHE_ENTRIES:
+        oldest = min(cache, key=lambda candidate: cache[candidate][0])
+        cache.pop(oldest, None)

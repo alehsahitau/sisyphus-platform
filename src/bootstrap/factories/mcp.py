@@ -16,7 +16,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from src.agent_core.mcp import MCPConfig, MCPPolicy, build_mcp_tools, mcp_approval_tools
-from src.bootstrap.tools.mcp_tool_search import is_mcp_tool, with_mcp_tool_search
+from src.agent_core.registry import ASSISTANT_ID
+from src.bootstrap.tools.mcp_tool_search import is_external_mcp_tool, with_mcp_tool_search
 from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY
 from src.infrastructure.logging import get_logger
 
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
     from src.bootstrap.container import AppContainer
 
 _log = get_logger(__name__)
+
+#: Спеки, которым доступны внешние административные MCP-инструменты.
+_MCP_AGENT_IDS: tuple[str, ...] = (ASSISTANT_ID,)
 
 
 def with_mcp_approvals(spec: Any, approvals: tuple[str, ...]) -> Any:
@@ -44,11 +48,13 @@ def with_required_tools(spec: Any) -> Any:
 
     `TOOL_CRITICALITY` живёт в composition root: `agent_core` не должен знать
     продуктовые имена инструментов. Сбой required-инструмента превращает run в
-    `degraded(required_tool_unavailable)`, сбой optional — нет. Собственный
-    `required_tools` спеки сохраняется, а глобальный каталог добавляет только те
-    имена, которые реально есть в bundle агента: иначе support получил бы
-    обязательным чужой инструмент.
+    `degraded(required_tool_unavailable)`, сбой optional — нет. Явно заданный
+    спекой `required_tools` (включая пустой кортеж общего агента) не
+    перезаписывается: глобальный каталог дополняет только спеки без явного
+    набора и только именами, реально присутствующими в bundle агента.
     """
+    if 'required_tools' in spec.capabilities.model_fields_set:
+        return spec
     available = {getattr(tool, 'name', '') for tool in spec.tools}
     required = tuple(
         dict.fromkeys(
@@ -85,10 +91,14 @@ async def register_mcp_tools(container: AppContainer) -> None:
         return
     container.mcp_tools = tools
     approvals = mcp_approval_tools(config)
-    for name in ('assistant',):
+    for name in _MCP_AGENT_IDS:
+        if name not in container.registry.names():
+            continue
         registered = container.registry.get_spec(name)
-        old_mcp_names = {str(getattr(tool, 'name', '')) for tool in registered.tools if is_mcp_tool(tool)}
-        static_tools = tuple(tool for tool in registered.tools if not is_mcp_tool(tool))
+        old_mcp_names = {str(getattr(tool, 'name', '')) for tool in registered.tools if is_external_mcp_tool(tool)}
+        # Внутренний in-process шлюз сохраняет свои обёртки как статические:
+        # внешняя регистрация заменяет только внешние MCP-инструменты.
+        static_tools = tuple(tool for tool in registered.tools if not is_external_mcp_tool(tool))
         combined_tools = (*static_tools, *tools)
         with_tools = registered.model_copy(update={'tools': combined_tools})
         if old_mcp_names:
@@ -109,7 +119,7 @@ async def register_mcp_tools(container: AppContainer) -> None:
         )
         container.registry.register(
             with_required_tools(with_search),
-            is_default=(name == 'assistant'),
+            is_default=(name == ASSISTANT_ID),
         )
     _log.info('MCP-инструменты подключены', extra={'tools': [tool.name for tool in tools]})
 

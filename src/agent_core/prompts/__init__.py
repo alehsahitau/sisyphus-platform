@@ -14,6 +14,7 @@ from src.agent_core.prompts.loader import (
     load_system_template,
     parse_system_template,
     read_system_template,
+    resolve_system_template,
 )
 from src.agent_core.prompts.registry import (
     PromptRegistry,
@@ -41,4 +42,5 @@ __all__ = [
     'parse_system_template',
     'prompt_trace_context',
     'read_system_template',
+    'resolve_system_template',
 ]

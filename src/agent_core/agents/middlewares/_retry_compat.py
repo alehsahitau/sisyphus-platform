@@ -34,7 +34,7 @@ def default_retry_on(exc: BaseException) -> bool:
 def should_retry_exception(exc: Exception, retry_on: RetryOn) -> bool:
     """Проверить исключение по кортежу типов или предикату `retry_on`."""
     if callable(retry_on):
-        return retry_on(exc)
+        return bool(retry_on(exc))
     return isinstance(exc, retry_on)
 
 
@@ -55,7 +55,7 @@ def calculate_delay(
         delay += random.uniform(-jitter_amount, jitter_amount)  # noqa: S311 - джиттер, не криптография
         delay = max(0, delay)
 
-    return delay
+    return float(delay)
 
 
 #: Терминальные ошибки инструмента: повтор не поможет, модель должна исправить ввод.

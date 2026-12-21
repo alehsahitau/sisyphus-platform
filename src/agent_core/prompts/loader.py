@@ -40,6 +40,10 @@ class SystemPromptTemplate:
     body: str
 
 
+#: Обратный индекс «тело системного промпта → шаблон» для привязки версии в спане.
+_TEMPLATE_BY_BODY: dict[str, SystemPromptTemplate] = {}
+
+
 def parse_system_template(relpath: str, raw: str) -> SystemPromptTemplate:
     """Разобрать md-шаблон: frontmatter и тело.
 
@@ -93,12 +97,19 @@ def read_system_template(relpath: str) -> SystemPromptTemplate:
 
 @cache
 def _cached_template(relpath: str) -> SystemPromptTemplate:
-    return read_system_template(relpath)
+    template = read_system_template(relpath)
+    _TEMPLATE_BY_BODY[template.body] = template
+    return template
 
 
 def load_system_template(relpath: str) -> SystemPromptTemplate:
     """Вернуть шаблон системного промпта (кэшируется по пути)."""
     return _cached_template(relpath)
+
+
+def resolve_system_template(body: str) -> SystemPromptTemplate | None:
+    """Найти загруженный md-шаблон по телу системного промпта (для версии в трейсе)."""
+    return _TEMPLATE_BY_BODY.get(body)
 
 
 def load_system_prompt(relpath: str) -> str:
@@ -118,4 +129,5 @@ __all__ = [
     'load_system_template',
     'parse_system_template',
     'read_system_template',
+    'resolve_system_template',
 ]
