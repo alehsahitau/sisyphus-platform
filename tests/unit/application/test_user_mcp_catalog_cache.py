@@ -27,8 +27,8 @@ class _Discovery:
     def __init__(self) -> None:
         self.fail = False
         self.tools = [
-            DiscoveredMCPTool(name='list_jobs', description='Список вакансий', input_schema={'type': 'object'}),
-            DiscoveredMCPTool(name='delete_job', description='Удалить вакансию', input_schema={'type': 'object'}),
+            DiscoveredMCPTool(name='list_jobs', description='Список задач', input_schema={'type': 'object'}),
+            DiscoveredMCPTool(name='delete_job', description='Удалить задачу', input_schema={'type': 'object'}),
         ]
 
     async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:

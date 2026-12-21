@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 from deepagents.middleware.skills import SkillsMiddleware
@@ -21,12 +21,10 @@ from src.agent_core.registry import (
     RESEARCH_ASSISTANT_ID,
     SUPPORT_ASSISTANT_ID,
     AgentRegistry,
-    UnknownAgentError,
     register_default_specs,
 )
 from src.agent_core.registry.specs import ASSISTANT_SPEC
 from src.agent_core.skills import AGENT_SKILL_SOURCES, build_agent_backend
-from src.application.shared.dto import SelectionRequest
 from src.bootstrap.factories.internal_mcp import SUPPORT_ALLOWED_TOOLS
 from src.bootstrap.tools.mcp_tool_search import McpToolSearchMiddleware, with_mcp_tool_search
 from src.bootstrap.tools.skill_tool_disclosure import (
@@ -37,9 +35,6 @@ from src.bootstrap.tools.tool_bundles import BUNDLES
 from src.infrastructure.config.app_config import clear_config_cache
 from tests.support.container import build_test_container
 from tests.unit.agent_core._fakes import ToolSupportingFakeModel
-
-if TYPE_CHECKING:
-    from src.application.identity.selection import ResolveAgentSelectionUseCase
 
 _SKILL_PATH = '/skills/assistant/structured-plan/SKILL.md'
 
@@ -100,15 +95,13 @@ def _tools_of(spec: Any) -> list[Any]:
     return [item for item in spec.capabilities.extra_middleware if isinstance(item, ToolSearchMiddleware)]
 
 
-def test_default_specs_have_single_product_choice_without_legacy() -> None:
-    """В продуктовом выборе один общий агент; career-спеки удалены из registry."""
+def test_default_specs_have_single_product_choice() -> None:
+    """В продуктовом выборе один общий агент; registry содержит платформенные спеки."""
     assert [spec.name for spec in DEFAULT_PRODUCT_SPECS] == [ASSISTANT_ID]
     registry = register_default_specs(AgentRegistry())
 
     assert registry.default_agent == ASSISTANT_ID
     assert set(registry.names()) == {ASSISTANT_ID, RESEARCH_ASSISTANT_ID}
-    for legacy_id in ('career_cv_architect', 'career_growth_planner', 'career_experience_interviewer'):
-        assert legacy_id not in registry.names()
 
 
 def test_assistant_spec_capabilities_keep_platform_contract() -> None:
@@ -128,7 +121,7 @@ def test_assistant_spec_capabilities_keep_platform_contract() -> None:
 
 
 def test_bundle_covers_platform_tools_with_unique_names() -> None:
-    """Bundle общего агента содержит платформенный набор без дублей и career-инструментов."""
+    """Bundle общего агента содержит платформенный набор без дублей."""
     names = BUNDLES[ASSISTANT_ID]
 
     assert set(BUNDLES) == {ASSISTANT_ID, SUPPORT_ASSISTANT_ID, RESEARCH_ASSISTANT_ID}
@@ -141,29 +134,17 @@ def test_bundle_covers_platform_tools_with_unique_names() -> None:
         'propose_procedure',
     }
     assert set(BUNDLES[RESEARCH_ASSISTANT_ID]) <= set(names)
-    assert not {
-        'propose_cv_patch',
-        'get_candidate_profile',
-        'create_resume_variant',
-        'generate_resume_html',
-        'vacancy_search',
-    } & {tool for bundle in BUNDLES.values() for tool in bundle}
 
 
-async def test_catalog_exposes_platform_agent_without_career_aliases() -> None:
-    """Каталог UI содержит платформенных агентов; career-алиасов нет."""
+async def test_catalog_exposes_platform_agents() -> None:
+    """Каталог UI содержит платформенных агентов, дефолт помечен по реестру."""
     container = build_test_container(registry=AgentRegistry())
-    resolver: ResolveAgentSelectionUseCase = container.selection_use_case
 
     options = await container.list_agent_options_query.execute()
     assert [option.agent_id for option in options] == [ASSISTANT_ID, SUPPORT_ASSISTANT_ID]
     assert [option.is_default for option in options] == [True, False]
     assert all(option.starter_message for option in options)
     assert all(option.starter_label for option in options)
-    for legacy_id in ('career_cv_architect', 'career_growth_planner', 'career_experience_interviewer'):
-        assert legacy_id not in container.registry.names()
-        with pytest.raises(UnknownAgentError):
-            resolver.execute(SelectionRequest(command=f'agent.select.{legacy_id}', user_role='user'))
 
 
 def test_container_mounts_internal_gateway_for_product_research_and_support() -> None:

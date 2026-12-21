@@ -25,12 +25,12 @@ class _FakeStore:
         await self._store.adelete(namespace, key)
 
 
-def test_adapter_has_no_legacy_copy_write_path() -> None:
-    """У адаптера нет методов записи/чтения профиля в Store."""
+def test_adapter_has_only_legacy_delete_path() -> None:
+    """У адаптера нет методов записи/чтения пользовательских данных в Store."""
     adapter = DeclarativeMemoryStoreAdapter(InMemoryStore())
+    public = {name for name in dir(adapter) if not name.startswith('_')}
 
-    assert not hasattr(adapter, 'put_user_cv_memory')
-    assert not hasattr(adapter, 'get_user_cv_memory')
+    assert public == {'delete_user_legacy_memory'}
 
 
 async def test_delete_removes_legacy_profile_key() -> None:

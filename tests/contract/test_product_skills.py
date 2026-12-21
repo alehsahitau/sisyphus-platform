@@ -26,17 +26,6 @@ _BACKTICK_TOKEN = re.compile(r'`([a-zA-Z_][a-zA-Z0-9_.]*)')
 _MAX_DESCRIPTION = 1024
 #: Инструменты deepagents, доступные агентам вне продуктовых bundle'ов.
 _BUILTIN_TOOLS = frozenset({'write_todos'})
-#: Маркеры career/HR-домена, которые не должны попасть в платформенные bundles и скиллы.
-_FORBIDDEN_CAREER_TOKENS = (
-    'propose_cv_patch',
-    'get_candidate_profile',
-    'find_candidate_evidence',
-    'create_resume_variant',
-    'generate_resume_html',
-    'resume_variants',
-    'vacancy',
-    'career',
-)
 
 
 def _skill_files() -> list[tuple[str, str, str]]:
@@ -154,17 +143,24 @@ def test_skill_include_tools_extend_to_full_working_set() -> None:
         assert include == set(BUNDLES[spec.name]), f'{source_dir}/{skill_name}: неполный include_tools'
 
 
-def test_platform_bundles_and_skills_have_no_career_domain() -> None:
-    """Платформенные bundles и скиллы не содержат career/HR-инструментов и каталогов."""
+def test_platform_bundles_and_skills_cover_only_platform_agents() -> None:
+    """Платформенные bundles и скиллы заданы только для агентов платформы."""
     assert set(BUNDLES) == {'assistant', 'support_assistant', 'research_assistant'}
     assert set(AGENT_SKILL_SOURCES) == {'assistant'}
-    for agent, names in BUNDLES.items():
-        for name in names:
-            lowered = name.lower()
-            assert not any(token in lowered for token in _FORBIDDEN_CAREER_TOKENS), (agent, name)
-    for source_dir, skill_name, content in _skill_files():
-        lowered = f'{source_dir}/{skill_name}\n{content}'.lower()
-        assert not any(token in lowered for token in _FORBIDDEN_CAREER_TOKENS), (source_dir, skill_name)
+    assert set(BUNDLES['assistant']) == {
+        'fetch_public_document',
+        'search_public_web',
+        'search_memory',
+        'propose_memory',
+        'propose_procedure',
+    }
+    assert set(BUNDLES['support_assistant']) == {'search_product_docs', 'get_run_diagnostics'}
+    assert set(BUNDLES['research_assistant']) == {
+        'fetch_public_document',
+        'search_public_web',
+        'search_memory',
+    }
+    assert {source_dir for source_dir, _name, _content in _skill_files()} == {'assistant'}
 
 
 def test_skill_sources_are_absolute_posix_paths() -> None:

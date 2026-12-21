@@ -77,7 +77,7 @@ def _exposed() -> list[ExposedMCPTool]:
         server_id=_SERVER,
         user_id=_USER,
         name='list_jobs',
-        description='Список вакансий',
+        description='Список задач',
         input_schema=_SCHEMA,
         schema_hash=canonical_schema_hash(_SCHEMA),
         risk=MCPToolRisk.READ,
