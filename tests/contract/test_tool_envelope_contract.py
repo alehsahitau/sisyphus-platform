@@ -44,8 +44,8 @@ def _loop_guard_envelope() -> dict[str, Any]:
     guard = LoopGuardMiddleware(threshold=2)
     request = ToolCallRequest(
         tool_call={
-            'name': 'get_candidate_profile',
-            'args': {'section': 'summary'},
+            'name': 'search_memory',
+            'args': {'query': 'summary'},
             'id': 'call-contract',
             'type': 'tool_call',
         },

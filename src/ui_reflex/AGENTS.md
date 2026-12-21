@@ -72,8 +72,7 @@
 - Единый конфиг внешнего вида — `config/ui.toml`/`UiConfig`
   (`src/infrastructure/config/ui.py`): `TYPE.*` (включая `eyebrow_tracking`,
   `title_tracking`, `title_line_height`, `heading_line_height`), `LAYOUT.drawer_padding`,
-  `COMPONENTS.popover_width`, `inline_field_width`, `template_field_width`,
-  `support_widget_width`/`_height`. Литеральные размеры и `size='1…9'` у
+  `COMPONENTS.popover_width`, `support_widget_width`/`_height`. Литеральные размеры и `size='1…9'` у
   текстовых компонентов запрещены — кегль только из `TYPE.*`, `FONT_MONO` — из
   `design/fonts.py`.
 - Стартовые подсказки — сценарии (`use_starter(scenario_id)`): клик заполняет

@@ -322,8 +322,7 @@ statements для PgBouncer без их поддержки. `PHOENIX_CA_CERTIFIC
 - Геометрия общих блоков — в `[layout].drawer_padding` (шторки истории,
   инспектора и мобильного меню), `[typography]` (`title_line_height`,
   `heading_line_height` вместе с трекингом) и `[components]` (`popover_width`,
-  `inline_field_width`, `template_field_width`, `support_widget_width`,
-  `support_widget_height`). Эти поля не переопределяют вёрстку конкретного
+  `support_widget_width`, `support_widget_height`). Эти поля не переопределяют вёрстку конкретного
   экрана: их читают `LAYOUT`, `TYPE` и `COMPONENTS` из
   `src/ui_reflex/design/layout.py`.
 - `config/reflex.toml` не нужен: `ReflexSettings` держит те же значения в

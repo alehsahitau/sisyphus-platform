@@ -191,8 +191,6 @@ def test_component_defaults_hold_shared_block_geometry() -> None:
     assert ui.components.bubble_max_width == '90%'
     assert ui.components.composer_field_max_rows == 5
     assert ui.components.popover_width == '22rem'
-    assert ui.components.inline_field_width == '150px'
-    assert ui.components.template_field_width == '200px'
     assert ui.components.support_widget_width == '420px'
     assert ui.components.support_widget_height == '640px'
 

@@ -634,10 +634,6 @@ class ComponentsSection(ConfigSection):
     composer_field_max_rows: int = Field(default=5, ge=2, le=12)
     #: Ширина поповеров контекста и уведомлений: длинные названия переносятся.
     popover_width: CssLength = '22rem'
-    #: Поля версии/формата и сравнения версий: плотная форма в одну строку.
-    inline_field_width: PxLength = '150px'
-    #: Селект шаблона документа: шире узкого поля, но не на всю колонку.
-    template_field_width: PxLength = '200px'
     #: Окно поддержки на широком экране; на узком — вьюпорт за вычетом полей.
     support_widget_width: CssLength = '420px'
     support_widget_height: CssLength = '640px'
