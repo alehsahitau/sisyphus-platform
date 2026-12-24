@@ -11,7 +11,7 @@
     * политика не зависит от SDK MCP и проверяется детерминированными тестами.
 """
 
-from src.agent_core.mcp.client import MCPCallResult, MCPClientError, MCPClientPort, MCPToolSpec
+from src.agent_core.mcp.client import MCPCallError, MCPCallResult, MCPClientError, MCPClientPort, MCPToolSpec
 from src.agent_core.mcp.internal import (
     INTERNAL_MCP_SERVER,
     InternalMCPAccessDeniedError,
@@ -37,6 +37,7 @@ __all__ = [
     'InternalMCPGateway',
     'InternalMCPPolicyError',
     'InternalMCPUnknownToolError',
+    'MCPCallError',
     'MCPCallResult',
     'MCPClientError',
     'MCPClientPort',

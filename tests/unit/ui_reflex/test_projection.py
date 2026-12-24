@@ -127,7 +127,61 @@ def test_approval_resolved_renders_receipt_and_clears_cards() -> None:
     receipts = [item for item in view.timeline if item['kind'] == 'receipt']
     assert len(receipts) == 1
     assert receipts[0]['tone'] == 'approved'
-    assert 'Подтверждено: 1' in receipts[0]['label']
+    assert receipts[0]['label'] == 'Решение: подтверждено'
+
+
+def test_single_rejected_receipt_has_no_counter() -> None:
+    """Одиночный отказ квитируется без счётчика, поля квитанции сохраняются."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.run_id = 'run-1'
+
+    # Act
+    view.apply(
+        seq=0,
+        kind=EventKind.APPROVAL_RESOLVED,
+        payload={
+            'proposal_ids': ['prop-1'],
+            'decisions': {'prop-1': 'reject'},
+            'agent_id': 'assistant',
+        },
+    )
+
+    # Assert
+    receipt = next(item for item in view.timeline if item['kind'] == 'receipt')
+    assert receipt == {
+        'kind': 'receipt',
+        'receipt_id': 'run-1:prop-1',
+        'run_id': 'run-1',
+        'index': '',
+        'label': 'Решение: отклонено',
+        'tone': 'rejected',
+    }
+
+
+def test_batch_receipt_keeps_counters() -> None:
+    """Batch из двух решений сохраняет счётчик в квитанции."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.run_id = 'run-1'
+
+    # Act
+    view.apply(
+        seq=0,
+        kind=EventKind.APPROVAL_RESOLVED,
+        payload={
+            'proposal_ids': ['prop-1', 'prop-2'],
+            'decisions': {'prop-1': 'approve', 'prop-2': 'approve'},
+            'agent_id': 'assistant',
+        },
+    )
+
+    # Assert
+    receipt = next(item for item in view.timeline if item['kind'] == 'receipt')
+    assert receipt['label'] == 'Решение: подтверждено (2)'
+    assert receipt['tone'] == 'approved'
+    assert receipt['receipt_id'] == 'run-1:prop-1,prop-2'
+    assert receipt['run_id'] == 'run-1'
 
 
 def test_approval_resolved_receipt_is_localized_in_english() -> None:
@@ -146,8 +200,7 @@ def test_approval_resolved_receipt_is_localized_in_english() -> None:
     )
 
     receipt = next(item for item in view.timeline if item['kind'] == 'receipt')
-    assert 'Approved: 1' in receipt['label']
-    assert 'Rejected: 1' in receipt['label']
+    assert receipt['label'] == 'Decision: approved (1) · rejected (1)'
     assert 'Подтверждено' not in receipt['label']
 
 
@@ -242,7 +295,7 @@ def test_terminal_states_map_to_stop_and_notice() -> None:
 
     view.apply(seq=2, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
     assert view.is_stopped is True
-    assert 'подтвержден' in view.notice.lower()
+    assert view.notice == CATALOGS['ru']['chat.status_awaiting_decision']
 
 
 def test_terminal_error_localizes_code_reason_and_hides_server_message() -> None:

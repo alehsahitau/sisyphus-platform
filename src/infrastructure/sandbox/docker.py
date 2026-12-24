@@ -18,6 +18,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.sandbox import BaseSandbox
 
 from src.infrastructure.logging import get_logger
+from src.infrastructure.masking import mask_text
 from src.infrastructure.sandbox.contracts import (
     SandboxUnavailableError,
     WorkspaceKey,
@@ -88,11 +89,11 @@ def _default_runner(
     return DockerResult(completed.returncode, completed.stdout or b'', completed.stderr or b'')
 
 
-def _resolve_docker_binary() -> str:
-    """Найти Docker CLI в окружении хоста (Windows: `docker.exe`)."""
-    override = os.getenv('SANDBOX_DOCKER_BIN', '').strip()
-    if override:
-        return override
+def _resolve_docker_binary(override: str = '') -> str:
+    """Найти Docker CLI по явному пути из `SandboxConfig` или в PATH."""
+    explicit = override.strip()
+    if explicit:
+        return explicit
     candidates = ('docker.exe', 'docker') if os.name == 'nt' else ('docker', 'docker.exe')
     for name in candidates:
         found = shutil.which(name)
@@ -112,12 +113,13 @@ class DockerCli:
             binary: Путь к Docker CLI; по умолчанию ищется в PATH.
             runner: Тестовый исполнитель argv; по умолчанию `subprocess.run`.
         """
-        self._binary = binary
+        normalized = (binary or '').strip()
+        self._binary: str | None = normalized or None
         self._runner = runner or _default_runner
 
     @property
     def binary(self) -> str:
-        """Разрешённый путь к Docker CLI."""
+        """Разрешённый путь к Docker CLI из конфига или PATH."""
         if self._binary is None:
             self._binary = _resolve_docker_binary()
         return self._binary
@@ -228,8 +230,8 @@ class DockerSandboxBackend(BaseSandbox):
 
 
 def _error_text(result: DockerResult, fallback: str) -> str:
-    """Сжать ошибку Docker CLI до короткой строки без секретов/шума."""
-    detail = result.text[:300]
+    """Сжать ошибку Docker CLI до короткой замаскированной строки без секретов/шума."""
+    detail = mask_text(result.text)[:300]
     return detail or fallback
 
 

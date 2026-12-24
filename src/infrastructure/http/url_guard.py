@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
 __all__ = ['UrlGuard', 'html_to_text']
 
+type _AddrInfo = tuple[int, int, int, str, tuple[object, ...]]
+
 _log = get_logger(__name__)
 
 #: Разрешённые порты: только веб.
@@ -77,6 +79,9 @@ class UrlGuard:
         """Зафиксировать исключения (только для тестов и локальной разработки)."""
         self._extra = frozenset(host.strip().casefold() for host in extra_allowed_hosts if host.strip())
         self._verified: dict[str, float] = {}
+        self._addresses: dict[str, tuple[str, ...]] = {}
+        self._exempt_verified: dict[str, float] = {}
+        self._exempt_addresses: dict[str, tuple[str, ...]] = {}
         self._monotonic = time.monotonic
 
     def validate(self, url: str) -> str:
@@ -132,38 +137,42 @@ class UrlGuard:
             _log.warning('SSRF-гард отклонил приватный IP', extra={'reason': 'private_ip', 'host': host})
             raise SourceUnavailableError('Приватные, loopback и link-local адреса запрещены.')
 
+    async def resolve_public_hosts(self, url: str) -> tuple[str, ...]:
+        """Вернуть IP-адреса хоста для закрепления соединения за проверенным DNS.
+
+        Для обычного хоста проверяются все адреса ответа: любой приватный
+        адрес отклоняет резолв целиком. Явное исключение `extra_allowed_hosts`
+        разрешает локальный адрес без публичной проверки. Результат кэшируется
+        на TTL, адреса идут в порядке DNS-ответа без дублей.
+
+        Raises:
+            SourceUnavailableError: Если URL запрещён, хост не резолвится или
+                среди адресов есть приватный/служебный.
+        """
+        parts, host = self._validated_parts(url)
+        if self._is_exempt(parts, host):
+            literal = parse_host_ip(host)
+            if literal is not None:
+                return (str(literal),)
+            return await self._resolve_host(host, require_public=False)
+        return await self._resolve_host(host, require_public=True)
+
     async def ensure_public_host(self, url: str) -> None:
         """Разрешить хост и проверить все IP на публичность (кэш с TTL).
 
-        DNS-rebinding остаётся остаточным риском: проверка и соединение не атомарны.
-        TTL ограничивает окно, но не заменяет сетевую изоляцию.
+        Адреса для закрепления соединения возвращает `resolve_public_hosts`;
+        сам `ensure_public_host` их не удерживает, поэтому для клиентов без
+        pinning'а DNS-rebinding остаётся остаточным риском.
 
         Raises:
             SourceUnavailableError: Если хост не резолвится или указывает внутрь.
         """
-        host = self._host_to_resolve(url)
-        if host is None:
+        parts, host = self._parts_for_resolution(url)
+        if not host:
             return
-        now = self._monotonic()
-        if self._cached(host, now):
+        if self._is_exempt(parts, host):
             return
-        try:
-            # `to_thread` не отменяется: общий дедлайн прекращает ожидание, но уже
-            # запущенный `getaddrinfo` дорабатывает в фоне и результат не используется.
-            infos: Iterable[tuple[int, int, int, str, tuple[object, ...]]] = await asyncio.to_thread(
-                socket.getaddrinfo,
-                host,
-                None,
-                type=socket.SOCK_STREAM,
-            )
-        except OSError as exc:
-            _log.warning(
-                'SSRF-гард: хост не разрешился',
-                extra={'reason': 'dns_error', 'host': host, 'error_type': type(exc).__name__},
-            )
-            raise SourceUnavailableError('Не удалось разрешить хост URL.') from exc
-        self._verify_infos(host, infos)
-        self._remember(host, now)
+        await self._resolve_host(host, require_public=True)
 
     def ensure_public_host_sync(self, url: str) -> None:
         """Синхронная DNS-проверка для sync-точек сборки модели.
@@ -175,15 +184,40 @@ class UrlGuard:
         Raises:
             SourceUnavailableError: Если хост не резолвится или указывает внутрь.
         """
-        host = self._host_to_resolve(url)
-        if host is None:
+        parts, host = self._parts_for_resolution(url)
+        if not host or self._is_exempt(parts, host):
             return
+        self._resolve_host_sync(host, require_public=True)
+
+    def _validated_parts(self, url: str) -> tuple[SplitResult, str]:
+        """Проверить статические правила URL и вернуть его части с хостом."""
+        normalized = self.validate(url)
+        parts, host = self._parts_for_resolution(normalized)
+        if not host:
+            _log.warning('SSRF-гард отклонил URL без хоста', extra={'reason': 'no_host'})
+            raise SourceUnavailableError('URL без хоста.')
+        return parts, host
+
+    @staticmethod
+    def _parts_for_resolution(url: str) -> tuple[SplitResult, str]:
+        """Разобрать хост для DNS-проверки без дополнительной статической валидации."""
+        parts = urlsplit(url)
+        return parts, (parts.hostname or '').rstrip('.').casefold()
+
+    async def _resolve_host(self, host: str, *, require_public: bool) -> tuple[str, ...]:
+        """Разрешить хост с TTL-кэшем и вернуть проверенные адреса."""
         now = self._monotonic()
-        if self._cached(host, now):
-            return
+        cached = self._cached_addresses(host, now, require_public=require_public)
+        if cached is not None:
+            return cached
         try:
-            infos: Iterable[tuple[int, int, int, str, tuple[object, ...]]] = socket.getaddrinfo(
-                host, None, type=socket.SOCK_STREAM
+            # `to_thread` не отменяется: общий дедлайн прекращает ожидание, но уже
+            # запущенный `getaddrinfo` дорабатывает в фоне и результат не используется.
+            infos: Iterable[_AddrInfo] = await asyncio.to_thread(
+                socket.getaddrinfo,
+                host,
+                None,
+                type=socket.SOCK_STREAM,
             )
         except OSError as exc:
             _log.warning(
@@ -191,49 +225,100 @@ class UrlGuard:
                 extra={'reason': 'dns_error', 'host': host, 'error_type': type(exc).__name__},
             )
             raise SourceUnavailableError('Не удалось разрешить хост URL.') from exc
-        self._verify_infos(host, infos)
-        self._remember(host, now)
+        addresses = self._verify_infos(host, infos, require_public=require_public)
+        self._remember(host, now, addresses, require_public=require_public)
+        return addresses
 
-    def _host_to_resolve(self, url: str) -> str | None:
-        """Вернуть нормализованный хост, если его резолв нужно проверить."""
-        parts = urlsplit(url)
-        host = (parts.hostname or '').rstrip('.').casefold()
-        if not host or self._is_exempt(parts, host):
+    def _resolve_host_sync(self, host: str, *, require_public: bool) -> tuple[str, ...]:
+        """Синхронный вариант `_resolve_host` для сборки модели."""
+        now = self._monotonic()
+        cached = self._cached_addresses(host, now, require_public=require_public)
+        if cached is not None:
+            return cached
+        try:
+            infos: Iterable[_AddrInfo] = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            _log.warning(
+                'SSRF-гард: хост не разрешился',
+                extra={'reason': 'dns_error', 'host': host, 'error_type': type(exc).__name__},
+            )
+            raise SourceUnavailableError('Не удалось разрешить хост URL.') from exc
+        addresses = self._verify_infos(host, infos, require_public=require_public)
+        self._remember(host, now, addresses, require_public=require_public)
+        return addresses
+
+    def _cache_maps(
+        self,
+        *,
+        require_public: bool,
+    ) -> tuple[dict[str, float], dict[str, tuple[str, ...]]]:
+        """Выбрать кэш по режиму: exempt-адреса не смешиваются с публичными."""
+        if require_public:
+            return self._verified, self._addresses
+        return self._exempt_verified, self._exempt_addresses
+
+    def _cached_addresses(
+        self,
+        host: str,
+        now: float,
+        *,
+        require_public: bool,
+    ) -> tuple[str, ...] | None:
+        """Вернуть свежий закэшированный набор адресов хоста в том же режиме."""
+        verified, addresses = self._cache_maps(require_public=require_public)
+        checked_at = verified.get(host)
+        if checked_at is None or now - checked_at >= _VERIFIED_TTL_SEC:
             return None
-        return host
-
-    def _cached(self, host: str, now: float) -> bool:
-        """Есть ли свежий положительный результат резолва."""
-        checked_at = self._verified.get(host)
-        return checked_at is not None and now - checked_at < _VERIFIED_TTL_SEC
+        return addresses.get(host)
 
     @staticmethod
-    def _verify_infos(host: str, infos: Iterable[tuple[int, int, int, str, tuple[object, ...]]]) -> None:
-        """Проверить все адреса DNS-ответа на публичность."""
-        addresses = {str(info[4][0]) for info in infos}
-        if not addresses:
-            _log.warning('SSRF-гард: хост не разрешился', extra={'reason': 'dns_empty', 'host': host})
-            raise SourceUnavailableError('Хост URL не разрешился.')
-        for address in addresses:
+    def _verify_infos(
+        host: str,
+        infos: Iterable[_AddrInfo],
+        *,
+        require_public: bool = True,
+    ) -> tuple[str, ...]:
+        """Проверить адреса DNS-ответа и вернуть нормализованные уникальные IP."""
+        addresses: list[str] = []
+        seen: set[str] = set()
+        for info in infos:
+            raw = str(info[4][0])
             try:
-                parsed = ipaddress.ip_address(address)
+                parsed = ipaddress.ip_address(raw)
             except ValueError as exc:
                 _log.warning('SSRF-гард: некорректный IP', extra={'reason': 'bad_ip', 'host': host})
                 raise SourceUnavailableError('Некорректный IP-адрес хоста.') from exc
-            if is_forbidden_ip(parsed):
+            if require_public and is_forbidden_ip(parsed):
                 _log.warning(
                     'SSRF-гард отклонил приватный адрес хоста',
                     extra={'reason': 'private_ip', 'host': host},
                 )
                 raise SourceUnavailableError('Приватные, loopback и link-local адреса запрещены.')
+            normalized = str(parsed)
+            if normalized not in seen:
+                seen.add(normalized)
+                addresses.append(normalized)
+        if not addresses:
+            _log.warning('SSRF-гард: хост не разрешился', extra={'reason': 'dns_empty', 'host': host})
+            raise SourceUnavailableError('Хост URL не разрешился.')
+        return tuple(addresses)
 
-    def _remember(self, host: str, now: float) -> None:
-        """Запомнить успешную проверку хоста, не давая кэшу расти без границы."""
-        if len(self._verified) >= _VERIFIED_MAX_ENTRIES:
-            for stale in [
-                cached for cached, checked_at in self._verified.items() if now - checked_at >= _VERIFIED_TTL_SEC
-            ]:
-                del self._verified[stale]
-            if len(self._verified) >= _VERIFIED_MAX_ENTRIES:
-                self._verified.clear()
-        self._verified[host] = now
+    def _remember(
+        self,
+        host: str,
+        now: float,
+        addresses: tuple[str, ...],
+        *,
+        require_public: bool,
+    ) -> None:
+        """Запомнить успешную проверку хоста в кэше своего режима, не давая ему расти."""
+        verified, cached_addresses = self._cache_maps(require_public=require_public)
+        if len(verified) >= _VERIFIED_MAX_ENTRIES:
+            for stale in [cached for cached, checked_at in verified.items() if now - checked_at >= _VERIFIED_TTL_SEC]:
+                del verified[stale]
+                cached_addresses.pop(stale, None)
+            if len(verified) >= _VERIFIED_MAX_ENTRIES:
+                verified.clear()
+                cached_addresses.clear()
+        verified[host] = now
+        cached_addresses[host] = addresses

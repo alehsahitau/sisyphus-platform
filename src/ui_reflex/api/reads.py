@@ -17,6 +17,7 @@ from src.bootstrap import get_app_container
 from src.ui_reflex.api.auth import principal
 from src.ui_reflex.api.dto import (
     serialize_conversation,
+    serialize_conversation_fork,
     serialize_conversation_summary,
     serialize_event,
     serialize_me,
@@ -29,6 +30,7 @@ from src.ui_reflex.api.errors import api_error_guard, application_error_response
 from src.ui_reflex.api.limits import DEFAULT_CONVERSATION_PAGE, DEFAULT_EVENT_PAGE, DEFAULT_RUN_PAGE
 from src.ui_reflex.api.view import build_view, capabilities_payload, etag_value, view_locale
 from src.ui_reflex.auth.http import error_response
+from src.ui_reflex.i18n import DEFAULT_LOCALE, translate_error
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -55,9 +57,7 @@ def _read(handler: Callable[[Request], Awaitable[Response]]) -> Callable[[Reques
         handler,
         serialize_application_error=lambda exc, locale: application_error_response(exc, locale=locale),
         serialize_internal_error=lambda _locale: error_response(
-            500,
-            'internal',
-            'Внутренняя ошибка. Попробуйте ещё раз.',
+            500, 'internal', translate_error('internal', DEFAULT_LOCALE)
         ),
     )
 
@@ -178,6 +178,7 @@ async def get_conversation_snapshot(request: Request) -> Response:
         {
             'ok': True,
             'conversation': serialize_conversation(snapshot.conversation),
+            'fork': serialize_conversation_fork(snapshot.fork),
             'updated_at': serialize_conversation(snapshot.conversation)['updated_at'],
             'message_seq': snapshot.message_seq,
             'deleted': False,

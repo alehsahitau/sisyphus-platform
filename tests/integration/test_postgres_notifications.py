@@ -108,3 +108,62 @@ async def _seed(
             created_at=_NOW,
         )
     )
+
+
+def test_postgres_memory_updated_notification_is_idempotent_by_artifact(
+    test_dsn: str,
+    run_namespace: Any,
+    pg_pool_factory: Any,
+    cleanup_registry: Any,
+    selector_run: Any,
+) -> None:
+    """Повтор memory.updated по той же ревизии не создаёт дубль (partial unique index)."""
+    owner = run_namespace.user('notif-memory')
+
+    async def _scenario() -> tuple[Any, Any, Any, bool] | None:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    'SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = %s '
+                    "AND indexname = 'notifications_memory_updated_uniq') AS present",
+                    ('app',),
+                )
+                row = await cur.fetchone()
+                if not row or not row['present']:
+                    return None
+            _register_cleanup(cleanup_registry, owner)
+            repository = PostgresNotificationRepository(pool=pool)
+            first = await repository.create(
+                Notification(
+                    notification_id='memory-revision-1',
+                    user_id=owner,
+                    kind=NotificationKind.MEMORY_UPDATED,
+                    artifact_type=NotificationArtifactType.MEMORY_REVISION,
+                    artifact_id='1',
+                    created_at=_NOW,
+                )
+            )
+            second = await repository.create(
+                Notification(
+                    notification_id='memory-revision-other',
+                    user_id=owner,
+                    kind=NotificationKind.MEMORY_UPDATED,
+                    artifact_type=NotificationArtifactType.MEMORY_REVISION,
+                    artifact_id='1',
+                    created_at=_NOW,
+                )
+            )
+            page = await repository.list_for_user(user_id=owner, limit=10)
+            return first, second, page, True
+        finally:
+            await pool.close()
+
+    outcome = selector_run(_scenario())
+    if outcome is None:
+        return
+    first, second, page, _ready = outcome
+    assert first.notification_id == 'memory-revision-1'
+    assert second.notification_id == first.notification_id
+    assert len(page) == 1
+    assert page[0].kind is NotificationKind.MEMORY_UPDATED

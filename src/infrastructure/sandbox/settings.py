@@ -41,6 +41,7 @@ class SandboxConfig(BaseAppConfig):
         memory_limit: Лимит памяти Docker-контейнера.
         cpu_limit: Лимит CPU Docker-контейнера.
         pids_limit: Лимит процессов Docker-контейнера.
+        docker_bin: Явный путь к Docker CLI; пустая строка — поиск в PATH.
         e2b_api_key: API-ключ E2B (секрет, только env/secrets).
         e2b_template: Шаблон E2B; пустая строка — дефолтный шаблон.
         e2b_timeout_sec: Время жизни E2B-песочницы до pause/kill.
@@ -61,6 +62,7 @@ class SandboxConfig(BaseAppConfig):
     memory_limit: str = Field(default='512m', min_length=3)
     cpu_limit: float = Field(default=1.0, gt=0, le=32)
     pids_limit: int = Field(default=128, ge=16)
+    docker_bin: str = ''
     e2b_api_key: SecretStr = SecretStr('')
     e2b_template: str = ''
     e2b_timeout_sec: int = Field(default=600, ge=1, le=86_400)
@@ -73,6 +75,12 @@ class SandboxConfig(BaseAppConfig):
         if not normalized:
             raise ValueError('значение не может быть пустым')
         return normalized
+
+    @field_validator('docker_bin')
+    @classmethod
+    def _strip_docker_bin(cls, value: str) -> str:
+        """Обрезать края пути к CLI; пустая строка означает поиск в PATH."""
+        return value.strip()
 
     @field_validator('workspace_dir')
     @classmethod

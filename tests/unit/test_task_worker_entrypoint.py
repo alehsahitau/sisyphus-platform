@@ -38,8 +38,6 @@ class _Container:
     def __init__(self, *, postgres: bool = True, health: ProviderHealth | None = None) -> None:
         self._handle = _Handle(postgres=postgres)
         self.run_worker = SimpleNamespace(worker_id='worker-1')
-        self.memory_job_service = object()
-        self.memory_jobs_repo = object()
         self.run_coordinator = object()
         self.default_provider_health = health
         self.run_execution_config = SimpleNamespace(worker_allow_multiple=False)

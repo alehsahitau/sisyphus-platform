@@ -1,4 +1,3 @@
-# Production: спаны без контента, атрибуты маскируются, коллектор обязателен.
-capture_content = false
-mask_spans = true
+# Production: коллектор обязателен; capture_content=false и mask_spans=true
+# задаёт безопасный базовый профиль `config/tracing.toml`.
 required = true

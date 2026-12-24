@@ -28,13 +28,14 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, LiteralString
+from typing import TYPE_CHECKING, LiteralString, cast
 
 import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from scripts._errors import sanitize_error
+from scripts._stats import CHECKPOINT_TABLE_COLUMNS, percentile as _shared_percentile
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -46,6 +47,7 @@ _MIB = 1024 * 1024
 _DEFAULT_RUN_MB = 5.0
 _DEFAULT_THREAD_MB = 100.0
 _DEFAULT_TOP = 10
+
 
 _CHECKPOINTS_SQL = """
 SELECT thread_id,
@@ -74,6 +76,12 @@ FROM langgraph.checkpoint_writes
 GROUP BY thread_id
 """
 
+_TABLE_SQL = {
+    'checkpoints': _CHECKPOINTS_SQL,
+    'checkpoint_blobs': _BLOBS_SQL,
+    'checkpoint_writes': _WRITES_SQL,
+}
+
 _STORE_SQL = """
 SELECT count(*)::bigint AS row_count,
        coalesce(sum(pg_column_size(value)), 0)::bigint AS bytes,
@@ -88,9 +96,7 @@ WHERE thread_id IS NOT NULL
 """
 
 _REQUIRED_RELATIONS = (
-    'langgraph.checkpoints',
-    'langgraph.checkpoint_blobs',
-    'langgraph.checkpoint_writes',
+    *(f'langgraph.{table}' for table in CHECKPOINT_TABLE_COLUMNS),
     'app.runs',
 )
 
@@ -138,13 +144,9 @@ class UsageSnapshot:
     runs: Sequence[RunSpan]
 
 
-def percentile(values: Sequence[int], fraction: float) -> int:
+def percentile[T: (int, float)](values: Sequence[T], fraction: float) -> T:
     """Ближайший ранг: p50 из двух значений — меньшее, p95 — большее."""
-    if not values:
-        return 0
-    ordered = sorted(values)
-    rank = math.ceil(fraction * len(ordered)) - 1
-    return ordered[min(max(rank, 0), len(ordered) - 1)]
+    return _shared_percentile(values, fraction)
 
 
 def _summary(values: Sequence[int]) -> dict[str, int]:
@@ -261,8 +263,8 @@ def _require_relations(cur: psycopg.Cursor[Any], names: Sequence[str]) -> None:
         raise MetricsError(f'в БД нет обязательных таблиц: {", ".join(missing)}')
 
 
-def _fetch_usage(cur: psycopg.Cursor[Any], sql: LiteralString) -> dict[str, TableUsage]:
-    cur.execute(sql)
+def _fetch_usage(cur: psycopg.Cursor[Any], sql_text: str) -> dict[str, TableUsage]:
+    cur.execute(cast('LiteralString', sql_text))
     usage: dict[str, TableUsage] = {}
     for thread_id, row_count, byte_count, max_row_bytes in cur.fetchall():
         usage[str(thread_id)] = TableUsage(int(row_count), int(byte_count), int(max_row_bytes))

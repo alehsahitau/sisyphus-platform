@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from src.application.errors import ApplicationError
-from src.application.identity.selection import ALLOWED_REASONING_EFFORTS
+from src.application.llm.capabilities import ALLOWED_REASONING_EFFORTS, normalize_reasoning_level
 from src.application.shared.dto import SubmitTurnCommand
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.api.auth import principal
@@ -87,13 +87,13 @@ def _modes(payload: dict[str, object]) -> dict[str, str]:
         value = optional_string_field(payload, name)
         if value:
             modes[name] = value
-    reasoning = optional_string_field(payload, 'reasoning').lower()
+    reasoning = normalize_reasoning_level(optional_string_field(payload, 'reasoning'))
     if reasoning:
         if reasoning not in ALLOWED_REASONING_EFFORTS:
             raise WriteRejectionError(
                 422,
                 'invalid_command',
-                'Уровень reasoning: auto, low или high.',
+                'Уровень reasoning: auto, none, minimal, low, medium, high, xhigh или max.',
                 params={'reason': 'invalid_field', 'field': 'reasoning'},
             )
         modes['reasoning'] = reasoning

@@ -22,7 +22,7 @@ from src.application.errors import ApplicationError
 from src.application.events import RunStatus, is_terminal_run_status
 from src.application.identity.user_locale import DEFAULT_LOCALE, normalize_locale
 from src.application.runs.lifecycle import CancelRunCommand
-from src.application.runs.queue import QUEUEABLE_RUN_STATUSES, EnqueueRunMessageCommand, RequestSteerCommand
+from src.application.runs.queue import QUEUEABLE_RUN_STATUSES
 from src.application.shared.dto import SubmitTurnCommand
 from src.bootstrap import get_app_container
 from src.infrastructure.config.reflex import ReflexSettings
@@ -30,15 +30,18 @@ from src.infrastructure.logging import get_logger
 from src.ui_reflex.auth.routes import read_session_cookie
 from src.ui_reflex.auth.state import PrincipalState
 from src.ui_reflex.chat import (
+    branch as chat_branch,
     feedback as chat_feedback,
     follow as chat_follow,
     hitl as chat_hitl,
     models as chat_models,
+    outbox as chat_outbox,
     watch as chat_watch,
     watch_state as chat_watch_state,
 )
 from src.ui_reflex.chat.composer_actions import ComposerContextState
 from src.ui_reflex.chat.follow import BUSY_STATUSES
+from src.ui_reflex.chat.selection import ModelSelectionMixin
 from src.ui_reflex.chat.watch_state import AttachOutcome, merge_history_rows
 from src.ui_reflex.chat.watcher import CONNECTED
 from src.ui_reflex.chat.wire import split_streaming_timeline, sync_text, sync_wire_timeline
@@ -72,8 +75,13 @@ WATCH_POLICY = ReflexSettings.load().watcher
 _QUEUEABLE_STATUS_VALUES: frozenset[str] = frozenset(status.value for status in QUEUEABLE_RUN_STATUSES)
 
 
-class ConversationCore(ComposerContextState, rx.State, mixin=True):
+class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixin=True):
     """Один диалог: проекция ленты, приём хода, HITL, очередь и отмена."""
+
+    @classmethod
+    def supports_fork(cls) -> bool:
+        """Умеет ли поверхность ответвлять диалог (виджет поддержки — нет)."""
+        return False
 
     #: Сообщения для оценок и очереди: backend-only, клиент рендерит `timeline`.
     _messages: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
@@ -106,15 +114,6 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
     has_activity: bool = False
     answer_caveat: str = ''
     draft: str = ''
-    #: Модели для селектора: встроенные провайдеры + пользовательские.
-    model_options: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
-    selected_model: str = ''
-    #: Агент разговора; пусто — серверный дефолт (нужен для второго хода и поддержки).
-    selected_agent_id: str = ''
-    #: Модель выбрана пользователем вручную — автопредвыбор её не перебивает.
-    model_manual: bool = False
-    selected_reasoning: str = 'auto'
-    model_notice: str = ''
     #: Идёт применение решения HITL: кнопки блокируются, повторный клик игнорируется.
     deciding: bool = False
 
@@ -208,6 +207,35 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         return bool(self._run_id) and self.status in _QUEUEABLE_STATUS_VALUES
 
     @rx.var
+    def has_draft(self) -> bool:
+        """Есть ли в черновике непробельный текст."""
+        return bool(self.draft.strip())
+
+    @rx.var
+    def shows_stop_control(self) -> bool:
+        """Показывать ли главную кнопку как Stop.
+
+        В `accepted` сервер очередь ещё не принимает, поэтому кнопка всегда
+        Stop. В `running` Stop остаётся только при пустом черновике: с текстом
+        та же кнопка становится отправкой в очередь. На паузе HITL Stop скрыт.
+        """
+        if not self._run_id:
+            return False
+        if self.status == RunStatus.ACCEPTED.value:
+            return True
+        return self.status == RunStatus.RUNNING.value and not self.draft.strip()
+
+    @rx.var
+    def can_submit_draft(self) -> bool:
+        """Можно ли отправить черновик основным действием.
+
+        В `accepted` кнопка показывает Stop и отправка недоступна; в `running`,
+        на паузе HITL, в покое и терминальных статусах активна при непустом
+        черновике.
+        """
+        return bool(self.draft.strip()) and self.status != RunStatus.ACCEPTED.value
+
+    @rx.var
     def outbox_hint(self) -> str:
         """Подсказка вместо кнопки доставки, когда доставить нельзя.
 
@@ -233,16 +261,6 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
             return ''
         return resolve('chat.activity.hidden', self.locale, count=self.activity_hidden_count)
 
-    @rx.var
-    def model_labels(self) -> list[str]:
-        """Подписи моделей для селектора (Radix принимает только строки)."""
-        return chat_models.model_labels(self.model_options)
-
-    @rx.var
-    def selected_model_label(self) -> str:
-        """Подпись выбранной модели для контролируемого селектора."""
-        return chat_models.selected_model_label(self.model_options, self.selected_model)
-
     @rx.event
     def set_draft(self, value: str) -> None:
         """Обновить черновик (явный сеттер: в 0.11.0 неявных нет)."""
@@ -259,21 +277,6 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         """Повторить ход: отправить тот же текст реплики новым запуском."""
         async for event in chat_watch_state.retry_turn(self, run_id):
             yield event
-
-    @rx.event
-    def set_selected_model(self, value: str) -> None:
-        """Выбрать модель для следующих запусков."""
-        chat_models.set_selected_model(self, value)
-
-    @rx.event
-    def select_model_label(self, label: str) -> None:
-        """Выбрать модель по подписи из Radix-селектора."""
-        chat_models.select_model_by_label(self, label)
-
-    @rx.event
-    def set_selected_reasoning(self, value: str) -> None:
-        """Выбрать уровень reasoning для следующих запусков."""
-        chat_models.select_reasoning(self, value)
 
     async def _llm_secrets(self) -> dict[str, str] | None:
         """Ключ выбранного пользовательского провайдера на время запуска."""
@@ -302,7 +305,7 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         async for event in self._send_prompt(prompt):
             yield event
 
-    async def _send_prompt(self, prompt: str) -> Any:  # noqa: C901, PLR0911 - ветки очередь/новый ход
+    async def _send_prompt(self, prompt: str) -> Any:  # noqa: C901, PLR0911, PLR0912, PLR0915 - ветки очередь/новый ход/ответвление
         """Отправить непустой текст хода: новый запуск или durable-очередь."""
         user_id = await self._principal()
         if user_id is None:
@@ -329,6 +332,12 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
             from src.ui_reflex.workspace.sections.errors import execution_unavailable_notice  # noqa: PLC0415 - без цикла
 
             self._notify(execution_unavailable_notice(status.fallback_reason, self.locale), 'error')
+            return
+        if self.has_fork_draft:
+            # Новый разговор и thread генерирует сервер: клиент передаёт только
+            # источник и подсказку, поэтому `_ensure_conversation` не вызывается.
+            async for event in chat_branch.send_fork_prompt(self, container, prompt, user_id=user_id):
+                yield event
             return
         self._ensure_conversation()
         if not self._pending_turn_key:
@@ -444,8 +453,15 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         )
         view = self._view()
         view.remove_approval(proposal_id)
-        view.notice = reply
-        view.notice_kind = 'success'
+        if result.resume_decisions:
+            # Полный batch: исход остаётся в ленте квитанцией `approval.resolved`
+            # и продолжением запуска. Верхний баннер не дублирует его и не
+            # окрашивает отказ в тон успеха.
+            view.notice = ''
+            view.notice_kind = 'info'
+        else:
+            view.notice = reply
+            view.notice_kind = 'info'
         self._sync(view)
         if not result.resume_decisions:
             return
@@ -530,90 +546,17 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         self._notify(resolve('chat.notice.cancel_requested', self.locale), 'info')
 
     async def _enqueue_message(self, prompt: str, user_id: str) -> None:
-        """Поставить сообщение в очередь активного запуска.
-
-        Текст сразу попадает в историю и в outbox, а в граф — на ближайшем
-        вызове модели или по кнопке «Отправить сейчас».
-        """
-        run_id = self._run_id or await self._recover_active_run_id(user_id)
-        if not run_id:
-            self._notify(resolve('chat.notice.queue_unavailable', self.locale), 'error')
-            return
-        try:
-            message = await get_app_container().enqueue_run_message_use_case.execute(
-                EnqueueRunMessageCommand(
-                    user_id=user_id,
-                    run_id=run_id,
-                    content=prompt,
-                    idempotency_key=f'{run_id}:{uuid4().hex}',
-                )
-            )
-        except ApplicationError as exc:
-            _log.warning(
-                'reflex: сообщение не поставлено в очередь',
-                extra={'run_id': run_id, 'code': exc.code},
-            )
-            self._notify(translate_error(exc.code, self.locale, message=exc.message), 'error')
-            return
-        self.outbox = [*self.outbox, {'message_id': message.message_id, 'text': message.content}]
-        # Сообщение встаёт перед ответом текущего запуска: история хранит
-        # [вопрос, уточнение, ответ], и живая лента не должна расходиться с ней.
-        insert_at = self._queue_insert_index(run_id)
-        self._messages = [
-            *self._messages[:insert_at],
-            {'role': 'user', 'text': message.content, 'caveat': '', 'run_id': run_id, 'rating': '0'},
-            *self._messages[insert_at:],
-        ]
-        if 0 <= self._assistant_index >= insert_at:
-            self._assistant_index += 1
-        sync_wire_timeline(self._view(), self)
-        self.draft = ''
-        self._notify(resolve('chat.notice.queued', self.locale), 'info')
+        """Поставить сообщение в очередь: текст в истории и outbox, в граф — по кнопке или на вызове модели."""
+        await chat_outbox.enqueue(self, prompt, user_id, get_app_container)
 
     def _queue_insert_index(self, run_id: str) -> int:
-        """Место сообщения очереди: перед пузырём ассистента текущего запуска.
-
-        Пока ответ потоковый, на него указывает `assistant_index`; на паузе
-        HITL он сброшен, и ответ находится по `run_id`. Без этого сообщение
-        очереди оказывалось бы после ответа, на который оно влияет.
-        """
-        if 0 <= self._assistant_index < len(self._messages):
-            return self._assistant_index
-        for index, message in enumerate(self._messages):
-            if message.get('role') == 'assistant' and message.get('run_id') == run_id:
-                return index
-        return len(self._messages)
+        """Место сообщения очереди: перед пузырём ассистента текущего запуска."""
+        return chat_outbox.queue_insert_index(self._messages, self._assistant_index, run_id)
 
     @rx.event
     async def deliver_queued_now(self) -> None:
         """Попросить worker прервать ход и влить очередь."""
-        user_id = await self._principal()
-        if user_id is None:
-            self._notify(resolve('chat.notice.auth_required', self.locale), 'error')
-            return
-        run_id = self._run_id or await self._recover_active_run_id(user_id)
-        if not run_id:
-            self._notify(resolve('chat.notice.queue_unavailable', self.locale), 'error')
-            return
-        try:
-            steered = await get_app_container().request_steer_use_case.execute(
-                RequestSteerCommand(user_id=user_id, run_id=run_id)
-            )
-        except ApplicationError as exc:
-            _log.warning(
-                'reflex: немедленная доставка отклонена',
-                extra={'run_id': run_id, 'code': exc.code},
-            )
-            self._notify(translate_error(exc.code, self.locale, message=exc.message), 'error')
-            return
-        if not steered:
-            # Сервер не подтвердил прерывание (уже не running): очередь остаётся,
-            # иначе пользователь потерял бы текст, который не дошёл до графа.
-            _log.warning('reflex: немедленная доставка не подтверждена', extra={'run_id': run_id})
-            self._notify(resolve('chat.notice.steer_unavailable', self.locale), 'info')
-            return
-        self.outbox = []
-        self._notify(resolve('chat.notice.steer_requested', self.locale), 'info')
+        await chat_outbox.deliver_now(self, get_app_container)
 
     async def _load_outbox(self, user_id: str) -> None:
         """Перечитать очередь запуска (reload, смена вкладки)."""
@@ -733,21 +676,13 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
             self._thread_id = self._conversation_id
 
     def _turn_modes(self) -> dict[str, str]:
-        """Собрать `modes` хода: агент разговора, выбранная модель и reasoning.
-
-        Агент передаётся всегда, когда известен: иначе второй ход в разговоре
-        поддержки ушёл бы в дефолтного агента, потому что серверный выбор не
-        хранит агента разговора между запросами. Reasoning уходит независимо от
-        модели: иначе выбор глубины при дефолтной модели терялся.
-        """
-        modes: dict[str, str] = {}
-        if self.selected_agent_id:
-            modes['agent'] = self.selected_agent_id
-        if self.selected_model:
-            modes['model'] = self.selected_model
-        if self.selected_reasoning:
-            modes['reasoning'] = self.selected_reasoning
-        return modes
+        """Собрать `modes` хода с безопасным reasoning выбранной модели."""
+        return chat_models.turn_modes(
+            selected_agent_id=self.selected_agent_id,
+            selected_model=self.selected_model,
+            model_options=self.model_options,
+            selected_reasoning=self.selected_reasoning,
+        )
 
     async def _cards_for_events(
         self, container: Any, *, user_id: str, events: Sequence[Any]
@@ -988,6 +923,17 @@ class ConversationCore(ComposerContextState, rx.State, mixin=True):
         self._conversation_id = ''
         self._thread_id = ''
         self.selected_agent_id = ''
+        self.source_conversation_id = ''
+        self.source_run_id = ''
+        self.source_title = ''
+        self.source_excerpt = ''
+        self.source_count = 0
+        self.has_fork_draft = False
+        self.branch_title = ''
+        self.branch_excerpt = ''
+        self.branch_count = 0
+        self.branch_created_at = ''
+        self.branch_created_at_iso = ''
         self.reset_composer_context()
         self._principal_user_id = ''
         self._pending_turn_key = ''

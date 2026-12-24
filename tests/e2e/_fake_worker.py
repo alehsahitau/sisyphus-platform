@@ -58,6 +58,17 @@ _SLOW_SECONDS = float(os.getenv('SISYPHUS_E2E_SLOW_SECONDS', '15'))
 #: частичный ответ попал в журнал до reload, а не остался в буфере до финала.
 _SLOW_DELTA = 'e2e-медленный ответ: работа ещё идёт, пожалуйста, дождитесь финального результата. '
 
+#: Режим съёмки визуального аудита: те же сценарии, но с человеческими
+#: формулировками вместо e2e-заглушек. Обычные e2e-сценарии его не включают.
+_CAPTURE_UI = os.getenv('SISYPHUS_E2E_CAPTURE_UI') == '1'
+_CAPTURE_HITL_VALUE = 'подтверждение внешнего действия'
+_CAPTURE_SLOW_DELTA = 'Проверяю условие задачи и сверяю факты: собираю короткий план с опорой на память… '
+_CAPTURE_SLOW_FINAL = 'План готов: три шага проверки результата с опорой на сохранённые факты.'
+_CAPTURE_TOOL_QUERY = '{"query": "подтверждённые факты для ответа"}'
+_CAPTURE_TOOL_FINAL = 'В памяти нашлось два подтверждённых факта — учту их в ответе.'
+_CAPTURE_RESUME_APPLIED = 'Подтверждение учтено. Продолжаю работу.'
+_CAPTURE_RESUME_REJECTED = 'Действие отклонено. Продолжаю работу.'
+
 
 class FakeExecutor:
     """Сценарий успешного хода: дельты, финал и терминальный `completed`.
@@ -74,6 +85,10 @@ class FakeExecutor:
 
     async def stream(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
         """Отдать события с небольшой паузой (UI должен увидеть поток)."""
+        if _CAPTURE_UI:
+            async for event in self._capture_events(request):
+                yield event
+            return
         if request.prompt.startswith(_HITL_PREFIX):
             async for event in self._hitl_events(request):
                 yield event
@@ -152,6 +167,92 @@ class FakeExecutor:
         yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'e2e-ответ: {request.prompt}'})
         yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
 
+    async def _capture_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+        """Сценарий съёмки по обычному запросу: без служебных префиксов в заголовке чата."""
+        low = request.prompt.lower()
+        if 'внешн' in low or 'подтверди' in low:
+            proposal = await self._proposals.create_from_action(
+                run_id=request.run_id,
+                conversation_id=request.conversation_id,
+                user_id=request.user_id,
+                action={
+                    'id': 'capture-hitl-call',
+                    'name': _HITL_TOOL,
+                    'args': {'query': _CAPTURE_HITL_VALUE},
+                },
+                batch_id=f'capture-{request.run_id}',
+                action_index=0,
+            )
+            if proposal is None:
+                yield RuntimeEvent(
+                    EventKind.RUN_TERMINAL,
+                    {
+                        'status': RunStatus.FAILED.value,
+                        'error': {'code': 'hitl_seed_failed', 'message': 'Не удалось подготовить подтверждение.'},
+                    },
+                )
+                return
+            yield RuntimeEvent(EventKind.APPROVAL_REQUESTED, {'proposal_ids': [proposal.proposal_id]})
+            yield RuntimeEvent(
+                EventKind.RUN_TERMINAL,
+                {
+                    'status': RunStatus.AWAITING_DECISION.value,
+                    'interrupt_count': 1,
+                    'proposal_ids': [proposal.proposal_id],
+                },
+            )
+            return
+        if 'развёрнут' in low or 'подробн' in low:
+            yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': _CAPTURE_SLOW_DELTA})
+            await asyncio.sleep(_SLOW_SECONDS)
+            yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _CAPTURE_SLOW_FINAL})
+            yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+            return
+        if 'провайдер' in low or 'недоступ' in low:
+            yield RuntimeEvent(
+                EventKind.RUN_TERMINAL,
+                {
+                    'status': RunStatus.FAILED.value,
+                    'error': {'code': 'provider_unavailable', 'message': _FAIL_MESSAGE},
+                },
+            )
+            return
+        call_id = f'capture-tool-{request.run_id[:8]}'
+        yield RuntimeEvent(
+            EventKind.TOOL_START,
+            {'call_id': call_id, 'tool': 'search_memory', 'scope': 'root', 'attempt': 1, 'affects': 'memory'},
+        )
+        await asyncio.sleep(0.05)
+        yield RuntimeEvent(
+            EventKind.TOOL_RESULT,
+            {
+                'call_id': call_id,
+                'tool': 'search_memory',
+                'scope': 'root',
+                'attempt': 2,
+                'outcome': 'ok',
+                'duration_ms': 50,
+                'error_code': '',
+                'retry': 'none',
+                'affects': 'memory',
+            },
+        )
+        yield RuntimeEvent(
+            EventKind.TOOL_DETAIL,
+            {
+                'call_id': call_id,
+                'tool': 'search_memory',
+                'args_preview': _CAPTURE_TOOL_QUERY,
+                'result_preview': 'Найдено 2 подтверждённые записи.',
+                'args_truncated': False,
+                'result_truncated': False,
+                'preview_format': 'json',
+            },
+        )
+        await asyncio.sleep(0.3)
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _CAPTURE_TOOL_FINAL})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
     async def _hitl_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
         """Создать предложение вызова внешнего инструмента и остановить запуск."""
         proposal = await self._proposals.create_from_action(
@@ -161,7 +262,7 @@ class FakeExecutor:
             action={
                 'id': 'e2e-hitl-call',
                 'name': _HITL_TOOL,
-                'args': {'query': 'e2e-подтверждение'},
+                'args': {'query': _HITL_ARG_VALUE},
             },
             batch_id=f'e2e-{request.run_id}',
             action_index=0,
@@ -231,6 +332,11 @@ class FakeResumer:
     async def resume(self, request: ResumeRequest) -> AsyncIterator[RuntimeEvent]:
         """Завершить запуск успешным продолжением с отметкой о решении."""
         decision = request.decisions[0].get('type', '') if request.decisions else ''
+        if _CAPTURE_UI:
+            note = _CAPTURE_RESUME_REJECTED if decision == 'reject' else _CAPTURE_RESUME_APPLIED
+            yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': note})
+            yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+            return
         note = f'{_HITL_CONTINUED}: {decision}' if decision else _HITL_CONTINUED
         yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': note})
         yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})

@@ -14,9 +14,13 @@
 
 1. **Только HTTPS и публичный хост.** `http`, `localhost`, приватные,
    loopback и link-local адреса, `userinfo` и fragment запрещены (`SSRF`).
-   Перед discovery тот же `UrlGuard`, что у web-fetch, проверяет DNS-резолв;
-   DNS-rebinding остаётся остаточным риском, поэтому приложение не заменяет
-   сетевую egress-изоляцию.
+   Общий MCP-транспорт (`_ServerWorker`) перед каждым соединением выполняет
+   `UrlGuard.validate` и `resolve_public_hosts`, а проверенные IPv4/IPv6
+   закрепляет в pinned `httpcore2` backend: TCP подключается только к ним без
+   повторного DNS, `Host`/SNI/проверка сертификата остаются по исходному
+   hostname, same-origin redirects SDK идут через тот же backend. DNS-rebinding
+   для MCP закрыт pinning'ом; сетевую egress-изоляцию приложение по-прежнему не
+   заменяет.
 2. **Только HTTP-транспорт.** `stdio` для пользовательских серверов запрещён:
    пользовательский `command` был бы исполнением произвольного кода.
 3. **Ключ привязан к запуску.** Токен живёт в приватном (backend-only) поле
@@ -57,14 +61,20 @@
    `invalidate(user_id)` сразу, другой процесс — не позже TTL. Истёкшая запись
    удаляется до чтения, поэтому сбой БД не отдаёт устаревший снимок как свежий;
    при выключенной политике каталог не читается.
-9. **Таймаут write — `unknown_outcome`.** Если write/destructive не ответил,
-   envelope получает `error_code=unknown_outcome`, `retryable=false`,
-   `impact=high`: повтор без проверки состояния сервера запрещён.
+9. **Таймаут/транспорт write — `unknown_outcome` только после старта.** Если
+   начавшийся write/destructive не ответил или соединение оборвалось, envelope
+   получает `error_code=unknown_outcome`, `retryable=false`, `impact=high`:
+   повтор без проверки состояния сервера запрещён. Сбой до старта (включая
+   отказ SSRF-гарда/DNS и переполнение очереди) — retryable `unavailable`.
+   Типизированные ошибки SDK нормализуются в `MCPCallError`: `INVALID_PARAMS`/
+   `INVALID_REQUEST` → не-retryable `invalid_argument`, `METHOD_NOT_FOUND`/
+   потеря сессии → `mcp_error`, `InputRequiredResult` → `input_required`;
+   транспорт/таймаут на чтении → retryable `unavailable`.
 10. **Каждый вызов аудируется.** `app.mcp_call_events` хранит user/server/tool,
     статус, reason code и digest аргументов; аргументы, результаты и токен — нет.
 11. **`allow_data_egress` — декларация намерения, не технический контроль.**
-    Флаг показывается в UI и предупреждает о передаче профиля, но не блокирует
-    аргументы вызова: DLP-проверка не реализована.
+    Флаг показывается в UI и предупреждает о передаче пользовательских данных,
+    но не блокирует аргументы вызова: DLP-проверка не реализована.
 12. **Namespace и provenance.** Инструмент модели — `mcp__user_<server>__<tool>`;
    префикс не даёт пользовательскому серверу подменить админский или доменный
    инструмент. Пользовательский инструмент несёт
@@ -185,7 +195,15 @@ UI показывает аргументы как недоверенные да�
 
 ## Остаточные риски
 
-- DNS-rebinding после статической проверки URL.
+- DNS-rebinding для пользовательских MCP закрыт pinning'ом TCP-соединения к
+  проверенному публичному IP (`UrlGuard.resolve_public_hosts` →
+  `_PinnedNetworkBackend`) с сохранением `Host`/SNI/проверки сертификата по
+  исходному hostname и тем же backend для same-origin redirects; для внешних
+  клиентов без pinning'а (web-fetch, поиск, LLM-провайдеры) остаётся остаточным
+  риском.
+- TLS пользовательского MCP доверяет системному хранилищу CA
+  (`default_ssl_context(_trust_env=False)`): `SSL_CERT_FILE`/`SSL_CERT_DIR` и
+  env-прокси не читаются, отдельной настройки custom CA у MCP нет.
 - TTL-кэш каталога (5 с) означает, что отзыв прав из другого процесса виден не
   позже окна; локальная мутация сбрасывает снимок сразу.
 - Токен проходит через `app.run_inputs` между UI и worker'ом; окно ограничено
@@ -209,9 +227,15 @@ UI показывает аргументы как недоверенные да�
 - `tests/unit/test_user_mcp_tools.py` — ключ сессии, drift схемы, грант,
   `unknown_outcome`, аудит, envelope; отзыв гранта при живом токене в RAM и
   TTL-очистка на фейковых часах.
+- `tests/unit/test_user_mcp_write_failure.py` — нормализованные ошибки SDK:
+  не-retryable `invalid_argument`/`mcp_error`/`input_required`, retryable
+  транспорт до старта и `unknown_outcome` только для начавшегося write.
 - `tests/unit/test_user_mcp_discovery_cache.py` — повторный вызов в окне не
   повторяет `list_tools`, смена токена/сбой/схема сбрасывают discovery, клиент
   закрывается, токен не попадает в лог.
+- `tests/unit/infrastructure/test_mcp_pinning.py` — discovery и
+  пользовательский tool используют pinned-транспорт с проверенным IP,
+  сессионным токеном и закрытием ресурсов.
 - `tests/unit/application/test_user_mcp_catalog_cache.py` — TTL-снимок каталога
   (5 с), немедленная инвалидация мутацией, fail-closed на истёкшем снимке.
 - `tests/unit/infrastructure/test_run_store_input_immutability.py` — снимок

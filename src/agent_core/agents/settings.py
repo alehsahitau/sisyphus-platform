@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -42,6 +42,16 @@ type SubAgentIsolationMode = Literal['isolated', 'fork']
 #: Явный профиль сборки middleware для специализированных субагентов (вместо копирования родителя).
 type SubAgentMiddlewareProfile = Literal['subagent', 'reviewer']
 
+#: Политика записи checkpoint LangGraph: `sync` ждёт до следующего шага, `async` пишет фоном,
+#: `exit` сохраняет только при завершении.
+type CheckpointDurability = Literal['async', 'sync', 'exit']
+
+#: Значения политики durability в порядке документации.
+CHECKPOINT_DURABILITY_MODES: tuple[CheckpointDurability, ...] = ('async', 'sync', 'exit')
+
+#: Дефолт durability: неблокирующая запись сохраняет прежнее поведение запусков.
+DEFAULT_CHECKPOINT_DURABILITY: CheckpointDurability = 'async'
+
 
 #: Последний резерв для графа, собранного вне фабрики (тесты, ручной handle):
 #: обычный путь всегда вычисляет бюджет по составу графа (`step_budget`).
@@ -61,6 +71,31 @@ def validate_retryable_tools(retryable_tools: Iterable[str], *, side_effect_tool
     forbidden = set(retryable_tools) & set(side_effect_tools)
     if forbidden:
         raise ValueError(f'Ретраи side-effect инструментов запрещены: {sorted(forbidden)}')
+
+
+def validate_inherited_tool_names(inherit_tool_names: Iterable[str], *, capabilities: Any) -> None:
+    """Запретить наследование side-effect/interrupt инструментов любым субагентом.
+
+    Raises:
+        ValueError: Если allow-list наследования пересекается с tool-политикой.
+    """
+    side_effect_tools = {*capabilities.side_effect_tools, *capabilities.interrupt_on}
+    forbidden = side_effect_tools & set(inherit_tool_names)
+    if forbidden:
+        raise ValueError(f'Субагент не может наследовать write-инструменты: {sorted(forbidden)}')
+
+
+def checkpoint_durability_of(handle: Any) -> CheckpointDurability:
+    """Вернуть effective durability handle; отсутствие поля означает дефолт `async`.
+
+    Raises:
+        ValueError: Если поле handle содержит недопустимый режим.
+    """
+    raw = getattr(handle, 'checkpoint_durability', DEFAULT_CHECKPOINT_DURABILITY)
+    if isinstance(raw, str) and raw in CHECKPOINT_DURABILITY_MODES:
+        return cast('CheckpointDurability', raw)
+    allowed = ', '.join(CHECKPOINT_DURABILITY_MODES)
+    raise ValueError(f'checkpoint_durability handle должен быть одним из {allowed}; получено {raw!r}')
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +186,7 @@ class CapabilityDefaults(ConfigSection):
         context_editing: Очищать старые результаты инструментов до суммаризации (`ContextEditingMiddleware`).
         context_editing_trigger_fraction: Доля окна модели, запускающая очистку результатов инструментов.
         context_editing_keep: Сколько последних результатов инструментов не очищать.
+        context_editing_clear_tool_inputs: Удалять аргументы исходного tool call при очистке его результата.
         model_call_limit: Предел вызовов модели за запуск; `None` — без предела.
         tool_call_limit: Предел вызовов одного инструмента за запуск (по умолчанию 200).
         budget_finalize: Включать финальный synthesis-вызов до жёсткого лимита.
@@ -180,12 +216,13 @@ class CapabilityDefaults(ConfigSection):
     summarization: bool = False
     summarization_trigger: int = Field(default=60, gt=0)
     summarization_keep: int = Field(default=20, gt=0)
-    summarization_trigger_fraction: float = Field(default=0.75, gt=0, lt=1)
+    summarization_trigger_fraction: float = Field(default=0.8, gt=0, lt=1)
     summarization_keep_fraction: float = Field(default=0.15, gt=0, lt=1)
     summarization_truncate_args: bool = True
     context_editing: bool = True
     context_editing_trigger_fraction: float = Field(default=0.55, gt=0, lt=1)
     context_editing_keep: int = Field(default=3, ge=1)
+    context_editing_clear_tool_inputs: bool = True
     model_call_limit: int | None = Field(default=100, gt=0)
     tool_call_limit: int | None = Field(default=200, gt=0)
     budget_finalize: bool = True
@@ -216,6 +253,10 @@ class CapabilityDefaults(ConfigSection):
                 f'summarization_trigger_fraction={self.summarization_trigger_fraction}'
             )
         return self
+
+
+#: Единый экземпляр дефолтов для фабрик middleware и builder-ов (не читает env/TOML).
+CAPABILITY_DEFAULTS: CapabilityDefaults = CapabilityDefaults()
 
 
 class DelegationSection(ConfigSection):
@@ -298,8 +339,14 @@ class CriticalRubricPolicy(SpecModel):
         return value
 
 
-class AgentCapabilities(SpecModel):
+class AgentCapabilities(CapabilityDefaults):
     """Набор способностей глубокого агента (`create_deep_agent`).
+
+    Runtime-дефолты (`todo_list`, лимиты, ретраи, суммаризация, ФС-режим и
+    остальные поля `CapabilityDefaults`) наследуются от `CapabilityDefaults` —
+    единственного источника значений по умолчанию. Здесь объявлены только
+    поля, которых нет в секции `[capabilities]`, плюс валидаторы и проекция
+    runtime-дефолтов (`resolve_with_runtime`).
 
     Чистый декларативный Value Object (`SpecModel`): не выполняет дискового или
     env-ввода/вывода при инстанцировании. Дефолты соответствуют секции
@@ -307,106 +354,50 @@ class AgentCapabilities(SpecModel):
     `AgentRuntimeConfig` накладываются явно при сборке в `build_agent()`.
 
     Attributes:
-        todo_list: Инструмент планирования `write_todos` (`TodoListMiddleware`).
         think: Управление `ThinkMiddleware` (`None` — по `HarnessProfile` провайдера,
             `True` — принудительно включить, `False` — принудительно выключить).
-        summarization: Явно переопределить параметры `SummarizationMiddleware`.
-        summarization_trigger: Порог срабатывания суммаризации в сообщениях.
-        summarization_keep: Сколько последних сообщений сохранять.
-        summarization_trigger_fraction: Доля окна модели, запускающая суммаризацию
-            при наличии `profile['max_input_tokens']`.
-        summarization_keep_fraction: Доля окна модели, остающаяся после суммаризации.
-        summarization_truncate_args: Укорачивать старые аргументы инструментов
-            до суммаризации (когда профиль модели известен).
-        context_editing: Очищать старые результаты инструментов до суммаризации
-            (`ContextEditingMiddleware`); требует профиль модели.
-        context_editing_trigger_fraction: Доля окна модели, запускающая очистку.
-        context_editing_keep: Сколько последних результатов инструментов не очищать.
         summarization_provider: Провайдер модели-суммаризатора; при `None`
             используется модель самого агента.
-        model_call_limit: Предел вызовов модели за запуск; `None` — без предела.
-        tool_call_limit: Предел вызовов одного инструмента за запуск (по умолчанию 200).
-        budget_finalize: Финальный synthesis-вызов до жёсткого лимита
-            (`BudgetFinalizeMiddleware`); при исчерпании run получает `degraded`.
-        budget_warn_fraction: Доля лимита вызовов модели, на которой добавляется
-            эфемерное предупреждение «сузь план и готовь итог».
-        loop_guard: Блокировать повторяющиеся вызовы одного инструмента
-            (`LoopGuardMiddleware`); первый блок восстанавливаем, второй даёт
-            `degraded(stuck_loop)`.
-        loop_guard_threshold: Число одинаковых вызовов, начиная с которого
-            инструмент блокируется (по умолчанию 10).
-        max_total_tokens: Мягкий бюджет токенов на запуск; превышение даёт `degraded`.
-        max_wall_clock_sec: Мягкий бюджет времени на запуск; превышение даёт `degraded`.
-        max_cost_usd: Мягкий бюджет стоимости запуска в USD; превышение даёт `degraded(cost_budget)`.
-        limit_exit_behavior: Что делать при упоре в лимит.
-        model_retries: Повторы вызова модели (`ModelRetryMiddleware`).
-        tool_retries: Повторы вызова инструмента (`ToolRetryMiddleware`).
-        retryable_tools: Allow-list имён идемпотентных инструментов для ретраев;
-            пустой кортеж — ретраев инструментов нет. Инструменты побочного
-            действия запрещены валидацией по набору, переданному composition root.
         side_effect_tools: Инструменты побочного действия, переданные composition
             root только для валидации `retryable_tools` и политик рантайма.
-        handle_tool_errors: Перехватывать ошибки инструментов (`ToolErrorMiddleware`).
         fallback_providers: Имена профилей провайдеров из `LLMConfig` для `ModelFallbackMiddleware`.
-        allow_external_fallback: Разрешать ли fallback с локального `ollama` в облачные API.
-        filesystem_mode: Режим доступности инструментов виртуальной ФС
-            (`'all'`, `'read_only'`, `'none'`).
-        allow_shell_execute: Разрешать ли инструмент `execute` (требует sandbox backend).
-        general_purpose_subagent: Включать ли встроенного `general-purpose` саб-агента.
-        subagent_mode: Способ публикации `SubAgentSpec` (`'tools'`, `'native'`, `'both'`).
         skills: POSIX-пути к директориям навыков для `SkillsMiddleware` в `create_deep_agent`.
         memory: POSIX-пути к файлам памяти (`AGENTS.md`) для `MemoryMiddleware`.
         allow_user_mcp: Подключать ли пользовательские MCP-инструменты к этому
             агенту. `False` — граф собирается только с декларативным набором.
+        user_memory: Монтировать ли read-only `/memory/` пользователя при
+            включённой файловой памяти (`FileMemoryConfig.enabled`). При
+            выключенном флаге настройка не действует.
+        user_skills: Монтировать ли read-only `/skills/user/` пользователя и
+            добавлять источник `/skills/user/` в `SkillsMiddleware` при
+            активных пользовательских скиллах. При выключенном флаге источник
+            и маршрут отсутствуют.
+        product_memory: Добавлять ли read-only ядро продуктовой памяти в
+            системный промпт при активной `FileMemoryPolicy.product_memory`.
         permissions: Правила `FilesystemPermission` для `FilesystemMiddleware`.
         interrupt_on: Инструменты, требующие подтверждения человеком
             (`{'run_sql': True}`); передаются нативно в `create_deep_agent(interrupt_on=...)`.
-        critical_rubric: Фиксированная политика проверки критической мутации;
+        critical_rubric: Фиксированная политика проверки критической мутации данных;
             `None` — агент не проверяется. Включается флагом
             `AgentRuntimeConfig.critical_rubric_enabled`.
         subagents: Спеки саб-агентов (`SubAgentSpec`).
         extra_middleware: Готовые middleware, добавляемые в стек агента.
     """
 
-    todo_list: bool = True
+    model_config = ConfigDict(**SpecModel.model_config)
+
     think: bool | None = None
-    summarization: bool = False
-    summarization_trigger: int = Field(default=60, gt=0)
-    summarization_keep: int = Field(default=20, gt=0)
-    summarization_trigger_fraction: float = Field(default=0.75, gt=0, lt=1)
-    summarization_keep_fraction: float = Field(default=0.15, gt=0, lt=1)
-    summarization_truncate_args: bool = True
-    context_editing: bool = True
-    context_editing_trigger_fraction: float = Field(default=0.55, gt=0, lt=1)
-    context_editing_keep: int = Field(default=3, ge=1)
     summarization_provider: str | None = None
-    model_call_limit: int | None = Field(default=100, gt=0)
-    tool_call_limit: int | None = Field(default=200, gt=0)
-    budget_finalize: bool = True
-    budget_warn_fraction: float = Field(default=0.75, gt=0, lt=1)
-    loop_guard: bool = True
-    loop_guard_threshold: int = Field(default=10, ge=2)
-    max_total_tokens: int | None = Field(default=None, gt=0)
-    max_wall_clock_sec: float | None = Field(default=None, gt=0)
-    max_cost_usd: float | None = Field(default=None, gt=0)
-    limit_exit_behavior: LimitExitBehavior = 'end'
-    model_retries: int = Field(default=2, ge=0)
-    tool_retries: int = Field(default=1, ge=0)
-    retryable_tools: tuple[str, ...] = ()
-    required_tools: tuple[str, ...] = ()
     #: Набор приходит из composition root; исключается из сериализации, потому
     #: что это внешняя классификация, а не часть декларативной спеки.
     side_effect_tools: tuple[str, ...] = Field(default=(), exclude=True)
-    handle_tool_errors: bool = True
     fallback_providers: tuple[str, ...] = ()
-    allow_external_fallback: bool = False
-    filesystem_mode: FilesystemToolsMode = 'read_only'
-    allow_shell_execute: bool = False
-    general_purpose_subagent: bool = False
-    subagent_mode: SubAgentDispatchMode = 'tools'
     skills: tuple[str, ...] = ()
     memory: tuple[str, ...] = ()
     allow_user_mcp: bool = True
+    user_memory: bool = False
+    user_skills: bool = False
+    product_memory: bool = False
     permissions: tuple[Any, ...] = ()
     interrupt_on: dict[str, bool] = Field(default_factory=dict)
     critical_rubric: CriticalRubricPolicy | None = None
@@ -446,16 +437,6 @@ class AgentCapabilities(SpecModel):
             raise ValueError(f'summarization_keep={value} должен быть меньше summarization_trigger={trigger}')
         return value
 
-    @model_validator(mode='after')
-    def _validate_summarization_fractions(self) -> AgentCapabilities:
-        """Проверить, что доля сохранения после суммаризации меньше доли порога."""
-        if self.summarization_keep_fraction >= self.summarization_trigger_fraction:
-            raise ValueError(
-                f'summarization_keep_fraction={self.summarization_keep_fraction} должен быть меньше '
-                f'summarization_trigger_fraction={self.summarization_trigger_fraction}'
-            )
-        return self
-
     def resolve_with_runtime(
         self,
         runtime: AgentRuntimeConfig,
@@ -463,6 +444,9 @@ class AgentCapabilities(SpecModel):
         defaults: CapabilityDefaults | None = None,
     ) -> AgentCapabilities:
         """Наложить дефолты на поля, которые не были явно заданы в спеке.
+
+        Runtime-поля выводятся из `CapabilityDefaults.model_fields`: новый дефолт
+        нельзя забыть добавить в ручной список проекции.
 
         Args:
             runtime: Runtime-настройки фабрики.
@@ -472,41 +456,11 @@ class AgentCapabilities(SpecModel):
                 предохранителя шагов.
         """
         resolved = defaults or runtime.capabilities
-        updates: dict[str, Any] = {}
-        for field_name in (
-            'todo_list',
-            'summarization',
-            'summarization_trigger',
-            'summarization_keep',
-            'summarization_trigger_fraction',
-            'summarization_keep_fraction',
-            'summarization_truncate_args',
-            'context_editing',
-            'context_editing_trigger_fraction',
-            'context_editing_keep',
-            'model_call_limit',
-            'tool_call_limit',
-            'budget_finalize',
-            'budget_warn_fraction',
-            'loop_guard',
-            'loop_guard_threshold',
-            'max_total_tokens',
-            'max_wall_clock_sec',
-            'max_cost_usd',
-            'limit_exit_behavior',
-            'model_retries',
-            'tool_retries',
-            'retryable_tools',
-            'required_tools',
-            'handle_tool_errors',
-            'allow_external_fallback',
-            'filesystem_mode',
-            'allow_shell_execute',
-            'general_purpose_subagent',
-            'subagent_mode',
-        ):
-            if field_name not in self.model_fields_set:
-                updates[field_name] = getattr(resolved, field_name)
+        updates: dict[str, Any] = {
+            field_name: getattr(resolved, field_name)
+            for field_name in CapabilityDefaults.model_fields
+            if field_name not in self.model_fields_set
+        }
         result = self.model_copy(update=updates) if updates else self
         # `model_copy` не запускает валидаторы: runtime-дефолты из
         # `config/agents.toml` проверяются здесь тем же набором, что передан
@@ -516,6 +470,25 @@ class AgentCapabilities(SpecModel):
             side_effect_tools=(*result.side_effect_tools, *result.interrupt_on),
         )
         return result
+
+    @model_validator(mode='after')
+    def _validate_subagent_fork_mode(self) -> AgentCapabilities:
+        """Запретить `mode='fork'` там, где publish-режим его не поддерживает.
+
+        В `SubAgentDispatchMode='tools'` саб-агент запускается изолированным
+        вызовом `task_<name>` без истории родителя; молчаливая подмена fork на
+        isolated недопустима — такой граф падает на валидации. `both` тоже
+        отвергается, потому что tools-ветка не умеет fork.
+        """
+        if self.subagent_mode == 'native':
+            return self
+        for subagent in self.subagents:
+            if subagent.mode == 'fork':
+                raise ValueError(
+                    f"SubAgentSpec {subagent.name!r} с mode='fork' требует subagent_mode='native': "
+                    f'режим {self.subagent_mode!r} публикует изолированный task_<name> без истории родителя'
+                )
+        return self
 
 
 class AgentSpec(SpecModel):
@@ -556,6 +529,9 @@ class AgentSpec(SpecModel):
     allowed_roles: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     metadata: dict[str, Any] = Field(default_factory=dict)
+    #: Runtime-резолв промпта (например, переопределение субагента из
+    #: `[subagent_prompts]`) для трейсинга; в сериализацию спеки не входит.
+    resolved_prompt_template: Any = Field(default=None, exclude=True, repr=False)
 
 
 class SubAgentSpec(AgentSpec):
@@ -586,13 +562,9 @@ class SubAgentSpec(AgentSpec):
     middleware_profile: SubAgentMiddlewareProfile = 'subagent'
 
     @model_validator(mode='after')
-    def _validate_reviewer_tools(self) -> SubAgentSpec:
-        """Запретить write-инструменты в allow-list ревьюера."""
-        if self.middleware_profile == 'reviewer':
-            side_effect_tools = {*self.capabilities.side_effect_tools, *self.capabilities.interrupt_on}
-            forbidden = side_effect_tools & set(self.inherit_tool_names)
-            if forbidden:
-                raise ValueError(f'Ревьюер не может наследовать write-инструменты: {sorted(forbidden)}')
+    def _validate_inherited_tools(self) -> SubAgentSpec:
+        """Запретить write/interrupt-инструменты в allow-list наследования у любого саб-агента."""
+        validate_inherited_tool_names(self.inherit_tool_names, capabilities=self.capabilities)
         return self
 
     def resolve_recursion_limit(self, runtime: AgentRuntimeConfig, *, derived: int | None = None) -> int:
@@ -636,10 +608,22 @@ class AgentRuntimeConfig(BaseAppConfig):
     critical_rubric_enabled: bool = False
     capture_prompt_in_metadata: bool = True
     stream_default: StreamMode = 'values'
+    checkpoint_durability: CheckpointDurability = DEFAULT_CHECKPOINT_DURABILITY
     capabilities: CapabilityDefaults = CapabilityDefaults()
     subagent_capabilities: CapabilityDefaults = CapabilityDefaults(model_call_limit=15, tool_call_limit=10)
     delegation: DelegationSection = DelegationSection()
     subagent_prompts: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator('checkpoint_durability', mode='before')
+    @classmethod
+    def _normalize_checkpoint_durability(cls, value: Any) -> Any:
+        """Принять режим durability без учёта регистра; недопустимое значение — ошибка."""
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in CHECKPOINT_DURABILITY_MODES:
+                return normalized
+        allowed = ', '.join(CHECKPOINT_DURABILITY_MODES)
+        raise ValueError(f'checkpoint_durability должен быть одним из {allowed}; получено {value!r}')
 
     def check_invariants(self) -> None:
         """Проверить согласованность runtime-настроек."""

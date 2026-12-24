@@ -23,7 +23,7 @@ from src.infrastructure.config.env import load_env_file
 load_env_file()
 os.environ['SISYPHUS_RUN_EXECUTION_MODE'] = 'worker'
 
-from src.bootstrap import bootstrap_app_container  # noqa: E402 - bootstrap до первого запроса
+from src.bootstrap import bootstrap_app_container, setup_tracing, shutdown_tracing  # noqa: E402 - bootstrap до первого запроса
 from src.infrastructure.logging import get_logger  # noqa: E402 - логгер после загрузки `.env`
 from src.ui_reflex.auth.routes import auth_app  # noqa: E402 - HttpOnly-сессия вне JS
 from src.ui_reflex.auth.state import PrincipalState  # noqa: E402 - principal дочерних состояний
@@ -38,6 +38,7 @@ from src.ui_reflex.design.theme import (  # noqa: E402 - CSS-переменны�
     composer_field_css,
     dark_tokens_css,
     floating_surfaces_css,
+    geometry_style,
     motion_style,
     page_background_css,
     palette_override_css,
@@ -49,9 +50,13 @@ from src.ui_reflex.design.theme import (  # noqa: E402 - CSS-переменны�
 )
 from src.ui_reflex.workspace.components import workspace_page  # noqa: E402 - shell использует оба state
 from src.ui_reflex.workspace.navigation import (  # noqa: E402 - карта заголовков разделов
+    CATCH_ALL_ROUTE,
+    DEEPLINK_ROUTE_PATTERNS,
+    ROOT_ROUTE,
     SECTION_DESCRIPTIONS,
     SECTION_ROUTES,
     SECTION_TITLES,
+    SHARE_ROUTE_PATTERN,
 )
 from src.ui_reflex.workspace.state import WorkspaceState  # noqa: E402 - on_load рабочей области
 
@@ -94,6 +99,7 @@ app = rx.App(
     style={
         **token_style(UI),
         **shadow_style(UI),
+        **geometry_style(UI),
         **motion_style(UI),
         # Радиусы Radix-контролов: `theme.radius` их не выражает (см. `radius_style`).
         **radius_style(UI),
@@ -159,11 +165,25 @@ app = rx.App(
 # Bootstrap контейнера — задача самого `rx.App`, а не lifespan `auth_app`.
 # Coroutine-задачу Reflex планирует через create_task и не ждёт до
 # `startup.complete`, поэтому регистрируем контекстный менеджер.
+async def _startup_runtime() -> None:
+    """Поднять контейнер и инициализировать трейсинг UI.
+
+    UI отправляет accept-спан и передаёт его traceparent запуску; при
+    `PHOENIX_REQUIRED=false` недоступный коллектор даёт выключенный handle и
+    не роняет процесс.
+    """
+    await bootstrap_app_container()
+    await setup_tracing()
+
+
 @asynccontextmanager
 async def _bootstrap_lifespan() -> AsyncGenerator[None]:
-    """Дождаться PG-контейнера до старта обработки запросов."""
-    await bootstrap_app_container()
-    yield
+    """Дождаться PG-контейнера и трейсинга до старта запросов; закрыть трейсинг на выходе."""
+    try:
+        await _startup_runtime()
+        yield
+    finally:
+        await shutdown_tracing()
 
 
 app.register_lifespan_task(_bootstrap_lifespan)
@@ -201,7 +221,7 @@ def _add_workspace_page(*, route: str, section: str) -> None:
 # Ссылка на разговор: отдельная страница, без сайдбара и композера.
 app.add_page(
     shared_page,
-    route='/share/[token]',
+    route=SHARE_ROUTE_PATTERN,
     title=BRAND.name,
     description=BRAND.short_description,
     image=_OG_IMAGE,
@@ -212,15 +232,16 @@ app.add_page(
         section=None,
         robots=True,
     ),
-    # Ссылка — capability: страница не требует сессии.
-    on_load=[SharedChatState.on_load_share],
+    # Ссылка — capability: страница не требует сессии; `PrincipalState.on_load`
+    # лишь подставляет язык аккаунта, если cookie уже есть (аноним остаётся RU).
+    on_load=[PrincipalState.on_load, SharedChatState.on_load_share],
 )
 for _section, _route in SECTION_ROUTES.items():
     _add_workspace_page(route=_route, section=_section)
 # Корень открывает «Сегодня», но живёт отдельным маршрутом от `/today`.
 app.add_page(
     workspace_page,
-    route='/',
+    route=ROOT_ROUTE,
     title=SECTION_TITLES['today'],
     description=SECTION_DESCRIPTIONS['today'],
     image=_OG_IMAGE,
@@ -235,10 +256,7 @@ app.add_page(
 )
 # Динамические маршруты получают статический заголовок раздела: canonical на
 # корень раздела не ставим, иначе адрес документа подменялся бы списком.
-for _route, _section in (
-    ('/chat/[conversation_id]', 'chat'),
-    ('/review/[proposal_id]', 'review'),
-):
+for _section, _route in DEEPLINK_ROUTE_PATTERNS.items():
     app.add_page(
         workspace_page,
         route=_route,
@@ -257,7 +275,7 @@ for _route, _section in (
 # Неизвестный путь не отдаём 404: catch-all открывает «Сегодня» с объяснением.
 app.add_page(
     workspace_page,
-    route='/[[...splat]]',
+    route=CATCH_ALL_ROUTE,
     title=BRAND.name,
     description=BRAND.short_description,
     image=_OG_IMAGE,

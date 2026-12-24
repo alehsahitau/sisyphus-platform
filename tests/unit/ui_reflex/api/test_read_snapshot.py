@@ -10,7 +10,7 @@ import pytest
 from tests.unit.ui_reflex.api.conftest import auth_service
 
 from src.application.approvals.dto import Proposal, ProposalStatus
-from src.application.conversations.dto import ConversationRecord, ConversationState, MessageRecord
+from src.application.conversations.dto import ConversationForkView, ConversationRecord, ConversationState, MessageRecord
 from src.application.conversations.read_models import ConversationSnapshot
 from src.application.conversations.snapshot import GetConversationSnapshotQuery
 from src.application.conversations.state import GetConversationStateQuery
@@ -20,7 +20,12 @@ from src.application.runs.dto import RunEventRecord, RunRecord
 _NOW = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
 
 
-def _snapshot(*, events: tuple[RunEventRecord, ...] = (), next_seq: int = -1) -> ConversationSnapshot:
+def _snapshot(
+    *,
+    events: tuple[RunEventRecord, ...] = (),
+    next_seq: int = -1,
+    fork: ConversationForkView | None = None,
+) -> ConversationSnapshot:
     """Снимок разговора с активным запуском и одним pending-предложением."""
     conversation = ConversationRecord(
         conversation_id='c-1',
@@ -80,6 +85,7 @@ def _snapshot(*, events: tuple[RunEventRecord, ...] = (), next_seq: int = -1) ->
         next_seq=next_seq,
         pending_proposals=(proposal,),
         queue_count=1,
+        fork=fork,
     )
 
 
@@ -199,3 +205,26 @@ async def test_error_responses_are_no_store(make_client, principal, auth_headers
     assert missing.headers['cache-control'] == 'no-store'
     assert unauthenticated.status_code == 401
     assert unauthenticated.headers['cache-control'] == 'no-store'
+
+
+async def test_snapshot_serializes_fork_without_source_ids(make_client, principal, auth_headers) -> None:
+    """Снимок отдаёт сводку ветки без идентификаторов исходного разговора и запуска."""
+    fork = ConversationForkView(
+        source_title='Исходный разговор',
+        source_excerpt='Фрагмент ответа',
+        message_count=4,
+        created_at=_NOW,
+    )
+    async with make_client(_container(principal, _snapshot(fork=fork))) as client:
+        response = await client.get('/conversations/c-1/snapshot', headers=auth_headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body['fork'] == {
+        'source_title': 'Исходный разговор',
+        'source_excerpt': 'Фрагмент ответа',
+        'message_count': 4,
+        'created_at': '2026-12-10T10:00:00+00:00',
+    }
+    assert 'source_conversation_id' not in response.text
+    assert 'source_run_id' not in response.text

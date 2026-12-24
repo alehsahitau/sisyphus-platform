@@ -6,7 +6,7 @@ FROM python:3.14.10-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f
 
 # uv/uvx копируются из отдельно закреплённого донора, а не из Python-образа:
 # официальный `python:3.14.10` даёт нужный патч CPython, донор — проверенный uv 0.14.0.
-COPY --from=ghcr.io/astral-sh/uv@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /usr/local/bin/
 
 # Флаг окружения — граница запуска, а не настройка подсистемы: приходит
 # build-arg'ом/ENV и перекрывается compose. Значение из `.env`-файла не

@@ -10,7 +10,7 @@ import reflex as rx
 # прежней точки импорта тестов, обратной зависимости от ленты нет.
 from src.ui_reflex.blocks.chat import answer_action, copy_button, message_bubble
 from src.ui_reflex.chat.state import ChatState
-from src.ui_reflex.design.layout import BORDERS, TYPE
+from src.ui_reflex.design.layout import BORDERS, CARD_LINE_HEIGHT, TYPE
 from src.ui_reflex.design.markdown import MARKDOWN_COMPONENT_MAP, MARKDOWN_STYLE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
@@ -42,15 +42,47 @@ def _feedback_button(item: Any, *, value: str, icon: str, label: Any, state: Any
 
 
 def _feedback_row(item: Any, *, state: Any = ChatState) -> rx.Component:
-    """Оценки ответа: скрыты, пока run не сохранён или ещё выполняется.
+    """Действия успешного ответа: оценки, повтор и ответвление.
 
     Во время run ответ не записан: оценка была бы отклонена сервером.
+    Пустой ответ и терминальный исход (`outcome`) не предлагают оценку,
+    повтор или ветку: повторять и ответвлять нечего, а «Ответ не полезен»
+    относился бы к сбою.
     """
+    available = (
+        (item.get('run_id', '') != '')
+        & (item.get('text', '') != '')
+        & (item.get('outcome', '') == '')
+        & (state.is_busy == False)  # noqa: E712 - Var-сравнение
+    )
+    actions: list[rx.Component] = [
+        _feedback_button(item, value='1', icon='thumbs-up', label=t('chat.feedback.up'), state=state),
+        _feedback_button(item, value='-1', icon='thumbs-down', label=t('chat.feedback.down'), state=state),
+        answer_action(
+            'rotate-ccw',
+            label=t('common.retry'),
+            on_click=state.retry_turn(item.get('run_id', '')),
+            attrs={'data-answer-action': 'retry'},
+        ),
+    ]
+    # Ветка — действие обычного ответа основного чата; виджет поддержки её не
+    # показывает, а фейки без обработчика не получают лишнюю кнопку.
+    start_fork = getattr(state, 'start_fork', None)
+    supports_fork = getattr(state, 'supports_fork', None)
+    fork_supported = bool(supports_fork()) if callable(supports_fork) else bool(getattr(state, 'SUPPORTS_FORK', True))
+    if start_fork is not None and fork_supported:
+        actions.append(
+            answer_action(
+                'split',
+                label=t('chat.fork.action'),
+                on_click=start_fork(item.get('run_id', '')),
+                attrs={'data-answer-action': 'fork'},
+            )
+        )
     component: rx.Component = rx.cond(
-        (item.get('run_id', '') != '') & (state.is_busy == False),  # noqa: E712 - Var-сравнение
+        available,
         rx.hstack(
-            _feedback_button(item, value='1', icon='thumbs-up', label=t('chat.feedback.up'), state=state),
-            _feedback_button(item, value='-1', icon='thumbs-down', label=t('chat.feedback.down'), state=state),
+            *actions,
             spacing='1',
             wrap='nowrap',
             flex_shrink='0',
@@ -107,7 +139,7 @@ def _card_markdown(text: Any, *, color: Any) -> rx.Component:
         style={
             **MARKDOWN_STYLE,
             'font_size': TYPE.body_sm,
-            'line_height': '1.55',
+            'line_height': CARD_LINE_HEIGHT,
             'color': color,
         },
         component_map=MARKDOWN_COMPONENT_MAP,

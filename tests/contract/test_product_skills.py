@@ -18,7 +18,7 @@ import yaml
 
 from src.agent_core.registry.specs import ASSISTANT_ID, DEFAULT_PRODUCT_SPECS
 from src.agent_core.skills import AGENT_SKILL_SOURCES, LIBRARY_ROOT, library_dirs
-from src.bootstrap.tools.tool_bundles import BUNDLES
+from src.bootstrap.tools.tool_bundles import BUNDLES, FILE_MEMORY_BUNDLES
 
 _NAME_PATTERN = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
 _FRONTMATTER = re.compile(r'^---\s*\n(.*?)\n---\s*\n', re.DOTALL)
@@ -59,6 +59,13 @@ def _parse_skill(source_dir: str, skill_name: str, content: str) -> dict[str, An
     return meta
 
 
+def _body(content: str) -> str:
+    """Вернуть тело SKILL.md после frontmatter."""
+    match = _FRONTMATTER.match(content)
+    assert match is not None, 'нет frontmatter'
+    return content[match.end() :]
+
+
 def _validate_include_tools(source_dir: str, skill_name: str, meta: dict[str, Any], body: str) -> None:
     """`metadata.include_tools` — space-separated строка имён, упомянутых в теле."""
     metadata = meta.get('metadata')
@@ -76,6 +83,11 @@ def _validate_include_tools(source_dir: str, skill_name: str, meta: dict[str, An
     for token in tokens:
         mentioned = re.search(rf'(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])', body)
         assert mentioned is not None, f'{source_dir}/{skill_name}: include_tools {token!r} не упомянут в теле'
+
+
+def _bundle_tools(agent: str) -> set[str]:
+    """Инструменты агента в обоих режимах: обычном и файловой памяти."""
+    return set(BUNDLES[agent]) | set(FILE_MEMORY_BUNDLES[agent])
 
 
 def test_every_skill_md_follows_agent_skills_format() -> None:
@@ -107,12 +119,13 @@ def test_skill_mentions_only_tools_available_to_loading_agents() -> None:
         for agent, sources in AGENT_SKILL_SOURCES.items():
             if any(source == f'/skills/{source_dir}/' for source in sources):
                 skills_by_agent[agent].append((source_dir, skill_name, content))
+    known = set().union(*(set(names) for names in (*BUNDLES.values(), *FILE_MEMORY_BUNDLES.values())))
 
     for agent, loaded in skills_by_agent.items():
         assert loaded, f'{agent}: источники не указывают ни на один скилл'
-        allowed = set(BUNDLES[agent]) | _BUILTIN_TOOLS | subagent_tasks[agent]
+        allowed = _bundle_tools(agent) | _BUILTIN_TOOLS | subagent_tasks[agent]
         for source_dir, skill_name, content in loaded:
-            mentioned = {token for token in _BACKTICK_TOKEN.findall(content) if token in set().union(*BUNDLES.values())}
+            mentioned = {token for token in _BACKTICK_TOKEN.findall(content) if token in known}
             missing = mentioned - allowed
             assert not missing, f'{source_dir}/{skill_name}: недоступны агенту {agent}: {sorted(missing)}'
 
@@ -127,7 +140,7 @@ def test_skill_include_tools_are_bundle_tools_for_loading_agents() -> None:
         for agent, sources in AGENT_SKILL_SOURCES.items():
             if not any(source == f'/skills/{source_dir}/' for source in sources):
                 continue
-            missing = tokens - set(BUNDLES[agent])
+            missing = tokens - _bundle_tools(agent)
             assert not missing, f'{source_dir}/{skill_name}: вне bundle агента {agent}: {sorted(missing)}'
 
 
@@ -140,25 +153,41 @@ def test_skill_include_tools_extend_to_full_working_set() -> None:
     for source_dir, skill_name, content in loaded:
         meta = _parse_skill(source_dir, skill_name, content)
         include = set(str((meta.get('metadata') or {}).get('include_tools')).split())
-        assert include == set(BUNDLES[spec.name]), f'{source_dir}/{skill_name}: неполный include_tools'
+        assert include == _bundle_tools(spec.name), f'{source_dir}/{skill_name}: неполный include_tools'
+
+
+def test_skill_body_tool_mentions_are_in_include_tools() -> None:
+    """Известный инструмент, упомянутый в теле скилла, входит в `metadata.include_tools`.
+
+    `SkillsMiddleware` раскрывает deferred-инструменты только из `include_tools`:
+    упоминание инструмента в теле без записи в наборе оставит вызов скрытым.
+    """
+    loaded = [item for item in _skill_files() if item[0] == 'assistant']
+    assert loaded
+    known = set().union(*(set(names) for names in (*BUNDLES.values(), *FILE_MEMORY_BUNDLES.values())))
+    for source_dir, skill_name, content in loaded:
+        meta = _parse_skill(source_dir, skill_name, content)
+        include = set(str((meta.get('metadata') or {}).get('include_tools')).split())
+        mentioned = {token for token in _BACKTICK_TOKEN.findall(_body(content)) if token in known}
+        missing = mentioned - include
+        assert not missing, f'{source_dir}/{skill_name}: упомянуты вне include_tools: {sorted(missing)}'
 
 
 def test_platform_bundles_and_skills_cover_only_platform_agents() -> None:
     """Платформенные bundles и скиллы заданы только для агентов платформы."""
     assert set(BUNDLES) == {'assistant', 'support_assistant', 'research_assistant'}
+    assert FILE_MEMORY_BUNDLES == BUNDLES
     assert set(AGENT_SKILL_SOURCES) == {'assistant'}
     assert set(BUNDLES['assistant']) == {
         'fetch_public_document',
         'search_public_web',
         'search_memory',
-        'propose_memory',
-        'propose_procedure',
+        'propose_memory_note',
     }
     assert set(BUNDLES['support_assistant']) == {'search_product_docs', 'get_run_diagnostics'}
     assert set(BUNDLES['research_assistant']) == {
         'fetch_public_document',
         'search_public_web',
-        'search_memory',
     }
     assert {source_dir for source_dir, _name, _content in _skill_files()} == {'assistant'}
 

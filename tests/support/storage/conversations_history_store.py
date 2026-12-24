@@ -16,8 +16,15 @@ from src.application.conversations.dto import (
     CONVERSATION_KIND_CHAT,
     ConversationDeleteStatus,
     ConversationDeletionOutcome,
+    ConversationForkRecord,
 )
-from src.application.errors import AccountDeletedError, ForbiddenError, NotFoundError
+from src.application.errors import (
+    AccountDeletedError,
+    ForbiddenError,
+    IdempotencyConflictError,
+    InvalidCommandError,
+    NotFoundError,
+)
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
 from tests.support.storage._locks import ReentrantLock
 
@@ -58,6 +65,8 @@ class InMemoryConversationRepository:
         """
         self._conversations: dict[str, ConversationRecord] = {}
         self._messages: dict[str, list[MessageRecord]] = {}
+        self._forks: dict[str, ConversationForkRecord] = {}
+        self._fork_keys: dict[tuple[str, str], str] = {}
         self._seen: set[str] = set()
         self._assistant_runs: set[str] = set()
         self._deleted: dict[str, str] = {}
@@ -79,6 +88,8 @@ class InMemoryConversationRepository:
         async with self._lock:
             conversations_snapshot = dict(self._conversations)
             messages_snapshot = {conversation_id: list(items) for conversation_id, items in self._messages.items()}
+            forks_snapshot = dict(self._forks)
+            fork_keys_snapshot = dict(self._fork_keys)
             seen_snapshot = set(self._seen)
             assistant_runs_snapshot = set(self._assistant_runs)
             deleted_snapshot = dict(self._deleted)
@@ -94,6 +105,10 @@ class InMemoryConversationRepository:
                     self._messages.update(
                         {conversation_id: list(items) for conversation_id, items in messages_snapshot.items()}
                     )
+                    self._forks.clear()
+                    self._forks.update(forks_snapshot)
+                    self._fork_keys.clear()
+                    self._fork_keys.update(fork_keys_snapshot)
                     self._seen.clear()
                     self._seen.update(seen_snapshot)
                     self._assistant_runs.clear()
@@ -170,6 +185,61 @@ class InMemoryConversationRepository:
             return None
         return existing
 
+    async def get_fork(self, conversation_id: str) -> ConversationForkRecord | None:
+        """Вернуть запись ветки разговора либо `None`."""
+        async with self._lock:
+            return self._forks.get(conversation_id)
+
+    async def get_fork_by_idempotency(
+        self,
+        *,
+        source_conversation_id: str,
+        idempotency_key: str,
+    ) -> ConversationForkRecord | None:
+        """Найти ветку по ключу повтора в рамках исходного разговора."""
+        if not idempotency_key:
+            return None
+        async with self._lock:
+            conversation_id = self._fork_keys.get((source_conversation_id, idempotency_key))
+            return self._forks.get(conversation_id) if conversation_id is not None else None
+
+    async def lock_fork_idempotency(
+        self,
+        *,
+        source_conversation_id: str,
+        idempotency_key: str,
+    ) -> None:
+        """Сериализация обеспечивается транзакцией `InMemoryTurnAcceptUnitOfWork`."""
+        del source_conversation_id, idempotency_key
+
+    async def create_fork(self, fork: ConversationForkRecord, *, now: datetime) -> ConversationForkRecord:
+        """Записать ветку; конфликт ключа идемпотентности — `IdempotencyConflictError`."""
+        async with self._lock:
+            if fork.conversation_id in self._forks:
+                raise InvalidCommandError(
+                    'Ветка с таким идентификатором уже существует.',
+                    details={'conversation_id': fork.conversation_id},
+                )
+            if fork.conversation_id not in self._conversations:
+                raise NotFoundError(
+                    'Разговор ветки не найден.',
+                    details={'conversation_id': fork.conversation_id},
+                )
+            key = (fork.source_conversation_id, fork.idempotency_key or '')
+            if fork.idempotency_key is not None and key in self._fork_keys:
+                raise IdempotencyConflictError(
+                    'Ключ идемпотентности ветки уже связан с другой командой.',
+                    details={
+                        'source_conversation_id': fork.source_conversation_id,
+                        'idempotency_key': fork.idempotency_key,
+                    },
+                )
+            stored = replace(fork, created_at=fork.created_at or now)
+            self._forks[stored.conversation_id] = stored
+            if stored.idempotency_key is not None:
+                self._fork_keys[(stored.source_conversation_id, stored.idempotency_key)] = stored.conversation_id
+            return stored
+
     async def list_for_user(self, *, user_id: str, limit: int) -> tuple[ConversationRecord, ...]:
         """Вернуть обычные разговоры пользователя от новых к старым."""
         items = [
@@ -225,6 +295,12 @@ class InMemoryConversationRepository:
             return ()
         history = [message for message in self._messages.get(conversation_id, []) if message.seq <= max_seq]
         return tuple(history[-limit:])
+
+    async def list_messages_up_to(self, conversation_id: str, *, max_seq: int) -> tuple[MessageRecord, ...]:
+        """Вернуть все сообщения разговора с `seq <= max_seq` в порядке возрастания `seq`."""
+        history = [message for message in self._messages.get(conversation_id, []) if message.seq <= max_seq]
+        history.sort(key=lambda message: message.seq)
+        return tuple(history)
 
     async def list_messages_before(
         self,

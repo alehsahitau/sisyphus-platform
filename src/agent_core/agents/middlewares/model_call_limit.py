@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Literal
 
 from langchain.agents.middleware import ModelCallLimitMiddleware as _BaseModelCallLimitMiddleware
+from langchain.agents.middleware.types import hook_config
 
 from src.agent_core.agents.middlewares.degraded import mark_degraded
+from src.agent_core.agents.settings import CAPABILITY_DEFAULTS
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -23,6 +25,7 @@ class ModelCallLimitMiddleware(_BaseModelCallLimitMiddleware[Any, Any]):
 
     name = 'ModelCallLimitMiddleware'
 
+    @hook_config(can_jump_to=['end'])
     def before_model(self, state: Any, runtime: Runtime[Any]) -> dict[str, Any] | None:
         """Проверить лимит вызовов модели и залогировать срабатывание предохранителя."""
         try:
@@ -48,6 +51,7 @@ class ModelCallLimitMiddleware(_BaseModelCallLimitMiddleware[Any, Any]):
             )
         return result
 
+    @hook_config(can_jump_to=['end'])
     async def abefore_model(self, state: Any, runtime: Runtime[Any]) -> dict[str, Any] | None:
         """Асинхронная проверка лимита вызовов модели с логированием."""
         return self.before_model(state, runtime)
@@ -55,7 +59,7 @@ class ModelCallLimitMiddleware(_BaseModelCallLimitMiddleware[Any, Any]):
 
 def create_model_call_limit_middleware(
     *,
-    run_limit: int | None = 25,
+    run_limit: int | None = CAPABILITY_DEFAULTS.model_call_limit,
     thread_limit: int | None = None,
     exit_behavior: ModelLimitExitBehavior = 'end',
 ) -> ModelCallLimitMiddleware:

@@ -1,7 +1,12 @@
-"""Durable task core: общий контракт для run и memory extraction."""
+"""Durable task core: общий контракт для run и фоновых задач куратора."""
 
 from __future__ import annotations
 
+from src.application.tasks.curation_queue import (
+    MemoryCurationTaskHandler,
+    MemoryCurationTaskQueue,
+    build_memory_curation_loop,
+)
 from src.application.tasks.dto import (
     TaskLease,
     TaskOutcome,
@@ -10,15 +15,13 @@ from src.application.tasks.dto import (
     TaskType,
 )
 from src.application.tasks.loop import NullOutcomeSink, TaskLoop
-from src.application.tasks.memory_queue import MemoryOutcomeSink, MemoryTaskHandler, MemoryTaskQueue
 from src.application.tasks.ports import TaskHandler, TaskOutcomeSink, TaskQueuePort
 from src.application.tasks.run_handler import RunTaskHandler
 from src.application.tasks.run_queue import RunTaskQueue
 
 __all__ = [
-    'MemoryOutcomeSink',
-    'MemoryTaskHandler',
-    'MemoryTaskQueue',
+    'MemoryCurationTaskHandler',
+    'MemoryCurationTaskQueue',
     'NullOutcomeSink',
     'RunTaskHandler',
     'RunTaskQueue',
@@ -31,4 +34,5 @@ __all__ = [
     'TaskQueuePort',
     'TaskRecord',
     'TaskType',
+    'build_memory_curation_loop',
 ]

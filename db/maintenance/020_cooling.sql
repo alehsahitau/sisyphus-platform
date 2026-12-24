@@ -24,10 +24,6 @@ ALTER TABLE app.proposals ALTER COLUMN rationale SET COMPRESSION lz4;
 ALTER TABLE app.proposals ALTER COLUMN evidence SET COMPRESSION lz4;
 ALTER TABLE app.messages ALTER COLUMN content SET COMPRESSION lz4;
 ALTER TABLE app.messages ALTER COLUMN caveat SET COMPRESSION lz4;
-ALTER TABLE app.memories ALTER COLUMN content SET COMPRESSION lz4;
-ALTER TABLE app.memories ALTER COLUMN value SET COMPRESSION lz4;
-ALTER TABLE app.memories ALTER COLUMN source_refs SET COMPRESSION lz4;
-ALTER TABLE app.memory_events ALTER COLUMN metadata SET COMPRESSION lz4;
 ALTER TABLE app.run_inputs ALTER COLUMN prompt SET COMPRESSION lz4;
 
 -- `langgraph.checkpoint_*` намеренно используют STORAGE EXTERNAL (bootstrap):
@@ -49,21 +45,6 @@ CREATE INDEX IF NOT EXISTS conversations_updated_at_idx
 -- expires_at создаётся миграцией 060_identity/020_session_expiry_index.sql.
 -- Частичные индексы для этой функции неприменимы.
 
--- purge_expired_memories: удалённые и superseded записи.
-CREATE INDEX IF NOT EXISTS memories_deleted_idx
-    ON app.memories (deleted_at)
-    WHERE deleted_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS memories_superseded_idx
-    ON app.memories (created_at)
-    WHERE status = 'superseded';
-
--- purge_expired_memories: терминальные memory_jobs.
-CREATE INDEX IF NOT EXISTS memory_jobs_terminal_idx
-    ON app.memory_jobs (updated_at)
-    WHERE status IN ('completed', 'discarded', 'failed');
-
--- purge_memory_events / purge_mcp_call_events: порядок по времени.
-CREATE INDEX IF NOT EXISTS memory_events_created_idx
-    ON app.memory_events (created_at);
+-- purge_mcp_call_events: порядок по времени.
 CREATE INDEX IF NOT EXISTS mcp_call_events_created_idx
     ON app.mcp_call_events (created_at);

@@ -1,9 +1,10 @@
 """Совместимость event loop с асинхронным `psycopg` (`AsyncConnectionPool`).
 
 На Windows цикл по умолчанию — `ProactorEventLoop`, а `psycopg` в async-режиме
-требует селекторный цикл. Без него `AsyncPostgresSaver`/`AsyncPostgresStore`
-не подключаются, и `init_persistence_with_fallback()` честно, но **молча**
-уходит в `InMemorySaver()` — то есть durable-режим на Windows-хосте не работает.
+требует селекторный цикл. Без него пул не поднимается, и fail-closed
+`init_persistence_with_fallback()` останавливает старт
+(`PersistenceUnavailableError`), а не уходит в `InMemorySaver`: durable-режим
+на Windows-хосте требует селекторный loop.
 
 Фабрика цикла передаётся в `asyncio.Runner`, а не выставляется политикой
 процесса: `set_event_loop_policy` устарел в 3.14 и удаляется в 3.16, а на

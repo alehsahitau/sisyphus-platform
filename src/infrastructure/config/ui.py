@@ -132,9 +132,7 @@ class TokenName(StrEnum):
     FOCUS_RING = 'focus_ring'
 
     MESSAGE_USER_BG = 'message_user_bg'
-    MESSAGE_ASSISTANT_BG = 'message_assistant_bg'
     SURFACE_MUTED_BG = 'surface_muted_bg'
-    SURFACE_PANEL_BG = 'surface_panel_bg'
     SELECTION_BG = 'selection_bg'
     SELECTION_TEXT = 'selection_text'
     ACCENT_TEXT = 'accent_text'
@@ -173,7 +171,6 @@ class TokenName(StrEnum):
     ACCENT_SOLID = 'accent_solid'
     ACCENT_SOLID_HOVER = 'accent_solid_hover'
     ACCENT_SUBTLE_BG = 'accent_subtle_bg'
-    ACCENT_SUBTLE_BORDER = 'accent_subtle_border'
     ON_ACCENT = 'on_accent'
     ON_DANGER = 'on_danger'
     DANGER_SOLID = 'danger_solid'
@@ -187,15 +184,6 @@ class TokenName(StrEnum):
     DANGER_BG = 'danger_bg'
     DIFF_ADDED_TEXT = 'diff_added_text'
     DIFF_REMOVED_TEXT = 'diff_removed_text'
-
-    # Плюс/минус и цифры: фон и текст пары неразлучны, иначе зелёный и красный
-    # неразличимы в градациях серого.
-    KPI_UP_BG = 'kpi_up_bg'
-    KPI_UP_TEXT = 'kpi_up_text'
-    KPI_DOWN_BG = 'kpi_down_bg'
-    KPI_DOWN_TEXT = 'kpi_down_text'
-    HIGHLIGHT_BG = 'highlight_bg'
-    HIGHLIGHT_TEXT = 'highlight_text'
 
 
 class ColorToken(BaseModel):
@@ -655,9 +643,7 @@ _DEFAULT_TOKEN_REFS: dict[TokenName, str] = {
     TokenName.BORDER_CONTROL: '#7A828B@#7B8593',
     TokenName.FOCUS_RING: '#3E4552@#C3CAD4',
     TokenName.MESSAGE_USER_BG: '#E9EDF4@#20262E',
-    TokenName.MESSAGE_ASSISTANT_BG: '#FFFFFF@#171A1F',
     TokenName.SURFACE_MUTED_BG: '#EDF0F4@#20252C',
-    TokenName.SURFACE_PANEL_BG: 'gray.1',
     TokenName.SURFACE_PAGE: '#F3F5F8@#0B0D10',
     TokenName.SURFACE_CARD: '#FFFFFF@#171A1F',
     TokenName.SURFACE_SUNKEN: '#EDF0F4@#0F1215',
@@ -675,7 +661,6 @@ _DEFAULT_TOKEN_REFS: dict[TokenName, str] = {
     TokenName.ACCENT_SOLID: '#C6331B@#FF7A61',
     TokenName.ACCENT_SOLID_HOVER: '#A82A15@#FF9480',
     TokenName.ACCENT_SUBTLE_BG: '#FFF1ED@#3A2019',
-    TokenName.ACCENT_SUBTLE_BORDER: '#F2C6BB@#995B49',
     TokenName.ON_ACCENT: '#FFFFFF@#1B1F24',
     TokenName.ON_DANGER: '#FFFFFF@#1B1F24',
     TokenName.DANGER_SOLID: '#A7241B@#FFAAA3',
@@ -693,12 +678,6 @@ _DEFAULT_TOKEN_REFS: dict[TokenName, str] = {
     TokenName.DIFF_REMOVED_BG: '#FDECEA@#2E1D1C',
     TokenName.DIFF_ADDED_TEXT: '#286A43@#94D5A6',
     TokenName.DIFF_REMOVED_TEXT: '#A7241B@#FFAAA3',
-    TokenName.KPI_UP_BG: '#EDF6EF@#1D2C22',
-    TokenName.KPI_UP_TEXT: '#286A43@#94D5A6',
-    TokenName.KPI_DOWN_BG: '#FDECEA@#2E1D1C',
-    TokenName.KPI_DOWN_TEXT: '#A7241B@#FFAAA3',
-    TokenName.HIGHLIGHT_BG: '#FFDD2D@#FFDD2D',
-    TokenName.HIGHLIGHT_TEXT: '#293039@#293039',
     TokenName.DANGER_TEXT: '#A7241B@#FFAAA3',
 }
 

@@ -1,4 +1,4 @@
-"""Модульные тесты `PersistenceHandle`, `AsyncPostgresSaver` и fallback на `InMemorySaver()`."""
+"""Модульные тесты `PersistenceHandle`, fail-closed bootstrap и тестового in-memory helper'а."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.store.memory import InMemoryStore
 from pydantic import SecretStr
 
 from src.agent_core.persistence import (
@@ -26,78 +25,68 @@ from src.infrastructure.config import Environment
 from tests.support.container import build_test_container
 
 
-async def test_persistence_fallback_to_inmemory_when_dsn_is_missing(monkeypatch: Any) -> None:
-    """Если ни `PERSISTENCE_DSN`, ни `DATABASE_URL` не заданы, активируется `InMemorySaver()`.
+async def test_missing_dsn_is_fail_closed(monkeypatch: Any) -> None:
+    """Если ни `PERSISTENCE_DSN`, ни `DATABASE_URL` не заданы, старт падает.
 
-    Fallback — явный opt-in: по умолчанию процесс обязан упасть, а не молча
-    перейти в память, поэтому тест включает его намеренно.
+    In-memory fallback удалён из конфига и bootstrap: тихий переход в
+    `InMemorySaver()` недопустим в любом профиле.
     """
     monkeypatch.delenv('DATABASE_URL', raising=False)
     monkeypatch.delenv('PERSISTENCE_DSN', raising=False)
+    monkeypatch.setattr(PersistenceConfig, 'env_files', ())
 
-    cfg = PersistenceConfig(dsn=None, allow_in_memory_fallback=True)
-    handle = await init_persistence_with_fallback(config=cfg)
-
-    assert handle.backend == PersistenceBackend.IN_MEMORY
-    assert handle.is_postgres is False
-    assert isinstance(handle.checkpointer, InMemorySaver)
-    assert isinstance(handle.store, InMemoryStore)
-    assert handle.fallback_reason is not None
-    assert 'missing_dsn' in handle.fallback_reason
+    cfg = PersistenceConfig(dsn=None)
+    with pytest.raises(PersistenceUnavailableError, match='missing_dsn'):
+        await init_persistence_with_fallback(config=cfg)
+    with pytest.raises(PersistenceUnavailableError, match='missing_dsn'):
+        async with create_persistence_with_fallback(config=cfg):
+            pytest.fail('контекст не должен выдаваться при отсутствии DSN')
 
 
-async def test_persistence_fallback_to_inmemory_when_dsn_is_sqlite(monkeypatch: Any) -> None:
-    """При `DATABASE_URL=sqlite+aiosqlite:///...` (режим E2E) происходит чистый fallback на `InMemorySaver()`."""
+async def test_sqlite_dsn_is_fail_closed(monkeypatch: Any) -> None:
+    """При `DATABASE_URL=sqlite+aiosqlite:///...` bootstrap падает, а не уходит в память."""
     monkeypatch.setenv('DATABASE_URL', 'sqlite+aiosqlite:///tmp/e2e.sqlite')
+    monkeypatch.setattr(PersistenceConfig, 'env_files', ())
 
-    cfg = PersistenceConfig(dsn=None, allow_in_memory_fallback=True)
-    handle = await init_persistence_with_fallback(config=cfg)
-
-    assert handle.backend == PersistenceBackend.IN_MEMORY
-    assert isinstance(handle.checkpointer, InMemorySaver)
-    assert isinstance(handle.store, InMemoryStore)
-    assert handle.fallback_reason == 'non_postgres_dsn_scheme:sqlite+aiosqlite'
-
-    await handle.aclose()
+    cfg = PersistenceConfig(dsn=None)
+    with pytest.raises(PersistenceUnavailableError, match='non_postgres_dsn_scheme:sqlite\\+aiosqlite'):
+        await init_persistence_with_fallback(config=cfg)
 
 
-async def test_persistence_fallback_to_inmemory_when_postgres_connection_fails() -> None:
-    """Если `AsyncConnectionPool.open()` бросает ошибку подключения к PostgreSQL, срабатывает fallback на `InMemorySaver()`."""
+async def test_postgres_connection_failure_is_fail_closed() -> None:
+    """Если `AsyncConnectionPool.open()` бросает ошибку, пул закрывается, а старт падает."""
     cfg = PersistenceConfig(
         dsn=SecretStr('postgresql://user:pass@127.0.0.1:59999/nonexistent_db'),
         auto_setup=True,
-        allow_in_memory_fallback=True,
     )
 
     mock_pool = MagicMock()
     mock_pool.open = AsyncMock(side_effect=OSError('Connection refused'))
     mock_pool.close = AsyncMock()
 
-    with patch('src.infrastructure.persistence.postgres_pool.AsyncConnectionPool', return_value=mock_pool):
-        async with create_persistence_with_fallback(config=cfg) as handle:
-            assert handle.backend == PersistenceBackend.IN_MEMORY
-            assert isinstance(handle.checkpointer, InMemorySaver)
-            assert isinstance(handle.store, InMemoryStore)
-            assert handle.fallback_reason is not None
-            assert 'OSError' in handle.fallback_reason
+    with (
+        patch('src.infrastructure.persistence.postgres_pool.AsyncConnectionPool', return_value=mock_pool),
+        pytest.raises(PersistenceUnavailableError, match='OSError'),
+    ):
+        async with create_persistence_with_fallback(config=cfg):
+            pytest.fail('контекст не должен выдаваться при недоступной БД')
 
     mock_pool.close.assert_awaited_once()
 
 
-def test_production_rejects_memory_fallback_and_runtime_ddl() -> None:
-    """Production-конфиг не допускает fallback в память и DDL из runtime."""
-    with pytest.raises(ValueError, match='allow_in_memory_fallback'):
-        PersistenceConfig(app_env=Environment.PROD, allow_in_memory_fallback=True, auto_setup=False)
-
+def test_production_rejects_runtime_ddl() -> None:
+    """Production-конфиг не допускает DDL из runtime; in-memory fallback отсутствует."""
+    assert 'allow_in_memory_fallback' not in PersistenceConfig.model_fields
     with pytest.raises(ValueError, match='auto_setup'):
-        PersistenceConfig(app_env=Environment.PROD, allow_in_memory_fallback=False, auto_setup=True)
+        PersistenceConfig(app_env=Environment.PROD, auto_setup=True)
 
 
 async def test_production_missing_dsn_fails_instead_of_memory(monkeypatch: Any) -> None:
     """В production отсутствующий DSN — ошибка старта, а не `InMemorySaver`."""
     monkeypatch.delenv('DATABASE_URL', raising=False)
     monkeypatch.delenv('PERSISTENCE_DSN', raising=False)
-    cfg = PersistenceConfig(app_env=Environment.PROD, allow_in_memory_fallback=False, auto_setup=False)
+    monkeypatch.setattr(PersistenceConfig, 'env_files', ())
+    cfg = PersistenceConfig(app_env=Environment.PROD, auto_setup=False)
 
     with pytest.raises(PersistenceUnavailableError, match='missing_dsn'):
         await init_persistence_with_fallback(config=cfg)
@@ -108,7 +97,6 @@ async def test_production_unavailable_postgres_fails_instead_of_memory() -> None
     cfg = PersistenceConfig(
         dsn=SecretStr('postgresql://user:pass@127.0.0.1:59999/nonexistent_db'),
         app_env=Environment.PROD,
-        allow_in_memory_fallback=False,
         auto_setup=False,
     )
     mock_pool = MagicMock()
@@ -267,7 +255,7 @@ def test_required_schema_tables_are_pinned() -> None:
         'app.runs',
         'app.schema_migrations',
         'app.conversations',
-        'app.memories',
+        'app.memory_workspace_state',
         'langgraph.checkpoints',
         'langgraph.store',
     }

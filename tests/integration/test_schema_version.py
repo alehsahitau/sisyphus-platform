@@ -33,7 +33,6 @@ def test_applied_schema_head_matches_build(
         dsn=SecretStr(test_dsn),
         app_env=Environment.TEST,
         auto_setup=False,
-        allow_in_memory_fallback=False,
     )
 
     async def _check() -> Any:

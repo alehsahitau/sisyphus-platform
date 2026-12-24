@@ -1,18 +1,10 @@
-"""Скаутинг reasoning-возможностей моделей по API провайдеров.
+"""Скаутинг возможностей моделей с TTL/LRU-кэшем.
 
-Модуль не отправляет пользовательские запросы: это read-only диагностика,
-которая нужна, чтобы не угадывать `reasoning_effort` и не отправлять его
-модели, где параметр запрещён. Источники:
-
-* Ollama — `POST /api/show`: `capabilities` и `thinking.values/default`;
-* DeepSeek — `GET /models`: `effort.supported_levels/default_level`;
-* OpenCode / OpenAI-совместимые шлюзы — `GET /models`:
-  `capabilities.reasoning`, иногда `supported_parameters`;
-* OpenAI — `/models` не отдаёт capability-поля, поэтому используется
-  `model.profile` из `langchain-openai` и ручное переопределение в TOML.
-
-Ручное переопределение в `config/llm.toml` имеет приоритет над live API:
-оператор может зафиксировать политику, даже если провайдер молчит.
+Публичный API разрешения capability: `ReasoningCapabilityService.resolve`
+(manual > live API > model.profile > unknown), `resolve_offline` (без сети,
+live можно передать из кэша каталога) и `resolve_cached` (свежее значение
+кэша). Парсеры и нормализованная модель живут в `models.metadata` и
+реэкспортируются здесь для существующих импортов.
 """
 
 from __future__ import annotations
@@ -20,11 +12,24 @@ from __future__ import annotations
 import os
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from src.agent_core.models.identity import get_model_identifier
+from src.agent_core.models.metadata import (
+    CapabilitySource,
+    ReasoningCapability,
+    capability_supports_level,
+    merge_capabilities,
+    parse_anthropic_models,
+    parse_capability_section,
+    parse_deepseek_models,
+    parse_langchain_profile,
+    parse_ollama_show,
+    parse_openai_compatible_item,
+    parse_openai_compatible_models,
+)
 from src.agent_core.models.settings import (
     ApiProviderProfile,
     LLMConfig,
@@ -41,241 +46,32 @@ if TYPE_CHECKING:
 
     from langchain_core.language_models import BaseChatModel
 
+__all__ = [
+    'CapabilitySource',
+    'ReasoningCapability',
+    'ReasoningCapabilityService',
+    'capability_supports_level',
+    'merge_capabilities',
+    'model_identifier',
+    'parse_anthropic_models',
+    'parse_capability_section',
+    'parse_deepseek_models',
+    'parse_langchain_profile',
+    'parse_ollama_show',
+    'parse_openai_compatible_item',
+    'parse_openai_compatible_models',
+    'static_capability',
+]
+
 _log = get_logger(__name__)
-
-#: Источник capability-данных.
-type CapabilitySource = Literal['manual', 'live_api', 'langchain_profile', 'unknown']
-
-#: Ожидаемая длина пары `(min, max)` в `budget`.
-_BUDGET_LEN = 2
 
 #: Предел записей capability-кэша: сервис живёт весь процесс.
 _DEFAULT_CACHE_MAX_ENTRIES = 256
 
 
-@dataclass(frozen=True, slots=True)
-class ReasoningCapability:
-    """Нормализованное описание reasoning-возможностей модели.
-
-    Attributes:
-        supported: Поддерживает ли модель reasoning.
-        levels: Допустимые уровни; пустой кортеж означает «уровни неизвестны».
-        default: Уровень по умолчанию, если провайдер его сообщает.
-        toggle: Можно ли выключить thinking.
-        budget: Диапазон thinking-токенов, если провайдер его задаёт.
-        source: Откуда взяты данные.
-        source_ref: URL endpoint'а, имя profile-источника или `config`.
-    """
-
-    supported: bool
-    levels: tuple[str, ...] = ()
-    default: str | None = None
-    toggle: bool = False
-    budget: tuple[int, int] | None = None
-    source: CapabilitySource = 'unknown'
-    source_ref: str = ''
-
-    @classmethod
-    def unknown(cls) -> ReasoningCapability:
-        """Вернуть «данных нет»: вызывающий не должен включать reasoning."""
-        return cls(supported=False)
-
-
-def parse_capability_section(
-    section: ReasoningCapabilitySection,
-    *,
-    source: CapabilitySource,
-    source_ref: str,
-) -> ReasoningCapability:
-    """Преобразовать ручную секцию конфига в capability."""
-    supported = section.supported if section.supported is not None else bool(section.levels)
-    return ReasoningCapability(
-        supported=supported,
-        levels=tuple(section.levels),
-        default=section.default,
-        toggle=bool(section.toggle),
-        budget=section.budget,
-        source=source,
-        source_ref=source_ref,
-    )
-
-
-def parse_langchain_profile(profile: Any, *, source_ref: str) -> ReasoningCapability | None:
-    """Прочитать `model.profile` LangChain, если он содержит reasoning-поля."""
-    if not isinstance(profile, dict):
-        return None
-    if 'reasoning_output' not in profile:
-        return None
-    levels = profile.get('reasoning_effort_levels')
-    return ReasoningCapability(
-        supported=bool(profile.get('reasoning_output')),
-        levels=tuple(str(item) for item in levels) if isinstance(levels, list | tuple) else (),
-        default=profile.get('reasoning_effort_default')
-        if isinstance(profile.get('reasoning_effort_default'), str)
-        else None,
-        source='langchain_profile',
-        source_ref=source_ref,
-    )
-
-
-def parse_ollama_show(payload: dict[str, Any], *, source_ref: str) -> ReasoningCapability:
-    """Разобрать ответ Ollama `/api/show`."""
-    capabilities = payload.get('capabilities')
-    if not isinstance(capabilities, list) or 'thinking' not in capabilities:
-        return ReasoningCapability(supported=False, source='live_api', source_ref=source_ref)
-    thinking = payload.get('thinking')
-    if not isinstance(thinking, dict):
-        return ReasoningCapability(supported=True, source='live_api', source_ref=source_ref)
-    raw_values = thinking.get('values')
-    values = raw_values if isinstance(raw_values, list) else []
-    levels = tuple(str(value) for value in values if isinstance(value, str) and value.strip())
-    toggle = any(value is False for value in values)
-    default = thinking.get('default')
-    return ReasoningCapability(
-        supported=True,
-        levels=levels,
-        default=default if isinstance(default, str) and default.strip() else None,
-        toggle=toggle,
-        source='live_api',
-        source_ref=source_ref,
-    )
-
-
-def parse_openai_compatible_models(
-    payload: dict[str, Any],
-    *,
-    model: str,
-    source_ref: str,
-) -> ReasoningCapability | None:
-    """Разобрать `/models` OpenAI-совместимого шлюза (OpenCode, OpenRouter, vLLM)."""
-    item = _find_model(payload, model)
-    if item is None:
-        return None
-
-    capabilities = item.get('capabilities')
-    reasoning = capabilities.get('reasoning') if isinstance(capabilities, dict) else None
-    if isinstance(reasoning, dict):
-        supported = bool(reasoning.get('supported'))
-        raw_levels = reasoning.get('effort')
-        levels = tuple(str(level) for level in raw_levels) if isinstance(raw_levels, list | tuple) else ()
-        raw_budget = reasoning.get('budget')
-        return ReasoningCapability(
-            supported=supported,
-            levels=levels,
-            toggle=bool(reasoning.get('toggle')),
-            budget=_parse_budget(raw_budget),
-            source='live_api',
-            source_ref=source_ref,
-        )
-
-    supported_parameters = item.get('supported_parameters')
-    if isinstance(supported_parameters, list) and (
-        'reasoning' in supported_parameters or 'reasoning_effort' in supported_parameters
-    ):
-        return ReasoningCapability(supported=True, source='live_api', source_ref=source_ref)
-    return None
-
-
-def parse_deepseek_models(
-    payload: dict[str, Any],
-    *,
-    model: str,
-    source_ref: str,
-) -> ReasoningCapability | None:
-    """Разобрать `/models` DeepSeek: `effort.supported_levels/default_level`."""
-    item = _find_model(payload, model)
-    if item is None:
-        return None
-    effort = item.get('effort')
-    if not isinstance(effort, dict):
-        return None
-    raw_levels = effort.get('supported_levels')
-    levels = tuple(str(level) for level in raw_levels) if isinstance(raw_levels, list | tuple) else ()
-    default = effort.get('default_level')
-    return ReasoningCapability(
-        supported=True,
-        levels=levels,
-        default=default if isinstance(default, str) and default.strip() else None,
-        source='live_api',
-        source_ref=source_ref,
-    )
-
-
-def parse_anthropic_models(
-    payload: dict[str, Any],
-    *,
-    model: str,
-    source_ref: str,
-) -> ReasoningCapability | None:
-    """Разобрать `/v1/models` Anthropic: `capabilities.effort/thinking`."""
-    item = _find_model(payload, model)
-    if item is None:
-        return None
-    capabilities = item.get('capabilities')
-    if not isinstance(capabilities, dict):
-        return None
-    effort = capabilities.get('effort')
-    levels: tuple[str, ...] = ()
-    if isinstance(effort, dict):
-        levels = tuple(
-            name
-            for name in ('low', 'medium', 'high', 'xhigh', 'max')
-            if isinstance(effort.get(name), dict) and effort[name].get('supported')
-        )
-    thinking = capabilities.get('thinking')
-    if not levels and not isinstance(thinking, dict):
-        return None
-    toggle = False
-    if isinstance(thinking, dict):
-        disabled = thinking.get('disabled')
-        toggle = bool(disabled.get('supported')) if isinstance(disabled, dict) else False
-    return ReasoningCapability(
-        supported=bool(levels) or isinstance(thinking, dict),
-        levels=levels,
-        toggle=toggle,
-        source='live_api',
-        source_ref=source_ref,
-    )
-
-
-def _find_model(payload: dict[str, Any], model: str) -> dict[str, Any] | None:
-    """Найти модель в ответе OpenAI/Anthropic-подобного каталога."""
-    items = payload.get('data')
-    if not isinstance(items, list):
-        return None
-    for item in items:
-        if isinstance(item, dict) and str(item.get('id') or '') == model:
-            return item
-    return None
-
-
-def _parse_budget(raw: Any) -> tuple[int, int] | None:
-    """Разобрать `budget` из списка или `{min, max}`."""
-    if isinstance(raw, list | tuple) and len(raw) == _BUDGET_LEN:
-        low, high = raw
-        if isinstance(low, int) and isinstance(high, int):
-            return low, high
-    if isinstance(raw, dict):
-        low, high = raw.get('min'), raw.get('max')
-        if isinstance(low, int) and isinstance(high, int):
-            return low, high
-    return None
-
-
 def model_identifier(model: BaseChatModel) -> str:
     """Вернуть идентификатор модели для поиска в capability-каталоге."""
-    getter = getattr(model, '_get_ls_params', None)
-    params = getter() if callable(getter) else {}
-    if isinstance(params, dict):
-        for key in ('ls_model_name', 'model_name', 'model'):
-            value = params.get(key)
-            if isinstance(value, str) and value:
-                return value
-    for attr in ('model_name', 'model'):
-        value = getattr(model, attr, None)
-        if isinstance(value, str) and value:
-            return value
-    return type(model).__name__
+    return get_model_identifier(model) or type(model).__name__
 
 
 def static_capability(
@@ -287,6 +83,8 @@ def static_capability(
     """Разрешить capability без сети: manual override или `model.profile`.
 
     Используется middleware на горячем пути: live-скаутинг сюда не ходит.
+    Профиль без reasoning-данных (только `max_input_tokens`) возвращает `None`,
+    чтобы не менять поведение локальной Ollama по умолчанию.
     """
     model_id = model_identifier(model)
     manual: ReasoningCapabilitySection | None = None
@@ -295,11 +93,16 @@ def static_capability(
     if manual is None:
         manual = _capability_override_by_model(config, model_id)
     if manual is not None:
-        return parse_capability_section(manual, source='manual', source_ref='config')
-    return parse_langchain_profile(
+        parsed = parse_capability_section(manual, source='manual', source_ref='config')
+        if parsed.reasoning_known:
+            return parsed
+    profile = parse_langchain_profile(
         getattr(model, 'profile', None),
         source_ref=f'langchain:{model_id}',
     )
+    if profile is None or not profile.reasoning_known:
+        return None
+    return profile
 
 
 def _capability_override_by_model(
@@ -312,7 +115,16 @@ def _capability_override_by_model(
 
 
 class ReasoningCapabilityService:
-    """Read-only сервис capability-данных с TTL-кэшем."""
+    """Read-only сервис capability-данных с TTL/LRU-кэшем.
+
+    Публичный API для каталога, runtime и accept:
+
+    * `async resolve(provider, model, *, model_instance=None, refresh=False)` —
+      полная цепочка manual > live API > `model.profile` > unknown с кэшем;
+    * `resolve_offline(provider, model, *, model_instance=None, live=None)` —
+      та же цепочка без сети (live можно передать из кэша каталога);
+    * `resolve_cached(provider, model)` — свежее значение кэша либо `None`.
+    """
 
     def __init__(
         self,
@@ -339,9 +151,62 @@ class ReasoningCapabilityService:
         self._cache_max_entries = max(1, cache_max_entries)
         self._cache: OrderedDict[tuple[str, str], tuple[float, ReasoningCapability]] = OrderedDict()
 
+    @property
+    def config(self) -> LLMConfig:
+        """Конфиг, по которому резолвятся capability."""
+        return self._config
+
     def clear_cache(self) -> None:
         """Сбросить кэш (тесты и перезагрузка конфига)."""
         self._cache.clear()
+
+    def resolve_cached(self, provider: str, model: str) -> ReasoningCapability | None:
+        """Вернуть свежее значение TTL-кэша без сети либо `None`."""
+        key = (provider.strip().lower(), model.strip())
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        expires_at, cached = entry
+        if expires_at > time.monotonic():
+            self._cache.move_to_end(key)
+            return cached
+        del self._cache[key]
+        return None
+
+    def resolve_offline(
+        self,
+        provider: str,
+        model: str,
+        *,
+        model_instance: BaseChatModel | None = None,
+        live: ReasoningCapability | None = None,
+    ) -> ReasoningCapability:
+        """Разрешить capability без сети: manual > live (если передан) > profile.
+
+        Args:
+            provider: Имя профиля провайдера.
+            model: Идентификатор модели.
+            model_instance: Готовая модель, если её `profile` доступен.
+            live: Ранее полученные live-метаданные (например, из кэша `/models`).
+
+        Returns:
+            `ReasoningCapability`; при отсутствии данных — `unknown()`.
+        """
+        norm_provider = provider.strip().lower()
+        norm_model = model.strip()
+        manual_section = self._config.capability_override(norm_provider, norm_model)
+        manual = (
+            parse_capability_section(manual_section, source='manual', source_ref='config')
+            if manual_section is not None
+            else None
+        )
+        if live is None:
+            live = self.resolve_cached(norm_provider, norm_model)
+        profile = parse_langchain_profile(
+            getattr(model_instance, 'profile', None),
+            source_ref=f'langchain:{norm_provider}:{norm_model}',
+        )
+        return merge_capabilities(manual, live, profile)
 
     async def resolve(
         self,
@@ -351,7 +216,7 @@ class ReasoningCapabilityService:
         model_instance: BaseChatModel | None = None,
         refresh: bool = False,
     ) -> ReasoningCapability:
-        """Разрешить capability по цепочке manual → live API → model.profile.
+        """Разрешить capability по цепочке manual > live API > model.profile.
 
         Args:
             provider: Имя профиля провайдера.
@@ -396,9 +261,16 @@ class ReasoningCapabilityService:
         model_instance: BaseChatModel | None,
     ) -> ReasoningCapability:
         """Выполнить разрешение без кэша."""
+        profile_capability = parse_langchain_profile(
+            getattr(model_instance, 'profile', None),
+            source_ref=f'langchain:{provider}:{model}',
+        )
         manual = self._config.capability_override(provider, model)
         if manual is not None:
-            return parse_capability_section(manual, source='manual', source_ref='config')
+            # Ручная секция — авторитетная политика оператора: live API не
+            # опрашивается, отсутствующие поля добираются из model.profile.
+            manual_capability = parse_capability_section(manual, source='manual', source_ref='config')
+            return merge_capabilities(manual_capability, profile_capability)
 
         try:
             profile = self._config.profile(provider)
@@ -407,19 +279,10 @@ class ReasoningCapabilityService:
                 'capability: профиль провайдера не разрешён',
                 extra={'provider': provider, 'model': model, 'error_type': type(exc).__name__},
             )
-            return ReasoningCapability.unknown()
+            return merge_capabilities(profile_capability)
 
         live = await self._live(model, profile)
-        if live is not None:
-            return live
-
-        profile_capability = parse_langchain_profile(
-            getattr(model_instance, 'profile', None),
-            source_ref=f'langchain:{provider}:{model}',
-        )
-        if profile_capability is not None:
-            return profile_capability
-        return ReasoningCapability.unknown()
+        return merge_capabilities(live, profile_capability)
 
     async def _live(self, model: str, profile: Any) -> ReasoningCapability | None:
         """Запросить capability у провайдера, если у него есть endpoint."""
@@ -478,23 +341,22 @@ class ReasoningCapabilityService:
             return None
         if not isinstance(payload, dict):
             return None
-        return parser(payload)
+        try:
+            return parser(payload)
+        except Exception as exc:  # noqa: BLE001 - кривой ответ провайдера не роняет скаутинг
+            _log.warning(
+                'capability: ответ провайдера не разобран',
+                extra={'host': httpx.URL(url).host, 'error_type': type(exc).__name__},
+            )
+            return None
 
     def _client(self, headers: dict[str, str]) -> httpx.AsyncClient:
-        """Клиент capability-запроса: общая фабрика HTTP-политики вне тестов."""
-        if self._transport is not None:
-            # Внедрённый MockTransport подменяет сеть; фабричный RetryTransport его не принимает.
-            return httpx.AsyncClient(
-                timeout=self._timeout,
-                headers=headers,
-                trust_env=False,
-                follow_redirects=False,
-                transport=self._transport,
-            )
+        """Клиент capability-запроса: общая фабрика HTTP-политики."""
         return create_async_http_factory(
             base_url='',
             timeout=self._timeout,
             headers=headers,
+            transport=self._transport,
         )
 
     @staticmethod

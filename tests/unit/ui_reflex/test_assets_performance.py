@@ -12,6 +12,7 @@ from typing import Any
 
 from src.ui_reflex.workspace.components.goals import goals_content
 from src.ui_reflex.workspace.components.notifications import notifications_popover
+from src.ui_reflex.workspace.components.research import research_content
 
 _ROOT = Path(__file__).resolve().parents[3]
 _ASSETS = _ROOT / 'assets'
@@ -153,6 +154,17 @@ def test_goals_poll_uses_visible_trigger_not_moment_timer() -> None:
     assert '"data-visible-poll":"goals"' in markup
     assert '"data-poll-interval":"10000"' in markup
     assert 'poll_goals' in markup
+
+
+def test_research_poll_uses_visible_trigger_not_moment_timer() -> None:
+    """Исследования опрашиваются скрытым видимым триггером с интервалом 10 секунд."""
+    source = (_ROOT / 'src' / 'ui_reflex' / 'workspace' / 'components' / 'research.py').read_text(encoding='utf-8')
+    markup = _markup(research_content())
+
+    assert 'rx.moment(' not in source
+    assert '"data-visible-poll":"research"' in markup
+    assert '"data-poll-interval":"10000"' in markup
+    assert 'poll_research' in markup
 
 
 def test_visible_poll_asset_is_registered_in_app_head() -> None:

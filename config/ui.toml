@@ -176,9 +176,9 @@ card = "0 1px 2px rgba(16, 20, 28, 0.03)"
 raised = "0 12px 36px rgba(39, 49, 62, 0.04)"
 
 [datetime]
-# Форматы клиентского момента. Локали — отдельные поля, потому что ветки
-# `rx.cond` литеральные: динамическая локаль тянет в бандл все локали moment.
-# `short_*` повторяет серверный `format_short_datetime`, `title` даёт год и пояс.
+# Форматы момента: `short_*` читают и серверный `format_short_datetime`, и клиентский
+# `iso_moment`, поэтому строка и момент не расходятся; `title` даёт год и пояс.
+# Локали — отдельные поля: ветки `rx.cond` литеральные, иначе все локали moment в бандле.
 short_ru = "DD.MM HH:mm"
 short_en = "MMM D, HH:mm"
 title = "D MMMM YYYY, HH:mm [UTC]"
@@ -240,11 +240,8 @@ nav_active_bg = "#FFF1ED@#3A2019"
 nav_active_text = "#C6331B@#FF8975"
 
 message_user_bg = "#E9EDF4@#20262E"
-message_assistant_bg = "#FFFFFF@#171A1F"
 # Заливка hover и «колодцев» внутри контента: отдельная роль, не хром.
 surface_muted_bg = "#EDF0F4@#20252C"
-# Единственная Radix-ссылка: панель идёт за оттенком темы.
-surface_panel_bg = "gray.1"
 selection_bg = "#DCE3EC@#2B3139"
 selection_text = "#293039@#E9EBED"
 accent_text = "#C6331B@#FF8975"
@@ -257,7 +254,6 @@ on_brand = "#20262D@#1B1F24"
 accent_solid = "#C6331B@#FF7A61"
 accent_solid_hover = "#A82A15@#FF9480"
 accent_subtle_bg = "#FFF1ED@#3A2019"
-accent_subtle_border = "#F2C6BB@#995B49"
 on_accent = "#FFFFFF@#1B1F24"
 on_danger = "#FFFFFF@#1B1F24"
 danger_solid = "#A7241B@#FFAAA3"
@@ -280,16 +276,6 @@ diff_added_bg = "#EDF6EF@#1D2C22"
 diff_removed_bg = "#FDECEA@#2E1D1C"
 diff_added_text = "#286A43@#94D5A6"
 diff_removed_text = "#A7241B@#FFAAA3"
-
-# Плюс/минус: цвет и знак всегда вместе, иначе зелёный и красный неразличимы
-# в градациях серого.
-kpi_up_bg = "#EDF6EF@#1D2C22"
-kpi_up_text = "#286A43@#94D5A6"
-kpi_down_bg = "#FDECEA@#2E1D1C"
-kpi_down_text = "#A7241B@#FFAAA3"
-# Выделение «лучший вариант»: жёлтая плашка с тёмным текстом (9.92:1).
-highlight_bg = "#FFDD2D@#FFDD2D"
-highlight_text = "#293039@#293039"
 
 # Вторая схема поставки: графитовая мастерская. Синий — действие, коралл — только
 # фирменный знак. Схема полная: недостающие роли иначе пришли бы из коралловой
@@ -318,14 +304,12 @@ surface_sunken = "#ECECEC@#141414"
 surface_raised = "#FFFFFF@#252526"
 surface_chrome = "#F8F8F8@#1F1F1F"
 surface_muted_bg = "#E8E8E8@#2A2D2E"
-surface_panel_bg = "gray.1"
 
 nav_active_bg = "#D8E2EE@#243244"
 nav_active_text = "#1F1F1F@#FFFFFF"
 selection_bg = "#CFE5FA@#264F78"
 selection_text = "#1F1F1F@#FFFFFF"
 message_user_bg = "#E8EDF2@#292D32"
-message_assistant_bg = "#FFFFFF@#202020"
 
 accent_text = "#005FB8@#75BEFF"
 accent_brand = "#C6331B@#FF8A75"
@@ -335,7 +319,6 @@ on_brand = "#FFFFFF@#1F1F1F"
 accent_solid = "#005FB8@#0068B8"
 accent_solid_hover = "#004F9A@#005A9E"
 accent_subtle_bg = "#E8F2FC@#182F45"
-accent_subtle_border = "#7FB2E5@#2F5C86"
 on_accent = "#FFFFFF@#FFFFFF"
 
 notice_bg = "#FFF4D6@#382D16"
@@ -358,11 +341,3 @@ diff_added_bg = "#EAF6EC@#1E3328"
 diff_removed_bg = "#FDECEC@#3B2528"
 diff_added_text = "#216E39@#A3D9A5"
 diff_removed_text = "#A1262C@#F2A8A8"
-
-kpi_up_bg = "#EAF6EC@#193323"
-kpi_up_text = "#216E39@#89D185"
-kpi_down_bg = "#FDECEC@#3B2023"
-kpi_down_text = "#A1262C@#F48771"
-
-highlight_bg = "#FFDD2D@#FFDD2D"
-highlight_text = "#1F1F1F@#1F1F1F"

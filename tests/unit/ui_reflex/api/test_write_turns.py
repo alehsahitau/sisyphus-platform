@@ -450,3 +450,22 @@ async def test_turn_replay_after_worker_claim_returns_current_status(make_client
     # Assert
     assert response.status_code == 200
     assert response.json()['status'] == 'running'
+
+
+@pytest.mark.parametrize('level', ['medium', 'minimal', 'none', 'xhigh', 'max'])
+async def test_turn_accepts_extended_reasoning_levels(make_client, auth_headers, level: str) -> None:
+    """API хода принимает общие уровни reasoning, включая medium и max."""
+    # Arrange
+    accept = CommandUseCase(result=run_record())
+
+    # Act
+    async with make_client(_container(accept=accept)) as client:
+        response = await client.post(
+            _path(),
+            json={'text': 'привет', 'reasoning': level},
+            headers={**auth_headers, _KEY_HEADERS: 'k-1'},
+        )
+
+    # Assert
+    assert response.status_code == 200
+    assert accept.calls[0].modes == {'reasoning': level}

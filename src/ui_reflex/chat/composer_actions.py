@@ -23,8 +23,13 @@ from typing import Any, cast
 
 import reflex as rx
 
+from src.application.errors import SPEECH_REJECTED_CODES
 from src.infrastructure.config.features import FeatureConfig, FeatureState
-from src.infrastructure.config.speech import SpeechConfig
+from src.infrastructure.config.speech import (
+    DEFAULT_RECORDING_MIME,
+    PREFERRED_RECORDING_MIME,
+    SpeechConfig,
+)
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.layout import ICONS, RADII, SIZES
@@ -145,20 +150,45 @@ _ACTIONS: tuple[tuple[str, str, str], ...] = (
 _CLIENT_DRIVEN: frozenset[str] = frozenset({'mic'})
 
 #: Подписи и сообщения для `mic.js`: он не умеет читать каталог i18n.
-_MIC_STRINGS: tuple[tuple[str, str], ...] = (
+_MIC_STATUS_STRINGS: tuple[tuple[str, str], ...] = (
     ('data-mic-recording', 'chat.composer.mic_recording'),
     ('data-mic-transcribing', 'chat.composer.mic_transcribing'),
     ('data-mic-denied', 'chat.composer.mic_denied'),
     ('data-mic-failed', 'chat.composer.mic_failed'),
-    ('data-mic-unavailable', 'chat.composer.mic_unavailable'),
-    ('data-mic-unsupported', 'chat.composer.mic_unsupported'),
-    ('data-mic-too-large', 'chat.composer.mic_too_large'),
-    ('data-mic-too-long', 'chat.composer.mic_too_long'),
-    ('data-mic-empty-audio', 'chat.composer.mic_empty_audio'),
-    ('data-mic-empty-transcript', 'chat.composer.mic_empty_transcript'),
-    ('data-mic-auth-required', 'chat.composer.mic_auth_required'),
-    ('data-mic-csrf', 'chat.composer.mic_csrf'),
 )
+
+#: Код отказа речи → суффикс data-атрибута и ключ i18n; коды записи сверяются с
+#: каноническим `SPEECH_REJECTED_CODES`, чтобы разметка не отстала от контракта.
+_MIC_SPEECH_FAILURES: dict[str, tuple[str, str]] = {
+    'unsupported_audio': ('data-mic-unsupported', 'chat.composer.mic_unsupported'),
+    'too_large': ('data-mic-too-large', 'chat.composer.mic_too_large'),
+    'too_long': ('data-mic-too-long', 'chat.composer.mic_too_long'),
+    'empty_audio': ('data-mic-empty-audio', 'chat.composer.mic_empty_audio'),
+    'empty_transcript': ('data-mic-empty-transcript', 'chat.composer.mic_empty_transcript'),
+}
+
+#: Прочие отказы маршрута `/api/transcribe` вне `SpeechRejectedError`.
+_MIC_OTHER_FAILURES: tuple[tuple[str, str, str], ...] = (
+    ('speech_unavailable', 'data-mic-unavailable', 'chat.composer.mic_unavailable'),
+    ('unauthenticated', 'data-mic-auth-required', 'chat.composer.mic_auth_required'),
+    ('csrf_rejected', 'data-mic-csrf', 'chat.composer.mic_csrf'),
+)
+
+#: Код отказа `/api/transcribe` → атрибут подписи и ключ i18n; JS читает
+#: `data-mic-error-<code>`, чтобы не дублировать таблицу в ассете.
+_MIC_FAILURES: tuple[tuple[str, str, str], ...] = (
+    *((code, *_MIC_SPEECH_FAILURES[code]) for code in sorted(SPEECH_REJECTED_CODES)),
+    *_MIC_OTHER_FAILURES,
+)
+
+#: Все подписи записи: статусы и отказы в одном списке атрибутов.
+_MIC_STRINGS: tuple[tuple[str, str], ...] = (
+    *_MIC_STATUS_STRINGS,
+    *((attribute, key) for _, attribute, key in _MIC_FAILURES),
+)
+
+#: Машинный код → имя атрибута подписи; используется в разметке.
+_MIC_FAILURE_ATTRS: dict[str, str] = {code: attribute for code, attribute, _ in _MIC_FAILURES}
 
 
 def _action(icon: str, label_key: str, action: str, state: FeatureState, handler: Any | None) -> rx.Component:
@@ -176,6 +206,9 @@ def _action(icon: str, label_key: str, action: str, state: FeatureState, handler
         attrs['data-mic-stop-label'] = t('chat.composer.mic_stop')
         attrs['data-mic-start-label'] = t(label_key)
         attrs['data-mic-max-seconds'] = str(int(SPEECH.max_audio_seconds))
+        attrs['data-mic-mime-type'] = PREFERRED_RECORDING_MIME
+        attrs['data-mic-fallback-mime'] = DEFAULT_RECORDING_MIME
+        attrs.update({f'data-mic-error-{code}': attribute for code, attribute in _MIC_FAILURE_ATTRS.items()})
     button = rx.button(
         rx.icon(icon, size=ICONS.md),
         type='button',

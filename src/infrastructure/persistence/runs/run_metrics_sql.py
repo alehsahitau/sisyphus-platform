@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from src.agent_core.persistence.schema import LANGGRAPH_SCHEMA
+
 if TYPE_CHECKING:
     from datetime import datetime
 
@@ -70,19 +72,19 @@ def _upsert_sql(update_clause: str, *, measure_checkpoint_bytes: bool) -> str:
 
 
 #: Суммарные хранимые байты checkpoint-треда для строки `app.runs AS r`.
-CHECKPOINT_BYTES_EXPR = """
+CHECKPOINT_BYTES_EXPR = f"""
     SELECT COALESCE(SUM(bytes), 0)::BIGINT
       FROM (
         SELECT COALESCE(pg_column_size(checkpoint), 0) AS bytes
-          FROM langgraph.checkpoints
+          FROM {LANGGRAPH_SCHEMA}.checkpoints
          WHERE thread_id = r.thread_id
         UNION ALL
         SELECT COALESCE(pg_column_size(blob), 0) AS bytes
-          FROM langgraph.checkpoint_blobs
+          FROM {LANGGRAPH_SCHEMA}.checkpoint_blobs
          WHERE thread_id = r.thread_id
         UNION ALL
         SELECT COALESCE(pg_column_size(blob), 0) AS bytes
-          FROM langgraph.checkpoint_writes
+          FROM {LANGGRAPH_SCHEMA}.checkpoint_writes
          WHERE thread_id = r.thread_id
       ) AS checkpoint_rows
 """

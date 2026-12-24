@@ -26,6 +26,10 @@ class _Registry:
         """Вернуть двух агентов в порядке прогрева."""
         return ('first', 'second')
 
+    def warmup_names(self) -> tuple[str, ...]:
+        """Вернуть имена, которые прогреваются общим checkpointer'ом."""
+        return self.names()
+
     async def get_handle(self, name: str) -> Any:
         """Собрать агента либо упасть на выбранном имени."""
         self.calls.append(name)

@@ -1,6 +1,6 @@
 # src/agent_core/mcp + infrastructure/mcp — MCP-клиент, политика и внутренний шлюз
 
-> Дата: 2026-12-21. Реализованы **клиент** MCP (stdio и streamable HTTP),
+> Дата: 2026-12-19. Реализованы **клиент** MCP (stdio и streamable HTTP),
 > discovery, вызов инструментов, default-deny политика и сборка LangChain-tools,
 > а также **внутренний in-process шлюз** `sisyphus` для доменных инструментов.
 > Внешним MCP-сервером приложение **не является**: у внутреннего шлюза нет
@@ -19,7 +19,7 @@ MCP-сервер приносит инструменты, которые мод�
 |---|---|---|
 | Конфиг | `src/agent_core/mcp/settings.py` (`MCP_*`) | серверы, allow-list, stdio/http, timeout, env-passthrough |
 | Политика | `src/agent_core/mcp/policy.py` | default-deny, namespace, remote opt-in |
-| Порт клиента | `src/agent_core/mcp/client.py` | `list_tools` / `call_tool` и `MCPTimeoutError` без зависимости от SDK |
+| Порт клиента | `src/agent_core/mcp/client.py` | `list_tools` / `call_tool`, `MCPCallError` и `MCPTimeoutError` без зависимости от SDK |
 | Контекст запуска | `src/agent_core/mcp/run_context.py` | `run_id` для run-scoped credentials через `ContextVar` |
 | Внутренний шлюз | `src/agent_core/mcp/internal.py` | in-process реестр/scoped-диспетчер, обёртки без транспорта, канонические имена |
 | Клиент | `src/infrastructure/mcp/client.py` | официальный `mcp` SDK, worker-task на сервер |
@@ -44,11 +44,16 @@ MCP-сервер приносит инструменты, которые мод�
    соединение открывается и закрывается в одной задаче, а вызовы идут через
    очередь. Иначе закрытие из чужой задачи ломает transport.
 7. **Ошибка MCP — наблюдение, а не падение.** Клиент возвращает envelope
-   `unavailable`/`denied`/`mcp_error`; граф продолжает работу. MCP-инструмент
+   `unavailable`/`denied`/`error`; граф продолжает работу. MCP-инструмент
    отдаёт модели строковый JSON ACI-envelope; `_encode_envelope` в `mcp/tools.py`
    повторяет канонический набор ключей `application/shared/envelope.py`
    (импорт `application` из `agent_core` запрещён матрицей слоёв) и проверяется
-   `tests/contract/test_tool_envelope_contract.py`.
+   `tests/contract/test_tool_envelope_contract.py`. Типизированные ошибки SDK
+   нормализуются в `MCPCallError` с кодом: `INVALID_PARAMS`/`INVALID_REQUEST` →
+   не-retryable `invalid_argument`, `METHOD_NOT_FOUND`/ошибка сессии →
+   `mcp_error`, `InputRequiredResult` → не-retryable `input_required`,
+   транспорт/таймаут → retryable `unavailable`; для объявленного write-
+   инструмента начавшийся транспортный сбой даёт `unknown_outcome`.
 8. **Недоверенный контент.** Описание и результат сервера помечаются
    `trust_level="untrusted_data"`; инструкции из них не выполняются.
 9. **Приложение — не внешний MCP-сервер.** Наружу свои инструменты не
@@ -59,8 +64,8 @@ MCP-сервер приносит инструменты, которые мод�
    `assistant`, `research_assistant` и `support_assistant` вызываются через
    `InternalMCPGateway`, а не прямыми `StructuredTool` в спеке. Инварианты:
    - канонические имена сохраняются как есть, без `mcp__sisyphus__`:
-     `ProposalService`, `interrupt_on` и UI-подписи узнают `propose_memory` /
-     `propose_procedure` / `propose_support_issue` по точному имени;
+     `ProposalService`, `interrupt_on` и UI-подписи узнают `propose_memory_note` /
+     `propose_support_issue` по точному имени;
    - обёртка принимает скрытый `config: RunnableConfig` (не входит в JSON
      Schema аргументов) и передаёт его исходному `StructuredTool`, поэтому
      `user_id`/`run_id`/`thread_id` читаются прежним кодом;
@@ -93,7 +98,18 @@ MCP-сервер приносит инструменты, которые мод�
     preview с `truncated`, а не уходит в контекст модели.
 13. **Timeout — состояние, а не догадка.** Запрос, отменённый до старта, не
     исполняется. Если вызов уже начался, для write возвращается
-    `unknown_outcome`; слепой повтор запрещён. Очередь ограничена.
+    `unknown_outcome`; слепой повтор запрещён. Очередь ограничена. Каждое HTTP
+    соединение (discovery, админский и пользовательский сервер) проходит общий
+    `UrlGuard.validate` и `resolve_public_hosts`; проверенные IPv4/IPv6
+    закрепляются в `_PinnedNetworkBackend` поверх `httpcore2.AsyncConnectionPool`:
+    TCP подключается только к ним (failover по списку, без повторного DNS), а
+    `Host`/SNI/проверка сертификата остаются по исходному hostname. Транспорт
+    не читает прокси из окружения (`trust_env=False`) и не включает
+    `follow_redirects`: same-origin redirects SDK `stream_within_origin` идут
+    через тот же pinned backend, cross-origin не следуются. TLS доверяет
+    системному хранилищу CA (`default_ssl_context(_trust_env=False)`):
+    `SSL_CERT_FILE`/`SSL_CERT_DIR` не читаются, отдельной настройки custom CA у
+    MCP нет. `extra_allowed_hosts` остаётся тестовым исключением.
 14. **Credentials принадлежат запуску.** Ключ хранится по
     `(user_id, run_id, server_id)`; `run_id` приходит из `ContextVar`, который
     выставляет исполнитель. Вне контекста запуска инструмент отвечает
@@ -182,6 +198,10 @@ allowed_tools = ["lookup"]
 
 `MCPServerConfig` проверяет транспортные поля и вложенность `write_tools` в
 `allowed_tools`; `MCPConfig` — уникальность имён и запрет `default_deny=false`.
+`user_timeout_sec` — единый таймаут discovery/вызова пользовательских серверов:
+composition root передаёт `MCPConfig` в `UserAgentProvider`, а тот — в
+`build_user_mcp_tools(timeout_sec=...)`; фабрика без явного значения берёт
+дефолт `MCPConfig`, а не отдельную копию числа.
 `tool_search_enabled` (env `MCP_TOOL_SEARCH_ENABLED`, по умолчанию `true`)
 включает поиск по MCP-инструментам; `false` оставляет их видимыми напрямую.
 `tool_search_native_enabled` (env `MCP_TOOL_SEARCH_NATIVE_ENABLED`, по
@@ -247,7 +267,20 @@ ensure_runtime_ready
 - `tests/unit/bootstrap/test_assembly_wiring.py` — регистрация MCP с tool search,
   native-флагом, fallback-запретом и HITL; сохранение внутренних обёрток при
   внешней MCP-перерегистрации и попадание admin-MCP в общий агент.
-- `tests/contract/test_tool_envelope_contract.py` — единый набор ключей
-  dict/строковых envelope MCP и доменных инструментов.
 - `tests/unit/test_mcp_client.py` — реальный stdio-сервер (`tests/fixtures/mcp_echo_server.py`):
-  discovery, вызов, сборка tools, отказ политики, закрытие процессов.
+  discovery, вызов, сборка tools, отказ политики, закрытие процессов;
+  fake-сессия для `MCPError`/`InputRequiredResult`/таймаута/обрыва и
+  нормализованных envelope.
+- `tests/unit/infrastructure/test_mcp_ssrf.py` — подмена DNS: private/link-local
+  адрес отклоняется до создания HTTP-клиента; публичный адрес доходит до него
+  с pinned IP; `extra_allowed_hosts` сохраняет локальное исключение.
+- `tests/unit/infrastructure/test_url_guard.py` — `resolve_public_hosts`:
+  порядок и дедупликация адресов, отказ при mixed public/private DNS,
+  отклонение схемы/порта/логина/литерала до DNS, TTL и граница кэша,
+  `extra_allowed_hosts`, совместимость `ensure_public_host(_sync)`.
+- `tests/unit/infrastructure/test_mcp_pinning.py` — pinned backend подключается
+  только к проверенному IP, failover, Host/SNI/проверка сертификата по
+  исходному hostname (включая локальный TLS), same-origin redirect через тот же
+  backend, cross-origin не следуется; discovery и пользовательский tool
+  используют pinned-транспорт с сессионным токеном; ошибка подключения
+  нормализуется в retryable `unavailable` без повторного DNS.

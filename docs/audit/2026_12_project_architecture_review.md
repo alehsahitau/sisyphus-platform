@@ -15,8 +15,8 @@ Python 3.14.10 — единственный интерпретатор; `mypy`/`
 `ty-baseline.json` удалены, type-check — `ty` strict full-scope (blocking),
 CI — 10 job-ов; внедрены `module_size` (порог 1000 строк, `MONOLITHS` пуст) и
 паттерны распила; `WorkspaceState`/UI-компоненты/`projection/chat.py`/
-`run_repository_postgres.py` распилены, `db/catalog.toml` — 39 таблиц
-(33 `app.*` + 6 `langgraph.*`); `save_resume_budget` удалён, бюджет паузы
+`run_repository_postgres.py` распилены, `db/catalog.toml` — 39 таблиц на дату
+сверки (сейчас 40 после memory v2/fork; 34 `app.*` + 6 `langgraph.*`); `save_resume_budget` удалён, бюджет паузы
 сливается в `finalize`. Открытые пункты — по коду на дату сверки и в
 [plan](../plans/plan.md).
 

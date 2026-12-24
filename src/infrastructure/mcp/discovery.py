@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 
 from src.agent_core.mcp.settings import MCPConfig, MCPServerConfig
 from src.domain.mcp import DiscoveredMCPTool
-from src.infrastructure.http.url_guard import UrlGuard
 from src.infrastructure.mcp.client import MCPClientManager
 
 if TYPE_CHECKING:
@@ -36,12 +35,10 @@ class MCPHttpDiscovery:
     async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:
         """Вернуть каталог инструментов (любой сбой пробрасывается адаптером).
 
-        Перед открытием соединения тот же сетевой гард, что у web-fetch, проверяет
-        резолв хоста: доменная валидация URL сама по себе не исключает private IP.
+        Перед открытием соединения общий MCP-транспорт проверяет URL и DNS-резолв
+        тем же `UrlGuard`, что и web-fetch: доменная валидация сама по себе не
+        исключает private IP.
         """
-        guard = UrlGuard(extra_allowed_hosts=self.extra_allowed_hosts)
-        guard.validate(url)
-        await guard.ensure_public_host(url)
         config = MCPConfig(
             enabled=True,
             servers=(
@@ -54,7 +51,7 @@ class MCPHttpDiscovery:
                 ),
             ),
         )
-        manager = MCPClientManager(config, token=token)
+        manager = MCPClientManager(config, token=token, extra_allowed_hosts=self.extra_allowed_hosts)
         try:
             specs = await manager.list_tools(_DISCOVERY_SERVER)
         finally:

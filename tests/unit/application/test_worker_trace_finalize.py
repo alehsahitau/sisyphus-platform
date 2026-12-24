@@ -5,10 +5,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from tests.support.storage import InMemoryRunRepository
 from tests.unit.application.test_worker import _completed_events, _coordinator, _Executor, _Resumer
 
 from src.application.events import EventFactory, EventKind, RunStatus
-from src.application.runs.dto import RunEventRecord
+from src.application.runs.dto import RunEventRecord, RunRecord
 from src.application.runs.worker import RunWorker
 
 if TYPE_CHECKING:
@@ -180,3 +181,39 @@ async def test_trace_provider_failure_does_not_break_finalize(caplog: pytest.Log
     assert stored.status is RunStatus.COMPLETED
     assert stored.trace_id is None
     assert any(log_record.__dict__.get('error_type') == 'RuntimeError' for log_record in caplog.records)
+
+
+async def test_transition_coalesce_preserves_trace_parent() -> None:
+    """`None` при смене статуса не затирает сохранённый trace_parent; новый заменяет."""
+    runs = InMemoryRunRepository()
+    trace_parent = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
+    other = '00-' + 'c' * 32 + '-' + 'd' * 16 + '-01'
+    record = await runs.create(
+        RunRecord(
+            run_id='run-tp',
+            conversation_id='conv-tp',
+            thread_id='conv-tp',
+            user_id='usr-1',
+            agent_id='agent',
+            trace_parent=trace_parent,
+        )
+    )
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+
+    paused = await runs.transition(
+        run_id=record.run_id,
+        status=RunStatus.AWAITING_DECISION,
+        now=now,
+        trace_parent=None,
+    )
+    assert paused is not None
+    assert paused.trace_parent == trace_parent
+
+    updated = await runs.transition(
+        run_id=record.run_id,
+        status=RunStatus.ACCEPTED,
+        now=now,
+        trace_parent=other,
+    )
+    assert updated is not None
+    assert updated.trace_parent == other

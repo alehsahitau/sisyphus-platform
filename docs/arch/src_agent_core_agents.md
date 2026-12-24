@@ -13,8 +13,10 @@ src/agent_core/agents/
 │   ├── attempts.py            # ToolAttemptMiddleware: номер попытки внутри retry
 │   ├── model_retry.py         # ModelRetryMiddleware
 │   ├── model_fallback.py      # ModelFallbackMiddleware (+ validate_fallback_privacy)
-│   ├── summarization.py       # SummarizationMiddleware (deepagents, backend offload)
-│   ├── context_editing.py     # ContextEditingMiddleware (очистка старых ToolMessage)
+│   ├── summarization.py       # ContextEditSummarizationMiddleware (deepagents, backend offload)
+│   ├── context_editing.py     # ContextEditingMiddleware (очистка старых ToolMessage/аргументов)
+│   ├── context_budget.py      # пороги контекста от окна модели и общий token counter
+│   ├── decision_models.py     # обёртки ModelRouter/AutoMode: fail-open/fail-closed
 │   ├── critical_rubric.py     # CriticalRubricMiddleware: рубрика после критической мутации
 │   ├── tool_screening.py      # ToolScreeningMiddleware: pre-filter вызовов до HITL
 │   ├── human_in_the_loop.py   # HumanInTheLoopMiddleware
@@ -26,7 +28,7 @@ src/agent_core/agents/
 │   ├── subagents.py           # SubAgentMiddleware (deepagents)
 │   ├── tool_policy.py         # AgentToolPolicyMiddleware
 │   ├── degraded.py            # ContextVar с причиной деградации
-│   └── _retry_compat.py       # локальные retry-утилиты LangChain
+│   └── _retry_compat.py       # минимальные retry-предикаты (без копии цикла)
 ├── builders.py       # build_middlewares / main / subagent / reviewer
 ├── delegation_events.py  # ContextVar-мост событий стриминга субагента
 ├── subagents.py      # task_<name>, CompiledSubAgent и декларативные SubAgent
@@ -46,42 +48,72 @@ src/agent_core/agents/
    `skills=`, `memory=`, `permissions=`, `interrupt_on=` в
    `deepagents.create_deep_agent()`.
 
+`AgentCapabilities` наследует runtime-поля и их дефолты от `CapabilityDefaults`
+(единственный источник для секции `[capabilities]`); `resolve_with_runtime`
+строит проекцию по `CapabilityDefaults.model_fields`, а фабрики middleware и
+builder'ы берут числовые дефолты из `CAPABILITY_DEFAULTS`. Parity проверяет
+`tests/unit/agent_core/test_capability_defaults_parity.py`.
+
 ## Порядок middleware
 
 Хуки `before_*` идут сверху вниз, `after_*` — снизу вверх, `wrap_*` образуют
-матрёшку (первый — внешний). Порядок в `build_middlewares`:
+матрёшку (первый — внешний). Есть два разных порядка, и их нельзя путать:
 
-1. `ModelSteeringMiddleware` — только при подключённой очереди запуска
-   (`deps.steering_queue`); стоит первым, чтобы читать очередь один раз на
-   вызов модели, а не на каждую внутреннюю попытку ретрая. Механика доставки —
-   [src_application_runs](./src_application_runs.md);
-2. `TodoListMiddleware` — модифицирует system prompt и добавляет `write_todos`;
-3. `SummarizationMiddleware` — при `capabilities.summarization=True` заменяет
-   встроенный суммаризатор по `.name` и выгружает историю в общий backend;
-4. `ContextEditingMiddleware` — при `capabilities.context_editing=True` и
-   известном `model.profile['max_input_tokens']` очищает старые результаты
-   инструментов до суммаризации; результаты инструментов из `interrupt_on`
-   исключены;
-5. `ThinkMiddleware` — при явном `capabilities.think` заменяет профильный,
-   сохраняя бюджеты текущей секции `config/harness.toml` (флаг меняет только
-   включение, а не лимиты вызовов и символов);
-6. кастомный `SubAgentMiddleware` из `deps.custom_subagent_middleware`;
-7. `ModelCallLimitMiddleware` + `BudgetFinalizeMiddleware` +
-   `ToolCallLimitMiddleware` + `LoopGuardMiddleware` — жёсткие лимиты,
-   мягкий synthesis до лимита и защита от циклов;
-8. `ModelFallbackMiddleware` (внешний) + `ModelRetryMiddleware` (внутренний);
-9. `ToolErrorMiddleware` (внешний) + `ToolRetryMiddleware` (внутренний), сразу
-   за ним `ToolAttemptMiddleware` — снаружи видна только последняя попытка;
-10. `ToolScreeningMiddleware` — при `deps.screening`, до HITL;
-11. `HumanInTheLoopMiddleware` — кастомный из `deps` или для инспекции;
-12. `AgentToolPolicyMiddleware` — фильтрация ФС и `execute` по агенту;
-13. `capabilities.extra_middleware`.
+- **builder-порядок** `build_middlewares` (список, который передаётся в
+  `middleware=`): `ModelSteering` (только при подключённой очереди запуска;
+  читает очередь один раз на вызов модели — механика доставки в
+  [src_application_runs](./src_application_runs.md)), `TodoList`,
+  `Summarization` (при `capabilities.summarization=True`), `ContextEditing` (при
+  `capabilities.context_editing=True` и известном окне модели), `Think` (при
+  явном `capabilities.think`; сохраняет бюджеты `config/harness.toml`), кастомный
+  `SubAgent`, `ModelCallLimit` + `BudgetFinalize` + `ToolCallLimit` +
+  `LoopGuard`, `ModelFallback` (внешний) + `ModelRetry` (внутренний), `ToolError`
+  (внешний) + `ToolRetry` (внутренний) + `ToolAttempt`, `ToolScreening` (при
+  `deps.screening`, до HITL), кастомный `HumanInTheLoop` или инспекционный,
+  `AgentToolPolicy`, `capabilities.extra_middleware`, затем `CriticalRubric`
+  (добавляется фабрикой после builder'а). Для новых middleware этот порядок
+  сохраняется только внутри их общего блока;
+- **effective-порядок** после сборки `create_deep_agent` 0.7.53 (контракт
+  `tests/contract/test_agent_middleware_order.py`): deepagents сам строит core,
+  заменяет совпавшие по `.name` слоты на месте, вставляет остальные новые
+  middleware сразу после последнего core-слота и только затем добавляет
+  profile/skills/tail:
+  1. `FilesystemMiddleware`;
+  2. `SubAgentMiddleware` (если включены native/general-purpose субагенты);
+  3. `_ParentNotifierMiddleware`;
+  4. `SummarizationMiddleware` (наш replacement остаётся в этом core-слоте);
+  5. `PatchToolCallsMiddleware`;
+  6. новые custom-middleware в builder-порядке (`ModelSteering`, `TodoList`,
+     `ContextEditing`, кастомный `SubAgent` без core-слота, `ModelCallLimit`,
+     `BudgetFinalize`, `ToolCallLimit`, `LoopGuard`, `ModelFallback`,
+     `ModelRetry`, `ToolError`, `ToolRetry`, `ToolAttempt`, `ToolScreening`,
+     кастомный `HumanInTheLoop` без base-слота, `AgentToolPolicy`,
+     `extra_middleware`, `CriticalRubric`);
+  7. profile extra-middleware: `ToolSchemaSanitizerMiddleware`,
+     `ReasoningProtocolMiddleware`, `ReasoningContentPassbackMiddleware` (когда
+     семейство требует passback), `ThinkMiddleware` (наше replacement остаётся
+     здесь даже при builder-позиции выше), `ReasoningEffortMiddleware`;
+  8. `SkillsMiddleware` (при непустом `capabilities.skills`; контент —
+     [src_agent_core_skills](src_agent_core_skills.md));
+  9. prompt-caching middleware провайдеров;
+  10. `MemoryMiddleware` (при `capabilities.memory`);
+  11. `HumanInTheLoopMiddleware` (при `interrupt_on`; replacement на месте);
+  12. `UnsupportedContentMiddleware`;
+  13. `ModelRefusalMiddleware`;
+  14. `_ToolExclusionMiddleware` (последним, если у профиля есть
+      `excluded_tools`).
 
-`create_deep_agent` сам включает `FilesystemMiddleware`, `SubAgentMiddleware`,
-`SkillsMiddleware` (при непустом `capabilities.skills`; контент —
-[src_agent_core_skills](src_agent_core_skills.md)), `MemoryMiddleware`,
-`PatchToolCallsMiddleware` и `HumanInTheLoopMiddleware`; сборщики не
-воспроизводят этот стек вручную, а заменяют нужные элементы по `.name`.
+Следствия effective-порядка: `TodoList`/`ContextEditing`/лимиты/ретраи идут
+после `PatchToolCalls`, но до profile-санитайзеров; `Think` (replacement) —
+после блока ретраев, в profile-слоте; `AgentToolPolicy` — до
+`HumanInTheLoop`; `HumanInTheLoop` — в tail deepagents, а не до
+`AgentToolPolicy`. Сборщики не воспроизводят core-стек вручную.
+
+Потоковые `message.delta`/`reasoning.delta` проходят границу
+`AgentHandle.astream`: `sanitize_stream_message` вырезает `<think>`-блоки в
+`reasoning_content` и маскирует PII в reasoning до того, как чанк увидит
+проекция событий; `ReasoningProtocolMiddleware` остаётся постобработкой
+собранного ответа модели.
 
 ### Критическая рубрика применённых критических мутаций
 
@@ -146,6 +178,24 @@ src/agent_core/agents/
   гейт. Для остальных моделей/провайдеров выбирается bind-ветка с прежним
   гейтом до скилла/поиска.
 
+### Политика durability checkpoint
+
+- `AgentRuntimeConfig.checkpoint_durability` (`AGENT_CHECKPOINT_DURABILITY`,
+  дефолт `async`) принимает `async | sync | exit`; значение нормализуется по
+  регистру, неизвестное отвергается валидатором при загрузке. `async` сохраняет
+  прежнее неблокирующее поведение, `sync` ждёт запись checkpoint до следующего
+  superstep, `exit` пишет только на выходе.
+- Effective-режим сохраняется в `AgentHandle.checkpoint_durability`, попадает в
+  `base_metadata` и лог (сборка, старт/финиш запуска и потока) без PII.
+  `AgentHandle.ainvoke/astream`, `subagents._run_subagent/_stream_subagent` и
+  нативные `CompiledSubAgent` invoke/ainvoke передают общий
+  `checkpoint_durability_of(handle)` в LangGraph; строковые литералы режима вне
+  `settings.py` не дублируются.
+- `AgentHandle.astream` в `finally` закрывает поток графа (`aclose`), поэтому
+  ранний выход потребителя тоже запускает барьер фоновых checkpoint-записей
+  LangGraph. Барьер и терминальные статусы исполнителя — в
+  [src_infrastructure_agent_runtime](./src_infrastructure_agent_runtime.md).
+
 ### Бюджет контекста
 
 - Backend агента выбирается один раз в `build_agent_at_depth`:
@@ -155,23 +205,36 @@ src/agent_core/agents/
   Прямой вызов builder с `summarization=True` без `backend`/`deps.backend`
   отклоняется `ValueError`. `_build_optional_kwargs` передаёт `backend=` в
   `create_deep_agent` из `params.backend`.
-- Суммаризатор — `deepagents.middleware.summarization.SummarizationMiddleware`
-  (`.name == 'SummarizationMiddleware'`), выгружающий вытесненную историю в
-  тот же backend. Если у модели есть `profile['max_input_tokens']`, порог и
-  удержание задаются долями `capabilities.summarization_trigger_fraction`
-  (0.75) и `summarization_keep_fraction` (0.15), а укорачивание аргументов
-  берёт `max_length`/`truncation_text` из `compute_summarization_defaults`,
-  выравнивая свой trigger/keep с этими же долями, чтобы успеть до сжатия, и
-  отключается `summarization_truncate_args=False`. Без профиля остаются
-  сообщения `summarization_trigger`/`summarization_keep`.
-- `build_ollama` выставляет `ChatOllama.profile = {'max_input_tokens': num_ctx}`
-  до кэширования, поэтому локальная модель тоже получает token-aware окно.
+- Суммаризатор — `ContextEditSummarizationMiddleware` (наследник
+  `deepagents` `SummarizationMiddleware`, `.name == 'SummarizationMiddleware'`),
+  выгружающий вытесненную историю в тот же backend. Порог по умолчанию —
+  80% окна модели (`summarization_trigger_fraction=0.8`), удержание — 15%
+  (`summarization_keep_fraction=0.15`); окно берётся из явного
+  `context_window` (capability сервера/каталога) или
+  `model.profile['max_input_tokens']`. Укорачивание аргументов использует
+  `max_length`/`truncation_text` из `compute_summarization_defaults` и те же
+  доли, отключается `summarization_truncate_args=False`. Без известного окна
+  остаются сообщения `summarization_trigger`/`summarization_keep`.
+- Общий `usage_aware_token_counter` считает токены приближённо с учётом
+  `usage_metadata` последней модели; Anthropic получает `chars_per_token=3.3`.
 - `create_context_editing_middleware` строит `ContextEditingMiddleware` с
   `ClearToolUsesEdit`: `trigger = max(1, int(max_input_tokens *
   context_editing_trigger_fraction))`, `keep = context_editing_keep`,
-  `exclude_tools = tuple(interrupt_on)`, чтобы результаты approve/reject-тулов
-  не очищались. Слой не добавляется без профиля модели или при
-  `context_editing=False`.
+  `clear_tool_inputs=True` (аргументы исходного tool call очищаются вместе с
+  результатом) и `exclude_tools = interrupt_on ∪ capabilities.side_effect_tools`.
+  Результаты HITL и side-effect инструментов не трогаются. Тот же
+  `ClearToolUsesEdit` передаётся в `ContextEditSummarizationMiddleware`: перед
+  проверкой 80%-порога суммаризации он пробует очистить старые tool results на
+  копии запроса и, если порог опустился ниже, не сжимает историю целиком. Слой
+  не добавляется без известного окна модели или при `context_editing=False`.
+  Контракт проверяет `tests/unit/agent_core/test_context_budget.py`.
+- `build_ollama` выставляет `ChatOllama.profile = {'max_input_tokens': num_ctx}`
+  до кэширования, поэтому локальная модель тоже получает token-aware окно.
+- Субагент не наследует `context_window`, `reasoning_capability` и
+  `summarization_model` родителя (`_resolve_subagent_deps` очищает их):
+  его окно и capability относятся к его собственной модели. В
+  `RunnableConfig.configurable` compiled-субагента `model_reasoning_capability`
+  заменяется capability его handle (или удаляется), а не остаётся от родителя.
 - Поля объявлены в `AgentCapabilities` и `CapabilityDefaults` и переносятся
   `resolve_with_runtime`; валидация требует
   `summarization_keep_fraction < summarization_trigger_fraction` и `keep >= 1`.
@@ -184,14 +247,19 @@ src/agent_core/agents/
 - `ToolCallLimitMiddleware` принимает `'continue' | 'error'`, а
   `ModelCallLimitMiddleware` — `'end' | 'error'`; маппинг `'end' -> 'continue'`
   выполняется в `build_middlewares`.
+- Переопределённые хуки `ModelCallLimitMiddleware.before_model/abefore_model` и
+  `ToolCallLimitMiddleware.after_model/aafter_model` сохраняют
+  `@hook_config(can_jump_to=['end'])`: без него LangChain 1.7 не строит
+  условное ребро и `jump_to='end'` теряется.
 - Необязательные аргументы `create_deep_agent` (`response_format`,
   `context_schema`, `checkpointer`, `store`) передаются только при `is not None`,
   чтобы не затирать внутренние дефолты.
 - Рекурсивная ссылка `AgentCapabilities.subagents -> SubAgentSpec -> AgentSpec`
   разрешается `model_rebuild()` в конце `settings.py`; при изменении моделей не
   забывай про этот вызов.
-- Описание инструмента делегирования, тег спанов и сообщение пустого ответа
-  вынесены в `[delegation]` (`config/agents.toml`).
+- Описание инструмента делегирования, тег спанов и сообщение пустого ответа —
+  дефолты `DelegationSection` (`AgentRuntimeConfig.delegation`; env
+  `AGENT_DELEGATION__*` или `[delegation]` в `config/agents.toml`).
 - Пользователь для инструментов берётся из `configurable.user_id`, который кладёт
   `AgentHandle`, а не из аргументов, сгенерированных моделью.
 
@@ -286,9 +354,16 @@ metadata не читает — он приходит только через `tr
   `KeyError`, `PermissionError`, `FileNotFoundError`, `NotImplementedError`):
   они уходят в `ToolErrorMiddleware`. Транзиентные (сеть, таймауты, прочие
   runtime-сбои) ретраятся.
-- `middlewares/_retry_compat.py` повторяет retry-утилиты LangChain 1.7
-  (`calculate_delay`, `default_retry_on`, `should_retry_exception`), чтобы не
-  импортировать приватный `langchain.agents.middleware._retry`.
+- `middlewares/_retry_compat.py` хранит только минимальные предикаты
+  (`default_retry_on`, `should_retry_exception`, `retry_tool_on`), потому что
+  импорт приватного `langchain.agents.middleware._retry` запрещён контрактом.
+  Циклы, backoff, `GraphBubbleUp` и `on_failure` делегируются базовым
+  `ModelRetryMiddleware`/`ToolRetryMiddleware` LangChain 1.7; локальный слой
+  добавляет только логирование и маскирование PII.
+- `ModelFallbackMiddleware` делегирует базовому LangChain 1.7 цикл перебора,
+  `fallback_on` и санитизацию провайдер-специфичных cache-полей
+  (`cache_control`, `prompt_cache_key`, session affinity); локальный слой
+  пишет `WARNING`/`ERROR` о попытках и сохраняет privacy guard `Local → Cloud`.
 
 ## Саб-агенты
 
@@ -317,10 +392,17 @@ metadata не читает — он приходит только через `tr
   деградации уже записана.
 - `SubAgentSpec.inherit_tool_names` — allow-list инструментов родителя при
   `inherit_tools=True`. Пустой кортеж означает «не наследовать ничего»;
-  `reviewer` не может наследовать side-effect/`execute` (валидатор):
-  наследование — только allow-list ∩ read-only. Наследование снимает
-  `extras['defer_loading']` с копии инструмента: deferred-флаг — представление
-  родителя, а субагент не получает родительский `ToolSearchMiddleware`/скилл.
+  наследовать side-effect/interrupt-инструменты запрещено **любому**
+  `SubAgentSpec` (не только `reviewer`): валидатор спеки и runtime-фильтр
+  `_inherited_tools` отсекают их по `capabilities.side_effect_tools` +
+  `interrupt_on`, даже если спек изменён через `model_copy`/инъекцию.
+  Наследование снимает `extras['defer_loading']` с копии инструмента:
+  deferred-флаг — представление родителя, а субагент не получает родительский
+  `ToolSearchMiddleware`/скилл.
+- `SubAgentSpec.mode='fork'` поддержан только при `subagent_mode='native'`:
+  `tools`/`both` публикуют изолированный `task_<name>` без истории родителя,
+  поэтому сборка с fork в этих режимах падает с `ValueError`, а не подменяет
+  режим молча.
 - `AgentCapabilities.allow_shell_execute` субагента передаётся в его
   `AgentToolPolicyMiddleware`: `False` скрывает `execute` даже при shell-бэкенде,
   `True` оставляет инструмент; `filesystem_mode` фильтрует ФС-инструменты
@@ -339,7 +421,7 @@ metadata не читает — он приходит только через `tr
   построить предложение (`propose_*`, write/destructive MCP). Иначе run
   честно завершается `failed(proposal_unavailable)`, а не применяет действие.
 - Саб-агент не наследует историю сообщений (режим `isolated`); родителю
-  возвращается только финальный текст. Тег спанов — `[delegation].tag`.
+  возвращается только финальный текст. Тег спанов — `AgentRuntimeConfig.delegation.tag`.
 - Нативный `CompiledSubAgent` оборачивается в `_wrap_compiled_subagent`:
   `_invoke_async` читает субагента `astream(stream_mode=['messages','values'])`,
   чтобы отдать видимый текст и reasoning фрагментами, а не одним ответом.
@@ -353,30 +435,65 @@ metadata не читает — он приходит только через `tr
   `app.proposals.origin_subagent`, чтобы карточка HITL показала владельца
   вопроса. Вложенная делегация сохраняет самого глубокого субагента.
 
+### Учёт usage субагентов
+
+- Исполнитель привязывает к запуску `UsageLedger`
+  (`src/infrastructure/agent_runtime/usage.py`) через `ContextVar`-мост
+  `bind_usage_ledger`/`reset_usage_ledger` в `subagents.py`; сброс идёт в
+  `finally`, поэтому следующий запуск в том же контексте не видит чужой ledger.
+  Родительская проекция и субагенты пишут в один ledger; дедупликация — по
+  стабильному `message.id` либо хэшу usage, поэтому поток `messages`, снимок
+  `values` и финальное состояние не удваивают токены.
+- `_run_subagent` (tools-режим, `ainvoke`), `_stream_subagent` (native-стрим) и
+  нативные `CompiledSubAgent` invoke/ainvoke извлекают `usage_metadata` либо
+  `response_metadata.token_usage` сообщений субагента и передают их с
+  provider/model из `handle.provider`/`handle.model_name`. Если в
+  `response_metadata` есть фактическая `model_name`/`model_provider` (включая
+  fallback-модель, когда провайдер её сообщает), бакет уточняется best-effort;
+  без метаданных остаётся модель handle.
+- Токены раскладываются по бакетам `(provider, model)`; root-токены родителя
+  учитываются отдельно для его стоимости. `max_total_tokens` проверяется и при
+  добавлении usage субагента: превышение сразу помечает запуск
+  `degraded(token_budget)`. `price_hook`/`bucket_cost_usd` — заготовка для
+  будущего расчёта стоимости субагентов; текущий `cost_usd` запуска считается
+  только по root-токенам родителя, чтобы не выдавать неполную сумму по чужому
+  тарифу за полную.
+
 ## Прикладные инструменты (ACI) и HITL
 
 Спеки декларативны, инструменты подключает composition root
 (`src/bootstrap/tools/tool_catalog.py` + `tool_bundles.py`): разметка
 критичности живёт в `TOOL_CRITICALITY`, side-effect-множество собирается из
-неё; HITL-инструменты объявляются в `interrupt_on` спеки, а кандидаты памяти
-(`propose_memory`/`propose_procedure`) остаются side-effect без interrupt
-(подтверждение кандидата — отдельным действием UI/памяти).
+неё; HITL-инструменты объявляются в `interrupt_on` спеки, а inbox-заметка
+памяти (`propose_memory_note`) остаётся side-effect без interrupt
+(подтверждение заметки — решением пользователя и куратором, не графом).
 
 | Инструмент | Effect | Критичность | Где истина |
 |---|---|---|---|
-| `propose_memory` | write (кандидат, подтверждение вне графа) | `side-effect` | `MemoryService` + подтверждение |
-| `propose_procedure` | write (кандидат, подтверждение вне графа) | `side-effect` | procedural-память + подтверждение |
+| `search_memory` | read-only | `optional` | активные файлы памяти (`MemoryWorkspaceService`) |
+| `propose_memory_note` | write только в inbox | `side-effect` | `MemoryInboxService`, куратор активирует отдельно |
 | `propose_support_issue` | write (HITL при publisher) | `side-effect` | черновик обращения + подтверждение |
 
 Внутри `ToolRetryMiddleware` стоит `ToolAttemptMiddleware`: он видит каждую
 попытку, которую библиотека иначе скрывает, и передаёт номер через
 `ContextVar`. Без привязанного приёмника он прозрачен.
 
-Память (`search_memory`, `propose_memory`, `propose_procedure`), веб-поиск,
+Память при `FileMemoryConfig.enabled` — read-only файлы пользователя:
+`/memory/` (активная ревизия через `UserMemoryBackend`), `/input/`
+(исходные файлы через `InputFilesBackend`), `/product-memory/` (пакованная
+продуктовая библиотека, ядро `PRODUCT.md` также инжектируется в system prompt
+как `<product_memory trust_level="reference_data">`); пользовательские скиллы
+`/skills/user/` монтируются только `assistant` и его саб-агентам.
+Инструменты — `search_memory` и `propose_memory_note` (заметка в inbox, не
+каноническая память). Наборы задаёт `tool_bundles.py` (`BUNDLES` / совместимый алиас
+`FILE_MEMORY_BUNDLES`); при `FILE_MEMORY_ENABLED=false` маршруты `/memory/`,
+`/input/` не монтируются, а `search_memory`/`propose_memory_note` остаются в
+наборе и возвращают честный `degraded`/`disabled` envelope. Веб-поиск,
 поддержка и пользовательские MCP-инструменты подключаются тем же composition
-root'ом из `src/bootstrap/tools/{memory,search,support,user_mcp}_tools.py`.
-Envelope у всех общий; критичность инструментов чтения — `optional`/`required`,
-side-effect — `side-effect`. Наборы задаются `tool_bundles.py` по именам.
+root'ом из `src/bootstrap/tools/{search,support,user_mcp}_tools.py` и
+`src/bootstrap/tools/file_memory_tools.py`. Envelope у всех общий; критичность
+инструментов чтения — `optional`/`required`, side-effect — `side-effect`
+(`propose_memory_note` — `side-effect` без HITL, только inbox).
 
 Контракт ответа — канонический `build_envelope` в
 `src/application/shared/envelope.py`: `ENVELOPE_KEYS` = `status`, `data`,
@@ -397,9 +514,9 @@ side-effect — `side-effect`. Наборы задаются `tool_bundles.py` �
 формируются на сервере. HITL-инструменты (`propose_support_issue` при
 включённом GitHub-publisher, write/destructive MCP) объявлены в `interrupt_on`:
 LangGraph прерывается до записи, executor создаёт durable `Proposal`, UI
-принимает решение, `ResumeRunUseCase` возобновляет граф. Кандидаты памяти
-(`propose_memory`/`propose_procedure`) входят в `HITL_EXEMPT_SIDE_EFFECTS` и
-подтверждаются отдельным действием. Инструмент сам данные не мутирует.
+принимает решение, `ResumeRunUseCase` возобновляет граф. Inbox-заметка памяти
+(`propose_memory_note`) входит в `HITL_EXEMPT_SIDE_EFFECTS` и подтверждается
+отдельным действием. Инструмент сам данные не мутирует.
 Подробности — [durable HITL](./src_application_hitl.md).
 
 ## Тесты
@@ -414,6 +531,16 @@ LangGraph прерывается до записи, executor создаёт dura
 - `tests/unit/agent_core/test_critical_rubric.py` — матрица триггеров,
   фиксированная рубрика, ревизия при `max_iterations=2`, деградация грейдера,
   HITL/resume, флаг, шаг бюджета и отсутствие PII в логах;
+- `tests/unit/agent_core/test_checkpoint_durability.py` — конфиг/env durability,
+  проброс во все вызовы графа и субагентов, барьер закрытия потока, ошибка
+  записи checkpoint и пауза HITL без `completed`/`awaiting_decision`;
+- `tests/unit/agent_core/test_subagent_usage.py` — usage субагентов в ledger:
+  tools/native, дедупликация `messages`+`values`, разные provider/model;
+- `tests/unit/infrastructure/test_usage_ledger.py` — бакеты, price hook,
+  дедупликация по id/хэшу usage и немедленная пометка `token_budget`;
+- `tests/unit/test_subagent_usage_accounting.py` — сумма usage субагента в
+  `run.terminal.usage`/`RunMetrics`, деградация `max_total_tokens` и сохранение
+  root-стоимости родителя;
 - `tests/unit/agent_core/` — retry-классы, capabilities, декларативные
   саб-агенты; `test_subagents.py` — собственная модель субагента по
   `provider`/`model_params` против `default_model` родителя;

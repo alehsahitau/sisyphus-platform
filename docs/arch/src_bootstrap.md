@@ -10,7 +10,7 @@ src/bootstrap/
 ├── __init__.py       # публичный API: AppContainer, create/get/reset_app_container
 ├── container.py      # AppContainer: поля, ensure_runtime_ready, процессный синглтон
 ├── factories/
-│   ├── assembly.py   # линейная сборка create_app_container + memory-extractor
+│   ├── assembly.py   # линейная сборка create_app_container
 │   ├── auth.py       # build_auth: throttle, сессии, пароли, CLI-токены
 │   ├── engagement.py # build_engagement/build_support: уведомления, цели, агент поддержки
 │   ├── agent_stack.py # build_agent_stack: LLM/MCP-сервисы, middleware deps, регистрация спек
@@ -18,6 +18,7 @@ src/bootstrap/
 │   ├── agent_options.py # продуктовый каталог агентов для UI
 │   ├── research.py   # build_research_services/build_research_progress: фоновые исследования
 │   ├── screening.py  # build_screening: определения задач и wiring middleware
+│   ├── decision_models.py # build_decision_models: классификатор, политика, router/auto-mode middleware
 │   ├── speech.py     # create_transcription_service: прикладной фасад локального STT
 │   ├── sandbox_workers.py # сборка code_worker/data/doc-analyst и with_sandbox_workers
 │   ├── web_access.py # build_public_web и build_web_search_service для web-tools/benchmark
@@ -26,16 +27,16 @@ src/bootstrap/
 │   ├── runs.py       # RunStackDeps/RunStack и build_run_stack для обоих этапов
 │   └── mcp.py        # discovery MCP, декорация спек (HITL, required tools)
 ├── entrypoints/
-│   ├── _common.py    # общие коды выхода (EXIT_UNAVAILABLE=2, EXIT_ALREADY_RUNNING=4), unified-флаг, _lock_dsn/_memory_config
+│   ├── _common.py    # общие коды выхода (EXIT_UNAVAILABLE=2, EXIT_ALREADY_RUNNING=4), unified-флаг, _lock_dsn
 │   ├── worker.py     # durable run-worker (python -m src.bootstrap.entrypoints.worker)
-│   ├── memory_worker.py # extraction worker (python -m src.bootstrap.entrypoints.memory_worker)
-│   ├── task_worker.py # unified task-worker: run + memory jobs в одном процессе (оба lock)
+│   ├── memory_worker.py # куратор файловой памяти (python -m src.bootstrap.entrypoints.memory_worker)
+│   ├── task_worker.py # unified task-worker: run + куратор памяти (оба lock)
 │   ├── runtime_warmup.py # прогрев провайдеров и базовых графов до первого хода
 │   ├── disable_user.py # CLI выключения аккаунта с отзывом сессий (требует PostgreSQL)
 │   └── create_user.py # CLI provisioning через контейнер (требует PostgreSQL)
 ├── tools/
 │   ├── tool_catalog.py # TOOL_CRITICALITY и side-effect-множество инструментов
-│   ├── memory_tools.py # search_memory/propose_memory/propose_procedure
+│   ├── file_memory_tools.py # search_memory и propose_memory_note (inbox)
 │   ├── search_tools.py # веб-поиск за одним инструментом
 │   ├── support_tools.py # read-only справка и диагностика запуска для агента поддержки
 │   ├── user_mcp_tools.py # инструменты пользовательских MCP-серверов
@@ -49,6 +50,8 @@ src/bootstrap/
 ├── support/
 │   └── proposals.py  # SupportProposalGateway: серверный черновик обращения в GitHub
 ├── agents/
+│   ├── product_memory.py # блок PRODUCT.md в system prompt и /product-memory/
+│   ├── user_skills.py # список reserved-имён, /skills/user/ и capability user_skills
 │   └── user_agents.py # per-user граф с MCP-инструментами и LRU-кэшем
 └── factories/
     └── … # assembly, mcp, persistence, runs, speech, storage
@@ -62,16 +65,15 @@ src/bootstrap/
 3. `create_app_container(persistence=handle, storage=bundle)` строит use cases,
    `RunCoordinator`, инструменты и `AppContainer` один раз; оба аргумента
    обязательны. `AppContainer.__post_init__` проверяет обязательные поля и
-   называет незаполненное. Ошибка сборки LLM-extractor при включённом
-   извлечении памяти логируется `ERROR` и деградирует на детерминированный
-   baseline (`assembly._memory_extractor`), не останавливая старт. Доменные блоки собираются
-   фабриками в прежнем порядке: `build_auth` → `build_engagement` →
+   называет незаполненное. Доменные блоки собираются фабриками в прежнем
+   порядке: `build_auth` → `build_engagement` →
    `build_internal_mcp(tool_map)` → `build_agent_stack` (включая
-   `build_screening`) → `build_support` → `build_run_stack`; каждая получает
-   явные порты и возвращает собранные объекты, инлайн-блоков сборки в
-   контейнере нет. Внутренний MCP-шлюз создаётся до `build_agent_stack`,
-   передаётся туда и в `build_support` как локальная зависимость: он не поле
-   `AppContainer` и не доступен UI/API как прикладная поверхность.
+   `build_screening` и `build_decision_models`) → `build_support` →
+   `build_run_stack`; каждая получает явные порты и возвращает собранные
+   объекты, инлайн-блоков сборки в контейнере нет. Внутренний MCP-шлюз
+   создаётся до `build_agent_stack`, передаётся туда и в `build_support` как
+   локальная зависимость: он не поле `AppContainer` и не доступен UI/API как
+   прикладная поверхность.
 4. `ensure_runtime_ready()` выполняет MCP-discovery, bootstrap-пользователя,
    reconcile/TTL и health-check провайдера. Пул и адаптеры он не создаёт и не
    переключает.
@@ -95,6 +97,28 @@ src/bootstrap/
    UI-адаптер (`ui_reflex/i18n/catalog`), entrypoints `worker`/`memory_worker`/
    `task_worker` и session-fixture `tests/conftest.py`; файловый I/O в
    application запрещён `tests/contract/test_application_no_file_io.py`.
+6a. `build_decision_models` загружает `DECISION_MODELS_*`; при `enabled=true`
+   создаёт классификатор (`typesafe`/`openai`/`google`), политику с kill switch
+   и бюджетом вызовов, а middleware router/auto-mode передаёт в
+   `MiddlewareDependencies.extra_middleware` (только read-only allowlist, без
+   HITL и side-effect инструментов). Ошибка конфигурации выключает слой с
+   `WARNING` и не останавливает старт; политика доступна в контейнере как
+   `decision_models_runtime`. Подробности — [decision_models](./decision_models.md).
+7. При `FILE_MEMORY_ENABLED=true` composition root собирает
+   `memory_workspace_service`, `memory_inbox_service`, `user_skills_service`
+   (`bootstrap/agents/user_skills.py`) и `memory_ui_service`; при
+   `curator_active=true` — ещё `MemoryCurationService` с адаптерами
+   `RegistryMemoryCuratorAgent` и `AgentCoreProductMemorySource`
+   (`src/infrastructure/agent_runtime/memory_curator.py`). Для per-user графов
+   собирается composite backend с `/memory/`, `/input/` и `/skills/user/`
+   (последний — только `assistant` и его саб-агентам), а продуктовая память
+   даёт блок `<product_memory>` и `/product-memory/`. В контейнере выставлены
+   прикладные поля `memory_ui_service`, `request_memory_curation_use_case`,
+   `get_memory_curation_status_query` и `memory_curation_service`; worker'ы
+   поднимают curation-loop внутри memory-lock. При `FILE_MEMORY_ENABLED=false`
+   сервисы `None`, маршруты `/memory/`/`/input/`/`/skills/user/` не монтируются,
+   память выключена честно, use case отвечает `disabled`, а инструменты памяти —
+   `degraded`/`disabled`.
 
 Тестовый контейнер собирается `tests.support.container.build_test_container`:
 он передаёт memory-handle и `StorageBundle` из `tests.support.storage`.
@@ -113,7 +137,8 @@ AGENTS.md).
 
 ## Provisioning пользователя
 
-Bootstrap-пользователь из `SISYPHUS_BOOTSTRAP_*` создаётся при первом
+Bootstrap-пользователь из `SISYPHUS_BOOTSTRAP_*` (`RuntimeEnvConfig`, дефолты
+`usr_admin`/`admin`, пароль расшифровывается из `enc:`) создаётся при первом
 `ensure_runtime_ready` (login или `/readyz`). В `APP_ENV=prod` роль `admin`
 запрещена без `SISYPHUS_BOOTSTRAP_ALLOW_ADMIN=1`, а `scripts/ops/production_preflight.py`
 требует, чтобы логин и пароль bootstrap не были заданы в env:
@@ -148,8 +173,9 @@ handle не PostgreSQL: in-memory пользователь не пережива
   `max_audio_bytes` и `transcribe`; `factories/speech.py` оборачивает
   `WhisperTranscriber` и его `SpeechConfig`, поэтому UI `/api/transcribe` не
   читает конфигурацию инфраструктурного адаптера.
-- Один run-worker по умолчанию (multi — по флагу) и отдельный memory-worker —
-  [worker_instances](./worker_instances.md).
+- Один run-worker по умолчанию (multi — по флагу) и отдельный memory-worker
+  (куратор файловой памяти, opt-in) — [worker_instances](./worker_instances.md);
+  unified `task-worker` совмещает run и curation-loop под memory-lock.
 - Инструменты подключаются здесь, спеки остаются декларативными.
 - При активном sandbox `build_agent_stack` через `sandbox_workers.py`
   добавляет к продуктовым спекам `code_worker`, `data_analyst` и
@@ -163,13 +189,15 @@ handle не PostgreSQL: in-memory пользователь не пережива
 - Read-only агент поддержки регистрируется условно: после сборки
   `RunRepositoryPort`/`RunEventStorePort` и только при
   `FeatureConfig.support_assistant is FeatureState.ON`. Инструменты
-  поддержки собираются после run-портов, а не через продуктовый `tool_map`, и
+  поддержки собираются после run-портов, а не через доменный `tool_map`, и
   добавляются в общий внутренний MCP-шлюз отдельным scope строго из
   `search_product_docs`/`get_run_diagnostics` (+ `propose_support_issue` при
   настроенном публикаторе); его обёртки — единственное, что видит спека.
   При `off`/`soon` агента нет в реестре и пункт «Помощь» в UI скрыт или неактивен.
   Если настроен `SupportConfig.github` и есть PAT, в спеку добавляется
   `propose_support_issue` с `interrupt_on`; без токена агент остаётся read-only.
+  `build_support` возвращает `SupportRuntime(gateway, publisher)`, а
+  `AppContainer.aclose()` закрывает общий `httpx.AsyncClient` publisher'а.
 - Внутренний in-process MCP-шлюз (`factories/internal_mcp.py`) регистрирует
   все доменные tools `tool_map`, задаёт scope `assistant` (полный bundle) и
   `research_assistant` (read-only bundle), а позже — отдельный scope
@@ -194,5 +222,8 @@ handle не PostgreSQL: in-memory пользователь не пережива
 `tests/unit/agent_core/`,
 `tests/contract/test_clean_architecture_contracts.py`,
 `tests/unit/test_worker_entrypoint.py`,
-`tests/unit/test_memory_worker_entrypoint.py`,
+`tests/unit/test_memory_curation_worker_entrypoints.py`,
+`tests/unit/bootstrap/test_file_memory_wiring.py`,
+`tests/unit/bootstrap/test_user_skills_wiring.py`,
+`tests/unit/test_task_worker_entrypoint.py`,
 `tests/unit/test_create_user_entrypoint.py`.

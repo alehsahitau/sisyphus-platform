@@ -25,6 +25,14 @@ from typing import TYPE_CHECKING
 
 from src.application.errors import InvalidCommandError, SourceUnavailableError
 from src.application.search.dto import SearchResponse
+from src.application.search.limits import (
+    DEFAULT_CIRCUIT_COOLDOWN_SEC,
+    DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+    DEFAULT_EXA_CALLS_PER_CONVERSATION,
+    DEFAULT_MAX_SEARCH_QUERY_CHARS,
+    DEFAULT_RESULTS_PER_CALL,
+    Freshness,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -51,11 +59,11 @@ class SearchPolicy:
         circuit_cooldown_sec: Пауза провайдера после открытия предохранителя.
     """
 
-    exa_calls_per_conversation: int = 6
-    results_per_call: int = 10
-    max_query_chars: int = 300
-    circuit_failure_threshold: int = 3
-    circuit_cooldown_sec: float = 600.0
+    exa_calls_per_conversation: int = DEFAULT_EXA_CALLS_PER_CONVERSATION
+    results_per_call: int = DEFAULT_RESULTS_PER_CALL
+    max_query_chars: int = DEFAULT_MAX_SEARCH_QUERY_CHARS
+    circuit_failure_threshold: int = DEFAULT_CIRCUIT_FAILURE_THRESHOLD
+    circuit_cooldown_sec: float = DEFAULT_CIRCUIT_COOLDOWN_SEC
 
 
 @dataclass(slots=True)
@@ -83,7 +91,7 @@ class WebSearchService:
         conversation_id: str,
         user_id: str,
         query: str,
-        freshness: str = 'any',
+        freshness: Freshness = 'any',
         include_domains: tuple[str, ...] = (),
         search_type: str = 'web',
     ) -> SearchResponse:

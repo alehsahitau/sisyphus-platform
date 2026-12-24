@@ -2,7 +2,7 @@
 
 Проверяются пользовательские порты вне базового среза: цели, уведомления,
 оценки ответов, ссылки на разговор, durable HITL с UoW, каталог LLM-провайдеров
-и очередь memory jobs. Ожидания записаны один раз и не ветвятся по backend:
+. Ожидания записаны один раз и не ветвятся по backend:
 расхождение — дефект двойника или адаптера, а не повод ослабить проверку.
 """
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import asyncpg
 import pytest
@@ -32,7 +32,6 @@ from src.application.errors import (
     VersionConflictError,
 )
 from src.application.events import RunStatus
-from src.application.memory.dto import MEMORY_JOB_MAX_ATTEMPTS, MemoryJob
 from src.application.notifications.dto import NotificationCursor
 from src.application.runs.dto import RunRecord
 from src.domain.goal import Goal, GoalStatus
@@ -181,18 +180,6 @@ def _provider(*, provider_id: str, user_id: str, created_at: datetime, label: st
         compatibility=LLMCompatibility.OPENAI_CHAT,
         default_model='glm-5.3',
         models=('glm-5.3', 'kimi-k3'),
-        created_at=created_at,
-        updated_at=created_at,
-    )
-
-
-def _job(*, job_id: UUID, user_id: str, segment: str, created_at: datetime) -> MemoryJob:
-    """Собрать memory job для очереди extraction."""
-    return MemoryJob(
-        job_id=job_id,
-        user_id=user_id,
-        source_segment_id=segment,
-        memory_epoch=0,
         created_at=created_at,
         updated_at=created_at,
     )
@@ -1117,238 +1104,6 @@ def test_user_llm_provider_repository_parity(
     async def _run() -> None:
         if registry is not None:
             _register_cleanup(registry, ns, 'DELETE FROM app.user_llm_providers WHERE user_id LIKE $1')
-        async with parity_storage(backend, pool_factory=pool_factory) as storage:
-            await _scenario(storage)
-
-    selector_run(_run())
-
-
-@pytest.mark.parametrize('backend', PARITY_BACKENDS, ids=PARITY_BACKENDS)
-def test_memory_job_repository_parity(  # noqa: PLR0915 - линейный parity-сценарий порта
-    backend: ParityBackend,
-    run_namespace: Any,
-    selector_run: Callable[[Any], Any],
-    request: pytest.FixtureRequest,
-) -> None:
-    """Lease, stale-write guard, reopen failed и suppression-маркеры."""
-    pool_factory, registry = _db_fixtures(backend, request)
-    connect = request.getfixturevalue('asyncpg_connect') if backend == 'postgres' else None
-    ns = run_namespace
-
-    async def _scenario(storage: StorageBundle) -> None:  # noqa: PLR0915 - линейный parity-сценарий порта
-        jobs = storage.memory_jobs
-        memory = storage.memory
-        user = ns.user('ports-jobs')
-        prefix = ns.name('')
-
-        def _owned(items: list[MemoryJob]) -> list[MemoryJob]:
-            return [item for item in items if item.user_id == user and item.source_segment_id.startswith(prefix)]
-
-        # Arrange: enqueue по сегменту идемпотентен, пока задача не завершена.
-        job_one = _job(
-            job_id=uuid4(),
-            user_id=user,
-            segment=ns.name('seg-1'),
-            created_at=_NOW,
-        )
-        enqueued = await jobs.enqueue(job_one)
-        assert enqueued is not None
-        assert enqueued.job_id == job_one.job_id
-        assert enqueued.status == 'pending'
-        assert await jobs.enqueue(replace(job_one, job_id=uuid4())) is None
-        pending_items = _owned(await jobs.list_pending(now=_NOW, limit=100))
-        assert [item.job_id for item in pending_items] == [job_one.job_id]
-
-        # Act: активный lease блокирует повторный claim, после истечения — снова доступен.
-        lease = _NOW + timedelta(minutes=5)
-        assert (
-            await jobs.try_mark_running(
-                job_id=job_one.job_id,
-                now=_NOW,
-                expected_updated_at=pending_items[0].updated_at,
-                lease_until=lease,
-            )
-            is True
-        )
-        assert (
-            await jobs.try_mark_running(
-                job_id=job_one.job_id,
-                now=_NOW + timedelta(seconds=1),
-                expected_updated_at=pending_items[0].updated_at,
-                lease_until=lease,
-            )
-            is False
-        )
-        claimed = await jobs.get(job_id=job_one.job_id)
-        assert claimed is not None
-        assert claimed.status == 'running'
-        assert claimed.attempts == 1
-        assert _owned(await jobs.list_pending(now=_NOW + timedelta(minutes=1), limit=100)) == []
-        reopened_list = _owned(await jobs.list_pending(now=lease + timedelta(seconds=1), limit=100))
-        assert [item.job_id for item in reopened_list] == [job_one.job_id]
-
-        # Arrange: задача перехвачена после истечения lease; старый владелец не пишет.
-        stale = reopened_list[0]
-        reclaimed_at = lease + timedelta(seconds=1)
-        second_lease = lease + timedelta(minutes=5)
-        assert (
-            await jobs.try_mark_running(
-                job_id=job_one.job_id,
-                now=reclaimed_at,
-                expected_updated_at=stale.updated_at,
-                lease_until=second_lease,
-            )
-            is True
-        )
-        assert (
-            await jobs.mark_completed(
-                job_id=job_one.job_id,
-                now=reclaimed_at + timedelta(seconds=1),
-                expected_updated_at=_NOW,
-                expected_lease_until=lease,
-            )
-            is False
-        )
-        assert (
-            await jobs.mark_completed(
-                job_id=job_one.job_id,
-                now=reclaimed_at + timedelta(seconds=2),
-                expected_updated_at=reclaimed_at,
-                expected_lease_until=second_lease,
-            )
-            is True
-        )
-        completed = await jobs.get(job_id=job_one.job_id)
-        assert completed is not None
-        assert completed.status == 'completed'
-        assert completed.attempts == 2
-
-        # Act: после лимита попыток failed-сегмент переоткрывается новым enqueue.
-        job_two = _job(
-            job_id=uuid4(),
-            user_id=user,
-            segment=ns.name('seg-2'),
-            created_at=_NOW + timedelta(minutes=10),
-        )
-        assert await jobs.enqueue(job_two) is not None
-        current = await jobs.get(job_id=job_two.job_id)
-        assert current is not None
-        now = _NOW + timedelta(minutes=11)
-        for _ in range(MEMORY_JOB_MAX_ATTEMPTS):
-            assert (
-                await jobs.try_mark_running(
-                    job_id=job_two.job_id,
-                    now=now,
-                    expected_updated_at=current.updated_at,
-                    lease_until=now + timedelta(minutes=1),
-                )
-                is True
-            )
-            claimed_two = await jobs.get(job_id=job_two.job_id)
-            assert claimed_two is not None
-            assert (
-                await jobs.mark_failed(
-                    job_id=job_two.job_id,
-                    error='err',
-                    now=now + timedelta(seconds=1),
-                    expected_updated_at=claimed_two.updated_at,
-                    expected_lease_until=claimed_two.lease_until,
-                )
-                is True
-            )
-            current = await jobs.get(job_id=job_two.job_id)
-            assert current is not None
-            now = now + timedelta(minutes=2)
-        assert current.status == 'failed'
-        assert current.attempts == MEMORY_JOB_MAX_ATTEMPTS
-        assert current.last_error == 'err'
-        replacement_id = uuid4()
-        reopened = await jobs.enqueue(
-            _job(
-                job_id=replacement_id,
-                user_id=user,
-                segment=ns.name('seg-2'),
-                created_at=_NOW + timedelta(minutes=30),
-            )
-        )
-        assert reopened is not None
-        assert reopened.job_id == replacement_id
-        assert reopened.status == 'pending'
-        assert reopened.attempts == 0
-        assert await jobs.get(job_id=job_two.job_id) is None
-        stored_reopened = await jobs.get(job_id=replacement_id)
-        assert stored_reopened is not None
-        assert stored_reopened.status == 'pending'
-
-        # Arrange: пользователь на паузе записи не получает claimable-задачу.
-        job_three = _job(
-            job_id=uuid4(),
-            user_id=user,
-            segment=ns.name('seg-3'),
-            created_at=_NOW + timedelta(minutes=35),
-        )
-        assert await jobs.enqueue(job_three) is not None
-        await memory.set_controls(user_id=user, read_paused=False, write_paused=True, now=_NOW)
-        paused_ids = [item.job_id for item in _owned(await jobs.list_claimable(now=_NOW, limit=100))]
-        assert job_three.job_id not in paused_ids
-        pending_ids = [item.job_id for item in _owned(await jobs.list_pending(now=_NOW, limit=100))]
-        assert job_three.job_id in pending_ids
-        await memory.set_controls(user_id=user, read_paused=False, write_paused=False, now=_NOW + timedelta(minutes=1))
-        resumed_ids = [item.job_id for item in _owned(await jobs.list_claimable(now=_NOW, limit=100))]
-        assert job_three.job_id in resumed_ids
-
-        # Act: suppression-маркеры действуют до срока и вычищаются истёкшие.
-        expires_at = _NOW + timedelta(hours=1)
-        segment = ns.name('seg-suppress')
-        await jobs.suppress(
-            user_id=user,
-            source_segment_id=segment,
-            slot_key='slot',
-            now=_NOW,
-            expires_at=expires_at,
-        )
-        assert await jobs.is_suppressed(user_id=user, source_segment_id=segment, slot_key='slot', now=_NOW) is True
-        assert (
-            await jobs.is_suppressed(
-                user_id=user,
-                source_segment_id=segment,
-                slot_key='slot',
-                now=expires_at + timedelta(seconds=1),
-            )
-            is False
-        )
-        markers = ((ns.name('seg-m1'), 'slot-a'), (ns.name('seg-m2'), 'slot-b'))
-        await jobs.suppress_many(user_id=user, markers=markers, now=_NOW, expires_at=expires_at)
-        for segment_id, slot_key in markers:
-            assert (
-                await jobs.is_suppressed(user_id=user, source_segment_id=segment_id, slot_key=slot_key, now=_NOW)
-                is True
-            )
-        await jobs.purge_suppressions(now=expires_at + timedelta(seconds=1))
-        assert (
-            await jobs.is_suppressed(
-                user_id=user,
-                source_segment_id=segment,
-                slot_key='slot',
-                now=expires_at + timedelta(seconds=1),
-            )
-            is False
-        )
-        for segment_id, slot_key in markers:
-            assert (
-                await jobs.is_suppressed(
-                    user_id=user,
-                    source_segment_id=segment_id,
-                    slot_key=slot_key,
-                    now=expires_at + timedelta(seconds=1),
-                )
-                is False
-            )
-
-    async def _run() -> None:
-        if registry is not None:
-            _register_cleanup(registry, ns, 'DELETE FROM app.users WHERE user_id LIKE $1')
-            await _ensure_users(connect, ns.user('ports-jobs'))
         async with parity_storage(backend, pool_factory=pool_factory) as storage:
             await _scenario(storage)
 

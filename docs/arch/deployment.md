@@ -8,11 +8,11 @@
 
 | | Локальный | Prod-like |
 |---|---|---|
-| Запуск | `make up` | `docker compose -f compose.prod-like.yml up -d --build` |
+| Запуск | `make up` | `docker compose --env-file environment/.env.prod -f compose.prod-like.yml up -d --build` |
 | UI | `http://127.0.0.1:8913` | `https://localhost:8443` (self-signed) |
 | PostgreSQL | `127.0.0.1:5432` | `127.0.0.1:55432`, приложение — через PgBouncer `56432` |
 | Phoenix | `http://127.0.0.1:6006` | `http://127.0.0.1:16006` + TLS-прокси внутри сети |
-| S3 (исходные файлы) | `s3` профиль `storage`, `127.0.0.1:8333`, `backend=s3` | `s3:8333` только внутри сети + one-shot `storage-init` |
+| S3 (исходные файлы, память, inbox, skills) | `s3` профиль `storage`, `127.0.0.1:8333`, `backend=s3` | `s3:8333` только внутри сети + one-shot `storage-init` |
 | DB-роли | одна dev-роль | owner / migrator (DDL) / runtime (DML) |
 
 Ход исполняет только режим `worker`: UI принимает запуск durable-записью и не
@@ -29,9 +29,12 @@ S3-совместимое хранилище (`s3`, SeaweedFS) живёт в п�
 `make reflex-run` работает без него на `backend=postgres`, `make up` поднимает
 сервис, выставляет `STORAGE_BACKEND=s3` и endpoint `http://127.0.0.1:8333`
 дочерним процессам. Порт dev-стенда — только `127.0.0.1:8333`; креды берутся из
-`SISYPHUS_S3_ACCESS_KEY`/`SISYPHUS_S3_SECRET_KEY`. На prod-like сервис не
-публикует порт, а one-shot `storage-init` идемпотентно создаёт бакет
-`sisyphus-files` и lifecycle `Expiration.Days=3`; `ui`, `run-worker-*` и
+`STORAGE_S3__ACCESS_KEY`/`STORAGE_S3__SECRET_KEY` (единый источник для
+приложения и compose; legacy-алиас `SISYPHUS_S3_*` поддерживается dev_stack и
+preflight). На prod-like сервис не публикует порт, а one-shot `storage-init`
+идемпотентно создаёт бакет `sisyphus-files` и проверяет отсутствие опасного
+lifecycle (глобальный TTL не создаётся: в бакете лежит бессрочная память);
+`ui`, `run-worker-*` и
 `memory-worker` ждут `service_healthy` для `s3` и `service_completed_successfully`
 для `storage-init`. Порт, TTL и restore — [src_infrastructure_storage](./src_infrastructure_storage.md).
 
@@ -73,9 +76,14 @@ dev-шаблоном (иначе prod-файл получил бы local-зна�
   ломает compose.
 - `make up` и `make dev` передают тот же `--env-file` в
   `scripts/dev/dev_stack.py`.
-- `compose.prod-like.yml` подключает `environment/.env.prod` через `env_file`;
-  блок `environment:` сильнее файла, поэтому плейсхолдеры не перебивают значения
-  стенда. Секреты в образ и в git не попадают.
+- `compose.prod-like.yml` подключает `environment/.env.prod` через `env_file`
+  для несекретных настроек приложения. Это dev-стенд, а не production:
+  DSN/роли/сеть PgBouncer и dev-креды S3 явно заданы в блоке `environment:`
+  (он сильнее файла), потому что топология стенда отличается от шаблона
+  production; production-секреты передаёт окружение/секрет-стор, а не
+  `.env.prod`. `make stand` и ручной запуск передают
+  `--env-file environment/.env.prod` для интерполяции `${STORAGE_S3__*}` и
+  `${REFLEX_SECRET_KEY}`. Секреты в образ и в git не попадают.
 - `.dockerignore` пропускает в контекст только `environment/.env*.sample`:
   реальные `.env.local` и `.env.prod` остаются на хосте.
 
@@ -93,6 +101,7 @@ Frontend-сборка печёт предсжатые `.br` и `.gz` рядом 
 ## Весь стек в Docker одной командой
 
 ```sh
+make.exe build                  # 4 прикладных образа prod-like из текущего дерева
 make.exe stand                  # build образов + весь стенд
 make.exe stand-status           # что поднялось
 make.exe stand-logs             # follow логов
@@ -100,7 +109,14 @@ make.exe stand-down             # остановить, volumes сохраняю
 make.exe stand STAND_WORKERS=1  # всего 2 run-worker (1 фиксированный + 1 реплика)
 ```
 
-`stand` — обёртка над `docker compose -f compose.prod-like.yml up -d --build`:
+`build` собирает через `docker compose --env-file environment/.env.prod -f compose.prod-like.yml build`
+все прикладные образы: `sisyphus-migrate:prodlike`, `sisyphus-ui:prodlike`,
+`sisyphus-worker:prodlike` и `sisyphus-memory-worker:prodlike`; сторонние
+сервисы (PostgreSQL, PgBouncer, S3, Phoenix, nginx) идут по закреплённым digest
+и не пересобираются. `stand-build` — алиас `build` без запуска стенда.
+
+`stand` — обёртка над
+`docker compose --env-file environment/.env.prod -f compose.prod-like.yml up -d --build`:
 собирает `sisyphus-ui`, `sisyphus-worker`, `sisyphus-memory-worker` и
 `sisyphus-migrate` из текущего дерева и поднимает s3, postgres-app,
 postgres-phoenix, PgBouncer, migrate, storage-init, два run-worker'а,
@@ -121,7 +137,7 @@ build занимает несколько минут, потому что UI к�
 | Target | Назначение | Особенности |
 |---|---|---|
 | `worker` | run-worker | non-root `app`, Chromium в `/ms-playwright` для рендера публичных страниц (`[browser].render_js`) |
-| `memory-worker` | extraction | без Chromium и frontend |
+| `memory-worker` | куратор файловой памяти (opt-in) | без Chromium и frontend |
 | `ui` | Reflex | без Chromium; frontend компилируется на сборке; prod-процесс пересобирает bundle при старте (Bun прогрет, сеть не нужна) |
 | `migrate` | release-job | `db/`, `scripts/`, `psql`, `sh`; entrypoint `python -m scripts.db.db_release` |
 
@@ -194,8 +210,10 @@ opt-in, а не новое значение по умолчанию.
    переходит на fallback-cookie без защиты; открывай стенд только в доверенной
    сети и не переноси это на production.
 
-Порт `8913` — системная константа (E2E, devtools, Dockerfile); отдельной
-переменной для него нет намеренно.
+Порт `8913` — системная константа `DEFAULT_BACKEND_PORT` (E2E, devtools,
+Dockerfile, nginx, `dev_stack`/`lan_run`); переменной окружения для его
+переопределения нет. Дефолтный `DEFAULT_CORS_ORIGINS` содержит только loopback
+на этом порту.
 
 ## Сессии браузера Reflex 0.12 (`REFLEX_SECRET_KEY`)
 
@@ -229,41 +247,44 @@ Reflex 0.12 выдаёт каждому табу подписанную HttpOnly
 
 ## Память и пользовательские MCP на стенде
 
-Оба контура по умолчанию выключены дефолтами классов (`MemoryConfig`,
+Оба контура по умолчанию выключены дефолтами классов (`FileMemoryConfig`,
 `MCPConfig`), а не отсутствующим файлом. Включаются переменными процесса или
-`environment/.env.local` (личный стенд, в git не хранится); профильные
-оверлеи `config/memory.local.toml` и `config/mcp.local.toml` допустимы, но
-общий `config/memory.toml` включал бы контур и для `prod`.
+`environment/.env.local` (личный стенд, в git не хранится); файлов
+`config/file_memory.toml` и `config/mcp.toml` нет — значения этих подсистем
+задаются дефолтами классов и окружением.
 
-Память (`MEMORY_*`):
+Файловая память (`FILE_MEMORY_*`, мастер-флаг `FILE_MEMORY_ENABLED=false`):
 
-- `MEMORY_READ_ENABLED=true` — поиск и список; без него нельзя включить
-  `pinned`.
-- `MEMORY_WRITE_ENABLED=true` — кандидаты, правила и jobs; без него нельзя
-  включить остальные режимы записи.
-- `MEMORY_PINNED_ENABLED=true` — подтверждённые закреплённые записи попадают в
-  контекст хода.
-- `MEMORY_SEMANTIC_CANDIDATES_ENABLED=true`, `MEMORY_PROCEDURAL_ENABLED=true` —
-  кандидаты в предпочтения и правила; применяются только после подтверждения.
-- `MEMORY_EPISODIC_ENABLED=true` — эпизод из текста пользовательского
-  сообщения (до 2000 символов) пишется сразу действующим, TTL 90 дней, без
-  подтверждения. При первом старте memory-worker `reconcile` ставит jobs для
-  завершённых запусков за последние 7 дней, поэтому включение может разобрать
-  уже накопленную переписку. Это отдельное решение владельца установки.
-  Решение для этого стенда: `episodic` **включён**, `llm_extractor` — нет
-  (живая модель не поднята); включать extractor отдельно и после стабильной
-  работы baseline.
-- `MEMORY_LLM_EXTRACTOR_ENABLED=true` — заменяет детерминированный baseline
-  моделью. Недоступная модель на старте memory-worker'а даёт `WARNING` и старт
-  продолжается; ошибка сборки extractor'а даёт `ERROR` и детерминированный
-  baseline, а сбой модели в job деградирует на baseline. Включать после
-  стабильной работы baseline.
+- `FILE_MEMORY_ENABLED=true` — включает подсистему целиком: Markdown-файлы в
+  S3 (`users/<id>/memory/`, `inbox/`, `skills/`), control plane в PostgreSQL
+  (`app.memory_workspace_*`, `app.memory_inbox`, `app.memory_curation_jobs`),
+  куратора, пользовательские скиллы и `/memory/` у агента. При `false` память
+  честно выключена: сервисы не собраны, маршруты `/memory/`, `/input/` и
+  `/skills/user/` не монтируются, куратор не активен; инструменты
+  `search_memory`/`propose_memory_note` остаются в наборе и возвращают
+  `degraded`/`disabled` envelope, а UI показывает выключенное состояние.
+- `FILE_MEMORY_CURATOR_ENABLED=true` — плановый и ручной куратор (при
+  выключенном мастере остаётся декларацией). `FILE_MEMORY_CURATOR_SCHEDULE_DAYS`
+  (30), `FILE_MEMORY_CURATOR_SCAN_SECONDS` (3600),
+  `FILE_MEMORY_CURATOR_LEASE_SECONDS` (1800), `FILE_MEMORY_CURATOR_BATCH_RUNS`
+  (20), `FILE_MEMORY_CURATOR_MAX_INPUT_CHARS` (60000).
+- `FILE_MEMORY_USER_SKILLS_ENABLED=true` — пользовательские скиллы
+  `/skills/user/` у `assistant`; `FILE_MEMORY_PRODUCT_MEMORY_ENABLED=true` —
+  ядро продуктовой памяти в system prompt и `/product-memory/`.
+- Лимиты: `FILE_MEMORY_REVISION_HISTORY_LIMIT=20`,
+  `FILE_MEMORY_REVISION_RETENTION_DAYS=90`,
+  `FILE_MEMORY_MAX_MEMORY_FILE_BYTES=32768`,
+  `FILE_MEMORY_CORE_MAX_CHARS=4000`, `FILE_MEMORY_INBOX_MAX_ITEMS=50`.
 
-Запись памяти требует процесса, который обрабатывает очередь: `make worker` и
-`make memory-worker` (или `make task-worker` с
-`SISYPHUS_UNIFIED_TASK_WORKER=true`, тогда отдельный memory-worker запрещён).
-Run-worker ставит jobs после `completed`, memory-worker их исполняет и
-периодически вызывает `reconcile`; без него jobs остаются `pending`.
+Куратор работает в процессе с memory-lock: `make worker` + `make memory-worker`
+(или `make task-worker` с `SISYPHUS_UNIFIED_TASK_WORKER=true`, тогда отдельный
+memory-worker запрещён). `memory-worker` обслуживает только куратора
+(curation-loop: плановый скан раз в месяц и ручная кнопка), а не старый
+extraction; unified task-worker запускает run и curation-loop под тем же
+memory-lock. Для куратора нужен S3 (`STORAGE_BACKEND=s3`): недоступная модель
+на старте даёт `WARNING` и старт продолжается, конкретная задача завершается
+`failed` с безопасным `error_code`; ошибки модели/валидации не двигают
+watermark.
 
 Пользовательские подключения (`MCP_*`):
 
@@ -280,11 +301,13 @@ Run-worker ставит jobs после `completed`, memory-worker их испо
   снимке запуска, в БД, логи и checkpoint не попадает.
 
 Конфиг кэшируется на процесс: после изменения флагов перезапусти UI, worker и
-memory-worker. Схема `app.memories`/`app.memory_jobs` и `app.mcp_servers`
-уже входит в миграции `080_memory` и `090_mcp`; отдельных миграций для
-включения нет. Проверка: раздел «Память» показывает активные тумблеры и
-кандидатов, раздел «Подключения» — форму добавления; для полного сценария
-нужны `make.exe check-db` и `make.exe test-ui`.
+memory-worker. Схема файловой памяти — миграции `310_memory_workspace` и
+`320_memory_curator` (старые таблицы Memory v1 удалены миграцией
+`340_memory_v1_drop`, данные не переносятся); `app.mcp_servers` — `090_mcp`.
+Проверка: раздел «Память» показывает вкладки
+«Файлы»/«История»/«Предложения»/«Скиллы» и статус куратора, раздел
+«Подключения» — форму добавления; для полного сценария нужны
+`make.exe check-db` и `make.exe test-ui`.
 
 ## БД-роли и release
 
@@ -561,8 +584,11 @@ RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_upgrade_tgt \
   восстановления используйте дамп вместе с парным checksum-файлом.
 - **S3 вне дампа.** Бакет `sisyphus-files` не входит в `pg_dump` и не
   восстанавливается drill'ом. Удаление объектов после restore выполняется
-  приложением идемпотентно; остаток ограничен lifecycle 3 дня. Если нужна
-  копия исходных файлов, её снимают средствами хранилища отдельно.
+  приложением идемпотентно; остаток виден в логе очистки и повторяется.
+  Заявленный TTL исходных байтов — 3 дня (`StorageConfig.ttl_days`), бакетный
+  lifecycle не используется; автоматический sweeper для `users/<id>/input/`
+  пока не реализован (открытый долг в `docs/plans/plan.md`). Если нужна копия
+  исходных файлов, её снимают средствами хранилища отдельно.
 - Факт drill фиксируется в таблице ниже: дата, файл, что проверено, результат,
   измеренные RPO и RTO. Без строки в таблице восстановление не считается
   подтверждённым.
@@ -755,22 +781,29 @@ app → https://phoenix-tls:6006 → phoenix:6006
 
 - `phoenix-tls` — NGINX с self-signed сертификатом; SAN включает `phoenix-tls`
   и `localhost`.
-- App доверяет CA через `PHOENIX_CA_CERTIFICATE` (health-check) и
-  `OTEL_EXPORTER_OTLP_CERTIFICATE` (OTLP-экспортёр). Оба пути должны указывать
-  на один сертификат.
+- App доверяет CA через единый resolver: приоритет у `PHOENIX_CA_CERTIFICATE`,
+  затем `OTEL_EXPORTER_OTLP_CERTIFICATE`; health-check, OTLP-экспортёр,
+  feedback-аннотации и `production_preflight.py` используют один путь. Если оба
+  пути заданы и различаются, файл отсутствует или нечитаем — явная ошибка
+  (preflight блокирует релиз).
 - Phoenix auth: `PHOENIX_ENABLE_AUTH=true`, `PHOENIX_SECRET` и
   `PHOENIX_ADMIN_SECRET` (требование Phoenix: ≥32 символа, цифра и строчная
   буква, значение отличается от `PHOENIX_SECRET`).
 - На стенде admin secret используется и как bearer для OTLP. В production нужен
   отдельный system API key, а admin secret убирается после провижининга.
 - Если коллектор недоступен, поведение задаёт `required`: prod-профиль и
-  prod-like стенд работают с `required=true` и падают на старте
+  prod-like стенд для worker'ов работают с `required=true` и падают на старте
   (`CollectorUnavailableError`), а не деградируют молча. Поэтому worker'ы
   (процессы, которые пишут спаны) ждут `phoenix-tls` со `service_healthy`, а
-  сам прокси — `phoenix` со `service_healthy`; `ui` трейсинг не включает и от
-  коллектора не зависит. `PHOENIX_REQUIRED=false` допустим только в локальном
-  контуре; `scripts/ops/production_preflight.py` блокирует его при включённом
-  трейсинге.
+  сам прокси — `phoenix` со `service_healthy`; UI получает общий
+  `PHOENIX_COLLECTOR_ENDPOINT`/`PHOENIX_API_KEY`/CA/проект,
+  `PHOENIX_SERVICE_NAME=sisyphus-ui` и перекрывает `PHOENIX_REQUIRED=false`: UI
+  поднимает трейсинг в lifespan fail-open (accept-спан и `traceparent` уходят,
+  когда коллектор доступен), не ждёт `service_healthy` для `phoenix-tls` и
+  стартует без коллектора. `PHOENIX_REQUIRED=false` для worker'а preflight
+  блокирует (`scripts/ops/production_preflight.py` валидирует
+  `PhoenixTracingConfig` из env и допускает `false` только у сервиса с
+  суффиксом `-ui`).
   `/readyz` проверяет БД, а не коллектор.
 - Битый/отсутствующий CA при `required=false` не роняет процесс: health-check
   возвращает «недоступен», трейсинг выключается. При `required=true` это
@@ -779,18 +812,18 @@ app → https://phoenix-tls:6006 → phoenix:6006
 ## Нагрузочный профиль
 
 ```sh
-docker compose -f compose.prod-like.yml -f compose.loadtest.yml \
+docker compose --env-file environment/.env.prod -f compose.prod-like.yml -f compose.loadtest.yml \
   up -d --build postgres-app postgres-phoenix pgbouncer migrate
-docker compose -f compose.prod-like.yml -f compose.loadtest.yml \
+docker compose --env-file environment/.env.prod -f compose.prod-like.yml -f compose.loadtest.yml \
   up -d load-worker-1 load-worker-2
-docker compose -f compose.prod-like.yml -f compose.loadtest.yml run --rm loadgen
+docker compose --env-file environment/.env.prod -f compose.prod-like.yml -f compose.loadtest.yml run --rm loadgen
 ```
 
 - `compose.loadtest.yml` скрывает реальные run-worker/memory-worker профилем
   `loadtest-disabled`, чтобы они не забрали синтетические runs.
 - `scripts/load/load_executor.py` подменяет executor и сужает выборку до
   `load-user-*`; claim, lease, fencing, finalize и PgBouncer остаются
-  продуктовыми, а reconcile, история и memory jobs осознанно отключены.
+  продуктовыми, а reconcile, история и курация памяти осознанно отключены.
 - `scripts/load/load_stand.py` вставляет accepted-runs напрямую, считает queue wait,
   execution, throughput и overlap, чистит runs/messages/conversations в `finally`.
 - Зафиксированные значения: 2 worker'а × 10 слотов, 10 соединений пула на
@@ -798,7 +831,7 @@ docker compose -f compose.prod-like.yml -f compose.loadtest.yml run --rm loadgen
 - Измерения 20×5/20×6/20×10: throughput 48.37/51.16/45.25 run/s, p95 queue
   1.74/1.86/3.95 с, execution p95 304/353/296 мс, max overlap 20; completed
   100/120/200. Это **queue/DB smoke**, не capacity-решение: нет LLM, HITL,
-  memory extraction и UI; pool wait/SQL latency не выделены.
+  курации памяти и UI; pool wait/SQL latency не выделены.
 - Повторный замер на текущей сборке (20×5/20×6/20×10):
   throughput 44.4/49.0/52.6–55.1 run/s, p95 queue 1.90/2.03/3.17–3.47 с,
   execution p50/p95 244/314 мс, max overlap 20, completed 100/120/200.
@@ -820,16 +853,18 @@ docker compose -f compose.prod-like.yml -f compose.loadtest.yml run --rm loadgen
 - Логин выдаёт `__Host-sisyphus_sid` с `Secure`: в `x-app-env` зафиксирован
   `SISYPHUS_SESSION_COOKIE_SECURE=1` (0 — только plain-HTTP локальный стенд).
 - `PHOENIX_REQUIRED=true` исполняется: остановить `phoenix`, затем
-  `docker compose -f compose.prod-like.yml run --rm --no-deps run-worker-1` →
+  `docker compose --env-file environment/.env.prod -f compose.prod-like.yml run --rm --no-deps run-worker-1` →
   процесс завершается с `CollectorUnavailableError` и non-zero кодом (зависимость
-  `service_healthy` при обычном `up` до этой ветки не пускает). Вернуть Phoenix
-  и убедиться, что worker стартует. Это проверка ветки отказа, а не только
-  декларации compose.
+  `service_healthy` при обычном `up` до этой ветки не пускает; у UI
+  `PHOENIX_REQUIRED=false`, поэтому UI стартует без `phoenix-tls`). Вернуть
+  Phoenix и убедиться, что worker стартует. Это проверка ветки отказа, а не
+  только декларации compose.
 - Оба run-worker'а в multi-режиме; kill одного не останавливает второй.
 - Runtime `CREATE TABLE app.*` → `permission denied`; runtime `INSERT/SELECT`
   работает; migrator DDL работает.
 - Синтетический OTLP-спан доходит до проекта Phoenix; `/v1/projects` с ключом
-  отвечает.
+  отвечает. UI-спан `run.accept` и дочерний `run.execute` worker'а имеют общий
+  `trace_id` (сквозной `traceparent` из `app.runs`).
 - `docker compose ... config` валиден; после проверки стенд гасится
   (`down`, volumes сохраняются; `down -v` — только осознанно).
 
@@ -866,7 +901,7 @@ PII и правило «логи не удаляются tombstone-ом» — [s
 |---|---|---|
 | Личный workspace, без `workspace_id` | shared-режима нет; `user_id` — граница | появляются команды/организации |
 | Обрыв worker'а | прогресс терялся, `interrupted` терминален | один checkpoint-resume `astream(None)`, затем `interrupted` |
-| Один memory-worker | extraction должен иметь один порядок записей | extraction перестаёт успевать |
+| Один memory-worker | куратор должен иметь один порядок активаций | куратор перестаёт успевать |
 | Multi run-worker только флагом | нужен rollback и наблюдаемость | замеры подтверждают необходимость |
 | Lock по прямому DSN | session lock несовместим с PgBouncer transaction mode | PgBouncer переходит на session mode |
 | Отдельная release-роль | runtime не должен делать DDL | появляется managed-мигратор |
@@ -945,7 +980,13 @@ APP_ENV=prod PREFLIGHT_DATABASE_URL=postgresql://... BACKUP_DIR=backups \
 
 Preflight читает те же dotenv-файлы стенда, что и приложение, а в профиле
 `prod` дополнительно требует `environment/.env.prod` (или явный `--env-file`):
-иначе проверка шла бы по неполному набору значений.
+иначе проверка шла бы по неполному набору значений. Приоритет загрузки:
+переменные процесса → явный `--env-file` → автоматические файлы стенда.
+Production-инварианты `PersistenceConfig`, `StorageConfig` и
+`PhoenixTracingConfig` проверяются той же pydantic-валидацией, что и при старте
+приложения (`from_env_mapping(..., app_env=Environment.PROD)`); для Phoenix
+дополнительно проверяются ключ/CA и `PHOENIX_REQUIRED=true` у worker'а
+(`false` допустим только у сервиса `*-ui`).
 
 `--metrics-out` пишет только ключи, которые принимает
 `phase4_triggers.py --metrics`: `checkpoint_max_thread_bytes`/`aget_state_p95_ms`

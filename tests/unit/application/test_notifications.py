@@ -204,3 +204,28 @@ async def test_publish_logs_event_without_artifact_text(caplog: pytest.LogCaptur
     assert records[0].levelname == 'INFO'
     assert records[0].__dict__['kind'] == 'goal.ready'
     assert 'goal-1' not in caplog.text
+
+
+async def test_memory_updated_uses_revision_artifact_and_is_idempotent() -> None:
+    """memory.updated привязан к ревизии, не содержит контента и не дублируется."""
+    # Arrange
+    store = InMemoryNotificationRepository()
+    service = _service(store)
+
+    # Act
+    first = await service.publish(user_id='user-a', kind=NotificationKind.MEMORY_UPDATED, artifact_id='42')
+    second = await service.publish(user_id='user-a', kind=NotificationKind.MEMORY_UPDATED, artifact_id='42')
+    other_user = await service.publish(user_id='user-b', kind=NotificationKind.MEMORY_UPDATED, artifact_id='43')
+
+    # Assert
+    assert first is not None
+    assert second is not None
+    assert other_user is not None
+    assert first.artifact_type is NotificationArtifactType.MEMORY_REVISION
+    assert first.artifact_id == '42'
+    assert first.notification_id == 'memory-revision-42'
+    assert second.notification_id == first.notification_id
+    page_a = await _list_query(store).execute(user_id='user-a')
+    assert [item.notification_id for item in page_a.items] == ['memory-revision-42']
+    page_b = await _list_query(store).execute(user_id='user-b')
+    assert [item.notification_id for item in page_b.items] == ['memory-revision-43']

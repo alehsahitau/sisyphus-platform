@@ -1,3 +1,4 @@
+# ty: ignore[unknown-argument]
 """Коллабораторы workspace: read-модели без поднятия Reflex-состояния."""
 
 from __future__ import annotations
@@ -6,11 +7,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
+from tests.unit.ui_reflex.memory_support import FakeMemoryFacade, make_container, make_overview
 
 from src.application.mcp.dto import MCPServerView
 from src.infrastructure.logging import clear_log_context
 from src.ui_reflex.i18n import CATALOGS
 from src.ui_reflex.projection import mcp_server_view
+from src.ui_reflex.workspace.memory_state import MemoryState
 from src.ui_reflex.workspace.sections.history import load_runs
 from src.ui_reflex.workspace.sections.lifecycle import delete_account
 from src.ui_reflex.workspace.sections.mcp import (
@@ -20,7 +23,7 @@ from src.ui_reflex.workspace.sections.mcp import (
     refresh_tools,
     save_token,
 )
-from src.ui_reflex.workspace.sections.memory import load_memories
+from src.ui_reflex.workspace.sections.memory import forget_all, load_memory_section
 from src.ui_reflex.workspace.sections.settings import (
     add_provider,
     delete_provider,
@@ -106,38 +109,12 @@ class _LlmChangeService:
         self.calls.append('delete')
 
 
-class _MemoryService:
-    """Фейк памяти: пустой список с состоянием пауз."""
-
-    def __init__(self, *, failure: Exception | None = None) -> None:
-        self._failure = failure
-
-    async def list_memories(self, query: Any) -> list[Any]:
-        if self._failure is not None:
-            raise self._failure
-        return []
-
-    async def user_state(self, user_id: str) -> Any:
-        return SimpleNamespace(read_paused=True, write_paused=False)
-
-
 def _mcp_view() -> Any:
     return SimpleNamespace(mcp_servers=[], mcp_tools=[], mcp_notice='', mcp_enabled=True)
 
 
 def _settings_view() -> Any:
     return SimpleNamespace(llm_providers=[], llm_notice='', llm_enabled=False, _llm_keys={})
-
-
-def _memory_view() -> Any:
-    return SimpleNamespace(
-        memories=[],
-        memory_read_paused=False,
-        memory_write_paused=False,
-        memory_notice='',
-        memory_read_enabled=True,
-        memory_show_history=False,
-    )
 
 
 async def test_load_mcp_empty_catalog_leaves_empty_state_to_section() -> None:
@@ -226,50 +203,73 @@ async def test_load_llm_providers_failure_keeps_settings_alive() -> None:
     assert 'Не удалось прочитать провайдеров' in view.llm_notice
 
 
-async def test_load_memories_empty_list_leaves_empty_state_to_section() -> None:
-    """Пустая память — состояние списка; паузы приходят отдельно от конфига слоя."""
+async def test_load_memory_section_reads_overview_and_files() -> None:
+    """Обзор памяти даёт файлы, активную ревизию и паузы без дубля списков."""
     # Arrange
-    view = _memory_view()
-    container = cast('Any', SimpleNamespace(memory_service=_MemoryService()))
+    view = MemoryState(_reflex_internal_init=True, init_substates=False)
+    view.locale = 'ru'
+    container = cast(
+        'Any',
+        make_container(
+            facade=FakeMemoryFacade(
+                overview=make_overview(read_paused=True, update_paused=False, inbox_count=2),
+            )
+        ),
+    )
 
     # Act
-    await load_memories(view, container, user_id=_USER)
+    await load_memory_section(view, container, user_id=_USER)
 
     # Assert
-    assert view.memories == []
+    assert view.memory_loaded is True
+    assert view.memory_enabled is True
+    assert view.memory_active_revision == 2
+    assert [item['path'] for item in view.memory_files] == ['MEMORY.md', 'notes/goals.md']
+    assert view.memory_files[0]['is_core'] == '1'
     assert view.memory_read_paused is True
-    assert view.memory_write_paused is False
+    assert view.memory_update_paused is False
+    assert view.memory_inbox_count == 2
     assert view.memory_notice == ''
 
 
-async def test_load_memories_disabled_layer_still_explains_state() -> None:
-    """Выключенный слой памяти объясняется notice: пустая карточка тут не врёт."""
+async def test_load_memory_section_disabled_layer_is_honest_without_requests() -> None:
+    """Выключенная файловая память не читает файлы и показывает disabled-флаг."""
     # Arrange
-    view = _memory_view()
-    view.memory_read_enabled = False
-    container = cast('Any', SimpleNamespace(memory_service=_MemoryService()))
+    view = MemoryState(_reflex_internal_init=True, init_substates=False)
+    view.locale = 'ru'
+    facade = FakeMemoryFacade(overview=make_overview(enabled=False, curator_enabled=False, user_skills_enabled=False))
+    status_query = make_container(facade=facade).get_memory_curation_status_query
+    container = cast('Any', make_container(facade=facade, status_query=status_query))
 
     # Act
-    await load_memories(view, container, user_id=_USER)
+    await load_memory_section(view, container, user_id=_USER)
 
     # Assert
-    assert 'Память выключена' in view.memory_notice
+    assert view.memory_loaded is True
+    assert view.memory_enabled is False
+    assert view.memory_files == []
+    assert view.memory_notice == ''
+    assert facade.calls == [('overview', {'user_id': _USER})]
+    assert status_query.calls == []
 
 
-async def test_load_memories_failure_keeps_workspace_alive() -> None:
+async def test_load_memory_section_failure_keeps_workspace_alive() -> None:
     """Сбой чтения памяти даёт notice и пустой список; WARNING несёт `user_id`."""
-    # Arrange: сервис памяти падает, лог собирается в буфер.
+    # Arrange: фасад памяти падает, лог собирается в буфер.
     clear_log_context()
     buf, _ = _capture_json_logs()
-    view = _memory_view()
-    service = _MemoryService(failure=RuntimeError('memory down'))
-    container = cast('Any', SimpleNamespace(memory_service=service))
+    view = MemoryState(_reflex_internal_init=True, init_substates=False)
+    view.locale = 'ru'
+    facade = FakeMemoryFacade()
+    facade.failures['overview'] = RuntimeError('memory down')
+    container = cast('Any', make_container(facade=facade))
 
     # Act
-    await load_memories(view, container, user_id=_USER)
+    await load_memory_section(view, container, user_id=_USER)
 
     # Assert: workspace жив, отказ памяти сопоставим с владельцем.
-    assert view.memories == []
+    assert view.memory_enabled is False
+    assert view.memory_load_error is True
     assert 'Не удалось прочитать память' in view.memory_notice
     records = [item for item in _parse_json_lines(buf) if item['message'] == 'workspace: память не прочитана']
     assert len(records) == 1
@@ -481,3 +481,39 @@ async def test_delete_account_success_requires_logout() -> None:
     assert use_case.calls == 1
     assert view.reset_calls == 1
     assert view.notice == 'Аккаунт и данные удалены.'
+
+
+async def test_delete_account_lowercase_confirmation_is_accepted() -> None:
+    """Подтверждающее слово единообразно: нижний регистр и пробелы допустимы."""
+    view = _LifecycleView()
+    use_case = _UseCase()
+    container = cast('Any', SimpleNamespace(delete_account_use_case=use_case))
+
+    removed = await delete_account(view, container, user_id=_USER, form_data={'confirm': '  удалить '})
+
+    assert removed is True
+    assert use_case.calls == 1
+
+
+async def test_memory_forget_all_reports_partial_storage_cleanup() -> None:
+    """Частичная очистка хранилища не выдаётся за полную; скиллы и данные остаются."""
+    # Arrange
+    facade = FakeMemoryFacade()
+    facade.forget_result = facade.forget_result.__class__(
+        memory_epoch=1,
+        revisions_removed=2,
+        inbox_removed=1,
+        content_cleaned=False,
+    )
+    container = cast('Any', make_container(facade=facade))
+    view = MemoryState(_reflex_internal_init=True, init_substates=False)
+    view.locale = 'ru'
+    view.memory_enabled = True
+
+    # Act
+    await forget_all(view, container, user_id=_USER)
+
+    # Assert
+    assert [name for name, _ in facade.calls] == ['forget_all', 'overview']
+    assert 'очищена не полностью' in view.memory_notice
+    assert view.memory_files == []

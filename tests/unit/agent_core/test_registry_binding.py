@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from src.agent_core.agents.settings import AgentCapabilities, AgentSpec
 from src.agent_core.registry import ASSISTANT_ID, AgentRegistry, register_default_specs
 
 
@@ -85,3 +86,39 @@ def test_clear_cache_bumps_binding_generation_for_derived_caches() -> None:
 
     # Assert
     assert registry.binding_generation == before + 1
+
+
+def test_idempotent_registration_does_not_bump_generation() -> None:
+    """Повторная регистрация той же спеки не сбрасывает derived-кэши."""
+    # Arrange
+    spec = AgentSpec(name='same_agent', system_prompt='Ты агент.')
+    registry = AgentRegistry([spec])
+    before = registry.binding_generation
+
+    # Act
+    registry.register(spec.model_copy())
+
+    # Assert
+    assert registry.binding_generation == before
+
+
+def test_changed_spec_bumps_binding_generation_and_drops_handle() -> None:
+    """Замена спеки с новыми capabilities инвалидирует поколение и handle."""
+    # Arrange
+    spec = AgentSpec(
+        name='changing_agent',
+        system_prompt='Ты агент.',
+        capabilities=AgentCapabilities(todo_list=True),
+    )
+    registry = AgentRegistry([spec])
+    before = registry.binding_generation
+    updated = spec.model_copy(
+        update={'capabilities': spec.capabilities.model_copy(update={'interrupt_on': {'tool_a': True}})}
+    )
+
+    # Act
+    registry.register(updated)
+
+    # Assert
+    assert registry.binding_generation == before + 1
+    assert registry.get_spec('changing_agent') is updated

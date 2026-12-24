@@ -36,6 +36,7 @@ from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import HumanMessage
 
 from src.agent_core.agents.middlewares.degraded import degraded_reason, mark_degraded
+from src.agent_core.agents.settings import CAPABILITY_DEFAULTS
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -82,7 +83,12 @@ class BudgetFinalizeMiddleware(AgentMiddleware[Any, Any, Any]):
 
     name = 'BudgetFinalizeMiddleware'
 
-    def __init__(self, *, model_call_limit: int, warn_fraction: float = 0.75) -> None:
+    def __init__(
+        self,
+        *,
+        model_call_limit: int,
+        warn_fraction: float = CAPABILITY_DEFAULTS.budget_warn_fraction,
+    ) -> None:
         """Собрать middleware для конкретного лимита вызовов модели.
 
         Args:

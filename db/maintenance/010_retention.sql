@@ -14,7 +14,6 @@
  *   * `app.runs` — терминальные запуски удаляются через 180 дней; каскад
  *     уносит inputs/events/metrics/proposals/decisions/operations;
  *   * `app.mcp_call_events` — технический аудит MCP, 90 дней;
- *   * `app.memory_events` — история изменений памяти, 180 дней;
  *   * `cron.job_run_details` — служебный журнал pg_cron, 30 дней.
  *
  * Функции идемпотентны, работают батчами и под advisory-lock; при отсутствии
@@ -339,76 +338,6 @@ END;
 $$;
 
 
-CREATE OR REPLACE FUNCTION maintenance.purge_expired_memories(
-    p_deleted_older_than INTERVAL DEFAULT INTERVAL '30 days',
-    p_superseded_older_than INTERVAL DEFAULT INTERVAL '180 days',
-    p_limit INTEGER DEFAULT 5000
-)
-RETURNS INTEGER
-LANGUAGE plpgsql
-SET search_path = pg_catalog, public, app, maintenance
-SET timezone = 'UTC'
-AS $$
-DECLARE
-    v_deleted INTEGER := 0;
-    v_count INTEGER := 0;
-BEGIN
-    IF p_deleted_older_than IS NULL
-       OR p_deleted_older_than <= INTERVAL '0'
-       OR p_superseded_older_than IS NULL
-       OR p_superseded_older_than <= INTERVAL '0'
-       OR p_limit IS NULL
-       OR p_limit <= 0 THEN
-        RAISE EXCEPTION 'Expected positive retention intervals and limit';
-    END IF;
-
-    IF NOT pg_try_advisory_xact_lock(72401, 6) THEN
-        RETURN NULL;
-    END IF;
-
-    WITH doomed AS (
-        SELECT memory_id
-        FROM app.memories
-        WHERE (deleted_at IS NOT NULL AND deleted_at < (CURRENT_TIMESTAMP - p_deleted_older_than))
-           OR (status = 'expired' AND expires_at IS NOT NULL
-               AND expires_at < (CURRENT_TIMESTAMP - p_deleted_older_than))
-           OR (status = 'superseded' AND created_at < (CURRENT_TIMESTAMP - p_superseded_older_than))
-        ORDER BY created_at
-        LIMIT p_limit
-    )
-    DELETE FROM app.memories m USING doomed d WHERE m.memory_id = d.memory_id;
-    GET DIAGNOSTICS v_count = ROW_COUNT;
-    v_deleted := v_deleted + v_count;
-
-    WITH doomed AS (
-        SELECT user_id, source_segment_id, slot_key
-          FROM app.memory_suppressions
-         WHERE expires_at <= CURRENT_TIMESTAMP
-         LIMIT p_limit
-    )
-    DELETE FROM app.memory_suppressions s
-     USING doomed d
-     WHERE s.user_id = d.user_id
-       AND s.source_segment_id = d.source_segment_id
-       AND s.slot_key = d.slot_key;
-    GET DIAGNOSTICS v_count = ROW_COUNT;
-    v_deleted := v_deleted + v_count;
-
-    WITH doomed AS (
-        SELECT job_id
-          FROM app.memory_jobs
-         WHERE status IN ('completed', 'discarded', 'failed')
-           AND updated_at < (CURRENT_TIMESTAMP - p_deleted_older_than)
-         LIMIT p_limit
-    )
-    DELETE FROM app.memory_jobs j USING doomed d WHERE j.job_id = d.job_id;
-    GET DIAGNOSTICS v_count = ROW_COUNT;
-    v_deleted := v_deleted + v_count;
-
-    RETURN v_deleted;
-END;
-$$;
-
 CREATE OR REPLACE FUNCTION maintenance.purge_terminal_runs(
     p_older_than INTERVAL DEFAULT INTERVAL '180 days',
     p_limit INTEGER DEFAULT 500
@@ -489,45 +418,6 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION maintenance.purge_memory_events(
-    p_older_than INTERVAL DEFAULT INTERVAL '180 days',
-    p_limit INTEGER DEFAULT 5000
-)
-RETURNS INTEGER
-LANGUAGE plpgsql
-SET search_path = pg_catalog, public, app, maintenance
-SET timezone = 'UTC'
-AS $$
-DECLARE
-    v_deleted INTEGER := 0;
-BEGIN
-    IF p_older_than IS NULL
-       OR p_older_than <= INTERVAL '0'
-       OR p_limit IS NULL
-       OR p_limit <= 0 THEN
-        RAISE EXCEPTION 'Expected a positive retention interval and limit';
-    END IF;
-
-    IF NOT pg_try_advisory_xact_lock(72401, 10) THEN
-        RETURN NULL;
-    END IF;
-
-    WITH doomed AS (
-        SELECT event_id
-        FROM app.memory_events
-        WHERE created_at < (CURRENT_TIMESTAMP - p_older_than)
-        ORDER BY created_at
-        LIMIT p_limit
-    )
-    DELETE FROM app.memory_events e
-    USING doomed d
-    WHERE e.event_id = d.event_id;
-
-    GET DIAGNOSTICS v_deleted = ROW_COUNT;
-    RETURN v_deleted;
-END;
-$$;
-
 CREATE OR REPLACE FUNCTION maintenance.purge_run_messages(
     p_older_than INTERVAL DEFAULT INTERVAL '1 day',
     p_limit INTEGER DEFAULT 5000
@@ -600,7 +490,7 @@ BEGIN
     END IF;
 
     IF NOT pg_try_advisory_xact_lock(72401, 20) THEN
-        RETURN NULL;   -- ключ 20 свободен: 4–14 → 010, 15 → 050, 16–19 → 030
+        RETURN NULL;   -- 4–14, 20 → 010, 15 → 050, 18–19 → 030
     END IF;
 
     -- Предикат совпадает с индексом `api_tokens_purge_idx`. `COALESCE` берёт
@@ -621,6 +511,10 @@ BEGIN
     RETURN v_deleted;
 END;
 $$;
+
+-- Memory v1 удалена: старые функции не должны оставаться в развёрнутой БД.
+DROP FUNCTION IF EXISTS maintenance.purge_expired_memories(INTERVAL, INTERVAL, INTEGER);
+DROP FUNCTION IF EXISTS maintenance.purge_memory_events(INTERVAL, INTEGER);
 
 -- ============================================================================
 -- Регистрация заданий в `pg_cron` (если расширение доступно)
@@ -664,10 +558,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_inactive_conversations(
-                    INTERVAL '6 months',
-                    500
-                );
+                SELECT maintenance.purge_inactive_conversations();
             $cron$
         );
 
@@ -680,10 +571,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '10min';
 
-                SELECT maintenance.purge_terminal_run_events(
-                    INTERVAL '30 days',
-                    5000
-                );
+                SELECT maintenance.purge_terminal_run_events();
             $cron$
         );
 
@@ -701,23 +589,6 @@ BEGIN
         );
 
 
-        -- 4) Ежедневно в 05:50 UTC — память: удалённые/истёкшие/старые superseded
-        PERFORM cron.schedule(
-            'cleanup-memory-30d',
-            '50 5 * * *',
-            $cron$
-                SET timezone = 'UTC';
-                SET lock_timeout = '2s';
-                SET statement_timeout = '5min';
-
-                SELECT maintenance.purge_expired_memories(
-                    INTERVAL '30 days',
-                    INTERVAL '180 days',
-                    5000
-                );
-            $cron$
-        );
-
         -- 5) Ежедневно в 06:10 UTC — истёкшие opaque-сессии (TTL + сутки)
         PERFORM cron.schedule(
             'cleanup-sessions-1d',
@@ -727,10 +598,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_expired_sessions(
-                    INTERVAL '1 day',
-                    5000
-                );
+                SELECT maintenance.purge_expired_sessions();
             $cron$
         );
 
@@ -743,10 +611,7 @@ BEGIN
                 SET lock_timeout = '5s';
                 SET statement_timeout = '15min';
 
-                SELECT maintenance.purge_terminal_runs(
-                    INTERVAL '180 days',
-                    500
-                );
+                SELECT maintenance.purge_terminal_runs();
             $cron$
         );
 
@@ -759,26 +624,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_mcp_call_events(
-                    INTERVAL '90 days',
-                    5000
-                );
-            $cron$
-        );
-
-        -- 8) Ежедневно в 07:50 UTC — история изменений памяти старше 180 дней
-        PERFORM cron.schedule(
-            'cleanup-memory-events-180d',
-            '50 7 * * *',
-            $cron$
-                SET timezone = 'UTC';
-                SET lock_timeout = '2s';
-                SET statement_timeout = '5min';
-
-                SELECT maintenance.purge_memory_events(
-                    INTERVAL '180 days',
-                    5000
-                );
+                SELECT maintenance.purge_mcp_call_events();
             $cron$
         );
 
@@ -791,10 +637,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_expired_password_reset_tokens(
-                    INTERVAL '1 day',
-                    5000
-                );
+                SELECT maintenance.purge_expired_password_reset_tokens();
             $cron$
         );
 
@@ -807,10 +650,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_deleted_conversations(
-                    INTERVAL '30 days',
-                    5000
-                );
+                SELECT maintenance.purge_deleted_conversations();
             $cron$
         );
 
@@ -823,10 +663,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_soft_deleted_conversations(
-                    INTERVAL '7 days',
-                    500
-                );
+                SELECT maintenance.purge_soft_deleted_conversations();
             $cron$
         );
 
@@ -839,10 +676,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_run_messages(
-                    INTERVAL '1 day',
-                    5000
-                );
+                SELECT maintenance.purge_run_messages();
             $cron$
         );
 
@@ -855,14 +689,11 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_revoked_api_tokens(
-                    INTERVAL '30 days',
-                    5000
-                );
+                SELECT maintenance.purge_revoked_api_tokens();
             $cron$
         );
 
-        RAISE NOTICE 'pg_cron jobs registered: cleanup-inactive-conversations-6m, cleanup-run-events-30d, maintenance-prune-cron-history, cleanup-memory-30d, cleanup-sessions-1d, cleanup-runs-180d, cleanup-mcp-events-90d, cleanup-memory-events-180d, cleanup-password-reset-tokens-1d, cleanup-deleted-conversations-30d, purge-soft-deleted-conversations-7d, cleanup-run-messages-1d, cleanup-api-tokens-30d';
+        RAISE NOTICE 'pg_cron jobs registered: cleanup-inactive-conversations-6m, cleanup-run-events-30d, maintenance-prune-cron-history, cleanup-sessions-1d, cleanup-runs-180d, cleanup-mcp-events-90d, cleanup-password-reset-tokens-1d, cleanup-deleted-conversations-30d, purge-soft-deleted-conversations-7d, cleanup-run-messages-1d, cleanup-api-tokens-30d';
     ELSE
         RAISE NOTICE 'Extension pg_cron is not installed; maintenance functions are ready for manual execution.';
     END IF;

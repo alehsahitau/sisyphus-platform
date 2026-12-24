@@ -2,7 +2,8 @@
 
 Модуль описывает `SearchConfig` для `config/search.toml`. Ключ Exa — секрет:
 он приходит из `SEARCH_EXA_API_KEY`/`EXA_API_KEY` или secrets-каталога и не
-попадает в логи и дампы конфигурации.
+попадает в логи и дампы конфигурации. HTTP-политика (таймаут, попытки,
+backoff, джиттер, TLS, пул) — в общем `HttpConfig`, а не в копиях провайдеров.
 
 Политика чередования и предохранители живут в прикладном сервисе; здесь только
 параметры провайдеров и границы повторов.
@@ -23,6 +24,18 @@ from typing import ClassVar
 
 from pydantic import Field, SecretStr, field_validator
 
+from src.application.search.limits import (
+    DEFAULT_CIRCUIT_COOLDOWN_SEC,
+    DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+    DEFAULT_EXA_CALLS_PER_CONVERSATION,
+    DEFAULT_MAX_SEARCH_QUERY_CHARS,
+    DEFAULT_RESULTS_PER_CALL,
+    MAX_CIRCUIT_FAILURE_THRESHOLD,
+    MAX_EXA_CALLS_PER_CONVERSATION,
+    MAX_RESULTS_PER_CALL,
+    MAX_SEARCH_QUERY_CHARS,
+    MIN_SEARCH_QUERY_CHARS,
+)
 from src.infrastructure.config.app_config import BaseAppConfig
 from src.infrastructure.config.secrets import decrypt_value
 
@@ -41,17 +54,9 @@ class SearchConfig(BaseAppConfig):
         exa_enabled: Разрешён ли платный провайдер Exa.
         exa_api_key: Ключ Exa; при `None` ищется в `EXA_API_KEY`.
         exa_base_url: Endpoint Exa; проверяется как HTTPS.
-        exa_timeout_sec: Таймаут одного HTTP-запроса Exa.
-        exa_attempts: Общее число попыток Exa, включая первую.
-        exa_backoff_factor: База экспоненциальной задержки Exa.
-        exa_jitter_factor: Доля случайного разброса задержки Exa.
         exa_calls_per_conversation: Сколько раз Exa разрешён в одном разговоре;
             Exa обслуживает все вызовы, кроме каждого третьего.
         ddg_enabled: Разрешён ли бесплатный провайдер ddgs.
-        ddg_timeout_sec: Таймаут одного поиска ddgs.
-        ddg_attempts: Общее число попыток ddgs, включая первую.
-        ddg_backoff_factor: База экспоненциальной задержки ddgs.
-        ddg_jitter_factor: Доля случайного разброса задержки ddgs.
         ddg_region: Регион ddgs (`wt-wt` — без региона).
         ddg_safesearch: Уровень безопасного поиска ddgs.
         ddg_backend: Основной движок ddgs; один движок вместо `auto`.
@@ -69,31 +74,39 @@ class SearchConfig(BaseAppConfig):
     config_files: ClassVar[tuple[str, ...]] = ('config/search.toml',)
 
     enabled: bool = True
-    max_query_chars: int = Field(default=300, ge=16, le=2000)
-    results_per_call: int = Field(default=10, ge=1, le=10)
+    max_query_chars: int = Field(
+        default=DEFAULT_MAX_SEARCH_QUERY_CHARS,
+        ge=MIN_SEARCH_QUERY_CHARS,
+        le=MAX_SEARCH_QUERY_CHARS,
+    )
+    results_per_call: int = Field(
+        default=DEFAULT_RESULTS_PER_CALL,
+        ge=1,
+        le=MAX_RESULTS_PER_CALL,
+    )
 
     exa_enabled: bool = False
     exa_api_key: SecretStr | None = None
     exa_base_url: str = 'https://api.exa.ai'
-    exa_timeout_sec: float = Field(default=12.0, gt=0)
-    exa_attempts: int = Field(default=3, ge=1, le=5)
-    exa_backoff_factor: float = Field(default=0.4, ge=0)
-    exa_jitter_factor: float = Field(default=0.2, ge=0, le=1)
-    exa_calls_per_conversation: int = Field(default=6, ge=0, le=20)
+    exa_calls_per_conversation: int = Field(
+        default=DEFAULT_EXA_CALLS_PER_CONVERSATION,
+        ge=0,
+        le=MAX_EXA_CALLS_PER_CONVERSATION,
+    )
 
     ddg_enabled: bool = True
-    ddg_timeout_sec: float = Field(default=12.0, gt=0)
-    ddg_attempts: int = Field(default=2, ge=1, le=5)
-    ddg_backoff_factor: float = Field(default=0.5, ge=0)
-    ddg_jitter_factor: float = Field(default=0.2, ge=0, le=1)
     ddg_region: str = Field(default='wt-wt', min_length=2, max_length=40)
     ddg_safesearch: str = Field(default='moderate', pattern=r'^(on|moderate|off)$')
     ddg_backend: str = Field(default='duckduckgo', min_length=2, max_length=40)
     ddg_fallback_backend: str = Field(default='yahoo', max_length=40)
     ddg_wikipedia_region: str = Field(default='ru-ru', pattern=r'^[a-z]{2}-[a-z]{2}$')
 
-    circuit_failure_threshold: int = Field(default=3, ge=1, le=20)
-    circuit_cooldown_sec: float = Field(default=600.0, gt=0)
+    circuit_failure_threshold: int = Field(
+        default=DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+        ge=1,
+        le=MAX_CIRCUIT_FAILURE_THRESHOLD,
+    )
+    circuit_cooldown_sec: float = Field(default=DEFAULT_CIRCUIT_COOLDOWN_SEC, gt=0)
 
     @field_validator('exa_base_url')
     @classmethod

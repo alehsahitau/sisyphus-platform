@@ -12,10 +12,11 @@ CORS проверяется дважды: исходное значение `SIS
 создания `rx.Config` и effective-значение после — framework применяет
 `REFLEX_CORS_ALLOWED_ORIGINS` уже после наших проверок.
 
-Значения периметра (`SISYPHUS_BACKEND_HOST`, `SISYPHUS_BACKEND_PORT`,
-`SISYPHUS_CORS_ALLOWED_ORIGINS`) читаются через общий загрузчик dotenv-файлов
-стенда (`environment/`), а при их отсутствии действуют безопасные дефолты:
-`reflex compile` в образе и CI работают без `.env`-файлов.
+Значения периметра (`SISYPHUS_BACKEND_HOST`, `SISYPHUS_CORS_ALLOWED_ORIGINS`)
+читаются через общий загрузчик dotenv-файлов стенда (`environment/`), а при их
+отсутствии действуют безопасные дефолты: `reflex compile` в образе и CI работают
+без `.env`-файлов. Порт backend — системная константа `DEFAULT_BACKEND_PORT`:
+он совпадает с `EXPOSE`/`HEALTHCHECK` образа, nginx и скриптами стенда.
 
 Тема и публичные настройки представления читаются из `config/ui.toml`
 через `UiConfig`; здесь остаётся только сборка framework config.
@@ -29,9 +30,9 @@ from src.infrastructure.config.env import load_env_file
 from src.infrastructure.config.ui import UiConfig
 from src.ui_reflex.design.theme import build_theme
 from src.ui_reflex.runtime.framework_config import (
+    DEFAULT_BACKEND_PORT,
     DEFAULT_CORS_ORIGINS,
     parse_origins,
-    parse_port,
     set_allowed_origins,
     validate_effective_origins,
 )
@@ -53,17 +54,13 @@ _CORS_ORIGINS = parse_origins(
 #: задайте `SISYPHUS_BACKEND_HOST=0.0.0.0` осознанно (например, в контейнере).
 _BACKEND_HOST = os.getenv('SISYPHUS_BACKEND_HOST', '127.0.0.1').strip() or '127.0.0.1'
 
-#: Порт backend: дефолт совпадает с `EXPOSE`/`HEALTHCHECK` образа; стенд может
-#: переопределить его, не пересобирая образ.
-_BACKEND_PORT = parse_port(os.getenv('SISYPHUS_BACKEND_PORT', ''), source='SISYPHUS_BACKEND_PORT')
-
 config = rx.Config(
     app_name='ui_reflex',
     app_module_import='src.ui_reflex.app',
     telemetry_enabled=False,
     show_built_with_reflex=False,
     backend_host=_BACKEND_HOST,
-    backend_port=_BACKEND_PORT,
+    backend_port=DEFAULT_BACKEND_PORT,
     cors_allowed_origins=_CORS_ORIGINS,
     # Предсжатые `.br`/`.gz` рядом с ассетами: brotli отдаётся, когда браузер его
     # принимает, gzip остаётся фолбэком. Без этого сборка генерирует только gzip.

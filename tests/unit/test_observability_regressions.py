@@ -21,7 +21,8 @@ from src.infrastructure.http.url_guard import UrlGuard
 from src.infrastructure.logging import clear_log_context, get_logger
 from src.infrastructure.security.login_throttle import InMemoryLoginThrottle
 from src.ui_reflex.chat.follower import RunFollower
-from src.ui_reflex.runtime.upload_guard import UploadSizeLimitMiddleware
+from src.ui_reflex.runtime.body_limit import BodyLimitMiddleware
+from src.ui_reflex.runtime.upload_guard import upload_body_limit_policy
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
 if TYPE_CHECKING:
@@ -314,7 +315,7 @@ async def test_upload_guard_ignores_non_numeric_content_length_with_debug_trace(
     async def _send(message: Message) -> None:
         del message
 
-    middleware = UploadSizeLimitMiddleware(_app)
+    middleware = BodyLimitMiddleware(_app, policies=(upload_body_limit_policy(),))
     scope: Scope = {'type': 'http', 'path': '/_upload', 'headers': [(b'content-length', b'12x')]}
 
     await middleware(scope, _receive, _send)

@@ -8,14 +8,14 @@ from src.application.events import EventKind, RunStatus
 from src.ui_reflex.projection import ChatView, activity_group_from_events, run_activity_view
 
 
-def _start(call_id: str = 'c1', tool: str = 'demo_tool', **extra: object) -> dict[str, object]:
+def _start(call_id: str = 'c1', tool: str = 'search_memory', **extra: object) -> dict[str, object]:
     """Payload начала вызова."""
     return {'call_id': call_id, 'tool': tool, 'scope': 'root', 'attempt': 1, 'affects': '', **extra}
 
 
 def _result(
     call_id: str = 'c1',
-    tool: str = 'demo_tool',
+    tool: str = 'search_memory',
     *,
     outcome: str = 'ok',
     error_code: str = '',
@@ -51,8 +51,8 @@ def test_running_tool_shows_verb_without_api_name() -> None:
 
     assert view.has_activity is True
     assert view.activity_severity == 'running'
-    assert 'Выполняю действие' in view.activity_summary
-    assert 'demo_tool' not in view.activity_summary
+    assert 'Ищу в памяти' in view.activity_summary
+    assert 'search_memory' not in view.activity_summary
     assert view.activity[0]['status'] == 'running'
 
 
@@ -82,13 +82,13 @@ def test_tool_detail_is_attached_to_existing_row() -> None:
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start(tool='demo_tool')),
-            (EventKind.TOOL_RESULT, _result(tool='demo_tool')),
+            (EventKind.TOOL_START, _start(tool='search_public_web')),
+            (EventKind.TOOL_RESULT, _result(tool='search_public_web')),
             (
                 EventKind.TOOL_DETAIL,
                 {
                     'call_id': 'c1',
-                    'tool': 'demo_tool',
+                    'tool': 'search_public_web',
                     'args_preview': '{"query": "python"}',
                     'result_preview': 'Найдено 2 источника',
                     'args_truncated': False,
@@ -108,14 +108,14 @@ def test_tool_detail_is_attached_to_existing_row() -> None:
 def test_run_activity_view_includes_tool_detail() -> None:
     """Лента «Истории» получает тот же detail, что и живой чат."""
     events = [
-        SimpleNamespace(seq=0, kind=EventKind.TOOL_START, payload=_start(tool='demo_tool')),
-        SimpleNamespace(seq=1, kind=EventKind.TOOL_RESULT, payload=_result(tool='demo_tool')),
+        SimpleNamespace(seq=0, kind=EventKind.TOOL_START, payload=_start(tool='search_memory')),
+        SimpleNamespace(seq=1, kind=EventKind.TOOL_RESULT, payload=_result(tool='search_memory')),
         SimpleNamespace(
             seq=2,
             kind=EventKind.TOOL_DETAIL,
             payload={
                 'call_id': 'c1',
-                'tool': 'demo_tool',
+                'tool': 'search_memory',
                 'args_preview': '{"query": "цели"}',
                 'result_preview': 'Найдено',
                 'args_truncated': False,
@@ -134,18 +134,18 @@ def test_run_activity_view_includes_tool_detail() -> None:
 def test_error_is_visible_in_summary_and_marks_answer() -> None:
     """Сбой виден без раскрытия и оставляет оговорку к ответу."""
     view = ChatView()
-    view.start_turn('обработай запрос', run_id='run-1')
+    view.start_turn('обработай страницу', run_id='run-1')
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start(tool='demo_tool')),
+            (EventKind.TOOL_START, _start(tool='fetch_public_document')),
             (
                 EventKind.TOOL_ERROR,
                 _result(
-                    tool='demo_tool',
+                    tool='fetch_public_document',
                     outcome='error',
                     error_code='source_unavailable',
-                    affects='external_service',
+                    affects='public_page',
                 ),
             ),
         ],
@@ -154,7 +154,7 @@ def test_error_is_visible_in_summary_and_marks_answer() -> None:
     assert view.activity_severity == 'error'
     assert 'источник недоступен' in view.activity_summary
     assert view.activity[0]['is_problem'] == '1'
-    assert view.answer_caveat == 'Не удалось проверить: внешний сервис.'
+    assert view.answer_caveat == 'Не удалось проверить: внешняя страница.'
 
 
 def test_empty_result_is_not_an_error() -> None:
@@ -164,10 +164,10 @@ def test_empty_result_is_not_an_error() -> None:
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start(tool='find_candidate_evidence')),
+            (EventKind.TOOL_START, _start(tool='lookup_evidence')),
             (
                 EventKind.TOOL_RESULT,
-                _result(tool='find_candidate_evidence', outcome='empty'),
+                _result(tool='lookup_evidence', outcome='empty'),
             ),
         ],
     )
@@ -184,10 +184,10 @@ def test_unknown_outcome_is_never_success() -> None:
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start(tool='demo_tool')),
+            (EventKind.TOOL_START, _start(tool='propose_memory_note')),
             (
                 EventKind.TOOL_RESULT,
-                _result(tool='demo_tool', outcome='unknown', error_code='unknown_outcome'),
+                _result(tool='propose_memory_note', outcome='unknown', error_code='unknown_outcome'),
             ),
         ],
     )
@@ -205,12 +205,12 @@ def test_parallel_calls_of_same_tool_stay_separate() -> None:
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start('c1', 'demo_tool')),
-            (EventKind.TOOL_START, _start('c2', 'demo_tool')),
-            (EventKind.TOOL_RESULT, _result('c1', 'demo_tool')),
+            (EventKind.TOOL_START, _start('c1', 'fetch_public_document')),
+            (EventKind.TOOL_START, _start('c2', 'fetch_public_document')),
+            (EventKind.TOOL_RESULT, _result('c1', 'fetch_public_document')),
             (
                 EventKind.TOOL_ERROR,
-                _result('c2', 'demo_tool', outcome='error', error_code='timeout'),
+                _result('c2', 'fetch_public_document', outcome='error', error_code='timeout'),
             ),
         ],
     )
@@ -226,12 +226,12 @@ def test_activity_keeps_problem_rows_above_limit() -> None:
     events: list[tuple[EventKind, dict[str, object]]] = []
     for index in range(10):
         call_id = f'c{index}'
-        events.append((EventKind.TOOL_START, _start(call_id, 'demo_tool')))
+        events.append((EventKind.TOOL_START, _start(call_id, 'search_memory')))
         outcome = 'error' if index == 0 else 'ok'
         events.append(
             (
                 EventKind.TOOL_RESULT,
-                _result(call_id, 'demo_tool', outcome=outcome, error_code='timeout' if outcome == 'error' else ''),
+                _result(call_id, 'search_memory', outcome=outcome, error_code='timeout' if outcome == 'error' else ''),
             )
         )
     _apply_all(view, events)
@@ -245,7 +245,7 @@ def test_cancelled_run_marks_unfinished_rows() -> None:
     """Незавершённая строка получает «прервано» только по терминальному статусу."""
     view = ChatView()
     view.start_turn('долго', run_id='run-1')
-    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'demo_tool'))
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'fetch_public_document'))
     view.apply(
         seq=1,
         kind=EventKind.RUN_TERMINAL,
@@ -321,7 +321,7 @@ def test_terminal_caveat_is_authoritative() -> None:
     view.apply(
         seq=0,
         kind=EventKind.TOOL_START,
-        payload=_start('c1', 'demo_tool'),
+        payload=_start('c1', 'fetch_public_document'),
     )
     view.apply(
         seq=1,
@@ -344,9 +344,9 @@ class _Record:
 def test_run_activity_view_builds_rows_from_journal() -> None:
     """Лента в «Истории» строится по тем же правилам, что live-блок."""
     events = [
-        _Record(0, EventKind.TOOL_START, _start('c1', 'demo_tool')),
+        _Record(0, EventKind.TOOL_START, _start('c1', 'search_memory')),
         _Record(1, EventKind.MESSAGE_DELTA, {'text': 'игнорируется'}),
-        _Record(2, EventKind.TOOL_RESULT, _result('c1', 'demo_tool', duration_ms=1400)),
+        _Record(2, EventKind.TOOL_RESULT, _result('c1', 'search_memory', duration_ms=1400)),
     ]
 
     rows = run_activity_view(events)
@@ -386,11 +386,11 @@ def test_run_activity_view_is_empty_for_retentioned_run() -> None:
 def test_run_activity_view_keeps_error_rows() -> None:
     """Сбой в истории виден так же, как в чате."""
     events = [
-        _Record(0, EventKind.TOOL_START, _start('c1', 'demo_tool')),
+        _Record(0, EventKind.TOOL_START, _start('c1', 'fetch_public_document')),
         _Record(
             1,
             EventKind.TOOL_ERROR,
-            _result('c1', 'demo_tool', outcome='error', error_code='source_unavailable'),
+            _result('c1', 'fetch_public_document', outcome='error', error_code='source_unavailable'),
         ),
     ]
 
@@ -403,11 +403,11 @@ def test_run_activity_view_keeps_error_rows() -> None:
 def test_run_activity_view_normalizes_alias_error_code_for_detail() -> None:
     """Строка действия берёт подпись нормализованного кода, а не общий default."""
     events = [
-        _Record(0, EventKind.TOOL_START, _start('c1', 'propose_memory')),
+        _Record(0, EventKind.TOOL_START, _start('c1', 'propose_memory_note')),
         _Record(
             1,
             EventKind.TOOL_ERROR,
-            _result('c1', 'propose_memory', outcome='error', error_code='approval_pending'),
+            _result('c1', 'propose_memory_note', outcome='error', error_code='approval_pending'),
         ),
     ]
 
@@ -515,16 +515,83 @@ def test_retry_is_visible_in_row_and_summary() -> None:
     view.start_turn('поищи', run_id='run-1')
 
     # Act: подать старт и результат с номером попытки 2.
-    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'demo_tool'))
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'search_memory'))
     view.apply(
         seq=1,
         kind=EventKind.TOOL_RESULT,
-        payload=_result('c1', 'demo_tool', duration_ms=800, attempt=2),
+        payload=_result('c1', 'search_memory', duration_ms=800, attempt=2),
     )
 
     # Assert: повтор остаётся свойством строки и одной фразой в сводке.
     assert view.activity[0]['attempts'] == '2'
     assert '1 повтор' in view.activity_summary
+    assert 'повторная попытка' not in view.activity_summary
+
+
+def test_retry_suffix_pluralizes_two_retries() -> None:
+    """Два повтора дают форму «2 повтора», а в английской локали — «2 retries»."""
+    # Arrange / Act: две лишние попытки сверх первой в обеих локалях.
+    ru_view = ChatView(locale='ru')
+    ru_view.start_turn('поищи', run_id='run-1')
+    ru_view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'search_memory'))
+    ru_view.apply(
+        seq=1,
+        kind=EventKind.TOOL_RESULT,
+        payload=_result('c1', 'search_memory', duration_ms=800, attempt=3),
+    )
+
+    en_view = ChatView(locale='en')
+    en_view.start_turn('search', run_id='run-2')
+    en_view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'search_memory'))
+    en_view.apply(
+        seq=1,
+        kind=EventKind.TOOL_RESULT,
+        payload=_result('c1', 'search_memory', duration_ms=800, attempt=3),
+    )
+
+    # Assert
+    assert '2 повтора' in ru_view.activity_summary
+    assert '2 retries' in en_view.activity_summary
+
+
+def test_active_step_shows_step_number_and_keeps_duration() -> None:
+    """Активный шаг подписан номером в списке; длительность и короткая сводка живы."""
+    # Arrange / Act: первый шаг завершён, второй ещё выполняется.
+    view = ChatView()
+    view.start_turn('два шага', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1', 'fetch_public_document')),
+            (EventKind.TOOL_RESULT, _result('c1', 'fetch_public_document', duration_ms=400)),
+            (EventKind.TOOL_START, _start('c2', 'search_memory')),
+        ],
+    )
+
+    # Assert: номер шага — его позиция в списке строк, а не счётчик активных.
+    assert 'Шаг 2' in view.activity_summary
+    assert '0,4 с' in view.activity_summary
+    assert 'Ищу в памяти' in view.activity_summary
+    assert 'Шаг 2' in view.activity_summary_short
+    assert '0,4 с' not in view.activity_summary_short
+
+
+def test_multiple_active_steps_keep_count_and_step_number() -> None:
+    """Несколько активных строк дают счёт действий и номер последнего шага."""
+    view = ChatView()
+    view.start_turn('параллельно', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1', 'fetch_public_document')),
+            (EventKind.TOOL_START, _start('c2', 'search_memory')),
+        ],
+    )
+
+    assert 'Выполняю 2 действия' in view.activity_summary
+    assert 'Шаг 2' in view.activity_summary
+    assert '2 действия…' in view.activity_summary_short
+    assert 'Шаг 2' in view.activity_summary_short
 
 
 def test_summary_omits_retry_tail_without_retries() -> None:
@@ -534,8 +601,8 @@ def test_summary_omits_retry_tail_without_retries() -> None:
     view.start_turn('поищи', run_id='run-1')
 
     # Act: подать старт и результат первой попытки.
-    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'demo_tool'))
-    view.apply(seq=1, kind=EventKind.TOOL_RESULT, payload=_result('c1', 'demo_tool', duration_ms=800))
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'search_memory'))
+    view.apply(seq=1, kind=EventKind.TOOL_RESULT, payload=_result('c1', 'search_memory', duration_ms=800))
 
     # Assert: хвоста нет ни в русской, ни в английской форме.
     assert 'повтор' not in view.activity_summary
@@ -676,8 +743,8 @@ def test_total_duration_counts_sub_second_calls() -> None:
         [
             (EventKind.TOOL_START, _start('c1')),
             (EventKind.TOOL_RESULT, _result('c1', duration_ms=40)),
-            (EventKind.TOOL_START, _start('c2', tool='demo_tool_two')),
-            (EventKind.TOOL_RESULT, _result('c2', tool='demo_tool_two', duration_ms=60)),
+            (EventKind.TOOL_START, _start('c2', tool='search_public_web')),
+            (EventKind.TOOL_RESULT, _result('c2', tool='search_public_web', duration_ms=60)),
         ],
     )
 
@@ -690,7 +757,7 @@ def _approval_card(kind: str) -> dict[str, str]:
         'proposal_id': 'p1',
         'kind': kind,
         'tool': 'send_message' if kind == 'mcp_tool' else '',
-        'section': 'mcp_tool' if kind == 'mcp_tool' else 'legacy',
+        'section': 'mcp_tool' if kind == 'mcp_tool' else 'summary',
         'base_version': 'v1',
         'rationale': 'причина',
         'before_text': 'a',
@@ -699,8 +766,8 @@ def _approval_card(kind: str) -> dict[str, str]:
     }
 
 
-def test_waiting_summary_distinguishes_tool_from_side_effect_tool() -> None:
-    """Пауза HITL говорит, что подтверждается внешний вызов инструмента."""
+def test_waiting_summary_distinguishes_tool_from_support() -> None:
+    """Пауза HITL говорит, что подтверждается: внешний вызов или обращение."""
     view = ChatView()
     view.start_turn('проверь', run_id='run-1')
     view.apply(
@@ -713,7 +780,7 @@ def test_waiting_summary_distinguishes_tool_from_side_effect_tool() -> None:
 
     assert 'внешнего инструмента' in view.activity_summary
     assert 'внешнего инструмента' in view.notice
-    assert 'правки' not in view.notice
+    assert 'обращения в поддержку' not in view.notice
 
 
 def test_waiting_summary_for_unknown_kind_does_not_claim_external_tool() -> None:
@@ -731,3 +798,36 @@ def test_waiting_summary_for_unknown_kind_does_not_claim_external_tool() -> None
     assert 'внешнего инструмента' not in view.activity_summary
     assert 'внешнего инструмента' not in view.notice
     assert 'ждёт' in view.activity_summary
+
+
+def test_approval_scope_classifies_platform_side_effect_kinds() -> None:
+    """Каждый side-effect вид имеет свою ветку ожидания и не смешивается с другим."""
+    from src.ui_reflex.projection.chat_format import (  # noqa: PLC0415 - приватный классификатор паузы
+        _approval_scope,
+        _waiting_notice,
+        _waiting_summary,
+    )
+
+    cases = {
+        'mcp_tool': ('tool', 'инструмент', 'инструмент'),
+        'support_issue': ('support', 'поддержк', 'обращен'),
+    }
+    for kind, (category, notice_marker, summary_marker) in cases.items():
+        scope = _approval_scope([{'kind': kind}])
+        assert scope == frozenset({category})
+        notice = _waiting_notice(scope, 'ru')
+        summary, short = _waiting_summary(scope, 'ru')
+        assert notice_marker.lower() in notice.lower(), kind
+        assert summary_marker.lower() in summary.lower(), kind
+        assert short
+
+
+def test_approval_scope_reports_multiple_actions_without_masking_kind() -> None:
+    """Смешанный batch сообщает о нескольких действиях, не выдавая один вид за другой."""
+    from src.ui_reflex.projection.chat_format import _approval_scope, _waiting_notice  # noqa: PLC0415 - проверка классификатора
+
+    scope = _approval_scope([{'kind': 'mcp_tool'}, {'kind': 'support_issue'}])
+    notice = _waiting_notice(scope, 'ru')
+
+    assert scope == frozenset({'tool', 'support'})
+    assert 'нескольких действий' in notice

@@ -12,6 +12,7 @@ from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SIZES, SP
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.components.shell_navigation import _label_display
+from src.ui_reflex.workspace.navigation import section_route
 
 #: Геометрия строки меню профиля: одна ось, полная ширина и hover на всю строку.
 _PROFILE_MENU_ROW: dict[str, Any] = {
@@ -189,7 +190,12 @@ def _profile_menu() -> rx.Component:
             rx.vstack(
                 _profile_menu_header(),
                 rx.vstack(
-                    _profile_menu_link('nav.settings', icon='settings', href='/profile/settings', item='settings'),
+                    _profile_menu_link(
+                        'nav.settings',
+                        icon='settings',
+                        href=section_route('settings'),
+                        item='settings',
+                    ),
                     rx.separator(width='100%', margin_y=SPACE.gap_xs),
                     _profile_menu_logout(),
                     spacing='1',

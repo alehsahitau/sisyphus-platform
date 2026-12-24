@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.i18n.catalog import resolve
+from src.ui_reflex.workspace.confirmation import is_confirmed_form
 from src.ui_reflex.workspace.sections._common import locale_of
 from src.ui_reflex.workspace.sections.errors import memory_error
 
@@ -62,7 +63,7 @@ async def delete_account(
         `True`, если UI должен разлогинить сессию; `False` — удаление не
         выполнено, причина остаётся в `notice` и сессия сохраняется.
     """
-    if str((form_data or {}).get('confirm') or '').strip().upper() != 'УДАЛИТЬ':
+    if not is_confirmed_form(form_data):
         view.notice = resolve('workspace.lifecycle.notice_account_confirm', locale_of(view))
         return False
     try:

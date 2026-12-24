@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ['MCPCallResult', 'MCPClientError', 'MCPClientPort', 'MCPTimeoutError', 'MCPToolSpec']
+__all__ = ['MCPCallError', 'MCPCallResult', 'MCPClientError', 'MCPClientPort', 'MCPTimeoutError', 'MCPToolSpec']
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +48,34 @@ class MCPCallResult:
 
 class MCPClientError(RuntimeError):
     """MCP-сервер недоступен или вернул некорректный ответ."""
+
+
+class MCPCallError(MCPClientError):
+    """Нормализованный отказ MCP-вызова с машинным кодом и классом повтора.
+
+    Attributes:
+        code: Стабильный код envelope: `invalid_argument`, `mcp_error`,
+            `input_required` или `unavailable`; серверный текст не переносится.
+        retryable: Безопасно ли повторить вызов без проверки состояния.
+        started: Был ли запрос передан серверу; до старта запись не исполнялась.
+        impact: Уровень влияния для envelope.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = 'mcp_error',
+        retryable: bool = False,
+        started: bool = True,
+        impact: str = 'medium',
+    ) -> None:
+        """Сохранить машинный код, класс повтора и признак начавшегося вызова."""
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.started = started
+        self.impact = impact
 
 
 class MCPTimeoutError(MCPClientError):

@@ -12,11 +12,10 @@ from langchain_core.messages import AIMessage
 
 from src.agent_core.agent_tracing import (
     CollectorUnavailableError,
-    MaskingSpanProcessor,
     PhoenixTracingConfig,
     TracingNotInstalledError,
-    attach_masking_processor,
-    mask_span_in_place,
+    attach_masking_exporter,
+    mask_readable_span,
     setup_tracing,
     shutdown_tracing,
 )
@@ -39,8 +38,8 @@ from tests.unit.infrastructure._observability_helpers import (
 )
 
 
-def test_masking_span_processor_scrubs_pii_in_phoenix_spans() -> None:
-    """Проверить, что `MaskingSpanProcessor` маскирует секреты и PII в атрибутах спанов OTel/Phoenix."""
+def test_masking_exporter_scrubs_pii_in_phoenix_spans() -> None:
+    """Проверить, что `MaskingSpanExporter` маскирует секреты и PII в атрибутах спанов OTel/Phoenix."""
     from opentelemetry.sdk.trace import TracerProvider  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
@@ -48,9 +47,9 @@ def test_masking_span_processor_scrubs_pii_in_phoenix_spans() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    attach_masking_processor(provider)
+    attach_masking_exporter(provider)
     # Повторное подключение идемпотентно:
-    attach_masking_processor(provider)
+    attach_masking_exporter(provider)
 
     tracer = provider.get_tracer('test.phoenix.privacy')
     with tracer.start_as_current_span('llm.completion') as span:
@@ -68,13 +67,6 @@ def test_masking_span_processor_scrubs_pii_in_phoenix_spans() -> None:
     assert isinstance(prompts_attr, (list, tuple))
     assert list(prompts_attr) == ['Телефон <PHONE>', 'Обычный текст']
     assert attrs['llm.token_count.total'] == 128
-
-    # Проверяем прямой вызов mask_span_in_place на объекте без _attributes:
-    mask_span_in_place(object())
-    with pytest.warns(DeprecationWarning, match='MaskingSpanProcessor'):
-        proc = MaskingSpanProcessor()
-    assert proc.force_flush() is True
-    proc.shutdown()
 
 
 def test_local_tracing_captures_content_for_debugging() -> None:
@@ -151,7 +143,7 @@ async def test_setup_tracing_logs_fatal_when_required_collector_unavailable() ->
     assert any(r['level'] == 'FATAL' and 'пакеты трейсинга не установлены' in r['message'] for r in records2)
 
 
-def test_masking_span_processor_scrubs_events_and_error_status() -> None:
+def test_masking_exporter_scrubs_events_and_error_status() -> None:
     """Проверить маскирование `events` (`record_exception`) и `status.description` в аварийных спанах."""
     from opentelemetry import trace as trace_api  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
     from opentelemetry.sdk.trace import TracerProvider  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
@@ -161,7 +153,7 @@ def test_masking_span_processor_scrubs_events_and_error_status() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    attach_masking_processor(provider)
+    attach_masking_exporter(provider)
 
     tracer = provider.get_tracer('test.phoenix.error')
     with tracer.start_as_current_span('failing_span') as err_span:
@@ -193,7 +185,7 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    attach_masking_processor(provider)
+    attach_masking_exporter(provider)
 
     instr = LangChainInstrumentor()
     if instr.is_instrumented_by_opentelemetry:
@@ -202,7 +194,7 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     tool_log = get_logger('test.phoenix.tool')
 
     def search_document(email: str) -> str:
-        tool_log.info('вызов инструмента поиска документа', extra={'candidate_email': email})
+        tool_log.info('вызов инструмента поиска документа', extra={'user_email': email})
         return f'Document for {email}, phone +7 999 123-45-67'
 
     document_tool = StructuredTool.from_function(
@@ -210,7 +202,7 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     )
     sub_spec = SubAgentSpec(name='reviewer', description='Review document', system_prompt='Ты ревьюер.')
     spec = AgentSpec(
-        name='workspace_advisor',
+        name='assistant',
         system_prompt='Ты тестовый ассистент.',
         tools=(document_tool,),
         capabilities=AgentCapabilities(subagents=(sub_spec,), subagent_mode='tools'),
@@ -255,19 +247,19 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     assert sub_attrs.get('session.id') == 'sess-777'
     # user.id псевдонимизируется: открытый идентификатор в спаны не уходит.
     assert str(sub_attrs.get('user.id')).startswith('sha256:')
-    assert set(sub_attrs.get('tag.tags') or ()) >= {'workspace_advisor', 'subagent', 'reviewer'}
+    assert set(sub_attrs.get('tag.tags') or ()) >= {'assistant', 'subagent', 'reviewer'}
     sub_meta = json.loads(str(sub_attrs.get('metadata') or '{}'))
     assert (sub_meta.get('session_id'), sub_meta.get('thread_id'), sub_meta.get('parent_agent')) == (
         'sess-777',
         'thr-777',
-        'workspace_advisor',
+        'assistant',
     )
 
     all_attrs_json = json.dumps([dict(sp.attributes or {}) for sp in spans], ensure_ascii=False)
     assert all(leak not in all_attrs_json for leak in ('ivan@example.com', 'sk-1234567890abcdef', '+7 999 123-45-67'))
 
     tool_rec = next(r for r in _parse_json_lines(buf) if r['message'] == 'вызов инструмента поиска документа')
-    assert (tool_rec.get('trace_id'), tool_rec.get('session_id'), tool_rec.get('candidate_email')) == (
+    assert (tool_rec.get('trace_id'), tool_rec.get('session_id'), tool_rec.get('user_email')) == (
         next(iter(trace_ids)),
         'sess-777',
         '<EMAIL>',
@@ -275,22 +267,25 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     assert len(str(tool_rec.get('span_id', ''))) == 16
 
 
-def test_masking_is_fail_closed_for_immutable_span_attributes() -> None:
-    """Если маскирование упало, immutable-атрибуты спана вычищаются, а не уходят как есть."""
-    from types import SimpleNamespace  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
+def test_masking_is_fail_closed_for_span_attributes() -> None:
+    """Если маскирование упало, атрибуты копии спана вычищаются, а не уходят как есть."""
     from unittest.mock import patch  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
 
-    from opentelemetry.attributes import BoundedAttributes  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
+    from opentelemetry.sdk.trace import ReadableSpan  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
+    from opentelemetry.trace import INVALID_SPAN_CONTEXT  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
 
-    attrs = BoundedAttributes(
-        immutable=True,
+    span = ReadableSpan(
+        name='x',
+        context=INVALID_SPAN_CONTEXT,
         attributes={'input.value': 'секрет sk-1234567890abcdef1234567890abcdef', 'session.id': 'sess-1'},
+        start_time=0,
+        end_time=1,
     )
-    span = SimpleNamespace(_attributes=attrs, _events=(), _status=None)
 
     with patch('src.agent_core.agent_tracing.masking._mask_single_attr_value', side_effect=RuntimeError('boom')):
-        mask_span_in_place(span)
+        masked = mask_readable_span(span)
 
+    attrs = dict(masked.attributes or {})
     assert attrs['input.value'] == '<MASKING_FAILED>'
     assert attrs['session.id'] == 'sess-1'
 
@@ -336,3 +331,23 @@ async def test_collector_probe_degrades_on_missing_ca(tmp_path: Any) -> None:
     assert health.available is False
     assert health.detail is not None
     assert 'Error' in health.detail
+
+
+async def test_setup_tracing_required_false_returns_disabled_handle_on_missing_collector() -> None:
+    """UI при `required=false` стартует с выключенным трейсингом, если коллектор недоступен."""
+    await shutdown_tracing()
+    config = PhoenixTracingConfig(
+        enabled=True,
+        collector_endpoint='http://127.0.0.1:59998',
+        probe=True,
+        probe_timeout=0.2,
+        autostart=False,
+        required=False,
+    )
+
+    try:
+        handle = await setup_tracing(config, force=True)
+        assert handle.enabled is False
+        assert handle.reason
+    finally:
+        await shutdown_tracing()

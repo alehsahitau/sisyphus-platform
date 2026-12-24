@@ -10,11 +10,12 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from src.domain.notification import Notification, NotificationKind
+
 if TYPE_CHECKING:
     from datetime import datetime
 
     from src.application.notifications.dto import NotificationCursor
-    from src.domain.notification import Notification
 
 __all__ = ['InMemoryNotificationRepository']
 
@@ -27,10 +28,17 @@ class InMemoryNotificationRepository:
         self._items: dict[str, list[Notification]] = {}
 
     async def create(self, notification: Notification) -> Notification:
-        """Сохранить уведомление; повтор с тем же id возвращает существующее."""
+        """Сохранить уведомление; повтор с тем же id/артефактом возвращает существующее."""
         bucket = self._items.setdefault(notification.user_id, [])
         for existing in bucket:
             if existing.notification_id == notification.notification_id:
+                return existing
+            if (
+                notification.kind is NotificationKind.MEMORY_UPDATED
+                and existing.kind is notification.kind
+                and existing.artifact_type is notification.artifact_type
+                and existing.artifact_id == notification.artifact_id
+            ):
                 return existing
         bucket.append(notification)
         return notification

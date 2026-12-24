@@ -13,6 +13,10 @@ skills/
     └── assistant/structured-plan/SKILL.md
 ```
 
+`assistant` получает каталог библиотеки; это единственный продуктовый агент с
+продуктовыми `skills` (пользовательские скиллы — отдельный источник
+`/skills/user/`, см. ниже).
+
 ## Как скилл достигает модели
 
 1. `AgentCapabilities.skills` (`registry/specs.py`) объявляет POSIX-источники
@@ -26,15 +30,15 @@ skills/
    системный промпт получает секцию-каталог (name + description + путь);
    модель читает тело по требованию через `read_file` (progressive
    disclosure, формат Agent Skills: frontmatter `name`/`description`).
-4. Субагенты скиллов не наследуют и источников
-   не получают — их контракт целиком в системном промпте.
+4. Субагенты скиллов не наследуют и источников не получают — их контракт
+   целиком в системном промпте.
 
 ## Раскрытие инструментов по скиллу
 
 `metadata.include_tools` frontmatter (space-separated строка, не YAML-список)
 перечисляет полный рабочий набор процедуры: и чтение, и действия. У
-`structured-plan` это `fetch_public_document propose_memory propose_procedure
-search_memory search_public_web`; контракт-тест проверяет формат, подмножество
+`structured-plan` это `fetch_public_document propose_memory_note search_memory
+search_public_web`; контракт-тест проверяет формат, подмножество
 bundle агента и упоминание каждого имени в теле.
 
 - **Общий агент `assistant`** использует штатный deferred-механизм deepagents:
@@ -57,6 +61,38 @@ bundle агента и упоминание каждого имени в тел�
 источниками и полным bundle + гейт), затем `with_mcp_tool_search`.
 `interrupt_on`, `side_effect_tools`, `backend` и порядок инструментов не
 меняются.
+
+## Пользовательские скиллы (`/skills/user/`)
+
+Пользователь может создавать собственные Agent Skills в разделе «Память»
+(`src/application/user_skills/`): форма полей (название, что делает,
+когда/когда не применять, шаги, границы, проверка) нормализуется, проверяется
+на лимиты и секреты, а сервер сам собирает `SKILL.md`. Frontmatter содержит
+только `name` (slug) и `description`; секции тела фиксированы, скрипты,
+`include_tools`, `metadata` и дополнительные файлы пользователю недоступны.
+Файл живёт в S3 `users/<id>/skills/<slug>/SKILL.md`; метаданных в PostgreSQL
+нет. Ревизия — SHA-256 текста `SKILL.md`; `expected_revision` проверяется до
+записи, но S3 не даёт атомарного CAS, поэтому конкурентные правки из разных
+процессов не сериализуются (принятое ограничение, UI показывает конфликт).
+
+- Источник `/skills/user/` дописывается `with_user_skills` после продуктовых
+  каталогов и повторяет capability `user_skills` по всему дереву `assistant`
+  (включая саб-агентов). `support_assistant`, `research_assistant` и
+  `memory_curator` источник не получают.
+- `UserSkillsBackend` (`src/infrastructure/storage/user_skills_backend.py`) —
+  read-only backend поверх `UserSkillsService`; он привязан к проверенному
+  `user_id` и отдаёт только `/<slug>/SKILL.md`, собранный сервером. Запись,
+  правка, удаление и upload отклоняются; чужие ключи недоступны.
+  `with_user_skills_backend` прописывает per-user backend только спекам и
+  саб-агентам с `capabilities.user_skills`.
+- Скиллы создаются/удаляются только пользователем через UI/сервис; лимит — 50
+  скиллов, slug — `a-z0-9-` (≤64), продуктовые имена зарезервированы.
+  Изменения подхватываются со следующего запуска агента; при выключенных
+  `FILE_MEMORY_ENABLED`/`FILE_MEMORY_USER_SKILLS_ENABLED` список пуст, источник
+  не монтируется.
+- Пользовательский скилл не перечисляет deferred-инструменты в
+  `metadata.include_tools`, поэтому не раскрывает агенту скрытые инструменты
+  сверх его bundle и не обходит `DeferredToolGateMiddleware`/HITL.
 
 ## Контракты
 
@@ -88,7 +124,7 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
 
 | Скилл | Агенты | Назначение | `include_tools` (рабочий набор) |
 |---|---|---|---|
-| `structured-plan` | assistant | структурированный план многошаговой задачи: наблюдаемые шаги, критерии готовности, честные статусы | `fetch_public_document`, `propose_memory`, `propose_procedure`, `search_memory`, `search_public_web` |
+| `structured-plan` | assistant | структурированный план многошаговой задачи: наблюдаемые шаги, критерии готовности, честные статусы | `fetch_public_document`, `propose_memory_note`, `search_memory`, `search_public_web` |
 
 Каждый скилл сверен с bundle агента: контракт-тест запрещает упоминать
 инструмент, недоступный загрузившему скилл агенту. Поведенческая
@@ -120,3 +156,11 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
 - `tests/contract/test_product_skills.py` — формат SKILL.md, layout ↔
   источники без сирот, `metadata.include_tools` ⊆ bundle общего агента,
   упомянутые инструменты ⊆ bundle.
+- `tests/unit/application/test_user_skills.py` — форма, рендер/разбор,
+  slug/резерв/лимиты, секреты, CRUD и `expected_revision`.
+- `tests/unit/bootstrap/test_user_skills_wiring.py` —
+  `with_user_skills`/`with_user_skills_backend`, reserved-имена, сборка стека.
+- `tests/unit/infrastructure/test_user_skills_backend.py` — read-only backend
+  `/skills/user/`, изоляция владельца, ошибки путей.
+- `tests/unit/test_user_agents_user_skills.py` — user skills в per-user графе
+  и саб-агентах.

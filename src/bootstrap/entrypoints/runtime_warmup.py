@@ -47,7 +47,7 @@ async def warm_runtime(container: AppContainer) -> None:
     registry = getattr(container, 'registry', None)
     if registry is None:
         return
-    names = registry.names()
+    names = registry.warmup_names()
     warmed: list[str] = []
     for name in names:
         try:

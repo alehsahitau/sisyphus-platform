@@ -21,8 +21,6 @@ def test_entrypoints_reexport_shared_entrypoint_contract() -> None:
     assert worker._lock_dsn is _common._lock_dsn
     assert memory_worker._lock_dsn is _common._lock_dsn
     assert task_worker._lock_dsn is _common._lock_dsn
-    assert memory_worker._memory_config is _common._memory_config
-    assert task_worker._memory_config is _common._memory_config
     assert task_worker.unified_task_worker_enabled is _common.unified_task_worker_enabled
 
 

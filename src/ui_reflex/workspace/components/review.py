@@ -10,16 +10,23 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 import reflex as rx
 
+from src.ui_reflex.blocks.proposals import (
+    action_row,
+    confirm_reject_button,
+    decision_button,
+    proposal_card,
+    text_panel,
+)
 from src.ui_reflex.design.badges import status_badge
-from src.ui_reflex.design.dialogs import confirm_dialog
 from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
 from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.links import link_button
-from src.ui_reflex.design.tokens import ELEVATION, TOKENS
+from src.ui_reflex.design.surfaces import SURFACE_PANEL, SURFACE_PLAIN_PANEL, surface_style
+from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.components.helpers import (
     _empty_or_skeleton,
@@ -27,6 +34,7 @@ from src.ui_reflex.workspace.components.helpers import (
     _kv,
     _notice,
 )
+from src.ui_reflex.workspace.navigation import conversation_route, section_route
 from src.ui_reflex.workspace.runs_state import RunsState
 from src.ui_reflex.workspace.state import WorkspaceState
 
@@ -51,23 +59,28 @@ def _object_label(item: Any) -> Any:
 
 def _action_body(item: Any) -> rx.Component:
     """Тело карточки по виду предложения: аргументы вызова или текст обращения."""
-    return cast(
-        'rx.Component',
+    fallback: rx.Component = rx.vstack(
+        rx.text(t('workspace.review.call_args'), font_size=TYPE.meta, weight='bold'),
+        text_panel(
+            text=item['after_text'],
+            text_size=TYPE.body_sm,
+            padding=SPACE.gap_md,
+        ),
+        spacing='1',
+        width='100%',
+    )
+    component: rx.Component = rx.cond(
+        item['kind'] == 'mcp_tool',
+        fallback,
         rx.vstack(
-            rx.cond(
-                item['kind'] == 'mcp_tool',
-                rx.text(t('workspace.review.call_args'), font_size=TYPE.meta, weight='bold'),
-                rx.text(t('chat.approval.issue_body'), font_size=TYPE.meta, weight='bold'),
-            ),
-            rx.box(
-                rx.text(item['after_text'], font_size=TYPE.body_sm, white_space='pre-wrap'),
+            rx.text(t('chat.approval.issue_body'), font_size=TYPE.meta, weight='bold'),
+            text_panel(
+                text=item['after_text'],
+                text_size=TYPE.body_sm,
                 padding=SPACE.gap_md,
-                background=TOKENS.notice_soft_bg,
-                border_radius=RADII.control,
-                width='100%',
             ),
             rx.cond(
-                (item['kind'] == 'support_issue') & (item['issue_labels'] != ''),
+                item['issue_labels'] != '',
                 rx.text(f'{t("chat.approval.issue_labels")}: {item["issue_labels"]}', font_size=TYPE.meta),
                 rx.fragment(),
             ),
@@ -75,6 +88,7 @@ def _action_body(item: Any) -> rx.Component:
             width='100%',
         ),
     )
+    return component
 
 
 def _review_card(item: Any) -> rx.Component:
@@ -86,53 +100,46 @@ def _review_card(item: Any) -> rx.Component:
         t('chat.approval.send_issue'),
         t('workspace.review.approve_call'),
     )
-    component: rx.Component = rx.vstack(
-        rx.card(
-            rx.vstack(
-                rx.hstack(
-                    rx.text(_object_label(item), font_size=TYPE.lead, weight='bold', min_width='0', truncate=True),
-                    rx.spacer(),
-                    status_badge(item['kind_label'], 'accent'),
-                    rx.cond(
-                        (item['kind'] == 'support_issue') & (item['issue_repo'] != ''),
-                        status_badge(item['issue_repo'], 'neutral'),
-                        rx.fragment(),
-                    ),
-                    spacing='2',
-                    align='center',
-                    wrap='wrap',
-                    width='100%',
-                ),
-                _action_body(item),
-                rx.hstack(
-                    rx.box(
-                        width=BORDERS.accent,
-                        align_self='stretch',
-                        background=TOKENS.accent_text,
-                        border_radius=RADII.control,
-                        flex_shrink='0',
-                    ),
-                    rx.text(
-                        t('workspace.review.basis'),
-                        ' ',
-                        item['rationale'],
-                        font_size=TYPE.meta,
-                        color=TOKENS.text_secondary,
-                    ),
-                    spacing='2',
-                    align_items='stretch',
-                    width='100%',
-                ),
-                spacing='4',
-                width='100%',
+    card: rx.Component = proposal_card(
+        rx.hstack(
+            rx.text(_object_label(item), font_size=TYPE.lead, weight='bold', min_width='0', truncate=True),
+            rx.spacer(),
+            status_badge(item['kind_label'], 'accent'),
+            rx.cond(
+                (item['kind'] == 'support_issue') & (item['issue_repo'] != ''),
+                status_badge(item['issue_repo'], 'neutral'),
+                rx.fragment(),
             ),
+            spacing='2',
+            align='center',
+            wrap='wrap',
             width='100%',
-            background=TOKENS.surface_card,
-            border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-            border_radius=RADII.card,
-            box_shadow=ELEVATION.card,
-            padding=SPACE.gap_lg,
         ),
+        _action_body(item),
+        rx.hstack(
+            rx.box(
+                width=BORDERS.accent,
+                align_self='stretch',
+                background=TOKENS.accent_text,
+                border_radius=RADII.control,
+                flex_shrink='0',
+            ),
+            rx.text(
+                t('workspace.review.basis'),
+                ' ',
+                item['rationale'],
+                font_size=TYPE.meta,
+                color=TOKENS.text_secondary,
+            ),
+            spacing='2',
+            align_items='stretch',
+            width='100%',
+        ),
+        spacing='4',
+        style=surface_style(SURFACE_PANEL),
+    )
+    component: rx.Component = rx.vstack(
+        card,
         rx.callout(
             rx.hstack(
                 rx.icon('triangle_alert', size=ICONS.md, flex_shrink='0'),
@@ -155,33 +162,25 @@ def _review_card(item: Any) -> rx.Component:
             width='100%',
             custom_attrs={'data-notice': 'hint'},
         ),
-        rx.hstack(
-            rx.button(
-                rx.icon('check', size=ICONS.md),
+        action_row(
+            decision_button(
                 approve_label,
                 on_click=WorkspaceState.decide_review(item['proposal_id'], 'approve'),
                 disabled=locked,
-                background=TOKENS.accent_solid,
-                color=TOKENS.on_accent,
-                min_height=SIZES.touch_min,
-                _hover={'background': TOKENS.accent_solid_hover},
-                custom_attrs={'data-review-action': 'approve', 'data-proposal': item['proposal_id']},
+                tone='accent',
+                chrome='screen',
+                icon='check',
+                attrs={'data-review-action': 'approve', 'data-proposal': item['proposal_id']},
             ),
-            confirm_dialog(
-                rx.button(
-                    t('workspace.review.reject'),
-                    variant='outline',
-                    color_scheme='gray',
-                    disabled=locked,
-                    min_height=SIZES.touch_min,
-                    custom_attrs={'data-review-action': 'reject', 'data-proposal': item['proposal_id']},
-                ),
-                title=t('workspace.review.confirm_reject_title'),
-                description=t('workspace.review.confirm_reject_text'),
-                on_confirm=WorkspaceState.decide_review(item['proposal_id'], 'reject'),
+            confirm_reject_button(
+                t('workspace.review.reject'),
+                confirm_title=t('workspace.review.confirm_reject_title'),
+                confirm_text=t('workspace.review.confirm_reject_text'),
                 confirm_label=t('workspace.review.reject'),
+                on_confirm=WorkspaceState.decide_review(item['proposal_id'], 'reject'),
+                disabled=locked,
+                attrs={'data-review-action': 'reject', 'data-proposal': item['proposal_id']},
                 confirm_attrs={'data-review-action': 'reject-confirm'},
-                confirm_color_scheme='gray',
             ),
             rx.button(
                 t('workspace.review.back_to_chat'),
@@ -191,10 +190,7 @@ def _review_card(item: Any) -> rx.Component:
                 min_height=SIZES.touch_min,
                 custom_attrs={'data-review-action': 'back-to-chat'},
             ),
-            spacing='2',
-            wrap='wrap',
-            align='center',
-            width='100%',
+            fill_width=True,
         ),
         rx.cond(conflict, _review_conflict(item)),
         spacing='4',
@@ -244,12 +240,7 @@ def _review_scope(item: Any) -> rx.Component:
             spacing='3',
             width='100%',
         ),
-        width='100%',
-        background=TOKENS.surface_card,
-        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        border_radius=RADII.card,
-        box_shadow=ELEVATION.card,
-        padding=SPACE.gap_lg,
+        **surface_style(SURFACE_PANEL),
     )
     return component
 
@@ -271,11 +262,7 @@ def _review_not_fact() -> rx.Component:
             align_items='start',
             width='100%',
         ),
-        width='100%',
-        background=TOKENS.surface_card,
-        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        border_radius=RADII.card,
-        padding=SPACE.gap_lg,
+        **surface_style(SURFACE_PLAIN_PANEL),
     )
     return component
 
@@ -369,7 +356,7 @@ def _review_resolved() -> rx.Component:
                     decision['conversation_id'] != '',
                     link_button(
                         'workspace.review.open_conversation',
-                        href=f'/chat/{decision["conversation_id"]}',
+                        href=conversation_route(decision['conversation_id']),
                         variant='soft',
                         size='sm',
                     ),
@@ -389,7 +376,7 @@ def _review_resolved() -> rx.Component:
                 ),
                 link_button(
                     'workspace.review.open_history',
-                    href='/history',
+                    href=section_route('history'),
                     variant='ghost',
                     size='sm',
                 ),
@@ -401,12 +388,8 @@ def _review_resolved() -> rx.Component:
             align_items='start',
             width='100%',
         ),
-        width='100%',
-        background=TOKENS.surface_card,
-        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        border_radius=RADII.card,
-        padding=SPACE.gap_lg,
         custom_attrs={'data-review-decided': decision['proposal_id']},
+        **surface_style(SURFACE_PLAIN_PANEL),
     )
     return component
 
@@ -430,10 +413,13 @@ def _visible_review_item(item: Any) -> rx.Component:
     Очередь приходит в дельте один раз; адресация — условие представления, а не
     второй список на сервере.
     """
-    component: rx.Component = rx.cond(
-        (RunsState.review_proposal_id == '') | (item['proposal_id'] == RunsState.review_proposal_id),
-        _review_columns(item),
-        rx.fragment(),
+    component: rx.Component = rx.fragment(
+        rx.cond(
+            (RunsState.review_proposal_id == '') | (item['proposal_id'] == RunsState.review_proposal_id),
+            _review_columns(item),
+            rx.fragment(),
+        ),
+        key=item['proposal_id'],
     )
     return component
 
@@ -462,7 +448,7 @@ def _review_content() -> rx.Component:
                             icon='shield_check',
                             action=link_button(
                                 'workspace.review.open_history',
-                                href='/history',
+                                href=section_route('history'),
                                 variant='soft',
                                 size='md',
                             ),
@@ -476,7 +462,7 @@ def _review_content() -> rx.Component:
                         icon='inbox',
                         action=link_button(
                             'workspace.review.open_chat',
-                            href='/chat',
+                            href=section_route('chat'),
                             variant='soft',
                             size='md',
                         ),

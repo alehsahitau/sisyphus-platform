@@ -5,13 +5,16 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import pytest
 from langgraph.checkpoint.postgres.base import BasePostgresSaver
 from langgraph.store.postgres.base import BasePostgresStore
 
 from src.agent_core.persistence import PersistenceConfig
 from src.infrastructure.persistence.postgres_pool import connection_kwargs
+
+if TYPE_CHECKING:
+    import pytest
 
 _ADVISORY_LOCK_RE = re.compile(r'pg_try_advisory_xact_lock\(72401,\s*(\d+)\)')
 _BUSY_BRANCH_RE = re.compile(r'IF NOT pg_try_advisory_xact_lock\(72401,\s*\d+\) THEN\s*RETURN\s+(\w+);')
@@ -37,9 +40,6 @@ def test_langgraph_persistence_and_cron_schemas() -> None:
     # и PostgreSQL отвечал `unrecognized configuration parameter "+search_path"`.
     assert 'options=-c%20search_path' in conninfo
     assert '+' not in conninfo.split('?', maxsplit=1)[1]
-
-    with pytest.raises(ValueError, match='Некорректное имя схемы'):
-        PersistenceConfig.load(schema_name='bad-schema; DROP TABLE')
 
     assert len(BasePostgresSaver.MIGRATIONS) == 10
     assert len(BasePostgresStore.MIGRATIONS) == 4
@@ -69,7 +69,6 @@ def test_langgraph_persistence_and_cron_schemas() -> None:
         'CREATE OR REPLACE FUNCTION maintenance.purge_inactive_conversations',
         'CREATE OR REPLACE FUNCTION maintenance.purge_terminal_runs',
         'CREATE OR REPLACE FUNCTION maintenance.purge_mcp_call_events',
-        'CREATE OR REPLACE FUNCTION maintenance.purge_memory_events',
         'CREATE OR REPLACE FUNCTION maintenance.purge_run_messages',
         "INTERVAL '6 months'",
         "INTERVAL '30 days'",
@@ -79,14 +78,13 @@ def test_langgraph_persistence_and_cron_schemas() -> None:
         'maintenance-prune-cron-history',
         'cleanup-runs-180d',
         'cleanup-mcp-events-90d',
-        'cleanup-memory-events-180d',
         'cleanup-run-messages-1d',
     ):
         assert cron_req in cron_sql
 
 
 def test_dsn_search_path_is_not_silently_overridden(caplog: pytest.LogCaptureFixture) -> None:
-    """`search_path` из DSN сильнее конфига: schema_name не подменяет его молча."""
+    """`search_path` из DSN сильнее фиксированной схемы: конфиг не подменяет его молча."""
     cfg = PersistenceConfig.load(
         dsn='postgresql://user:pass@localhost:5432/sisyphus_dev?options=-c%20search_path%3Dcustom'
     )
@@ -99,6 +97,20 @@ def test_dsn_search_path_is_not_silently_overridden(caplog: pytest.LogCaptureFix
     assert any('search_path' in record.message for record in caplog.records)
 
 
+def test_schema_is_fixed_and_env_override_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Схема LangGraph не настраивается: старый env-ключ не меняет `search_path`."""
+    monkeypatch.setenv('PERSISTENCE_SCHEMA_NAME', 'evil')
+    monkeypatch.delenv('PERSISTENCE_DSN', raising=False)
+    monkeypatch.delenv('DATABASE_URL', raising=False)
+    monkeypatch.setattr(PersistenceConfig, 'env_files', ())
+    cfg = PersistenceConfig(dsn='postgresql://user:pass@localhost:5432/sisyphus_dev')
+
+    conninfo = cfg.psycopg_conninfo()
+
+    assert 'search_path%3Dlanggraph%2Cpublic' in conninfo
+    assert 'evil' not in conninfo
+
+
 def test_cooling_policy_compresses_hot_columns() -> None:
     """Охлаждение фиксирует сжатие горячих колонок и индексы под retention."""
     cooling = Path('db/maintenance/020_cooling.sql').read_text(encoding='utf-8')
@@ -107,7 +119,6 @@ def test_cooling_policy_compresses_hot_columns() -> None:
         'app.messages ALTER COLUMN content SET COMPRESSION lz4',
         'app.run_inputs ALTER COLUMN prompt SET COMPRESSION lz4',
         'conversations_updated_at_idx',
-        'memories_superseded_idx',
         'mcp_call_events_created_idx',
         'Партиционирование здесь сознательно не включено',
     ):
@@ -125,16 +136,18 @@ def test_conversation_retention_skips_active_runs() -> None:
     assert "r.status IN ('accepted', 'running', 'awaiting_decision')" in body
 
 
-def test_memory_retention_batches_every_table() -> None:
-    """`p_limit` ограничивает не только memories, но suppressions и jobs."""
+def test_memory_v1_retention_functions_and_cron_are_removed() -> None:
+    """Memory v1 retention удалена, а старые cron-задания снимаются для развёрнутой БД."""
     retention = Path('db/maintenance/010_retention.sql').read_text(encoding='utf-8')
-    start = retention.index('CREATE OR REPLACE FUNCTION maintenance.purge_expired_memories')
-    end = retention.index('$$;', start)
-    body = retention[start:end]
 
-    assert body.count('LIMIT p_limit') >= 3
-    assert 'FROM app.memory_suppressions' in body
-    assert 'FROM app.memory_jobs' in body
+    assert 'CREATE OR REPLACE FUNCTION maintenance.purge_expired_memories' not in retention
+    assert 'CREATE OR REPLACE FUNCTION maintenance.purge_memory_events' not in retention
+    assert 'DROP FUNCTION IF EXISTS maintenance.purge_expired_memories' in retention
+    assert 'DROP FUNCTION IF EXISTS maintenance.purge_memory_events' in retention
+    assert "PERFORM cron.schedule(\n            'cleanup-memory-30d'," not in retention
+    assert "PERFORM cron.schedule(\n            'cleanup-memory-events-180d'," not in retention
+    assert "'cleanup-memory-30d'" in retention
+    assert "'cleanup-memory-events-180d'" in retention
 
 
 def test_run_cost_views_define_accepted_outcome() -> None:
@@ -183,15 +196,45 @@ def test_retention_advisory_keys_are_disjoint_and_busy_lock_returns_null() -> No
 def test_schema_migrations_add_retention_indexes() -> None:
     """Индексы под retention и поиск создаются отдельными миграциями, а не «молча»."""
     identity = Path('db/migrations/060_identity/020_session_expiry_index.sql').read_text(encoding='utf-8')
-    memory = Path('db/migrations/080_memory/060_memory_search_index.sql').read_text(encoding='utf-8')
     runs = Path('db/migrations/010_runs/040_runs_user_created_idx.sql').read_text(encoding='utf-8')
     metrics = Path('db/migrations/040_runs_lifecycle/050_run_metrics_status_check.sql').read_text(encoding='utf-8')
 
     assert 'DROP INDEX IF EXISTS app.sessions_revoked_expiry_idx' in identity
     assert 'ON app.sessions (expires_at)' in identity
-    assert 'memories_content_fts_idx' in memory
     assert 'runs_user_created_idx' in runs
     assert 'run_metrics_status_check' in metrics
+
+
+def test_langgraph_saver_indexes_exist_in_db_migrations() -> None:
+    """Индексы saver/store из библиотеки создаются SQL-контрактом проекта."""
+    # Arrange: bootstrap + все миграции, включая 274 для v6-v8.
+    index_re = re.compile(r'CREATE INDEX(?:\s+CONCURRENTLY)?\s+IF NOT EXISTS\s+(\w+)', re.IGNORECASE)
+    expected: set[str] = set()
+    for migration in (*BasePostgresSaver.MIGRATIONS, *BasePostgresStore.MIGRATIONS):
+        expected.update(index_re.findall(migration))
+    sql_files = [
+        *sorted(Path('db/bootstrap').glob('*.sql')),
+        *sorted(Path('db/migrations').glob('*/*.sql')),
+    ]
+    sql = '\n'.join(path.read_text(encoding='utf-8') for path in sql_files)
+
+    # Act
+    actual = set(index_re.findall(sql))
+    index_migration = Path('db/migrations/274_langgraph_indexes/010_checkpoint_thread_indexes.sql').read_text(
+        encoding='utf-8'
+    )
+
+    # Assert
+    assert {
+        'checkpoints_thread_id_idx',
+        'checkpoint_blobs_thread_id_idx',
+        'checkpoint_writes_thread_id_idx',
+    } <= expected
+    assert expected <= actual, f'нет индексов LangGraph в SQL: {sorted(expected - actual)}'
+    assert 'ON langgraph.checkpoints (thread_id)' in index_migration
+    assert 'ON langgraph.checkpoint_blobs (thread_id)' in index_migration
+    assert 'ON langgraph.checkpoint_writes (thread_id)' in index_migration
+    assert 'ON public.' not in index_migration
 
 
 def test_prepared_statements_can_be_disabled_for_pool() -> None:
@@ -215,5 +258,11 @@ def test_prepared_statements_env_overrides_nested_pool(monkeypatch: pytest.Monke
 
 def test_connection_kwargs_disable_prepared_statements() -> None:
     """Флаг пула доводится до kwargs соединения, а не только до конфига."""
-    assert connection_kwargs(prepared_statements=True)['prepare_threshold'] == 0
-    assert connection_kwargs(prepared_statements=False)['prepare_threshold'] is None
+    from psycopg.rows import dict_row  # noqa: PLC0415 - проверка конкретного row_factory
+
+    enabled = connection_kwargs(prepared_statements=True)
+    disabled = connection_kwargs(prepared_statements=False)
+    assert enabled['prepare_threshold'] == 0
+    assert enabled['autocommit'] is True
+    assert enabled['row_factory'] is dict_row
+    assert disabled['prepare_threshold'] is None

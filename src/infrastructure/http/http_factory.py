@@ -1,26 +1,100 @@
-"""Фабрика HTTP-клиентов для внешних сервисов.
+"""Фабрики HTTP-клиентов для внешних сервисов.
 
-Все дефолты (таймаут, число попыток, backoff, джиттер, ретраебельные статусы,
-пул соединений) берутся из `HttpConfig` (env `HTTP_*`).
-Явные аргументы вызова всегда перебивают конфигурацию.
+Политика (таймаут, число попыток, backoff, джиттер, ретраебельные статусы, пул
+соединений, TLS) берётся из `HttpConfig` (`HTTP_*`). Явные аргументы вызова
+перебивают конфигурацию.
+
+Три режима:
+    * `retrying` — общий пул и ретраи по статусам/исключениям;
+    * `single_shot` — ровно один запрос без ретраеющего транспорта (write- или
+      диагностический вызов, где повтор искажает исход);
+    * `guarded` — `single_shot` с запретом redirect'ов и proxy-env: boundary
+      клиентов, которые сами проверяют каждый шаг SSRF-гардом.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import httpx
 from httpx_retries import Retry, RetryTransport
 
-from src.infrastructure.http.settings import RETRY_EXCEPTIONS, HttpConfig
+from src.infrastructure.http.settings import (
+    DEFAULT_TIMEOUT_SEC,
+    RETRY_EXCEPTIONS,
+    HttpConfig,
+)
 
 if TYPE_CHECKING:
     import ssl
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
+    from typing import Any
 
-    from httpx import AsyncClient, Limits, Timeout
+    from httpx import AsyncBaseTransport, AsyncClient, BaseTransport, Client, Limits, Timeout
 
 type TimeoutTypes = float | tuple[float | None, float | None, float | None, float | None] | Timeout | None
+
+#: Значение по умолчанию для `trust_env`: proxy-env не должен подменять
+#: внешние интеграции и обходить их TLS/SSRF-инварианты.
+_DEFAULT_TRUST_ENV: Final[bool] = False
+
+
+def _async_transport(*, verify: bool | str | ssl.SSLContext, limits: Limits | None) -> httpx.AsyncHTTPTransport:
+    """Создать сетевой транспорт с пулом, не передавая `None` в httpx."""
+    if limits is None:
+        return httpx.AsyncHTTPTransport(verify=verify)
+    return httpx.AsyncHTTPTransport(verify=verify, limits=limits)
+
+
+def _sync_transport(*, verify: bool | str | ssl.SSLContext, limits: Limits | None) -> httpx.HTTPTransport:
+    """Создать синхронный сетевой транспорт с пулом, не передавая `None` в httpx."""
+    if limits is None:
+        return httpx.HTTPTransport(verify=verify)
+    return httpx.HTTPTransport(verify=verify, limits=limits)
+
+
+class _EmptyStatusRetry(Retry):
+    """Retry с пустым `status_forcelist` остаётся без повторов по статусу.
+
+    `httpx-retries` заменяет falsy-набор дефолтными 429/502/503/504, в том
+    числе при `copy_with`/`increment`, поэтому пустой конфиг сохраняется явно.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.status_forcelist = frozenset()
+
+
+def _build_retry(
+    *,
+    attempts: int,
+    backoff_factor: float,
+    jitter_factor: float,
+    status_forcelist: frozenset[int],
+    retry_on_exceptions: Iterable[type[Exception]] | None,
+    allowed_methods: Iterable[str] | None = None,
+) -> Retry:
+    """Собрать `Retry` с `total = attempts - 1` (SDK считает только ретраи)."""
+    retry_cls: type[Retry] = _EmptyStatusRetry if not status_forcelist else Retry
+    return retry_cls(
+        total=attempts - 1,
+        allowed_methods=allowed_methods,
+        backoff_factor=backoff_factor,
+        status_forcelist=status_forcelist,
+        retry_on_exceptions=retry_on_exceptions,
+        backoff_jitter=jitter_factor,
+        respect_retry_after_header=True,
+    )
+
+
+def _validate_retry_arguments(*, attempts: int, backoff_factor: float, jitter_factor: float) -> None:
+    """Проверить общие ограничения ретраельной политики."""
+    if attempts < 1:
+        raise ValueError('attempts must be >= 1')
+    if backoff_factor < 0:
+        raise ValueError('backoff_factor must be >= 0')
+    if not 0 <= jitter_factor <= 1:
+        raise ValueError('jitter_factor must be between 0 and 1')
 
 
 def create_async_http_factory(  # noqa: PLR0913
@@ -32,41 +106,37 @@ def create_async_http_factory(  # noqa: PLR0913
     attempts: int | None = None,
     backoff_factor: float | None = None,
     jitter_factor: float | None = None,
-    verify: bool | ssl.SSLContext | None = None,
-    headers: dict[str, str] | None = None,
+    verify: bool | str | ssl.SSLContext | None = None,
+    headers: Mapping[str, str] | None = None,
     config: HttpConfig | None = None,
+    retry_statuses: Iterable[int] | None = None,
+    extra_retry_statuses: Iterable[int] = (),
+    allowed_methods: Iterable[str] | None = None,
+    trust_env: bool = _DEFAULT_TRUST_ENV,
+    follow_redirects: bool = False,
+    transport: AsyncBaseTransport | None = None,
 ) -> AsyncClient:
-    """Создаёт `AsyncClient` c поддержкой повторных попыток (retries).
-
-    Args:
-        base_url: Базовый URL сервиса.
-        timeout: Таймауты клиента; может быть числом (секунды), кортежем из четырёх таймаутов
-            (connect, read, write, pool) или объектом `httpx.Timeout`.
-        retry_exceptions: Список исключений, при которых выполняются повторы.
-        attempts: Общее число попыток (включая первую).
-        backoff_factor: Фактор экспоненциальной задержки между попытками.
-        jitter_factor: Дополнительный коэффициент джиттера для рандомизации задержек (опционально).
-        verify: Флаг проверки SSL-сертификата.
-        limits: Ограничения пула соединений.
-        headers: Дополнительные заголовки по умолчанию для всех запросов.
-        config: Готовый конфиг HTTP-слоя; при `None` — `HttpConfig.load()`.
-
-    Returns:
-        Экземпляр `httpx.AsyncClient` c настроенными ретраями.
-    """
+    """Создать асинхронный клиент с ретраями из `HttpConfig` и явных аргументов."""
     settings = config or HttpConfig.load()
+    resolved_statuses = frozenset(settings.retry_statuses if retry_statuses is None else retry_statuses) | frozenset(
+        extra_retry_statuses
+    )
 
     return make_retrying_async_client(
         base_url=base_url,
         timeout=settings.timeout if timeout is None else timeout,
         attempts=settings.attempts if attempts is None else attempts,
         backoff_factor=settings.backoff_factor if backoff_factor is None else backoff_factor,
-        retry_on_exceptions=retry_exceptions or RETRY_EXCEPTIONS,
-        retry_statuses=settings.retry_statuses,
+        retry_on_exceptions=RETRY_EXCEPTIONS if retry_exceptions is None else retry_exceptions,
+        retry_statuses=resolved_statuses,
         verify=settings.verify_ssl if verify is None else verify,
         jitter_factor=settings.jitter_factor if jitter_factor is None else jitter_factor,
         limits=settings.httpx_limits() if limits is None else limits,
         headers=headers,
+        allowed_methods=allowed_methods,
+        trust_env=trust_env,
+        follow_redirects=follow_redirects,
+        transport=transport,
     )
 
 
@@ -81,55 +151,34 @@ def make_retrying_async_client(  # noqa: PLR0913
     retry_statuses: Iterable[int] | None = None,
     retry_on_exceptions: Iterable[type[Exception]] | None = None,
     verify: bool | str | ssl.SSLContext = True,
-    headers: dict[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
+    allowed_methods: Iterable[str] | None = None,
+    trust_env: bool = _DEFAULT_TRUST_ENV,
+    follow_redirects: bool = False,
+    transport: AsyncBaseTransport | None = None,
 ) -> httpx.AsyncClient:
-    """Создаёт httpx.AsyncClient с поддержкой экспоненциальных ретраев.
-
-    Клиент автоматически повторяет запросы при возникновении исключений или
-    ответах с определёнными HTTP-статусами, используя экспоненциальную стратегию задержек.
-
-    Args:
-        base_url: Базовый URL сервиса, к которому выполняются запросы.
-        timeout: Максимальное время ожидания ответа, в секундах.
-        attempts: Общее количество попыток (включая первую), по умолчанию 3.
-        backoff_factor: Базовый множитель для расчёта задержки между попытками.
-                        Пример: при 0.5 задержки будут 0.5s, 1s, 2s и т.д.
-        retry_statuses: Набор HTTP-статусов, при которых будет выполнен повтор запроса.
-                  Если не указано, используется {502, 503, 504, 429}.
-        retry_on_exceptions: Список типов исключений, при которых выполняется повтор.
-        verify: Включает или отключает проверку SSL-сертификатов. Может быть:
-                - `True`: включить проверку (по умолчанию);
-                - `False`: отключить проверку;
-                - `str`: путь к пользовательскому CA-файлу.
-        jitter_factor: Случайная задержка между повторрными запросами.
-        limits: Ограничения пула соединений.
-        headers: Дополнительные заголовки по умолчанию для всех запросов.
-
-    Returns:
-        Сконфигурированный aсинхронный HTTP-клиент с поддержкой повторный запросов.
+    """Создать `httpx.AsyncClient` с ретраельным транспортом и общим пулом.
 
     Raises:
-        ValueError: Если `attempts < 1`, `backoff_factor < 0` или `timeout` не положительное число.
+        ValueError: Если `attempts < 1`, отрицательный backoff, джиттер вне
+            `0..1` или не положительный числовой `timeout`.
     """
-    if attempts < 1:
-        raise ValueError('attempts must be >= 1')
-    if backoff_factor < 0:
-        raise ValueError('backoff_factor must be >= 0')
+    _validate_retry_arguments(attempts=attempts, backoff_factor=backoff_factor, jitter_factor=jitter_factor)
     if isinstance(timeout, (int | float)) and timeout <= 0:
         raise ValueError('timeout must be a positive number')
 
     status_forcelist = frozenset(retry_statuses) if retry_statuses is not None else HttpConfig.load().retry_statuses
 
-    retry = Retry(
-        total=attempts,
+    retry = _build_retry(
+        attempts=attempts,
         backoff_factor=backoff_factor,
+        jitter_factor=jitter_factor,
         status_forcelist=status_forcelist,
         retry_on_exceptions=retry_on_exceptions,
-        backoff_jitter=jitter_factor,
-        respect_retry_after_header=True,
+        allowed_methods=allowed_methods,
     )
 
-    async_transport = httpx.AsyncHTTPTransport(verify=verify)
+    async_transport = transport if transport is not None else httpx.AsyncHTTPTransport(verify=verify, limits=limits)
     retry_transport = RetryTransport(transport=async_transport, retry=retry)
 
     return httpx.AsyncClient(
@@ -137,7 +186,9 @@ def make_retrying_async_client(  # noqa: PLR0913
         timeout=timeout,
         transport=retry_transport,
         limits=limits,
-        headers=headers,
+        headers=dict(headers) if headers else None,
+        trust_env=trust_env,
+        follow_redirects=follow_redirects,
     )
 
 
@@ -149,41 +200,38 @@ def create_http_factory(  # noqa: PLR0913
     attempts: int | None = None,
     backoff_factor: float | None = None,
     jitter_factor: float | None = None,
-    verify: bool | ssl.SSLContext | None = None,
+    verify: bool | str | ssl.SSLContext | None = None,
     limits: Limits | None = None,
-    headers: dict[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
     config: HttpConfig | None = None,
-) -> httpx.Client:
-    """Создаёт синхронный `httpx.Client` с поддержкой ретраев.
-
-    Args:
-        base_url: Базовый URL сервиса.
-        timeout: Таймаут клиента в секундах.
-        retry_exceptions: Список исключений, при которых выполнять повторы.
-        attempts: Общее число попыток (включая первоначальную).
-        backoff_factor: Коэффициент экспоненциальной задержки между повторами.
-        jitter_factor: Дополнительный коэффициент джиттера для рандомизации задержек (опционально).
-        verify: Флаг проверки SSL-сертификата (`True`/`False` или путь к CA).
-        limits: Ограничения пула соединений.
-        headers: Дополнительные заголовки по умолчанию для всех запросов.
-        config: Готовый конфиг HTTP-слоя; при `None` — `HttpConfig.load()`.
-
-    Returns:
-        httpx.Client: Сконфигурированный клиент с ретраящим транспортом.
-    """
+    retry_statuses: Iterable[int] | None = None,
+    extra_retry_statuses: Iterable[int] = (),
+    allowed_methods: Iterable[str] | None = None,
+    trust_env: bool = _DEFAULT_TRUST_ENV,
+    follow_redirects: bool = False,
+    transport: BaseTransport | None = None,
+) -> Client:
+    """Создать синхронный клиент с ретраями из `HttpConfig` и явных аргументов."""
     settings = config or HttpConfig.load()
+    resolved_statuses = frozenset(settings.retry_statuses if retry_statuses is None else retry_statuses) | frozenset(
+        extra_retry_statuses
+    )
 
     return make_retrying_client(
         base_url=base_url,
         timeout=settings.timeout if timeout is None else timeout,
         attempts=settings.attempts if attempts is None else attempts,
         backoff_factor=settings.backoff_factor if backoff_factor is None else backoff_factor,
-        retry_on_exceptions=retry_exceptions or RETRY_EXCEPTIONS,
-        retry_statuses=settings.retry_statuses,
+        retry_on_exceptions=RETRY_EXCEPTIONS if retry_exceptions is None else retry_exceptions,
+        retry_statuses=resolved_statuses,
         verify=settings.verify_ssl if verify is None else verify,
         jitter_factor=settings.jitter_factor if jitter_factor is None else jitter_factor,
         limits=settings.httpx_limits() if limits is None else limits,
         headers=headers,
+        allowed_methods=allowed_methods,
+        trust_env=trust_env,
+        follow_redirects=follow_redirects,
+        transport=transport,
     )
 
 
@@ -198,50 +246,34 @@ def make_retrying_client(  # noqa: PLR0913
     retry_statuses: Iterable[int] | None = None,
     retry_on_exceptions: Iterable[type[Exception]] | None = None,
     verify: bool | str | ssl.SSLContext = True,
-    headers: dict[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
+    allowed_methods: Iterable[str] | None = None,
+    trust_env: bool = _DEFAULT_TRUST_ENV,
+    follow_redirects: bool = False,
+    transport: BaseTransport | None = None,
 ) -> httpx.Client:
-    """Создаeт синхронный httpx.Client с ретраями и экспоненциальным backoff.
+    """Создать синхронный `httpx.Client` с ретраельным транспортом и пулом.
 
-    Клиент автоматически выполняет повторы при выбранных HTTP-статусах и/или
-    исключениях, используя экспоненциальную схему задержек между попытками.
-
-    Args:
-        base_url: Базовый URL, к которому выполняются запросы.
-        timeout: Таймаут запроса в секундах (должен быть положительным числом).
-        attempts: Общее число попыток (включая первоначальную).
-        backoff_factor: Множитель задержки между попытками (например, 0.5 → 0.5s, 1s, 2s, ...).
-        retry_statuses: HTTP-статусы, при которых выполняется повтор; по умолчанию {429, 502, 503, 504}.
-        retry_on_exceptions: Типы исключений, при которых выполнять повтор.
-        verify: Управление проверкой SSL-сертификатов:
-            - `True`: включить проверку (по умолчанию),
-            - `False`: отключить проверку,
-            - `str`: путь к пользовательскому CA-файлу.
-        jitter_factor: Случайная задержка между повторрными запросами.
-        limits: Ограничения пула соединений.
-        headers: Дополнительные заголовки по умолчанию для всех запросов.
-
-    Returns:
-        Сконфигурированный синхронный HTTP-клиент с поддержкой повторный запросов.
+    Raises:
+        ValueError: Если `attempts < 1`, отрицательный backoff, джиттер вне
+            `0..1` или `timeout` не положительное число.
     """
-    if attempts < 1:
-        raise ValueError('attempts must be >= 1')
-    if backoff_factor < 0:
-        raise ValueError('backoff_factor must be >= 0')
+    _validate_retry_arguments(attempts=attempts, backoff_factor=backoff_factor, jitter_factor=jitter_factor)
     if not isinstance(timeout, (int | float)) or timeout <= 0:
         raise ValueError('timeout must be a positive number')
 
     status_forcelist = frozenset(retry_statuses) if retry_statuses is not None else HttpConfig.load().retry_statuses
 
-    retry = Retry(
-        total=attempts,
+    retry = _build_retry(
+        attempts=attempts,
         backoff_factor=backoff_factor,
+        jitter_factor=jitter_factor,
         status_forcelist=status_forcelist,
         retry_on_exceptions=retry_on_exceptions,
-        backoff_jitter=jitter_factor,
-        respect_retry_after_header=True,
+        allowed_methods=allowed_methods,
     )
 
-    sync_transport = httpx.HTTPTransport(verify=verify)
+    sync_transport = transport if transport is not None else httpx.HTTPTransport(verify=verify, limits=limits)
     retry_transport = RetryTransport(transport=sync_transport, retry=retry)
 
     return httpx.Client(
@@ -249,5 +281,114 @@ def make_retrying_client(  # noqa: PLR0913
         timeout=timeout,
         transport=retry_transport,
         limits=limits,
+        headers=dict(headers) if headers else None,
+        trust_env=trust_env,
+        follow_redirects=follow_redirects,
+    )
+
+
+def _validate_single_shot_timeout(timeout: TimeoutTypes) -> None:
+    """Проверить числовой таймаут одиночного клиента до создания транспорта."""
+    if isinstance(timeout, (int | float)) and timeout <= 0:
+        raise ValueError('timeout must be a positive number')
+
+
+def create_single_shot_async_client(
+    *,
+    base_url: str = '',
+    timeout: TimeoutTypes = None,
+    headers: Mapping[str, str] | None = None,
+    verify: bool | str | ssl.SSLContext = True,
+    trust_env: bool = _DEFAULT_TRUST_ENV,
+    follow_redirects: bool = False,
+    limits: Limits | None = None,
+    transport: AsyncBaseTransport | None = None,
+) -> AsyncClient:
+    """Создать `AsyncClient` без ретраеющего транспорта (ровно одна попытка)."""
+    resolved_timeout: TimeoutTypes = DEFAULT_TIMEOUT_SEC if timeout is None else timeout
+    _validate_single_shot_timeout(resolved_timeout)
+    async_transport = transport if transport is not None else _async_transport(verify=verify, limits=limits)
+    client_kwargs: dict[str, Any] = {
+        'base_url': base_url,
+        'timeout': resolved_timeout,
+        'transport': async_transport,
+        'headers': dict(headers) if headers else None,
+        'trust_env': trust_env,
+        'follow_redirects': follow_redirects,
+    }
+    if limits is not None:
+        client_kwargs['limits'] = limits
+    return httpx.AsyncClient(**client_kwargs)
+
+
+def create_guarded_async_client(
+    *,
+    base_url: str = '',
+    timeout: TimeoutTypes = None,
+    headers: Mapping[str, str] | None = None,
+    verify: bool | str | ssl.SSLContext = True,
+    limits: Limits | None = None,
+    transport: AsyncBaseTransport | None = None,
+) -> AsyncClient:
+    """Создать одиночный клиент для SSRF-границы: без redirect'ов и proxy-env."""
+    return create_single_shot_async_client(
+        base_url=base_url,
+        timeout=timeout,
         headers=headers,
+        verify=verify,
+        trust_env=False,
+        follow_redirects=False,
+        limits=limits,
+        transport=transport,
+    )
+
+
+def create_single_shot_client(
+    *,
+    base_url: str = '',
+    timeout: float | None = None,
+    headers: Mapping[str, str] | None = None,
+    verify: bool | str | ssl.SSLContext = True,
+    trust_env: bool = _DEFAULT_TRUST_ENV,
+    follow_redirects: bool = False,
+    limits: Limits | None = None,
+    transport: BaseTransport | None = None,
+) -> Client:
+    """Создать синхронный клиент без ретраеющего транспорта."""
+    resolved_timeout = DEFAULT_TIMEOUT_SEC if timeout is None else timeout
+    if not isinstance(resolved_timeout, (int | float)) or resolved_timeout <= 0:
+        raise ValueError('timeout must be a positive number')
+    sync_transport = transport if transport is not None else _sync_transport(verify=verify, limits=limits)
+    client_kwargs: dict[str, Any] = {
+        'base_url': base_url,
+        'timeout': resolved_timeout,
+        'transport': sync_transport,
+        'headers': dict(headers) if headers else None,
+        'trust_env': trust_env,
+        'follow_redirects': follow_redirects,
+    }
+    if limits is not None:
+        client_kwargs['limits'] = limits
+    return httpx.Client(**client_kwargs)
+
+
+def create_guarded_client(
+    *,
+    base_url: str = '',
+    timeout: float | None = None,
+    headers: Mapping[str, str] | None = None,
+    verify: bool | str | ssl.SSLContext = True,
+    limits: Limits | None = None,
+    transport: BaseTransport | None = None,
+) -> Client:
+    """Создать синхронный одиночный клиент для SSRF-границы."""
+    return create_single_shot_client(
+        base_url=base_url,
+        timeout=timeout,
+        headers=headers,
+        verify=verify,
+        trust_env=False,
+        follow_redirects=False,
+        limits=limits,
+        transport=transport,
     )

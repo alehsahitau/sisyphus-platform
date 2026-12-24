@@ -21,13 +21,22 @@ __all__ = [
     'FINALIZE_RETRY_MAX_SEC',
     'FINALIZE_RETRY_WINDOW_SEC',
     'INTERNAL_ERROR_MESSAGE',
+    'MEMORY_WORKER_LOCK_KEY',
     'REQUIRED_CREDENTIALS_LIMIT',
     'REQUIRED_CREDENTIALS_MAX_CHARS',
     'STALE_INPUT_AFTER',
     'STALE_INPUT_MINUTES',
+    'WORKER_LOCK_KEY',
     'normalize_required_credentials',
     'terminal_payload',
 ]
+
+#: Ключ session advisory lock run-worker'а в пространстве `maintenance`
+#: (11–14 заняты retention-функциями); единственный источник для worker'а и readiness UI.
+WORKER_LOCK_KEY: tuple[int, int] = (72401, 21)
+
+#: Отдельный ключ куратора памяти: memory-worker не делит lock с run-worker.
+MEMORY_WORKER_LOCK_KEY: tuple[int, int] = (72401, 22)
 
 #: Статусы, занимающие разговор (один активный run на conversation).
 ACTIVE_RUN_STATUSES: frozenset[RunStatus] = frozenset(

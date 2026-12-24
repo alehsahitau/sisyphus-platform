@@ -116,8 +116,9 @@ class _RecordingCursor:
     def __init__(self) -> None:
         self.queries: list[str] = []
 
-    def execute(self, query: str) -> None:
-        self.queries.append(query)
+    def execute(self, query: Any) -> None:
+        rendered = query.as_string(None) if hasattr(query, 'as_string') else str(query)
+        self.queries.append(rendered)
 
     def fetchall(self) -> list[tuple[str, int]]:
         if 'checkpoints' in self.queries[-1]:
@@ -130,6 +131,6 @@ def test_checkpoint_sizes_uses_payload_columns() -> None:
     cursor = _RecordingCursor()
 
     assert _checkpoint_sizes(cursor) == 200
-    assert 'pg_column_size(checkpoint)' in cursor.queries[0]
-    assert 'pg_column_size(blob)' in cursor.queries[1]
+    assert 'pg_column_size("checkpoint")' in cursor.queries[0]
+    assert 'pg_column_size("blob")' in cursor.queries[1]
     assert all('t.*' not in query for query in cursor.queries)

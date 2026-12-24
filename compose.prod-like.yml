@@ -1,12 +1,17 @@
 # Prod-like локальный стенд: PgBouncer, NGINX с self-signed TLS, Phoenix на
 # отдельном PostgreSQL, release-job, два run-worker'а и memory-worker.
 #
-# Это не production-конфиг: пароли — dev-дефолты, TLS самоподписанный,
-# managed PostgreSQL/PITR/egress здесь не воспроизводятся.
+# Это не production-конфиг: пароли, DSN и S3-креды — фиксированные dev-значения
+# стенда; TLS самоподписанный, managed PostgreSQL/PITR/egress здесь не
+# воспроизводятся. `env_file: environment/.env.prod` даёт несекретные настройки
+# приложения, но блок `environment:` ниже намеренно сильнее файла для топологии
+# (PgBouncer/роли/сеть) и dev-кредов S3. Production-секреты приходят окружением
+# стенда/секрет-стором, а не из `.env.prod`.
 name: sisyphus-prodlike
 
 x-app-env: &app-env
   APP_ENV: prod
+  # Dev-креды стенда (не секрет): runtime-роль через PgBouncer.
   DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@pgbouncer:5432/sisyphus_dev
   # Session advisory lock должен идти мимо PgBouncer transaction mode.
   SISYPHUS_WORKER_LOCK_DSN: postgresql://sisyphus_user:sisyphus_pass@postgres-app:5432/sisyphus_dev
@@ -27,9 +32,9 @@ x-app-env: &app-env
   PHOENIX_PROJECT_NAME: sisyphus-prodlike
   # Локальный stand: admin secret Phoenix используется и как bearer для OTLP.
   PHOENIX_API_KEY: local-phoenix-admin-0123456789abcdef
-  # required=true: коллектор обязателен для процессов, которые пишут спаны,
-  # поэтому worker'ы ждут healthy `phoenix-tls`, а не стартуют с молча
-  # выключенным трейсингом.
+  # required=true: коллектор обязателен для worker'ов, которые пишут спаны,
+  # поэтому они ждут healthy `phoenix-tls`, а не стартуют с молча выключенным
+  # трейсингом. UI перекрывает флаг на false и стартует fail-open.
   PHOENIX_REQUIRED: "true"
   # Самоподписанный сертификат прокси как CA для OTLP-экспортёра.
   OTEL_EXPORTER_OTLP_CERTIFICATE: /certs/server.crt
@@ -44,11 +49,12 @@ x-app-env: &app-env
   REFLEX_SECRET_KEY: ${REFLEX_SECRET_KEY:-prodlike-stand-only-not-a-secret-0123456789abcdef}
   # S3-совместимое объектное хранилище — опциональный адаптер-задел под
   # тяжёлые вложения; прикладные данные живут в PostgreSQL. Fail-closed для s3.
+  # Единый источник dev-кредов — STORAGE_S3__* (его же читает SeaweedFS ниже).
   STORAGE_BACKEND: s3
   STORAGE_S3__ENDPOINT_URL: http://s3:8333
   STORAGE_S3__BUCKET: sisyphus-files
-  STORAGE_S3__ACCESS_KEY: ${SISYPHUS_S3_ACCESS_KEY:-sisyphus}
-  STORAGE_S3__SECRET_KEY: ${SISYPHUS_S3_SECRET_KEY:-sisyphus_storage_pass}
+  STORAGE_S3__ACCESS_KEY: ${STORAGE_S3__ACCESS_KEY:-sisyphus}
+  STORAGE_S3__SECRET_KEY: ${STORAGE_S3__SECRET_KEY:-sisyphus_storage_pass}
   STORAGE_S3__ADDRESSING_STYLE: path
   STORAGE_S3__REGION: us-east-1
   STORAGE_TTL_DAYS: "3"
@@ -119,10 +125,10 @@ services:
     restart: unless-stopped
     command: server -dir=/data -s3 -s3.port=8333
     environment:
-      # Fallback admin credentials SeaweedFS: те же значения получает приложение
-      # через STORAGE_S3__ACCESS_KEY/SECRET из x-app-env.
-      AWS_ACCESS_KEY_ID: ${SISYPHUS_S3_ACCESS_KEY:-sisyphus}
-      AWS_SECRET_ACCESS_KEY: ${SISYPHUS_S3_SECRET_KEY:-sisyphus_storage_pass}
+      # Fallback admin credentials SeaweedFS: единый источник — STORAGE_S3__*
+      # (dev-значения стенда; app получает их из x-app-env выше).
+      AWS_ACCESS_KEY_ID: ${STORAGE_S3__ACCESS_KEY:-sisyphus}
+      AWS_SECRET_ACCESS_KEY: ${STORAGE_S3__SECRET_KEY:-sisyphus_storage_pass}
     volumes:
       - sisyphus_s3_data:/data
     healthcheck:
@@ -153,13 +159,14 @@ services:
       context: .
       target: migrate
     image: sisyphus-migrate:prodlike
-    # Несекретная prod-раскладка (DSN-плейсхолдеры, cookie, периметр) — из файла;
-    # реальные секреты приходят окружением стенда. `environment` ниже сильнее.
+    # Несекретная prod-раскладка приложения — из файла; DSN/S3 dev-значения
+    # стенда и топология заданы `environment` ниже и сильнее файла.
     env_file:
       - ./environment/.env.prod
     environment:
       APP_ENV: prod
-      # Release-роль: DDL и LangGraph setup; после release выдаёт DML runtime-роли.
+      # Release-роль (dev-значение стенда): DDL и LangGraph setup; после release
+      # выдаёт DML runtime-роли.
       DATABASE_URL: postgresql://sisyphus_migrator:sisyphus_migrator_pass@postgres-app:5432/sisyphus_dev
       MIGRATION_DATABASE_URL: postgresql://sisyphus_migrator:sisyphus_migrator_pass@postgres-app:5432/sisyphus_dev
       RUNTIME_DB_USER: sisyphus_user
@@ -178,15 +185,12 @@ services:
       - ./environment/.env.prod
     environment:
       <<: *app-env
-      # UI не вызывает setup_tracing и не пишет спаны: PHOENIX_* из env_file
-      # (null снимает значение) и ожидание коллектора ему не нужны.
-      PHOENIX_ENABLED: null
-      PHOENIX_REQUIRED: null
-      PHOENIX_COLLECTOR_ENDPOINT: null
-      PHOENIX_PROJECT_NAME: null
-      PHOENIX_API_KEY: null
-      OTEL_EXPORTER_OTLP_CERTIFICATE: null
-      PHOENIX_CA_CERTIFICATE: null
+      # UI инициализирует трейсинг fail-open: accept-спан уходит в Phoenix, когда
+      # он доступен, а без коллектора процесс стартует с выключенным трейсингом
+      # (PHOENIX_REQUIRED=false из x-app-env перекрыт здесь). Endpoint/key/CA и
+      # проект приходят из общего x-app-env; ожидания healthy phoenix-tls нет.
+      PHOENIX_REQUIRED: "false"
+      PHOENIX_SERVICE_NAME: sisyphus-ui
       # ~20 чатов × один короткий запрос на тик follower'а. Пул 8 держит вклад UI
       # малым: суммарный спрос (2×10 worker, 10 memory, 8 UI) намеренно выше
       # серверного пула PgBouncer (30), и transaction mode выравнивает его очередью.
@@ -194,6 +198,7 @@ services:
       SISYPHUS_CORS_ALLOWED_ORIGINS: https://localhost:8443
       SISYPHUS_BACKEND_HOST: 0.0.0.0
     volumes:
+      - certs:/certs:ro
       - ./deletions:/app/deletions
     depends_on:
       migrate:
@@ -204,6 +209,8 @@ services:
         condition: service_healthy
       pgbouncer:
         condition: service_healthy
+      certs:
+        condition: service_completed_successfully
 
   run-worker-1:
     build:
@@ -324,8 +331,9 @@ services:
       - ./deploy/nginx/phoenix-tls.conf:/etc/nginx/nginx.conf:ro
       - certs:/etc/nginx/certs:ro
     depends_on:
-      # App стартует с `PHOENIX_REQUIRED=true`: прокси обязан быть готов, иначе
-      # трейсинг не инициализируется и процесс намеренно падает.
+      # Worker'ы стартуют с `PHOENIX_REQUIRED=true`: прокси обязан быть готов,
+      # иначе трейсинг не инициализируется и процесс намеренно падает. UI
+      # использует fail-open `PHOENIX_REQUIRED=false` и этот прокси не ждёт.
       phoenix:
         condition: service_healthy
       certs:

@@ -880,7 +880,7 @@ async def test_workspace_route_restores_research_section(monkeypatch: pytest.Mon
     from reflex.istate.data import RouterData  # noqa: PLC0415 - нужен только этому сценарию
 
     state = WorkspaceState(_reflex_internal_init=True, init_substates=False)
-    state.router = RouterData.from_router_data({'pathname': '/research', 'query': {}})
+    state.router = RouterData.from_router_data({'pathname': '/research', 'asPath': '/research', 'query': {}})
 
     async def _load_impl(_self: Any) -> None:
         _self.user_id = _USER

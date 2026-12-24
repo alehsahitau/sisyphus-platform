@@ -25,9 +25,9 @@ class _FakeSubagentGraph:
     def __init__(self) -> None:
         self.kwargs: dict[str, Any] = {}
 
-    async def astream(self, state: Any, config: Any = None, stream_mode: Any = None) -> Any:
+    async def astream(self, state: Any, config: Any = None, stream_mode: Any = None, **kwargs: Any) -> Any:
         """Отдать чанки ответа, reasoning, ToolMessage и финальный снимок."""
-        self.kwargs = {'state': state, 'config': config, 'stream_mode': stream_mode}
+        self.kwargs = {'state': state, 'config': config, 'stream_mode': stream_mode, **kwargs}
         yield ('messages', (AIMessageChunk(content='Провер'), {}))
         yield (
             'messages',
@@ -48,14 +48,16 @@ class _RaisingSubagentGraph:
         self.astream_calls = 0
         self.ainvoke_calls = 0
 
-    async def astream(self, state: Any, config: Any = None, stream_mode: Any = None) -> Any:
+    async def astream(self, state: Any, config: Any = None, stream_mode: Any = None, **kwargs: Any) -> Any:
         """Упасть заданным исключением до первого чанка."""
+        del kwargs
         self.astream_calls += 1
         raise self.error
         yield state  # pragma: no cover  # недостижимый yield делает метод асинхронным генератором
 
-    async def ainvoke(self, state: Any, config: Any = None) -> dict[str, Any]:
+    async def ainvoke(self, state: Any, config: Any = None, **kwargs: Any) -> dict[str, Any]:
         """Синхронный fallback не должен использоваться при наличии приёмника."""
+        del kwargs
         self.ainvoke_calls += 1
         return {'messages': []}
 
@@ -67,8 +69,9 @@ class _InvokeOnlySubagentGraph:
         self.ainvoke_calls = 0
         self.astream_calls = 0
 
-    async def ainvoke(self, state: Any, config: Any = None) -> dict[str, Any]:
+    async def ainvoke(self, state: Any, config: Any = None, **kwargs: Any) -> dict[str, Any]:
         """Вернуть финальный снимок состояния без промежуточных чанков."""
+        del kwargs
         self.ainvoke_calls += 1
         return {'messages': [AIMessage(content='ответ без стрима')]}
 
@@ -159,8 +162,9 @@ class _BubbleSubagentGraph:
     def __init__(self, error: BaseException) -> None:
         self.error = error
 
-    async def ainvoke(self, state: Any, config: Any = None) -> dict[str, Any]:
+    async def ainvoke(self, state: Any, config: Any = None, **kwargs: Any) -> dict[str, Any]:
         """Поднять `GraphBubbleUp` без промежуточных чанков."""
+        del kwargs
         raise self.error
 
 

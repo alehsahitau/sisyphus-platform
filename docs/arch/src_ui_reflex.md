@@ -11,7 +11,7 @@ src/ui_reflex/
 ├── run.py                 # запуск prod с REFLEX_USE_GRANIAN=false и UVICORN_LOOP
 ├── auth/                  # HTTP-граница сессии и серверный principal
 │   ├── routes.py          # ASGI-роуты `/auth/*`: HttpOnly-cookie, CSRF, `build_auth_app`
-│   ├── body_limit.py      # ASGI-лимит JSON-тела `/auth/*` (32 КиБ) до обработчика
+│   ├── body_limit.py      # политика pre-read JSON-тела `/auth/*` (32 КиБ)
 │   ├── principal_scope.py # единый namespaced-ключ проверенного principal в scope
 │   ├── bearer.py          # ASGI-барьер `Authorization: Bearer` для `/api/v1`
 │   ├── http.py            # общие cookie/CSRF/error-хелперы для auth и api
@@ -24,17 +24,17 @@ src/ui_reflex/
 │   ├── dto.py             # сериализаторы с allow-list полей
 │   ├── limits.py          # лимит JSON-тела и размеры страниц
 │   ├── rate_limit.py      # per-user in-process лимитер и 429
-│   ├── middleware.py      # лимит тела, `no-store`, DEBUG-событие запроса
+│   ├── middleware.py      # политика лимита тела, `no-store`, DEBUG-событие запроса
 │   ├── reads.py           # обработчики read-эндпоинтов
 │   ├── tokens_routes.py   # POST/GET `/tokens`, DELETE `/tokens/{id}`
 │   ├── view.py            # сборка view-модели разговора для тонких клиентов
 │   └── writes/            # POST: turns, очередь, steer, cancel, decision
 ├── runtime/               # рантайм-обвязка Reflex
 │   ├── framework_config.py    # CORS-allowlist и effective-проверка
-│   ├── body_limit.py      # общий ASGI BodyLimitMiddleware/политика для API и `/_upload`
+│   ├── body_limit.py      # BodyLimitMiddleware/BodyLimitPolicy: единая таблица лимитов тела
 │   ├── loop.py            # SelectorEventLoop Uvicorn: восстановление self-pipe на Windows
 │   ├── static_cache.py    # Cache-Control для `/assets`, HTML, `/_upload`, `/share`, `/auth`
-│   └── upload_guard.py    # ASGI-лимит тела `/_upload` до парсинга multipart
+│   └── upload_guard.py    # политика лимита тела `/_upload` до парсинга multipart
 ├── chat/                  # чат и просмотр по ссылке
 │   ├── conversation.py    # ConversationCore (mixin): accept/poll/HITL/cancel/очередь одного диалога
 │   ├── state.py           # ChatState: маршрут, история, ссылки и каталог моделей основного чата
@@ -58,6 +58,7 @@ src/ui_reflex/
 │   ├── watch.py           # порт watcher'а: state-запрос, карточки, attach и поколения
 │   ├── watch_state.py     # изменения состояния live-sync: история, карточки, поток
 │   ├── hitl.py            # HITL-решение чата и продолжение запуска
+│   ├── outbox.py          # очередь активного запуска: постановка, outbox и немедленная доставка
 │   ├── models.py          # каталог моделей, выбор модели и разбор провайдера
 │   ├── wire.py            # публикация `timeline`/`streaming_text` и скаляров без лишних присваиваний
 │   ├── feedback.py        # оценки ответов: чтение, переключение и снятие
@@ -70,14 +71,15 @@ src/ui_reflex/
 │   ├── derivations.py     # чистые фильтры и разбиения загруженных окон без Reflex
 │   ├── goals_state.py     # GoalsState: цели, форма, poll и решения
 │   ├── notifications_state.py  # NotificationsState: колокольчик, unread, polling
-│   ├── memory_state.py    # MemoryState: память, фильтры, паузы и решения
+│   ├── memory_state.py    # MemoryState: файлы, история, inbox, скиллы, куратор и паузы
 │   ├── mcp_state.py       # McpState: серверы, инструменты и токены сессии
 │   ├── llm_state.py       # LlmSettingsState: провайдеры, каталог и ключи сессии
 │   ├── cli_tokens_state.py # CliTokensState: CLI-токены, одноразовый показ и отзыв
 │   ├── research_state.py  # ResearchTasksState: фоновые исследования, статус и результат
 │   ├── runs_state.py      # RunsState: запуски, разговоры, очередь и решения
 │   ├── support.py         # общий principal/locale-helper для workspace-стейтов
-│   ├── navigation.py      # единый реестр разделов, производные карты и разбор URL
+│   ├── confirmation.py    # единое подтверждающее слово разрушающих действий
+│   ├── navigation.py      # единый реестр разделов, производные карты, route builders и разбор URL
 │   ├── components/        # UI-слой: строители компонентов по разделам
 │   │   ├── __init__.py    # реэкспорт строителей компонентов workspace
 │   │   ├── helpers.py     # уведомление, пустое состояние, строка «параметр — значение»
@@ -92,7 +94,9 @@ src/ui_reflex/
 │   │   ├── research.py    # «Исследования»: фоновые задачи, статус и результат
 │   │   ├── review.py      # «Проверка»: diff, область изменения и решение
 │   │   ├── notifications.py # колокольчик и список уведомлений
-│   │   ├── memory.py      # «Память»: записи, кандидаты, паузы
+│   │   ├── memory.py      # «Память»: управление, вкладки, файлы/редактор, inbox, куратор
+│   │   ├── memory_history.py # история ревизий, diff и подтверждение отката
+│   │   ├── memory_skills.py  # список и форма пользовательских скиллов
 │   │   ├── mcp.py         # «Подключения»: серверы, инструменты, ключи сессии
 │   │   ├── history.py     # «История»: разговоры, запуски, решения
 │   │   ├── settings.py    # фасад секций настроек и справки
@@ -112,7 +116,9 @@ src/ui_reflex/
 │       ├── history.py     # очередь, запуски и решения
 │       ├── lifecycle.py   # удаление разговора и аккаунта
 │       ├── mcp.py         # read-модель и мутации MCP без секретов
-│       ├── memory.py      # список памяти, паузы, мутации и notice
+│       ├── memory.py      # вкладки памяти: файлы, история, inbox, куратор, паузы и notice
+│       ├── memory_skills.py # CRUD пользовательских скиллов
+│       ├── memory_view.py # MemoryStateView и доступ к MemoryUiFacade
 │       ├── notices.py     # итог загрузки раздела: объяснение состояния или очистка
 │       ├── notifications.py # уведомления: чтение, счётчик и отметка прочитанных
 │       ├── research.py    # исследования: список, запуск, отмена и результат
@@ -121,11 +127,13 @@ src/ui_reflex/
 ├── blocks/                # композиции, общие для двух экранов
 │   ├── chat.py            # реплика ленты и действия ответа без `ChatState`
 │   ├── conversations.py   # строка разговора: сайдбар чата и «История»
+│   ├── proposals.py       # HITL/proposal-карточки: тело по виду, diff, действия, ссылка на проверку
 │   └── starters.py        # плитка-сценарий: кнопка подсказки на стартовом экране чата
 ├── components/            # общие компоненты
 │   └── time.py            # iso_moment/timestamp/absolute_title: ISO → момент клиента
 ├── design/                # адаптеры оформления (без импорта состояния/контейнера)
-│   ├── appearance.py      # кнопки темы и сегментированные переключатели
+│   ├── anchor_nav.py      # локальная якорная навигация: рельс секций и строка ссылок
+│   ├── appearance.py      # THEME_OPTIONS, кнопки/сегменты темы и схемы оформления
 │   ├── badges.py          # статусные бейджи и пары токенов тона
 │   ├── buttons.py         # icon_button: aria-label из каталога, размер, токены
 │   ├── dialogs.py         # подтверждающие диалоги
@@ -135,8 +143,9 @@ src/ui_reflex/
 │   ├── layout.py          # BRAND/LAYOUT/SIZES/ICONS/BORDERS/FOCUS/LAYERS/MOTION/RADII/TYPE/SPACE
 │   ├── links.py           # link_button: ссылка с видом кнопки одним `<a>`
 │   ├── markdown.py        # стили и component_map для ответов ассистента
-│   ├── metadata.py        # document_head/page_meta: иконки, manifest, theme-color, OG
+│   ├── metadata.py        # document_head/page_meta: иконки, manifest, theme-color, OG/Twitter
 │   ├── notices.py         # notice_tone/tone_pair: тон inline-сообщений
+│   ├── surfaces.py        # рецепты поверхностей карточек и общий скелетон загрузки
 │   ├── tiles.py           # icon_tile: плитка-иконка
 │   ├── tokens.py          # TOKENS/ELEVATION: ссылки var(--sis-*)
 │   └── theme.py           # build_theme, token_style, shadow_style, motion_style, page_background_css
@@ -184,9 +193,11 @@ API, а изменение MCP-каталога — синхронизирова
 он сверяет не только суффикс поля (`_use_case`/`_query`/`_service`), но и
 аннотацию в `AppContainer` — поле, доступное UI, обязано быть типом из
 `src.application` без `Any` и инфраструктурных/доменных адаптеров.
-Извлечение памяти (`LLMMemoryExtractor`) живёт в
-`src/infrastructure/llm/memory_extraction.py` и исполняется memory-worker, не в
-UI: UI читает готовые записи памяти через прикладные use cases и запросы.
+Файловая память и куратор живут вне UI: UI получает готовые DTO через
+`MemoryUiFacade` (`container.memory_ui_service`), ставит ручную задачу куратора
+`RequestMemoryCurationUseCase` и читает её статус
+`GetMemoryCurationStatusQuery`. Куратор исполняется memory-worker'ом или
+unified task-worker'ом, не UI; сам UI не читает S3 и репозитории.
 
 ## HTTP API v1 (`src/ui_reflex/api/`)
 
@@ -235,7 +246,9 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   `locale` — query-параметр (входит в ETag; неизвестный — `422`), `message_limit`
   приводится к `1..200`, `truncated=true` означает упор в `VIEW_EVENTS_MAX=5000`
   при дочитывании журнала активного запуска. Сборка идёт только через
-  `src.ui_reflex.projection`; web на view не переключается.
+  `src.ui_reflex.projection`; web на view не переключается. При наличии ветки
+  разговора view и `/snapshot` отдают `fork` (тема, выдержка, счётчик, время)
+  без идентификаторов исходного разговора и запуска.
 - **Capabilities (`GET /capabilities`):** `protocol_version` и
   `view_schema_version` (клиент сверяет точным равенством), локали, лимиты
   (импортируются у владельцев значений) и фичи. `locale` не читается: это
@@ -247,9 +260,12 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   `run_secrets`, `resume_payload`, lease/attempt/`idempotency_key`. `RunDto`
   включает `required_credentials` (имена ключей W1/W4). `EventDto` повторяет
   `EventEnvelope.to_dict`, гэпы `seq` — контракт, не ошибка.
-- **Лимит тела:** 64 КиБ на write-запросах; превышение — `413
-  payload_too_large` до чтения потока. Лимит `/_upload` отвечает `413` с
-  `code: payload_too_large` и `params: {max_bytes}`.
+- **Лимит тела:** 64 КиБ на запросах к `/api/v1`; превышение — `413
+  payload_too_large` с локализованным текстом, `Cache-Control: no-store`,
+  `Content-Length` и `Connection: close` до чтения потока. Лимит `/_upload`
+  отвечает `413` с `code: payload_too_large` и `params: {max_bytes}`; лимит
+  `/api/transcribe` использует `SpeechTranscriptionService.max_audio_bytes`
+  через общий потоковый helper.
 - **Write-эндпоинты** (`api/writes/*`): `POST /conversations/{id}/turns`,
   `POST /runs/{id}/messages`, `POST /runs/{id}/steer`, `POST /runs/{id}/cancel`,
   `POST /proposals/{id}/decision`. Приём хода и очередь требуют `Idempotency-Key`
@@ -297,8 +313,12 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
 
 Раздел использует локальную навигацию по якорям: обычные `<a href="#…">` внутри
 страницы, без нового маршрута, поэтому черновик чата и состояние разделов
-сохраняются. «Настройки» делятся на язык, модели и ключи, CLI-токены, горячие
-клавиши, данные и удаление, диагностику. Секции идут колонкой 720 px
+сохраняются. Общий строитель — `design/anchor_nav.py`
+(`anchor_nav`/`anchor_nav_link`, варианты `rail` и `inline`); id якорей —
+константы рядом с секциями (`SETTINGS_ANCHOR_*`, `HISTORY_ANCHOR_*`), их
+используют `_section` и группы, а не строковые литералы. «Настройки» делятся
+на оформление, язык, модели и ключи, токены CLI, горячие клавиши, данные и
+удаление, диагностику. Секции идут колонкой 720 px
 рядом с навигацией 220 px; на `<md` навигация встаёт строкой сверху.
 
 Тема идёт через `set_color_mode` (`localStorage`, серверного состояния нет),
@@ -315,9 +335,10 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
 полем через `html_for`, `placeholder` — пример значения), а главное действие —
 `helpers._primary`: один primary на форму. Деструктивные действия вынесены в
 отдельный danger-раздел с описанием последствий: удаление аккаунта — вводом
-слова подтверждения, потому что сервер проверяет его сам. Пустые группы —
-одна строка `helpers._empty_row`, а
-не пунктирная карточка.
+слова подтверждения. Слово проверяет обработчик состояния UI до вызова use
+case через `workspace/confirmation.py` (без учёта регистра и пробелов по
+краям); прикладной слой слово не получает и не проверяет. Пустые группы —
+одна строка `helpers._empty_row`, а не пунктирная карточка.
 
 Ключ провайдера остаётся в памяти сессии; иконка показа переключает `type`
 поля на клиенте через `rx.call_script`, поэтому значение не совершает лишний
@@ -341,6 +362,28 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   публичная страница `/share/<token>` тянула приватное состояние ради скрытия
   оценки. Теперь оценки передаёт адаптер чата, а ссылка получает только копию
   ответа. `copy_button` — общее действие ответа.
+- `blocks/proposals.py` — базовый каркас HITL/proposal-карточек: `diff_side`/
+  `diff_grid`/`diff_block` (стороны «Было/Стало»), `action_row`/`decision_button`/
+  `confirm_reject_button` (действия решения), `review_link` (переход в
+  `/review/<id>`), `text_panel`, `value_badge` и `proposal_card` (общая рамка).
+  Состояния и `data-*`-контракты экранов остаются в адаптерах
+  `chat/components_approvals.py`, `today.py`, `review.py`. Новый вид HITL
+  композится из этих примитивов; вторая копия разметки карточки запрещена.
+  Проверяет `test_blocks_proposals_surfaces.py`.
+
+## Поверхности и скелетоны
+
+`design/surfaces.py` держит рецепт `SurfaceRecipe` (фон `surface_card`, рамка
+`BORDERS.hairline`/`border_default`, радиус `RADII.card`, возвышение
+`ELEVATION.card`, отступ `SPACE`): `surface_style` отдаёт props для `rx.box`,
+`radix_card_style` — общую часть для `rx.card`, у которого фон и рамку задаёт
+Radix. Карточки «Проверки», «Сегодня», «Цели», «Исследования» и пустых состояний
+используют рецепт; память и MCP оставляют дефолт `.rt-Card` без тени, чтобы не
+менять их вид. Скелетон
+загрузки один — `skeleton_rows`: им пользуются `helpers._skeleton` и
+стартовый кадр `_boot_page` (`data-boot` на контейнере и `data-skeleton` на
+строках); `_boot_page` держит `role='status'` снаружи, чтобы не объявлять
+регион дважды. Проверяет `tests/unit/ui_reflex/test_design_surfaces.py`.
 
 ## Чат: состояние и коллабораторы
 
@@ -375,11 +418,31 @@ mixin нет; поля и обработчики копируются насле
   `_watch_attached`) и inline-запуск follower'а после attach;
 - `chat/hitl.py` — сбор `proposal_ids` из журнала, `ResolveApprovalUseCase` и
   `ResumeRunUseCase`; durable resume общий с `workspace/sections/approvals.py`;
-- `chat/models.py` — каталог моделей, выбор по `id`/подписи и разбор
-  `<provider>:<model>`; каталог читается на маршрутах, где есть композер
-  (`/`, `/today`, `/chat`, `/chat/<id>`). Пустой каталог выставляет
-  `chat.models.not_configured`, сбой чтения — `chat.models.load_failed`, а
-  появившиеся модели очищают notice;
+- `chat/outbox.py` — durable-очередь активного запуска: постановка сообщения,
+  вставка в ленту перед ответом текущего запуска, чтение outbox и немедленная
+  доставка (`RequestSteerCommand`); обработчики остаются на `ConversationCore`;
+- `chat/models.py` — каталог моделей, выбор по `id`/подписи, разбор
+  `<provider>:<model>`, сериализация capability-метаданных, динамические уровни
+  reasoning выбранной модели (`available_reasoning_levels`, пустой/неизвестный
+  список оставляет только `auto`), tri-state подсказка возможностей
+  (`chat.caps.no_data` для unknown) и `turn_modes`; каталог читается на
+  маршрутах, где есть композер (`/`, `/today`, `/chat`, `/chat/<id>`). Пустой
+  каталог выставляет `chat.models.not_configured`, сбой чтения —
+  `chat.models.load_failed`, а появившиеся модели очищают notice;
+- `chat/selection.py` — mixin выбора модели/reasoning и метаданных ветки
+  (`model_options`, `selected_model`, уровни, `source_*`/`branch_*`), вынесенный
+  из `conversation.py`; поля остаются JSON-примитивами; выбор модели и
+  загрузка каталога сбрасывают несовместимый reasoning в `auto`;
+- `chat/branch.py` — черновик ответвления, карточка ветки, `start_fork`,
+  `send_fork_prompt` и `build_forked_turn_command`: до первого `send` серверная
+  запись не создаётся; новый `conversation_id`/`thread_id` возвращает
+  `StartForkedTurnUseCase`, а клиент не передаёт их; при отказе черновик
+  сохраняется, после успеха метаданные переносятся в карточку ветки; карточка
+  показывает тему, выдержку и счётчик без идентификаторов источника;
+- `design/brand_icons.py` — локальные монохромные inline SVG брендов
+  (`qwen`, `deepseek`, `openai`, `anthropic`, `google`, `mistral`, `meta`,
+  `moonshot`, `zhipu`, `xai`, generic fallback) без внешних запросов, с
+  `aria-hidden`; иконка декоративная, рядом всегда есть текстовая подпись;
 - `chat/feedback.py` — текущая оценка ответа, переключение/снятие лайка и
   восстановление оценок вместе с историей.
 
@@ -442,10 +505,10 @@ write/destructive помечены как требующие подтвержд�
 - Переход по разделам грузит только панели открытого экрана
   (`_load_section`); явное «Обновить» читает те же панели плюс колокольчик, а не
   все разделы. Решение HITL обновляет панели, на которые оно влияет (очередь,
-  запуски, история). Периодический опрос целей и уведомлений идёт скрытым
-  триггером (`data-visible-poll`) через `assets/visible-poll.js`: таймер живёт
-  только на видимой вкладке (`document.hidden`), а при возврате опрос
-  срабатывает сразу.
+  запуски, история). Периодический опрос целей, исследований и уведомлений
+  идёт скрытым триггером (`data-visible-poll`) через `assets/visible-poll.js`:
+  таймер живёт только на видимой вкладке (`document.hidden`), а при возврате
+  опрос срабатывает сразу.
 - Дельты и финал в одном сообщении ассистента (`projection.ChatView`). В браузер
   лента уходит полем `timeline`, а растущий текст потокового ответа — отдельным
   скаляром `streaming_text`, поэтому дельта не пересылает всю ленту; backend-only
@@ -536,11 +599,18 @@ write/destructive помечены как требующие подтвержд�
   «Историей»).
 - Стартовое `open` задаёт `ReflexSettings.activity.expanded_by_default` (env
   `SISYPHUS_REFLEX_ACTIVITY__EXPANDED_BY_DEFAULT`); после монтирования
-  раскрытием владеет пользователь, клики не уходят на сервер. При
-  `prefers-reduced-motion` спиннер заменяется статичной точкой
-  (`assets/reduced-motion.css`).
-- Повтор вызова виден как `attempts` у строки и суффикс «N после повтора» в
-  сводке; отдельной строки на попытку нет, иначе лента раздувается.
+  раскрытием владеет пользователь, клики не уходят на сервер. Активная группа
+  при `status == running` открыта принудительно, а после терминала и на паузе
+  HITL сворачивается к настройке; ветки `rx.cond` несут константный `open`,
+  чтобы React не переписывал нативный `open` после клика пользователя. Пока
+  шагов ещё нет, но запуск `accepted`/`running`, лента показывает элемент
+  `kind='live'` с той же карточкой, спиннером и сводкой
+  (`chat.activity.accepted`/`processing`); при появлении строк `live` исчезает,
+  а группа шагов занимает её место. При `prefers-reduced-motion` спиннер
+  заменяется статичной точкой (`assets/reduced-motion.css`).
+- Активный шаг в сводке получает номер «Шаг N»; повтор вызова виден как
+  `attempts` у строки и суффикс «N повтор / N повтора / N повторов» в сводке.
+  Отдельной строки на попытку нет, иначе лента раздувается.
 - Субагент рисуется раскрываемой карточкой: заголовок с именем и бейджем
   статуса (`running/waiting/complete/error/cancelled`), секции «Ответ» и
   «Рассуждения». Поток приходит из `delegation.delta` и `delegation.reasoning`,
@@ -573,7 +643,7 @@ write/destructive помечены как требующие подтвержд�
   памяти переносятся (`wrap`). Десктопная геометрия не меняется.
 - Разрушающие действия подтверждаются диалогом: удаление MCP-сервера и
   LLM-провайдера, отзыв всех ссылок разговора. «Очистить всю память» вынесена
-  в отдельный danger-блок с вводом слова `УДАЛИТЬ`.
+  в отдельный danger-блок с вводом слова `УДАЛИТЬ` (регистр не важен).
 - Сводка HITL различает вид решения: внешний инструмент или обращение
   в поддержку.
 
@@ -674,18 +744,45 @@ shell, типографики markdown и имени бренда. Владел�
   параметром: виджет передаёт `SupportChatState`, поэтому ввод не дублируется в
   основном чате. `compact` прячет подписи чипов (остаются иконки с
   `aria-label`): в виджете 420 px подписи с иконками не помещаются. Поле
-  занимает всю
-  ширину карточки, действия идут строкой под ним: скрепка, «Контекст»,
-  «Параметры», микрофон, отправка. `data-composer-dock` ставится только при
-  `dock=True` (лента чата), иначе e2e нашёл бы два дока. Модель и глубина живут
-  в поповере `_mode_menu` (`data-composer-settings`), а
-  `data-model-select`/`data-reasoning-select` остаются на элементах. В ленте
-  чата до C4 остаётся прежняя пилюля `_composer_dock`, но её кнопка
-  отправки уже общая (`_submit_slot`: 44×44, `accent_solid`, `RADII.control`).
-  У внутреннего `rx.text_area` снята своя рамка (`border='none'`), иначе
-  Radix-граница 1.57:1 складывалась с внешней и композер выглядел двойной
-  рамкой. Обратный импорт `composer.py → chat/components.py` запрещён:
-  `components.py` импортирует и реэкспортирует строители композера.
+  занимает всю ширину карточки, действия идут строкой под ним: скрепка,
+  «Контекст», триггер настроек ответа, микрофон и единственная primary-кнопка
+  справа. `data-composer-dock` ставится только при `dock=True` (лента чата),
+  иначе e2e нашёл бы два дока. Модель и глубина живут в поповере `_mode_menu`
+  (`data-composer-settings`), `data-model-select`/`data-reasoning-select`
+  остаются на элементах; поповеры параметров и контекста несут
+  `z_index=LAYERS.popover`, чтобы карточка композера не перекрывала их текст.
+  Триггер показывает компактную однострочную подпись модели
+  (`compact_model_label`: провайдер отбрасывается, токены бренда
+  капитализируются) и локализованную глубину (`chat.reasoning_*`), полный label
+  модели — в `title`, доступное имя — `chat.composer.settings`; подсказка
+  хоткеев перенесена в поповер. `_submit_slot` — одна кнопка: в `running` при
+  пустом черновике и в `accepted` это графитовый «Стоп», в `running` с текстом
+  — активная отправка в очередь; на паузе `awaiting_decision` «Стоп» скрыт,
+  отправка активна только при тексте; в покое и терминальных статусах — Send,
+  disabled без текста и остаётся в DOM. Отдельной «В очередь» рядом со «Стоп»
+  нет. Плавающий лаунчер поддержки показывается только с `lg`, чтобы не
+  перекрывать композер на 1024; на меньших ширинах поддержка открывается из
+  меню/шторки. У внутреннего `rx.text_area` снята своя рамка
+  (`border='none'`), иначе Radix-граница 1.57:1 складывалась с внешней и
+  композер выглядел двойной рамкой. Обратный импорт
+  `composer.py → chat/components.py` запрещён: `components.py` импортирует и
+  реэкспортирует строители композера.
+- Селектор модели собран на low-level `rx.select.root/trigger/content/item`:
+  строка опции показывает бренд-знак, подпись, видимую мета-строку возможностей
+  и полную hover-подсказку (`data-model-capabilities`, `title`, Radix tooltip);
+  триггер несёт бренд выбранной модели, компактную подпись и `aria-description`
+  с возможностями. Уровни reasoning в селекторе — динамические подписи
+  `reasoning_labels` из capability выбранной модели; `_turn_modes()` отправляет
+  только нормализованный допустимый уровень. Это покрыто
+  `tests/unit/ui_reflex/test_model_picker.py` и `test_fork_ui.py`.
+- Ответвление разговора: у финального ответа (`_feedback_row`) есть действие
+  `data-answer-action="fork"` (скрыто у busy/ошибки/пустого ответа и в
+  support-виджете). `start_fork` создаёт локальный черновик с темой, выдержкой
+  и счётчиком, сохраняет выбранные модель/агента/reasoning и ведёт в `/chat` без
+  записи на сервер; первый `send` уходит через `StartForkedTurnUseCase`, после
+  чего показывается карточка ветки (`branch_card`, `data-branch-origin`) в
+  пустом экране и над лентой; reload берёт `page.fork`. Исходная история в UI не
+  дублируется, идентификаторы источника в карточку не выводятся.
 - Поле ввода растёт само и не тянется мышью: `resize='none'`, высота от одной
   строки до `components.composer_field_max_rows` (5), дальше внутренняя
   прокрутка. Считает `assets/composer-autosize.js` по фактическому
@@ -706,8 +803,7 @@ shell, типографики markdown и имени бренда. Владел�
   пузырь пользователя (`message_user_bg`), активный пункт навигации
   (`nav_active_bg`/`nav_active_text`) и кольцо фокуса (`focus_ring`) — отдельные
   нейтральные токены: коралл больше не означает фон, выбор или фокус.
-- Пары «плюс/минус» неразлучны: `kpi_up_bg`/`kpi_up_text`,
-  `kpi_down_bg`/`kpi_down_text`, `success_bg`/`success_text`,
+- Пары «фон/текст» неразлучны: `success_bg`/`success_text`,
   `danger_bg`/`danger_text`. Зелёный `#73B077` и красный `#FF7B76` годятся
   только как заливка: как текст они дают 2.5:1, а между собой в градациях серого
   неразличимы (1.02:1), поэтому рядом обязательны знак и иконка.
@@ -731,8 +827,10 @@ shell, типографики markdown и имени бренда. Владел�
   строки `'Sisyphus'` в коде нет (проверяется тестом).
 - Геометрия: `LAYOUT` (sidebar/nav/workspace/высоты, `content_width` 720 —
   единая колонка ленты, композера и карточек разделов; `workspace_max_width`
-  1280 — предел full-bleed зон; `page_padding` 24; `drawer_width`, `drawer_padding` 0.75rem для шторок,
-  `form_width` 560 как осознанное исключение из колонки), `SIZES`, `ICONS`,
+  1280 — предел full-bleed зон (кроме чата: его `main` не ограничен,
+  чтобы инспектор стоял у правого края); `page_padding` 24; `drawer_width`,
+  `drawer_padding` 0.75rem для шторок, `form_width` 560 как осознанное
+  исключение из колонки), `SIZES`, `ICONS`,
   `BORDERS`, `FOCUS`, `LAYERS`, `MOTION`, `RADII`, `TYPE` и `SPACE` для
   собственных `rx.box`; `theme.radius` управляет только Radix-компонентами.
   Одноразовые ширины полей, `width='100%'`, `100dvh`, `env()` и `em`-отступы
@@ -962,42 +1060,73 @@ unit-тестов и e2e.
 ## Дельта состояния: один список на окно
 
 Списки, которые разделы загружают (`pending`, `runs`, `conversations` в
-`RunsState`; `memories` в `MemoryState`), — единственные массивы в дельте. Производные представления
-(`active_runs`/`finished_runs`, `filtered_conversations`, `filtered_memories`,
-`filtered_candidates`, `filtered_confirmed`, `review_items`) объявлены
-backend-only (`@rx.var(backend=True)`): они нужны Python-коду состояния и
-счётчикам, но не сериализуются в браузер. Компонент строит строки из источника
-через `rx.cond`, поэтому фильтр и адресация не присылают вторую копию окна.
-Правила фильтрации живут в `workspace/derivations.py` без Reflex, а
+`RunsState`; `memory_files`, `memory_history`, `memory_diff`, `memory_inbox`,
+`memory_skills` в `MemoryState`), — единственные массивы в дельте. Производные
+представления (`active_runs`/`finished_runs`, `filtered_conversations`,
+`review_items`) объявлены backend-only (`@rx.var(backend=True)`), а подписи,
+флаги и `has_memory_*` в `MemoryState` вычисляются `@rx.var` из уже загруженных
+полей и не дублируют массивы. Компонент строит строки из источника
+через `rx.cond`, поэтому вкладка/фильтр и адресация не присылают вторую копию
+окна. Правила фильтрации живут в `workspace/derivations.py` без Reflex, а
 `title_folded` в строке разговора — нормализованный ключ клиентского поиска.
 Контракт закреплён `tests/unit/ui_reflex/test_workspace_wire_state.py`.
 
-## «Память»: фильтры и тумблеры
+## «Память»: вкладки, файлы, куратор и скиллы
 
-Управление памятью собрано из двух осей: что ассистент может брать и какие
-записи видны. Чтение и запись — `rx.switch` с постоянной подписью и текстовым
-статусом («включено», «пауза», «недоступно» по конфигу); `rx.switch` присылает
-`bool`, поэтому события `set_memory_read_paused`/`set_memory_write_paused`
-принимают значение, а не переключают состояние сами.
+Раздел `/memory` загружает обзор через `MemoryUiFacade.overview` и имеет
+вкладки `files` / `history` / `inbox` / `skills` (`memory_tab`,
+`normalize_memory_tab`; неизвестное значение не сбрасывает выбор). Вкладка
+грузится лениво (`ensure_tab_loaded`), а query `?tab=<tab>&revision=<id>`
+применяет `apply_route_query` — по нему уведомление `memory.updated` ведёт в
+`/memory?tab=history&revision=<revision_id>` (`memory_route`).
 
-Фильтр `memory_filter` (`all`/`candidates`/`accepted`) — производная от уже
-загруженного `memories`: backend-only `filtered_memories` не перезапрашивает
-память и не мутирует источник; `accepted` исключает историю, а блоки
-кандидатов и подтверждённых компонент строит из того же `memories`. На широком экране фильтр —
-вертикальные `rx.tabs`, на узком — `rx.segmented_control`; сетка
-`210px minmax(0,1fr)`. Кандидаты идут отдельным блоком выше подтверждённых.
-На паузе записи «Подтвердить» неактивно и причина выведена рядом, отклонение
-остаётся доступным. `memory_show_history` — отдельный переключатель, а не
-фильтр: история не является степенью подтверждения.
+- **Файлы.** Слева список `.md` активной ревизии (`MEMORY.md` первым с бейджем
+  ядра), справа редактор пути/содержимого с фактическим размером и лимитами.
+  Сохранение/удаление передают `expected_revision = memory_active_revision`;
+  при `VersionConflictError` показывается блок «Файл изменён» с кнопкой
+  «Обновить» (`refresh_memory_file`), которая перечитывает файл без перезаписи.
+- **История.** `memory_history` — строки ревизий (`memory_revision_row`: автор,
+  дата, число файлов, изменённые пути), выбранная ревизия строит diff к
+  родителю (`memory_diff_rows`, ограничение числа строк). Откат доступен
+  только для неактивной выбранной ревизии (`memory_restore_disabled`), требует
+  подтверждения и создаёт новую ревизию; при конфликте активной ревизии
+  показывается `history_conflict` и список перечитывается.
+- **Предложения.** `memory_inbox` — pending-заметки inbox; отсутствующий текст
+  показывается как `inbox_content_missing`, удаление (`discard`) без
+  подтверждения; конфликт уже обработанной заметки освежает список.
+- **Скиллы.** `memory_skills` — список и форма полей (`name`, `description`,
+  `when_to_use`, `when_not_to_use`, `steps`, `boundaries`, `verification`);
+  сохранение/удаление передают `expected_revision` SHA-256, при конфликте
+  показывается `skill_conflict` и список обновляется. При выключенном слое —
+  честное `skills_disabled_*`.
+- **Управление.** Тумблеры чтения и актуализации — `rx.switch` с постоянной
+  подписью и статусом; события `set_memory_read_paused`/
+  `set_memory_update_paused` принимают `bool`. Запрос куратора
+  (`request_memory_curation` → `request_memory_curation_use_case`) показывает
+  исход `queued/already_running/no_input/paused/disabled/failed`; пока статус
+  `pending`/`running`, UI опрашивает `get_memory_curation_status_query`
+  (`poll_memory_curation`, первые опросы чаще, затем реже; лимиты
+  `CURATION_MAX_POLLS`/`CURATION_MAX_POLL_ERRORS` дают честное «ещё
+  выполняется»/«статус недоступен»), в терминале перечитывает обзор и историю.
+  Кнопка недоступна при выключенном кураторе, паузе или активной задаче.
+- **Forget All.** Опасная зона внизу раздела с `confirm_dialog` («Очистить
+  память»): текст предупреждает, что удалятся файлы, история и inbox, а скиллы,
+  скиллы и разговоры останутся; результат `content_cleaned=false` показывается как
+  частичная очистка, а не как успех.
+- **Выключенная память.** При `FILE_MEMORY_ENABLED=false` компонент рисует
+  `_disabled_state` с `data-memory-disabled` (без вкладок и операций), а не
+  пустые списки. Ошибки и локальные notice сбрасываются/переезжают по общему
+  контракту `_local_notice`/`_NOTICE_SUBSTATES`.
 
 ## Действия композера: скрепка, контекст и микрофон
 
 Поле ввода занимает всю ширину карточки, а действия стоят **одной строкой под
-ним**: скрепка, «Контекст», «Параметры», затем микрофон и отправка справа.
-«Контекст» — поповер `chat/composer.py` (`ComposerContextState` из
-`chat/composer_actions.py`): при открытии перечитывает подтверждённые объекты
-контекста (`context_ref`), выбранный объект показывает чипом-подсказкой
-черновика (в команду хода он не входит). «Параметры» — поповер `_mode_menu`.
+ним**: скрепка, «Контекст», триггер настроек ответа, затем микрофон и
+единственная primary-кнопка справа. «Контекст» — поповер `chat/composer.py`
+(`ComposerContextState` из `chat/composer_actions.py`): при открытии перечитывает
+подтверждённые объекты контекста (`context_ref`), выбранный объект показывает
+чипом-подсказкой черновика (в команду хода он не входит). Триггер настроек —
+поповер `_mode_menu` с компактной подписью модели и локализованной глубиной.
 Отправка — единственное действие, вынесенное к правому краю; микрофон стоит
 левее неё, а не вместо. Ряд не переносится: на узком экране подписи чипов
 скрываются (ниже `md` остаются иконки с `aria-label`), иначе отправка уезжала
@@ -1014,7 +1143,9 @@ backend-only (`@rx.var(backend=True)`): они нужны Python-коду сос
 сохраняется, распознавание локальное (faster-whisper на CPU) — детали в
 [src_infrastructure_speech](src_infrastructure_speech.md). Состояние записи
 объявляет `[data-mic-status]` (`role="status"`, `aria-live="polite"`), подписи
-приходят из каталога атрибутами `data-mic-*`: ассет не знает локаль. Отказы
+приходят из каталога атрибутами `data-mic-*`: ассет не знает локаль. Микрофон
+ищет поле и статус в карточке `[data-composer-card]` нажатой кнопки, поэтому
+основной чат и виджет поддержки не перехватывают ввод друг друга. Отказы
 `/api/transcribe` различаются по `payload.code` (`speech_unavailable`,
 `unsupported_audio`, `too_large`, `too_long`, `empty_audio`,
 `empty_transcript`, `unauthenticated`, `csrf_rejected`), а не сводятся к
@@ -1047,7 +1178,11 @@ backend-only (`@rx.var(backend=True)`): они нужны Python-коду сос
 `on_close` добавляет кнопку закрытия с `aria-label` из `common.close`; общий
 `WorkspaceState.notice` и `ChatState.notice` используют его через
 `dismiss_notice`, а `on_load_route` сбрасывает глобальное сообщение при любом
-переходе между разделами.
+переходе между разделами (раньше — только для `review`). Исключение — причина
+редиректа: `show_route_notice` помечает сообщение флагом
+`_notice_survives_route`, и оно переживает ровно один переход в целевой раздел
+(«Разговор недоступен.»), чтобы пользователь увидел причину на экране, куда
+его перенаправили; `dismiss_notice` снимает и флаг.
 
 Локальные сообщения разделов (`memory_notice`, `mcp_notice`, `llm_notice`,
 `docs_notice`, `research_notice`, `share_notice`) держат собственный
@@ -1094,17 +1229,17 @@ builder — `helpers._local_notice`: `role='alert'` + `aria-live='assertive'` д
 
 ## Нативные компоненты вместо самописа
 
-- **Меню профиля** — `rx.popover.root/trigger/content/close`. Открытие живёт в
+- **Меню аккаунта** — `rx.popover.root/trigger/content/close`. Открытие живёт в
   DOM Radix: `profile_menu_open`/`toggle_profile_menu`/`close_profile_menu`
   удалены, Escape, клик вне и возврат фокуса на аватар даёт компонент.
   `on_click` на дочерней кнопке триггера не ставится: иначе
   `RadixThemesTriggerComponent` оборачивает её в `Flex` и перехватывает
   собственный обработчик. Портал рендерится в отдельном Theme-узле, поэтому
-  контент объявляет `--sis-*` через `token_style(UI)`. `data-nav='profile'`
-  остаётся на кнопке-триггере — это контракт с `assets/shortcuts.js`.
-- **Переключатель языка** — `rx.segmented_control.root/item` (`type='single'`).
-  Выбранный сегмент остаётся фокусируемым, стрелки переключают значение, AT
-  читает группу, а не набор кнопок. `data-sections-tab`, `data-html-tab`,
+  контент объявляет `--sis-*` через `token_style(UI)`. Кнопка меню аккаунта не
+  несёт `data-nav='profile'`: контракт навигации остаётся у пунктов рейла.
+- **Язык и тема в настройках** — `rx.segmented_control.root/item`
+  (`type='single'`). Выбранный сегмент остаётся фокусируемым, стрелки
+  переключают значение, AT читает группу, а не набор кнопок.
   `data-locale-switch`, `data-locale-option` сохранены на элементах. Событие
   группы приходит как `str | list[str]`, поэтому сеттеры нормализуют список.
 - **Схема инструмента MCP** — `rx.code_block(language='json', can_copy=True)` с
@@ -1161,10 +1296,10 @@ builder — `helpers._local_notice`: `role='alert'` + `aria-live='assertive'` д
   остаются на графите, иначе акцент перестаёт указывать на действие;
 - радиус модалки — 16 px (`RADII.card`) вместо 19: шкала из трёх ступеней
   важнее одного числа, а диалог не должен быть меньше карточки;
-- инспектор — от 1280 px, история разговоров — drawer на любой ширине: при
-  рейле 224 и колонке 720 третья постоянная колонка не помещается даже в 1280,
-  и выбор между «инспектор всегда» и «история всегда» решён в пользу контекста
-  задачи; история — действие, а не постоянная поверхность;
+- инспектор — от 1536 px (`xl`), история разговоров — drawer на любой ширине: на
+  1280/1440 третья постоянная колонка не помещается рядом с лентой и рейлом,
+  поэтому инспектор открывается шторкой из шапки, а на широком экране остаётся
+  статичной колонкой;
 - сетка карточек раздела — `repeat(auto-fill, minmax(min(100%, 19.5rem), 1fr))`
   вместо `rx.breakpoints`: брейкпоинты измеряют вьюпорт, а предел `main` у
   раздела меняется 720 → 1280 независимо от окна, и медиазапрос на 1280 дал бы
@@ -1194,8 +1329,11 @@ builder — `helpers._local_notice`: `role='alert'` + `aria-live='assertive'` д
 прижатием к низу, пока пользователь у границы). Своё правило «новый ввод
 возвращает прижатие» и паузу при чтении истории держит `assets/transcript.js`:
 у компонента нет внешнего переключателя, а его `ResizeObserver` пересоздаётся на
-каждый рендер, поэтому листенер `scroll` вешается один раз на узел
-`[data-transcript="true"]` и снимается при его замене. Мутации дельт батчатся в
+каждый рендер, поэтому листенер `scroll` вешается один раз на каждый узел
+`[data-transcript="true"]` и снимается при его замене. Одновременно могут быть
+смонтированы основной чат и виджет поддержки: корни помечены
+`data-chat-surface="main|support"`, явные действия скрипта адресуются своей
+поверхности, а не первой ленте документа. Мутации дельт батчатся в
 `requestAnimationFrame`; явная отправка реплики прокручивается плавно, при
 `prefers-reduced-motion` — мгновенно. Второго `ResizeObserver` в скрипте нет.
 
@@ -1209,21 +1347,31 @@ Read-only страница ссылки использует тот же кон�
 Терминальный исход `cancelled`/`failed`/`interrupted` без ответа ассистента
 оставляет в `timeline` компактную строку `kind='status'` под репликой
 пользователя (`data-terminal-status`, причина и кнопка «Повторить» →
-`retry_turn`). Исход хранится на сообщении пользователя и переживает следующий
-ход; после reload его восстанавливает `list_runs_query` по `run_id`, а
-`merge_history_rows`/`reload_history_messages` сохраняют поля при перечитывании
-истории. Если ответ ассистента уже есть, строка не дублируется.
+`retry_turn`); у `failed` рядом есть ссылка на настройки модели
+(`open-model-settings` → `/profile/settings`). Исход хранится на сообщении
+пользователя и переживает следующий ход; после reload его восстанавливает
+`list_runs_query` по `run_id`, а `merge_history_rows`/`reload_history_messages`
+сохраняют поля при перечитывании истории. Если ответ ассистента уже есть,
+строка не дублируется. Верхний баннер `notice` не повторяет этот исход
+(`ChatState.notice_visible` скрывает баннер при inline-строке статуса и на
+паузе HITL с карточками), а оценки/повтор у сообщения с `outcome` скрыты:
+несостоявшийся ответ не получает 👍/👎 и «Повторить» в пузыре.
 
 ## Клавиатура и доступность
 
 Горячие клавиши реализованы в `assets/shortcuts.js` (`rx.App(head_components=...)`):
 обработчик живёт в браузере и не отправляет каждый `keydown` на сервер, а сводит
 действие к клику по существующей кнопке или фокусу. Контракт с компонентами —
-`data-nav`, `data-nav-href`, `data-action="new-chat"`, `data-chat-input`,
-`data-approvals`, `data-conversation`); скрытая SPA-ссылка `data-nav-target`
-нужна только разделу без видимого пункта рейла, у которого есть горячая
-клавиша. «Документация» и «Настройки» (`Alt+8`) — видимые служебные ссылки и
-открываются обычным `<a>`. Тест `test_design.py` сверяет JS и разметку.
+`data-*`-атрибуты (`data-nav`, `data-nav-href`, `data-action="new-chat"`,
+`data-chat-surface`, `data-chat-input`, `data-approvals`, `data-conversation`);
+скрытая SPA-ссылка `data-nav-target` нужна только разделу без видимого пункта
+рейла, у которого есть горячая клавиша. «Документация» и «Настройки»
+(`Alt+8`) — видимые служебные ссылки и открываются обычным `<a>`. Карты
+`SECTIONS`/`ACTIONS` в JS и таблица действий в «Настройках» строятся из
+Python-реестра (`SHORTCUT_SECTIONS` в `workspace/navigation.py`,
+`SHORTCUT_ACTIONS`/`shortcut_rows` в `workspace/shortcuts.py`); расхождение и
+таблицу `docs/user/09-settings.md` ловит
+`tests/contract/test_shortcuts_registry.py`.
 
 Фокус `Alt+M` не ставится одним синхронным вызовом: переход раздела заменяет
 разметку, и узел уходящего экрана исчезает уже после `focus()`, оставляя фокус
@@ -1314,16 +1462,17 @@ Auth-поля (`auth/components._field`) держат текущий `placeholde
 Чат — единственный экран с правой панелью: `workspace/components/inspector.py`
 собирает `rx.el.aside` шириной `LAYOUT.inspector_width` (320) с тремя
 вкладками `rx.tabs` — «План» (`ChatState.todos` — шаги задачи и прогресс),
-«Действия» (`ChatState.activity`, то есть проекция `app.run_events`) и
-«Параметры» (модель, глубина, режим исполнения — только чтение). Активная
-вкладка по умолчанию — «Действия» и хранится в DOM
-(`default_value='actions'`): переключение не отправляет websocket-событие и не
-требует поля в `rx.State`. Подтверждённые объекты контекста (`context_ref`)
-показывает чип «Контекст» композера, а не вкладка инспектора.
+«Действия» (`ChatState.activity`, то есть проекция `app.run_events`, сводка
+запуска и ссылка в `/history`) и «Параметры» (модель, глубина, режим
+исполнения — только чтение). Активная вкладка по умолчанию — «Действия» и
+хранится в DOM (`default_value='actions'`): переключение не отправляет
+websocket-событие и не требует поля в `rx.State`. Подтверждённые объекты
+контекста (`context_ref`) показывает чип «Контекст» композера, а не вкладка
+инспектора.
 
-Порог панели — `lg` (80em = 1280 px): на 1280 рядом с рейлом 224 помещаются
-лента 688 и панель 320, а на 1024 панель скрыта и то же тело открывается
-`rx.drawer` справа, триггер которого стоит в шапке. Портал шторки получает
+Порог панели — `xl` (96em = 1536 px): на 1280 и 1440 статичная колонка скрыта,
+а то же тело открывается `rx.drawer` справа, триггер которого стоит в шапке; на
+1536 и шире колонка занимает 320 px рядом с лентой. Портал шторки получает
 `style=token_style(UI)`, иначе `--sis-*` в отдельном Theme-узле не резолвятся.
 Шторка живёт внутри полосы чата: сверху её ограничивает шапка
 (`top=header_height`), снизу — верхняя граница дока композера
@@ -1334,10 +1483,27 @@ Auth-поля (`auth/components._field`) держат текущий `placeholde
 внутри окна (`overflow_y='auto'`): на низком вьюпорте вкладка «Действия» не
 обрезается. Колонка ленты держит `flex='1'`,
 `min_width='0'` и `max_width=720`, поэтому
-сжимается до остатка ряда, а не выталкивает инспектор за экран. `main` чата
-расширяется до `workspace_max_width` (1280); остальные экраны остаются на
-`content_width` (720), пока их внутренние сетки не перестроены своими
-кластерами.
+сжимается до остатка ряда, а не выталкивает инспектор за экран. Для чата
+`chat_view`, `main` и внешний контейнер не ограничены `workspace_max_width`:
+колонка ленты 720 px центрируется auto-margin'ами в свободной части слева от
+инспектора, а инспектор пристыкован к правому краю окна; при скрытом инспекторе
+колонка центрируется по всей ширине. Остальные экраны остаются на `content_width`
+(720), пока их внутренние сетки не перестроены своими кластерами.
+
+В «Настройках» тема — нейтральный `rx.segmented_control` (`variant='surface'`,
+`color_scheme='gray'`), как палитра и язык; сегменты несут `data-theme-option`,
+`aria-pressed` и `data-active`, а выбор уходит в браузер через
+`set_color_mode`. `THEME_OPTIONS` в `design/appearance.py` — единый список
+режимов и ключей подписей для меню шапки и сегментов настроек; подписи языков —
+`LOCALE_LABEL_KEYS` в `i18n.catalog` поверх `LOCALES`, без локального дубля на
+экране. `run_view.agent_label` локализует имя агента (сырой `agent_id` остаётся
+в проекции и `title`); в истории используются `status_badge`, а не сырые
+soft-бейджи.
+
+Якорная навигация «Настроек» и «Истории» помечена `data-anchor-nav='true'`;
+`assets/anchors.js` (подключён в `app.py` рядом с `docs-links.js`) наблюдает за
+секциями и ставит `data-active`/`aria-current` текущему якорю, а
+`assets/anchors.css` рисует ту же полосу/заливку, что у рейла.
 
 Постоянной колонки истории разговоров в чате больше нет: 224 рейла + 320
 панели + 720 ленты не помещаются даже на 1280, а на 992–1279 колонка отнимала
@@ -1349,9 +1515,12 @@ Auth-поля (`auth/components._field`) держат текущий `placeholde
 
 `app.py` собирает `<head>` через `design.metadata`: `document_head(UI)` ставит
 иконки `/favicon.svg`, `/favicon.ico`, `/apple-touch-icon.png`, manifest, два
-`theme-color` под светлую и тёмную схему и общую OG/Twitter-карточку;
-`page_meta(...)` добавляет `og:title`/`og:description` и Twitter-пару
-маршрута, canonical при заданном `[brand] public_base_url` и `noindex`.
+`theme-color` под светлую и тёмную схему, `og:type`/`og:site_name` и
+Twitter-карточку (`twitter:card`/`twitter:image`); `og:image` выводит
+`add_page(image=...)` ровно одним тегом на страницу — дубль в общем `<head>`
+запрещён и проверяется `test_branding_metadata.py`. `page_meta(...)` добавляет
+`og:title`/`og:description` и Twitter-пару маршрута, canonical при заданном
+`[brand] public_base_url` и `noindex`.
 Заголовки и описания разделов — проекция `SECTION_REGISTRY` в
 `workspace/navigation.py` (`SECTION_TITLES`/`SECTION_DESCRIPTIONS`);
 динамические маршруты получают статический заголовок раздела, поэтому тема
@@ -1363,7 +1532,7 @@ catch-all всегда нейтральны и закрыты `noindex`, ост�
 пересборкой.
 
 Шапка держит крошку «Личное пространство» и название текущего раздела, а
-справа — переключатель темы и триггер инспектора (до `lg`). «Документация» и
+справа — переключатель темы и триггер инспектора (до `xl`). «Документация» и
 «Настройки» — видимые служебные ссылки внизу рейла; имя владельца в футере —
 кнопка меню аккаунта: аватар открывает «Настройки» и «Выйти». Кнопка выбора
 темы в «Настройках» — нейтральный `rx.button` с `color_scheme='gray'` и явными
@@ -1378,7 +1547,13 @@ catch-all всегда нейтральны и закрыты `noindex`, ост�
 раздел без пары RU/EN падает на импорте `navigation`. `SECTIONS`,
 `SECTION_ROUTES`, `SECTION_TITLES`, `SECTION_DESCRIPTIONS` и
 `SHORTCUT_SECTIONS` — производные реестра; порядок `SECTIONS` совпадает с
-порядком меню, а цифры `Alt+1…8` остаются явным полем раздела. Иконки
+порядком меню, а цифры `Alt+1…8` остаются явным полем раздела. Адреса вне
+реестра собирают builders `section_route`/`conversation_route`/`review_route`; фиксированные литералы маршрутов в UI-модулях запрещены
+контракт-тестом. Навигация различает `router.route_id` — matched route
+pattern 0.12.1 (`/chat/[conversation_id]`) — и браузерный `router.url.path`
+(`/chat/<id>`), поэтому редирект не путает шаблон с конкретным адресом; для
+fallback/канонизации используется `replace=True`, чтобы не плодить записи Back.
+Иконки
 иконочных действий собирает `design/buttons.py::icon_button`: `aria-label`
 всегда из каталога, `type="button"`, размер 32/44 px, варианты на токенах и
 `data-icon-button` для e2e.
@@ -1387,7 +1562,7 @@ catch-all всегда нейтральны и закрыты `noindex`, ост�
 |---|---|---|
 | Сегодня | Реализован | `ListPendingProposalsQuery` + `ListRunsQuery` |
 | Документация (служебная ссылка) | Реализован (read-only) | Файлы `docs/user/**/*.md` |
-| Память | Реализован | Memory v1 + `set_controls` |
+| Память | Реализован | `MemoryUiFacade`: файлы/история/inbox, куратор, скиллы, паузы |
 | MCP | Реализован | пользовательские HTTP-коннекторы |
 | История | Реализован | чаты, запуски, история решений |
 | Чат | Реализован | `ChatState` |
@@ -1482,11 +1657,29 @@ revoke не удался, HTTP-роут возвращает `503 ok:false` и *
 
 Ограничение: MFA/OIDC не реализованы; для внешнего доступа нужен reverse proxy
 с TLS и проксированием `/auth/*` (роуты живут на корне, не под `backend_path`).
-JSON-тела `/auth/*` ограничены 32 КиБ middleware `auth/body_limit.py`
-(`413 payload_too_large` до обработчика); API и `/_upload` используют общий
-`runtime/body_limit.py` (`BodyLimitMiddleware`/`BodyLimitPolicy`, проверка
-`Content-Length` и фактического потока), общий ключ проверенного principal в
-ASGI scope объявлен в `auth/principal_scope.py`.
+JSON-тела `/auth/*` ограничены политикой `auth/body_limit.py` (`pre_read`,
+32 КиБ, `413 payload_too_large` до обработчика); `/api/v1` (64 КиБ) и
+`/_upload` (6 МиБ) использует общая таблица политик `runtime/body_limit.py`
+(`BodyLimitMiddleware`/`BodyLimitPolicy`: `Content-Length` и фактический поток,
+проброс `PayloadTooLargeError` после начала ответа, `Connection: close`,
+локализованный JSON через `auth/http.py::localized_error_response`), общий ключ
+проверенного principal в ASGI scope объявлен в `auth/principal_scope.py`.
+`/api/transcribe` читает запись общим helper'ом `read_request_body_limited` с
+пределом `SpeechTranscriptionService.max_audio_bytes` и отвечает кодом
+`too_large`. `PayloadTooLargeError` проходит `api_error_guard` и `json_body` без
+подмены на `500`/пустой ввод, поэтому chunked или заниженный `Content-Length`
+даёт `413 payload_too_large` и на `/api/v1`, и на `/api/v1/tokens`. CSRF-проверка
+mutating `/auth/*` и `/api/transcribe` централизована в
+`csrf_protected`/`csrf_rejection` (`auth/http.py`), cookie-путь `/api/v1`
+использует тот же `csrf_rejection` до сессии; Bearer, preflight и `/share/*` не
+затрагиваются. Ошибки middleware (401/403/413/429) собираются через
+`localized_error_response` с `Content-Type`, `Content-Length`,
+`Cache-Control: no-store`, `WWW-Authenticate`/`Retry-After` по необходимости.
+База reset-ссылки
+(`_canonical_reset_base_url`) при пустом `brand.public_base_url` принимает
+только origin из effective `allowed_origins()`: точный origin запроса, `Origin`
+с тем же хостом или за прокси, срезающим порт в `Host`, схему из
+`X-Forwarded-Proto` и единственный разрешённый origin с тем же хостом.
 
 ### Bearer для `/api/v1`
 
@@ -1535,7 +1728,7 @@ Bearer, поэтому `sisyphus logout` отзывает свой токен и
 ## Кэширование статики и справки
 
 `runtime/static_cache.StaticCacheMiddleware` подключён в `auth/routes.py` рядом с
-`UploadSizeLimitMiddleware` и ставит `Cache-Control` по пути, методу и статусу,
+`BodyLimitMiddleware` и ставит `Cache-Control` по пути, методу и статусу,
 не читая тело и не перезаписывая уже заданный заголовок. Хешированные
 `/assets/<name>-<hash8>.(js|css|woff2)` при 200/304 — `immutable`; HTML-маршруты
 и корневые файлы `public/` — `must-revalidate`; иконки — час; `/share/*` и
@@ -1568,7 +1761,7 @@ uv.exe sync --locked
 make.exe reflex-compile       # обязательна перед prod
 
 make.exe worker               # исполняет
-make.exe memory-worker        # extraction памяти (opt-in, отдельный процесс)
+make.exe memory-worker        # куратор файловой памяти (opt-in, отдельный процесс)
 make.exe reflex-run           # http://localhost:8913, только принимает
 ```
 
@@ -1612,12 +1805,14 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
   делает `SELECT 1`, проверяет ledger и обязательные таблицы и отдаёт 503, если
   PostgreSQL/схема недоступны. Probe не запускает reconcile и не зависит от
   длины LLM-вызова.
-- **Периметр по умолчанию:** `backend_host=127.0.0.1` (не `0.0.0.0`), CORS —
-  только явные origin'ы из `SISYPHUS_CORS_ALLOWED_ORIGINS` (без `*`), причём
+- **Периметр по умолчанию:** `backend_host=127.0.0.1` (не `0.0.0.0`), CORS — только
+  явные origin'ы из `SISYPHUS_CORS_ALLOWED_ORIGINS` (без `*`), причём
   effective-значение после `REFLEX_*`-override проверяется повторно
-  (`src/ui_reflex/runtime/framework_config.py`). `state_auto_setters` не задаётся: в
-  Reflex 0.12.1 это дефолт `False`, явная передача deprecated. Внешний доступ
-  требует осознанно задать `SISYPHUS_BACKEND_HOST` и origin'ы.
+  (`src/ui_reflex/runtime/framework_config.py`). `DEFAULT_CORS_ORIGINS` содержит
+  только `http://localhost:8913` и `http://127.0.0.1:8913` (без dev-фронтенда
+  `:3000`). `state_auto_setters` не задаётся: в Reflex 0.12.1 это дефолт
+  `False`, явная передача deprecated. Внешний доступ требует осознанно задать
+  `SISYPHUS_BACKEND_HOST` и origin'ы.
 - **Origin-checks в prod (0.12).** `deploy_url` теперь по умолчанию `None`:
   backend отвечает CORS только своему origin и `deploy_url`, а Socket.IO
   принимает same-origin. Single-port prod и прокси с исходным `Host` ничего не
@@ -1634,7 +1829,10 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
   `Content-Security-Policy-Report-Only`. За прокси нужен
   `REFLEX_TRUSTED_PROXY_HOPS` (по умолчанию `0`, `X-Forwarded-For` игнорируется).
 - **Один backend-процесс (Q9):** состояние Reflex in-memory; run-данные в
-  PostgreSQL от state store не зависят. Prod-порт один (`backend_port=8913`).
+  PostgreSQL от state store не зависят. Prod-порт один — `DEFAULT_BACKEND_PORT`
+  (`8913`) из `src/ui_reflex/runtime/framework_config.py`; env-переменной для
+  его переопределения нет, а `Dockerfile`/`nginx`/`dev_stack`/`lan_run` сверяет
+  `tests/contract/test_backend_port_contract.py`.
 - **Windows/psycopg:** `make reflex-run` идёт через `src.ui_reflex.run`, который
   принудительно использует Uvicorn и фабрику `src/ui_reflex/runtime/loop.py`:
   на Windows это `RecoveringSelectorEventLoop` (пересоздаёт self-pipe после
@@ -1702,7 +1900,7 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 | URL | Экран | Примечание |
 |---|---|---|
 | `/` и `/today` | «Сегодня» | `/` — алиас, канонический адрес `/today` |
-| `/memory` | «Память» | фильтры — query (`?scope=semantic&paused=1`) |
+| `/memory` | «Память» | вкладки `?tab=files`, `?tab=history`, `?tab=inbox`, `?tab=skills`; уведомление ведёт в `?tab=history&revision=<id>` |
 | `/mcp` | «Подключения» | список серверов и инструментов |
 | `/goals` | «Цели» | рабочий раздел: список, создание, запуск и решение; в рейле — группа «Дальнейшее» |
 | `/research` | «Исследования» | фоновые задачи: список, запуск, статус и результат; в рейле — группа «Дальнейшее» |
@@ -1830,7 +2028,9 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 - Неизвестная, отозванная или удалённая ссылка даёт единый экран «Ссылка
   недоступна» — существование разговора не подтверждается.
 - На странице нет композера, карточек HITL, кнопок отмены и шаринга: только
-  заголовок разговора, «Срез на …» и сообщения с их `caveat`.
+  заголовок разговора, «Срез на …» и сообщения с их `caveat`. Язык берётся из
+  языковой cookie-сессии, если она есть (аноним остаётся RU); корень несёт
+  `data-locale`, а момент среза рисуется `timestamp` по ISO-полю.
 - Сообщения после `snapshot_seq` не видны: продолжение разговора владельцем не
   меняет то, что видит получатель. В срез попадают последние ≤200 сообщений до
   снимка — тот же лимит, что у страницы истории.
@@ -1881,16 +2081,20 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 
 ## Очередь сообщений
 
-Пока запуск активен, композер не блокируется: Enter или стрелка ставят текст в
-durable-очередь (`app.run_messages`, до трёх сообщений). Сообщение сразу попадает
-в историю и в блок «Ждут доставки» над полем; агент получает его на ближайшем
-вызове модели (middleware доставки), а кнопка «Отправить сейчас» просит worker
-прервать текущий шаг (`steer_requested_at`) и влить очередь в checkpoint.
-На паузе HITL «Отправить сейчас» недоступно: сначала решение по карточке.
+Пока запуск активен (`running`), композер не блокируется: Enter или та же
+primary-кнопка с непустым черновиком ставят текст в durable-очередь
+(`app.run_messages`, до трёх сообщений). При пустом поле primary-кнопка —
+графитовый «Стоп»; как только в поле появляется текст, она становится отправкой.
+Сообщение сразу попадает в историю и в блок «Ждут доставки» над полем; агент
+получает его на ближайшем вызове модели (middleware доставки), а кнопка
+«Отправить сейчас» просит worker прервать текущий шаг (`steer_requested_at`) и
+влить очередь в checkpoint. На паузе HITL «Отправить сейчас» недоступно: сначала
+решение по карточке; отправка в очередь на паузе доступна при непустом поле, а
+«Стоп» скрыт.
 
 Очередь принимают только `running` и `awaiting_decision` (`can_queue`):
-в `accepted` запуск ещё не исполняется, поэтому ввод даёт подсказку, а не
-запись в очередь, и рядом со «Стоп» второй кнопки нет. Поставленное сообщение
-встаёт в ленту перед ответом текущего запуска — в том же порядке, что и
-история. При смене разговора `outbox` очищается и перечитывается по
-восстановленному `run_id`, поэтому чужая очередь не показывается.
+в `accepted` запуск ещё не исполняется и primary-кнопка остаётся «Стоп» при
+любом черновике. Поставленное сообщение встаёт в ленту перед ответом текущего
+запуска — в том же порядке, что и история. При смене разговора `outbox`
+очищается и перечитывается по восстановленному `run_id`, поэтому чужая очередь
+не показывается.

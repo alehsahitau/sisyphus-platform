@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING
 from src.application.errors import ApplicationError, ForbiddenError
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.api.auth import PRINCIPAL_SCOPE_KEY
-from src.ui_reflex.auth.http import error_response
-from src.ui_reflex.i18n import DEFAULT_LOCALE, LOCALES, translate_error
+from src.ui_reflex.auth.http import error_response, scope_locale
+from src.ui_reflex.i18n import translate_error
+from src.ui_reflex.runtime.body_limit import PayloadTooLargeError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -59,17 +60,8 @@ def log_context(request: Request) -> dict[str, object]:
 
 
 def request_locale(request: Request) -> str:
-    """Язык ответа об ошибке: query, затем язык principal, иначе RU.
-
-    Неизвестный `locale` не мешает отказу: `code` первичен, а сообщение
-    остаётся на понятном языке, который клиент не подменял некорректным.
-    """
-    raw = (request.query_params.get('locale') or '').strip()
-    if raw in LOCALES:
-        return raw
-    session = request.scope.get('state', {}).get(PRINCIPAL_SCOPE_KEY)
-    value = str(getattr(session, 'locale', '') or '')
-    return value if value in LOCALES else DEFAULT_LOCALE
+    """Язык ответа об ошибке: query, затем язык principal, иначе RU."""
+    return scope_locale(request.scope)
 
 
 #: RU-текст `not_found`: сообщение подменяется вместе со статусом и кодом.
@@ -139,6 +131,9 @@ def api_error_guard(
     async def wrapper(request: Request) -> Response:
         try:
             return await handler(request)
+        except PayloadTooLargeError:
+            # Сигнал ASGI-лимита тела: его обрабатывает middleware, а не 500.
+            raise
         except ApplicationError as exc:
             _log_application_error(request, exc)
             return serialize_application_error(exc, request_locale(request))

@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import json
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from src.application.conversations.dto import CONVERSATION_KIND_CHAT, CONVERSATION_KIND_RESEARCH
@@ -28,12 +29,16 @@ from src.application.errors import (
     translate_selection_error,
 )
 from src.application.events import RunStatus
+from src.application.llm.capabilities import capability_supports_level
 from src.application.shared.dto import SelectionRequest, SelectionResult, SubmitTurnCommand
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from src.application.conversations.history import ConversationHistoryService
     from src.application.conversations.ports import ConversationRepositoryPort
     from src.application.identity.selection import ResolveAgentSelectionUseCase
+    from src.application.llm.service import UserLLMProviderService
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RequiredCredentialsResolverPort, TurnAcceptUnitOfWorkPort
@@ -46,6 +51,13 @@ _log = logging.getLogger(__name__)
 #: Верхняя граница текста хода: защищает память и БД от гигантского тела.
 #: Это форма, а не семантика; HTTP-граница проверяет ту же границу до сценария.
 MAX_TURN_PROMPT_CHARS = 32_000
+
+#: Формат W3C traceparent: `00-<32hex trace_id>-<16hex span_id>-<2hex flags>`.
+_TRACEPARENT_PARTS = 4
+_TRACEPARENT_VERSION = '00'
+_TRACE_ID_HEX_LENGTH = 32
+_SPAN_ID_HEX_LENGTH = 16
+_TRACE_FLAGS_HEX_LENGTH = 2
 
 
 async def _require_conversation_owner(
@@ -190,6 +202,55 @@ class TurnPreparer:
             raise translate_selection_error(exc) from exc
 
 
+async def validate_reasoning_for_selection(
+    selection: SelectionResult,
+    resolver: UserLLMProviderService | None,
+) -> None:
+    """Проверить явный reasoning по метаданным выбранной модели.
+
+    Неизвестная capability не блокирует существующий контракт (провайдер мог
+    не отдать `/models`); подтверждённый отказ или несовпадение уровня
+    отклоняются до записи запуска, чтобы UI не показывал неисполнимый выбор.
+
+    Raises:
+        InvalidCommandError: Если уровень точно не поддерживается моделью.
+    """
+    level = (selection.reasoning_effort or 'auto').strip().lower()
+    if level == 'auto' or resolver is None:
+        return
+    try:
+        capability = await resolver.resolve_capability(provider=selection.provider, model=selection.model)
+    except Exception as exc:  # noqa: BLE001 - метаданные не должны блокировать приём неизвестной модели
+        _log.warning(
+            'приём хода: capability модели не разрешена',
+            extra={
+                'provider': selection.provider,
+                'model': selection.model,
+                'error_type': type(exc).__name__,
+            },
+        )
+        return
+    if capability.reasoning_supported is None and not capability.reasoning_levels:
+        return
+    supported = capability_supports_level(capability, level)
+    if supported is not False:
+        return
+    allowed = tuple(capability.reasoning_levels) or (('none',) if capability.reasoning_toggle else ())
+    _log.warning(
+        'приём хода: reasoning не поддерживается выбранной моделью',
+        extra={
+            'provider': selection.provider,
+            'model': selection.model,
+            'reasoning': level,
+            'supported': bool(capability.reasoning_supported),
+        },
+    )
+    raise InvalidCommandError(
+        f'Уровень reasoning {level!r} не поддерживается выбранной моделью.',
+        details={'reason': 'unsupported_reasoning', 'allowed': list(allowed)},
+    )
+
+
 class AcceptTurnUseCase:
     """Принять ход durable-запуском, не исполняя его в процессе UI.
 
@@ -199,7 +260,7 @@ class AcceptTurnUseCase:
     принятый ход остался бы навсегда `accepted`.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - сценарий приёма получает порты и trace-провайдеры явно
         self,
         *,
         selection: ResolveAgentSelectionUseCase,
@@ -209,7 +270,10 @@ class AcceptTurnUseCase:
         history: ConversationHistoryService | None = None,
         conversations: ConversationRepositoryPort | None = None,
         credentials: RequiredCredentialsResolverPort | None = None,
+        model_capabilities: UserLLMProviderService | None = None,
         trace_context: TraceContextFactory | None = None,
+        trace_parent_provider: Callable[[], str | None] | None = None,
+        trace_id_provider: Callable[[], str | None] | None = None,
     ) -> None:
         """Собрать сценарий.
 
@@ -223,7 +287,13 @@ class AcceptTurnUseCase:
             history: Запись истории разговора (при `None` история не ведётся).
             conversations: Репозиторий разговоров для проверки владельца.
             credentials: Вывод несекретных имён ключей для resume; при `None` пусто.
+            model_capabilities: Каталог метаданных моделей для проверки явного
+                уровня reasoning; при `None` проверка не выполняется.
             trace_context: Фабрика спана/лог-контекста приёма; `None` — без трейсинга.
+            trace_parent_provider: Источник W3C traceparent активного accept-спана
+                (composition root); снимок сохраняется в `app.runs.trace_parent`.
+            trace_id_provider: Источник trace_id активного accept-спана; снимок
+                сохраняется в `app.runs.trace_id` без перезаписи при resume.
         """
         self._preparer = TurnPreparer(selection=selection)
         self._runs = runs
@@ -232,7 +302,14 @@ class AcceptTurnUseCase:
         self._history = history
         self._conversations = conversations
         self._credentials = credentials
+        self._model_capabilities = model_capabilities
         self._trace_context = trace_context
+        self._trace_parent_provider = trace_parent_provider
+        self._trace_id_provider = trace_id_provider
+
+    async def _validate_reasoning(self, selection: SelectionResult) -> None:
+        """Проверить явный reasoning по метаданным выбранной модели."""
+        await validate_reasoning_for_selection(selection, self._model_capabilities)
 
     async def _required_credentials(self, *, user_id: str, provider: str) -> tuple[str, ...]:
         """Вернуть имена требуемых ключей; сбой вывода не блокирует приём."""
@@ -246,6 +323,78 @@ class AcceptTurnUseCase:
                 extra={'user_id': user_id, 'error_type': type(exc).__name__},
             )
             return ()
+
+    @staticmethod
+    def _valid_trace_id(value: object) -> str | None:
+        """Вернуть 32-hex lower trace id либо `None` (CHECK `app.runs.trace_id`)."""
+        if not isinstance(value, str) or len(value) != _TRACE_ID_HEX_LENGTH:
+            return None
+        if any(char not in '0123456789abcdef' for char in value) or value == '0' * _TRACE_ID_HEX_LENGTH:
+            return None
+        return value
+
+    @staticmethod
+    def _trace_id_from_traceparent(trace_parent: str | None) -> str | None:
+        """Извлечь trace id из валидного W3C traceparent и отклонить нулевые id."""
+        if not isinstance(trace_parent, str):
+            return None
+        parts = trace_parent.split('-')
+        if (
+            len(parts) != _TRACEPARENT_PARTS
+            or parts[0] != _TRACEPARENT_VERSION
+            or len(parts[1]) != _TRACE_ID_HEX_LENGTH
+            or len(parts[2]) != _SPAN_ID_HEX_LENGTH
+            or len(parts[3]) != _TRACE_FLAGS_HEX_LENGTH
+        ):
+            return None
+        if any(any(char not in '0123456789abcdef' for char in part) for part in parts[1:]):
+            return None
+        if parts[2] == '0' * _SPAN_ID_HEX_LENGTH:
+            return None
+        return AcceptTurnUseCase._valid_trace_id(parts[1])
+
+    @classmethod
+    def _valid_trace_parent(cls, value: object) -> str | None:
+        """Проверить W3C traceparent перед записью в CHECK `app.runs.trace_parent`."""
+        if not isinstance(value, str):
+            return None
+        return value if cls._trace_id_from_traceparent(value) is not None else None
+
+    def _safe_trace_value(self, provider: Callable[[], str | None] | None, *, run_id: str, field: str) -> str | None:
+        """Прочитать значение провайдера трейсинга; сбой остаётся предупреждением."""
+        if provider is None:
+            return None
+        try:
+            value = provider()
+        except Exception as exc:  # noqa: BLE001 - трейсинг не должен отменять приём хода
+            _log.warning(
+                'trace-контекст приёма недоступен',
+                extra={'run_id': run_id, 'field': field, 'error_type': type(exc).__name__},
+            )
+            return None
+        return value if isinstance(value, str) and value else None
+
+    def _with_accept_trace(self, record: RunRecord) -> RunRecord:
+        """Дописать traceparent и trace_id активного accept-спана к записи запуска."""
+        trace_parent = self._valid_trace_parent(
+            self._safe_trace_value(
+                self._trace_parent_provider,
+                run_id=record.run_id,
+                field='trace_parent',
+            )
+        )
+        trace_id = self._valid_trace_id(
+            self._safe_trace_value(
+                self._trace_id_provider,
+                run_id=record.run_id,
+                field='trace_id',
+            )
+        )
+        if trace_id is None:
+            trace_id = self._trace_id_from_traceparent(trace_parent)
+        if trace_parent == record.trace_parent and trace_id == record.trace_id:
+            return record
+        return replace(record, trace_parent=trace_parent, trace_id=trace_id)
 
     async def execute(self, command: SubmitTurnCommand) -> RunRecord:
         """Сохранить запуск и входной ход, вернув запись для подписки UI.
@@ -282,6 +431,7 @@ class AcceptTurnUseCase:
                 details={'execution_mode': self._execution_mode},
             )
         selection = self._preparer.prepare(command)
+        await self._validate_reasoning(selection)
         fingerprint = _fingerprint_for_idempotent(command, agent_id=selection.agent_id)
         required = await self._required_credentials(user_id=command.user_id, provider=selection.provider)
         conversation_kind = (
@@ -316,9 +466,10 @@ class AcceptTurnUseCase:
             else contextlib.nullcontext()
         )
         with trace_scope:
+            correlated = self._with_accept_trace(record)
             stored, created = await self._accept_transaction(
                 command=command,
-                record=record,
+                record=correlated,
                 fingerprint=fingerprint,
                 conversation_kind=conversation_kind,
             )

@@ -31,7 +31,7 @@ class TaskOutcomeSink(Protocol):
 
 @runtime_checkable
 class TaskQueuePort(Protocol):
-    """Очередь задач типа run/memory.
+    """Очередь задач типа run или фонового куратора.
 
     `list_claimable` делает type-specific pre-checks без расхода попыток;
     `claim` атомарно забирает задачу. Heartbeat обязателен только для
@@ -55,7 +55,7 @@ class TaskQueuePort(Protocol):
         ...
 
     async def backfill(self, *, now: datetime, limit: int) -> int:
-        """Досоздать потерянные задачи типа (memory: completed runs без job)."""
+        """Досоздать потерянные задачи типа (куратор: due-пользователи/окна)."""
         ...
 
 

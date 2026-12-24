@@ -25,6 +25,7 @@ from src.ui_reflex.workspace.components.helpers import (
     _primary,
 )
 from src.ui_reflex.workspace.components.settings_common import (
+    SETTINGS_ANCHOR_CLI_TOKENS,
     _section,
 )
 from src.ui_reflex.workspace.state import WorkspaceState
@@ -195,7 +196,7 @@ def _cli_tokens_section() -> rx.Component:
         ),
     )
     component: rx.Component = _section(
-        'settings-cli-tokens',
+        SETTINGS_ANCHOR_CLI_TOKENS,
         'settings.cli_tokens_title',
         'settings.cli_tokens_description',
         rx.vstack(

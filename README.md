@@ -11,8 +11,8 @@ durable-запуски в отдельном worker, а любые значим�
 [docs/README.md](docs/README.md)
 
 > **Статус: рабочий вертикальный срез, не production-ready.**
-> **Работает:** workspace, durable runs, HITL-подтверждения, история, память
-> и свои MCP (последние два — opt-in).
+> **Работает:** workspace, durable runs, HITL-подтверждения, история, файловая
+> память (opt-in) и свои MCP (opt-in).
 > **Нет:** production-auth (OIDC/BFF), TLS/CSP и multi-tenant — UI не должен быть
 > доступен извне без reverse proxy.
 
@@ -51,14 +51,15 @@ durable-запуски в отдельном worker, а любые значим�
 | API `/api/v1` и отзываемые CLI-токены (Bearer) | ✅ |
 | Локальная auth: пользователи, opaque-сессии, лимит входа, CSRF | ✅ |
 | Удаление аккаунта и данных | ✅ |
-| Память v1: semantic/episodic/procedural с подтверждением | opt-in |
+| Файловая память S3: Markdown-файлы, куратор, inbox и пользовательские скиллы | opt-in |
 | Пользовательские HTTP MCP-коннекторы: гранты, HITL, аудит | opt-in |
 | Screening вызовов инструментов: режим `shadow`, порты и egress-политика | opt-in |
 | Наблюдаемость: JSON-логи, Phoenix-трейсы, `app.run_metrics` | ✅ (end-to-end trace и SLO-метрики — в работе) |
 | Production-auth, TLS/CSP, multi-tenant | planned |
 
-`opt-in` — код есть, в дефолтной конфигурации выключено: память требует флагов
-`MEMORY_*` (по умолчанию `false`) и процесса `make.exe memory-worker`, свои MCP —
+`opt-in` — код есть, в дефолтной конфигурации выключено: файловая память
+требует `FILE_MEMORY_ENABLED=true` (по умолчанию `false`) и процесса
+`make.exe memory-worker` (куратор; или unified `task-worker`), свои MCP —
 `MCP_USER_CONNECTORS_ENABLED`. Phoenix включён по умолчанию: `make.exe up` поднимает
 коллектор профилем `observability`.
 
@@ -159,11 +160,12 @@ src/
 
 ## Данные и приватность
 
-- Два слоя: прикладной `app.*` (runs, conversations, proposals, memories, mcp,
-  goals, notifications, research_tasks, api_tokens, users) и LangGraph в схеме
-  `langgraph`; пул `psycopg`
-  общий. Каталог таблиц с владельцем, PII, retention и путём удаления —
-  `db/catalog.toml`, эксплуатация — `db/AGENTS.md`.
+- Два слоя PostgreSQL: прикладной `app.*` (runs, conversations, proposals,
+  control plane памяти, mcp, goals, notifications, research_tasks, api_tokens,
+  users) и LangGraph в схеме `langgraph`; пул `psycopg` общий. Контент файловой
+  памяти, inbox, skills и исходные файлы пользователя лежат в приватном S3;
+  PostgreSQL хранит только метаданные. Каталог таблиц с владельцем, PII,
+  retention и путём удаления — `db/catalog.toml`, эксплуатация — `db/AGENTS.md`.
 - Подтверждаемые данные меняются только через approval use case — проверка
   владельца и optimistic locking по версии.
 - Retention: `app.run_events` — 30 дней, `app.messages` и checkpoints —
@@ -174,8 +176,9 @@ src/
   маскирование атрибутов включает production-профиль (`tracing.prod.toml`), а
   тексты промптов и ответов пишет только локальный: `capture_content=true` в
   `config/tracing.toml`, `false` в prod-оверлее.
-- S3 — опциональное хранилище исходных файлов (TTL, fail-closed): без него
-  загрузка файла в S3-режиме честно отказывает, а не подменяется БД.
+- S3 — приватное хранилище контента памяти, inbox, skills и исходных файлов
+  пользователя (TTL 3 дня, fail-closed): без него S3-операции честно отказывают,
+  а не подменяются БД.
 - Периметр: loopback в локальном профиле и `0.0.0.0` в контейнере за reverse
   proxy; CORS — явный allowlist, TLS/HSTS/CSP — на прокси.
 
@@ -192,6 +195,10 @@ src/
 | `config/harness.toml` | правила tool-calling/reasoning под семейство LLM |
 | `config/tracing.toml` | Phoenix: probe/autostart/required, приватность |
 | `config/ui.toml` | тема, токены и геометрия shell |
+
+Файловая память (`FILE_MEMORY_*`, мастер-флаг `FILE_MEMORY_ENABLED` по умолчанию
+выключен) настраивается только окружением: отдельного `config/file_memory.toml`
+нет.
 
 Полный перечень ключей — `environment/.env.local.sample` (локальный стенд) и `environment/.env.prod` (production).
 

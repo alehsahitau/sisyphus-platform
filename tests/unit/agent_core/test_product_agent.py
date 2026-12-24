@@ -18,6 +18,7 @@ from src.agent_core.mcp.internal import InternalMCPGateway, is_internal_mcp_tool
 from src.agent_core.registry import (
     ASSISTANT_ID,
     DEFAULT_PRODUCT_SPECS,
+    MEMORY_CURATOR_ID,
     RESEARCH_ASSISTANT_ID,
     SUPPORT_ASSISTANT_ID,
     AgentRegistry,
@@ -31,7 +32,7 @@ from src.bootstrap.tools.skill_tool_disclosure import (
     DeferredToolGateMiddleware,
     with_deferred_skill_tools,
 )
-from src.bootstrap.tools.tool_bundles import BUNDLES
+from src.bootstrap.tools.tool_bundles import BUNDLES, FILE_MEMORY_BUNDLES
 from src.infrastructure.config.app_config import clear_config_cache
 from tests.support.container import build_test_container
 from tests.unit.agent_core._fakes import ToolSupportingFakeModel
@@ -96,12 +97,13 @@ def _tools_of(spec: Any) -> list[Any]:
 
 
 def test_default_specs_have_single_product_choice() -> None:
-    """В продуктовом выборе один общий агент; registry содержит платформенные спеки."""
+    """В продуктовом выборе один общий агент; registry содержит платформенные и скрытые системные спеки."""
     assert [spec.name for spec in DEFAULT_PRODUCT_SPECS] == [ASSISTANT_ID]
     registry = register_default_specs(AgentRegistry())
 
     assert registry.default_agent == ASSISTANT_ID
-    assert set(registry.names()) == {ASSISTANT_ID, RESEARCH_ASSISTANT_ID}
+    assert set(registry.names()) == {ASSISTANT_ID, RESEARCH_ASSISTANT_ID, MEMORY_CURATOR_ID}
+    assert MEMORY_CURATOR_ID not in {spec.name for spec in DEFAULT_PRODUCT_SPECS}
 
 
 def test_assistant_spec_capabilities_keep_platform_contract() -> None:
@@ -118,6 +120,8 @@ def test_assistant_spec_capabilities_keep_platform_contract() -> None:
     assert capabilities.required_tools == ()
     assert 'required_tools' in capabilities.model_fields_set
     assert capabilities.allow_user_mcp is True
+    assert capabilities.user_memory is True
+    assert capabilities.product_memory is True
 
 
 def test_bundle_covers_platform_tools_with_unique_names() -> None:
@@ -125,15 +129,17 @@ def test_bundle_covers_platform_tools_with_unique_names() -> None:
     names = BUNDLES[ASSISTANT_ID]
 
     assert set(BUNDLES) == {ASSISTANT_ID, SUPPORT_ASSISTANT_ID, RESEARCH_ASSISTANT_ID}
+    assert FILE_MEMORY_BUNDLES == BUNDLES
     assert len(names) == len(set(names))
     assert set(names) == {
         'fetch_public_document',
         'search_public_web',
         'search_memory',
-        'propose_memory',
-        'propose_procedure',
+        'propose_memory_note',
     }
     assert set(BUNDLES[RESEARCH_ASSISTANT_ID]) <= set(names)
+    assert set(BUNDLES[RESEARCH_ASSISTANT_ID]).isdisjoint({'search_memory', 'propose_memory_note'})
+    assert set(BUNDLES[SUPPORT_ASSISTANT_ID]).isdisjoint({'search_memory', 'propose_memory_note'})
 
 
 async def test_catalog_exposes_platform_agents() -> None:
@@ -178,8 +184,10 @@ def test_container_mounts_internal_gateway_for_product_research_and_support() ->
 async def test_hidden_internal_tool_rejected_before_skill_and_available_after_read() -> None:
     """До чтения скилла вызов скрытого инструмента отклоняется, после — доступен."""
     calls: list[str] = []
-    tools = (_tool('search_memory', calls), _tool('propose_memory', calls))
-    spec = _gateway_spec(tools=tools, interrupt_on={'propose_memory': True}, side_effect_tools=('propose_memory',))
+    tools = (_tool('search_memory', calls), _tool('propose_memory_note', calls))
+    spec = _gateway_spec(
+        tools=tools, interrupt_on={'propose_memory_note': True}, side_effect_tools=('propose_memory_note',)
+    )
     spec = with_mcp_tool_search(spec, spec.tools, tool_search_enabled=False)
     model = _RecordingModel(
         messages=iter(
@@ -261,8 +269,10 @@ async def test_hidden_internal_tool_callable_after_tool_search_without_skill(
 async def test_skill_disclosed_hitl_tool_still_interrupts_and_resumes() -> None:
     """Раскрытый скиллом write-инструмент сохраняет HITL и исполняется после approve."""
     calls: list[str] = []
-    tools = (_tool('search_memory', calls), _tool('propose_memory', calls))
-    spec = _gateway_spec(tools=tools, interrupt_on={'propose_memory': True}, side_effect_tools=('propose_memory',))
+    tools = (_tool('search_memory', calls), _tool('propose_memory_note', calls))
+    spec = _gateway_spec(
+        tools=tools, interrupt_on={'propose_memory_note': True}, side_effect_tools=('propose_memory_note',)
+    )
     spec = with_mcp_tool_search(spec, spec.tools, tool_search_enabled=False)
     model = _RecordingModel(
         messages=iter(
@@ -273,7 +283,7 @@ async def test_skill_disclosed_hitl_tool_still_interrupts_and_resumes() -> None:
                 ),
                 AIMessage(
                     content='',
-                    tool_calls=[{'name': 'propose_memory', 'args': {}, 'id': 'hitl-1'}],
+                    tool_calls=[{'name': 'propose_memory_note', 'args': {}, 'id': 'hitl-1'}],
                 ),
                 AIMessage(content='готово'),
             ]
@@ -288,7 +298,7 @@ async def test_skill_disclosed_hitl_tool_still_interrupts_and_resumes() -> None:
 
     assert '__interrupt__' in paused
     assert paused_calls == []
-    assert calls == ['propose_memory']
+    assert calls == ['propose_memory_note']
     assert resumed['messages'][-1].content == 'готово'
 
 

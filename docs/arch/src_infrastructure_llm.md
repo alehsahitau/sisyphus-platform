@@ -26,7 +26,9 @@ OpenRouter, vLLM) отдаёт модели разных семейств с р�
    `provider_id:model`; идентификатор проверяется по формату, владелец — по БД.
    Для пользовательского провайдера модель обязательна.
 6. **Кэш графов учитывает выбор и не заменяет разрешение.** Ключ кэша —
-   `(agent, user, provider, model, revision, hash(key), поколение привязки)`;
+   `(agent, user, provider, model, revision, hash(key), поколение привязки,
+   отпечаток capability модели)`; смена окна контекста/уровней reasoning
+   пересобирает middleware-пороги;
    смена middleware-зависимостей реестра (`bind_middleware_deps`) сдвигает
    поколение и пересобирает граф, поэтому per-user кэш не выдаёт стек,
    собранный под старые зависимости. Пользовательский ключ
@@ -38,9 +40,11 @@ OpenRouter, vLLM) отдаёт модели разных семейств с р�
    между финальной проверкой и записью закрывается не ещё одним чтением, а
    поколением на ключ; в практическом сценарии отзыв до завершения сборки уже
    отсекается.
-7. **Глобальный флаг — гейт исполнения.** `[user_providers].enabled = false`
-   блокирует не только `add`, но и исполнение уже сохранённых провайдеров и их
-   модели в каталоге; селектор получает флаг из composition root.
+7. **Глобальный флаг — гейт исполнения.** `LLMConfig.user_providers.enabled = false`
+   (`LLM_USER_PROVIDERS__ENABLED=false` или секция `[user_providers]` в
+   `config/llm.toml` при отличии от дефолта) блокирует не только `add`, но и
+   исполнение уже сохранённых провайдеров и их модели в каталоге; селектор
+   получает флаг из composition root.
 
 ## Слои
 
@@ -52,27 +56,26 @@ OpenRouter, vLLM) отдаёт модели разных семейств с р�
 | Сценарий | `src/application/llm/service.py` | add/list/delete/enable, каталог моделей, probe |
 | Серверный каталог | `src/application/llm/server_catalog.py` | кэш `/models` на ttl и модель по умолчанию |
 | Хранилище | `src/infrastructure/persistence/llm/llm_provider_*.py` | память/PostgreSQL, без секретов |
-| Клиенты | `src/infrastructure/llm/user_models.py`, `src/infrastructure/llm/model_catalog.py` | `ChatOpenAI`, `ChatAnthropic`, `ChatOllama`; `GET /models` |
-| Извлечение памяти | `src/infrastructure/llm/memory_extraction.py` | `LLMMemoryExtractor`: structured output, Pydantic-схемы ответа и prompt по `DEFAULT_SLOT_REGISTRY` |
+| Клиенты | `src/infrastructure/llm/user_models.py`, `src/infrastructure/llm/model_catalog.py` | `ChatOpenAI`, `ChatAnthropic`, `ChatOllama`; `GET /models` с разбором capability-метаданных |
+| Capability | `src/infrastructure/llm/capability_resolver.py` | адаптер `ReasoningCapabilityService` для каталога и приёма хода; manual > live > profile |
+| Куратор памяти | `src/infrastructure/agent_runtime/memory_curator.py` | `RegistryMemoryCuratorAgent`: эфемерный вызов скрытого `memory_curator` через `AgentRegistry`, structured output `CuratorDecision` |
 | Агенты | `src/bootstrap/agents/user_agents.py` | выбор модели и кэш графов |
 | UI | `src/ui_reflex/workspace/sections/settings.py`, `src/ui_reflex/workspace/components/settings.py` | настройки провайдеров и ключей |
 
-### Извлечение памяти
+### Модель куратора памяти
 
-Порт `MemoryExtractorPort`, `ExtractedMemory` и детерминированный baseline
-`DeterministicMemoryExtractor` живут в `src/application/memory/extraction.py`;
-LLM-адаптер `LLMMemoryExtractor`, Pydantic-модели ответа (`_LLMResult`/
-`_LLMCandidate`) и системный prompt — в `src/infrastructure/llm/memory_extraction.py`.
-Допустимые слоты и описание для prompt строятся из `DEFAULT_SLOT_REGISTRY`
-(`src/domain/memory.py`), а не из ручной копии: неизвестный `slot_key` из ответа
-модели отбрасывается, при сбое или пустом ответе возвращается результат
-deterministic fallback. Сборка адаптера по флагу `llm_extractor_enabled` живёт
-в composition root (`src/bootstrap/factories/assembly.py::_memory_extractor`),
-memory-worker проверяет доступность провайдера для `LLMMemoryExtractor` при
-старте. Тесты — `tests/unit/test_memory_jobs.py`,
-`tests/unit/test_memory_slot_sources.py`,
-`tests/unit/bootstrap/test_memory_extractor_wiring.py`,
-`tests/unit/test_memory_worker_entrypoint.py`.
+Отдельного LLM-экстрактора памяти нет. `RegistryMemoryCuratorAgent`
+(`src/infrastructure/agent_runtime/memory_curator.py`) берёт эфемерный handle
+скрытой спеки `memory_curator` из `AgentRegistry`, форматирует вход
+изолированными недоверенными блоками и возвращает структурированный
+`CuratorDecision`; вызов не передаёт `thread_id`/`user_id` и не оседает в
+checkpoint. Ошибка модели/пустой/невалидный ответ типизируются
+`MemoryCurationAgentError` с машинным кодом. Детали контракта —
+[src_agent_core_memory](./src_agent_core_memory.md), очереди и валидации —
+[src_application_memory](./src_application_memory.md). Тесты —
+`tests/unit/infrastructure/test_memory_curator_adapter.py`,
+`tests/unit/agent_core/test_memory_curator_agent.py`,
+`tests/unit/application/test_memory_workspace_curation.py`.
 
 ## Серверный провайдер по умолчанию
 
@@ -83,9 +86,17 @@ memory-worker проверяет доступность провайдера д�
 модель по паре `server:<model>` тем же путём, что и пользовательские провайдеры.
 
 - Каталог моделей — `GET {base_url}/models` в контракте OpenAI (`data[].id`).
-  Его читает `OpenAIModelCatalog`, кэширует `ServerProviderCatalog` на
-  `models_ttl_sec`; отказ провайдера не ломает селектор — показывается модель
-  по умолчанию.
+  Его читает `OpenAIModelCatalog`, разбирая `context_length`/`top_provider`,
+  modalities/vision/tools и `capabilities.reasoning` в `ModelDescriptor`;
+  `ServerProviderCatalog` кэширует дескрипторы и id на `models_ttl_sec`.
+  Отказ провайдера не ломает селектор — показывается модель по умолчанию.
+  `UserLLMProviderService.catalog()` обогащает опции метаданными (manual >
+  live-дескриптор > `model.profile` > unknown) и брендом модели; селектор
+  показывает контекст/vision/tools/reasoning во всплывающей подсказке и
+  предлагает только реальные уровни reasoning выбранной модели. HTTP-клиенты
+  каталога и probe (`user_models.py`) идут через `http_factory`
+  (`single_shot`/`guarded`, `trust_env=False`, без ретраев): проверка ключа —
+  ровно один запрос.
 - `401/403` — критический отказ (ключ или доступ), `5xx` и сеть — временный;
   причина уходит в лог и в сообщение кнопки «Загрузить модели».
 - Селектор чата получает модели провайдера из `UserLLMProviderService.catalog()`

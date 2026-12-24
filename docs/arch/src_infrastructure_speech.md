@@ -25,10 +25,10 @@ Web Speech API — тоже внешний сервис. Локальная мо
 | `language` | `ru` | автоопределение на короткой фразе уводит в латиницу |
 | `max_audio_bytes` / `max_audio_seconds` | 25 MB / 120 с | пределы записи; проверяются до и во время инференса |
 
-Отдельного `config/speech.toml` нет: все значения — дефолты класса, а файл из
-одних дефолтов валит контракт каталога `config/`. Стенд переопределяет модель и
-потоки через `environment/.env.local` (`SPEECH_*`), потому что env приоритетнее
-файла; шаблон ключей — `environment/.env.local.sample`.
+Отдельного `config/speech.toml` нет и `SpeechConfig.config_files = ()` (файл не
+читается): все значения — дефолты класса и env `SPEECH_*`. Стенд переопределяет
+модель и потоки через `environment/.env.local`; шаблон ключей —
+`environment/.env.local.sample`.
 
 Модель загружается **лениво** и один раз на процесс (`WhisperTranscriber._load`
 под блокировкой): старт UI не ждёт веса, первый голосовой ввод ждёт. Ошибка
@@ -43,6 +43,17 @@ Web Speech API — тоже внешний сервис. Локальная мо
   с кодом (`unsupported_audio` 415, `too_large`/`too_long` 413,
   `empty_audio`/`empty_transcript` 422). Тишина — не пустой текст: клиент обязан
   сказать «не распознано».
+- **Ранняя проверка длительности.** До загрузки модели и декодирования
+  `WhisperTranscriber` читает длительность контейнера через PyAV
+  (`av.open(BytesIO)`: `duration`/потоки, при отсутствии метаданных — demux по
+  `pts` без декодирования) и отклоняет `too_long`. Метаданные бывают
+  отсутствуют или неточны, поэтому post-check по `info.duration` и
+  `segment.end` сохраняется.
+- **Браузерный контракт.** `src/infrastructure/config/speech.py` — владелец `AUDIO_MIME_SUFFIXES`,
+  `PREFERRED_RECORDING_MIME` и `DEFAULT_RECORDING_MIME`; разметка композера
+  несёт `data-mic-max-seconds`, `data-mic-mime-type`, `data-mic-fallback-mime`
+  и `data-mic-error-<code>` (подписи из i18n). `assets/mic.js` читает их из
+  разметки и не хранит копий лимита, MIME или карты ошибок.
 - Веса — кэш HuggingFace (`models--Systran--faster-whisper-*`); `download_root`
   и `local_files_only` задают офлайн-стенд.
 - PyAV закреплён `<19`: `av 19.0.0` убрал `metadata_errors` из `av.open`, который

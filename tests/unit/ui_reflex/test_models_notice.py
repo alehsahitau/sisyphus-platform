@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.ui_reflex.chat.models import load_model_options
+from src.ui_reflex.chat.models import load_model_options, select_model_by_label
 from src.ui_reflex.i18n import CATALOGS
 
 
 class _View:
     def __init__(self, *, model_notice: str = '') -> None:
-        self.model_options: list[dict[str, str]] = []
+        self.model_options: list[dict[str, Any]] = []
         self.selected_model = ''
         self.selected_reasoning = 'auto'
         self.model_notice = model_notice
@@ -61,3 +61,25 @@ async def test_non_empty_catalog_clears_stale_notice() -> None:
 
     assert view.selected_model == 'ollama:qwen3:8b'
     assert view.model_notice == ''
+
+
+async def test_label_choice_is_manual_and_survives_catalog_reload() -> None:
+    """Выбор модели по подписи из селектора не перебивается основной моделью."""
+    # Arrange
+    view = _View()
+    view.model_options = [
+        {'id': 'openai:main', 'label': 'OpenAI · main', 'preferred': 'true'},
+        {'id': 'openai:other', 'label': 'OpenAI · other', 'preferred': ''},
+    ]
+    options = [
+        type('_Option', (), {'id': 'openai:main', 'label': 'OpenAI · main', 'preferred': True})(),
+        type('_Option', (), {'id': 'openai:other', 'label': 'OpenAI · other', 'preferred': False})(),
+    ]
+
+    # Act
+    select_model_by_label(view, 'OpenAI · other')
+    await load_model_options(view, _container(_Service(options=options)), user_id='usr-1', locale='ru')
+
+    # Assert
+    assert view.selected_model == 'openai:other'
+    assert view.model_manual is True

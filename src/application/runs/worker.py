@@ -40,7 +40,6 @@ if TYPE_CHECKING:
     from src.application.conversations.history import ConversationHistoryService
     from src.application.identity.ports import DeletionTombstonePort
     from src.application.mcp.ports import MCPRunCredentialPort
-    from src.application.memory.jobs import MemoryJobService
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RunMessageQueuePort
@@ -85,7 +84,6 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         history: ConversationHistoryService | None = None,
         expire_stale: Callable[[], Awaitable[int]] | None = None,
         sweep_deleted: Callable[[], Awaitable[int]] | None = None,
-        memory_jobs: MemoryJobService | None = None,
         mcp_credentials: MCPRunCredentialPort | None = None,
         tombstones: DeletionTombstonePort | None = None,
         terminal_hooks: Sequence[RunTerminalHookPort] = (),
@@ -117,7 +115,6 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
             expire_stale: Периодическая очистка proposals (TTL/терминальные запуски).
             sweep_deleted: Идемпотентная очистка запоздалых графовых строк удалённых
                 аккаунтов; вызывается в том же maintenance-тике.
-            memory_jobs: Durable jobs извлечения памяти после completed run.
             mcp_credentials: Сессионные ключи MCP: worker кладёт их перед стримом
                 и очищает сам вход после claim.
             tombstones: Durable-признак удалённого аккаунта: claim без исполнения
@@ -158,7 +155,6 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         self._history = history
         self._expire_stale = expire_stale
         self._sweep_deleted = sweep_deleted
-        self._memory_jobs = memory_jobs
         self._tombstones = tombstones
         self._flush_tracing = flush_tracing
         self._id_factory = id_factory or (lambda: uuid4().hex)
@@ -193,8 +189,8 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
     async def maintenance_tick(self) -> None:
         """Выполнить общие maintenance-эффекты worker'а.
 
-        Run/memory reconcile остаются у соответствующих task-loop'ов; этот
-        метод — только общие maintenance-эффекты worker'а.
+        Run reconcile остаётся у run-loop; этот метод — только общие
+        maintenance-эффекты worker'а.
         """
         await self._sweep_common()
 
@@ -293,8 +289,13 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         user_id: str = '',
         attempt: int = 0,
         phase: str,
+        trace_parent: str | None = None,
     ) -> contextlib.AbstractContextManager[None]:
-        """Вернуть спан/лог-контекст запуска или пустой контекст без адаптера."""
+        """Вернуть спан/лог-контекст запуска или пустой контекст без адаптера.
+
+        `trace_parent` из `app.runs.trace_parent` переносит worker-спан в trace
+        accept-спана UI; без него спан остаётся корневым.
+        """
         factory: TraceContextFactory | None = getattr(self, '_trace_context', None)
         if factory is None:
             return contextlib.nullcontext()
@@ -309,6 +310,7 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
                 'phase': phase,
             },
             tags=['run', phase],
+            trace_parent=trace_parent,
         )
 
     def run_scope(self, record: RunRecord, *, phase: str = 'execute') -> contextlib.AbstractContextManager[None]:
@@ -319,6 +321,7 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
             user_id=getattr(record, 'user_id', ''),
             attempt=record.attempt,
             phase=phase,
+            trace_parent=getattr(record, 'trace_parent', None),
         )
 
     async def _process_guarded(self, record: RunRecord, *, stop: asyncio.Event) -> None:
@@ -334,6 +337,7 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
             user_id=getattr(record, 'user_id', ''),
             attempt=record.attempt,
             phase='execute',
+            trace_parent=getattr(record, 'trace_parent', None),
         ):
             try:
                 await self.process(record, stop=stop)
@@ -445,14 +449,6 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
             if restored:
                 _log.warning('восстановлены незавершённые запуски', extra={'count': restored})
         await self._sweep_common()
-        if self._memory_jobs is not None:
-            try:
-                reconciled = await self._memory_jobs.reconcile(limit=20)
-            except Exception as exc:  # noqa: BLE001 - reconciliation не должна ронять worker
-                _log.warning('reconciliation memory jobs не удалась', extra={'error_type': type(exc).__name__})
-            else:
-                if reconciled:
-                    _log.info('memory jobs восстановлены reconciliation', extra={'count': reconciled})
 
     async def _process_in_scope(self, record: RunRecord, *, stop: asyncio.Event | None) -> None:
         """Исполнить запуск внутри run-scope, не меняя семантику исключений."""

@@ -1,6 +1,6 @@
 """Гарантии единственности ролей worker'а.
 
-`app.runs` и `app.memory_jobs` защищены lease, но lease не делает side effects
+`app.runs` и очередь куратора памяти защищены lease, но lease не делает side effects
 идемпотентными. Пока роль не масштабируется, второй процесс обязан не стартовать.
 
 Блокировка — session-level advisory lock PostgreSQL на **отдельном прямом
@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 
+from src.application.runs.policy import MEMORY_WORKER_LOCK_KEY, WORKER_LOCK_KEY
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -30,12 +31,6 @@ __all__ = [
 ]
 
 _log = get_logger(__name__)
-
-#: Ключ в пространстве `maintenance` (11–14 заняты retention-функциями).
-WORKER_LOCK_KEY = (72401, 21)
-
-#: Отдельный ключ extraction: memory-worker не делит lock с run-worker.
-MEMORY_WORKER_LOCK_KEY = (72401, 22)
 
 
 async def _connect(conninfo: str) -> Any:

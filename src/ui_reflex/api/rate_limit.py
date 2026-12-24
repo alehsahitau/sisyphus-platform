@@ -10,11 +10,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from time import monotonic
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
+from src.infrastructure.config.api import DEFAULT_MAX_TRACKED_USERS
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.api.auth import PRINCIPAL_SCOPE_KEY
-from src.ui_reflex.auth.http import error_response
+from src.ui_reflex.auth.http import localized_error_response
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -24,9 +25,6 @@ if TYPE_CHECKING:
 __all__ = ['ApiRateLimitMiddleware', 'InMemoryApiRateLimiter']
 
 _log = get_logger(__name__)
-
-#: Верхняя граница числа отслеживаемых пользователей по умолчанию.
-_DEFAULT_MAX_TRACKED_USERS: Final = 4096
 
 
 @dataclass(slots=True)
@@ -46,7 +44,7 @@ class InMemoryApiRateLimiter:
         requests: int,
         window_seconds: float,
         clock: Callable[[], float] | None = None,
-        max_tracked_users: int = _DEFAULT_MAX_TRACKED_USERS,
+        max_tracked_users: int = DEFAULT_MAX_TRACKED_USERS,
     ) -> None:
         """Собрать лимитер.
 
@@ -73,12 +71,16 @@ class InMemoryApiRateLimiter:
         return len(self._entries)
 
     def check(self, user_id: str) -> int | None:
-        """Учесть запрос; вернуть `retry_after_seconds` при превышении."""
+        """Учесть запрос; вернуть `retry_after_seconds` при превышении или переполнении."""
         now = self._clock()
         entry = self._entries.get(user_id)
         if entry is None or now - entry.window_start >= self._window_seconds:
+            self._prune(now)
+            if len(self._entries) >= self._max_entries:
+                # Все места заняты активными окнами: новый пользователь не
+                # вытесняет чужие лимиты, а получает fail-closed отказ.
+                return max(1, int(self._window_seconds) + 1)
             self._entries[user_id] = _Window(window_start=now, count=1)
-            self._prune()
             return None
         if entry.count >= self._requests:
             # Окно фиксированное: ждать до его конца, минимум секунду.
@@ -86,24 +88,10 @@ class InMemoryApiRateLimiter:
         entry.count += 1
         return None
 
-    def _prune(self) -> None:
-        """Не дать словарю расти: вытеснять только истёкшие окна."""
-        if len(self._entries) <= self._max_entries:
-            return
-        overflow = len(self._entries) - self._max_entries
-        now = self._clock()
-        stale = sorted(
-            (key for key, entry in self._entries.items() if now - entry.window_start >= self._window_seconds),
-            key=lambda key: self._entries[key].window_start,
-        )
-        for key in stale[:overflow]:
-            self._entries.pop(key, None)
-        overflow = len(self._entries) - self._max_entries
-        if overflow <= 0:
-            return
-        # Активные окна не снимаем ради места: иначе переполнение ослабляло бы лимит.
-        oldest = sorted(self._entries, key=lambda key: self._entries[key].window_start)
-        for key in oldest[:overflow]:
+    def _prune(self, now: float) -> None:
+        """Убрать только истёкшие окна; активные лимиты не вытесняются."""
+        expired = [key for key, entry in self._entries.items() if now - entry.window_start >= self._window_seconds]
+        for key in expired:
             self._entries.pop(key, None)
 
 
@@ -150,10 +138,10 @@ class ApiRateLimitMiddleware:
                 'retry_after_seconds': retry_after,
             },
         )
-        response = error_response(
+        response = localized_error_response(
+            scope,
             429,
             'too_many_attempts',
-            'Слишком много запросов. Повторите позже.',
             retry_after=retry_after,
         )
         await response(scope, receive, send)

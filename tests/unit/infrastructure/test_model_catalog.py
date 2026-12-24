@@ -77,3 +77,74 @@ async def test_custom_headers_are_sent_to_catalog() -> None:
     await catalog.list_models(base_url='https://api.example.com/v1', api_key='secret')
 
     assert seen == {'session': 'sisyphus', 'agent': 'sisyphus'}
+
+
+async def test_list_descriptors_parses_capabilities_and_skips_invalid_items() -> None:
+    """`/models` отдаёт не только id, но и capability-метаданные записи."""
+    payload = {
+        'data': [
+            {
+                'id': 'qwen3-vl',
+                'architecture': {'input_modalities': ['text', 'image']},
+                'top_provider': {'context_length': 131_072},
+                'capabilities': {
+                    'tools': True,
+                    'reasoning': {
+                        'supported': True,
+                        'effort': ['low', 'high'],
+                        'toggle': True,
+                        'budget': [1024, 8192],
+                    },
+                },
+            },
+            {'id': 'qwen3-vl'},
+            'not-a-dict',
+            {'id': 'plain'},
+            {'object': 'model'},
+        ]
+    }
+    catalog = OpenAIModelCatalog(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)))
+
+    descriptors = await catalog.list_descriptors(base_url='https://api.example.com/v1', api_key='secret')
+    models = await catalog.list_models(base_url='https://api.example.com/v1', api_key='secret')
+
+    assert [item.id for item in descriptors] == ['qwen3-vl', 'plain']
+    assert models == ('qwen3-vl', 'plain')
+    rich = descriptors[0].capability
+    assert rich.context_window == 131_072
+    assert rich.vision is True
+    assert rich.tools is True
+    assert rich.reasoning_supported is True
+    assert rich.reasoning_levels == ('low', 'high')
+    assert rich.reasoning_toggle is True
+    assert rich.reasoning_budget == (1024, 8192)
+    assert rich.reasoning_source == 'live_api'
+    plain = descriptors[1].capability
+    assert plain.context_window is None
+    assert plain.vision is None
+    assert plain.tools is None
+    assert plain.reasoning_supported is None
+    assert plain.reasoning_source == ''
+
+
+async def test_list_descriptors_tolerates_malformed_metadata() -> None:
+    """Некорректные capability-поля игнорируются, каталог не падает."""
+    payload = {
+        'data': [
+            {
+                'id': 'weird',
+                'context_length': {'bad': True},
+                'capabilities': {'vision': 'yes', 'tools': None, 'reasoning': []},
+            }
+        ]
+    }
+    catalog = OpenAIModelCatalog(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)))
+
+    descriptors = await catalog.list_descriptors(base_url='https://api.example.com/v1', api_key='secret')
+
+    assert [item.id for item in descriptors] == ['weird']
+    capability = descriptors[0].capability
+    assert capability.context_window is None
+    assert capability.vision is None
+    assert capability.tools is None
+    assert capability.reasoning_supported is None

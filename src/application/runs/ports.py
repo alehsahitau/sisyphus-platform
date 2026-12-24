@@ -127,6 +127,10 @@ class RunRepositoryPort(Protocol):
         «запуск есть, входа нет» не возникает, и worker не захватит запуск
         раньше, чем сохранён ход.
 
+        `trace_parent` (W3C traceparent accept-спана) сохраняется из `run` при
+        создании записи; повтор с тем же ключом возвращает существующую запись
+        и не перезаписывает сохранённый trace-контекст.
+
         Повтор с тем же `(conversation_id, idempotency_key)` не создаёт второй
         запуск и не перезаписывает prompt. Секреты дозаполняются, только пока
         запуск ещё `accepted` и в строке их нет. Если сохранённый fingerprint
@@ -375,7 +379,7 @@ class RunRepositoryPort(Protocol):
         """
         ...
 
-    async def transition(
+    async def transition(  # noqa: PLR0913 - контракт перехода включает trace-корреляцию
         self,
         *,
         run_id: str,
@@ -386,6 +390,7 @@ class RunRepositoryPort(Protocol):
         error_message: str | None = None,
         attempt: int | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord | None:
         """Сменить статус запуска (терминальный или `awaiting_decision`).
 
@@ -393,8 +398,8 @@ class RunRepositoryPort(Protocol):
         `attempt` — только указанной попытке, иначе протухший процесс выглядел
         бы владельцем после перехвата. Терминальный переход снимает
         `steer_requested_at` так же, как `finalize`: просьбу «доставить сейчас»
-        после финала обслуживать некому. `trace_id` пишется через COALESCE:
-        `None` не затирает уже сохранённый идентификатор трейса.
+        после финала обслуживать некому. `trace_id` и `trace_parent` пишутся
+        через COALESCE: `None` не затирает уже сохранённые значения.
 
         Returns:
             Обновлённую запись, уже достигнутый статус (идемпотентный повтор)
@@ -441,6 +446,7 @@ class RunFinalizerPort(Protocol):
         attempt: int | None = None,
         final_reply: FinalReply | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord | None:
         """Зафиксировать терминальное событие и статус, удалить вход при терминале.
 
@@ -453,8 +459,8 @@ class RunFinalizerPort(Protocol):
         HITL не теряется между финалом и следующим сегментом.
         `final_reply` пишется в `app.conversations`/`app.messages` той же
         транзакцией: иначе `completed` мог бы пережить сбой записи истории.
-        `trace_id` сохраняется через COALESCE: `None` при resume не затирает
-        ранее записанный trace id.
+        `trace_id` и `trace_parent` сохраняются через COALESCE: `None` при resume
+        не затирает ранее записанные значения.
 
         Терминальная реализация может сама закрыть остаток очереди сообщений
         (`app.run_messages: queued → cancelled`) и объявить это признаком

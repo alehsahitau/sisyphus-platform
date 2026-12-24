@@ -12,19 +12,29 @@ from typing import Any
 
 import reflex as rx
 
+from src.ui_reflex.blocks.proposals import (
+    action_row,
+    decision_button,
+    proposal_card,
+    review_link,
+    text_panel,
+    value_badge,
+)
 from src.ui_reflex.chat.composer import composer_card
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.components import timestamp
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.buttons import icon_button, icon_link
 from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
-from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
+from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, SIZES, SPACE, TYPE
 from src.ui_reflex.design.links import link_button
 from src.ui_reflex.design.notices import notice
+from src.ui_reflex.design.surfaces import radix_card_style
 from src.ui_reflex.design.tiles import icon_tile
-from src.ui_reflex.design.tokens import ELEVATION, TOKENS
+from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.components.helpers import _empty_or_skeleton, _empty_state, _notice
+from src.ui_reflex.workspace.navigation import conversation_route, review_route, section_route
 from src.ui_reflex.workspace.runs_state import RunsState
 from src.ui_reflex.workspace.state import WorkspaceState
 
@@ -75,10 +85,7 @@ def _zone_card(
             spacing='3',
             width='100%',
         ),
-        width='100%',
-        border_radius=RADII.card,
-        box_shadow=ELEVATION.card,
-        padding=SPACE.gap_lg,
+        **radix_card_style(padding=SPACE.gap_lg),
         custom_attrs={'data-today': section},
     )
     return component
@@ -191,7 +198,7 @@ def _pending_row(item: Any) -> rx.Component:
         icon='file-pen-line',
         title=item['kind_label'],
         hint=t('today.continue_proposal'),
-        href=f'/review/{item["proposal_id"]}',
+        href=review_route(item['proposal_id']),
         key='proposal',
     )
     return component
@@ -232,7 +239,7 @@ def _continue_block() -> rx.Component:
                     icon='inbox',
                     action=link_button(
                         'today.continue_start',
-                        href='/chat',
+                        href=section_route('chat'),
                         variant='soft',
                         size='sm',
                     ),
@@ -243,7 +250,7 @@ def _continue_block() -> rx.Component:
             icon='brain',
             title=t('today.continue_memory_title'),
             hint=t('today.continue_memory_hint'),
-            href='/memory',
+            href=section_route('memory'),
             key='memory',
         ),
         spacing='2',
@@ -325,15 +332,7 @@ def _activity_block() -> rx.Component:
 
 def _open_review_action(item: Any) -> rx.Component:
     """Переход на отдельную проверку: diff, область изменения и основание рядом."""
-    component: rx.Component = link_button(
-        'today.open_review',
-        href=f'/review/{item["proposal_id"]}',
-        icon='shield_check',
-        variant='soft',
-        size='sm',
-        data_action='open-review',
-        custom_attrs={'data-proposal': item['proposal_id']},
-    )
+    component: rx.Component = review_link(item, label_key='today.open_review', variant='soft', size='sm')
     return component
 
 
@@ -341,7 +340,7 @@ def _open_chat_action(item: Any) -> rx.Component:
     """Переход в разговор иконкой: подпись не занимает строку результата."""
     component: rx.Component = icon_link(
         'arrow-up-right',
-        href=f'/chat/{item["conversation_id"]}',
+        href=conversation_route(item['conversation_id']),
         label_key='today.open_chat',
         color=TOKENS.text_secondary,
         data_action='open-run',
@@ -350,100 +349,81 @@ def _open_chat_action(item: Any) -> rx.Component:
     return component
 
 
-def _value_badge(label_key: str, value: Any, *, tone: str = 'neutral') -> rx.Component:
-    """Бейдж очереди с подписью и значением: пара читается как одна строка."""
-    component: rx.Component = status_badge(
-        rx.fragment(
-            rx.text(t(label_key), as_='span'),
-            rx.text(value, as_='span', margin_left='0.25em'),
-        ),
-        tone,
-    )
-    return component
-
-
 def _queue_card(item: Any) -> rx.Component:
     """Карточка решения HITL: внешний вызов или обращение, контекст и действия."""
     is_tool = item['kind'] == 'mcp_tool'
     is_support = item['kind'] == 'support_issue'
-    component: rx.Component = rx.card(
-        rx.vstack(
-            rx.hstack(
-                rx.cond(
-                    is_tool,
-                    status_badge(t('today.external_tool'), 'warning'),
-                    _value_badge('chat.approval.support_issue', item['issue_title']),
-                ),
-                rx.cond(
-                    is_support & (item['issue_repo'] != ''),
-                    status_badge(item['issue_repo'], 'neutral'),
-                    rx.fragment(),
-                ),
-                rx.cond(
-                    item['origin_subagent'] != '',
-                    _value_badge('today.subagent_badge', item['origin_subagent'], tone='accent'),
-                    rx.fragment(),
-                ),
-                rx.spacer(),
-                timestamp(item['created_at_iso'], locale_var=WorkspaceState.locale, emphasis='subtle'),
-                width='100%',
-                spacing='2',
-                wrap='wrap',
-            ),
-            rx.text(item['rationale'], font_size=TYPE.body, color=TOKENS.text_secondary),
+    kind_badge: rx.Component = rx.cond(
+        is_tool,
+        status_badge(t('today.external_tool'), 'warning'),
+        rx.cond(
+            is_support,
+            value_badge('chat.approval.support_issue', item['issue_title']),
+            status_badge(item['kind'], 'neutral'),
+        ),
+    )
+    header: rx.Component = rx.hstack(
+        kind_badge,
+        rx.cond(
+            is_support & (item['issue_repo'] != ''),
+            status_badge(item['issue_repo'], 'neutral'),
+            rx.fragment(),
+        ),
+        rx.cond(
+            item['origin_subagent'] != '',
+            value_badge('today.subagent_badge', item['origin_subagent'], tone='accent'),
+            rx.fragment(),
+        ),
+        rx.spacer(),
+        timestamp(item['created_at_iso'], locale_var=WorkspaceState.locale, emphasis='subtle'),
+        width='100%',
+        spacing='2',
+        wrap='wrap',
+    )
+    body: rx.Component = text_panel(
+        title=rx.cond(
+            is_tool,
+            rx.text(t('today.call_args'), font_size=TYPE.body, weight='bold'),
             rx.cond(
-                is_tool,
-                rx.text(t('today.call_args'), font_size=TYPE.body, weight='bold'),
-                rx.cond(
-                    is_support,
-                    rx.text(t('chat.approval.issue_body'), font_size=TYPE.body, weight='bold'),
-                    rx.fragment(),
-                ),
-            ),
-            rx.box(
-                rx.text(item['after_text'], font_size=TYPE.body, white_space='pre-wrap'),
-                padding='0.5em',
-                background=TOKENS.notice_soft_bg,
-                border_radius=RADII.control,
-                width='100%',
-            ),
-            rx.cond(
-                (item['kind'] == 'support_issue') & (item['issue_labels'] != ''),
-                rx.text(f'{t("chat.approval.issue_labels")}: {item["issue_labels"]}', font_size=TYPE.meta),
+                is_support,
+                rx.text(t('chat.approval.issue_body'), font_size=TYPE.body, weight='bold'),
                 rx.fragment(),
             ),
-            rx.hstack(
-                rx.button(
-                    rx.cond(is_support, t('chat.approval.send_issue'), t('today.approve')),
-                    on_click=WorkspaceState.decide(item['proposal_id'], 'approve'),
-                    disabled=RunsState.deciding,
-                    background=TOKENS.success_solid,
-                    color=TOKENS.on_success,
-                    _hover={'background': TOKENS.success_solid_hover},
-                ),
-                rx.button(
-                    t('today.reject'),
-                    on_click=WorkspaceState.decide(item['proposal_id'], 'reject'),
-                    disabled=RunsState.deciding,
-                    background=TOKENS.danger_bg,
-                    color=TOKENS.danger_text,
-                    _hover={'background': TOKENS.surface_muted_bg},
-                ),
-                rx.spacer(),
-                _open_review_action(item),
-                _open_chat_action(item),
-                width='100%',
-                spacing='2',
-                align='center',
-            ),
-            spacing='3',
-            width='100%',
         ),
-        width='100%',
-        border_radius=RADII.card,
-        box_shadow=ELEVATION.card,
-        padding=SPACE.gap_md,
-        custom_attrs={'data-proposal': item['proposal_id']},
+        text=item['after_text'],
+        text_size=TYPE.body,
+    )
+    labels: rx.Component = rx.cond(
+        is_support & (item['issue_labels'] != ''),
+        rx.text(f'{t("chat.approval.issue_labels")}: {item["issue_labels"]}', font_size=TYPE.meta),
+        rx.fragment(),
+    )
+    actions: rx.Component = action_row(
+        decision_button(
+            rx.cond(is_support, t('chat.approval.send_issue'), t('today.approve')),
+            on_click=WorkspaceState.decide(item['proposal_id'], 'approve'),
+            disabled=RunsState.deciding,
+            tone='approve',
+        ),
+        decision_button(
+            t('today.reject'),
+            on_click=WorkspaceState.decide(item['proposal_id'], 'reject'),
+            disabled=RunsState.deciding,
+            tone='reject',
+        ),
+        rx.spacer(),
+        _open_review_action(item),
+        _open_chat_action(item),
+        fill_width=True,
+    )
+    component: rx.Component = proposal_card(
+        header,
+        rx.text(item['rationale'], font_size=TYPE.body, color=TOKENS.text_secondary),
+        body,
+        labels,
+        actions,
+        spacing='3',
+        attrs={'data-proposal': item['proposal_id']},
     )
     return component
 
@@ -575,5 +555,6 @@ def _today_content() -> rx.Component:
         _activity_block(),
         spacing='6',
         width='100%',
+        custom_attrs={'data-chat-surface': 'main'},
     )
     return component

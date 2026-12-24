@@ -1,5 +1,10 @@
-"""Логирование приложения: настройки в `config/logging.toml`, реализация в `logger.py`."""
+"""Логирование приложения: настройки в `LoggingConfig`, реализация в `logger.py`."""
 
+from src.infrastructure.logging.correlation import (
+    CORRELATION_KEYS,
+    mask_json_metadata_preserving_correlation,
+    mask_mapping_preserving_correlation,
+)
 from src.infrastructure.logging.detail import (
     ERROR_DETAIL_LIMIT,
     RETRY_DETAIL_LIMIT,
@@ -23,6 +28,7 @@ from src.infrastructure.logging.logger import (
 from src.infrastructure.logging.settings import LoggingConfig
 
 __all__ = [
+    'CORRELATION_KEYS',
     'ERROR_DETAIL_LIMIT',
     'FATAL',
     'RETRY_DETAIL_LIMIT',
@@ -38,6 +44,8 @@ __all__ = [
     'current_profile',
     'get_logger',
     'log_context',
+    'mask_json_metadata_preserving_correlation',
+    'mask_mapping_preserving_correlation',
     'masked_error_detail',
     'setup_logging',
 ]

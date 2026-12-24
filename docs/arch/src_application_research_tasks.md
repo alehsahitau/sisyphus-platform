@@ -35,18 +35,19 @@
 `ResearchProgressService.on_run_terminal` реализует общий `RunTerminalHookPort`.
 В `RunWorker` хуки (цели и исследовательские задачи) вызываются через
 `CompositeRunTerminalHook`: исключение одного хука логируется и не отменяет
-остальные и финал запуска. Для `execution_class='research'` worker не ставит
-memory job, а `list_completed_without_job` и `ListRunsQuery`/`list_for_user`
-исключают research-запуски.
+остальные и финал запуска. Куратор памяти не читает
+`execution_class='research'` (исключён из `list_due_users`/`list_runs_for_curation`
+и `list_curation_messages`), а `ListRunsQuery`/`list_for_user` исключают
+research-запуски из пользовательской истории.
 
 ## Агент
 
 `research_assistant` — системная read-only спека (`allowed_roles=('system',)`,
 `allow_user_mcp=False`, `general_purpose_subagent=False`,
 `filesystem_mode='read_only'`, без `interrupt_on`), не входит в продуктовый
-каталог выбора. Bundle — только читающие инструменты памяти и публичного веба
-(`search_memory`, `fetch_public_document`, `search_public_web`); промпт
-фиксирует недоверенность пользовательского вопроса, документов и памяти.
+каталог выбора. Bundle — только читающие инструменты публичного веба
+(`fetch_public_document`, `search_public_web`); промпт фиксирует недоверенность
+пользовательского вопроса, документов и памяти.
 
 ## Хранилище и lifecycle
 

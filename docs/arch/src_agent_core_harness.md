@@ -9,7 +9,10 @@
 harness/
 ├── settings.py   # HarnessConfig (env_prefix='HARNESS_', config/harness.toml)
 ├── profiles.py   # ModelFamily -> HarnessProfile, регистрация и fingerprint
-├── middleware.py # ToolSchemaSanitizerMiddleware, ReasoningProtocolMiddleware
+├── registry_bridge.py # изолированный pinned-мост к _HARNESS_PROFILES deepagents
+├── tool_names.py # единый владелец имён ФС/shell/служебных инструментов
+├── middleware.py # ToolSchemaSanitizerMiddleware, ReasoningProtocolMiddleware,
+│                 # sanitize_stream_message
 ├── think.py      # ThinkMiddleware и ThinkState
 └── errors.py     # HarnessCompatibilityError / UnknownHarnessProfileError
 ```
@@ -41,6 +44,10 @@ harness/
 `Codestral` вырезает инструменты либо поднимает `HarnessCompatibilityError`.
 `ReasoningProtocolMiddleware` выносит reasoning в
 `additional_kwargs['reasoning_content']` и маскирует PII.
+`sanitize_stream_message` переносит ту же границу приватности на потоковые
+`message.delta`/`reasoning.delta`: `<think>`/`<thinking>` уходят из видимого
+текста в замаскированный `reasoning_content`, а reasoning-блоки и поля
+`additional_kwargs`/`response_metadata` маскируются до событий проекции.
 
 ## Инварианты (`HarnessConfig.check_invariants`)
 
@@ -71,10 +78,17 @@ harness/
 Профиль перерегистрируется при изменении отпечатка декларативной части.
 `deepagents` объединяет множества при повторной регистрации, поэтому после
 merge `excluded_tools` и `excluded_middleware` принудительно заменяются новым
-набором: снятие исключения применяется без рестарта процесса. Уже собранные
-графы нужно инвалидировать через `AgentRegistry.clear_cache()`, а конфиг —
-перечитать через `HarnessConfig.reload()`; перерегистрация профиля сама кэш не
-трогает. `clear_cache()` сдвигает поколение привязки реестра
+набором: снятие исключения применяется без рестарта процесса. Доступ к
+приватному `_HARNESS_PROFILES` изолирован в `registry_bridge.py`; при
+недоступности pinned-моста fingerprint не обновляется и пишется `ERROR` —
+перерегистрация не считается подтверждённой. Наборы имён ФС/shell и
+`_SCAFFOLDING_TOOL_NAMES` выводятся из `deepagents.FsToolName` и пинятся одним
+владельцем `tool_names.py`; `_SHELL_EXECUTE_ALLOWED` (sandbox) и
+`exclude_execute_by_default` сходятся в одной функции вычисления
+`excluded_tools`. Уже собранные графы нужно инвалидировать через
+`AgentRegistry.clear_cache()`, а конфиг — перечитать через
+`HarnessConfig.reload()`; перерегистрация профиля сама кэш не трогает.
+`clear_cache()` сдвигает поколение привязки реестра
 (`binding_generation`), поэтому производные per-user кэши графов (ключ включает
 поколение) пересобираются после reload профиля/`excluded_tools`. Автоматического
 файлового hot-reload `HarnessConfig` по-прежнему нет: операторский порядок —

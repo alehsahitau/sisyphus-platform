@@ -107,3 +107,121 @@ async def test_accept_use_case_opens_run_accept_context() -> None:
         'agent': _AGENT,
         'phase': 'accept',
     }
+
+
+async def test_accept_captures_trace_parent_and_trace_id_from_active_span_providers() -> None:
+    """Приём фиксирует traceparent/trace_id accept-спана; повтор не затирает снимок."""
+    trace_parent = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
+    trace_id = 'a' * 32
+    registry = AgentRegistry()
+    registry.register(_spec())
+    conversations = InMemoryConversationRepository()
+    runs = InMemoryRunRepository()
+    events = InMemoryRunEventStore(runs=runs)
+    runs.attach_events(events)
+    coordinator = RunCoordinator(runs=runs, events=events, clock=lambda: _NOW)
+    use_case = AcceptTurnUseCase(
+        selection=ResolveAgentSelectionUseCase(registry=registry),
+        runs=coordinator,
+        execution_mode='worker',
+        unit_of_work=InMemoryTurnAcceptUnitOfWork(conversations=conversations, runs=runs),
+        history=ConversationHistoryService(conversations=conversations, clock=lambda: _NOW),
+        conversations=conversations,
+        trace_context=_RecordingTrace(),
+        trace_parent_provider=lambda: trace_parent,
+        trace_id_provider=lambda: trace_id,
+    )
+
+    stored = await use_case.execute(_command())
+
+    assert stored.trace_parent == trace_parent
+    assert stored.trace_id == trace_id
+    repeated = await use_case.execute(_command())
+    assert repeated.run_id == stored.run_id
+    assert repeated.trace_parent == trace_parent
+    assert repeated.trace_id == trace_id
+
+
+async def test_accept_derives_trace_id_from_trace_parent_and_survives_provider_failure() -> None:
+    """trace_id выводится из traceparent; сбой провайдера не отменяет приём."""
+    trace_parent = '00-' + 'c' * 32 + '-' + 'd' * 16 + '-01'
+    registry = AgentRegistry()
+    registry.register(_spec())
+    conversations = InMemoryConversationRepository()
+    runs = InMemoryRunRepository()
+    events = InMemoryRunEventStore(runs=runs)
+    runs.attach_events(events)
+    coordinator = RunCoordinator(runs=runs, events=events, clock=lambda: _NOW)
+
+    def _broken() -> str | None:
+        raise RuntimeError('context unavailable')
+
+    use_case = AcceptTurnUseCase(
+        selection=ResolveAgentSelectionUseCase(registry=registry),
+        runs=coordinator,
+        execution_mode='worker',
+        unit_of_work=InMemoryTurnAcceptUnitOfWork(conversations=conversations, runs=runs),
+        history=ConversationHistoryService(conversations=conversations, clock=lambda: _NOW),
+        conversations=conversations,
+        trace_context=_RecordingTrace(),
+        trace_parent_provider=lambda: trace_parent,
+        trace_id_provider=_broken,
+    )
+
+    stored = await use_case.execute(_command())
+
+    assert stored.trace_parent == trace_parent
+    assert stored.trace_id == 'c' * 32
+
+
+def test_traceparent_validation_rejects_zero_trace_and_span_ids() -> None:
+    """`_valid_trace_parent`/`_trace_id_from_traceparent` не пропускают нулевые trace/span id."""
+    zero_trace = '00-' + '0' * 32 + '-' + 'b' * 16 + '-01'
+    zero_span = '00-' + 'a' * 32 + '-' + '0' * 16 + '-01'
+
+    assert AcceptTurnUseCase._valid_trace_parent(zero_trace) is None
+    assert AcceptTurnUseCase._valid_trace_parent(zero_span) is None
+    assert AcceptTurnUseCase._trace_id_from_traceparent(zero_trace) is None
+    assert AcceptTurnUseCase._trace_id_from_traceparent(zero_span) is None
+    assert AcceptTurnUseCase._valid_trace_id('0' * 32) is None
+
+
+async def test_accept_rejects_zero_trace_and_span_ids_from_providers() -> None:
+    """Accept-flow отклоняет нулевые traceparent/trace_id и не пишет невалидный снимок."""
+    cases = (
+        ('00-' + '0' * 32 + '-' + 'b' * 16 + '-01', '0' * 32),
+        ('00-' + 'a' * 32 + '-' + '0' * 16 + '-01', None),
+    )
+    for index, (trace_parent, trace_id) in enumerate(cases):
+        registry = AgentRegistry()
+        registry.register(_spec())
+        conversations = InMemoryConversationRepository()
+        runs = InMemoryRunRepository()
+        events = InMemoryRunEventStore(runs=runs)
+        runs.attach_events(events)
+        coordinator = RunCoordinator(runs=runs, events=events, clock=lambda: _NOW)
+        use_case = AcceptTurnUseCase(
+            selection=ResolveAgentSelectionUseCase(registry=registry),
+            runs=coordinator,
+            execution_mode='worker',
+            unit_of_work=InMemoryTurnAcceptUnitOfWork(conversations=conversations, runs=runs),
+            history=ConversationHistoryService(conversations=conversations, clock=lambda: _NOW),
+            conversations=conversations,
+            trace_context=_RecordingTrace(),
+            trace_parent_provider=lambda value=trace_parent: value,
+            trace_id_provider=(lambda value=trace_id: value) if trace_id is not None else None,
+        )
+        command = SubmitTurnCommand(
+            user_id='usr_1',
+            user_role='user',
+            conversation_id=f'conv-zero-{index}',
+            thread_id=f'conv-zero-{index}',
+            prompt='Разбери задачу',
+            modes={'agent': _AGENT},
+            idempotency_key=f'msg-zero-{index}',
+        )
+
+        stored = await use_case.execute(command)
+
+        assert stored.trace_parent is None
+        assert stored.trace_id is None

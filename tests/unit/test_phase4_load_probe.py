@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from scripts.load.phase4_load_probe import _percentile, _summary, phase4_metrics
+from scripts.ops.checkpoint_metrics import percentile as checkpoint_percentile
 
 
 def test_percentile_and_summary() -> None:
-    """p95 считается по ближайшему рангу, без интерполяции."""
+    """p95 считается по nearest-rank, как в checkpoint_metrics, без интерполяции."""
     values = [0.001, 0.002, 0.003, 0.010]
 
-    assert _percentile(values, 0.5) == 0.003
+    assert _percentile(values, 0.5) == 0.002
     assert _percentile(values, 0.95) == 0.010
+    assert _percentile(values, 0.5) == checkpoint_percentile(values, 0.5)
     assert _summary(values)['p95_ms'] == 10.0
 
 

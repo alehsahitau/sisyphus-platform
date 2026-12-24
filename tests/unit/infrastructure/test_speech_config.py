@@ -57,3 +57,8 @@ def test_env_overrides_model(monkeypatch: pytest.MonkeyPatch) -> None:
     config = SpeechConfig.load()
 
     assert (config.model, config.cpu_threads) == ('base', 2)
+
+
+def test_speech_config_has_no_toml_file() -> None:
+    """Голосовой ввод настраивается env/дефолтами: отсутствие TOML зафиксировано."""
+    assert SpeechConfig.config_files == ()

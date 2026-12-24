@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from src.application.notifications.dto import NotificationCursor, NotificationPage
 from src.domain.notification import Notification, NotificationArtifactType, NotificationKind
@@ -293,3 +293,51 @@ def test_reset_notifications_clears_identity_bound_fields() -> None:
     assert state.notifications == []
     assert state.notifications_unread == 0
     assert state.notifications_aria == ''
+
+
+async def test_memory_revision_notification_opens_history_tab() -> None:
+    """Уведомление о ревизии памяти ведёт в историю с выбранной ревизией."""
+    # Arrange
+    state = _workspace()
+    state.locale = 'ru'
+    state.notifications_enabled = True
+    memory_item = Notification(
+        notification_id='ntf_mem',
+        user_id='user-a',
+        kind=NotificationKind.MEMORY_UPDATED,
+        artifact_type=NotificationArtifactType.MEMORY_REVISION,
+        artifact_id='7',
+        created_at=_NOW,
+    )
+    page = NotificationPage(items=(memory_item,), next_cursor=None)
+
+    # Act
+    await load_notifications(state, _container(page=page, unread=1), user_id='user-a')
+
+    # Assert
+    assert state.notifications[0]['kind_label'] == 'Память обновлена'
+    assert state.notifications[0]['path'] == '/memory?tab=history&revision=7'
+
+
+async def test_unknown_artifact_kind_does_not_invent_path() -> None:
+    """Неизвестный тип артефакта не даёт угаданного маршрута."""
+    # Arrange
+    state = _workspace()
+    state.locale = 'ru'
+    state.notifications_enabled = True
+    unknown_item = SimpleNamespace(
+        notification_id='ntf_unknown',
+        user_id='user-a',
+        kind=SimpleNamespace(value='goal.ready'),
+        artifact_type=SimpleNamespace(value='unknown_artifact'),
+        artifact_id='1',
+        created_at=_NOW,
+        is_read=False,
+    )
+    page = cast('Any', NotificationPage)(items=(unknown_item,), next_cursor=None)
+
+    # Act
+    await load_notifications(state, _container(page=page, unread=0), user_id='user-a')
+
+    # Assert
+    assert state.notifications[0]['path'] == ''

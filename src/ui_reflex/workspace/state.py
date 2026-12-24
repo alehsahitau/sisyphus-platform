@@ -30,10 +30,11 @@ from src.ui_reflex.workspace.llm_state import LlmSettingsState
 from src.ui_reflex.workspace.mcp_state import McpState
 from src.ui_reflex.workspace.memory_state import MemoryState
 from src.ui_reflex.workspace.navigation import (
-    SECTION_ROUTES,
     SECTIONS,
     is_known_route,
+    router_path,
     section_from_path,
+    section_route,
 )
 from src.ui_reflex.workspace.notifications_state import NotificationsState
 from src.ui_reflex.workspace.research_state import ResearchTasksState
@@ -80,10 +81,10 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
     @rx.event
     async def on_load_route(self) -> AsyncIterator[Any]:
         """Загрузить workspace и восстановить раздел из URL."""
-        path = str(self.router.page.path or '')
+        path = router_path(self.router)
         if not is_known_route(path):
             self._notify(resolve('nav.section_not_found', self.locale), 'error')
-            yield rx.redirect('/today')
+            yield rx.redirect(section_route('today'), replace=True)
             return
         previous = self.section
         self.section = section_from_path(path)
@@ -139,13 +140,15 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
         await self._sync_runtime(container)
         await self._load_notifications_state(container, user_id=user_id)
         await self._load_section(container, user_id=user_id)
+        if self.section == 'memory':
+            await self._apply_memory_route_query(container, user_id=user_id)
 
     @rx.event
     async def open_section(self, section: str) -> Any:
         """Переключить раздел, загрузить данные и обновить URL."""
         if section not in SECTIONS:
             return None
-        route = SECTION_ROUTES.get(section)
+        route = section_route(section)
         user_id = await self._principal()
         if user_id is None:
             return None
@@ -162,7 +165,7 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
                 await docs.open_doc(docs.docs[0]['path'])
         await self._load_section(get_app_container(), user_id=user_id)
         await self._load_notifications_state(get_app_container(), user_id=user_id)
-        if route is not None and str(self.router.page.path or '') != route:
+        if router_path(self.router) != route:
             return rx.redirect(route)
         return None
 

@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 import io
+import math
 import threading
 from typing import TYPE_CHECKING, Any
 
 from src.application.errors import SpeechRejectedError, SpeechUnavailableError
+from src.infrastructure.config.speech import AUDIO_MIME_SUFFIXES
 from src.infrastructure.logging.logger import get_logger
 
 if TYPE_CHECKING:
@@ -25,16 +27,6 @@ __all__ = ['WhisperTranscriber']
 
 _log = get_logger(__name__)
 
-#: Форматы, которые присылает `MediaRecorder` в поддерживаемых браузерах.
-_AUDIO_SUFFIXES: dict[str, str] = {
-    'audio/webm': 'webm',
-    'audio/ogg': 'ogg',
-    'audio/mp4': 'mp4',
-    'audio/mpeg': 'mp3',
-    'audio/wav': 'wav',
-    'audio/x-wav': 'wav',
-}
-
 
 def _duration_of(info: Any) -> float:
     """Извлечь общую длительность записи из ответа модели; `0` — неизвестна."""
@@ -42,6 +34,75 @@ def _duration_of(info: Any) -> float:
         return float(getattr(info, 'duration', 0.0) or 0.0)
     except TypeError, ValueError:
         return 0.0
+
+
+def _metadata_duration(container: Any, av_time_base: int) -> float | None:
+    """Вернуть максимальную положительную длительность из метаданных контейнера."""
+    candidates: list[float] = []
+    raw_duration = getattr(container, 'duration', None)
+    if raw_duration and raw_duration > 0:
+        candidates.append(float(raw_duration) / float(av_time_base))
+    for stream in container.streams:
+        if getattr(stream, 'type', '') != 'audio':
+            continue
+        stream_duration = getattr(stream, 'duration', None)
+        time_base = getattr(stream, 'time_base', None)
+        if stream_duration and stream_duration > 0 and time_base is not None:
+            try:
+                candidates.append(float(stream_duration * time_base))
+            except (TypeError, ValueError) as exc:
+                _log.debug(
+                    'голосовой ввод: длительность потока не прочитана',
+                    extra={'error_type': type(exc).__name__},
+                )
+                continue
+    known = [value for value in candidates if math.isfinite(value) and value > 0]
+    return max(known) if known else None
+
+
+def _demuxed_duration(container: Any, limit_seconds: float) -> float | None:
+    """Оценить конец последнего аудиопакета без декодирования, остановившись на лимите."""
+    audio_streams = [stream for stream in container.streams if getattr(stream, 'type', '') == 'audio']
+    if not audio_streams:
+        return None
+    last_end = 0.0
+    for packet in container.demux(audio_streams):
+        pts = getattr(packet, 'pts', None)
+        time_base = getattr(packet, 'time_base', None)
+        if pts is None or time_base is None:
+            continue
+        end = float((pts + (getattr(packet, 'duration', 0) or 0)) * time_base)
+        if math.isfinite(end) and end > last_end:
+            last_end = end
+            if last_end > limit_seconds:
+                return last_end
+    return last_end if last_end > 0 else None
+
+
+def _probe_duration(audio: bytes, *, limit_seconds: float) -> float | None:
+    """Оценить длительность контейнера через PyAV без декодирования аудио.
+
+    Метаданные контейнера/потока бывают отсутствуют или неточны (например, у
+    MediaRecorder webm); найденное значение — только ранний фильтр, а точная
+    проверка остаётся после `model.transcribe` по `info.duration` и `segment.end`.
+    """
+    try:
+        import av  # noqa: PLC0415 - тяжёлая нативная зависимость только на пути распознавания
+    except ImportError as exc:
+        _log.debug('голосовой ввод: PyAV недоступен для ранней проверки', extra={'error_type': type(exc).__name__})
+        return None
+    try:
+        with av.open(io.BytesIO(audio)) as container:
+            known = _metadata_duration(container, av.time_base)
+            if known is not None:
+                return known
+            return _demuxed_duration(container, limit_seconds)
+    except Exception as exc:  # noqa: BLE001 - повреждённый контейнер проверит декодер
+        _log.debug(
+            'голосовой ввод: длительность до декодирования не определена',
+            extra={'error_type': type(exc).__name__},
+        )
+        return None
 
 
 def _close_segments(segments: Any) -> None:
@@ -98,7 +159,7 @@ class WhisperTranscriber:
             SpeechRejectedError: Формат не поддерживается.
         """
         media_type = content_type.split(';', 1)[0].strip().lower()
-        suffix = _AUDIO_SUFFIXES.get(media_type)
+        suffix = AUDIO_MIME_SUFFIXES.get(media_type)
         if suffix is None:
             raise SpeechRejectedError('unsupported_audio', 'Формат записи не поддерживается.')
         return suffix
@@ -124,6 +185,9 @@ class WhisperTranscriber:
         if len(audio) > self._config.max_audio_bytes:
             raise SpeechRejectedError('too_large', 'Запись слишком большая.')
         suffix = self.suffix_for(content_type)
+        early_duration = _probe_duration(audio, limit_seconds=self._config.max_audio_seconds)
+        if early_duration is not None and early_duration > self._config.max_audio_seconds:
+            raise SpeechRejectedError('too_long', 'Запись слишком длинная.')
         model = self._load()
         # Блокировка держится до конца обхода ленивого генератора: декодирование
         # следующего сегмента тоже занимает потоки CTranslate2.

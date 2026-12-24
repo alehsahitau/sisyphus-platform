@@ -8,13 +8,15 @@ Sandbox подменяет VFS (`StateBackend`) у продуктовых аге
 ## Границы
 
 - `settings.py` — `SandboxConfig` (`SANDBOX_`): провайдер, лимиты, образ,
-  E2B-ключ (`SecretStr`), `fallback_to_vfs`.
+  `docker_bin` (`SANDBOX_DOCKER_BIN`, пусто — поиск в PATH), E2B-ключ
+  (`SecretStr`), `fallback_to_vfs`.
 - `context.py` — `workspace_scope(conversation_id, user_id)` и fallback на
   `thread_id`/`user_id` из LangGraph-конфига. Один скомпилированный граф
   обслуживает много разговоров, поэтому backend выбирает песочницу по
   контексту вызова, а не хранит её в конструкторе.
 - `docker.py` — `DockerWorkspaceProvider` и `DockerSandboxBackend(BaseSandbox)`:
   per-conversation контейнер + named volume, только хеши id в именах/метках,
+  путь к Docker CLI из `SandboxConfig.docker_bin` (не из сырого env),
   сеть `none`, read-only rootfs, tmpfs `/tmp`, `cap-drop ALL`,
   `no-new-privileges`, non-root UID 1000. Volume переживает пересоздание
   контейнера и рестарт worker; `/workspace` — материализованный корень.
@@ -22,7 +24,9 @@ Sandbox подменяет VFS (`StateBackend`) у продуктовых аге
   (`uv add e2b` или отдельное окружение бенчмарка), Firecracker-песочницы,
   состояние `conversation_hash → sandbox_id` в
   `logs/sandbox/e2b-sessions.json` (сырые id не пишутся), pause/auto-resume при
-  поддержке SDK.
+  поддержке SDK. API-ключ передаётся в методы SDK явно и не мутирует
+  `os.environ`; `lifecycle` передаётся только если сигнатура `create` его
+  объявляет, а `TypeError` внутри `create` не повторяет создание песочницы.
 - `routing.py` — `SandboxWorkspaceBackend`: делегирует файловые операции и
   `execute` выбранной песочнице; при сбое `ensure` переводит разговор в
   `StateBackend` и возвращает честную ошибку `execute`, не запуская shell на
@@ -68,7 +72,11 @@ sandbox composition root расширяет capabilities продуктовых 
 в sandbox: читает только файлы `/workspace`, SQL — только `SELECT/WITH` через
 DuckDB, пишет только в `/workspace`. Runner doc-инструмента извлекает PDF, DOCX,
 PPTX, HTML и текстовые файлы (логи, MD, JSON, YAML, код) и ищет фрагменты с
-локаторами `page/line/paragraph/slide`, читая только `/workspace`. Успешные
+локаторами `page/line/paragraph/slide`, читая только `/workspace`. Лимиты
+извлечения (распакованный объём, PDF-потоки/страницы/символы) задаются в
+`src/bootstrap/tools/doc_tools.py` и подставляются в автономный скрипт: ZIP-члены
+читаются ограниченно, диапазон страниц применяется до извлечения текста, число
+страниц/слайдов ограничено, текст читается не целиком. Успешные
 envelope обоих toolset-ов несут `provenance.trust_level='untrusted_data'`;
 `render_chart`/`export_table` классифицированы как `side-effect`, но исключены
 из HITL как запись только в sandbox, а не в канонические данные.

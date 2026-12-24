@@ -79,6 +79,8 @@ class RunRecord:
         finished_at: Время терминального статуса.
         trace_id: 32-hex trace id активного OTel-спана запуска для внешних
             аннотаций Phoenix; `None`, если трейса нет. В публичный API не входит.
+        trace_parent: W3C traceparent accept-спана (`00-<32hex>-<16hex>-<2hex>`)
+            для связи worker-спанов с трейсом UI; `None`, если трейсинга не было.
         claim_latency_ms: Длительность операции claim текущей попытки в
             миллисекундах; заполняется координатором в памяти, в БД не хранится.
     """
@@ -111,6 +113,7 @@ class RunRecord:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     trace_id: str | None = None
+    trace_parent: str | None = None
     claim_latency_ms: int | None = field(default=None, compare=False, repr=False)
 
     @property

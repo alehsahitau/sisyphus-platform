@@ -109,4 +109,6 @@ Read-only контур MLP-1: ответы по пользовательской
 `GitHubIssuesClient` (`src/infrastructure/github/issues.py`) ходит только в
 `/repos/{owner}/{name}/issues` и `/search/issues`, не логирует токен и тело.
 Права PAT — только `Issues: write` на один приватный репозиторий. Тексты диалога
-и сообщений в issue не попадают.
+и сообщений в issue не попадают. Экземпляр один на процесс: общий
+`httpx.AsyncClient` создаётся лениво с `trust_env=False`, а его `aclose()`
+вызывает `AppContainer.aclose()` (publisher передаётся из `build_support`).

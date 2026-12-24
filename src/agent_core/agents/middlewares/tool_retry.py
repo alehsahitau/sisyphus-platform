@@ -1,7 +1,10 @@
 """Определение и фабрика `ToolRetryMiddleware` для повторных вызовов инструментов.
 
 Модуль оборачивает `langchain.agents.middleware.ToolRetryMiddleware` в явную
-фабричную функцию `create_tool_retry_middleware()`.
+фабричную функцию `create_tool_retry_middleware()`. Цикл ретраев, `retry_on`,
+`on_failure` и `GraphBubbleUp` делегируются базовому классу pinned LangChain;
+локальный слой добавляет логирование, маскирование PII и классификацию
+терминальных ошибок инструмента.
 
 Правило композиции с `ToolErrorMiddleware`:
     Если в стеке перед `ToolRetryMiddleware` стоит `ToolErrorMiddleware`,
@@ -12,8 +15,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import time
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import ToolRetryMiddleware as _BaseToolRetryMiddleware
@@ -23,10 +24,10 @@ from langgraph.errors import GraphBubbleUp
 from src.agent_core.agents.middlewares._retry_compat import (
     OnFailure,
     RetryOn,
-    calculate_delay,
     retry_tool_on,
     should_retry_exception,
 )
+from src.agent_core.agents.settings import CAPABILITY_DEFAULTS
 from src.infrastructure.logging import RETRY_DETAIL_LIMIT, get_logger, masked_error_detail
 from src.infrastructure.masking import mask_text
 
@@ -87,90 +88,71 @@ class ToolRetryMiddleware(_BaseToolRetryMiddleware):
             status='error',
         )
 
-    def _compute_and_log_delay(self, attempt: int, tool_name: str, exc: Exception) -> float:
-        """Вычислить задержку экспоненциального бэкоффа и залогировать `WARNING`."""
-        delay = calculate_delay(
-            attempt,
-            backoff_factor=self.backoff_factor,
-            initial_delay=self.initial_delay,
-            max_delay=self.max_delay,
-            jitter=self.jitter,
-        )
+    def _log_retry(self, attempt: int, tool_name: str, exc: Exception) -> None:
+        """Залогировать предстоящий повтор, когда базовый цикл его действительно выполнит."""
+        if attempt > self.max_retries or not should_retry_exception(exc, self.retry_on):
+            return
         _log.warning(
             'повтор вызова инструмента после транзиентного сбоя (retry)',
             extra={
                 'tool': tool_name,
-                'retry_attempt': attempt + 1,
+                'retry_attempt': attempt,
                 'max_retries': self.max_retries,
-                'delay_sec': round(delay, 3),
                 'error_type': type(exc).__name__,
                 'detail': masked_error_detail(exc, limit=RETRY_DETAIL_LIMIT),
             },
         )
-        return delay
 
     def wrap_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
     ) -> ToolMessage | Command[Any]:
-        """Перехватить синхронный вызов инструмента и повторить при сбое."""
+        """Перехватить синхронный вызов инструмента и залогировать повтор при сбое."""
         tool_name = request.tool.name if request.tool else request.tool_call['name']
         if not self._should_retry_tool(tool_name):
-            return handler(request)
+            return super().wrap_tool_call(request, handler)
+        attempts = [0]
 
-        tool_call_id = request.tool_call['id']
-        for attempt in range(self.max_retries + 1):
+        def _observed(attempt_request: ToolCallRequest) -> ToolMessage | Command[Any]:
+            attempts[0] += 1
             try:
-                return handler(request)
+                return handler(attempt_request)
             except GraphBubbleUp:
                 raise
             except Exception as exc:
-                attempts_made = attempt + 1
-                if not should_retry_exception(exc, self.retry_on):
-                    raise
-                if attempt < self.max_retries:
-                    delay = self._compute_and_log_delay(attempt, tool_name, exc)
-                    if delay > 0:
-                        time.sleep(delay)
-                else:
-                    return self._handle_failure(tool_name, tool_call_id, exc, attempts_made)
-        msg = 'Unexpected: retry loop completed without returning'
-        raise RuntimeError(msg)
+                self._log_retry(attempts[0], tool_name, exc)
+                raise
+
+        return super().wrap_tool_call(request, _observed)
 
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        """Перехватить асинхронный вызов инструмента и повторить при сбое."""
+        """Перехватить асинхронный вызов инструмента и залогировать повтор при сбое."""
         tool_name = request.tool.name if request.tool else request.tool_call['name']
         if not self._should_retry_tool(tool_name):
-            return await handler(request)
+            return await super().awrap_tool_call(request, handler)
+        attempts = [0]
 
-        tool_call_id = request.tool_call['id']
-        for attempt in range(self.max_retries + 1):
+        async def _observed(attempt_request: ToolCallRequest) -> ToolMessage | Command[Any]:
+            attempts[0] += 1
             try:
-                return await handler(request)
+                return await handler(attempt_request)
             except GraphBubbleUp:
                 raise
             except Exception as exc:
-                attempts_made = attempt + 1
-                if not should_retry_exception(exc, self.retry_on):
-                    raise
-                if attempt < self.max_retries:
-                    delay = self._compute_and_log_delay(attempt, tool_name, exc)
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                else:
-                    return self._handle_failure(tool_name, tool_call_id, exc, attempts_made)
-        msg = 'Unexpected: retry loop completed without returning'
-        raise RuntimeError(msg)
+                self._log_retry(attempts[0], tool_name, exc)
+                raise
+
+        return await super().awrap_tool_call(request, _observed)
 
 
 def create_tool_retry_middleware(
     *,
-    max_retries: int = 2,
+    max_retries: int = CAPABILITY_DEFAULTS.tool_retries,
     tools: Sequence[BaseTool | str] | None = None,
     retry_on: RetryOn = retry_tool_on,
     on_failure: OnFailure = 'continue',

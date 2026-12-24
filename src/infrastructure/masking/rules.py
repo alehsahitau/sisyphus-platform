@@ -3,7 +3,8 @@
 Правила остаются в коде, а не в toml, по двум причинам: у части из них есть
 `validator` — python-функция (алгоритм Луна), и порядок альтернации задаёт
 приоритет совпадений — это логика, а не настройка. Составом набора управляет
-`MaskingConfig` через `strict` и `disabled_tags` (`config/masking.toml`).
+`MaskingConfig` через `strict` и `disabled_tags` (env `MASK_*`; файла
+`config/masking.toml` нет — значения по умолчанию задаёт класс).
 """
 
 from dataclasses import dataclass

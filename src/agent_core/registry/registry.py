@@ -47,6 +47,11 @@ class AgentAccessDeniedError(AgentRegistryError):
     """Пользователь не имеет прав на выбор указанного агента (ACL)."""
 
 
+def _is_ephemeral(spec: AgentSpec) -> bool:
+    """Является ли спека эфемерной: её граф не кэшируется и не прогревается."""
+    return bool(spec.metadata.get('ephemeral'))
+
+
 def _validate_spec_tree(
     spec: AgentSpec,
     *,
@@ -194,8 +199,24 @@ class AgentRegistry:
         )
         _validate_spec_tree(spec, max_depth=depth_limit)
 
+        previous = self._specs.get(spec.name)
+        if previous is not None and previous == spec:
+            # Идемпотентная регистрация не должна сбрасывать ни handle, ни
+            # производные per-user кэши (они ключуются поколением привязки).
+            if is_default or self._default_agent is None:
+                self._default_agent = spec.name
+            _log.debug(
+                'спека агента уже зарегистрирована без изменений',
+                extra={'agent_id': spec.name, 'is_default': self._default_agent == spec.name},
+            )
+            return
+
         self._specs[spec.name] = spec
         self._handles.pop(spec.name, None)
+        if previous is not None:
+            # Скомпилированный пользовательский граф захватывает tools и
+            # middleware навсегда: смена спеки обязана сменить поколение.
+            self._bump_binding_generation(clear_cache=False)
         if is_default or self._default_agent is None:
             self._default_agent = spec.name
         _log.debug(
@@ -210,6 +231,10 @@ class AgentRegistry:
     def list_specs(self) -> tuple[AgentSpec, ...]:
         """Вернуть все зарегистрированные спеки в порядке регистрации."""
         return tuple(self._specs.values())
+
+    def warmup_names(self) -> tuple[str, ...]:
+        """Вернуть имена спек, которые собираются общим checkpointer'ом при прогреве."""
+        return tuple(name for name, spec in self._specs.items() if not _is_ephemeral(spec))
 
     def get_spec(self, name: str | None = None) -> AgentSpec:
         """Получить `AgentSpec` по имени либо вернуть дефолтного агента.
@@ -306,6 +331,10 @@ class AgentRegistry:
             Готовый `AgentHandle`, собранный через `create_deep_agent`.
         """
         spec = self.get_spec(name)
+        if _is_ephemeral(spec):
+            raise AgentRegistryError(
+                f'Агент {spec.name!r} эфемерный: используйте get_ephemeral_handle без общего checkpointer.'
+            )
         use_cache = cache and model is None and checkpointer is None and store is None
         if use_cache and spec.name in self._handles:
             _log.debug('скомпилированный агент взят из кэша реестра', extra={'agent_id': spec.name})
@@ -326,6 +355,36 @@ class AgentRegistry:
         if use_cache and self._binding_generation == generation:
             self._handles[spec.name] = handle
         return handle
+
+    async def get_ephemeral_handle(
+        self,
+        name: str,
+        *,
+        config: AgentRuntimeConfig | None = None,
+        model: BaseChatModel | None = None,
+        tracing: bool | None = None,
+    ) -> AgentHandle:
+        """Собрать эфемерный граф без checkpointer, store и записи в кэш реестра.
+
+        Нужен скрытым системным агентам (например, куратору памяти): их вызов
+        не имеет пользовательского thread/user identity и не должен оседать в
+        общем checkpointer или переживать рестарт процесса.
+
+        Raises:
+            AgentRegistryError: Если спека не помечена `metadata['ephemeral']`.
+        """
+        spec = self.get_spec(name)
+        if not _is_ephemeral(spec):
+            raise AgentRegistryError(f'Агент {spec.name!r} не помечен эфемерным.')
+        return await build_agent(
+            spec,
+            config=config,
+            model=model,
+            checkpointer=None,
+            store=None,
+            tracing=tracing,
+            deps=None,
+        )
 
     async def warmup(
         self,
@@ -356,10 +415,12 @@ class AgentRegistry:
                 checkpointer=checkpointer if checkpointer is not None else self._default_checkpointer,
                 store=store if store is not None else self._default_store,
             )
-        target_names = tuple(names) if names is not None else self.names()
+        target_names = tuple(names) if names is not None else self.warmup_names()
         warmed: dict[str, AgentHandle] = {}
         for agent_name in target_names:
             spec = self.get_spec(agent_name)
+            if _is_ephemeral(spec):
+                raise AgentRegistryError(f'Эфемерный агент {spec.name!r} не прогревается общим checkpointer.')
             handle = await build_agent(
                 spec,
                 config=config,

@@ -22,7 +22,9 @@ from src.agent_core.agents import (
     build_subagent_tools,
     middleware_names,
 )
-from src.agent_core.agents.subagents import _build_subagent_run_config
+from src.agent_core.agents.subagents import _build_subagent_run_config, _inherited_tools, _resolve_subagent_deps
+from src.agent_core.harness.reasoning import MODEL_REASONING_CAPABILITY_KEY
+from src.agent_core.models.capabilities import ReasoningCapability
 from src.agent_core.registry.specs import DEFAULT_PRODUCT_SPECS
 from tests.unit.agent_core._harness_helpers import (
     _ToolSupportingFakeModel,
@@ -147,7 +149,7 @@ async def test_reviewer_inherits_only_read_only_evidence_tool() -> None:
 
     parent_tools = (
         SimpleNamespace(name='search_memory'),
-        SimpleNamespace(name='apply_change'),
+        SimpleNamespace(name='propose_memory_note'),
         SimpleNamespace(name='search_public_web'),
     )
     reviewer = SubAgentSpec(
@@ -196,7 +198,7 @@ async def test_reviewer_inherited_tools_are_deferred_free_and_callable() -> None
     )
     parent_write = StructuredTool.from_function(
         coroutine=_write_memory,
-        name='propose_memory',
+        name='propose_memory_note',
         description='Кандидат памяти.',
         extras={'defer_loading': True},
     )
@@ -284,7 +286,7 @@ async def test_inherit_tools_without_allow_list_inherits_nothing() -> None:
         config=AgentRuntimeConfig.load(),
         depth=0,
         build_agent=fake_builder,
-        parent_tools=(SimpleNamespace(name='apply_change'),),
+        parent_tools=(SimpleNamespace(name='propose_memory_note'),),
     )
 
     assert captured['spec'].tools == ()
@@ -299,8 +301,8 @@ def test_reviewer_cannot_inherit_write_tools() -> None:
             system_prompt='Ты ревьюер.',
             middleware_profile='reviewer',
             inherit_tools=True,
-            inherit_tool_names=('propose_memory',),
-            capabilities=AgentCapabilities(side_effect_tools=('propose_memory',)),
+            inherit_tool_names=('propose_memory_note',),
+            capabilities=AgentCapabilities(side_effect_tools=('propose_memory_note',)),
         )
 
 
@@ -385,3 +387,124 @@ def test_general_purpose_subagent_is_disabled_by_default() -> None:
 
     for spec in DEFAULT_PRODUCT_SPECS:
         assert spec.capabilities.general_purpose_subagent is False
+
+
+def test_fork_mode_requires_native_dispatch() -> None:
+    """`mode='fork'` не молчит в tools/both-режиме: сборка падает с понятной ошибкой."""
+    fork_spec = SubAgentSpec(
+        name='forked',
+        description='Продолжает историю родителя.',
+        system_prompt='Ты саб-агент.',
+        mode='fork',
+    )
+
+    for mode in ('tools', 'both'):
+        with pytest.raises(ValueError, match=r"mode='fork'.*native"):
+            AgentCapabilities(subagent_mode=mode, subagents=(fork_spec,))
+
+    native_caps = AgentCapabilities(subagent_mode='native', subagents=(fork_spec,))
+    assert native_caps.subagents[0].mode == 'fork'
+
+
+def test_subagent_profile_cannot_inherit_side_effect_or_interrupt_tools() -> None:
+    """Запрет наследования write-инструментов действует для любого `middleware_profile`."""
+    with pytest.raises(ValueError, match='write-инструменты'):
+        SubAgentSpec(
+            name='worker',
+            description='Воркер',
+            system_prompt='Ты воркер.',
+            middleware_profile='subagent',
+            inherit_tools=True,
+            inherit_tool_names=('propose_memory_note',),
+            capabilities=AgentCapabilities(side_effect_tools=('propose_memory_note',)),
+        )
+    with pytest.raises(ValueError, match='write-инструменты'):
+        SubAgentSpec(
+            name='worker',
+            description='Воркер',
+            system_prompt='Ты воркер.',
+            middleware_profile='subagent',
+            inherit_tools=True,
+            inherit_tool_names=('interrupt_tool',),
+            capabilities=AgentCapabilities(interrupt_on={'interrupt_tool': True}),
+        )
+
+
+def test_inherited_tools_runtime_filters_side_effects() -> None:
+    """Даже обойдённая валидация (model_copy/инъекция) не отдаёт write-инструмент."""
+    spec = SubAgentSpec(
+        name='worker',
+        description='Воркер',
+        system_prompt='Ты воркер.',
+        middleware_profile='subagent',
+        inherit_tools=True,
+        inherit_tool_names=('search_memory', 'propose_memory_note'),
+    )
+    injected = spec.model_copy(
+        update={'capabilities': spec.capabilities.model_copy(update={'side_effect_tools': ('propose_memory_note',)})}
+    )
+    parent_tools = (
+        SimpleNamespace(name='search_memory'),
+        SimpleNamespace(name='propose_memory_note'),
+    )
+
+    inherited = _inherited_tools(injected, parent_tools)
+
+    assert [tool.name for tool in inherited] == ['search_memory']
+
+
+def test_subagent_deps_drop_parent_model_context_and_reasoning() -> None:
+    """Субагент не наследует окно/capability/суммаризатор модели родителя."""
+    parent_deps = MiddlewareDependencies(
+        context_window=8192,
+        reasoning_capability=ReasoningCapability(supported=True, levels=('low', 'high')),
+        summarization_model=cast('Any', SimpleNamespace(model_name='parent')),
+        primary_provider='ollama',
+    )
+    spec = SubAgentSpec(name='worker', description='Воркер', system_prompt='Ты воркер.', provider='mistral')
+
+    resolved = _resolve_subagent_deps(spec, parent_deps)
+
+    assert resolved.context_window is None
+    assert resolved.reasoning_capability is None
+    assert resolved.summarization_model is None
+    assert resolved.primary_provider == 'mistral'
+
+
+def test_subagent_run_config_replaces_parent_reasoning_capability() -> None:
+    """Configurable compiled-субагента получает capability своего handle, а не родителя."""
+    config = AgentRuntimeConfig.load()
+    spec = SubAgentSpec(name='worker', description='Воркер', system_prompt='Ты воркер.')
+    parent_cfg = {
+        'configurable': {
+            MODEL_REASONING_CAPABILITY_KEY: {'supported': True, 'levels': ['max']},
+            'reasoning': 'high',
+        }
+    }
+    own = ReasoningCapability(supported=True, levels=('low', 'high'), reasoning_known=True)
+
+    merged, _, _ = _build_subagent_run_config(
+        cast('Any', SimpleNamespace(base_metadata={}, reasoning_capability=own, model_name='worker-model')),
+        spec=spec,
+        config=config,
+        tag='subagent',
+        depth=0,
+        parent_cfg=parent_cfg,
+    )
+    without, _, _ = _build_subagent_run_config(
+        cast('Any', SimpleNamespace(base_metadata={}, reasoning_capability=None, model_name='worker-model')),
+        spec=spec,
+        config=config,
+        tag='subagent',
+        depth=0,
+        parent_cfg=parent_cfg,
+    )
+
+    assert merged['configurable'][MODEL_REASONING_CAPABILITY_KEY] == {
+        'supported': True,
+        'levels': ['low', 'high'],
+        'reasoning_known': True,
+        'model': 'worker-model',
+    }
+    assert merged['configurable']['reasoning'] == 'high'
+    assert MODEL_REASONING_CAPABILITY_KEY not in without['configurable']

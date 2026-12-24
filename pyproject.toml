@@ -38,6 +38,8 @@ dependencies = [
     "pydantic>=2.14.4",
     "pydantic-core>=2.50.5",
     "pydantic-settings>=2.16.4",
+    # Прямой импорт `dotenv_values` в `src/infrastructure/config/env.py`.
+    "python-dotenv>=1.2.4",
     "playwright>=1.66.1",
     "reflex==0.12.1",
     # ASGI-примитивы импортируются напрямую в `src/ui_reflex/{api,auth,runtime}`;
@@ -54,6 +56,8 @@ dependencies = [
     # передаёт при декодировании (17.x/18.x аргумент сохраняют); на 19 запись
     # падает с TypeError, поэтому верхняя граница — `<19`.
     "av>=18.1.1,<19",
+    "langchain-typesafe>=0.1.0",
+    "langchain-google-genai>=4.6.0",
 ]
 
 [dependency-groups]

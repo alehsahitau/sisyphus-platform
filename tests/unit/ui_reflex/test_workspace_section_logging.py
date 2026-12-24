@@ -1,3 +1,4 @@
+# ty: ignore[unknown-argument]
 """Логи workspace-секций: владелец и действие в `extra`, без секретов.
 
 Проверяются существующие уровни и сообщения: правка добавляет корреляционные
@@ -10,6 +11,9 @@ import logging
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+from tests.unit.ui_reflex.memory_support import FakeMemoryFacade, make_container
+
+from src.ui_reflex.workspace.memory_state import MemoryState
 from src.ui_reflex.workspace.sections import mcp, memory
 from src.ui_reflex.workspace.sections._common import locale_of
 
@@ -102,75 +106,68 @@ async def test_mcp_apply_logs_user_and_action(caplog: pytest.LogCaptureFixture) 
     assert record.__dict__['action'] == 'toggle_tool'
 
 
-class _FailingMemoryService:
-    """Фейк памяти: мутация падает."""
-
-    async def confirm(self, command: Any) -> Any:
-        del command
-        raise RuntimeError('memory down')
-
-    async def forget_all(self, command: Any) -> Any:
-        del command
-        return None
+def _memory_state() -> MemoryState:
+    state = MemoryState(_reflex_internal_init=True, init_substates=False)
+    state.locale = 'ru'
+    return state
 
 
-def _memory_view() -> Any:
-    return cast(
-        'Any',
-        SimpleNamespace(
-            memories=[],
-            memory_read_paused=False,
-            memory_write_paused=False,
-            memory_notice='',
-            memory_notice_kind='info',
-            memory_read_enabled=True,
-            memory_show_history=False,
-            locale='ru',
-        ),
-    )
-
-
-async def test_memory_apply_logs_user_and_action(caplog: pytest.LogCaptureFixture) -> None:
-    """Общая мутация памяти передаёт владельца и действие в лог отказа."""
+async def test_memory_load_failure_logs_user_and_action(caplog: pytest.LogCaptureFixture) -> None:
+    """Отказ чтения памяти содержит владельца и действие в WARNING."""
     # Arrange
-    view = _memory_view()
-    container = cast('Any', SimpleNamespace(memory_service=_FailingMemoryService()))
+    view = _memory_state()
+    facade = FakeMemoryFacade()
+    facade.failures['overview'] = RuntimeError('memory down')
+    container = cast('Any', make_container(facade=facade))
+    caplog.set_level(logging.WARNING, logger=memory._log.name)
+
+    # Act
+    await memory.load_memory_section(view, container, user_id=_USER)
+
+    # Assert
+    record = _last_record(caplog, memory._log.name)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == 'workspace: память не прочитана'
+    assert record.__dict__['user_id'] == _USER
+    assert record.__dict__['action'] == 'load_overview'
+    assert record.__dict__['error_type'] == 'RuntimeError'
+
+
+async def test_memory_save_failure_logs_user_and_action(caplog: pytest.LogCaptureFixture) -> None:
+    """Отказ сохранения файла памяти фиксирует владельца и действие в ERROR."""
+    # Arrange
+    view = _memory_state()
+    view.memory_enabled = True
+    view.memory_editor_is_new = True
+    view.memory_editor_path = 'notes/goals.md'
+    view.memory_editor_content = 'Цели'
+    facade = FakeMemoryFacade()
+    facade.failures['save_file'] = RuntimeError('s3 down')
+    container = cast('Any', make_container(facade=facade))
     caplog.set_level(logging.ERROR, logger=memory._log.name)
 
     # Act
-    await memory.confirm(
-        view,
-        container,
-        user_id=_USER,
-        memory_id='6f9619ff-8b86-d011-b42d-00c04fc964ff',
-        revision='1',
-        reload=_noop,
-    )
+    await memory.save_file(view, container, user_id=_USER)
 
     # Assert
     record = _last_record(caplog, memory._log.name)
     assert record.levelno == logging.ERROR
     assert record.getMessage() == 'workspace: операция с памятью не выполнена'
     assert record.__dict__['user_id'] == _USER
-    assert record.__dict__['action'] == 'confirm'
+    assert record.__dict__['action'] == 'save_file'
     assert record.__dict__['error_type'] == 'RuntimeError'
 
 
 async def test_memory_forget_all_logs_user_and_action(caplog: pytest.LogCaptureFixture) -> None:
     """Успешная очистка памяти фиксирует владельца и действие в INFO."""
     # Arrange
-    view = _memory_view()
-    container = cast('Any', SimpleNamespace(memory_service=_FailingMemoryService()))
+    view = _memory_state()
+    view.memory_enabled = True
+    container = cast('Any', make_container())
     caplog.set_level(logging.INFO, logger=memory._log.name)
 
     # Act
-    await memory.forget_all(
-        view,
-        container,
-        user_id=_USER,
-        form_data={'confirm': 'УДАЛИТЬ'},
-        reload=_noop,
-    )
+    await memory.forget_all(view, container, user_id=_USER)
 
     # Assert
     record = _last_record(caplog, memory._log.name)

@@ -26,6 +26,7 @@ spikes
 .opencode
 .project_docs
 .skills
+.ui_tests
 
 # --- документация и процессы: в образ не идут ---
 **/AGENTS.md

@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
-from src.application.i18n import DEFAULT_LOCALE, resolve
+from src.application.i18n import DEFAULT_LOCALE, LOCALES, resolve
 
 __all__ = ['plural', 'plural_form', 'plural_key']
+
+#: Английская форма — вторая локаль реестра; сравнение без строкового литерала.
+_EN_LOCALE = LOCALES[1]
 
 #: Русские исключения: 11–14 не относятся к форме «одна», хотя оканчиваются на 1–4.
 _RU_ONE_TAIL = 1
@@ -26,7 +29,7 @@ def plural_form(count: int, locale: str = DEFAULT_LOCALE) -> str:
     Неизвестная локаль считается русской, как и весь каталог.
     """
     absolute = abs(count)
-    if locale == 'en':
+    if locale == _EN_LOCALE:
         return 'one' if absolute == 1 else 'many'
     if absolute % 10 == _RU_ONE_TAIL and absolute % 100 != _RU_ELEVEN:
         return 'one'

@@ -61,7 +61,6 @@ def _scope_worker(worker: Any, executor: FakeExecutor) -> None:
         raise RuntimeError('RunWorker больше не хранит _executor: load-профиль небезопасен')
     worker._executor = executor
     worker._resumer = executor
-    worker._memory_jobs = None
     worker._history = None
     worker._final_reply = lambda *_: None
 

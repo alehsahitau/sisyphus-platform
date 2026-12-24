@@ -96,6 +96,10 @@ _CREATE_TABLE = re.compile(
     r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)',
     re.IGNORECASE,
 )
+_DROP_TABLE = re.compile(
+    r'DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)',
+    re.IGNORECASE,
+)
 _SQL_COMMENT = re.compile(r'--[^\n]*')
 _TABLE_REFERENCE = re.compile(r'\b(?:app|langgraph)\.[a-z_][a-z0-9_]*')
 
@@ -152,13 +156,20 @@ def load_catalog(path: Path = CATALOG_PATH) -> tuple[CatalogTable, ...]:
 
 
 def schema_tables() -> dict[str, set[str]]:
-    """Собрать таблицы по схемам из `db/migrations` и `db/bootstrap`."""
+    """Собрать итоговые таблицы по схемам из `db/migrations` и `db/bootstrap`.
+
+    Файлы обходятся в порядке применения: `DROP TABLE [IF EXISTS]` удаляет
+    таблицу из набора, поэтому удалённые Memory v1 таблицы не требуют записи
+    в каталоге и не считаются «созданными».
+    """
     found: dict[str, set[str]] = {}
     for root in SCHEMA_SOURCES:
         for path in sorted(root.rglob('*.sql')):
             sql = _SQL_COMMENT.sub('', path.read_text(encoding='utf-8'))
             for schema, table in _CREATE_TABLE.findall(sql):
                 found.setdefault(schema.lower(), set()).add(table.lower())
+            for schema, table in _DROP_TABLE.findall(sql):
+                found.get(schema.lower(), set()).discard(table.lower())
     return found
 
 

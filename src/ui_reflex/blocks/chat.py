@@ -80,6 +80,21 @@ def copy_button() -> rx.Component:
     )
 
 
+def _assistant_role_row() -> rx.Component:
+    """Подпись ответа: иконка горы и роль; у вопроса своей подписи нет."""
+    component: rx.Component = rx.hstack(
+        rx.icon('mountain', size=ICONS.sm, color=TOKENS.text_muted, flex_shrink='0'),
+        rx.text(
+            t('chat.role.assistant'),
+            font_size=TYPE.meta,
+            color=TOKENS.text_muted,
+        ),
+        spacing='2',
+        align='center',
+    )
+    return component
+
+
 def message_bubble(item: Any, **options: Any) -> rx.Component:
     """Отрисовать сообщение пользователя/ассистента.
 
@@ -109,22 +124,16 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
     actions: list[Any] = [copy_button()]
     if feedback is not None:
         actions.append(feedback)
+    # Для статической строки ветку выбираем сразу: у вопроса в дереве не
+    # должно оставаться даже скрытой подписи ассистента.
+    role_row: Any
+    if isinstance(item, dict):
+        role_row = rx.fragment() if is_user else _assistant_role_row()
+    else:
+        role_row = rx.cond(is_user, rx.fragment(), _assistant_role_row())
     component: rx.Component = rx.box(
         rx.vstack(
-            rx.hstack(
-                rx.cond(
-                    is_user,
-                    rx.fragment(),
-                    rx.icon('mountain', size=ICONS.sm, color=TOKENS.text_muted, flex_shrink='0'),
-                ),
-                rx.text(
-                    rx.cond(is_user, t('chat.role.user'), t('chat.role.assistant')),
-                    font_size=TYPE.meta,
-                    color=TOKENS.text_muted,
-                ),
-                spacing='2',
-                align='center',
-            ),
+            role_row,
             rx.cond(
                 item.get('caveat', '') != '',
                 rx.text(

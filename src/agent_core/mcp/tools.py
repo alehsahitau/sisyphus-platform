@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import StructuredTool
 
-from src.agent_core.mcp.client import MCPTimeoutError
+from src.agent_core.mcp.client import MCPCallError, MCPTimeoutError
 from src.agent_core.mcp.policy import MCPPolicy, MCPPolicyError, tool_alias
 from src.infrastructure.logging import get_logger
 
@@ -123,6 +123,7 @@ def _make_tool(
     """Собрать один `StructuredTool` с повторной проверкой политики на вызове."""
     alias = tool_alias(server.name, spec.name)
     schema = sanitized_tool_schema(spec.input_schema)
+    is_write = spec.name in server.write_tools
 
     async def _invoke(**kwargs: Any) -> str:
         try:
@@ -130,6 +131,8 @@ def _make_tool(
             result = await client.call_tool(server.name, spec.name, kwargs)
         except MCPPolicyError as exc:
             return mcp_error_envelope('denied', str(exc), retryable=False)
+        except MCPCallError as exc:
+            return _call_error_envelope(server=server, spec=spec, is_write=is_write, exc=exc)
         except MCPTimeoutError as exc:
             # Таймаут до старта безопасно повторить. Если запрос уже начался,
             # исход неизвестен, и слепой повтор мог бы выполнить запись дважды.
@@ -172,6 +175,39 @@ def _make_tool(
         description=tool_description(server.name, spec),
         args_schema=schema,
         metadata=mcp_tool_metadata(server.name),
+    )
+
+
+def _call_error_envelope(
+    *,
+    server: MCPServerConfig,
+    spec: MCPToolSpec,
+    is_write: bool,
+    exc: MCPCallError,
+) -> str:
+    """Перевести нормализованную ошибку вызова в envelope без текста сервера."""
+    _log.warning(
+        'вызов MCP-инструмента завершился ошибкой',
+        extra={
+            'server': server.name,
+            'tool': spec.name,
+            'code': exc.code,
+            'started': exc.started,
+            'error_type': type(exc).__name__,
+        },
+    )
+    if is_write and exc.started and exc.code == 'unavailable':
+        return mcp_error_envelope(
+            'unknown_outcome',
+            'MCP-сервер не подтвердил результат записи: повтор требует проверки состояния.',
+            retryable=False,
+            impact='high',
+        )
+    return mcp_error_envelope(
+        exc.code,
+        mcp_call_error_message(exc.code),
+        retryable=exc.retryable,
+        impact=exc.impact,
     )
 
 
@@ -232,6 +268,21 @@ def _encode_envelope(  # noqa: PLR0913 - формат повторяет пол�
     return json.dumps(payload, ensure_ascii=False)
 
 
+def mcp_call_error_message(code: str) -> str:
+    """Безопасный текст отказа MCP-вызова по машинному коду.
+
+    Текст исключения SDK не переносится в envelope: сообщение сервера —
+    недоверенные данные и может содержать подсказки модели.
+    """
+    return {
+        'invalid_argument': 'MCP-сервер отклонил аргументы вызова: проверьте схему инструмента.',
+        'mcp_error': 'MCP-сервер вернул ошибку вызова.',
+        'input_required': 'MCP-сервер требует дополнительный ввод; такой вызов не поддерживается.',
+        'unavailable': 'MCP-сервер временно недоступен. Продолжай без этого инструмента или повтори позже.',
+        'unknown_outcome': 'MCP-сервер не подтвердил результат вызова: повтор требует проверки состояния.',
+    }.get(code, 'MCP-сервер вернул ошибку вызова.')
+
+
 def mcp_error_envelope(code: str, message: str, *, retryable: bool, impact: str = 'medium') -> str:
     """Собрать JSON-envelope ошибки MCP для модели.
 
@@ -275,6 +326,7 @@ __all__ = [
     'MCP_TOOL_METADATA_KEY',
     'build_mcp_tools',
     'mcp_approval_tools',
+    'mcp_call_error_message',
     'mcp_error_envelope',
     'mcp_result_envelope',
     'mcp_tool_metadata',

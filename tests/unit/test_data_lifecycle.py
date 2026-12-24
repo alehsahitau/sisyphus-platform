@@ -112,18 +112,18 @@ class _Objects:
 
 
 async def test_delete_account_clears_objects_after_rows(caplog: pytest.LogCaptureFixture) -> None:
-    """Объекты аккаунта удаляются по префиксу, повтор идемпотентен."""
+    """S3-объекты аккаунта удаляются по `users/<id>/` и legacy `documents/<id>/`."""
     objects = _Objects()
     data = _DurableAccountData()
     use_case = DeleteAccountUseCase(account_data=data, ledger=_Ledger(), objects=objects)
 
     await use_case.execute(user_id=_USER, actor_user_id=_USER)
 
-    assert objects.prefixes == [f'documents/{_USER}/']
+    assert objects.prefixes == [f'users/{_USER}/', f'documents/{_USER}/']
 
 
 async def test_delete_account_survives_object_cleanup_failure(caplog: pytest.LogCaptureFixture) -> None:
-    """Сбой очистки объектов не отменяет удаление данных: остаток истечёт по TTL."""
+    """Сбой очистки объектов не отменяет удаление данных и виден в логе."""
     objects = _Objects(failure=RuntimeError('s3 down'))
     data = _DurableAccountData()
     use_case = DeleteAccountUseCase(account_data=data, ledger=_Ledger(), objects=objects)

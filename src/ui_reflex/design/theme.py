@@ -44,6 +44,7 @@ __all__ = [
     'build_theme',
     'composer_field_css',
     'dark_tokens_css',
+    'geometry_style',
     'motion_style',
     'page_background_css',
     'palette_override_css',
@@ -298,6 +299,33 @@ def radius_style(ui: UiConfig) -> ComponentStyle:
     }
 
 
+def geometry_style(ui: UiConfig) -> ComponentStyle:
+    """Объявить CSS-переменные геометрии для статических `assets/*.css`.
+
+    Токены нужны и Python-компонентам, и таблицам ассетов: без переменных
+    `anchors.css`/`motion.css` держали бы собственные толщины, задержки и
+    отступы и расходились бы с конфигом при изменении шкалы.
+
+    Args:
+        ui: Валидированная конфигурация оформления.
+
+    Returns:
+        Global style для `rx.App(style=...)` с размерами и радиусами.
+    """
+    return {
+        f'{VAR_PREFIX}border-hairline': ui.borders.hairline,
+        f'{VAR_PREFIX}border-focus': ui.borders.focus,
+        f'{VAR_PREFIX}border-accent': ui.borders.accent,
+        f'{VAR_PREFIX}radius-control': ui.radii.control,
+        f'{VAR_PREFIX}radius-card': ui.radii.card,
+        f'{VAR_PREFIX}radius-pill': ui.radii.pill,
+        f'{VAR_PREFIX}space-xs': ui.spacing.gap_xs,
+        f'{VAR_PREFIX}space-sm': ui.spacing.gap_sm,
+        f'{VAR_PREFIX}size-composer': ui.sizes.composer_height,
+        f'{VAR_PREFIX}size-row': ui.sizes.row,
+    }
+
+
 def motion_style(ui: UiConfig) -> ComponentStyle:
     """Объявить длительности и кривую анимации `--sis-motion-*`.
 
@@ -385,10 +413,11 @@ def composer_field_css() -> str:
         # `::-webkit-scrollbar`, и полоса остаётся overlay: видна только в
         # момент прокрутки. Поэтому ветки разведены по поддержке селектора.
         '@supports selector(::-webkit-scrollbar){'
-        'textarea[data-chat-input]::-webkit-scrollbar{width:8px;height:8px}'
+        'textarea[data-chat-input]::-webkit-scrollbar{'
+        'width:var(--sis-space-sm);height:var(--sis-space-sm)}'
         'textarea[data-chat-input]::-webkit-scrollbar-track{background:transparent}'
         'textarea[data-chat-input]::-webkit-scrollbar-thumb{'
-        'background:var(--sis-border-strong);border-radius:999px}}'
+        'background:var(--sis-border-strong);border-radius:var(--sis-radius-pill)}}'
         '@supports not selector(::-webkit-scrollbar){'
         'textarea[data-chat-input]{scrollbar-width:thin;'
         'scrollbar-color:var(--sis-border-strong) transparent}}'

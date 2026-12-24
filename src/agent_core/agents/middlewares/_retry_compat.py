@@ -1,15 +1,14 @@
-"""Локальная совместимость retry-утилит LangChain.
+"""Минимальные retry-предикаты поверх pinned-контракта LangChain.
 
-LangChain 1.7 не экспортирует `calculate_delay`/`default_retry_on`/
-`should_retry_exception` публично; они живут в
-`langchain.agents.middleware._retry`. Чтобы не зависеть от приватного модуля,
-здесь зафиксирована совместимая реализация. При появлении публичного API
-модуль удаляется вместе с импортами.
+Сами циклы повторов, backoff и обработка `GraphBubbleUp`/`on_failure` живут в
+базовых `ModelRetryMiddleware`/`ToolRetryMiddleware` (LangChain 1.7). Здесь
+остаются только предикаты, которые нужны фабрикам по умолчанию: `LangChain`
+не экспортирует их публично, а импорт приватного `langchain.agents.middleware._retry`
+запрещён контрактом репозитория.
 """
 
 from __future__ import annotations
 
-import random
 from collections.abc import Callable
 from typing import Literal
 
@@ -38,26 +37,6 @@ def should_retry_exception(exc: Exception, retry_on: RetryOn) -> bool:
     return isinstance(exc, retry_on)
 
 
-def calculate_delay(
-    retry_number: int,
-    *,
-    backoff_factor: float,
-    initial_delay: float,
-    max_delay: float,
-    jitter: bool,
-) -> float:
-    """Вычислить задержку перед повтором с экспоненциальным backoff и джиттером."""
-    delay = initial_delay if backoff_factor == 0.0 else initial_delay * (backoff_factor**retry_number)
-    delay = min(delay, max_delay)
-
-    if jitter and delay > 0:
-        jitter_amount = delay * 0.25
-        delay += random.uniform(-jitter_amount, jitter_amount)  # noqa: S311 - джиттер, не криптография
-        delay = max(0, delay)
-
-    return float(delay)
-
-
 #: Терминальные ошибки инструмента: повтор не поможет, модель должна исправить ввод.
 _TERMINAL_TOOL_EXCEPTIONS: tuple[type[Exception], ...] = (
     ValueError,
@@ -83,7 +62,6 @@ def retry_tool_on(exc: Exception) -> bool:
 __all__ = [
     'OnFailure',
     'RetryOn',
-    'calculate_delay',
     'default_retry_on',
     'retry_tool_on',
     'should_retry_exception',

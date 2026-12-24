@@ -11,6 +11,8 @@
        данным.
     3. `research_assistant` (системный, read-only): фоновое исследование по
        вопросу пользователя, запускается только серверным сценарием.
+    4. `memory_curator` (системный, эфемерный): скрытый куратор файловой памяти
+       без инструментов, ФС, скиллов и общего checkpointer.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from src.agent_core.agents.settings import AgentCapabilities, AgentSpec
+from src.agent_core.memory.curator_contract import CuratorDecision
 from src.agent_core.prompts.loader import load_system_prompt
 from src.agent_core.skills import AGENT_SKILL_SOURCES
 
@@ -35,6 +38,9 @@ SUPPORT_ASSISTANT_ID = 'support_assistant'
 #: Идентификатор системного агента фонового исследования.
 RESEARCH_ASSISTANT_ID = 'research_assistant'
 
+#: Идентификатор скрытого эфемерного куратора файловой памяти.
+MEMORY_CURATOR_ID = 'memory_curator'
+
 ASSISTANT_SPEC = AgentSpec(
     name=ASSISTANT_ID,
     description='Универсальный ассистент workspace: план задач через todo_list, память пользователя, веб-поиск и пользовательские MCP-инструменты.',
@@ -48,6 +54,8 @@ ASSISTANT_SPEC = AgentSpec(
         # обычный ответ общего агента в degraded.
         required_tools=(),
         allow_user_mcp=True,
+        user_memory=True,
+        product_memory=True,
     ),
     tags=('platform', 'assistant'),
     metadata={
@@ -90,7 +98,7 @@ SUPPORT_ASSISTANT_SPEC = AgentSpec(
 #: выбор и запускается только серверным сценарием исследовательской задачи.
 RESEARCH_ASSISTANT_SPEC = AgentSpec(
     name=RESEARCH_ASSISTANT_ID,
-    description='Фоновое исследование: read-only сбор оснований из памяти и публичного веба.',
+    description='Фоновое исследование: read-only сбор оснований из публичного веба.',
     system_prompt=load_system_prompt('research_assistant'),
     capabilities=AgentCapabilities(
         todo_list=False,
@@ -103,6 +111,7 @@ RESEARCH_ASSISTANT_SPEC = AgentSpec(
         allow_user_mcp=False,
         interrupt_on={},
         required_tools=(),
+        product_memory=True,
     ),
     allowed_roles=('system',),
     tags=('platform', 'research', 'system'),
@@ -110,6 +119,34 @@ RESEARCH_ASSISTANT_SPEC = AgentSpec(
 )
 
 RESEARCH_SYSTEM_SPECS: tuple[AgentSpec, ...] = (RESEARCH_ASSISTANT_SPEC,)
+
+#: Скрытый куратор файловой памяти: не продуктовый выбор, без инструментов,
+#: файлов и памяти; собирается эфемерно без общего checkpointer и не прогревается.
+MEMORY_CURATOR_SPEC = AgentSpec(
+    name=MEMORY_CURATOR_ID,
+    description='Скрытый куратор файловой памяти: обновляет .md-файлы пользователя по новому окну данных.',
+    system_prompt=load_system_prompt('memory_curator'),
+    tools=(),
+    response_format=CuratorDecision,
+    capabilities=AgentCapabilities(
+        todo_list=False,
+        think=False,
+        filesystem_mode='none',
+        allow_shell_execute=False,
+        general_purpose_subagent=False,
+        allow_user_mcp=False,
+        interrupt_on={},
+        skills=(),
+        memory=(),
+        subagents=(),
+        required_tools=(),
+    ),
+    allowed_roles=('system',),
+    tags=('platform', 'memory', 'system'),
+    metadata={'system_only': True, 'ephemeral': True},
+)
+
+CURATOR_SYSTEM_SPECS: tuple[AgentSpec, ...] = (MEMORY_CURATOR_SPEC,)
 
 
 def _known_subagent_prompt_keys(specs: tuple[AgentSpec, ...]) -> set[str]:
@@ -169,13 +206,19 @@ def register_default_specs(
     for spec in RESEARCH_SYSTEM_SPECS:
         if spec.name not in registry.names():
             registry.register(_inject_side_effect_tools(spec, injected))
+    for spec in CURATOR_SYSTEM_SPECS:
+        if spec.name not in registry.names():
+            registry.register(_inject_side_effect_tools(spec, injected))
     return registry
 
 
 __all__ = [
     'ASSISTANT_ID',
     'ASSISTANT_SPEC',
+    'CURATOR_SYSTEM_SPECS',
     'DEFAULT_PRODUCT_SPECS',
+    'MEMORY_CURATOR_ID',
+    'MEMORY_CURATOR_SPEC',
     'RESEARCH_ASSISTANT_ID',
     'RESEARCH_ASSISTANT_SPEC',
     'RESEARCH_SYSTEM_SPECS',

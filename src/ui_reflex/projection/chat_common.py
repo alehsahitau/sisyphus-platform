@@ -50,11 +50,10 @@ STOP_STATUSES: frozenset[str] = frozenset(status.value for status in TERMINAL_RU
 #: Инструменты с собственной подписью; остальные получают `generic`.
 _TOOL_NAMES: frozenset[str] = frozenset(
     {
-        'search_memory',
-        'propose_memory',
-        'propose_procedure',
         'fetch_public_document',
         'search_public_web',
+        'search_memory',
+        'propose_memory_note',
     }
 )
 
@@ -90,12 +89,16 @@ _ERROR_DEFAULT_KEY = 'chat.tool_error.default'
 #: Публичное имя: capabilities и view берут лимит у владельца значения.
 ACTIVITY_LIMIT = 8
 
-#: Виды элементов плоской ленты: сообщение, группа шагов, квитанция HITL и
-#: компактный терминальный статус хода без ответа.
+#: Виды элементов плоской ленты: сообщение, группа шагов, квитанция HITL,
+#: компактный терминальный статус хода без ответа и живая сводка запуска.
 _TIMELINE_MESSAGE = 'message'
 _TIMELINE_STEPS = 'steps'
 _TIMELINE_RECEIPT = 'receipt'
 _TIMELINE_STATUS = 'status'
+_TIMELINE_LIVE = 'live'
+
+#: Статусы активного запуска, при которых показывается живая сводка без шагов.
+_LIVE_STATUSES: frozenset[str] = frozenset({RunStatus.ACCEPTED.value, RunStatus.RUNNING.value})
 
 #: Исходы хода, которые обязаны оставить след под репликой пользователя:
 #: иначе в ленте остаются подряд идущие вопросы без причины и ответа.

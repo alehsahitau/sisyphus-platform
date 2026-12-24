@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import reflex as rx
 
@@ -15,8 +15,11 @@ from src.application.conversations.sharing import EXPIRED_SHARE_MESSAGE
 from src.application.errors import ApplicationError
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger
+from src.ui_reflex.auth.state import PrincipalState
 from src.ui_reflex.chat.state import _sharing_enabled
-from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, LOCALES, resolve
+from src.ui_reflex.i18n.dates import format_short_datetime
+from src.ui_reflex.workspace.navigation import router_param
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -26,9 +29,9 @@ _log = get_logger(__name__)
 __all__ = ['SharedChatState']
 
 
-def _format_time(value: datetime | None) -> str:
-    """Подпись «срез на …» для шапки просмотра."""
-    return value.strftime('%d.%m.%Y %H:%M') if value is not None else ''
+def _format_time(value: datetime | None, locale: str = DEFAULT_LOCALE) -> str:
+    """Подпись «срез на …» для шапки просмотра по локали зрителя."""
+    return format_short_datetime(value, locale) if value is not None else ''
 
 
 def _share_denial_notice(exc: ApplicationError, locale: str) -> str:
@@ -49,6 +52,7 @@ class SharedChatState(rx.State):
     messages: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     notice: str = ''
     shared_at_label: str = ''
+    shared_at_iso: str = ''
     loaded: bool = False
     sharing_enabled: bool = True
     locale: str = DEFAULT_LOCALE
@@ -63,11 +67,23 @@ class SharedChatState(rx.State):
         """Есть ли что показывать в срезе."""
         return bool(self.messages)
 
+    async def _sync_locale(self) -> None:
+        """Подставить язык аккаунта из загруженного principal; аноним остаётся RU."""
+        try:
+            principal: Any = await self.get_state(PrincipalState)
+        except Exception as exc:  # noqa: BLE001 - вне event-контекста/без сессии язык по умолчанию
+            _log.debug('reflex: язык просмотра по ссылке по умолчанию', extra={'error_type': type(exc).__name__})
+            return
+        candidate = str(getattr(principal, 'locale', '') or '').strip().lower()
+        if candidate in LOCALES:
+            self.locale = candidate
+
     @rx.event
     async def on_load_share(self) -> None:
         """Открыть замороженный срез по токену из URL без требования входа."""
+        await self._sync_locale()
         self._reset()
-        token = str(dict(self.router.page.params or {}).get('token') or '').strip()
+        token = router_param(self.router, 'token').strip()
         self.sharing_enabled = _sharing_enabled()
         if not token:
             self.notice = resolve('chat.share.link_unavailable', self.locale)
@@ -95,7 +111,8 @@ class SharedChatState(rx.State):
             self.notice = resolve('chat.share.open_failed', self.locale)
         else:
             self.conversation_title = page.title or resolve('chat.share.untitled', self.locale)
-            self.shared_at_label = _format_time(page.shared_at)
+            self.shared_at_label = _format_time(page.shared_at, self.locale)
+            self.shared_at_iso = page.shared_at.isoformat() if page.shared_at is not None else ''
             self.messages = [
                 {'role': message.role, 'text': message.content, 'caveat': message.caveat or ''}
                 for message in page.messages
@@ -108,4 +125,5 @@ class SharedChatState(rx.State):
         self.messages = []
         self.notice = ''
         self.shared_at_label = ''
+        self.shared_at_iso = ''
         self.loaded = False

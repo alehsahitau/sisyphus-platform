@@ -17,6 +17,20 @@ def test_mic_inserts_text_through_prototype_value_setter() -> None:
     assert insertion.index('setFieldValue(field,') < insertion.index("dispatchEvent(new Event('input'")
 
 
+def test_mic_scopes_field_and_status_to_clicked_composer() -> None:
+    """Микрофон ищет поле и статус в карточке композера нажатой кнопки."""
+    assert "closest('[data-composer-card]')" in _SOURCE
+    assert 'function composerOf(node)' in _SOURCE
+    assert 'function fieldOf(node)' in _SOURCE
+    assert 'function statusOf(node)' in _SOURCE
+    assert 'const field = fieldOf(node);' in _SOURCE
+    assert 'const status = statusOf(node);' in _SOURCE
+    assert 'composer.querySelector(FIELD)' in _SOURCE
+    assert 'composer.querySelector(STATUS)' in _SOURCE
+    assert "insertText(String(payload.text || '').trim(), node);" in _SOURCE
+    assert 'const status = document.querySelector(STATUS);' not in _SOURCE
+
+
 def test_mic_guards_double_start_and_releases_stream_on_failure() -> None:
     """Повторный клик до `getUserMedia` и ошибка конструктора не запускают вторую запись."""
     recording = _SOURCE[

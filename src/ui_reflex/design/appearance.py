@@ -4,6 +4,8 @@
 состояния у неё нет. Активное состояние читается из `rx.color_mode`: одна и та
 же подсветка работает в «Настройках», переживает reload и не требует
 отдельного use case. `aria-pressed` повторяет визуальное состояние для AT.
+`THEME_OPTIONS` — единственный список режимов и ключей подписей: его читают
+профиль, настройки и меню темы в шапке; `palette_option` — общий сегмент схемы.
 """
 
 from __future__ import annotations
@@ -17,10 +19,31 @@ from src.ui_reflex.design.layout import BORDERS, SIZES
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 
-__all__ = ['theme_option_button']
+__all__ = ['THEME_OPTIONS', 'ThemeMode', 'palette_option', 'theme_option_button']
+
+#: Режим темы: значение, которое принимает `set_color_mode` и хранит браузер.
+ThemeMode = Literal['light', 'dark', 'system']
+
+#: Единственный источник вариантов темы: режим и ключ каталога подписи.
+#: Переключатель в шапке, сегменты настроек и кнопки профиля читают один список.
+THEME_OPTIONS: tuple[tuple[ThemeMode, str], ...] = (
+    ('light', 'nav.theme_light'),
+    ('dark', 'nav.theme_dark'),
+    ('system', 'nav.theme_system'),
+)
 
 
-def theme_option_button(mode: Literal['light', 'dark', 'system'], label_key: str) -> rx.Component:
+def palette_option(name: str, label: rx.Var[str]) -> rx.Component:
+    """Сегмент схемы оформления: имя уходит на сервер, подпись — на экран."""
+    component: rx.Component = rx.segmented_control.item(
+        label,
+        value=name,
+        custom_attrs={'data-palette-option': name},
+    )
+    return component
+
+
+def theme_option_button(mode: ThemeMode, label_key: str) -> rx.Component:
     """Кнопка темы: активный и неактивный варианты на нейтральных токенах.
 
     Args:

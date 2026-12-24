@@ -1,9 +1,17 @@
-"""Идемпотентная инициализация бакета S3 для исходных байтов объектов.
+"""Идемпотентная инициализация общего S3-бакета пользовательских файлов.
 
-Создаёт бакет и правило lifecycle с `Expiration.Days`, чтобы исходный объект
-удалялся даже при сбое приложения. `--check` только читает состояние и ничего
-не меняет. Коды возврата: 0 — успех, 1 — операция или проверка не удалась,
-2 — ошибка конфигурации. Ключи и endpoint не печатаются.
+Бакет `sisyphus-files` общий для бессрочной памяти/скиллов и короткоживущих
+исходников: глобальный lifecycle удаления на нём запрещён, иначе память
+исчезнет по таймеру. `STORAGE_TTL_DAYS` хранит заявленный срок исходных байтов
+в приложении; автоматический sweeper для `users/<id>/input/` пока не
+реализован (открытый долг в `docs/plans/plan.md`). Скрипт создаёт бакет,
+проверяет отсутствие опасных expiration-правил и никогда не меняет lifecycle
+молча: при найденном правиле он сообщает об ошибке с ненулевым кодом.
+`--check` только читает состояние. Ключи и endpoint не печатаются.
+
+Параметры подключения берутся из общего `StorageConfig` (`STORAGE_*` /
+`STORAGE_S3__*`, включая `enc:`-секреты и dotenv стенда); CLI-аргументы —
+явные override поверх окружения.
 
 Пример:
     STORAGE_S3__ENDPOINT_URL=http://127.0.0.1:8333 \
@@ -14,16 +22,14 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import boto3
-from botocore.client import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from pydantic import ValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -31,12 +37,20 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from scripts._errors import sanitize_error
+from src.infrastructure.config.secrets import SecretStorageError
+from src.infrastructure.config.storage import StorageConfig
+from src.infrastructure.storage.object_store_s3 import build_s3_client
 
-__all__ = ['main']
+__all__ = [
+    'DEFAULT_TIMEOUT',
+    'LifecycleExpirationRule',
+    'StorageConfig',
+    'build_client',
+    'load_config',
+    'main',
+    'safe_message',
+]
 
-DEFAULT_BUCKET = 'sisyphus-files'
-DEFAULT_REGION = 'us-east-1'
-DEFAULT_TTL_DAYS = 3
 DEFAULT_TIMEOUT = 30.0
 
 _OK = 0
@@ -46,38 +60,32 @@ _CONFIG_ERROR = 2
 #: Регион, для которого S3 не принимает `CreateBucketConfiguration`.
 _NO_LOCATION_REGION = 'us-east-1'
 
+#: Корни постоянных пользовательских данных: lifecycle не должен их удалять.
+_PROTECTED_ROOTS = ('users/', 'product/')
+
 
 @dataclass(frozen=True, slots=True)
-class StorageConfig:
-    """Параметры подключения к S3, собранные из env и аргументов CLI."""
+class LifecycleExpirationRule:
+    """Включённое правило истечения объектов в бакете."""
 
-    endpoint_url: str
-    bucket: str
-    access_key: str
-    secret_key: str
-    region: str
-    ttl_days: int
-    timeout: float
+    rule_id: str
+    prefix: str
+    days: int | None
+    expires_on: str | None
 
 
 class StorageConfigError(ValueError):
-    """Не заданы обязательные параметры хранилища."""
+    """Не заданы обязательные параметры хранилища или они невалидны."""
 
 
-def _env(name: str, default: str = '') -> str:
-    """Прочитать переменную окружения без пробелов по краям."""
-    return os.getenv(name, default).strip()
-
-
-def _int_env(name: str, default: int) -> int:
-    """Разобрать целочисленную переменную, не скрывая ошибку формата."""
-    raw = _env(name)
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise StorageConfigError(f'{name} должен быть целым числом') from exc
+def _validation_message(exc: ValidationError) -> str:
+    """Краткое описание ошибок pydantic без значений (секреты не утекают)."""
+    parts: list[str] = []
+    for error in exc.errors(include_url=False):
+        location = '.'.join(str(part) for part in error.get('loc', ()))
+        message = str(error.get('msg', ''))
+        parts.append(f'{location}: {message}' if location else message)
+    return '; '.join(parts) or 'некорректная конфигурация хранилища'
 
 
 def load_config(
@@ -87,36 +95,34 @@ def load_config(
     access_key: str | None = None,
     secret_key: str | None = None,
     region: str | None = None,
-    ttl_days: int = DEFAULT_TTL_DAYS,
-    timeout: float = DEFAULT_TIMEOUT,
+    ttl_days: int | None = None,
 ) -> StorageConfig:
-    """Собрать конфигурацию из явных значений и env; явное сильнее env."""
-    endpoint = (endpoint_url or _env('STORAGE_S3__ENDPOINT_URL')).strip()
-    bucket_name = (bucket or _env('STORAGE_S3__BUCKET', DEFAULT_BUCKET)).strip()
-    access = (access_key or _env('STORAGE_S3__ACCESS_KEY')).strip()
-    secret = (secret_key or _env('STORAGE_S3__SECRET_KEY')).strip()
-    region_name = (region or _env('STORAGE_S3__REGION', DEFAULT_REGION)).strip()
-    if not endpoint:
-        raise StorageConfigError('не задан STORAGE_S3__ENDPOINT_URL')
-    if not bucket_name:
-        raise StorageConfigError('не задан STORAGE_S3__BUCKET')
-    if not access or not secret:
-        raise StorageConfigError('не заданы STORAGE_S3__ACCESS_KEY/STORAGE_S3__SECRET_KEY')
-    if ttl_days <= 0:
-        raise StorageConfigError('TTL должен быть положительным числом дней')
-    return StorageConfig(
-        endpoint_url=endpoint,
-        bucket=bucket_name,
-        access_key=access,
-        secret_key=secret,
-        region=region_name,
-        ttl_days=ttl_days,
-        timeout=timeout,
-    )
+    """Собрать конфигурацию через общий `StorageConfig`; явные аргументы сильнее env."""
+    overrides: dict[str, Any] = {'backend': 's3'}
+    if ttl_days is not None:
+        overrides['ttl_days'] = ttl_days
+    s3_overrides: dict[str, str] = {}
+    for name, value in (
+        ('endpoint_url', endpoint_url),
+        ('bucket', bucket),
+        ('access_key', access_key),
+        ('secret_key', secret_key),
+        ('region', region),
+    ):
+        if value is not None:
+            s3_overrides[name] = value.strip()
+    if s3_overrides:
+        overrides['s3'] = s3_overrides
+    try:
+        return StorageConfig.load(**overrides)
+    except ValidationError as exc:
+        raise StorageConfigError(_validation_message(exc)) from exc
+    except SecretStorageError as exc:
+        raise StorageConfigError(str(exc)) from exc
 
 
 def _config_from_args(args: argparse.Namespace) -> StorageConfig:
-    """Собрать конфигурацию из аргументов CLI и env."""
+    """Собрать конфигурацию из аргументов CLI и окружения."""
     return load_config(
         endpoint_url=args.endpoint_url,
         bucket=args.bucket,
@@ -124,26 +130,12 @@ def _config_from_args(args: argparse.Namespace) -> StorageConfig:
         secret_key=args.secret_key,
         region=args.region,
         ttl_days=args.ttl_days,
-        timeout=args.timeout,
     )
 
 
-def build_client(config: StorageConfig) -> Any:
-    """Создать S3-клиент с path-style адресацией и повторами SDK."""
-    return boto3.client(
-        's3',
-        endpoint_url=config.endpoint_url,
-        aws_access_key_id=config.access_key,
-        aws_secret_access_key=config.secret_key,
-        region_name=config.region,
-        config=Config(
-            s3={'addressing_style': 'path'},
-            signature_version='s3v4',
-            connect_timeout=config.timeout,
-            read_timeout=config.timeout,
-            retries={'max_attempts': 3, 'mode': 'standard'},
-        ),
-    )
+def build_client(config: StorageConfig, *, timeout: float = DEFAULT_TIMEOUT) -> Any:
+    """Создать S3-клиент общим builder'ом приложения."""
+    return build_s3_client(config.s3, connect_timeout=timeout, read_timeout=timeout)
 
 
 def _is_missing_bucket(exc: ClientError) -> bool:
@@ -165,75 +157,120 @@ def _bucket_exists(client: Any, bucket: str) -> bool:
 
 def _create_bucket(client: Any, config: StorageConfig) -> None:
     """Создать бакет; для не-дефолтного региона передать расположение."""
-    if config.region == _NO_LOCATION_REGION:
-        client.create_bucket(Bucket=config.bucket)
+    if config.s3.region == _NO_LOCATION_REGION:
+        client.create_bucket(Bucket=config.s3.bucket)
         return
     client.create_bucket(
-        Bucket=config.bucket,
-        CreateBucketConfiguration={'LocationConstraint': config.region},
+        Bucket=config.s3.bucket,
+        CreateBucketConfiguration={'LocationConstraint': config.s3.region},
     )
 
 
 def _ensure_bucket(client: Any, config: StorageConfig) -> None:
     """Создать бакет, если его ещё нет; повторный запуск ничего не ломает."""
-    if _bucket_exists(client, config.bucket):
+    if _bucket_exists(client, config.s3.bucket):
         print('bucket: exists', flush=True)
         return
     _create_bucket(client, config)
     print('bucket: created', flush=True)
 
 
-def _put_lifecycle(client: Any, config: StorageConfig) -> None:
-    """Выставить единственное правило истечения объектов."""
-    client.put_bucket_lifecycle_configuration(
-        Bucket=config.bucket,
-        LifecycleConfiguration={
-            'Rules': [
-                {
-                    'ID': 'expire-object-bytes',
-                    'Status': 'Enabled',
-                    'Filter': {'Prefix': ''},
-                    'Expiration': {'Days': config.ttl_days},
-                }
-            ]
-        },
-    )
-    print(f'lifecycle: expiration {config.ttl_days}d', flush=True)
+def _rule_prefix(rule: dict[str, Any]) -> str:
+    """Извлечь префикс правила; неизвестный фильтр считается глобальным."""
+    filter_value = rule.get('Filter')
+    if isinstance(filter_value, dict):
+        and_filter = filter_value.get('And')
+        if isinstance(and_filter, dict):
+            prefix = and_filter.get('Prefix')
+            if isinstance(prefix, str):
+                return prefix
+        prefix = filter_value.get('Prefix')
+        if isinstance(prefix, str):
+            return prefix
+        return ''
+    prefix = rule.get('Prefix')
+    return prefix if isinstance(prefix, str) else ''
 
 
-def _lifecycle_days(client: Any, bucket: str) -> int | None:
-    """Вернуть дни первого включённого правила истечения или `None`."""
+def _lifecycle_expiration_rules(client: Any, bucket: str) -> tuple[LifecycleExpirationRule, ...]:
+    """Прочитать включённые expiration-правила; отсутствие конфигурации — пусто."""
     try:
         response = client.get_bucket_lifecycle_configuration(Bucket=bucket)
     except ClientError as exc:
         code = str(exc.response.get('Error', {}).get('Code', ''))
-        if code in {'NoSuchLifecycleConfiguration', 'NoSuchBucket', '404'}:
-            return None
+        if code in {'NoSuchLifecycleConfiguration', 'NotFound', '404'}:
+            return ()
         raise
-    for rule in response.get('Rules', []):
+    rules: list[LifecycleExpirationRule] = []
+    for rule in response.get('Rules', ()):
+        if not isinstance(rule, dict) or str(rule.get('Status', '')) != 'Enabled':
+            continue
         expiration = rule.get('Expiration')
-        if rule.get('Status') == 'Enabled' and isinstance(expiration, dict):
-            days = expiration.get('Days')
-            if isinstance(days, int):
-                return days
-    return None
+        if not isinstance(expiration, dict) or not expiration:
+            continue
+        days = expiration.get('Days')
+        expires_on = expiration.get('Date')
+        rules.append(
+            LifecycleExpirationRule(
+                rule_id=str(rule.get('ID', '')),
+                prefix=_rule_prefix(rule),
+                days=days if isinstance(days, int) else None,
+                expires_on=str(expires_on) if expires_on is not None else None,
+            )
+        )
+    return tuple(rules)
+
+
+def _covers_protected_prefix(prefix: str) -> bool:
+    """Проверить, может ли expiration-префикс удалить users/ или product/."""
+    normalized = prefix.lstrip('/')
+    if not normalized:
+        return True
+    return any(normalized == root.rstrip('/') or normalized.startswith(root) for root in _PROTECTED_ROOTS)
+
+
+def _unsafe_expiration_rules(
+    rules: tuple[LifecycleExpirationRule, ...],
+) -> tuple[LifecycleExpirationRule, ...]:
+    """Вернуть включённые expiration-правила, покрывающие постоянные данные."""
+    return tuple(rule for rule in rules if _covers_protected_prefix(rule.prefix))
+
+
+def _format_unsafe_rules(rules: tuple[LifecycleExpirationRule, ...]) -> str:
+    """Кратко перечислить опасные правила без ключей и endpoint."""
+    parts: list[str] = []
+    for rule in rules:
+        label = rule.rule_id or 'без-id'
+        expiry = f'{rule.days}d' if rule.days is not None else (rule.expires_on or 'date')
+        prefix = rule.prefix or '<весь бакет>'
+        parts.append(f'{label}:{prefix}:{expiry}')
+    return ', '.join(parts)
+
+
+def _check_lifecycle(client: Any, config: StorageConfig) -> int:
+    """Проверить отсутствие опасного lifecycle без изменения бакета."""
+    rules = _lifecycle_expiration_rules(client, config.s3.bucket)
+    unsafe = _unsafe_expiration_rules(rules)
+    if unsafe:
+        print(
+            f'lifecycle: unsafe expiration covers users/ or product/: {_format_unsafe_rules(unsafe)}',
+            flush=True,
+        )
+        return _FAILED
+    if not rules:
+        print('lifecycle: none', flush=True)
+    else:
+        print('lifecycle: ok', flush=True)
+    return _OK
 
 
 def _check(client: Any, config: StorageConfig) -> int:
-    """Проверить бакет и TTL без записи."""
-    if not _bucket_exists(client, config.bucket):
+    """Проверить бакет и отсутствие глобального TTL без записи."""
+    if not _bucket_exists(client, config.s3.bucket):
         print('bucket: missing', flush=True)
         return _FAILED
     print('bucket: exists', flush=True)
-    days = _lifecycle_days(client, config.bucket)
-    if days is None:
-        print('lifecycle: missing', flush=True)
-        return _FAILED
-    if days != config.ttl_days:
-        print(f'lifecycle: expiration {days}d, expected {config.ttl_days}d', flush=True)
-        return _FAILED
-    print(f'lifecycle: expiration {days}d', flush=True)
-    return _OK
+    return _check_lifecycle(client, config)
 
 
 def _wait_for_endpoint(operation: Callable[[], None], timeout: float) -> None:
@@ -251,30 +288,34 @@ def _wait_for_endpoint(operation: Callable[[], None], timeout: float) -> None:
 
 def safe_message(exc: BaseException, config: StorageConfig | None) -> str:
     """Убрать из текста ошибки ключи и endpoint перед печатью."""
-    message = sanitize_error(exc, config.endpoint_url if config else '')
+    endpoint = config.s3.endpoint_url if config is not None else ''
+    message = sanitize_error(exc, endpoint)
     if config is not None:
-        for secret in (config.secret_key, config.access_key):
+        for secret in (
+            config.s3.secret_key.get_secret_value(),
+            config.s3.access_key.get_secret_value(),
+        ):
             if secret:
                 message = message.replace(secret, '<secret>')
     return message
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    """Разобрать аргументы CLI; значения по умолчанию — из env."""
+    """Разобрать аргументы CLI; значения по умолчанию — из окружения."""
     parser = argparse.ArgumentParser(
         prog='storage_init.py',
-        description='Создать бакет S3 и lifecycle исходных байтов объектов (idempotent).',
+        description='Создать общий S3-бакет и проверить отсутствие глобального lifecycle (idempotent).',
     )
     parser.add_argument('--endpoint-url', help='S3 endpoint; по умолчанию STORAGE_S3__ENDPOINT_URL')
-    parser.add_argument('--bucket', help=f'S3 bucket; по умолчанию STORAGE_S3__BUCKET или {DEFAULT_BUCKET}')
+    parser.add_argument('--bucket', help='S3 bucket; по умолчанию STORAGE_S3__BUCKET')
     parser.add_argument('--access-key', help='access key; по умолчанию STORAGE_S3__ACCESS_KEY')
     parser.add_argument('--secret-key', help='secret key; по умолчанию STORAGE_S3__SECRET_KEY')
-    parser.add_argument('--region', help=f'регион; по умолчанию STORAGE_S3__REGION или {DEFAULT_REGION}')
+    parser.add_argument('--region', help='регион; по умолчанию STORAGE_S3__REGION')
     parser.add_argument(
         '--ttl-days',
         type=int,
-        default=_int_env('STORAGE_TTL_DAYS', DEFAULT_TTL_DAYS),
-        help='срок жизни исходных байтов, дней',
+        default=None,
+        help='заявленный срок исходных байтов в приложении; lifecycle бакета не задаёт',
     )
     parser.add_argument('--timeout', type=float, default=DEFAULT_TIMEOUT, help='ожидание доступности S3, сек')
     parser.add_argument('--check', action='store_true', help='только проверить бакет и lifecycle')
@@ -287,12 +328,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = _parse_args(argv)
         config = _config_from_args(args)
-        client = build_client(config)
+        client = build_client(config, timeout=args.timeout)
         if args.check:
             return _check(client, config)
-        _wait_for_endpoint(lambda: _ensure_bucket(client, config), config.timeout)
-        _wait_for_endpoint(lambda: _put_lifecycle(client, config), config.timeout)
-        return _OK
+        _wait_for_endpoint(lambda: _ensure_bucket(client, config), args.timeout)
+        return _check_lifecycle(client, config)
     except StorageConfigError as exc:
         print(f'[ERROR] {safe_message(exc, config)}', file=sys.stderr)
         return _CONFIG_ERROR

@@ -21,22 +21,28 @@ import asyncio
 import hashlib
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
+
+from deepagents.middleware.skills import SkillsMiddleware
 
 from src.agent_core.agents.factory import build_agent
 from src.agent_core.mcp.policy import tool_alias
 from src.agent_core.mcp.settings import MCPConfig
+from src.agent_core.models.capabilities import ReasoningCapability
 from src.agent_core.models.errors import ProviderConfigError
 from src.application.errors import InvalidCommandError
+from src.bootstrap.agents.user_skills import with_user_skills_backend
 from src.bootstrap.tools.mcp_tool_search import with_mcp_tool_search
+from src.bootstrap.tools.skill_tool_disclosure import DeferredToolGateMiddleware, with_deferred_skill_tools
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools, user_server_alias
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from langchain_core.language_models import BaseChatModel
 
+    from src.agent_core.agents.settings import AgentSpec
     from src.agent_core.registry import AgentRegistry
     from src.agent_core.registry.registry import AgentHandle
     from src.application.llm.service import UserLLMProviderService
@@ -53,10 +59,9 @@ _log = get_logger(__name__)
 #: Сколько пользовательских графов держать в памяти процесса.
 _MAX_CACHED_AGENTS = 16
 
-#: Ключ кэша: спека, владелец, провайдер, модель, ревизия каталога, хэш ключа
-#: и поколение DI-привязки. Граф навсегда захватывает middleware, поэтому после
-#: перепривязки deps старый handle не должен выдаваться из кэша.
-type _CacheKey = tuple[str, str, str, str, str, str, int]
+#: Ключ кэша: спека, владелец, провайдер, модель, ревизия каталога, хэш ключа,
+#: поколение DI-привязки и отпечаток метаданных модели (смена окна/reasoning пересобирает стек).
+type _CacheKey = tuple[str, str, str, str, str, str, int, str]
 
 
 @dataclass(slots=True)
@@ -70,7 +75,7 @@ class _Entry:
 class UserAgentProvider:
     """Разрешает `AgentHandle` с учётом MCP-инструментов конкретного пользователя."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - явный DI каталога, модели и MCP-конфига
         self,
         *,
         registry: AgentRegistry,
@@ -80,7 +85,12 @@ class UserAgentProvider:
         model_builder: Callable[[str, str, str], BaseChatModel] | None = None,
         user_llm: UserLLMProviderService | None = None,
         builtin_providers: frozenset[str] = frozenset(),
+        mcp_config: MCPConfig | None = None,
         max_entries: int = _MAX_CACHED_AGENTS,
+        file_memory_active: bool = False,
+        user_memory_backend_factory: Callable[[str], Any] | None = None,
+        user_skills_active: bool = False,
+        user_skills_backend_factory: Callable[[str], Any] | None = None,
     ) -> None:
         """Собрать провайдер.
 
@@ -93,7 +103,18 @@ class UserAgentProvider:
                 по умолчанию используется `LLMConfig` процесса.
             user_llm: Каталог пользовательских LLM-провайдеров.
             builtin_providers: Имена провайдеров из `LLMConfig`.
+            mcp_config: Конфигурация MCP процесса; при `None` загружается
+                `MCPConfig.load()` на сборке графа. Единый владелец
+                `user_timeout_sec` и флагов tool-search.
             max_entries: Предел кэша пользовательских графов.
+            file_memory_active: Включена ли файловая память (`FileMemoryConfig.enabled`).
+            user_memory_backend_factory: Фабрика per-user `BackendProtocol` с
+                `/memory/`; обязательна для агентов с `capabilities.user_memory`
+                при активной файловой памяти.
+            user_skills_active: Активны ли пользовательские скиллы политикой.
+            user_skills_backend_factory: Фабрика per-user `BackendProtocol` с
+                `/skills/user/` для агентов с `capabilities.user_skills`; при
+                отсутствии используется `user_memory_backend_factory`.
         """
         self._registry = registry
         self._service = service
@@ -102,9 +123,14 @@ class UserAgentProvider:
         self._model_builder = model_builder or _default_model_builder
         self._user_llm = user_llm
         self._builtin_providers = frozenset(builtin_providers)
+        self._mcp_config = mcp_config
         self._max_entries = max(1, max_entries)
         self._entries: OrderedDict[_CacheKey, _Entry] = OrderedDict()
         self._locks: dict[_CacheKey, asyncio.Lock] = {}
+        self._file_memory_active = file_memory_active
+        self._user_memory_backend_factory = user_memory_backend_factory
+        self._user_skills_active = user_skills_active
+        self._user_skills_backend_factory = user_skills_backend_factory
 
     async def resolve(
         self,
@@ -134,11 +160,14 @@ class UserAgentProvider:
                 )
                 exposed = []
         selected = bool(provider or model or api_key)
-        if not exposed and not selected:
+        requires_user_scope = self._needs_user_memory(base_spec, user_id) or self._needs_user_skills(base_spec, user_id)
+        if not exposed and not selected and not requires_user_scope:
             return await self._registry.get_handle(agent_id)
+        capability = await self._model_capability(base_spec=base_spec, provider=provider, model=model)
         key_hash = hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:16] if api_key else ''
         generation = self._registry.binding_generation
-        key = (agent_id, user_id, provider, model, revision, key_hash, generation)
+        capability_key = _capability_fingerprint(capability)
+        key = (agent_id, user_id, provider, model, revision, key_hash, generation, capability_key)
         cached = self._entries.get(key)
         if cached is not None:
             await self._revalidate(
@@ -169,6 +198,7 @@ class UserAgentProvider:
                 provider=provider,
                 model=model,
                 api_key=api_key,
+                capability=capability,
             )
             await self._revalidate(
                 key=key,
@@ -214,6 +244,14 @@ class UserAgentProvider:
         clear_catalog = getattr(self._service, 'clear_cache', None)
         if callable(clear_catalog):
             clear_catalog()
+
+    def _needs_user_memory(self, spec: Any, user_id: str) -> bool:
+        """Нужен ли per-user backend с `/memory/` для этой спеки и владельца."""
+        return self._file_memory_active and bool(user_id) and bool(spec.capabilities.user_memory)
+
+    def _needs_user_skills(self, spec: Any, user_id: str) -> bool:
+        """Нужен ли per-user backend с `/skills/user/` для этой спеки и владельца."""
+        return self._user_skills_active and bool(user_id) and bool(spec.capabilities.user_skills)
 
     def _is_user_provider(self, provider: str) -> bool:
         """Отличить пользовательский провайдер от встроенного профиля процесса."""
@@ -284,6 +322,61 @@ class UserAgentProvider:
             raise InvalidCommandError('Провайдер выключен.')
         return entity
 
+    async def _model_capability(
+        self,
+        *,
+        base_spec: AgentSpec,
+        provider: str,
+        model: str,
+    ) -> ReasoningCapability | None:
+        """Разрешить capability выбранной модели для runtime-порогов и reasoning."""
+        if self._user_llm is None:
+            return None
+        effective_provider = (provider or base_spec.provider or '').strip()
+        if not effective_provider:
+            return None
+        try:
+            capability = await self._user_llm.resolve_capability(provider=effective_provider, model=model)
+        except Exception as exc:  # noqa: BLE001 - каталог метаданных не блокирует запуск
+            _log.warning(
+                'capability модели не разрешена: граф собирается по profile/статике',
+                extra={
+                    'agent': base_spec.name,
+                    'provider': effective_provider,
+                    'model': model,
+                    'error_type': type(exc).__name__,
+                },
+            )
+            return None
+        supported = capability.reasoning_supported
+        if supported is None:
+            # Неизвестный reasoning не подменяем ложным отказом; контекстное окно
+            # всё ещё полезно для суммаризации и ContextEditing.
+            if capability.context_window is None:
+                return None
+            return ReasoningCapability(
+                supported=False,
+                reasoning_known=False,
+                context_window=capability.context_window,
+                vision=capability.vision,
+                tools=capability.tools,
+                source='unknown',
+                source_ref='catalog',
+            )
+        return ReasoningCapability(
+            supported=supported,
+            levels=tuple(capability.reasoning_levels) if supported else (),
+            default=capability.reasoning_default if supported else None,
+            toggle=bool(capability.reasoning_toggle) if supported else False,
+            budget=capability.reasoning_budget if supported else None,
+            source='manual',
+            source_ref='catalog',
+            context_window=capability.context_window,
+            vision=capability.vision,
+            tools=capability.tools,
+            reasoning_known=True,
+        )
+
     async def _build(
         self,
         *,
@@ -293,15 +386,18 @@ class UserAgentProvider:
         provider: str,
         model: str,
         api_key: str,
+        capability: ReasoningCapability | None = None,
     ) -> AgentHandle:
         """Собрать граф: базовая спека + инструменты пользователя + выбранная модель."""
         base = self._registry.get_spec(agent_id)
+        mcp_config = self._mcp_config or MCPConfig.load()
         tools = (
             build_user_mcp_tools(
                 exposed=exposed,
                 credentials=self._credentials,
                 audit=self._audit,
                 grant_check=self._service.tool_allowed,
+                timeout_sec=mcp_config.user_timeout_sec,
             )
             if exposed
             else ()
@@ -312,17 +408,40 @@ class UserAgentProvider:
                 name = tool_alias(user_server_alias(item.server_name), str(item.tool.name))
                 interrupt_on[name] = True
         final_tools = (*base.tools, *tools)
+        needs_memory = self._needs_user_memory(base, user_id)
+        needs_skills = self._needs_user_skills(base, user_id)
         updates: dict[str, Any] = {
             'tools': final_tools,
             'capabilities': base.capabilities.model_copy(update={'interrupt_on': interrupt_on}),
         }
+        backend_updated = False
+        if needs_memory or needs_skills:
+            factory = (
+                self._user_skills_backend_factory
+                if needs_skills and self._user_skills_backend_factory is not None
+                else self._user_memory_backend_factory
+            )
+            if factory is None:
+                message = (
+                    'per-user backend памяти не настроен: граф собран без /memory/'
+                    if needs_memory
+                    else 'per-user backend пользовательских скиллов не настроен: граф собран без /skills/user/'
+                )
+                _log.error(message, extra={'agent': agent_id, 'user_id': user_id})
+            else:
+                updates['backend'] = factory(user_id)
+                backend_updated = True
         if provider:
             updates['provider'] = provider
         if model:
             updates['model_params'] = {**base.model_params, 'model': model}
-        mcp_config = MCPConfig.load()
+        spec = base.model_copy(update=updates)
+        if backend_updated:
+            if needs_skills:
+                spec = with_user_skills_backend(spec, updates['backend'])
+            spec = _rebind_custom_skill_middleware(spec, bundle=base.tools)
         spec = with_mcp_tool_search(
-            base.model_copy(update=updates),
+            spec,
             final_tools,
             tool_search_enabled=mcp_config.tool_search_enabled,
             tool_search_native_enabled=mcp_config.tool_search_native_enabled,
@@ -340,6 +459,8 @@ class UserAgentProvider:
             checkpointer=self._registry.default_checkpointer,
             store=self._registry.default_store,
             deps=self._registry.middleware_deps,
+            context_window=capability.context_window if capability is not None else None,
+            reasoning_capability=capability,
         )
 
     async def _chat_model(
@@ -371,6 +492,47 @@ class UserAgentProvider:
                 'Не удалось собрать модель. Проверьте ключ и модель в настройках.',
                 details={'provider': provider},
             ) from exc
+
+
+def _rebind_custom_skill_middleware(spec: AgentSpec, *, bundle: Sequence[Any]) -> AgentSpec:
+    """Перепривязать кастомный `SkillsMiddleware` к per-user backend.
+
+    `with_deferred_skill_tools` создаёт middleware с backend спеки на момент
+    регистрации; per-user граф получает другой `CompositeBackend`, поэтому
+    резолвер и гейт пересобираются с тем же набором инструментов.
+    """
+    extras = tuple(spec.capabilities.extra_middleware)
+    if not any(isinstance(item, SkillsMiddleware) for item in extras):
+        return spec
+    if not spec.capabilities.skills or spec.backend is None:
+        return spec
+    gate = next((item for item in extras if isinstance(item, DeferredToolGateMiddleware)), None)
+    return cast(
+        'AgentSpec',
+        with_deferred_skill_tools(
+            spec,
+            bundle=bundle,
+            native_tool_search_enabled=bool(gate.native_tool_search_enabled) if gate is not None else False,
+        ),
+    )
+
+
+def _capability_fingerprint(capability: ReasoningCapability | None) -> str:
+    """Вернуть стабильный отпечаток метаданных модели для ключа кэша графа."""
+    if capability is None:
+        return ''
+    payload = (
+        capability.context_window,
+        capability.vision,
+        capability.tools,
+        capability.supported,
+        capability.reasoning_known,
+        capability.levels,
+        capability.default,
+        capability.toggle,
+        capability.budget,
+    )
+    return hashlib.sha256(repr(payload).encode('utf-8')).hexdigest()[:16]
 
 
 def _default_model_builder(provider: str, model: str, api_key: str) -> BaseChatModel:

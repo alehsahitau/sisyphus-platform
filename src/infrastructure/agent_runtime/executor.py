@@ -28,6 +28,8 @@ from src.agent_core.agents.delegation_events import bind_delegation_sink, reset_
 from src.agent_core.agents.middlewares.attempts import AttemptRecorder, bind_recorder, reset_recorder
 from src.agent_core.agents.middlewares.degraded import consume_degraded_reason, mark_degraded, reset_degraded
 from src.agent_core.agents.middlewares.loop_guard import reset_loop_guard
+from src.agent_core.agents.settings import checkpoint_durability_of
+from src.agent_core.agents.subagents import bind_usage_ledger, reset_usage_ledger
 from src.agent_core.mcp.run_context import run_credential_scope
 from src.agent_core.prompts import compose_runtime_user_prompt, isolate_untrusted_block
 from src.application.events import (
@@ -42,6 +44,7 @@ from src.application.tool_events import (
     delegation_reasoning_payload,
 )
 from src.infrastructure.agent_runtime.budget import _default_price_resolver
+from src.infrastructure.agent_runtime.fork_context import ForkContextProvider, build_run_graph_input
 from src.infrastructure.agent_runtime.projection import (
     _DelegationStreamSink,
     _ProjectionAccumulator,
@@ -57,8 +60,9 @@ from src.infrastructure.agent_runtime.stream_helpers import (
     _set_span_metrics,
     _set_span_status,
     _split_stream_chunk,
-    _translate_runtime_error,
+    _terminal_failed_event,
 )
+from src.infrastructure.agent_runtime.usage import UsageLedger
 from src.infrastructure.logging import get_logger, masked_error_detail
 from src.infrastructure.sandbox.context import workspace_scope
 
@@ -117,6 +121,7 @@ class RegistryRunExecutor:
         proposals: ProposalService | None = None,
         pricing: PriceResolver | None = None,
         memory_context_provider: Callable[[str], Awaitable[Any]] | None = None,
+        fork_context_provider: ForkContextProvider | None = None,
         required_tools: frozenset[str] | None = None,
         side_effect_tools: frozenset[str] | None = None,
     ) -> None:
@@ -131,6 +136,7 @@ class RegistryRunExecutor:
             proposals: Сервис durable-предложений для HITL (при `None` пауза без proposal).
             pricing: Резолвер тарифа модели; при `None` используется `LLMConfig.price_for`.
             memory_context_provider: Async-провайдер pinned-контекста памяти по `user_id`.
+            fork_context_provider: Async-провайдер контекста ветки по `(conversation_id, user_id)`.
             required_tools: Инструменты, сбой которых делает результат неполным
                 (`degraded(required_tool_unavailable)`).
             side_effect_tools: Инструменты с побочными эффектами; неизвестный
@@ -150,6 +156,7 @@ class RegistryRunExecutor:
         self._proposals = proposals
         self._pricing = pricing or _default_price_resolver
         self._memory_context_provider = memory_context_provider
+        self._fork_context_provider = fork_context_provider
         self._required_tools = frozenset(required_tools or ())
         self._side_effect_tools = frozenset(side_effect_tools or ())
 
@@ -184,7 +191,11 @@ class RegistryRunExecutor:
             # пользовательский ход не добавляется и memory-блок не дублируется.
             graph_input: Any = None
         else:
-            graph_input = await self._prompt_with_memory(request.prompt, request.user_id)
+            prompt = await self._prompt_with_memory(request.prompt, request.user_id)
+            graph_input = await build_run_graph_input(
+                request, handle, prompt=prompt, fork_context_provider=self._fork_context_provider
+            )
+        durability = checkpoint_durability_of(handle)
         stream = handle.astream(
             graph_input,
             session_id=request.thread_id,
@@ -194,6 +205,7 @@ class RegistryRunExecutor:
             goal_id=request.goal_id,
             stream_mode=list(self._stream_modes),
             reasoning=request.reasoning,
+            metadata={'checkpoint_durability': durability},
         )
         async for event in self._events_from_stream(
             stream,
@@ -269,6 +281,7 @@ class RegistryRunExecutor:
             yield self._terminal_failed(exc)
             return
 
+        durability = checkpoint_durability_of(handle)
         config: RunnableConfig = {
             'recursion_limit': getattr(handle, 'recursion_limit', 0),
             'run_name': f'agent:{handle.name}',
@@ -277,6 +290,7 @@ class RegistryRunExecutor:
                 'run_id': request.run_id,
                 'session_id': request.thread_id,
                 'thread_id': request.thread_id,
+                'checkpoint_durability': durability,
             },
             'tags': list(handle.base_tags),
             'configurable': {
@@ -296,11 +310,17 @@ class RegistryRunExecutor:
             resume_command,
             config=config,
             stream_mode=list(self._stream_modes),
+            durability=durability,
         )
         with trace_context(
             session_id=request.thread_id,
             user_id=request.user_id,
-            metadata={'run_id': request.run_id, 'agent': handle.name, 'resumed': True},
+            metadata={
+                'run_id': request.run_id,
+                'agent': handle.name,
+                'resumed': True,
+                'checkpoint_durability': durability,
+            },
             tags=['resume'],
         ):
             async for event in self._events_from_stream(
@@ -412,16 +432,22 @@ class RegistryRunExecutor:
         recursion_limit: int = 0,
     ) -> AsyncIterator[RuntimeEvent]:
         """Нормализовать поток графа в события (общий путь для старта и resume)."""
+        usage_ledger = UsageLedger(
+            max_total_tokens=max_total_tokens,
+            price_hook=self._pricing,
+            on_budget_exceeded=mark_degraded,
+        )
+        if prior_usage:
+            usage_ledger.seed_root_usage(provider, model_name, prior_usage)
         accumulator = _ProjectionAccumulator(
             required_tools=self._required_tools,
             side_effect_tools=self._side_effect_tools,
             prime_existing=prime_existing,
             hitl_tools=hitl_tools,
+            provider=provider,
+            model_name=model_name,
+            usage_ledger=usage_ledger,
         )
-        if prior_usage:
-            accumulator.input_tokens += int(prior_usage.get('input_tokens') or 0)
-            accumulator.output_tokens += int(prior_usage.get('output_tokens') or 0)
-            accumulator.total_tokens += int(prior_usage.get('total_tokens') or 0)
         started = started - max(0.0, elapsed_before_sec)
         recorder = AttemptRecorder()
         recorder_previous = bind_recorder(recorder)
@@ -429,6 +455,7 @@ class RegistryRunExecutor:
         # субагента ждали бы завершения узла и не приходили в реальном времени.
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         sink_previous = bind_delegation_sink(_DelegationStreamSink(queue, accumulator))
+        ledger_previous = bind_usage_ledger(usage_ledger)
         # MCP-tools читают credential текущего запуска из ContextVar.
         stack = ExitStack()
         stack.enter_context(run_credential_scope(run_id))
@@ -437,6 +464,7 @@ class RegistryRunExecutor:
         reset_degraded()
         reset_loop_guard()
         budget_reason: str | None = None
+        pending_interrupt: tuple[Any, int, str | None, Any] | None = None
         pump = asyncio.create_task(_pump_graph_stream(stream, queue))
         try:
             try:
@@ -446,6 +474,8 @@ class RegistryRunExecutor:
                         break
                     if item_kind == 'error':
                         raise item
+                    if pending_interrupt is not None:
+                        continue
                     if item_kind == 'delegation':
                         for event in self._delegation_events(accumulator, item):
                             yield event
@@ -455,23 +485,10 @@ class RegistryRunExecutor:
                     mode, payload = _split_stream_chunk(chunk)
                     interrupts = _interrupt_count(chunk, payload)
                     if interrupts is not None:
-                        interrupt_events = accumulator.events_for(mode, payload)
-                        accumulator.note_first_token(interrupt_events, started=started)
-                        for event in interrupt_events:
-                            yield event
-                        for event in await self._interrupt_events(
-                            chunk,
-                            run_id=run_id,
-                            conversation_id=conversation_id,
-                            user_id=user_id,
-                            agent_id=agent_id,
-                            interrupts=interrupts,
-                            usage=self._usage_payload(accumulator, provider, model_name),
-                            elapsed_sec=perf_counter() - started,
-                            origin_subagent=accumulator.take_interrupt_origin(),
-                        ):
-                            yield event
-                        return
+                        # Пауза HITL подтверждается после закрытия стрима: барьер
+                        # фоновых checkpoint-записей может поднять ошибку записи.
+                        pending_interrupt = (chunk, interrupts, mode, payload)
+                        continue
                     chunk_events = accumulator.events_for(mode, payload)
                     accumulator.note_first_token(chunk_events, started=started)
                     for event in chunk_events:
@@ -586,9 +603,30 @@ class RegistryRunExecutor:
             # `end` кладёт `finally` pump'а: очередь не отличает конец графа от
             # остановки процесса. Фатальное исключение задачи иначе теряется в
             # `gather(return_exceptions=True)` и run фиксируется как `completed`.
+            await asyncio.gather(pump, return_exceptions=True)
             fatal = self._fatal_pump_error(pump)
             if fatal is not None:
                 raise fatal
+
+            if pending_interrupt is not None:
+                chunk, interrupts, mode, payload = pending_interrupt
+                interrupt_events = accumulator.events_for(mode, payload)
+                accumulator.note_first_token(interrupt_events, started=started)
+                for event in interrupt_events:
+                    yield event
+                for event in await self._interrupt_events(
+                    chunk,
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    interrupts=interrupts,
+                    usage=self._usage_payload(accumulator, provider, model_name),
+                    elapsed_sec=perf_counter() - started,
+                    origin_subagent=accumulator.take_interrupt_origin(),
+                ):
+                    yield event
+                return
 
             if budget_reason is not None:
                 if not pump.done():
@@ -620,6 +658,7 @@ class RegistryRunExecutor:
             # жить после хода: следующий запуск в том же контексте увидел бы чужое.
             reset_recorder(recorder_previous)
             reset_delegation_sink(sink_previous)
+            reset_usage_ledger(ledger_previous)
             stack.close()
             if not pump.done():
                 pump.cancel()
@@ -754,6 +793,7 @@ class RegistryRunExecutor:
         model_name: str = '',
     ) -> str | None:
         """Вернуть причину исчерпания жёсткого бюджета (или `None`)."""
+        accumulator.sync_usage()
         if max_wall_clock_sec is not None and perf_counter() - started > max_wall_clock_sec:
             return 'time_budget'
         if max_total_tokens is not None and accumulator.total_tokens > max_total_tokens:
@@ -763,14 +803,12 @@ class RegistryRunExecutor:
         return None
 
     def _cost_so_far(self, accumulator: _ProjectionAccumulator, provider: str, model_name: str) -> float:
-        """Стоимость уже потраченных токенов по тарифу (0.0 без тарифа)."""
+        """Стоимость уже потраченных токенов родителя по тарифу (0.0 без тарифа)."""
         price = self._pricing(provider, model_name)
         if price is None:
             return 0.0
-        return (
-            accumulator.input_tokens / 1_000_000 * price.input_per_1m
-            + accumulator.output_tokens / 1_000_000 * price.output_per_1m
-        )
+        input_tokens, output_tokens = accumulator.cost_tokens()
+        return input_tokens / 1_000_000 * price.input_per_1m + output_tokens / 1_000_000 * price.output_per_1m
 
     def _apply_budgets(
         self,
@@ -831,17 +869,15 @@ class RegistryRunExecutor:
         provider: str,
         model_name: str,
     ) -> dict[str, float | int] | None:
-        """Собрать usage и, если настроен тариф, стоимость запуска."""
+        """Собрать usage и, если настроен тариф, стоимость root-токенов запуска."""
         usage = accumulator.usage_payload()
         if usage is None:
             return None
         price = self._pricing(provider, model_name)
         if price is None:
             return dict(usage)
-        cost = (
-            usage['input_tokens'] / 1_000_000 * price.input_per_1m
-            + usage['output_tokens'] / 1_000_000 * price.output_per_1m
-        )
+        input_tokens, output_tokens = accumulator.cost_tokens()
+        cost = input_tokens / 1_000_000 * price.input_per_1m + output_tokens / 1_000_000 * price.output_per_1m
         return {**usage, 'cost_usd': round(cost, 6)}
 
     @staticmethod
@@ -957,16 +993,7 @@ class RegistryRunExecutor:
     @staticmethod
     def _terminal_failed(exc: BaseException, *, details: dict[str, Any] | None = None) -> RuntimeEvent:
         """Собрать терминальное событие со статусом `failed` и типизированной ошибкой."""
-        payload = _translate_runtime_error(exc, details=details).to_payload()
-        _set_span_error(str(payload.get('code') or ''))
-        _set_span_status(RunStatus.FAILED.value)
-        return RuntimeEvent(
-            EventKind.RUN_TERMINAL,
-            {
-                'status': RunStatus.FAILED.value,
-                'error': payload,
-            },
-        )
+        return _terminal_failed_event(exc, details=details)
 
 
-__all__ = ['RegistryRunExecutor']
+__all__ = ['RegistryRunExecutor', '_set_span_error']

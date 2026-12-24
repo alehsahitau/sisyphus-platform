@@ -58,6 +58,20 @@ def test_release_dsn_normalizes_driver_and_adds_search_path() -> None:
     assert 'search_path%3Dlanggraph%2Cpublic' in dsn
 
 
+def test_release_dsn_ignores_removed_schema_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Старый `PERSISTENCE_SCHEMA_NAME` не влияет на release: схема фиксирована."""
+    monkeypatch.setenv('PERSISTENCE_SCHEMA_NAME', 'evil')
+    dsn = _plain_dsn('postgresql://user:pass@localhost:5432/sisyphus_dev')
+
+    assert 'search_path%3Dlanggraph%2Cpublic' in dsn
+    assert 'evil' not in dsn
+
+
+def test_release_grant_schemas_use_canonical_langgraph() -> None:
+    """Release выдаёт DML на app, канонический langgraph и public для расширений."""
+    assert release._GRANT_SCHEMAS == ('app', 'langgraph', 'public')
+
+
 def _fake_which(mapping: dict[str, str]) -> Any:
     """Инъекция поиска исполняемых файлов без обращения к реальному PATH."""
 

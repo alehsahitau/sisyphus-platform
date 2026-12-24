@@ -5,16 +5,69 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from src.domain.llm_provider import LLMCompatibility
+from src.domain.model_brand import infer_model_brand
+
 if TYPE_CHECKING:
     from datetime import datetime
 
 __all__ = [
+    'DEFAULT_LLM_COMPATIBILITY',
+    'LLM_COMPATIBILITY_OPTIONS',
     'AddUserLLMProviderCommand',
     'DeleteUserLLMProviderCommand',
+    'ModelCapability',
+    'ModelDescriptor',
     'ModelOptionView',
     'SetUserLLMProviderEnabledCommand',
     'UserLLMProviderView',
 ]
+
+#: Порядок протоколов в форме настроек и протокол по умолчанию; единый владелец —
+#: доменный `LLMCompatibility`.
+LLM_COMPATIBILITY_OPTIONS: tuple[str, ...] = tuple(item.value for item in LLMCompatibility)
+DEFAULT_LLM_COMPATIBILITY = LLMCompatibility.OPENAI_CHAT.value
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCapability:
+    """Нормализованные метаданные возможностей модели.
+
+    Attributes:
+        context_window: Максимальное входное окно (токены) либо `None` (неизвестно).
+        vision: Поддержка изображений на входе: `True`/`False`/`None` (неизвестно).
+        tools: Поддержка инструментов: `True`/`False`/`None` (неизвестно).
+        reasoning_supported: Поддержка reasoning либо `None` (неизвестно).
+        reasoning_levels: Известные уровни; пустой кортеж — не перечислены.
+        reasoning_default: Уровень по умолчанию, если известен.
+        reasoning_toggle: Можно ли отключить reasoning.
+        reasoning_budget: Диапазон thinking-токенов `(min, max)`.
+        reasoning_source: Источник метаданных (`manual`, `live_api`,
+            `langchain_profile`, `unknown`).
+    """
+
+    context_window: int | None = None
+    vision: bool | None = None
+    tools: bool | None = None
+    reasoning_supported: bool | None = None
+    reasoning_levels: tuple[str, ...] = ()
+    reasoning_default: str | None = None
+    reasoning_toggle: bool = False
+    reasoning_budget: tuple[int, int] | None = None
+    reasoning_source: str = ''
+
+
+@dataclass(frozen=True, slots=True)
+class ModelDescriptor:
+    """Модель каталога провайдера вместе с метаданными capability.
+
+    Attributes:
+        id: Идентификатор модели в терминах провайдера (без префикса профиля).
+        capability: Нормализованные возможности; по умолчанию неизвестны.
+    """
+
+    id: str
+    capability: ModelCapability = field(default_factory=ModelCapability)
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,11 +79,59 @@ class ModelOptionView:
         label: Человекочитаемая подпись.
         preferred: Модель выбрана пользователем как основная у своего провайдера;
             селектор чата выбирает её, когда явного выбора ещё нет.
+        brand: Канонический бренд по идентификатору модели; пусто — не распознан.
+        context_window: Максимальное входное окно (токены) либо `None`.
+        vision: Поддержка изображений: `True`/`False`/`None` (неизвестно).
+        tools: Поддержка инструментов: `True`/`False`/`None` (неизвестно).
+        reasoning_supported: Поддержка reasoning либо `None` (неизвестно).
+        reasoning_levels: Допустимые уровни reasoning; пустой кортеж — неизвестны.
+        reasoning_default: Уровень по умолчанию, если известен.
+        reasoning_toggle: Можно ли выключить reasoning.
+        reasoning_budget: Диапазон thinking-токенов `(min, max)`.
+        reasoning_source: Источник метаданных (или пустая строка, если их нет).
     """
 
     id: str
     label: str
     preferred: bool = False
+    brand: str = ''
+    context_window: int | None = None
+    vision: bool | None = None
+    tools: bool | None = None
+    reasoning_supported: bool | None = None
+    reasoning_levels: tuple[str, ...] = ()
+    reasoning_default: str | None = None
+    reasoning_toggle: bool = False
+    reasoning_budget: tuple[int, int] | None = None
+    reasoning_source: str = ''
+
+    @classmethod
+    def from_capability(
+        cls,
+        *,
+        provider: str,
+        model: str,
+        label: str,
+        preferred: bool = False,
+        capability: ModelCapability | None = None,
+    ) -> ModelOptionView:
+        """Собрать опцию селектора с брендом и метаданными модели."""
+        cap = capability or ModelCapability()
+        return cls(
+            id=f'{provider}:{model}',
+            label=label,
+            preferred=preferred,
+            brand=infer_model_brand(model),
+            context_window=cap.context_window,
+            vision=cap.vision,
+            tools=cap.tools,
+            reasoning_supported=cap.reasoning_supported,
+            reasoning_levels=cap.reasoning_levels,
+            reasoning_default=cap.reasoning_default,
+            reasoning_toggle=cap.reasoning_toggle,
+            reasoning_budget=cap.reasoning_budget,
+            reasoning_source=cap.reasoning_source,
+        )
 
 
 @dataclass(frozen=True, slots=True)

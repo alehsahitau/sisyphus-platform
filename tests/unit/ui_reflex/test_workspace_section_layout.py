@@ -21,10 +21,12 @@ from src.ui_reflex.workspace.components import (
     _history_content,
     _mcp_content,
     _mcp_server_card,
-    _memory_card,
     _memory_content,
     _run_row,
 )
+from src.ui_reflex.workspace.components.memory import _inbox_row
+from src.ui_reflex.workspace.components.memory_history import _diff_line
+from src.ui_reflex.workspace.components.memory_skills import _skill_form
 
 _UNICODE_ESCAPE = re.compile(r'\\u([0-9a-fA-F]{4})')
 
@@ -73,36 +75,6 @@ def _run_item() -> dict[str, str]:
         'needs_resume': '0',
         'is_hitl': '0',
         'detail': '',
-    }
-
-
-def _memory_item(*, is_candidate: str = '0') -> dict[str, str]:
-    """Запись памяти в том виде, в каком её отдаёт `memory_view`."""
-    return {
-        'memory_id': '11111111-2222-3333-4444-555555555555',
-        'logical_id': '11111111-2222-3333-4444-555555555555',
-        'revision': '1',
-        'kind': 'semantic',
-        'kind_label': 'предпочтение',
-        'content': 'Целевые роли: AI Engineer',
-        'value_text': 'AI Engineer',
-        'slot_key': 'target.role',
-        'status': 'candidate' if is_candidate == '1' else 'active',
-        'status_label': 'на подтверждении' if is_candidate == '1' else 'применяется',
-        'confirmation': 'pending',
-        'scope': 'global',
-        'origin': 'user_ui',
-        'is_pinned': '0',
-        'is_candidate': is_candidate,
-        'is_historical': '0',
-        'observed_at': '15.11 06:00',
-        'observed_at_iso': '2026-11-15T06:00:00+00:00',
-        'valid_from': '15.11 06:00',
-        'valid_from_iso': '2026-11-15T06:00:00+00:00',
-        'valid_to': '',
-        'valid_to_iso': '',
-        'source_ref': '',
-        'source_refs_text': '',
     }
 
 
@@ -215,25 +187,8 @@ def test_run_row_keeps_technical_ids_secondary() -> None:
     assert '"data-action":"open-run-chat"' in markup
 
 
-def test_memory_card_keeps_candidate_actions_and_collapses_edit() -> None:
-    """Запись памяти: кандидат подтверждают из строки, правка спрятана в раскрытие."""
-    # Arrange
-    candidate = _memory_card(_memory_item(is_candidate='1'))
-
-    # Act
-    markup = _markup(candidate)
-
-    # Assert
-    assert 'на подтверждении' in markup
-    assert 'common.confirm' in markup
-    assert 'common.reject' in markup
-    assert 'details' in markup
-    assert 'memory-value-11111111-2222-3333-4444-555555555555' in markup
-    assert '"data-action":"delete-memory-confirm"' in markup
-
-
-def test_memory_content_renders_single_empty_state() -> None:
-    """Пустота памяти — одно место: карточка пустого состояния, а не notice."""
+def test_memory_content_has_one_h1_and_honest_disabled_state() -> None:
+    """Память: один `h1`, вкладки и честное выключенное состояние без v1-карточек."""
     # Arrange
     component = _memory_content()
 
@@ -241,12 +196,20 @@ def test_memory_content_renders_single_empty_state() -> None:
     markup = _markup(component)
 
     # Assert
-    assert markup.count('"data-empty-state":"true"') == 1
-    assert 'workspace.memory.empty_title' in markup
+    assert markup.count('as:"h1"') == 1
+    assert 'workspace.memory.title' in markup
+    assert 'workspace.memory.disabled_title' in markup
+    assert 'workspace.memory.tab_files' in markup
+    assert 'workspace.memory.tab_history' in markup
+    assert 'workspace.memory.tab_inbox' in markup
+    assert 'workspace.memory.tab_skills' in markup
+    assert '"data-memory-disabled":"true"' in markup
+    assert 'workspace.memory.filter_all' not in markup
+    assert 'memory_filter' not in markup
 
 
-def test_memory_clear_lives_in_collapsed_danger_block() -> None:
-    """Очистка памяти — свёрнутый danger-блок с вводом подтверждения."""
+def test_memory_controls_use_switches_and_curate_action() -> None:
+    """Управление памятью: тумблеры паузы, текстовые статусы и кнопка куратора."""
     # Arrange
     component = _memory_content()
 
@@ -254,9 +217,31 @@ def test_memory_clear_lives_in_collapsed_danger_block() -> None:
     markup = _markup(component)
 
     # Assert
-    assert 'details' in markup
-    assert 'memory-clear-confirm' in markup
+    assert 'RadixThemesSwitch' in markup
+    assert '"data-memory-switch":"read"' in markup
+    assert '"data-memory-switch":"update"' in markup
+    assert 'workspace.memory.read_switch' in markup
+    assert 'workspace.memory.update_switch' in markup
+    assert 'MemoryState.memory_read_status_label' in markup or 'memory_read_status_label' in markup
+    assert '"data-action":"memory-curate"' in markup
+    assert 'workspace.memory.curate' in markup
+
+
+def test_memory_clear_lives_in_danger_block_with_dialog() -> None:
+    """Очистка памяти — danger-блок с диалогом подтверждения, а не вводом слова."""
+    # Arrange
+    component = _memory_content()
+
+    # Act
+    markup = _markup(component)
+
+    # Assert
+    assert 'details' not in markup
     assert 'workspace.memory.clear_title' in markup
+    assert 'workspace.memory.clear_description' in markup
+    assert '"data-action":"memory-forget"' in markup
+    assert '"data-action":"memory-forget-confirm"' in markup
+    assert 'workspace.memory.clear_placeholder' not in markup
 
 
 def test_mcp_add_form_has_labels_helper_and_single_primary() -> None:
@@ -353,10 +338,12 @@ def test_section_keys_exist_in_both_locales() -> None:
     # Arrange
     keys = (
         'common.empty_state',
-        'workspace.memory.new_rule_label',
-        'workspace.memory.new_rule_hint',
-        'workspace.memory.new_value_label',
-        'workspace.memory.clear_label',
+        'workspace.memory.title',
+        'workspace.memory.disabled_title',
+        'workspace.memory.file_path_label',
+        'workspace.memory.skill_field_name',
+        'workspace.memory.clear_confirm',
+        'workspace.memory.tab_history',
         'workspace.mcp.name_label',
         'workspace.mcp.url_label',
         'workspace.mcp.token_label',
@@ -372,3 +359,73 @@ def test_section_keys_exist_in_both_locales() -> None:
 
     # Assert
     assert missing == []
+
+
+def test_memory_skill_form_uses_only_human_fields() -> None:
+    """Форма скилла: человеческие подписи и поля без slug/frontmatter/technical-ключей."""
+    # Arrange
+    component = _skill_form()
+
+    # Act
+    markup = _markup(component)
+
+    # Assert
+    for field_id in (
+        'memory-skill-name',
+        'memory-skill-description',
+        'memory-skill-when-to-use',
+        'memory-skill-when-not-to-use',
+        'memory-skill-steps',
+        'memory-skill-boundaries',
+        'memory-skill-verification',
+    ):
+        assert f'htmlFor:"{field_id}"' in markup
+        assert f'id:"{field_id}"' in markup
+    for key in (
+        'workspace.memory.skill_field_name',
+        'workspace.memory.skill_field_description',
+        'workspace.memory.skill_field_when_to_use',
+        'workspace.memory.skill_field_when_not_to_use',
+        'workspace.memory.skill_field_steps',
+        'workspace.memory.skill_field_boundaries',
+        'workspace.memory.skill_field_verification',
+    ):
+        assert key in markup
+    assert 'slug' not in markup.lower()
+    assert 'frontmatter' not in markup.lower()
+    assert 'permissions' not in markup.lower()
+
+
+def test_memory_inbox_row_explains_missing_content_and_keeps_delete() -> None:
+    """Отсутствующий текст предложения показан честно, удаление остаётся доступным."""
+    # Arrange
+    item = {
+        'inbox_id': 'inbox-1',
+        'text': '',
+        'content_missing': '1',
+        'created_at': '20.11 10:00',
+        'created_at_iso': '2026-11-20T10:00:00+00:00',
+    }
+
+    # Act
+    markup = _markup(_inbox_row(item))
+
+    # Assert
+    assert 'workspace.memory.inbox_content_missing' in markup
+    assert 'workspace.memory.inbox_discard' in markup
+    assert 'discard_memory_inbox_item' in markup
+
+
+def test_memory_diff_line_preserves_signs_and_wraps_long_lines() -> None:
+    """Строка diff помечает вид знаком и переносит длинный текст без обрезки."""
+    # Arrange
+    item = {'row_id': '1', 'kind': 'added', 'text': '+длинная строка'}
+
+    # Act
+    markup = _markup(_diff_line(item))
+
+    # Assert
+    assert '"data-diff-kind":"added"' in markup
+    assert '+длинная строка' in markup
+    assert '["whiteSpace"] : "pre-wrap"' in markup
+    assert '["overflowWrap"] : "anywhere"' in markup

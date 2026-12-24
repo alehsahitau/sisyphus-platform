@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+import pytest
 import scripts.db.db_catalog as catalog_tool
 
 from src.infrastructure.config.retention import RETENTION_DURATION_KEYS, RETENTION_NOTES
@@ -16,6 +19,11 @@ from src.infrastructure.persistence.identity.account_data_registry import (
     DELETION_PATHS,
     DeletionPath,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
 
 _APP_PREFIX = 'app.'
 _LANGGRAPH_PREFIX = 'langgraph.'
@@ -118,3 +126,31 @@ def test_graph_pii_has_sweep_path() -> None:
     assert graph_pii, 'в каталоге нет PII-таблиц langgraph.*'
     for entry in graph_pii:
         assert entry.deletion == 'sweep', f'{entry.name}: ожидался путь удаления sweep'
+
+
+def test_schema_tables_honours_drop_table_in_path_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`DROP TABLE [IF EXISTS]` снимает таблицу из итоговой схемы в порядке путей."""
+    # Arrange: create в раннем файле, drop в позднем и повторный drop без create.
+    bootstrap = tmp_path / 'bootstrap'
+    migrations = tmp_path / 'migrations'
+    bootstrap.mkdir()
+    migrations.mkdir()
+    (bootstrap / '010_langgraph.sql').write_text(
+        'CREATE TABLE langgraph.checkpoints (id TEXT);',
+        encoding='utf-8',
+    )
+    (migrations / '080_domain.sql').write_text(
+        'CREATE TABLE app.removed (id TEXT);\nCREATE TABLE app.kept (id TEXT);',
+        encoding='utf-8',
+    )
+    (migrations / '340_drop.sql').write_text(
+        'DROP TABLE IF EXISTS app.removed;\nDROP TABLE IF EXISTS app.never_created;',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(catalog_tool, 'SCHEMA_SOURCES', (migrations, bootstrap))
+
+    # Act
+    schema = catalog_tool.schema_tables()
+
+    # Assert
+    assert schema == {'app': {'kept'}, 'langgraph': {'checkpoints'}}

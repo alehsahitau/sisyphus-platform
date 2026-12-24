@@ -16,6 +16,9 @@ _SRC = _ROOT / 'src'
 #: Константы, у которых должен быть ровно один модуль-владелец.
 _SINGLE_SOURCE = (
     'FIRST_ERROR_STATUS',
+    'MAX_RESULTS_PER_CALL',
+    'MAX_SEARCH_DOMAINS',
+    'MAX_SEARCH_QUERY_CHARS',
     'MAX_DECISION_COMMENT_CHARS',
     'MAX_IDEMPOTENCY_KEY_CHARS',
     'MAX_NEXT_LENGTH',
@@ -76,3 +79,21 @@ def test_write_limits_reuse_application_bounds() -> None:
     assert write_limits.MAX_TURN_PROMPT_CHARS is turn.MAX_TURN_PROMPT_CHARS
     assert write_limits.MAX_IDEMPOTENCY_KEY_CHARS is api_limits.MAX_IDEMPOTENCY_KEY_CHARS
     assert write_limits.MAX_DECISION_COMMENT_CHARS is approval_limits.MAX_DECISION_COMMENT_CHARS
+
+
+def test_search_schema_policy_and_config_share_limits() -> None:
+    """Схема инструмента, SearchPolicy и SearchConfig берут лимиты из одного модуля."""
+    from src.application.search import limits as search_limits  # noqa: PLC0415 - проверяется связь модулей
+    from src.application.search.service import SearchPolicy  # noqa: PLC0415 - проверяется связь модулей
+    from src.bootstrap.tools.search_tools import SearchArgs  # noqa: PLC0415 - проверяется связь модулей
+    from src.infrastructure.search.settings import SearchConfig  # noqa: PLC0415 - проверяется связь модулей
+
+    policy = SearchPolicy()
+    schema = SearchArgs.model_json_schema()
+    properties = schema['properties']
+
+    assert policy.max_query_chars == search_limits.DEFAULT_MAX_SEARCH_QUERY_CHARS
+    assert policy.results_per_call == search_limits.DEFAULT_RESULTS_PER_CALL
+    assert SearchConfig.model_fields['max_query_chars'].default == search_limits.DEFAULT_MAX_SEARCH_QUERY_CHARS
+    assert properties['query']['maxLength'] == search_limits.MAX_SEARCH_QUERY_CHARS
+    assert properties['include_domains']['maxItems'] == search_limits.MAX_SEARCH_DOMAINS

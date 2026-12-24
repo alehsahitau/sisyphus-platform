@@ -118,7 +118,8 @@ async def test_shared_state_loads_frozen_page(monkeypatch: pytest.MonkeyPatch) -
     assert state.conversation_title == 'Разбор задачи'
     assert [item['text'] for item in state.messages] == ['Разбери задачу', 'Готово']
     assert state.messages[1]['caveat'] == 'проверка не выполнена'
-    assert state.shared_at_label == '02.11.2026 12:00'
+    assert state.shared_at_label == '02.11 12:00'
+    assert state.shared_at_iso == _NOW.isoformat()
     assert state.has_messages is True
 
 
@@ -165,7 +166,7 @@ async def test_shared_state_logs_rejection_code_without_token(monkeypatch: pytes
 
 @pytest.mark.usefixtures('_enable_sharing')
 async def test_shared_state_loads_without_login(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ссылка — capability: неавторизованный получатель видит срез."""
+    """Ссылка — capability: неавторизованный получатель видит срез и остаётся на RU."""
     container = SimpleNamespace(
         ensure_runtime_ready=lambda **_: _none(),
         get_shared_conversation_query=_Query(_page()),
@@ -179,6 +180,31 @@ async def test_shared_state_loads_without_login(monkeypatch: pytest.MonkeyPatch)
     assert state.notice == ''
     assert state.conversation_title == 'Разбор задачи'
     assert [item['text'] for item in state.messages] == ['Разбери задачу', 'Готово']
+
+
+@pytest.mark.usefixtures('_enable_sharing')
+async def test_shared_state_syncs_locale_from_authenticated_principal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EN-сессия получает английские подписи и дату, а не смешанный RU-интерфейс."""
+    container = SimpleNamespace(
+        ensure_runtime_ready=lambda **_: _none(),
+        get_shared_conversation_query=_Query(_page()),
+    )
+    monkeypatch.setattr('src.ui_reflex.chat.share_state.get_app_container', lambda: container)
+
+    async def _get_state(_self: Any, _cls: Any) -> Any:
+        return SimpleNamespace(locale='en')
+
+    monkeypatch.setattr(SharedChatState, 'get_state', _get_state)
+    state = _shared()
+
+    await state.on_load_share()
+
+    assert state.locale == 'en'
+    assert state.shared_at_label == 'Nov 2, 12:00'
+    assert state.shared_at_iso == _NOW.isoformat()
+    assert state.notice == ''
 
 
 async def test_shared_state_honours_disabled_setting(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -200,6 +226,9 @@ def test_shared_page_is_read_only() -> None:
     assert 'Сообщение агенту' not in rendered
     assert 'Send' not in rendered
     assert 'data-chat-input' not in rendered
+    assert 'data-locale' in rendered
+    assert 'SharedChatState' in rendered or 'shared_chat_state' in rendered
+    assert 'shared_at_iso' in rendered
 
 
 async def test_chat_creates_share_link_with_absolute_url(monkeypatch: pytest.MonkeyPatch) -> None:

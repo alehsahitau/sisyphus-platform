@@ -5,9 +5,9 @@ Worker — отдельный процесс: UI только принимает
 Остановка — SIGINT/SIGTERM: текущее чтение потока прерывается, run остаётся
 `running` до reconcile (не подменяется на `cancelled`), новый тик не начинается.
 
-Извлечение памяти — отдельный процесс `src.bootstrap.entrypoints.memory_worker`: run-worker
-только ставит durable job после завершённого запуска, чтобы extraction не
-делил слоты и advisory lock с исполнением.
+Куратор файловой памяти — отдельный процесс `src.bootstrap.entrypoints.memory_worker`:
+он обслуживает плановый/ручной запуск куратора под собственным advisory lock,
+чтобы не делить слоты с исполнением.
 
 Без PostgreSQL worker не стартует: in-memory хранилище не переживает рестарт, и
 «durable» превратилось бы в фикцию.
@@ -56,7 +56,7 @@ async def run_worker(container: AppContainer) -> int:  # noqa: C901 - явные
 
         return await run_task_worker(container)
     # Startup-maintenance не нужен: RunWorker сам делает reconcile на первом
-    # тике, а memory jobs обрабатывает отдельный процесс.
+    # тике, а куратора памяти обслуживает отдельный процесс.
     handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
     worker = container.run_worker
     if not handle.is_postgres or worker is None:

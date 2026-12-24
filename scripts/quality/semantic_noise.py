@@ -46,6 +46,8 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.quality._common import (
     COMMON_EXCLUDED_DIRS,
+    LOG_METHODS,
+    LOG_OWNERS,
     REPO_ROOT,
     Finding,
     is_excluded_project,
@@ -57,8 +59,6 @@ RUN_ERROR_LINES = 4
 #: Форматы, где комментарий начинается с `#` и проверяется на блоки N2/N1b.
 SCANNED_SUFFIXES = frozenset({'.py', '.toml', '.sh'})
 LOG_MESSAGE_SOFT_LIMIT = 110
-LOG_LEVELS = frozenset({'debug', 'info', 'warning', 'error', 'exception', 'critical', 'fatal'})
-LOG_OWNERS = frozenset({'_log', 'log', 'logger'})
 
 #: Ссылки на номера требований, разделов и плана — запрещены всегда.
 NUMBER_REF = re.compile(
@@ -289,7 +289,7 @@ def _run_finding(path: Path, lines: list[str], start: int, length: int) -> Findi
 def _log_message(node: ast.Call) -> str | None:
     """Вернуть строковый литерал первого аргумента, если это вызов лога."""
     func = node.func
-    if not isinstance(func, ast.Attribute) or func.attr not in LOG_LEVELS:
+    if not isinstance(func, ast.Attribute) or func.attr not in LOG_METHODS:
         return None
     owner = func.value
     if not isinstance(owner, ast.Name) or owner.id not in LOG_OWNERS:

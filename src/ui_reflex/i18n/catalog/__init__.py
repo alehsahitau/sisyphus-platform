@@ -29,9 +29,13 @@ __all__ = [
     'DEFAULT_LOCALE',
     'KEYS',
     'LOCALES',
+    'LOCALE_LABEL_KEYS',
     'catalog_for',
     'resolve',
 ]
+
+#: Ключ подписи языка: вариант показывается на самом языке, а не на текущем.
+LOCALE_LABEL_KEYS: dict[str, str] = {code: f'settings.language_{code}' for code in LOCALES}
 
 install_catalog_files()
 

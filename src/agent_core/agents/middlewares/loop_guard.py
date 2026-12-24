@@ -47,6 +47,7 @@ from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import ToolMessage
 
 from src.agent_core.agents.middlewares.degraded import mark_degraded
+from src.agent_core.agents.settings import CAPABILITY_DEFAULTS
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -57,7 +58,7 @@ if TYPE_CHECKING:
 _log = get_logger(__name__)
 
 #: Порог одинаковых вызовов, начиная с которого инструмент блокируется.
-DEFAULT_LOOP_THRESHOLD = 10
+DEFAULT_LOOP_THRESHOLD = CAPABILITY_DEFAULTS.loop_guard_threshold
 
 #: Минимальный осмысленный порог: один вызов ещё не повтор.
 MIN_LOOP_THRESHOLD = 2

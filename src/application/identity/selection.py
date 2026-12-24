@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from src.application.llm.capabilities import ALLOWED_REASONING_EFFORTS, normalize_reasoning_level
 from src.application.shared.dto import SelectionRequest, SelectionResult, SelectionSource
 from src.domain.llm_provider import PROVIDER_ID_PATTERN
 
@@ -15,9 +16,6 @@ if TYPE_CHECKING:
 
 #: Префикс команды выбора агента (`agent.select.<agent_id>`).
 STARTER_AGENT_COMMAND_PREFIX = 'agent.select.'
-
-#: Разрешённые значения уровня рассуждений.
-ALLOWED_REASONING_EFFORTS: frozenset[str] = frozenset({'auto', 'high', 'low'})
 
 #: Допустимый идентификатор модели: буквы, цифры, точка, дефис, слэш, двоеточие.
 _MODEL_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
@@ -80,7 +78,7 @@ class ResolveAgentSelectionUseCase:
 
         modes = request.modes or {}
         provider, model = self._resolve_model(modes, spec)
-        reasoning = (modes.get('reasoning') or 'auto').strip().lower()
+        reasoning = normalize_reasoning_level(modes.get('reasoning'))
         if reasoning not in ALLOWED_REASONING_EFFORTS:
             raise ValueError(f'Недопустимый режим reasoning в modes: {reasoning!r}')
 

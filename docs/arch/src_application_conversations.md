@@ -6,10 +6,12 @@
 
 ```text
 src/application/conversations/
-├── dto.py          # ConversationRecord/MessageRecord, RunRef, ConversationState, Summary, MessagePage
-├── ports.py        # ConversationRepositoryPort + read-модель, share/feedback-порты
-├── read_models.py  # ConversationSnapshot: согласованные части открытия
-├── queries.py      # ListConversationSummariesQuery, GetConversationMessagesQuery
+├── dto.py          # ConversationRecord/MessageRecord, ConversationForkView/Record, RunRef, State, Summary, Page
+├── ports.py        # ConversationRepositoryPort + read-модель, share/feedback/fork-порты
+├── read_models.py  # ConversationSnapshot: согласованные части открытия, включая fork
+├── queries.py      # ListConversationSummariesQuery, GetConversationMessagesQuery, GetConversationPageQuery
+├── fork.py         # чистые правила ветки: excerpt, normalize контекста, fingerprint, modes
+├── fork_queries.py # GetForkContextQuery для seed контекста ветки
 ├── state.py        # GetConversationStateQuery
 └── snapshot.py     # GetConversationSnapshotQuery
 ```
@@ -66,6 +68,32 @@ TUI/CLI не увидит ответ без запуска или запуск �
 
 `ConversationRepositoryPort.list_messages_before` реализует строгий курсор в
 PostgreSQL и in-memory двойнике.
+
+## Ветка разговора (fork)
+
+`StartForkedTurnUseCase` (`application/runs/fork_turn.py`) принимает первый ход
+новой ветки лениво, только по `send` из UI:
+
+- `source_conversation_id` и `source_run_id` проверяются по владельцу; cut-off —
+  финальный `assistant`-ответ этого запуска, контекст — все сообщения источника
+  до `cutoff.seq`, нормализованные в пары `(user|assistant, content)` без
+  рассуждений, инструментов, HITL и квитанций (`normalize_fork_context`);
+- новый `conversation_id`/`thread_id` генерирует сервер; клиент их не присылает;
+- в одной транзакции приёма пишутся запуск, `app.run_inputs`, сообщение
+  пользователя, запись `app.conversation_forks` и запись `app.messages`; сбой
+  любой записи откатывает все;
+- повтор `(source_conversation_id, idempotency_key)` возвращает существующий
+  запуск после сверки `command_fingerprint`, а тот же ключ с другой командой
+  даёт `IdempotencyConflictError` (409); конкурентные повторы сериализуются
+  advisory lock;
+- `source_title` и `source_excerpt` (≤280 символов) питают карточку ветки;
+  идентификаторы источника в `ConversationForkView` не отдаются;
+- `GetConversationPageQuery` и `ConversationSnapshot` несут `fork`, а
+  `GetForkContextQuery` отдаёт снимок исполнителю только владельцу ветки
+  (`actor_user_id` сверяется с `ConversationRecord.user_id`, чужой id даёт
+  `ForbiddenError`): `RegistryRunExecutor` на первом не-resume запуске с пустым
+  checkpoint подаёт сообщения ветки перед новым prompt; при непустом checkpoint,
+  ошибке чтения или resume seed не применяется.
 
 ## Список разговоров
 

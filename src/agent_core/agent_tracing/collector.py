@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from src.agent_core.agent_tracing.ca import resolve_ca_certificate
 from src.agent_core.agent_tracing.errors import TracingNotInstalledError
 from src.infrastructure.http.http_factory import create_async_http_factory
 from src.infrastructure.logging import get_logger
@@ -72,7 +73,7 @@ async def check_collector(config: PhoenixTracingConfig) -> CollectorHealth:
         available, detail = await _probe_http(config)
 
     elapsed = round((perf_counter() - started) * 1000, 2)
-    endpoint = config.health_url if config.protocol != 'grpc' else config.base_url
+    endpoint = config.health_url if config.protocol != 'grpc' else config.traces_url
     _log.debug(
         'проверка коллектора Phoenix завершена',
         extra={'endpoint': endpoint, 'available': available, 'latency_ms': elapsed},
@@ -94,10 +95,16 @@ async def _probe_http(config: PhoenixTracingConfig) -> tuple[bool, str | None]:
     Returns:
         Кортеж «доступен, причина недоступности».
     """
+    resolution = resolve_ca_certificate(config.ca_certificate)
+    if resolution.error is not None:
+        error_type = {'conflict': 'ValueError', 'unreadable': 'PermissionError'}.get(
+            resolution.error, 'FileNotFoundError'
+        )
+        return False, f'{error_type}: {resolution.detail or resolution.error}'
     try:
         verify: bool | ssl.SSLContext = config.base_url.startswith('https://')
-        if config.ca_certificate:
-            verify = ssl.create_default_context(cafile=config.ca_certificate)
+        if resolution.path is not None:
+            verify = ssl.create_default_context(cafile=resolution.path)
     except (OSError, ssl.SSLError) as exc:
         # Недоступный/битый CA не должен ронять процесс при required=false.
         return False, f'{type(exc).__name__}: {exc}'
@@ -117,7 +124,7 @@ async def _probe_http(config: PhoenixTracingConfig) -> tuple[bool, str | None]:
 
 
 async def _probe_tcp(config: PhoenixTracingConfig) -> tuple[bool, str | None]:
-    """Проверить, что gRPC-порт коллектора принимает соединения.
+    """Проверить, что фактический gRPC endpoint коллектора принимает соединения.
 
     Args:
         config: Конфиг трейсинга.
@@ -125,9 +132,15 @@ async def _probe_tcp(config: PhoenixTracingConfig) -> tuple[bool, str | None]:
     Returns:
         Кортеж «доступен, причина недоступности».
     """
-    parsed = urlparse(config.base_url)
+    resolution = resolve_ca_certificate(config.ca_certificate)
+    if resolution.error is not None:
+        error_type = {'conflict': 'ValueError', 'unreadable': 'PermissionError'}.get(
+            resolution.error, 'FileNotFoundError'
+        )
+        return False, f'{error_type}: {resolution.detail or resolution.error}'
+    parsed = urlparse(config.traces_url)
     host = parsed.hostname or 'localhost'
-    port = parsed.port or config.default_grpc_port
+    port = parsed.port or config.effective_grpc_port
     try:
         async with asyncio.timeout(config.probe_timeout):
             _, writer = await asyncio.open_connection(host, port)
@@ -145,9 +158,10 @@ async def launch_local_collector(config: PhoenixTracingConfig) -> CollectorHealt
 
     Сессия живёт внутри процесса приложения: она удобна для локальной отладки, но
     хранит трейсы в памяти и умирает вместе с процессом. Для постоянного
-    инстанса поднимайте отдельный сервис:
+    инстанса поднимайте отдельный сервис (pinned Phoenix v23.2.0; digest — в
+    `compose.prod-like.yml`/`docs/arch/deployment.md`):
 
-        docker run -p 6006:6006 -p 4317:4317 arizephoenix/phoenix:latest
+        docker run -p 6006:6006 -p 4317:4317 arizephoenix/phoenix@sha256:1da28a01ffc354d504210ba015c8feed2830691ba3b7d7142c55fd803e13aa21
 
     Args:
         config: Конфиг трейсинга.

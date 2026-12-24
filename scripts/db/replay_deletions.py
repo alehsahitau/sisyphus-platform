@@ -7,8 +7,9 @@
 Store в одной транзакции).
 
 DSN берётся только из `--dsn` или `REPLAY_DELETIONS_DATABASE_URL`; fallback на
-`DATABASE_URL` запрещён, чтобы replay случайно не пошёл в рабочую БД. Для
-проверки реестра без БД — `--dry-run`.
+`DATABASE_URL` запрещён, чтобы replay случайно не пошёл в рабочую БД. Перед
+чтением DSN загружаются dotenv-файлы стенда (`environment/`), но переменная
+процесса остаётся приоритетнее файла. Для проверки реестра без БД — `--dry-run`.
 
 Коды выхода: 0 — успех, 1 — сбой replay, 2 — ошибка конфигурации или реестра.
 Повторный запуск идемпотентен: отсутствие пользователя не ошибка, tombstone
@@ -27,13 +28,12 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from psycopg_pool import AsyncConnectionPool
-
 # Прямой запуск не имеет корня репозитория в sys.path, а импорты проекта —
 # абсолютные `src.*`; bootstrap возвращает проверенный корень.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from src.application.errors import DeletionLedgerError
+from src.infrastructure.config.env import load_env_file
 from src.infrastructure.logging import setup_logging
 from src.infrastructure.persistence.identity.account_data_postgres import PostgresAccountData
 from src.infrastructure.persistence.identity.deletion_ledger import (
@@ -42,6 +42,7 @@ from src.infrastructure.persistence.identity.deletion_ledger import (
     read_deletion_records,
     unique_user_ids,
 )
+from src.infrastructure.persistence.postgres_pool import open_postgres_pool_for_dsn
 from src.infrastructure.runtime import run_compatible
 
 if TYPE_CHECKING:
@@ -62,19 +63,9 @@ async def _replay_user_ids(user_ids: Sequence[str], *, account_data: Any) -> int
 
 
 async def _replay(dsn: str, user_ids: Sequence[str]) -> int:
-    """Открыть пул, повторить удаления и закрыть соединения."""
-    pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
-        conninfo=dsn,
-        min_size=1,
-        max_size=1,
-        open=False,
-        kwargs={'autocommit': True},
-    )
-    await pool.open(wait=True)
-    try:
+    """Открыть пул с общими kwargs соединения, повторить удаления и закрыть пул."""
+    async with open_postgres_pool_for_dsn(dsn, min_size=1, max_size=1) as pool:
         return await _replay_user_ids(user_ids, account_data=PostgresAccountData(pool=pool))
-    finally:
-        await pool.close()
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -89,7 +80,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Выполнить replay; вернуть код выхода процесса."""
+    """Загрузить dotenv стенда, выполнить replay; вернуть код выхода процесса."""
+    load_env_file()
     args = _parse_args(argv)
     ledger_dir = Path(args.ledger_dir) if args.ledger_dir else ledger_dir_from_env()
     ledger_file = ledger_dir / LEDGER_FILENAME

@@ -44,6 +44,7 @@ from src.agent_core.skills.catalog import LIBRARY_ROOT
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from importlib.resources.abc import Traversable
 
 _log = get_logger(__name__)
@@ -55,14 +56,17 @@ _MAX_GREP_MATCHES = 200
 class PackagedSkillsBackend(BackendProtocol):
     """Статическое дерево `library/`, обслуживаемое в пространстве `/skills/`."""
 
-    def __init__(self, root: Traversable | None = None) -> None:
+    def __init__(self, root: Traversable | None = None, *, read_only_error: str | None = None) -> None:
         """Инициализировать backend поверх каталога библиотеки скиллов.
 
         Args:
             root: Корень дерева; по умолчанию `library/` пакета. Тесты
                 подставляют собственный `Traversable`.
+            read_only_error: Текст отказа записи для конкретного маршрута
+                (например, `/product-memory/`); по умолчанию — про `/skills/`.
         """
         self._root = root if root is not None else files(__package__).joinpath(LIBRARY_ROOT)
+        self._read_only_error = read_only_error or _READ_ONLY_ERROR
 
     def _segments(self, path: str) -> list[str] | None:
         """Разобрать абсолютный POSIX-путь в сегменты; `None` — недопустимый путь."""
@@ -212,21 +216,21 @@ class PackagedSkillsBackend(BackendProtocol):
     def write(self, file_path: str, content: str) -> WriteResult:
         """Отказ: библиотека скиллов поставляется с релизом и неизменяема."""
         del file_path, content
-        return WriteResult(error=_READ_ONLY_ERROR)
+        return WriteResult(error=self._read_only_error)
 
     def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
         """Отказ: библиотека скиллов поставляется с релизом и неизменяема."""
         del file_path, old_string, new_string, replace_all
-        return EditResult(error=_READ_ONLY_ERROR)
+        return EditResult(error=self._read_only_error)
 
     def delete(self, file_path: str) -> DeleteResult:
         """Отказ: библиотека скиллов поставляется с релизом и неизменяема."""
         del file_path
-        return DeleteResult(error=_READ_ONLY_ERROR)
+        return DeleteResult(error=self._read_only_error)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """Отказ для всех файлов: библиотека скиллов неизменяема."""
-        return [FileUploadResponse(path=path, error=_READ_ONLY_ERROR) for path, _content in files]
+        return [FileUploadResponse(path=path, error=self._read_only_error) for path, _content in files]
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         """Скачать файлы библиотеки как bytes (контракт `SkillsMiddleware`)."""
@@ -288,6 +292,7 @@ def build_agent_backend(
     *,
     workspace_backend: BackendProtocol | None = None,
     artifacts_root: str = '/',
+    extra_routes: Mapping[str, BackendProtocol] | None = None,
 ) -> CompositeBackend:
     """Собрать backend продуктовых агентов: workspace + read-only `/skills/`.
 
@@ -298,11 +303,17 @@ def build_agent_backend(
     composition root передаёт `None`, сохраняя graceful degradation до VFS.
     `artifacts_root` переносит offload/summarization во writable volume
     (`/workspace/.sisyphus`), иначе read-only root контейнера отверг бы запись.
+
+    `extra_routes` добавляет read-only маршруты (`/product-memory/`, `/memory/`,
+    `/input/`); `CompositeBackend` выбирает самый длинный префикс.
     """
     default_backend: BackendProtocol = workspace_backend if workspace_backend is not None else StateBackend()
+    routes: dict[str, BackendProtocol] = {'/skills/': PackagedSkillsBackend()}
+    if extra_routes:
+        routes.update(extra_routes)
     return CompositeBackend(
         default=default_backend,
-        routes={'/skills/': PackagedSkillsBackend()},
+        routes=routes,
         artifacts_root=artifacts_root,
     )
 

@@ -20,8 +20,8 @@ async def _none() -> None:
     return None
 
 
-async def _forbidden_principal(*_: Any) -> Any:
-    raise AssertionError('просмотр по ссылке не должен читать сессию')
+async def _forbidden_ensure_valid(*_: Any) -> Any:
+    raise AssertionError('просмотр по ссылке не должен подтверждать сессию')
 
 
 def _page() -> SharedConversationPage:
@@ -42,10 +42,15 @@ def _page() -> SharedConversationPage:
 
 
 @pytest.mark.asyncio
-async def test_shared_page_loads_without_reading_principal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`on_load_share` не обращается к сессии: capability-токена достаточно."""
+async def test_shared_page_loads_without_requiring_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`on_load_share` не подтверждает сессию: capability-токена достаточно."""
     monkeypatch.setattr('src.ui_reflex.chat.share_state._sharing_enabled', lambda: True)
-    monkeypatch.setattr(SharedChatState, 'get_state', _forbidden_principal)
+    anonymous = SimpleNamespace(locale='ru', ensure_valid=_forbidden_ensure_valid)
+
+    async def _get_state(_self: Any, _cls: Any) -> Any:
+        return anonymous
+
+    monkeypatch.setattr(SharedChatState, 'get_state', _get_state)
     container = SimpleNamespace(
         ensure_runtime_ready=lambda **_: _none(),
         get_shared_conversation_query=SimpleNamespace(execute=lambda **_: _page_response()),
@@ -57,6 +62,7 @@ async def test_shared_page_loads_without_reading_principal(monkeypatch: pytest.M
     await state.on_load_share()
 
     assert state.has_error is False
+    assert state.locale == 'ru'
     assert state.conversation_title == 'Срез'
     assert [item['text'] for item in state.messages] == ['Вопрос']
 

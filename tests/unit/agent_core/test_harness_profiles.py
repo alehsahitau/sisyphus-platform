@@ -406,3 +406,26 @@ def test_reregistration_drops_previous_extra_middleware() -> None:
         assert [type(item) for item in after_seq] == [_MiddlewareA]
     finally:
         _reset_harness_profiles()
+
+
+def test_missing_registry_bridge_invalidates_fingerprint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Без pinned-моста fingerprint не обновляется молча: перерегистрация не подтверждена."""
+    from deepagents import HarnessProfile  # noqa: PLC0415 - импорт рядом с использованием
+    from deepagents.profiles.harness.harness_profiles import _HARNESS_PROFILES  # noqa: PLC0415 - очистка тестового ключа
+
+    from src.agent_core.harness import profiles as profiles_module  # noqa: PLC0415 - внутренний счётчик
+
+    _reset_harness_profiles()
+    key = 'test-bridge-missing'
+    try:
+        monkeypatch.setattr(profiles_module, '_harness_registry', lambda: None)
+
+        # Act
+        profiles_module._register_profile(key, HarnessProfile(), fingerprint='fp-without-bridge')
+
+        # Assert: fingerprint инвалидирован, ключ не считается подтверждённым
+        assert key not in profiles_module._REGISTERED_PROFILES
+        assert key not in profiles_module._BASE_PROFILES
+    finally:
+        _HARNESS_PROFILES.pop(key, None)
+        _reset_harness_profiles()

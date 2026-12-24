@@ -17,7 +17,7 @@ from src.agent_core.registry import AgentRegistry
 from src.agent_core.registry.specs import DEFAULT_PRODUCT_SPECS, SUPPORT_ASSISTANT_SPEC
 from src.application.support.constants import SUPPORT_AGENT_ID
 from src.bootstrap.factories.mcp import with_required_tools
-from src.bootstrap.tools.tool_bundles import BUNDLES
+from src.bootstrap.tools.tool_bundles import BUNDLES, FILE_MEMORY_BUNDLES
 from src.bootstrap.tools.tool_catalog import (
     HITL_EXEMPT_SIDE_EFFECTS,
     TOOL_CRITICALITY,
@@ -40,15 +40,15 @@ def test_retryable_side_effect_rejected_for_mounted_spec() -> None:
     """Runtime-allow-list с side-effect инструментом валит сборку смонтированной спеки."""
     container = build_test_container(registry=AgentRegistry())
     spec = container.registry.get_spec('assistant')
-    runtime = AgentRuntimeConfig(capabilities=CapabilityDefaults(retryable_tools=('propose_memory',)))
+    runtime = AgentRuntimeConfig(capabilities=CapabilityDefaults(retryable_tools=('propose_memory_note',)))
 
-    with pytest.raises(ValueError, match='propose_memory'):
+    with pytest.raises(ValueError, match='propose_memory_note'):
         spec.capabilities.resolve_with_runtime(runtime)
 
 
 def test_tool_criticality_covers_every_bundled_tool() -> None:
-    """Каждый инструмент из bundle имеет класс критичности в общем каталоге."""
-    bundled = {name for names in BUNDLES.values() for name in names}
+    """Каждый инструмент из bundle (обычного и файловой памяти) имеет класс критичности."""
+    bundled = {name for mapping in (BUNDLES, FILE_MEMORY_BUNDLES) for names in mapping.values() for name in names}
 
     assert bundled <= set(TOOL_CRITICALITY), sorted(bundled - set(TOOL_CRITICALITY))
 

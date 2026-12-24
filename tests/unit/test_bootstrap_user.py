@@ -10,8 +10,13 @@ import pytest
 
 from src.bootstrap.factories.persistence import ensure_bootstrap_user
 from src.domain.entities import User
+from src.infrastructure.config.app_config import BaseAppConfig, clear_config_cache
+from src.infrastructure.config.runtime_env import RuntimeEnvConfig
+from src.infrastructure.config.secrets import APPLICATION_KEY_ENV, encrypt_value
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from src.agent_core.persistence import PersistenceHandle
     from src.bootstrap.container import AppContainer
 
@@ -42,6 +47,16 @@ def _container(repo: _UserRepo) -> AppContainer:
 
 def _handle() -> PersistenceHandle:
     return cast('PersistenceHandle', SimpleNamespace(is_postgres=False, postgres_runtime=None))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Не читать личный `environment/.env.local` и не кэшировать чужой конфиг."""
+    monkeypatch.setattr(BaseAppConfig, 'env_files', ())
+    monkeypatch.setattr(RuntimeEnvConfig, 'env_files', ())
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 def _set_env(monkeypatch: pytest.MonkeyPatch, *, app_env: str, role: str | None = 'admin') -> None:
@@ -157,3 +172,15 @@ async def test_missing_credentials_is_noop(monkeypatch: pytest.MonkeyPatch) -> N
     await ensure_bootstrap_user(_container(repo), _handle())
 
     assert repo.created == []
+
+
+async def test_encrypted_password_is_decrypted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`enc:`-пароль из окружения расшифровывается типизированным конфигом."""
+    repo = _UserRepo()
+    _set_env(monkeypatch, app_env='local', role='admin')
+    monkeypatch.setenv(APPLICATION_KEY_ENV, 'bootstrap-test-key')
+    monkeypatch.setenv('SISYPHUS_BOOTSTRAP_PASSWORD', encrypt_value(_PASSWORD))
+
+    await ensure_bootstrap_user(_container(repo), _handle())
+
+    assert repo.created[0]['password'] == _PASSWORD

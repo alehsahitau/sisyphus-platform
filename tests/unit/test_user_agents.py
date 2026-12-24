@@ -12,6 +12,7 @@ from langchain_core.tools import StructuredTool
 
 from src.agent_core.agents import AgentCapabilities, AgentSpec, MiddlewareDependencies
 from src.agent_core.mcp.internal import InternalMCPGateway
+from src.agent_core.mcp.settings import MCPConfig
 from src.agent_core.mcp.tools import mcp_tool_metadata
 from src.agent_core.registry import ASSISTANT_ID, AgentRegistry
 from src.agent_core.registry.specs import ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC
@@ -423,3 +424,82 @@ async def test_clear_cache_rebuilds_cached_user_graph(monkeypatch: Any) -> None:
     # Assert: граф пересобран, а не выдан из кэша со старым harness-профилем.
     assert second is not first
     assert len(built) == 2
+
+
+async def test_configured_user_mcp_timeout_reaches_tool_builder(monkeypatch: Any) -> None:
+    """`MCPConfig.user_timeout_sec` из composition root доходит до `build_user_mcp_tools`."""
+    # Arrange
+    service = _Service(tools=[_exposed('list_jobs', MCPToolRisk.READ)])
+    captured: dict[str, Any] = {}
+
+    async def _fake_build(spec: Any, **kwargs: Any) -> Any:
+        del kwargs
+        return object(), spec
+
+    def _capture_tools(**kwargs: Any) -> tuple[Any, ...]:
+        captured.update(kwargs)
+        return (
+            StructuredTool.from_function(
+                coroutine=_fake_tool,
+                name='mcp__user_jobs__list_jobs',
+                description='x',
+                metadata=mcp_tool_metadata('user_jobs'),
+            ),
+        )
+
+    monkeypatch.setattr('src.bootstrap.agents.user_agents.build_agent', _fake_build)
+    monkeypatch.setattr('src.bootstrap.agents.user_agents.build_user_mcp_tools', _capture_tools)
+    config = MCPConfig(
+        enabled=True,
+        user_connectors_enabled=True,
+        user_timeout_sec=2.5,
+        servers=(),
+    )
+    provider = UserAgentProvider(
+        registry=AgentRegistry([ASSISTANT_SPEC]),
+        service=cast('Any', service),
+        credentials=InMemoryMCPCredentialStore(),
+        builtin_providers=frozenset({'ollama'}),
+        model_builder=lambda *_: cast('Any', object()),
+        mcp_config=config,
+    )
+
+    # Act
+    await provider.resolve(_AGENT, _USER)
+
+    # Assert
+    assert captured['timeout_sec'] == 2.5
+
+
+async def test_spec_re_registration_rebuilds_cached_user_graph(monkeypatch: Any) -> None:
+    """Изменение спеки инвалидирует derived-кэш `UserAgentProvider`."""
+    # Arrange: первая сборка пользовательского графа закэширована.
+    service = _Service(tools=[_exposed('list_jobs', MCPToolRisk.READ)])
+    provider, built = _provider(monkeypatch, service)
+    first = await provider.resolve(_AGENT, _USER)
+
+    # Act: та же спека с другим interrupt_on и новым инструментом регистрируется заново.
+    updated = ASSISTANT_SPEC.model_copy(
+        update={
+            'tools': (
+                *ASSISTANT_SPEC.tools,
+                StructuredTool.from_function(coroutine=_fake_tool, name='extra_tool', description='x'),
+            ),
+            'capabilities': ASSISTANT_SPEC.capabilities.model_copy(
+                update={
+                    'interrupt_on': {
+                        **ASSISTANT_SPEC.capabilities.interrupt_on,
+                        'extra_tool': True,
+                    }
+                }
+            ),
+        }
+    )
+    provider._registry.register(updated)
+    second = await provider.resolve(_AGENT, _USER)
+
+    # Assert: граф пересобран из новой спеки, старый handle не выдан.
+    assert second is not first
+    assert len(built) == 2
+    assert built[1].capabilities.interrupt_on['extra_tool'] is True
+    assert any(getattr(tool, 'name', '') == 'extra_tool' for tool in built[1].tools)

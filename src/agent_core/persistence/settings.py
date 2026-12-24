@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import os
 from typing import ClassVar
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr
 
+from src.agent_core.persistence.schema import LANGGRAPH_SCHEMA, LANGGRAPH_SEARCH_PATH
 from src.infrastructure.config import BaseAppConfig, ConfigSection
+from src.infrastructure.config.env import resolve_env_value
 from src.infrastructure.logging import get_logger
 
 _log = get_logger(__name__)
@@ -39,20 +40,18 @@ class PostgresPoolSection(ConfigSection):
 class PersistenceConfig(BaseAppConfig):
     """Конфигурация слоя персистентности LangGraph.
 
-    Читает `config/persistence.toml` и переменные `PERSISTENCE_*` (а также
+    Читает `config/persistence.prod.toml` и переменные `PERSISTENCE_*` (а также
     подхватывает `DATABASE_URL`, если `PERSISTENCE_DSN` не задан явно),
     автоматически нормализуя схему драйвера `postgresql+asyncpg://` в
     совместимый с `psycopg` формат `postgresql://` и выставляя `search_path`.
+    Схема LangGraph зафиксирована (`langgraph`): поля настройки схемы и
+    соответствующего env-флага нет.
 
     Attributes:
         dsn: Строка подключения к PostgreSQL.
-        schema_name: Имя схемы PostgreSQL для таблиц LangGraph.
         auto_setup: Запускать ли `.setup()` при инициализации. В production
             выключается оверлеем `config/persistence.prod.toml`: схему меняет
             release-job, а не UI/worker.
-        allow_in_memory_fallback: Разрешён ли переход на `InMemorySaver` при
-            недоступной БД. По умолчанию `false`: «успешный» ответ в памяти
-            теряется при рестарте, поэтому включать только тестовым процессам.
         pool: Настройки пула соединений `psycopg_pool`; `prepared_statements=false`
             нужно для PgBouncer без поддержки server-side prepared statements.
     """
@@ -61,42 +60,31 @@ class PersistenceConfig(BaseAppConfig):
     model_config = BaseAppConfig.build_config(env_prefix='PERSISTENCE_')
 
     dsn: SecretStr | None = Field(default=None)
-    schema_name: str = Field(default='langgraph', min_length=1)
     auto_setup: bool = True
-    allow_in_memory_fallback: bool = False
     pool: PostgresPoolSection = Field(default_factory=PostgresPoolSection)
-
-    @field_validator('schema_name')
-    @classmethod
-    def _validate_schema_name(cls, value: str) -> str:
-        """Проверить, что имя схемы является безопасным SQL-идентификатором.
-
-        Args:
-            value: Имя схемы БД.
-
-        Returns:
-            Очищенное имя схемы.
-
-        Raises:
-            ValueError: Если имя содержит недопустимые символы.
-        """
-        cleaned = value.strip()
-        if not cleaned.replace('_', '').isalnum() or cleaned[0].isdigit():
-            raise ValueError(f'Некорректное имя схемы PostgreSQL: {value!r}')
-        return cleaned
 
     def resolved_raw_dsn(self) -> str:
         """Вернуть исходный DSN из `PERSISTENCE_DSN` или `DATABASE_URL`.
+
+        `PERSISTENCE_DSN` уже прошёл источники `BaseAppConfig` и расшифровку
+        `enc:`; запасной `DATABASE_URL` читается тем же resolver'ом (процесс →
+        dotenv стенда → расшифровка), поэтому не теряется без `load_env_file`.
 
         Returns:
             Строка подключения к PostgreSQL.
 
         Raises:
             ValueError: Если не задан ни `PERSISTENCE_DSN`, ни `DATABASE_URL`.
+            SecretsKeyMissingError: `DATABASE_URL` зашифрован, но нет `APPLICATION_KEY`.
+            SecretsDecryptError: `APPLICATION_KEY` не подходит к `DATABASE_URL`.
         """
         if self.dsn is not None and self.dsn.get_secret_value().strip():
             return self.dsn.get_secret_value().strip()
-        env_url = os.getenv('DATABASE_URL', '').strip()
+        env_url = resolve_env_value(
+            'DATABASE_URL',
+            base_dir=self.env_base_dir,
+            use_dotenv=bool(self.env_files),
+        ).strip()
         if env_url:
             return env_url
         raise ValueError(
@@ -108,8 +96,9 @@ class PersistenceConfig(BaseAppConfig):
         """Собрать conninfo для `psycopg` с нормализацией драйвера и `search_path`.
 
         Преобразует `postgresql+asyncpg://` или `postgres+psycopg://` в стандартный
-        URI `postgresql://` и добавляет `-c search_path=<schema_name>,public`, чтобы
-        `AsyncPostgresSaver` и `AsyncPostgresStore` работали в изолированной схеме.
+        URI `postgresql://` и добавляет `-c search_path=langgraph,public`, чтобы
+        `AsyncPostgresSaver` и `AsyncPostgresStore` работали в единственной
+        канонической схеме LangGraph.
 
         Returns:
             Валидный URI для `psycopg` / `AsyncConnectionPool`.
@@ -121,14 +110,14 @@ class PersistenceConfig(BaseAppConfig):
             scheme = 'postgresql'
 
         query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
-        search_opt = f'-c search_path={self.schema_name},public'
+        search_opt = f'-c search_path={LANGGRAPH_SEARCH_PATH}'
         existing_opts = query_params.get('options', '').strip()
         if 'search_path' in existing_opts:
             # DSN сильнее конфига: молча подменять чужой search_path нельзя,
-            # иначе схема LangGraph окажется не там, где ожидает конфигурация.
+            # иначе схема LangGraph окажется не там, где ожидает runtime.
             _log.warning(
-                'search_path из DSN имеет приоритет над schema_name',
-                extra={'schema': self.schema_name},
+                'search_path из DSN имеет приоритет над фиксированной схемой LangGraph',
+                extra={'schema': LANGGRAPH_SCHEMA},
             )
         else:
             query_params['options'] = f'{existing_opts} {search_opt}'.strip()
@@ -141,16 +130,12 @@ class PersistenceConfig(BaseAppConfig):
         """Проверить согласованность параметров пула и production-политику.
 
         Raises:
-            ValueError: Если `min_size > max_size` или в production включён
-                memory-fallback/runtime-DDL.
+            ValueError: Если `min_size > max_size` или в production разрешён
+                runtime-DDL (`auto_setup`).
         """
         if self.pool.min_size > self.pool.max_size:
             raise ValueError(
                 f'pool.min_size={self.pool.min_size} не может превышать pool.max_size={self.pool.max_size}'
-            )
-        if self.is_production and self.allow_in_memory_fallback:
-            raise ValueError(
-                'allow_in_memory_fallback=true запрещён в production: durable-данные не должны уходить в память'
             )
         if self.is_production and self.auto_setup:
             raise ValueError('auto_setup=true запрещён в production: схему меняет отдельный release job')

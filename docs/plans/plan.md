@@ -7,7 +7,8 @@
 ## Текущее состояние
 
 Работает: durable run-core (worker, lease/heartbeat, журнал событий, отмена,
-resume после HITL), память v1, пользовательские MCP-коннекторы, workspace
+resume после HITL), файловая память S3 (opt-in, куратор и пользовательские
+скиллы), пользовательские MCP-коннекторы, workspace
 («Сегодня», чат, история, цели, исследования, память, подключения, настройки),
 цели, уведомления, веб-поиск и голосовой ввод. Прикладные домены исходного
 продукта, не входящие в платформу, удалены при выносе движка —
@@ -130,9 +131,6 @@ metadata; `RunMetrics`/`app.run_metrics` получили `claim_latency_ms`,
   решение владельца.
 - **O-08.** Высокий WARNING-поток без rate-limit/дедупликации — решение
   владельца.
-- **CAS-отказ `mark_completed`.** `memory/jobs.py::_process` игнорирует `False`
-  от `mark_completed` (в отличие от `_mark_failed`); нужно решение по семантике
-  повтора job.
 
 ### P1 — J1–J5 и U1/J1–J9: закрыто
 
@@ -213,13 +211,6 @@ HA UI (масштабирование). Single-replica UI — принятое �
 - **Потеря финала при полной недоступности БД.** Наблюдаемость есть: ERROR-лог
   «финальный ответ не сохранён» с `run_id`. Durable-outbox не реализован;
   триггер — требование durable-сохранности финала; история аудита — в git.
-- **Пользовательские тексты ссылаются на несуществующие файлы конфигурации.**
-  `src/application/mcp/service.py` и ключи `workspace.mcp.disabled_note`/
-  `notice_disabled` говорят «выключены в `config/mcp.toml`», а ключи памяти —
-  «выключена в `config/memory.toml`». Ни одного из этих файлов в поставке нет:
-  обе подсистемы настраиваются дефолтами класса и env. Критерий: формулировка
-  без пути («выключены настройкой установки») в коде и обеих локалях, тест не
-  находит `config/` в пользовательских текстах MCP и памяти.
 - **Два переключателя `general_purpose_subagent` — формулировка уточнена
   (сверка 2026-12-14).** deepagents 0.7.49 читает harness-поле
   (`graph.py:898-916`), поэтому «никто не читает» неверно; риск реален в
@@ -360,9 +351,10 @@ HA UI (масштабирование). Single-replica UI — принятое �
   неизменённые файлы пропускаются, изменённые переприменяются в одной
   транзакции с записью версии; runtime-роль читает ledger только read-only.
 - **Метрика отставания retention — закрыта.** `060_retention_lag.sql` даёт
-  read-only `maintenance.retention_lag()` (15 возрастных зон платформы,
+  read-only `maintenance.retention_lag()` (11 возрастных зон платформы,
   `checkpoints_threads`, `checkpoint_orphan_rows`); `db-cleanup` печатает
-  `result=<N|lock_busy> duration_ms=<ms>`.
+  `result=<N|lock_busy> duration_ms=<ms>`. Parity условий и фактического
+  удаления на seeded данных проверяет `tests/integration/test_retention_parity.py`.
 - **Владение пулом — закрыто.** Пул создаёт и закрывает
   `src/infrastructure/persistence/postgres_pool.py::open_postgres_pool`;
   LangGraph-checkpointer получает уже открытый пул через узкую зависимость и не
@@ -413,12 +405,13 @@ HA UI (масштабирование). Single-replica UI — принятое �
   только вручную. Bootstrap и миграции применяются по ledger
   `app.schema_migrations`: уже применённый файл проверяется по checksum, а
   изменённый требует новой миграции.
-- **Аудит без FK.** `memory_events.memory_id`, `mcp_call_events.server_id`
-  намеренно не связаны FK, чтобы аудит переживал
+- **Аудит без FK.** `memory_workspace_events.revision_id`,
+  `mcp_call_events.server_id` намеренно не связаны FK, чтобы аудит переживал
   удаление объекта; при отладке это даёт «висячие» идентификаторы.
-- **Избыточные индексы.** `memories_current_idx` дублировал
-  `memories_active_slot_uniq` и удалён миграцией `273_redundant_indexes`
-  (`DROP INDEX IF EXISTS` для отсутствующего в платформе индекса — no-op).
+- **Избыточные индексы.** Старые индексы `app.memories` удалены вместе с
+  Memory v1 (`340_memory_v1_drop`); `memories_current_idx` в
+  `273_redundant_indexes` — безопасный no-op для отсутствующего в платформе
+  индекса.
 - **Ссылки на разговор** не имеют retention отозванных строк: они живут до
   удаления разговора. Решить, нужен ли срок хранения аудита ссылок.
 
@@ -448,6 +441,49 @@ HA UI (масштабирование). Single-replica UI — принятое �
   встраивает его в `rx.call_script`; без TLS/reverse proxy это открытый текст
   в websocket. Нужен клиентский POST без прохода через состояние — это смена
   контракта входа, а не локальная правка.
+
+#### Framework-аудит 2026-12-20: статус (сверка 2026-12-21)
+
+Ранее отложенные пункты закрыты; закрытые позиции не считать открытым долгом.
+
+- **Agent runtime.** `AgentRuntimeConfig.checkpoint_durability` (`async` по
+  умолчанию, `sync`/`exit` явно) пробрасывается во все вызовы графа; ошибка
+  записи checkpoint не даёт `completed`/`awaiting_decision`. Run-scoped
+  `UsageLedger` включает токены субагентов в `run.terminal.usage`, `RunMetrics`
+  и `max_total_tokens`. Для стоимости субагентов с иным provider/model
+  подготовлен каркас per-model buckets/`price_hook` — расчёт стоимости остаётся
+  осознанным WIP; токены уже учитываются.
+- **Наблюдаемость.** UI поднимает tracing в lifespan (fail-open при
+  `PHOENIX_REQUIRED=false`); accept-спан сохраняет W3C `traceparent` в
+  `app.runs.trace_parent` (миграция `300`), worker-спаны `execute`/`finalize` —
+  его дочерние с тем же `trace_id` (`run.claim` остаётся отдельным trace).
+  Prod-like compose передаёт UI общий Phoenix endpoint/key/CA/проект с
+  `PHOENIX_SERVICE_NAME=sisyphus-ui` и `PHOENIX_REQUIRED=false`. P3-находки
+  маскирования закрыты; `MaskingSpanExporter` fail-closed маскирует resource
+  attributes.
+- **Конфигурация и БД.** Схема LangGraph зафиксирована константой `langgraph`
+  (`PERSISTENCE_SCHEMA_NAME` удалён); in-memory fallback удалён из
+  runtime/шаблона/доков (fail-closed bootstrap). Добавлен read-only
+  `scripts/ops/schema_perf.py` для замера `EXPLAIN (ANALYZE, BUFFERS)` p50/p95;
+  retention parity, `replay_deletions` на общем пуле, `python-dotenv` прямой
+  зависимостью, docs/sample очищены; `RuntimeEnvConfig` вынес границу запуска
+  (`SISYPHUS_*`) из прикладных конфигов.
+- **Reflex UI.** Общий `blocks/proposals.py` для чата/«Сегодня»/«Проверки»/
+  истории; единые surface/anchor/shortcut/theme/locale реестры,
+  `docs/user/15-research.md`; удалены мёртвые i18n-ключи и роли токенов; один
+  `og:image`; `SESSION_MAX_AGE` из TTL; CORS без `:3000`.
+- **HTTP/ASGI.** Один `BodyLimitMiddleware` с политиками для `/auth`,
+  `/api/v1`, `/_upload`, `/api/transcribe`; все HTTP-клиенты через
+  `http_factory` (retrying/single_shot/guarded, `trust_env=False`);
+  rate-limiter не вытесняет активные окна; порт 8913 — единая константа;
+  raw-ASGI `_reject` заменён общим JSON-конвертом с i18n.
+- **Внешний I/O.** Публичные веб-документы идут через общий `http_factory` с
+  лимитами `HttpConfig` и единым `PublicWebPort`; speech-контракт
+  (MIME/лимиты/коды/статусы) централизован.
+- **MCP DNS-rebinding.** `UrlGuard` возвращает проверенные IP, MCP-транспорт
+  подключается pinned backend к ним с сохранением Host/SNI/проверки
+  сертификата; остаточный риск остаётся только у не-MCP клиентов (проверка DNS
+  до соединения).
 
 
 ### Документация и контекст (сверка 2026-11-29, снимок 60e2605)
@@ -492,9 +528,15 @@ HA UI (масштабирование). Single-replica UI — принятое �
   инструментом, квота Exa на разговор и ретраи по статусам;
   `docs/arch/src_infrastructure_search.md`. Осталось: DLP-проверка запросов и
   политика хранения внешних текстов.
-- **Память:** vector/hybrid search; curator-проход procedural-правил.
-- **MCP:** OAuth-flow, квоты на частоту вызовов, защита от DNS-rebinding;
-  `allow_data_egress` остаётся декларацией без DLP-проверки.
+- **Память:** поиск по активным файлам — подстрочный (`search_snapshot`);
+  векторный/hybrid-поиск и отдельный проход куратора по procedural-правилам не
+  входят в текущий срез. `cleanup_history` (окно 20 ревизий/90 дней) требует
+  плановой привязки в worker'е — открытый остаток.
+- **MCP:** OAuth-flow, квоты на частоту вызовов; `allow_data_egress` остаётся
+  декларацией без DLP-проверки. Каталог и discovery
+  кэшируются на 5 с (`_CATALOG_CACHE_TTL_SEC`, `_DISCOVERY_CACHE_TTL_SEC`):
+  локальная мутация сбрасывает кэш сразу, межпроцессная/внешняя подмена схемы
+  видна не позже TTL.
 - **Бюджеты:** resume после исчерпания бюджета вместо терминального `degraded`.
 - **След завершённого запуска в чате:** ленивая подгрузка журнала по клику.
   Сейчас детали доступны только в «Истории»; в чате после перезагрузки остаются
@@ -857,6 +899,41 @@ CRLF-файлов источника проигнорированы. Стату�
 integration, E2E, visual, browser-unit) зелёные 2026-12-21; CI — финальный
 прогон после push.
 
+### Синк 2026-12-22 (`6b9693e7..a58fe821`)
+
+Перенесены 72 коммита источника (`a58fe821`): memory v2 — S3 content plane
+и PostgreSQL control plane (`310`/`320`), куратор памяти, inbox, пользовательские
+скиллы, продуктовая библиотека из 2 файлов (`PRODUCT.md`/`MEMORY_AND_EVIDENCE.md`),
+удаление Memory v1 (`340`); ветвление разговоров (`330`), метаданные и
+идентичность моделей, decision models (router/auto-mode/классификаторы),
+usage-учёт субагентов и `checkpoint_durability`; сквозной trace
+accept→worker→finalize и `run.trace_parent` (`300`); единый body-limit и
+JSON-конверт ошибок, `http_factory`, MCP DNS-rebinding pinning, лимиты поиска,
+S3-бэкенды памяти/inbox/skills/product и user input backend; `RuntimeEnvConfig`
+и dotenv, фиксированная схема `langgraph`, удаление in-memory fallback,
+`274_langgraph_indexes`, `schema_perf.py`, retention parity; общий редизайн UI
+(design/surfaces/appearance, fork UI, память/скиллы, shortcuts, research) и
+`make build`/`stand-build`. Исключены прикладные домены, спеки, скиллы,
+промпты, UI-сценарии, доки и тесты исходного продукта; 16 CRLF-файлов
+источника проигнорированы; провенанс — только ADR-0001, `CHANGELOG.md` и
+`sync_rules.toml`. Сохранены платформенные контракты (`context_ref`,
+`allow_data_egress`, `product_tools`, `storage_backend`, `task.*`/`communication.*`,
+`platform.*`, `assistant`/`support_assistant`/`research_assistant`,
+`structured-plan`, sha256 checkout, 10 CI jobs/3.14.10, coverage floors,
+restore-drill order, `module_size`, devtools.sync, 3 вкладки инспектора и RU
+`plan_progress`). Статус (2026-12-24): перенос завершён; все срезы получили
+независимое ревью `beam-contributor#max` (accept), локальные гейты
+(`make check` 5758 passed, integration 248 passed, E2E 34 passed, browser-unit 1,
+визуальные эталоны `chat-welcome-*` пересняты на платформенном UI) и
+финальная приёмка зелёные; state и CI обновляются после push.
+
+- **Открытый долг синка 2026-12-22:** автоматический application sweeper для
+  `users/<id>/input/` по `StorageConfig.ttl_days` (3 дня) не реализован.
+  Исходные байты удаляются при удалении аккаунта (весь префикс `users/<id>/`)
+  и явном удалении объекта; бакетный lifecycle запрещён. Доки описывают
+  заявленный TTL, а не автоудаление. Триггер: появление generic input-домена
+  или загрузки пользовательских файлов вне исключённых прикладных доменов.
+
 ### Промпты и разделения агентов (сверка 2026-11-24, HEAD 981a661)
 
 Системные промпты живут в `src/agent_core/prompts/system/*.md`
@@ -872,8 +949,10 @@ integration, E2E, visual, browser-unit) зелёные 2026-12-21; CI — фин
 - **Phoenix-привязка `prompt_trace_context` — закрыта.** Шаблон подключён к
   live-пути: `prompt.name`/`prompt.version` пишутся в активный спан, а
   `trace_context` переносит `prompt_name`/`prompt_version` в `log_context`.
-- **Поведенческие evals промптов** (paired trials на целевой модели по
-  лестнице `prompt-and-skill-architect`) не выполнялись: проверены статикой,
+- **Поведенческие evals промптов** (`assistant` 1.0.1,
+  `support_assistant` 1.0.1, `research_assistant` 1.1.0,
+  `memory_curator` 1.0.0; paired trials на целевой модели по лестнице
+  `prompt-and-skill-architect`) не выполнялись: проверены статикой,
   unit-контуром и drift-guard инвариантов; первый запуск — по решению
   владельца на живом стенде (qwen3:8b + mistral-large).
 - **Поведенческие evals продуктовых скиллов** (`structured-plan`):
@@ -896,7 +975,7 @@ ADR. Остаются только следствия, которые нельз
 - **LangGraph живёт в схеме `langgraph`.** Копии в `public` запрещены, startup
   fail-closed при открытии пула не пускает процесс с копией.
 - **`/readyz` сверяет head ledger** с `db/migrations`; каталог данных —
-  `db/catalog.toml` (39 таблиц: 33 `app.*` + 6 `langgraph.*`), сверка —
+  `db/catalog.toml` (40 таблиц: 34 `app.*` + 6 `langgraph.*`), сверка —
   `scripts/db/db_catalog.py --check`.
 - **Удаление не восстанавливается из копии:** append-only реестр удалений пишется
   fail-closed до `delete_user_data`, `scripts/db/replay_deletions.py` обязателен
@@ -945,10 +1024,10 @@ persistence идёт на реальном PostgreSQL.
 ### Фаза 3 — закрыта
 
 WP3.1–3.4 закрыты: транзитные дельты не живут после терминала, run- и
-memory-задачи идут через общее ядро. Откат — unified-режим включается только
-флагом `SISYPHUS_UNIFIED_TASK_WORKER` (по умолчанию выключен): штатный контур —
-отдельные `make worker` и `make memory-worker`, unified заменяет их обоих.
-Production-подтверждение на реальном объёме — release gate.
+задачи куратора памяти идут через общее ядро. Откат — unified-режим включается
+только флагом `SISYPHUS_UNIFIED_TASK_WORKER` (по умолчанию выключен): штатный
+контур — отдельные `make worker` и `make memory-worker` (куратор), unified
+заменяет их обоих. Production-подтверждение на реальном объёме — release gate.
 
 ### Фаза 4 — по триггерам, не по календарю
 
@@ -961,16 +1040,21 @@ gate, synthetic нельзя экстраполировать на месяц.
 
 ### Зафиксированные решения (Q1–Q5)
 
-1. **Q1 «нельзя терять»** — T1: пользовательские данные и их версии, HITL,
-   сообщения, память. Прогресс run и ответ LLM регенерируемы: R5/R6 —
-   качество, не SLA; фаза 3 — P2.
+1. **Q1 «нельзя терять»** — T1: подтверждаемые данные, документы, HITL,
+   сообщения, память (контент в S3 — бэкап бакета отдельно от `pg_dump`).
+   Прогресс run и ответ LLM регенерируемы: R5/R6 — качество, не SLA; фаза 3 —
+   P2.
 2. **Q2 production** — пока нет; WP0.1/0.2 и production-замер — release gate.
 3. **Q3 checkpoint** — ориентиры 1–10 КБ/шаг, 30 шагов ≈ 0.5–5 МБ, windowing
    ~40 сообщений ≈ 80 КБ; пороги run > 5 МБ / тред > 100 МБ.
-4. **Q4 фоновая работа** — сейчас 2 типа; при 3+ за 12 месяцев gate варианта 3
-   (DBOS) становится актуальным.
+4. **Q4 фоновая работа** — два типа `TaskType` в общем ядре (`agent_run`,
+   `memory_curation`); `app.research_tasks` — отдельный durable тип карточки
+   (миграция `270`, 1:1 с запуском), исполняется через run-core без собственного
+   worker/очереди. Gate варианта 3 (DBOS) срабатывает при 3+ независимых
+   механизмах фоновой работы/очередях.
 5. **Q5 PII/бэкапы** — старый разговор продолжается с полным контекстом;
-   удаление распространяется на бэкапы/PITR через внешний реестр и replay.
+   удаление распространяется на бэкапы/PITR через append-only реестр удалений и
+   replay (`scripts/db/replay_deletions.py` обязателен в restore).
 
 ## Тестовый контур
 
@@ -1012,9 +1096,10 @@ gate, synthetic нельзя экстраполировать на месяц.
   и удалении разговора (`test_postgres_run_races.py`,
   `test_postgres_conversation_delete.py`, `test_postgres_run_store.py`).
   Остаток: снапшот A до и после отказа B для LLM-провайдеров, оценок ответа и
-  `web_search_usage`; два независимых пула и
-  `asyncio.Barrier` для upsert оценки и claim memory-job. Критерий: отказ B не
-  меняет БД A, а параллельные вызовы дают один детерминированный результат.
+  `web_search_usage`; два независимых пула и `asyncio.Barrier` для upsert оценки
+  и claim задачи куратора (`test_postgres_memory_curation.py` — один победитель,
+  `attempts=1`). Критерий: отказ B не меняет БД A, а параллельные вызовы дают
+  один детерминированный результат.
 
 ## Живые провайдеры (ручная приёмка)
 
@@ -1099,7 +1184,10 @@ gate, synthetic нельзя экстраполировать на месяц.
   останавливает второй, runtime DDL запрещён, OTLP-спан дошёл до Phoenix.
   Нагрузочный override — `compose.loadtest.yml`; он скрывает реальные worker'ы
   профилем `loadtest-disabled` и добавляет фейковые executor'ы + loadgen.
-- **Контейнеры:** `docker build --target worker -t sisyphus-worker .`,
+- **Контейнеры:** `make build` собирает все прикладные образы prod-like контура
+  (`sisyphus-migrate`, `sisyphus-ui`, `sisyphus-worker`,
+  `sisyphus-memory-worker`) через `compose.prod-like.yml`; те же цели вручную —
+  `docker build --target worker -t sisyphus-worker .`,
   `--target memory-worker -t sisyphus-memory-worker .`,
   `--target migrate -t sisyphus-migrate .` и `--target ui -t sisyphus-ui .`.
   Worker запускает Chromium под non-root
@@ -1160,10 +1248,10 @@ gate, synthetic нельзя экстраполировать на месяц.
 Eval:
 
 - `tests/fixtures/harness_eval_cases.json` + `tests/unit/test_harness_eval_cases.py`:
-  классы `read/update/approval/degraded/limit/loop/injection/memory/
+  классы `read/update/approval/degraded/limit/loop/injection/
   tool_down_optional/tool_down_required`; тест запрещает неизвестные предикаты.
-- Детерминированные прогоны: memory-кейсы — runtime, остальные — unit/
-  fault-injection.
+- Детерминированные прогоны — unit/fault-injection; memory-класс и его кейсы
+  удалены вместе с Memory v1 (остался предикат `no_memory_write`).
 - Ручной LLM-протокол: фиксированные model/harness version, бюджет, 3 повтора;
   success/partial, violations, interventions, tokens, wall-clock, cost per success;
   LLM-judge только для субъективной части.

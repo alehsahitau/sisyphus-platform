@@ -36,8 +36,10 @@ from src.infrastructure.persistence.identity.store_cleaner_postgres import Postg
 from src.infrastructure.persistence.llm.llm_provider_postgres import PostgresUserLLMProviderRepository
 from src.infrastructure.persistence.mcp.mcp_audit_postgres import PostgresMCPAuditRepository
 from src.infrastructure.persistence.mcp.user_mcp_postgres import PostgresUserMCPRepository
-from src.infrastructure.persistence.memory.jobs_postgres import PostgresMemoryJobRepository
-from src.infrastructure.persistence.memory.postgres import PostgresMemoryRepository
+from src.infrastructure.persistence.memory_workspace.postgres import (
+    PostgresMemoryCurationJobRepository,
+    PostgresMemoryWorkspaceRepository,
+)
 from src.infrastructure.persistence.notifications.postgres import PostgresNotificationRepository
 from src.infrastructure.persistence.repositories import DeclarativeMemoryStoreAdapter
 from src.infrastructure.persistence.research.tasks_postgres import PostgresResearchTaskRepository
@@ -64,8 +66,8 @@ __all__ = [
     'PostgresDeletedUserSweep',
     'PostgresGoalRepository',
     'PostgresMCPAuditRepository',
-    'PostgresMemoryJobRepository',
-    'PostgresMemoryRepository',
+    'PostgresMemoryCurationJobRepository',
+    'PostgresMemoryWorkspaceRepository',
     'PostgresMessageFeedbackRepository',
     'PostgresNotificationRepository',
     'PostgresPasswordResetRepository',

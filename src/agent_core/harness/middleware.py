@@ -34,6 +34,7 @@ from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from src.agent_core.harness.errors import HarnessCompatibilityError
+from src.agent_core.harness.tool_names import SCAFFOLDING_TOOL_NAMES
 from src.infrastructure.logging import get_logger
 from src.infrastructure.masking import mask_text
 
@@ -44,22 +45,8 @@ if TYPE_CHECKING:
 
 _log = get_logger(__name__)
 
-#: Встроенные служебные инструменты `deepagents` и `langchain`, которые не считаются пользовательскими.
-_SCAFFOLDING_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        'ls',
-        'read_file',
-        'write_file',
-        'edit_file',
-        'delete',
-        'glob',
-        'grep',
-        'execute',
-        'task',
-        'think',
-        'write_todos',
-    }
-)
+#: Служебные инструменты каркаса `deepagents`/`langchain`: единый владелец — `tool_names.py`.
+_SCAFFOLDING_TOOL_NAMES: frozenset[str] = SCAFFOLDING_TOOL_NAMES
 
 #: Стоп-слова текстового ReAct-шаблона, запрещённые для Qwen3 / DeepSeek-R1 в thinking-режиме.
 _REACT_STOPWORDS: frozenset[str] = frozenset(
@@ -172,6 +159,249 @@ def extract_think_tags(text: str) -> tuple[str, str]:
     cleaned = _THINK_TAG_RE.sub('', text).strip()
     reasoning = '\n\n'.join(str(part).strip() for part in matches if str(part).strip())
     return cleaned, reasoning
+
+
+def _append_masked_reasoning(additional: dict[str, Any], extracted: str) -> None:
+    """Добавить извлечённый reasoning в `additional_kwargs` уже замаскированным."""
+    if not extracted.strip():
+        return
+    masked = mask_text(extracted.strip())
+    existing = str(additional.get('reasoning_content') or '').strip()
+    additional['reasoning_content'] = f'{existing}\n\n{masked}'.strip() if existing else masked
+
+
+def _sanitize_reasoning_text(text: str, additional: dict[str, Any]) -> tuple[str, bool]:
+    """Вырезать `<think>`-блоки из текстового фрагмента и отдать их в reasoning."""
+    cleaned, extracted = extract_think_tags(text)
+    if not extracted:
+        return text, False
+    _append_masked_reasoning(additional, extracted)
+    return cleaned, True
+
+
+def _sanitize_text_block(
+    text: str,
+    additional: dict[str, Any],
+    *,
+    block: dict[str, Any] | None = None,
+) -> tuple[Any, bool]:
+    """Очистить текстовый блок; `None` означает удалить опустевший блок."""
+    if '<think' not in text.lower():
+        return (block if block is not None else text), False
+    cleaned, changed = _sanitize_reasoning_text(text, additional)
+    if not changed:
+        return (block if block is not None else text), False
+    if block is not None:
+        return ({**block, 'text': cleaned} if cleaned else None), True
+    return (cleaned or None), True
+
+
+def _sanitize_reasoning_block(block: dict[str, Any]) -> tuple[Any, bool]:
+    """Замаскировать PII внутри reasoning-блока контента."""
+    raw = block.get('reasoning')
+    if not isinstance(raw, str):
+        return block, False
+    masked = mask_text(raw)
+    if masked == raw:
+        return block, False
+    return {**block, 'reasoning': masked}, True
+
+
+def _sanitize_content_block(block: Any, additional: dict[str, Any]) -> tuple[Any, bool]:
+    """Очистить один блок контента; `None` означает удалить опустевший блок."""
+    if isinstance(block, str):
+        return _sanitize_text_block(block, additional)
+    if not isinstance(block, dict):
+        return block, False
+    block_type = block.get('type')
+    if block_type == 'reasoning':
+        return _sanitize_reasoning_block(block)
+    if block_type in {None, 'text'} and isinstance(block.get('text'), str):
+        return _sanitize_text_block(block['text'], additional, block=block)
+    return block, False
+
+
+def _sanitize_message_content(content: Any, additional: dict[str, Any]) -> tuple[Any, bool]:
+    """Нормализовать строковый или блочный контент AI-чанка."""
+    if isinstance(content, str):
+        if '<think' not in content.lower():
+            return content, False
+        return _sanitize_reasoning_text(content, additional)
+    if not isinstance(content, list):
+        return content, False
+    rebuilt: list[Any] = []
+    changed = False
+    for block in content:
+        sanitized, block_changed = _sanitize_content_block(block, additional)
+        changed = changed or block_changed
+        if sanitized is not None:
+            rebuilt.append(sanitized)
+    return (rebuilt, True) if changed else (content, False)
+
+
+def _mask_reasoning_fields(mapping: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Замаскировать PII в reasoning-полях словаря, вернув копию только при изменении."""
+    updated: dict[str, Any] | None = None
+    for key in ('reasoning_content', 'reasoning'):
+        raw = mapping.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        masked = mask_text(raw)
+        if masked == raw:
+            continue
+        if updated is None:
+            updated = dict(mapping)
+        updated[key] = masked
+    return (updated, True) if updated is not None else (mapping, False)
+
+
+_THINK_OPEN_TAGS: tuple[str, ...] = ('<think>', '<thinking>')
+_THINK_CLOSE_TAGS: tuple[str, ...] = ('</think>', '</thinking>')
+_MAX_THINK_TAG_LEN: int = max(len(tag) for tag in (*_THINK_OPEN_TAGS, *_THINK_CLOSE_TAGS))
+
+
+def _find_think_tag(text: str, tags: tuple[str, ...]) -> tuple[int, int] | None:
+    """Найти ближайший тег из `tags` без учёта регистра."""
+    lower = text.lower()
+    found: tuple[int, int] | None = None
+    for tag in tags:
+        index = lower.find(tag)
+        if index >= 0 and (found is None or index < found[0]):
+            found = (index, index + len(tag))
+    return found
+
+
+def _partial_think_tag_len(text: str, tags: tuple[str, ...]) -> int:
+    """Длина хвоста, который может оказаться началом тега на следующем чанке."""
+    lower = text.lower()
+    max_suffix = min(len(text), _MAX_THINK_TAG_LEN - 1)
+    for length in range(max_suffix, 0, -1):
+        suffix = lower[-length:]
+        if any(tag.startswith(suffix) for tag in tags):
+            return length
+    return 0
+
+
+def _merge_extracted_reasoning(additional: dict[str, Any], extracted: str) -> None:
+    """Дописать reasoning-фрагмент чанка без разделителей между дельтами."""
+    if not extracted:
+        return
+    existing = str(additional.get('reasoning_content') or '')
+    additional['reasoning_content'] = f'{existing}{extracted}'
+
+
+class StreamingReasoningFilter:
+    """Потоковый фильтр `<think>`-блоков, переживающий разрыв тега между чанками."""
+
+    def __init__(self) -> None:
+        """Создать фильтр в состоянии «вне reasoning»."""
+        self._inside = False
+        self._pending = ''
+        self._message_id: str | None = None
+
+    def reset(self) -> None:
+        """Сбросить состояние между сообщениями/ответами модели."""
+        self._inside = False
+        self._pending = ''
+        self._message_id = None
+
+    def feed(self, text: str) -> tuple[str, str]:
+        """Обработать очередную порцию текста: `(видимый текст, reasoning)`."""
+        data = f'{self._pending}{text}'
+        self._pending = ''
+        visible: list[str] = []
+        reasoning: list[str] = []
+        while data:
+            if self._inside:
+                match = _find_think_tag(data, _THINK_CLOSE_TAGS)
+                if match is not None:
+                    reasoning.append(data[: match[0]])
+                    data = data[match[1] :]
+                    self._inside = False
+                    continue
+                keep = _partial_think_tag_len(data, _THINK_CLOSE_TAGS)
+                if keep:
+                    reasoning.append(data[:-keep])
+                    self._pending = data[-keep:]
+                else:
+                    reasoning.append(data)
+                break
+            match = _find_think_tag(data, _THINK_OPEN_TAGS)
+            if match is not None:
+                visible.append(data[: match[0]])
+                data = data[match[1] :]
+                self._inside = True
+                continue
+            keep = _partial_think_tag_len(data, _THINK_OPEN_TAGS)
+            if keep:
+                visible.append(data[:-keep])
+                self._pending = data[-keep:]
+            else:
+                visible.append(data)
+            break
+        return ''.join(visible), ''.join(reasoning)
+
+    def flush(self) -> tuple[str, str]:
+        """Вернуть незавершённый хвост в конце потока сообщения."""
+        pending = self._pending
+        self._pending = ''
+        if not pending:
+            return '', ''
+        return ('', pending) if self._inside else (pending, '')
+
+    def sanitize_message(self, message: Any) -> Any:
+        """Применить потоковый фильтр к AI-чанку и замаскировать reasoning/PII."""
+        if not isinstance(message, AIMessage):
+            self.reset()
+            return message
+        message_id = getattr(message, 'id', None)
+        if isinstance(message_id, str) and message_id:
+            if self._message_id is not None and message_id != self._message_id:
+                self.reset()
+            self._message_id = message_id
+        content = message.content
+        if isinstance(content, str):
+            visible, reasoning = self.feed(content)
+            if reasoning:
+                additional = dict(message.additional_kwargs) if message.additional_kwargs else {}
+                _merge_extracted_reasoning(additional, reasoning)
+                message = message.model_copy(update={'additional_kwargs': additional})
+            if visible != content:
+                message = message.model_copy(update={'content': visible})
+        return sanitize_stream_message(message)
+
+
+def sanitize_stream_message(message: Any) -> Any:
+    """Очистить потоковый AI-чанк от `<think>`-тегов и замаскировать reasoning.
+
+    `ReasoningProtocolMiddleware` постобрабатывает уже собранный ответ модели,
+    а режим `messages` отдаёт сырые дельты до этой постобработки. Санитайзер
+    на границе стрима (в `AgentHandle.astream` и обёртке субагента) переносит
+    ту же границу приватности: `<think>`/`<thinking>` уходят из видимого
+    текста в замаскированный `reasoning_content`, а reasoning-блоки и поля
+    `additional_kwargs`/`response_metadata` маскируются от PII.
+    """
+    if not isinstance(message, AIMessage):
+        return message
+    additional = dict(message.additional_kwargs) if message.additional_kwargs else {}
+    content, content_changed = _sanitize_message_content(message.content, additional)
+    additional, additional_changed = _mask_reasoning_fields(additional)
+    metadata = message.response_metadata if isinstance(message.response_metadata, dict) else None
+    new_metadata: dict[str, Any] | None = None
+    metadata_changed = False
+    if metadata is not None:
+        new_metadata, metadata_changed = _mask_reasoning_fields(metadata)
+
+    if not (content_changed or additional_changed or metadata_changed):
+        return message
+    update: dict[str, Any] = {'content': content, 'additional_kwargs': additional}
+    if metadata_changed and new_metadata is not None:
+        update['response_metadata'] = new_metadata
+    _log.debug(
+        'потоковый ответ модели очищен от reasoning-тегов и PII',
+        extra={'reasoning_chars': len(str(additional.get('reasoning_content') or ''))},
+    )
+    return message.model_copy(update=update)
 
 
 def _get_tool_name(tool: BaseTool | dict[str, Any]) -> str:

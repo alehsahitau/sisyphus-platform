@@ -1,4 +1,4 @@
-"""Раздел HITL-карточек чата: подтверждение и dock."""
+"""Раздел HITL-карточек чата: адаптер общего каркаса предложений и dock."""
 
 from __future__ import annotations
 
@@ -6,19 +6,140 @@ from typing import Any
 
 import reflex as rx
 
-# Композер живёт в отдельном модуле: `_submit_slot` остаётся реэкспортом для
-# прежней точки импорта тестов, обратной зависимости от ленты нет.
+from src.ui_reflex.blocks.proposals import (
+    action_row,
+    decision_button,
+    diff_block,
+    proposal_card,
+    review_link,
+    text_panel,
+)
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.headings import section_title
-from src.ui_reflex.design.layout import COMPONENTS, RADII, SPACE, TYPE
+from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.links import link_button
-from src.ui_reflex.design.tokens import ELEVATION, TOKENS
+from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
+from src.ui_reflex.workspace.navigation import section_route
+
+__all__ = ['_approval_card', '_approval_receipt', '_approvals_dock']
+
+
+def _fill_template(template: Any, **values: Any) -> Any:
+    """Подставить значения в реактивный шаблон каталога через `replaceAll`.
+
+    Поле карточки из состояния приходит с типом-объединением, поэтому перед
+    подстановкой его нужно сузить до строки: иначе `replace` выбирает ветку
+    массива и падает на сборке.
+    """
+    text: Any = template
+    for name, value in values.items():
+        replacement: Any = value.to(str) if isinstance(value, rx.Var) else value
+        text = text.replace('{' + name + '}', replacement)
+    return text
+
+
+def _approval_consequence(item: Any, *, is_tool: Any, is_support: Any) -> rx.Component:
+    """Последствие подтверждения: что изменится или не изменится после решения."""
+    tool_text = _fill_template(
+        t('chat.approval.consequence.mcp_tool'),
+        tool=item.get('tool', ''),
+    )
+    support_text = _fill_template(
+        t('chat.approval.consequence.support_issue'),
+        issue_title=item.get('issue_title', ''),
+        issue_repo=item.get('issue_repo', ''),
+    )
+    return rx.cond(
+        is_support | is_tool,
+        rx.box(
+            rx.text(
+                rx.cond(is_support, support_text, tool_text),
+                font_size=TYPE.meta,
+                color=TOKENS.text_secondary,
+                white_space='normal',
+            ),
+            padding=f'{SPACE.gap_xs} {SPACE.gap_sm}',
+            background=TOKENS.surface_muted_bg,
+            border_radius=RADII.control,
+            width='100%',
+            custom_attrs={'data-approval-consequence': 'true', 'data-approval-kind': item['kind']},
+        ),
+        rx.fragment(),
+    )
+
+
+def _support_body(item: Any) -> rx.Component:
+    """Тело обращения в поддержку: заголовок, текст и метки."""
+    component: rx.Component = rx.vstack(
+        rx.text(t('chat.approval.issue_body'), font_size=TYPE.body, weight='bold'),
+        text_panel(
+            text=item['after_text'],
+            text_size=TYPE.meta,
+            background=TOKENS.surface_muted_bg,
+        ),
+        rx.cond(
+            item.get('issue_labels', '') != '',
+            rx.text(f'{t("chat.approval.issue_labels")}: {item.get("issue_labels", "")}', font_size=TYPE.meta),
+            rx.fragment(),
+        ),
+        spacing='1',
+        width='100%',
+    )
+    return component
+
+
+def _tool_call_body(item: Any) -> rx.Component:
+    """Тело внешнего вызова: заголовок и аргументы вызова."""
+    component: rx.Component = rx.vstack(
+        rx.text(t('chat.approval.call_args'), font_size=TYPE.body, weight='bold'),
+        text_panel(
+            text=item['after_text'],
+            text_size=TYPE.meta,
+            background=TOKENS.surface_muted_bg,
+        ),
+        spacing='1',
+        width='100%',
+    )
+    return component
+
+
+def _diff_body(item: Any) -> rx.Component:
+    """Тело правки текста: «Было» и «Стало» с пословным inline-diff."""
+    component: rx.Component = rx.vstack(
+        rx.text(t('chat.approval.before'), font_size=TYPE.body, weight='bold'),
+        diff_block(item, field='diff_before', text_field='before_text', side='before'),
+        rx.text(t('chat.approval.after'), font_size=TYPE.body, weight='bold'),
+        diff_block(item, field='diff_after', text_field='after_text', side='after'),
+        spacing='1',
+        width='100%',
+    )
+    return component
+
+
+def _has_diff(item: Any) -> Any:
+    """Есть ли у строки данные пословного diff: статика проверяется сразу."""
+    if isinstance(item, dict):
+        return item.get('kind') not in {'mcp_tool', 'support_issue'}
+    return (item['kind'] != 'mcp_tool') & (item['kind'] != 'support_issue')
+
+
+def _generic_body(item: Any) -> rx.Component:
+    """Тело прочего предложения: inline-diff правки либо исходный текст."""
+    return rx.cond(
+        _has_diff(item),
+        _diff_body(item),
+        text_panel(
+            text=item.get('after_text', ''),
+            text_size=TYPE.meta,
+            background=TOKENS.surface_muted_bg,
+        ),
+    )
 
 
 def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
-    """Карточка подтверждения: внешний вызов или обращение в поддержку.
+    """Карточка подтверждения: внешний вызов, обращение или неизвестный вид.
 
     Внешний вызов показывает аргументы, обращение — тему, текст и метки:
     подменять их diff'ом значило бы обещать правку существующего текста.
@@ -26,130 +147,79 @@ def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
     """
     is_tool = item['kind'] == 'mcp_tool'
     is_support = item['kind'] == 'support_issue'
-    component: rx.Component = rx.card(
-        rx.vstack(
-            rx.hstack(
-                status_badge(
-                    rx.cond(
-                        is_support,
-                        f'{t("chat.approval.support_issue")} {item.get("issue_title", "")}',
-                        rx.cond(
-                            is_tool,
-                            f'{t("chat.approval.tool")} {item["tool"]}',
-                            item['kind_label'],
-                        ),
-                    ),
-                    'neutral',
-                ),
-                rx.cond(
-                    is_support,
-                    status_badge(item.get('issue_repo', ''), 'neutral'),
-                    rx.cond(
-                        is_tool,
-                        status_badge(t('chat.approval.external_call'), 'warning'),
-                        status_badge(item['base_version'], 'neutral'),
-                    ),
-                ),
-                rx.cond(
-                    item['origin_subagent'] != '',
-                    status_badge(
-                        f'{t("chat.approval.subagent")} {item["origin_subagent"]}',
-                        'neutral',
-                    ),
-                    rx.fragment(),
-                ),
-                width='100%',
-            ),
-            rx.text(item['rationale'], font_size=TYPE.body, color=TOKENS.text_secondary),
+    header: rx.Component = rx.hstack(
+        status_badge(
             rx.cond(
                 is_support,
-                rx.vstack(
-                    rx.text(t('chat.approval.issue_body'), font_size=TYPE.body, weight='bold'),
-                    rx.box(
-                        rx.text(item['after_text'], white_space='pre-wrap', font_size=TYPE.meta),
-                        padding='0.5em',
-                        background=TOKENS.surface_muted_bg,
-                        border_radius=RADII.control,
-                        width='100%',
-                    ),
-                    rx.cond(
-                        item.get('issue_labels', '') != '',
-                        rx.text(
-                            f'{t("chat.approval.issue_labels")}: {item.get("issue_labels", "")}',
-                            font_size=TYPE.meta,
-                        ),
-                        rx.fragment(),
-                    ),
-                    spacing='1',
-                    width='100%',
-                ),
+                f'{t("chat.approval.support_issue")} {item.get("issue_title", "")}',
                 rx.cond(
                     is_tool,
-                    rx.vstack(
-                        rx.text(t('chat.approval.call_args'), font_size=TYPE.body, weight='bold'),
-                        rx.box(
-                            rx.text(item['after_text'], white_space='pre-wrap', font_size=TYPE.meta),
-                            padding='0.5em',
-                            background=TOKENS.surface_muted_bg,
-                            border_radius=RADII.control,
-                            width='100%',
-                        ),
-                        spacing='1',
-                        width='100%',
-                    ),
-                    rx.box(
-                        rx.text(item['after_text'], white_space='pre-wrap', font_size=TYPE.meta),
-                        padding='0.5em',
-                        background=TOKENS.surface_muted_bg,
-                        border_radius=RADII.control,
-                        width='100%',
-                    ),
+                    f'{t("chat.approval.tool")} {item["tool"]}',
+                    item['kind_label'],
                 ),
             ),
-            rx.hstack(
-                rx.button(
-                    rx.cond(is_support, t('chat.approval.send_issue'), t('chat.approval.approve')),
-                    on_click=state.decide(item['proposal_id'], 'approve'),
-                    background=TOKENS.success_solid,
-                    color=TOKENS.on_success,
-                    disabled=state.deciding,
-                    _hover={'background': TOKENS.success_solid_hover},
-                ),
-                rx.button(
-                    t('chat.approval.reject'),
-                    on_click=state.decide(item['proposal_id'], 'reject'),
-                    background=TOKENS.danger_bg,
-                    color=TOKENS.danger_text,
-                    disabled=state.deciding,
-                    _hover={'background': TOKENS.surface_muted_bg},
-                ),
-                # Отдельная проверка: аргументы, основание и область на адресуемой
-                # странице. Ссылка — один узел `<a>`, а не кнопка внутри ссылки:
-                # иначе на одно действие приходится два tab-stop.
-                link_button(
-                    'chat.approval.review',
-                    href=f'/review/{item["proposal_id"]}',
-                    icon='shield_check',
-                    variant='ghost',
-                    size='sm',
-                    data_action='open-review',
-                    custom_attrs={'data-proposal': item['proposal_id']},
-                ),
-                spacing='2',
-            ),
-            # Пока решение пишется, все карточки неактивны: подпись объясняет
-            # паузу, а не оставляет кнопки «сломанными».
+            'neutral',
+        ),
+        rx.cond(
+            is_support,
+            status_badge(item.get('issue_repo', ''), 'neutral'),
             rx.cond(
-                state.deciding,
-                rx.text(t('chat.approval.deciding'), font_size=TYPE.meta, color=TOKENS.text_muted),
+                is_tool,
+                rx.hstack(
+                    status_badge(t('chat.approval.external_call'), 'warning'),
+                    status_badge(item['base_version'], 'neutral'),
+                    spacing='1',
+                    align='center',
+                    wrap='wrap',
+                ),
+                status_badge(item['base_version'], 'neutral'),
             ),
-            spacing='3',
-            width='100%',
+        ),
+        rx.cond(
+            item['origin_subagent'] != '',
+            status_badge(f'{t("chat.approval.subagent")} {item["origin_subagent"]}', 'neutral'),
+            rx.fragment(),
         ),
         width='100%',
-        border_radius=RADII.card,
-        box_shadow=ELEVATION.card,
-        padding=SPACE.gap_md,
+        wrap='wrap',
+    )
+    body: Any = rx.cond(
+        is_support,
+        _support_body(item),
+        rx.cond(is_tool, _tool_call_body(item), _generic_body(item)),
+    )
+    actions: rx.Component = action_row(
+        decision_button(
+            rx.cond(is_support, t('chat.approval.send_issue'), t('chat.approval.approve')),
+            on_click=state.decide(item['proposal_id'], 'approve'),
+            disabled=state.deciding,
+            tone='approve',
+            chrome='dock',
+        ),
+        decision_button(
+            t('chat.approval.reject'),
+            on_click=state.decide(item['proposal_id'], 'reject'),
+            disabled=state.deciding,
+            tone='reject',
+            chrome='dock',
+        ),
+        review_link(item, label_key='chat.approval.review', variant='ghost', size='md'),
+    )
+    component: rx.Component = proposal_card(
+        header,
+        rx.text(item['rationale'], font_size=TYPE.body, color=TOKENS.text_secondary),
+        body,
+        _approval_consequence(item, is_tool=is_tool, is_support=is_support),
+        actions,
+        # Пока решение пишется, все карточки неактивны: подпись объясняет
+        # паузу, а не оставляет кнопки «сломанными».
+        rx.cond(
+            state.deciding,
+            rx.text(t('chat.approval.deciding'), font_size=TYPE.meta, color=TOKENS.text_muted),
+        ),
+        attrs={'data-approval-card': 'true'},
+        spacing='3',
+        flex_shrink='0',
         aria_busy=state.deciding,
     )
     return component
@@ -157,17 +227,49 @@ def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
 
 def _approval_receipt(item: Any) -> rx.Component:
     """Компактная строка-квитанция решения HITL из журнала (`approval.resolved`)."""
+    tone = item['tone']
     color = rx.cond(
-        item['tone'] == 'rejected',
+        tone == 'rejected',
         TOKENS.danger_text,
-        rx.cond(item['tone'] == 'approved', TOKENS.success_text, TOKENS.text_secondary),
+        rx.cond(tone == 'approved', TOKENS.success_text, TOKENS.text_secondary),
+    )
+    icon: rx.Component = rx.cond(
+        tone == 'approved',
+        rx.icon('circle-check', size=ICONS.md, color=TOKENS.success_text, flex_shrink='0'),
+        rx.cond(
+            tone == 'rejected',
+            rx.icon('circle-x', size=ICONS.md, color=TOKENS.danger_text, flex_shrink='0'),
+            rx.icon('circle-help', size=ICONS.md, color=TOKENS.text_secondary, flex_shrink='0'),
+        ),
     )
     component: rx.Component = rx.hstack(
-        rx.text(item['label'], font_size=TYPE.meta, color=color),
-        spacing='1',
+        icon,
+        rx.text(
+            item['label'],
+            font_size=TYPE.meta,
+            color=color,
+            min_width='0',
+            white_space='normal',
+            overflow_wrap='anywhere',
+        ),
+        rx.spacer(),
+        link_button(
+            'nav.history',
+            href=section_route('history'),
+            icon='history',
+            variant='ghost',
+            size='sm',
+            data_action='open-receipt-history',
+        ),
+        spacing='2',
         align='center',
-        width='100%',
-        padding_x='0.25em',
+        width='fit-content',
+        max_width=COMPONENTS.bubble_max_width,
+        min_height=SIZES.touch_compact,
+        padding_x=SPACE.gap_sm,
+        background=TOKENS.surface_muted_bg,
+        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        border_radius=RADII.control,
         custom_attrs={'data-approval-receipt': item['receipt_id']},
     )
     return component

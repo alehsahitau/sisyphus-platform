@@ -64,6 +64,7 @@ def make_workspace_provider(
             max_output_bytes=config.max_output_bytes,
             state_file=state_file,
         )
+    docker_cli = docker or DockerCli(binary=config.docker_bin)
     return DockerWorkspaceProvider(
         image=config.image,
         container_prefix=config.container_prefix,
@@ -73,7 +74,7 @@ def make_workspace_provider(
         memory_limit=config.memory_limit,
         cpu_limit=config.cpu_limit,
         pids_limit=config.pids_limit,
-        docker=docker,
+        docker=docker_cli,
     )
 
 

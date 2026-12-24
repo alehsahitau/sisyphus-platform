@@ -76,7 +76,7 @@ from src.infrastructure.masking.masker import mask_data
 _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from pydantic_settings import PydanticBaseSettingsSource
 
@@ -177,25 +177,50 @@ class _ProfileAwareDotEnvSource(DotEnvSettingsSource):
         return data
 
 
-def _decrypt_model_fields(model: BaseModel) -> None:
+def _decrypt_model_fields(model: BaseModel, *, env_prefix: str = '') -> None:
     """Расшифровать `enc:`-значения строковых полей модели.
 
     Шифротекст приходит из env-файла или из окружения контейнера. Расшифровка
     на уровне полей не трогает чужие переменные процесса: глобальный проход
-    падал бы на секрете, зашифрованном другим ключом.
+    падал бы на секрете, зашифрованном другим ключом. Имя переменной в ошибке
+    важнее имени поля: читатель должен знать, что исправлять в окружении.
 
     Raises:
         SecretsKeyMissingError: Есть шифротекст, но `APPLICATION_KEY` не задан.
         SecretsDecryptError: Ключ не подходит.
     """
     for name in type(model).model_fields:
+        label = f'{env_prefix}{name}'.upper() if env_prefix else name
         value = getattr(model, name, None)
         if isinstance(value, str) and is_encrypted(value):
-            object.__setattr__(model, name, decrypt_value(value, name=name))
+            object.__setattr__(model, name, decrypt_value(value, name=label))
         elif isinstance(value, SecretStr):
             raw = value.get_secret_value()
             if is_encrypted(raw):
-                object.__setattr__(model, name, SecretStr(decrypt_value(raw, name=name)))
+                object.__setattr__(model, name, SecretStr(decrypt_value(raw, name=label)))
+
+
+def _collect_env_values(model_cls: type[BaseModel], prefix: str, env: Mapping[str, str]) -> dict[str, Any]:
+    """Разложить плоский снимок env по полям модели и вложенным секциям.
+
+    Имена вложенных секций используют разделитель `__`, как в
+    `pydantic-settings`; секция попадает в результат только если в снимке есть
+    хотя бы одно её поле, иначе действуют дефолты модели.
+    """
+    values: dict[str, Any] = {}
+    for name, field in model_cls.model_fields.items():
+        if name == 'app_env':
+            continue
+        annotation = field.annotation
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            nested = _collect_env_values(annotation, f'{prefix}{name}__', env)
+            if nested:
+                values[name] = nested
+            continue
+        env_key = f'{prefix}{name}'.upper()
+        if env_key in env:
+            values[name] = env[env_key]
+    return values
 
 
 class ConfigSection(BaseModel):
@@ -213,15 +238,57 @@ class ConfigSection(BaseModel):
         str_strip_whitespace=True,
     )
 
+    #: Префикс env-имён для сообщений об ошибках расшифровки секции.
+    env_name_prefix: ClassVar[str] = ''
+
     @model_validator(mode='after')
     def _decrypt_secret_fields(self) -> Self:
         """Расшифровать секретные поля секции до проверок родителя."""
-        _decrypt_model_fields(self)
+        _decrypt_model_fields(self, env_prefix=type(self).env_name_prefix)
         return self
 
 
 #: Значения env-флага, которые считаются включёнными.
 TRUTHY_VALUES: frozenset[str] = frozenset({'1', 'true', 'yes', 'on'})
+
+#: Значения env-флага, которые считаются выключенными.
+FALSY_VALUES: frozenset[str] = frozenset({'0', 'false', 'no', 'off'})
+
+
+def parse_env_bool(
+    value: str,
+    *,
+    default: bool = False,
+    strict: bool = True,
+    name: str | None = None,
+) -> bool:
+    """Разобрать булев env-флаг по единому правилу.
+
+    Args:
+        value: Сырое значение переменной; пустое означает `default`.
+        default: Результат для пустого значения.
+        strict: Поднимать ошибку для нераспознанного значения; `False`
+            сохраняет прежнее поведение «не истина — значит ложь».
+        name: Имя переменной для текста ошибки.
+
+    Returns:
+        Разобранное булево значение.
+
+    Raises:
+        ValueError: Значение не входит в `TRUTHY_VALUES`/`FALSY_VALUES` при `strict=True`.
+    """
+    raw = value.strip().lower()
+    if not raw:
+        return default
+    if raw in TRUTHY_VALUES:
+        return True
+    if raw in FALSY_VALUES:
+        return False
+    if not strict:
+        return default
+    allowed = ', '.join((*sorted(TRUTHY_VALUES), *sorted(FALSY_VALUES)))
+    label = name or 'значение'
+    raise ValueError(f'{label}: ожидался булев флаг ({allowed}), получено {value!r}')
 
 
 class BaseAppConfig(BaseSettings, ABC):
@@ -350,11 +417,52 @@ class BaseAppConfig(BaseSettings, ABC):
         """Вернуть каталог для разрешения относительных путей.
 
         Returns:
-            `base_dir` класса, либо путь из `APP_CONFIG_DIR`, либо текущий каталог.
+            `base_dir` класса, либо путь из `APP_CONFIG_DIR`, либо корень
+            репозитория (как у dotenv-файлов) — запуск из другого cwd не
+            теряет TOML поставки и профильные оверлеи.
         """
         if cls.base_dir is not None:
             return Path(cls.base_dir)
-        return Path(os.getenv(DEFAULT_BASE_DIR_ENV_VAR, '.'))
+        configured = os.getenv(DEFAULT_BASE_DIR_ENV_VAR, '').strip()
+        if configured:
+            return Path(configured)
+        return repo_root()
+
+    @classmethod
+    def from_env_mapping(
+        cls,
+        env: Mapping[str, str],
+        *,
+        app_env: Environment | str | None = None,
+    ) -> Self:
+        """Собрать и провалидировать конфиг из снимка env без чтения источников.
+
+        Нужен preflight'у: он проверяет переданное окружение стенда, а не
+        случайные переменные процесса/файлы хоста. Вложенные секции собираются
+        по разделителю `__`; неизвестные ключи игнорируются, как и в обычном
+        env-источнике. Значения проходят те же pydantic-валидаторы и
+        `check_invariants()`, что и при обычной загрузке.
+
+        Args:
+            env: Снимок переменных окружения (`KEY: value`).
+            app_env: Явный профиль запуска; по умолчанию `local`.
+
+        Returns:
+            Провалидированный экземпляр конфига.
+
+        Raises:
+            ValueError: Значения или инварианты конфигурации нарушены.
+        """
+        upper = {str(key).strip().upper(): value for key, value in env.items()}
+        prefix = str(cls.model_config.get('env_prefix', '') or '')
+        values = _collect_env_values(cls, prefix, upper)
+        if app_env is not None:
+            values['app_env'] = app_env
+        elif raw_profile := upper.get('APP_ENV', '').strip():
+            values['app_env'] = raw_profile
+        else:
+            values['app_env'] = Environment.LOCAL.value
+        return cls.model_validate(values)
 
     # Sources
 
@@ -531,7 +639,8 @@ class BaseAppConfig(BaseSettings, ABC):
         Returns:
             Тот же экземпляр конфига.
         """
-        _decrypt_model_fields(self)
+        prefix = str(type(self).model_config.get('env_prefix', '') or '')
+        _decrypt_model_fields(self, env_prefix=prefix)
         self.check_invariants()
         return self
 

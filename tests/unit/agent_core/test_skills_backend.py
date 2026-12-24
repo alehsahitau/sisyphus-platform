@@ -202,6 +202,26 @@ def test_composite_root_aggregates_skills_route() -> None:
     assert all(entry['is_dir'] for entry in entries)
 
 
+def test_read_only_error_override_is_used_for_custom_route() -> None:
+    """Текст отказа записи задаётся для конкретного read-only маршрута."""
+    backend = PackagedSkillsBackend(read_only_error="Error: '/product-memory/' is read-only.")
+
+    assert backend.write('/x.md', 'x').error == "Error: '/product-memory/' is read-only."
+    assert backend.delete('/x.md').error == "Error: '/product-memory/' is read-only."
+    assert backend.upload_files([('/x.md', b'x')])[0].error == "Error: '/product-memory/' is read-only."
+
+
+def test_extra_routes_extend_agent_backend() -> None:
+    """`extra_routes` добавляет read-only маршрут с приоритетом длинного префикса."""
+    extra = PackagedSkillsBackend(read_only_error="Error: '/product-memory/' is read-only.")
+    backend = build_agent_backend(extra_routes={'/product-memory/': extra})
+
+    assert isinstance(backend, CompositeBackend)
+    assert '/product-memory/' in backend.routes
+    assert '/skills/' in backend.routes
+    assert backend.write('/product-memory/PRODUCT.md', 'x').error == "Error: '/product-memory/' is read-only."
+
+
 def test_product_specs_carry_declared_skill_sources() -> None:
     """Спеки продуктовых агентов подключают источники из каталога."""
     for spec in DEFAULT_PRODUCT_SPECS:

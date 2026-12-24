@@ -8,7 +8,6 @@ from src.infrastructure.agent_runtime import RuntimeStatusAdapter
 
 def _adapter(
     persistence: list[str],
-    flags: tuple[bool, bool, bool],
     reason: str | None = None,
 ) -> RuntimeStatusAdapter:
     """Собрать адаптер с изменяемым источником бэкенда."""
@@ -17,7 +16,6 @@ def _adapter(
         persistence_backend=lambda: persistence[0],
         storage_backend=lambda: 'postgres',
         proposals_backend=lambda: 'postgres',
-        memory_flags=lambda: flags,
         mcp_enabled=lambda: True,
         fallback_reason=lambda: reason,
     )
@@ -26,7 +24,7 @@ def _adapter(
 async def test_runtime_status_reads_backend_on_each_call() -> None:
     """После позднего связывания UI видит новый бэкенд, а не снимок сборки."""
     persistence = ['in_memory']
-    query = GetRuntimeStatusQuery(status=_adapter(persistence, (True, False, True)))
+    query = GetRuntimeStatusQuery(status=_adapter(persistence))
 
     first = await query.execute()
     persistence[0] = 'postgres'
@@ -36,18 +34,15 @@ async def test_runtime_status_reads_backend_on_each_call() -> None:
     assert second.persistence_backend == 'postgres'
 
 
-async def test_runtime_status_exposes_memory_and_mcp_flags() -> None:
-    """Флаги памяти и MCP приходят снимком, без чтения политик из UI."""
-    query = GetRuntimeStatusQuery(status=_adapter(['postgres'], (True, False, True)))
+async def test_runtime_status_exposes_storage_and_mcp_flags() -> None:
+    """Бэкенд хранилища и флаг MCP приходят снимком, без чтения политик из UI."""
+    query = GetRuntimeStatusQuery(status=_adapter(['postgres']))
 
     status = await query.execute()
 
     assert status.execution_mode == 'worker'
     assert status.storage_backend == 'postgres'
     assert status.proposals_backend == 'postgres'
-    assert status.memory_read_enabled is True
-    assert status.memory_write_enabled is False
-    assert status.memory_procedural_enabled is True
     assert status.mcp_enabled is True
 
 
@@ -58,7 +53,6 @@ def test_runtime_status_fallback_reason_defaults_to_none() -> None:
         persistence_backend=lambda: 'postgres',
         storage_backend=lambda: 'postgres',
         proposals_backend=lambda: 'postgres',
-        memory_flags=lambda: (True, True, True),
         mcp_enabled=lambda: True,
     ).status()
 
@@ -67,6 +61,6 @@ def test_runtime_status_fallback_reason_defaults_to_none() -> None:
 
 def test_runtime_status_exposes_fallback_reason() -> None:
     """Причина деградации доходит до UI отдельным полем снимка."""
-    status = _adapter(['in_memory'], (True, True, True), reason='mode_inprocess').status()
+    status = _adapter(['in_memory'], reason='mode_inprocess').status()
 
     assert status.fallback_reason == 'mode_inprocess'

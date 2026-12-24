@@ -22,6 +22,7 @@ from src.ui_reflex.workspace.goals_state import GoalsState
 from src.ui_reflex.workspace.llm_state import LlmSettingsState
 from src.ui_reflex.workspace.mcp_state import McpState
 from src.ui_reflex.workspace.memory_state import MemoryState
+from src.ui_reflex.workspace.navigation import router_param
 from src.ui_reflex.workspace.notifications_state import NotificationsState
 from src.ui_reflex.workspace.research_state import ResearchTasksState
 from src.ui_reflex.workspace.runs_state import RunsState
@@ -245,11 +246,6 @@ class _WorkspaceStateHelpersMixin:
         self.execution_mode = status.execution_mode
         self.persistence_backend = status.persistence_backend
         self.proposals_backend = status.proposals_backend
-        memory = await self._memory_state()
-        if memory is not None:
-            memory.memory_read_enabled = status.memory_read_enabled
-            memory.memory_write_enabled = status.memory_write_enabled
-            memory.memory_procedural_enabled = status.memory_procedural_enabled
         mcp = await self._mcp_state()
         if mcp is not None:
             mcp.mcp_enabled = status.mcp_enabled
@@ -345,7 +341,7 @@ class _WorkspaceStateHelpersMixin:
 
     def _route_proposal_id(self) -> str:
         """Предложение из текущего URL; пусто — экран показывает всю очередь."""
-        return str(dict(self.router.page.params or {}).get('proposal_id') or '')
+        return router_param(self.router, 'proposal_id')
 
     async def _load_after_decision(self, container: AppContainer, *, user_id: str) -> None:
         """Обновить панели, на которые влияет решение HITL."""
@@ -504,12 +500,24 @@ class _WorkspaceStateHelpersMixin:
             memory.reset_content()
 
     async def _load_memories(self, container: AppContainer, *, user_id: str, keep_notice: bool = False) -> None:
-        """Прочитать память через `MemoryState`: список не зависит от read-флага."""
+        """Прочитать память через `MemoryState`: обзор, куратор и текущая вкладка."""
         memory = await self._memory_state()
         if memory is None:
             return
         memory.locale = self.locale
         await memory.load_section_data(container, user_id=user_id, keep_notice=keep_notice)
+
+    async def _apply_memory_route_query(self, container: AppContainer, *, user_id: str) -> None:
+        """Применить query уведомления (`?tab=history&revision=N`) к разделу памяти."""
+        memory = await self._memory_state()
+        if memory is None:
+            return
+        memory.locale = self.locale
+        tab = router_param(self.router, 'tab')
+        revision = router_param(self.router, 'revision')
+        if not tab and not revision:
+            return
+        await memory.apply_route_query(container, user_id=user_id, tab=tab, revision=revision)
 
     async def _load_pending(self, container: AppContainer, *, user_id: str) -> None:
         """Прочитать очередь решений в `RunsState`."""

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import socket
-from typing import Any
 
 import httpx
 import pytest
@@ -42,9 +41,6 @@ def _client(
     monkeypatch: pytest.MonkeyPatch, *, response: _Response | None = None, error: Exception | None = None
 ) -> None:
     class _FakeClient:
-        def __init__(self, **_kwargs: Any) -> None:
-            pass
-
         async def __aenter__(self) -> _FakeClient:
             return self
 
@@ -57,7 +53,7 @@ def _client(
             assert response is not None
             return response
 
-    monkeypatch.setattr(user_models.httpx, 'AsyncClient', _FakeClient)
+    monkeypatch.setattr(user_models, 'create_guarded_async_client', lambda **_kwargs: _FakeClient())
 
 
 @pytest.mark.parametrize(

@@ -651,7 +651,7 @@ class InMemoryRunRepository:
             steer_requested=steer_requested,
         )
 
-    async def transition(
+    async def transition(  # noqa: PLR0913 - контракт перехода включает trace-корреляцию
         self,
         *,
         run_id: str,
@@ -662,6 +662,7 @@ class InMemoryRunRepository:
         error_message: str | None = None,
         attempt: int | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord | None:
         """Сменить статус запуска (идемпотентно для уже достигнутого статуса)."""
         async with self._lock:
@@ -688,6 +689,7 @@ class InMemoryRunRepository:
                 steer_requested_at=None if status in _TERMINAL else run.steer_requested_at,
                 resume_payload=None if status in _RELEASE_LEASE else run.resume_payload,
                 trace_id=trace_id if trace_id is not None else run.trace_id,
+                trace_parent=trace_parent if trace_parent is not None else run.trace_parent,
             )
             self._runs[run_id] = updated
             return updated
@@ -1003,6 +1005,7 @@ class InMemoryRunFinalizer:
         attempt: int | None = None,
         final_reply: object | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord | None:
         """Применить статус, событие и удаление входа под одним lock'ом."""
         del final_reply  # in-memory вызывающая сторона пишет историю отдельно
@@ -1027,6 +1030,7 @@ class InMemoryRunFinalizer:
                 error_message=error_message,
                 attempt=attempt,
                 trace_id=trace_id,
+                trace_parent=trace_parent,
             )
             if updated is None:
                 return None

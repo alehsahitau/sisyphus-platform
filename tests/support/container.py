@@ -15,8 +15,8 @@ from tests.support.storage import (
     InMemoryConversationShareRepository,
     InMemoryGoalRepository,
     InMemoryMCPAuditRepository,
-    InMemoryMemoryJobRepository,
-    InMemoryMemoryRepository,
+    InMemoryMemoryContent,
+    InMemoryMemoryWorkspaceRepository,
     InMemoryMessageFeedbackRepository,
     InMemoryNotificationRepository,
     InMemoryPasswordResetRepository,
@@ -78,8 +78,7 @@ def build_inmemory_storage() -> StorageBundle:
         page = await conversations.list_for_user(user_id=user_id, limit=10_000)
         return tuple({run.thread_id for run in user_runs} | {item.thread_id for item in page})
 
-    memory_store = InMemoryMemoryRepository()
-    memory_jobs = InMemoryMemoryJobRepository(memory=memory_store)
+    workspace_repository = InMemoryMemoryWorkspaceRepository()
     run_messages = InMemoryRunMessageQueue(conversations=conversations, runs=runs)
     conversation_read_model = InMemoryConversationReadModel(
         conversations=conversations,
@@ -94,8 +93,6 @@ def build_inmemory_storage() -> StorageBundle:
         sessions=sessions,
         api_tokens=api_tokens,
         password_resets=InMemoryPasswordResetRepository(users=users, sessions=sessions, api_tokens=api_tokens),
-        memory=memory_store,
-        memory_jobs=memory_jobs,
         conversations=conversations,
         conversation_read_model=conversation_read_model,
         shares=InMemoryConversationShareRepository(),
@@ -121,6 +118,10 @@ def build_inmemory_storage() -> StorageBundle:
         user_llm=InMemoryUserLLMProviderRepository(),
         user_mcp=InMemoryUserMCPRepository(),
         mcp_audit=InMemoryMCPAuditRepository(),
+        memory_workspace=workspace_repository,
+        memory_inbox=workspace_repository,
+        memory_content=InMemoryMemoryContent(),
+        memory_curation_jobs=workspace_repository,
     )
 
 

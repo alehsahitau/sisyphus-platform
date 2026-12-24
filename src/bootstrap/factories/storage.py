@@ -12,7 +12,7 @@ from src.agent_core.persistence import (
     init_persistence_with_fallback,
 )
 from src.infrastructure.config import StorageConfig
-from src.infrastructure.storage import S3ObjectStore
+from src.infrastructure.storage import S3MemoryContentStore, S3ObjectStore
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -39,8 +39,12 @@ if TYPE_CHECKING:
     )
     from src.application.llm.ports import UserLLMProviderRepositoryPort
     from src.application.mcp.ports import MCPAuditPort, UserMCPRepositoryPort
-    from src.application.memory.jobs_ports import MemoryJobRepositoryPort
-    from src.application.memory.ports import MemoryRepositoryPort
+    from src.application.memory_workspace.ports import (
+        MemoryContentPort,
+        MemoryCurationJobRepositoryPort,
+        MemoryInboxRepositoryPort,
+        MemoryWorkspaceRepositoryPort,
+    )
     from src.application.notifications.ports import NotificationStorePort
     from src.application.research_tasks.ports import ResearchTaskRepositoryPort
     from src.application.runs.ports import (
@@ -63,8 +67,8 @@ from src.infrastructure.persistence import (
     PostgresDeletedUserSweep,
     PostgresGoalRepository,
     PostgresMCPAuditRepository,
-    PostgresMemoryJobRepository,
-    PostgresMemoryRepository,
+    PostgresMemoryCurationJobRepository,
+    PostgresMemoryWorkspaceRepository,
     PostgresMessageFeedbackRepository,
     PostgresNotificationRepository,
     PostgresPasswordResetRepository,
@@ -100,8 +104,6 @@ class StorageBundle:
     sessions: SessionStorePort
     api_tokens: ApiTokenStorePort
     password_resets: PasswordResetStorePort
-    memory: MemoryRepositoryPort
-    memory_jobs: MemoryJobRepositoryPort
     conversations: ConversationRepositoryPort
     conversation_read_model: ConversationReadModelPort
     shares: ConversationShareStorePort
@@ -125,6 +127,10 @@ class StorageBundle:
     mcp_audit: MCPAuditPort
     #: Внешнее объектное хранилище тяжёлых байтов; `None`, если выключено.
     object_store: ObjectStorePort | None = None
+    memory_workspace: MemoryWorkspaceRepositoryPort | None = None
+    memory_inbox: MemoryInboxRepositoryPort | None = None
+    memory_content: MemoryContentPort | None = None
+    memory_curation_jobs: MemoryCurationJobRepositoryPort | None = None
 
 
 def build_postgres_storage(
@@ -134,8 +140,9 @@ def build_postgres_storage(
 ) -> StorageBundle:
     """Собрать production-реализацию хранилищ поверх пула.
 
-    `backend=s3` подключает внешнее объектное хранилище как задел под тяжёлые
-    вложения; прикладные данные остаются в PostgreSQL.
+    `backend=s3` подключает внешнее объектное хранилище; прикладные данные
+    остаются в PostgreSQL. Контент файловой памяти хранится в S3 независимо от
+    backend'а прикладных таблиц.
     """
     storage_config = config if config is not None else StorageConfig.load()
     object_store = S3ObjectStore(storage_config.s3) if storage_config.backend == 's3' else None
@@ -144,14 +151,13 @@ def build_postgres_storage(
     sweep = PostgresDeletedUserSweep(pool=pool)
     runs_repository = PostgresRunRepository(pool=pool)
     turn_accept_uow = PostgresTurnAcceptUnitOfWork(pool=pool, runs=runs_repository)
+    memory_workspace_repo = PostgresMemoryWorkspaceRepository(pool=pool)
     return StorageBundle(
         backend='postgres',
         users=users,
         sessions=PostgresSessionRepository(pool=pool),
         api_tokens=PostgresApiTokenRepository(pool=pool),
         password_resets=PostgresPasswordResetRepository(pool=pool),
-        memory=PostgresMemoryRepository(pool=pool),
-        memory_jobs=PostgresMemoryJobRepository(pool=pool),
         conversations=PostgresConversationRepository(pool=pool),
         conversation_read_model=PostgresConversationReadModel(pool=pool),
         shares=PostgresConversationShareRepository(pool=pool),
@@ -174,6 +180,10 @@ def build_postgres_storage(
         user_mcp=PostgresUserMCPRepository(pool=pool),
         mcp_audit=PostgresMCPAuditRepository(pool=pool),
         object_store=object_store,
+        memory_workspace=memory_workspace_repo,
+        memory_inbox=memory_workspace_repo,
+        memory_content=S3MemoryContentStore(storage_config.s3),
+        memory_curation_jobs=PostgresMemoryCurationJobRepository(pool=pool),
     )
 
 

@@ -13,9 +13,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import ModelFallbackMiddleware as _BaseModelFallbackMiddleware
+from langchain.agents.middleware.model_fallback import should_fallback_on
 from langgraph.errors import GraphBubbleUp
 
 from src.agent_core.agents.middlewares._labels import model_label
@@ -23,13 +25,16 @@ from src.agent_core.models.settings import LOCAL_PROVIDER_NAME
 from src.infrastructure.logging import get_logger, masked_error_detail
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable
 
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AIMessage
 
 _log = get_logger(__name__)
+
+#: Условие переключения на резервную модель: типы исключений или предикат.
+type FallbackOn = tuple[type[Exception], ...] | Callable[[Exception], bool]
 
 #: Множество локальных провайдеров, не отправляющих данные во внешние облака.
 LOCAL_PROVIDERS: frozenset[str] = frozenset({LOCAL_PROVIDER_NAME, 'vllm', 'local'})
@@ -81,9 +86,88 @@ def validate_fallback_privacy(
 
 
 class ModelFallbackMiddleware(_BaseModelFallbackMiddleware):
-    """`ModelFallbackMiddleware` с логированием переключений на резервные модели (`WARNING`) и исчерпания (`ERROR`)."""
+    """`ModelFallbackMiddleware` с логированием переключений на резервные модели (`WARNING`) и исчерпания (`ERROR`).
+
+    Сам цикл перебора, проверка `fallback_on` и санитизация провайдер-специфичных
+    cache-полей остаются в базовом `ModelFallbackMiddleware` pinned LangChain:
+    здесь только наблюдаемость попыток без копирования контракта.
+    """
 
     name = 'ModelFallbackMiddleware'
+
+    def _fallback_index(self, model: BaseChatModel) -> int:
+        """Вернуть 1-based позицию резервной модели в списке."""
+        return next((index for index, item in enumerate(self.models, start=1) if item is model), 0)
+
+    def _log_attempt_failure(
+        self,
+        *,
+        request: ModelRequest[Any],
+        primary_model: BaseChatModel,
+        primary_label: str,
+        exc: Exception,
+    ) -> None:
+        """Залогировать сбой попытки, не подменяя решение базового цикла о переходе."""
+        detail = masked_error_detail(exc)
+        if request.model is primary_model:
+            if not should_fallback_on(exc, self.fallback_on):
+                return
+            _log.warning(
+                'сбой основной модели, переключение на резервную модель (fallback)',
+                extra={
+                    'primary_model': primary_label,
+                    'error_type': type(exc).__name__,
+                    'detail': detail,
+                },
+            )
+            return
+        _log.warning(
+            'резервная модель также завершилась сбоем',
+            extra={
+                'fallback_index': self._fallback_index(request.model),
+                'fallback_model': model_label(request.model),
+                'error_type': type(exc).__name__,
+                'detail': detail,
+            },
+        )
+
+    def _log_attempt_success(
+        self,
+        *,
+        request: ModelRequest[Any],
+        primary_model: BaseChatModel,
+        primary_label: str,
+    ) -> None:
+        """Залогировать успешный вызов резервной модели."""
+        if request.model is primary_model:
+            return
+        _log.warning(
+            'вызов модели выполнен через резервную модель (fallback)',
+            extra={
+                'primary_model': primary_label,
+                'fallback_index': self._fallback_index(request.model),
+                'fallback_model': model_label(request.model),
+            },
+        )
+
+    def _log_exhausted(
+        self,
+        *,
+        primary_label: str,
+        exc: Exception,
+        attempts: int,
+    ) -> None:
+        """Залогировать исчерпание резервных моделей, когда базовый цикл пробовал их."""
+        if attempts <= 1 or not should_fallback_on(exc, self.fallback_on):
+            return
+        _log.error(
+            'все резервные модели исчерпаны без успеха',
+            extra={
+                'primary_model': primary_label,
+                'fallback_count': len(self.models),
+                'error_type': type(exc).__name__,
+            },
+        )
 
     def wrap_model_call(
         self,
@@ -92,58 +176,36 @@ class ModelFallbackMiddleware(_BaseModelFallbackMiddleware):
     ) -> ModelResponse[Any] | AIMessage:
         """Синхронный вызов модели с логированием переключения на fallback."""
         primary_label = model_label(request.model)
-        try:
-            return handler(request)
-        except GraphBubbleUp:
-            raise
-        except Exception as exc:  # noqa: BLE001 - в точке fallback перехватываем любой сбой модели
-            last_exception: Exception = exc
-            _log.warning(
-                'сбой основной модели, переключение на резервную модель (fallback)',
-                extra={
-                    'primary_model': primary_label,
-                    'error_type': type(exc).__name__,
-                    'detail': masked_error_detail(exc),
-                },
-            )
+        attempts = [0]
 
-        for idx, fallback_model in enumerate(self.models, start=1):
-            fb_label = model_label(fallback_model)
+        def _observed(attempt_request: ModelRequest[Any]) -> ModelResponse[Any]:
+            attempts[0] += 1
             try:
-                response = handler(request.override(model=fallback_model))
+                response = handler(attempt_request)
             except GraphBubbleUp:
                 raise
-            except Exception as exc:  # noqa: BLE001 - переходим к следующей резервной модели
-                last_exception = exc
-                _log.warning(
-                    'резервная модель также завершилась сбоем',
-                    extra={
-                        'fallback_index': idx,
-                        'fallback_model': fb_label,
-                        'error_type': type(exc).__name__,
-                        'detail': masked_error_detail(exc),
-                    },
+            except Exception as exc:
+                self._log_attempt_failure(
+                    request=attempt_request,
+                    primary_model=request.model,
+                    primary_label=primary_label,
+                    exc=exc,
                 )
-            else:
-                _log.warning(
-                    'вызов модели выполнен через резервную модель (fallback)',
-                    extra={
-                        'primary_model': primary_label,
-                        'fallback_index': idx,
-                        'fallback_model': fb_label,
-                    },
-                )
-                return response
+                raise
+            self._log_attempt_success(
+                request=attempt_request,
+                primary_model=request.model,
+                primary_label=primary_label,
+            )
+            return response
 
-        _log.error(
-            'все резервные модели исчерпаны без успеха',
-            extra={
-                'primary_model': primary_label,
-                'fallback_count': len(self.models),
-                'error_type': type(last_exception).__name__,
-            },
-        )
-        raise last_exception
+        try:
+            return super().wrap_model_call(request, _observed)
+        except GraphBubbleUp:
+            raise
+        except Exception as exc:
+            self._log_exhausted(primary_label=primary_label, exc=exc, attempts=attempts[0])
+            raise
 
     async def awrap_model_call(
         self,
@@ -152,58 +214,36 @@ class ModelFallbackMiddleware(_BaseModelFallbackMiddleware):
     ) -> ModelResponse[Any] | AIMessage:
         """Асинхронный вызов модели с логированием переключения на fallback."""
         primary_label = model_label(request.model)
-        try:
-            return await handler(request)
-        except GraphBubbleUp:
-            raise
-        except Exception as exc:  # noqa: BLE001 - в точке fallback перехватываем любой сбой модели
-            last_exception: Exception = exc
-            _log.warning(
-                'сбой основной модели, переключение на резервную модель (fallback)',
-                extra={
-                    'primary_model': primary_label,
-                    'error_type': type(exc).__name__,
-                    'detail': masked_error_detail(exc),
-                },
-            )
+        attempts = [0]
 
-        for idx, fallback_model in enumerate(self.models, start=1):
-            fb_label = model_label(fallback_model)
+        async def _observed(attempt_request: ModelRequest[Any]) -> ModelResponse[Any]:
+            attempts[0] += 1
             try:
-                response = await handler(request.override(model=fallback_model))
+                response = await handler(attempt_request)
             except GraphBubbleUp:
                 raise
-            except Exception as exc:  # noqa: BLE001 - переходим к следующей резервной модели
-                last_exception = exc
-                _log.warning(
-                    'резервная модель также завершилась сбоем',
-                    extra={
-                        'fallback_index': idx,
-                        'fallback_model': fb_label,
-                        'error_type': type(exc).__name__,
-                        'detail': masked_error_detail(exc),
-                    },
+            except Exception as exc:
+                self._log_attempt_failure(
+                    request=attempt_request,
+                    primary_model=request.model,
+                    primary_label=primary_label,
+                    exc=exc,
                 )
-            else:
-                _log.warning(
-                    'вызов модели выполнен через резервную модель (fallback)',
-                    extra={
-                        'primary_model': primary_label,
-                        'fallback_index': idx,
-                        'fallback_model': fb_label,
-                    },
-                )
-                return response
+                raise
+            self._log_attempt_success(
+                request=attempt_request,
+                primary_model=request.model,
+                primary_label=primary_label,
+            )
+            return response
 
-        _log.error(
-            'все резервные модели исчерпаны без успеха',
-            extra={
-                'primary_model': primary_label,
-                'fallback_count': len(self.models),
-                'error_type': type(last_exception).__name__,
-            },
-        )
-        raise last_exception
+        try:
+            return await super().awrap_model_call(request, _observed)
+        except GraphBubbleUp:
+            raise
+        except Exception as exc:
+            self._log_exhausted(primary_label=primary_label, exc=exc, attempts=attempts[0])
+            raise
 
 
 def create_model_fallback_middleware(
@@ -212,6 +252,7 @@ def create_model_fallback_middleware(
     primary_provider: str | None = None,
     fallback_providers: Sequence[str] = (),
     allow_external_fallback: bool = False,
+    fallback_on: FallbackOn = (Exception,),
 ) -> ModelFallbackMiddleware:
     """Создать новый экземпляр `ModelFallbackMiddleware` из явно внедрённых моделей.
 
@@ -221,6 +262,7 @@ def create_model_fallback_middleware(
         primary_provider: Имя основного провайдера (для проверки политики приватности).
         fallback_providers: Имена профилей резервных провайдеров (для проверки приватности).
         allow_external_fallback: Явное разрешение на fallback из локального контура в облако.
+        fallback_on: Типы исключений или предикат, при которых пробуется резервная модель.
 
     Returns:
         Новый экземпляр `ModelFallbackMiddleware`.
@@ -239,4 +281,4 @@ def create_model_fallback_middleware(
     )
 
     first_model, *additional_models = list(fallback_models)
-    return ModelFallbackMiddleware(first_model, *additional_models)
+    return ModelFallbackMiddleware(first_model, *additional_models, fallback_on=fallback_on)

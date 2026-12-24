@@ -16,9 +16,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from langchain_core.messages import AIMessageChunk, HumanMessage
 from langchain_core.runnables import RunnableLambda
@@ -31,8 +32,14 @@ from src.agent_core.agent_tracing import trace_context
 from src.agent_core.agents.builders import MiddlewareDependencies, build_middlewares_for_subagent_spec
 from src.agent_core.agents.delegation_events import current_delegation_sink
 from src.agent_core.agents.middlewares.degraded import mark_degraded
-from src.agent_core.agents.settings import runtime_config
+from src.agent_core.agents.settings import (
+    checkpoint_durability_of,
+    runtime_config,
+    validate_inherited_tool_names,
+)
+from src.agent_core.harness.middleware import StreamingReasoningFilter, sanitize_stream_message
 from src.agent_core.harness.profiles import resolve_harness_section, resolve_think_settings
+from src.agent_core.harness.reasoning import MODEL_REASONING_CAPABILITY_KEY, serialize_reasoning_capability
 from src.agent_core.models import get_chat_model
 from src.agent_core.prompts import default_prompt_registry
 from src.infrastructure.logging import get_logger
@@ -55,6 +62,76 @@ _log = get_logger(__name__)
 
 #: Длина пары `(mode, payload)` в мультирежимном стриме субагента.
 _STREAM_PAIR_LEN = 2
+
+#: Run-scoped ledger субагента: граф собирается один раз, callback не передать,
+#: поэтому ContextVar со сбросом previous-value, как у приёмника делегирования.
+type SubagentUsageScope = Literal['root', 'subagent']
+
+
+class UsageLedgerRecorder(Protocol):
+    """Приёмник usage субагента в ledger текущего запуска."""
+
+    def record_message(
+        self,
+        message: Any,
+        *,
+        provider: str,
+        model: str,
+        scope: SubagentUsageScope = 'root',
+        source: Any = None,
+    ) -> bool:
+        """Учесть usage сообщения; `False` — сообщение уже учтено или usage нет."""
+        ...
+
+
+_USAGE_LEDGER: ContextVar[UsageLedgerRecorder | None] = ContextVar(
+    'sisyphus_usage_ledger',
+    default=None,
+)
+
+
+def current_usage_ledger() -> UsageLedgerRecorder | None:
+    """Вернуть ledger, привязанный исполнителем к текущему запуску."""
+    return _USAGE_LEDGER.get()
+
+
+def bind_usage_ledger(ledger: UsageLedgerRecorder | None) -> UsageLedgerRecorder | None:
+    """Привязать ledger запуска и вернуть previous-value для восстановления."""
+    previous = _USAGE_LEDGER.get()
+    _USAGE_LEDGER.set(ledger)
+    return previous
+
+
+def reset_usage_ledger(previous: UsageLedgerRecorder | None) -> None:
+    """Восстановить previous-value; token-reset не переживает смену Context."""
+    _USAGE_LEDGER.set(previous)
+
+
+def _subagent_usage_target(handle: Any) -> tuple[str, str]:
+    """Вернуть provider/model субагента по умолчанию из его handle."""
+    provider = str(getattr(handle, 'provider', '') or '')
+    model = str(getattr(handle, 'model_name', '') or '')
+    return provider, model
+
+
+def _record_subagent_message(handle: Any, message: Any, *, source: Any) -> None:
+    """Передать usage сообщения субагента в ledger текущего запуска."""
+    ledger = current_usage_ledger()
+    if ledger is None:
+        return
+    provider, model = _subagent_usage_target(handle)
+    ledger.record_message(message, provider=provider, model=model, scope='subagent', source=source)
+
+
+def _record_subagent_state(handle: Any, state: Any, *, source: Any) -> None:
+    """Передать usage всех сообщений состояния субагента в ledger запуска."""
+    if not isinstance(state, Mapping):
+        return
+    messages = state.get('messages')
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+        return
+    for message in messages:
+        _record_subagent_message(handle, message, source=source)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,13 +180,23 @@ def _without_defer_loading(tool: Any) -> Any:
 
 
 def _inherited_tools(spec: SubAgentSpec, parent_tools: Sequence[Any]) -> tuple[Any, ...]:
-    """Вернуть разрешённые инструменты родителя для субагента (allow-list)."""
+    """Вернуть разрешённые read-only инструменты родителя для субагента (allow-list).
+
+    Side-effect и interrupt-инструменты исключаются даже при явном allow-list:
+    валидатор спеки запрещает такую запись, а runtime-фильтр остаётся вторым
+    барьером для спек, изменённых через `model_copy`/инъекцию.
+    """
     if not spec.inherit_tools:
         return ()
     if not spec.inherit_tool_names:
         return ()
     allowed = set(spec.inherit_tool_names)
-    return tuple(_without_defer_loading(tool) for tool in parent_tools if getattr(tool, 'name', None) in allowed)
+    forbidden = {*spec.capabilities.side_effect_tools, *spec.capabilities.interrupt_on}
+    return tuple(
+        _without_defer_loading(tool)
+        for tool in parent_tools
+        if (name := getattr(tool, 'name', None)) in allowed and name not in forbidden
+    )
 
 
 def _subagent_think_settings(spec: SubAgentSpec, config: AgentRuntimeConfig) -> ThinkSettings:
@@ -154,12 +241,17 @@ def _resolve_subagent_deps(
         fallback_providers = base.fallback_providers
         allow_external = base.allow_external_fallback or capabilities.allow_external_fallback
 
+    # Окно и capability относятся к модели родителя: субагент с собственной
+    # моделью не должен унаследовать чужие пороги суммаризации и reasoning.
     return replace(
         base,
         fallback_models=fallback_models,
+        summarization_model=None,
         primary_provider=spec.provider or base.primary_provider,
         fallback_providers=fallback_providers,
         allow_external_fallback=allow_external,
+        context_window=None,
+        reasoning_capability=None,
     )
 
 
@@ -183,10 +275,15 @@ def _resolve_subagent_spec(
     updates: dict[str, Any] = {
         'capabilities': spec.capabilities.resolve_with_runtime(config, defaults=config.subagent_capabilities)
     }
-    if parent_name:
-        prompt = default_prompt_registry().subagent_prompt(parent_name, spec.name, default=spec.system_prompt)
-        if prompt != spec.system_prompt:
-            updates['system_prompt'] = prompt
+    resolved_capabilities = updates['capabilities']
+    validate_inherited_tool_names(spec.inherit_tool_names, capabilities=resolved_capabilities)
+    prompt_override = default_prompt_registry().subagent_prompt_spec(parent_name, spec.name) if parent_name else None
+    if prompt_override is not None:
+        updates['system_prompt'] = prompt_override.template
+        updates['resolved_prompt_template'] = prompt_override
+    elif parent_name:
+        # Переопределение могли удалить из конфигурации: сбросить прежний snapshot.
+        updates['resolved_prompt_template'] = None
     if spec.inherit_tools:
         updates['tools'] = (*spec.tools, *_inherited_tools(spec, parent_tools))
     return spec.model_copy(update=updates)
@@ -453,6 +550,7 @@ def _build_subagent_run_config(
         **handle.base_metadata,
         'subagent': spec.name,
         'subagent_depth': depth + 1,
+        'checkpoint_durability': checkpoint_durability_of(handle),
     }
     if 'agent' in parent_meta:
         sub_meta['parent_agent'] = parent_meta['agent']
@@ -465,6 +563,14 @@ def _build_subagent_run_config(
     # `agent_scope` отделяет счётчики loop-guard саб-агента от повторов родителя:
     # один и тот же `run_id` иначе суммировал бы вызовы обоих графов.
     sub_configurable = {**parent_configurable, 'agent_scope': f'subagent:{spec.name}'}
+    capability_payload = serialize_reasoning_capability(
+        getattr(handle, 'reasoning_capability', None),
+        model=str(getattr(handle, 'model_name', '') or ''),
+    )
+    if capability_payload is None:
+        sub_configurable.pop(MODEL_REASONING_CAPABILITY_KEY, None)
+    else:
+        sub_configurable[MODEL_REASONING_CAPABILITY_KEY] = capability_payload
     merged_cfg: RunnableConfig = {
         **inherited,
         'configurable': sub_configurable,
@@ -537,10 +643,11 @@ def _emit_message_fragments(
     """
     if not isinstance(message, AIMessageChunk):
         return seq
-    reasoning = _reasoning_text(message)
+    sanitized = sanitize_stream_message(message)
+    reasoning = _reasoning_text(sanitized)
     if reasoning:
         emit('delegation.reasoning', {'call_id': call_id, 'subagent': subagent, 'text': reasoning})
-    text = _content_text(getattr(message, 'content', ''))
+    text = _content_text(getattr(sanitized, 'content', ''))
     if not text:
         return seq
     emit(
@@ -568,21 +675,32 @@ async def _stream_subagent(
     """
     seq = 0
     last_state: dict[str, Any] | None = None
+    reasoning_filter = StreamingReasoningFilter()
+    invocation = object()
     try:
         async for item in handle.graph.astream(
             state,
             config=merged_cfg,
             stream_mode=['messages', 'values'],
+            durability=checkpoint_durability_of(handle),
         ):
             mode, payload = _split_subagent_stream_item(item)
             if mode == 'values':
                 if isinstance(payload, Mapping):
                     last_state = dict(payload)
+                    _record_subagent_state(handle, payload, source=invocation)
                 continue
             if mode not in {None, 'messages'}:
                 continue
-            message = _stream_message(payload)
+            raw_message = _stream_message(payload)
+            _record_subagent_message(handle, raw_message, source=invocation)
+            message = reasoning_filter.sanitize_message(raw_message)
             seq = _emit_message_fragments(message, call_id=call_id, subagent=spec.name, seq=seq, emit=emit)
+        visible, reasoning = reasoning_filter.flush()
+        if visible or reasoning:
+            additional = {'reasoning_content': reasoning} if reasoning else {}
+            residual = sanitize_stream_message(AIMessageChunk(content=visible, additional_kwargs=additional))
+            seq = _emit_message_fragments(residual, call_id=call_id, subagent=spec.name, seq=seq, emit=emit)
     except GraphBubbleUp:
         emit('delegation.interrupt', {'call_id': call_id, 'subagent': spec.name})
         emit('delegation.status', {'call_id': call_id, 'subagent': spec.name, 'status': 'waiting'})
@@ -631,11 +749,17 @@ def _wrap_compiled_subagent(
             parent_cfg=run_cfg,
         )
         with trace_context(metadata=sub_meta, tags=sub_tags):
+            invocation = object()
             try:
-                out: dict[str, Any] = handle.graph.invoke(state, config=merged_cfg)
+                out: dict[str, Any] = handle.graph.invoke(
+                    state,
+                    config=merged_cfg,
+                    durability=checkpoint_durability_of(handle),
+                )
             except GraphRecursionError:
                 _mark_subagent_budget_exhausted(spec.name, depth)
                 raise
+            _record_subagent_state(handle, out, source=invocation)
             return out
 
     async def _invoke_async(state: dict[str, Any], run_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -659,10 +783,16 @@ def _wrap_compiled_subagent(
             call_id = resolved or ''
         with trace_context(metadata=sub_meta, tags=sub_tags):
             started = perf_counter()
+            invocation = object()
             _log.info('делегирование саб-агенту', extra={'subagent': spec.name, 'depth': depth + 1})
             try:
                 if emit is None:
-                    out: dict[str, Any] = await handle.graph.ainvoke(state, config=merged_cfg)
+                    out: dict[str, Any] = await handle.graph.ainvoke(
+                        state,
+                        config=merged_cfg,
+                        durability=checkpoint_durability_of(handle),
+                    )
+                    _record_subagent_state(handle, out, source=invocation)
                 else:
                     out = await _stream_subagent(
                         handle,
@@ -774,11 +904,13 @@ async def _run_subagent(
         tags=sub_tags,
     ):
         started = perf_counter()
+        invocation = object()
         _log.info('делегирование задачи саб-агенту', extra={'subagent': spec.name, 'depth': depth + 1})
         try:
             state = await handle.graph.ainvoke(
                 {'messages': [HumanMessage(content=task)]},
                 config=merged_cfg,
+                durability=checkpoint_durability_of(handle),
             )
         except GraphRecursionError:
             _mark_subagent_budget_exhausted(spec.name, depth)
@@ -804,6 +936,7 @@ async def _run_subagent(
             )
             raise
 
+        _record_subagent_state(handle, state, source=invocation)
         elapsed = round((perf_counter() - started) * 1000, 2)
         result = extract_text(state, empty_message=config.delegation.empty_result_message)
         if result == config.delegation.empty_result_message:

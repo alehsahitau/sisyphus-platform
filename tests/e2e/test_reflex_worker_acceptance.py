@@ -187,10 +187,12 @@ def _cleanup_database() -> None:
             await connection.execute('DELETE FROM app.proposals WHERE user_id = $1', _E2E_USER)
             await connection.execute('DELETE FROM app.runs WHERE user_id = $1', _E2E_USER)
             await connection.execute('DELETE FROM app.conversations WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.memory_events WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.memories WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.memory_user_state WHERE user_id = $1', _E2E_USER)
-            # Настройки профиля переживают сессии: без сброса палитра/локаль
+            await connection.execute('DELETE FROM app.memory_curation_jobs WHERE user_id = $1', _E2E_USER)
+            await connection.execute('DELETE FROM app.memory_inbox WHERE user_id = $1', _E2E_USER)
+            await connection.execute('DELETE FROM app.memory_workspace_events WHERE user_id = $1', _E2E_USER)
+            await connection.execute('DELETE FROM app.memory_workspace_revisions WHERE user_id = $1', _E2E_USER)
+            await connection.execute('DELETE FROM app.memory_workspace_state WHERE user_id = $1', _E2E_USER)
+            # Настройки пользователя переживают сессии: без сброса палитра/локаль
             # предыдущего теста меняют следующий сценарий и visual-эталон.
             await connection.execute(
                 'UPDATE app.users SET palette = NULL, locale = $2 WHERE user_id = $1',
@@ -272,61 +274,6 @@ def _feedback_rating(conversation_id: str) -> int:
         return int(row['rating']) if row is not None else 0
 
     return cast('int', _run_separate_loop(_fetch))
-
-
-def _seed_memory_candidate(*, content: str, slot_key: str = 'communication.language') -> str:
-    """Создать кандидата памяти в БД: UI-путь confirm/reject не требует worker.
-
-    Извлечение памяти — отдельный durable job, которого в E2E нет; здесь
-    проверяется именно пользовательское решение по кандидату.
-    """
-    memory_id = uuid4()
-
-    async def _insert() -> None:
-        connection = await asyncpg.connect(dsn=_plain_dsn(), timeout=3.0)
-        try:
-            await connection.execute(
-                """
-                INSERT INTO app.memories (
-                    memory_id, logical_id, revision, user_id, kind, slot_key, value, content,
-                    scope_type, scope_id, origin_type, assertion_mode, confirmation_state, status,
-                    source_refs, is_pinned, observed_at, expires_at, schema_version, policy_version,
-                    memory_epoch
-                )
-                VALUES (
-                    $1, $1, 1, $2, 'semantic', $3, $4::jsonb, $5,
-                    'global', NULL, 'user_ui', 'explicit', 'unreviewed', 'candidate',
-                    '[]'::jsonb, FALSE, NOW(), NOW() + INTERVAL '30 days', 1, 'memory.v1', 0
-                )
-                """,
-                memory_id,
-                _E2E_USER,
-                slot_key,
-                json.dumps(content),
-                content,
-            )
-        finally:
-            await connection.close()
-
-    _run_separate_loop(_insert)
-    return str(memory_id)
-
-
-def _memory_status(memory_id: str) -> str:
-    """Текущий статус записи памяти (`''`, если строки нет)."""
-
-    async def _fetch() -> str:
-        connection = await asyncpg.connect(dsn=_plain_dsn(), timeout=3.0)
-        try:
-            row = await connection.fetchrow(
-                'SELECT status FROM app.memories WHERE memory_id = $1::uuid',
-                memory_id,
-            )
-        finally:
-            await connection.close()
-        return str(row['status']) if row is not None else ''
-
-    return cast('str', _run_separate_loop(_fetch))
 
 
 def _latest_proposal() -> dict[str, str]:
@@ -510,10 +457,8 @@ def _env() -> dict[str, str]:
         # Короткий lease ускоряет кооперативную отмену: worker проверяет флаг
         # отмены на каждом heartbeat (lease/3), а не ждёт 10 секунд.
         'SISYPHUS_WORKER_LEASE_SECONDS': '6',
-        # Память управляется флагами установки: для E2E confirm/reject кандидата
-        # нужен включённый write, независимо от локального `.env`.
-        'MEMORY_READ_ENABLED': 'true',
-        'MEMORY_WRITE_ENABLED': 'true',
+        # Файловая память в E2E не активна: честный disabled-экран не требует S3.
+        'FILE_MEMORY_ENABLED': 'false',
         'SISYPHUS_REFLEX_USER_ID': _E2E_USER,
         'SISYPHUS_BOOTSTRAP_USERNAME': _E2E_USERNAME,
         'SISYPHUS_BOOTSTRAP_PASSWORD': _E2E_PASSWORD,
@@ -724,15 +669,9 @@ def _composer(page: Page) -> Locator:
 
 
 def _assert_memory_headline(page: Page) -> None:
-    """`h1` памяти — видимая фраза экрана, а не название раздела в шапке.
-
-    «Память» живёт в шапке как подпись раздела (`rx.text`), поэтому заголовок
-    ищется по роли и уровню: на экране ровно один `h1`.
-    """
+    """`h1` памяти — заголовок файлового раздела, ровно один на экране."""
     expect(page.get_by_role('heading', level=1)).to_have_count(1)
-    expect(
-        page.get_by_role('heading', level=1, name='Что ассистент должен учитывать.', exact=True),
-    ).to_be_visible()
+    expect(page.get_by_role('heading', level=1, name='Память', exact=True)).to_be_visible()
 
 
 _CHAT_URL = re.compile(r'/chat/([0-9a-zA-Z_-]+)$')
@@ -883,12 +822,12 @@ def _assert_sections_smoke(page: Page) -> None:
     """Memory/MCP/Docs/Settings открываются и показывают рабочий экран."""
     _nav(page, 'memory').click()
     _assert_memory_headline(page)
-    # Тумблеры памяти — нативные switch с подписью и текстовым статусом: роль
-    # `switch` вместо кнопки, поэтому имя ищется по роли, а статус — по тексту.
-    expect(page.get_by_role('switch', name='Чтение', exact=True)).to_be_visible()
-    expect(page.get_by_role('switch', name='Запись', exact=True)).to_be_visible()
-    expect(page.get_by_text('Чтение: включено', exact=True)).to_be_visible()
-    expect(page.get_by_text('Запись: включена', exact=True)).to_be_visible()
+    # Без FILE_MEMORY_ENABLED раздел показывает честное выключенное состояние,
+    # а не пустую память или v1-карточки кандидатов.
+    expect(page.locator('[data-memory-disabled="true"]')).to_be_visible()
+    expect(page.get_by_text('Память выключена', exact=True)).to_be_visible()
+    expect(page.get_by_text('Файловая память выключена настройкой установки.', exact=True)).to_be_visible()
+    expect(page.get_by_role('button', name='Подтвердить', exact=True)).to_have_count(0)
 
     _nav(page, 'mcp').click()
     expect(page.get_by_role('heading', name='Подключения', exact=True)).to_be_visible()
@@ -905,31 +844,6 @@ def _assert_sections_smoke(page: Page) -> None:
     expect(page.get_by_role('heading', name='Настройки', exact=True)).to_be_visible()
     expect(page.get_by_role('heading', name='Данные и удаление', exact=True)).to_be_visible()
     expect(page.get_by_role('button', name='Удалить аккаунт', exact=True)).to_be_visible()
-
-
-def _assert_memory_candidate_flow(page: Page) -> None:
-    """Кандидат памяти: подтверждение и отклонение из раздела «Память»."""
-    confirm_content = f'e2e-кандидат подтвердить {uuid4().hex[:8]}'
-    reject_content = f'e2e-кандидат отклонить {uuid4().hex[:8]}'
-    confirm_id = _seed_memory_candidate(content=confirm_content, slot_key='communication.language')
-    reject_id = _seed_memory_candidate(content=reject_content, slot_key='communication.detail_level')
-
-    _nav(page, 'memory').click()
-    _assert_memory_headline(page)
-
-    confirm_card = page.locator('.rt-Card').filter(has_text=confirm_content)
-    expect(confirm_card).to_be_visible()
-    expect(confirm_card.get_by_text('на подтверждении', exact=True)).to_be_visible()
-    confirm_card.get_by_role('button', name='Подтвердить', exact=True).click()
-    expect(confirm_card.get_by_text('применяется', exact=True)).to_be_visible()
-    expect(confirm_card.get_by_role('button', name='Подтвердить', exact=True)).to_have_count(0)
-    assert _memory_status(confirm_id) == 'active'
-
-    reject_card = page.locator('.rt-Card').filter(has_text=reject_content)
-    expect(reject_card).to_be_visible()
-    reject_card.get_by_role('button', name='Отклонить', exact=True).click()
-    expect(page.locator('.rt-Card').filter(has_text=reject_content)).to_have_count(0)
-    assert _memory_status(reject_id) == 'rejected'
 
 
 def _assert_live_run_reload(page: Page, *, prompt: str, answer: str) -> None:
@@ -966,9 +880,20 @@ def _assert_cancel_slow_run(page: Page, *, prompt: str) -> None:
     field = _composer(page)
     # Поле не блокируется: пока агент работает, сообщение встаёт в очередь.
     expect(field).to_be_enabled()
+    # При пустом поле единственная главная кнопка — Stop.
+    expect(_cancel_run(page)).to_be_visible()
+    expect(page.locator('[data-composer-dock] [data-action="send"]')).to_have_count(0)
+    # Непустой черновик превращает ту же кнопку в отправку/очередь, а Stop скрывает.
+    field.fill('уточнение к шагу')
+    page.wait_for_timeout(_COMPOSER_DEBOUNCE_MS + 100)
+    expect(page.locator('[data-composer-dock] [data-action="send"]')).to_be_visible()
+    expect(_cancel_run(page)).to_have_count(0)
+    field.fill('')
+    page.wait_for_timeout(_COMPOSER_DEBOUNCE_MS + 100)
+    expect(_cancel_run(page)).to_be_visible()
 
     _cancel_run(page).click()
-    expect(page.get_by_text('Запуск отменён.', exact=True)).to_be_visible(timeout=30_000)
+    expect(page.locator('[data-terminal-status="cancelled"]').first).to_be_visible(timeout=30_000)
     expect(field).to_be_enabled()
     expect(page.get_by_text('e2e-ответ: ', exact=False)).to_have_count(0)
 
@@ -1008,10 +933,18 @@ def _assert_activity_block(page: Page) -> None:
     assert details.evaluate('(el) => el.open') is True
     # Раскрытие показывает именно шаги: строка адресуема `data-step`.
     expect(details.locator('[data-step]')).to_have_count(1)
-    details.get_by_text('Поиск в памяти завершён', exact=False).first.click()
     expect(details.get_by_text('Поиск в памяти завершён', exact=False).first).to_be_visible()
+    details.get_by_text('Поиск в памяти завершён', exact=False).first.click()
     expect(details.get_by_text('проверка действий', exact=False).first).to_be_visible()
     expect(details.get_by_text('Найдено 2 подтверждённые записи.', exact=False).first).to_be_visible()
+    overflow = page.evaluate(
+        """() => {
+            const t = document.querySelector('[data-transcript="true"]');
+            return {scrollWidth: t.scrollWidth, clientWidth: t.clientWidth, scrollLeft: t.scrollLeft};
+        }"""
+    )
+    assert overflow['scrollWidth'] <= overflow['clientWidth'], overflow
+    assert overflow['scrollLeft'] == 0, overflow
 
     expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible()
     assert bar.evaluate(
@@ -1460,8 +1393,9 @@ def _assert_terminal_status_survives_reload(
     if cancel:
         expect(page.get_by_text('работа ещё идёт', exact=False)).to_be_visible()
         _cancel_run(page).click()
-    alert_notice = page.get_by_role('alert').get_by_text(notice, exact=True)
-    expect(alert_notice).to_be_visible(timeout=60_000)
+    expected_status = 'cancelled' if cancel else 'failed'
+    terminal = page.locator(f'[data-terminal-status="{expected_status}"]').filter(has_text=notice).first
+    expect(terminal).to_be_visible(timeout=60_000)
     badge_node = page.locator('[data-status-badge]')
     expect(badge_node).to_contain_text(badge)
 
@@ -1469,7 +1403,9 @@ def _assert_terminal_status_survives_reload(
 
     expect(page.get_by_role('log').get_by_text(prompt, exact=True)).to_have_count(1)
     expect(page.locator('[data-status-badge]')).to_contain_text(badge)
-    expect(alert_notice).to_be_visible()
+    # Исход остаётся inline-строкой под репликой и после reload; верхний баннер
+    # его не дублирует, поэтому роль alert не требуется.
+    expect(page.locator(f'[data-terminal-status="{expected_status}"]').filter(has_text=notice).first).to_be_visible()
 
 
 def _assert_mobile_navigation(page: Page) -> None:
@@ -1641,6 +1577,19 @@ def _assert_feedback(page: Page) -> None:
     assert _feedback_rating(conversation_id) == 0
 
 
+def _assert_approval_geometry(card: Locator, button: Locator) -> None:
+    """Карточка HITL не клипует ряд действий, а кнопка сохраняет 44 px."""
+    card_box = card.bounding_box()
+    button_box = button.bounding_box()
+    assert card_box is not None
+    assert button_box is not None
+    # Карточка не сжимается внутри дока (Radix Card клипует overflow): иначе
+    # кнопки 44 px и нижний отступ обрезались бы при раскрытом diff и последствии.
+    assert not card.evaluate('(el) => el.scrollHeight > el.clientHeight + 1')
+    assert button_box['height'] >= 44, button_box
+    assert button_box['y'] + button_box['height'] <= card_box['y'] + card_box['height'], (button_box, card_box)
+
+
 def _assert_hitl_decision(page: Page, *, decision: str) -> None:
     """Карточка HITL: решение подтверждает или отклоняет внешний вызов.
 
@@ -1661,16 +1610,22 @@ def _assert_hitl_decision(page: Page, *, decision: str) -> None:
     expect(card.get_by_text(f'Инструмент: {_HITL_TOOL}', exact=True)).to_be_visible()
     # Аргументы — данные карточки, а не отдельный diff «Было/Стало».
     expect(card.get_by_text(_HITL_ARG_VALUE, exact=False)).to_be_visible()
+    # На паузе ожидания Stop не конкурирует с решением; отправка пустого поля выключена.
+    expect(page.locator('[data-action="cancel-run"]')).to_have_count(0)
+    expect(page.locator('[data-composer-dock] [data-action="send"]')).to_be_disabled()
     # Решение показывает единственная поверхность — док карточек, а не артефакт в ленте.
     expect(page.locator('[data-answer-artifact]')).to_have_count(0)
 
     approved = decision == 'approve'
     action = 'Подтвердить' if approved else 'Отклонить'
-    notice = 'Вызов внешнего инструмента подтверждён.' if approved else 'Вызов внешнего инструмента отклонён.'
-    card.get_by_role('button', name=action, exact=True).click()
+    action_button = card.get_by_role('button', name=action, exact=True)
+    _assert_approval_geometry(card, action_button)
+    action_button.click()
 
-    expect(page.get_by_text(notice, exact=False)).to_be_visible(timeout=60_000)
+    # Решение показывается квитанцией в ленте и продолжением запуска, а не
+    # дублирующим верхним баннером (особенно зелёным при отказе).
     expect(dock).to_have_count(0)
+    expect(page.locator('[data-approval-receipt]').first).to_be_visible(timeout=60_000)
     # Журнал продолжается после решения: финал приходит из worker'а, а не из UI.
     expect(page.get_by_text(f'e2e-hitl: продолжение завершено: {decision}', exact=True)).to_be_visible(timeout=60_000)
     receipt_text = 'Подтверждено' if approved else 'Отклонено'
@@ -2239,7 +2194,7 @@ def test_cancelled_run_restores_status_after_reload(stack: subprocess.Popen[str]
                 page,
                 prompt=f'slow: отмена перед reload {int(time.time())}',
                 badge='отменён',
-                notice='Запуск отменён.',
+                notice='Запуск отменён',
                 cancel=True,
             )
             assert not console_errors, console_errors[:5]
@@ -2247,15 +2202,19 @@ def test_cancelled_run_restores_status_after_reload(stack: subprocess.Popen[str]
             browser.close()
 
 
-def test_memory_candidate_confirm_and_reject(stack: subprocess.Popen[str]) -> None:
-    """Кандидат памяти подтверждается и отклоняется из UI без worker и LLM."""
+def test_memory_disabled_state_is_honest_without_v1_flow(stack: subprocess.Popen[str]) -> None:
+    """Без FILE_MEMORY_ENABLED раздел памяти показывает disabled-состояние, без v1-кандидатов."""
     del stack
     with sync_playwright() as playwright:
         browser, _context, page, console_errors = _open_page(playwright)
         try:
             page.goto(_BASE_URL, wait_until='domcontentloaded')
             _login(page)
-            _assert_memory_candidate_flow(page)
+            _nav(page, 'memory').click()
+            _assert_memory_headline(page)
+            expect(page.locator('[data-memory-disabled="true"]')).to_be_visible()
+            expect(page.get_by_text('Память выключена', exact=True)).to_be_visible()
+            expect(page.locator('[data-memory-tab="files"]')).to_have_count(0)
             assert not console_errors, console_errors[:5]
         finally:
             browser.close()

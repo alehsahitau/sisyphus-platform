@@ -1,4 +1,4 @@
-"""Наведение на строки истории и карточки памяти.
+"""Наведение на строки истории и файлов памяти.
 
 Проверки фиксируют один контракт: у элементов, которые не кликабельны целиком,
 наведение всё равно даёт видимый отклик фоном. Иначе список читается как
@@ -11,7 +11,7 @@ import json
 from typing import Any
 
 from src.ui_reflex.blocks.conversations import conversation_row
-from src.ui_reflex.workspace.components.memory import _memory_card
+from src.ui_reflex.workspace.components.memory import _file_row
 
 _CONVERSATION = {
     'conversation_id': 'conv-1',
@@ -20,31 +20,12 @@ _CONVERSATION = {
     'updated_at_iso': '2026-11-15T11:30:00+00:00',
 }
 
-_MEMORY = {
-    'memory_id': 'mem-1',
-    'logical_id': 'mem-1',
-    'revision': '1',
-    'kind': 'semantic',
-    'kind_label': 'предпочтение',
-    'content': 'Ищет удалённую работу',
-    'value_text': 'удалённая работа',
-    'slot_key': '',
-    'status': 'active',
-    'status_label': 'применяется',
-    'confirmation': 'confirmed',
-    'scope': 'user:u1',
-    'origin': 'conversation',
-    'is_pinned': '0',
-    'is_candidate': '0',
-    'is_historical': '0',
-    'observed_at': '15.11 06:00',
-    'observed_at_iso': '2026-11-15T06:00:00+00:00',
-    'valid_from': '',
-    'valid_from_iso': '',
-    'valid_to': '',
-    'valid_to_iso': '',
-    'source_ref': '',
-    'source_refs_text': '',
+_MEMORY_FILE = {
+    'path': 'MEMORY.md',
+    'size_bytes': '12',
+    'size_label': '12 Б',
+    'is_core': '1',
+    'is_selected': '1',
 }
 
 
@@ -63,10 +44,10 @@ def test_history_row_reacts_to_hover() -> None:
     assert 'var(--sis-surface-muted-bg)' in markup
 
 
-def test_memory_card_reacts_to_hover() -> None:
-    """Карточка памяти подсвечивается при наведении, оставаясь некликабельной."""
+def test_memory_file_row_reacts_to_hover() -> None:
+    """Строка файла памяти подсвечивается при наведении."""
     # Act
-    markup = _markup(_memory_card(_MEMORY))
+    markup = _markup(_file_row(_MEMORY_FILE))
 
     # Assert
     assert '&:hover' in markup

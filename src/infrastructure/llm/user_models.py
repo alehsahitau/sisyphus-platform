@@ -15,6 +15,7 @@ from pydantic import SecretStr
 from src.agent_core.models.errors import ProviderConfigError
 from src.application.errors import SourceUnavailableError
 from src.domain.llm_provider import LLMCompatibility, UserLLMProvider, validate_user_base_url
+from src.infrastructure.http.http_factory import create_guarded_async_client
 from src.infrastructure.http.url_guard import UrlGuard
 from src.infrastructure.logging import get_logger
 
@@ -197,11 +198,10 @@ async def probe_user_provider(  # noqa: C901, PLR0911 - у каждого кла
     if provider.compatibility is LLMCompatibility.ANTHROPIC:
         headers = {'x-api-key': key, 'anthropic-version': '2023-06-01'}
     try:
-        async with httpx.AsyncClient(
+        async with create_guarded_async_client(
             base_url=provider.base_url,
             timeout=_PROBE_TIMEOUT,
             headers=headers,
-            trust_env=False,
         ) as client:
             response = await client.get(path)
     except httpx.HTTPError:
@@ -218,7 +218,7 @@ async def probe_user_provider(  # noqa: C901, PLR0911 - у каждого кла
 async def _probe_ollama(provider: UserLLMProvider) -> tuple[bool | None, str]:
     """Проверить локальный Ollama через `/api/tags`."""
     try:
-        async with httpx.AsyncClient(base_url=provider.base_url, timeout=_PROBE_TIMEOUT, trust_env=False) as client:
+        async with create_guarded_async_client(base_url=provider.base_url, timeout=_PROBE_TIMEOUT) as client:
             response = await client.get('/api/tags')
     except httpx.HTTPError:
         return False, 'connection_failed'

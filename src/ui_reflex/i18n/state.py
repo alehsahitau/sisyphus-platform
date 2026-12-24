@@ -19,6 +19,9 @@ from src.ui_reflex.i18n.catalog import CATALOGS, DEFAULT_LOCALE, KEYS, LOCALES, 
 
 __all__ = ['I18nState', 't']
 
+#: Английская ветка — вторая локаль реестра; литерал `'en'` не дублируется.
+_EN_LOCALE = LOCALES[1]
+
 
 def t(key: str) -> rx.Var[str]:
     """Подпись каталога по ключу для компонента.
@@ -47,16 +50,7 @@ class I18nState(rx.State):
     @rx.var
     def is_english(self) -> bool:
         """Английский интерфейс: ветки раскладки и `document.documentElement.lang`."""
-        return self.locale == 'en'
-
-    @rx.var
-    def locale_options(self) -> list[dict[str, str]]:
-        """Варианты переключателя: код локали и её название на самом языке."""
-        return [
-            {'code': code, 'label': CATALOGS[code][f'settings.language_{code}']}
-            for code in LOCALES
-            if f'settings.language_{code}' in CATALOGS[code]
-        ]
+        return self.locale == _EN_LOCALE
 
     def apply_locale(self, locale: str) -> None:
         """Синхронизировать зеркало с локалью из проверенного principal.

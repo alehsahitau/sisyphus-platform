@@ -105,6 +105,7 @@ class InMemoryConversationReadModel:
         has_more = len(fetched) > message_limit
         messages = fetched[-message_limit:] if has_more else fetched
         next_before_seq = messages[0].seq if has_more and messages else None
+        fork_record = await self._conversations.get_fork(conversation_id)
         active = await self._owned_run(await self._runs.find_active_by_conversation(conversation_id), actor_user_id)
         latest = await self._owned_run(await self._runs.find_latest_by_conversation(conversation_id), actor_user_id)
         events: tuple[RunEventRecord, ...] = ()
@@ -127,6 +128,7 @@ class InMemoryConversationReadModel:
             next_seq=next_seq,
             pending_proposals=pending,
             queue_count=queue_count,
+            fork=fork_record.to_view() if fork_record is not None else None,
         )
 
     async def _owned_run(self, run: RunRecord | None, actor_user_id: str) -> RunRecord | None:

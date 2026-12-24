@@ -6,8 +6,16 @@ from typing import TYPE_CHECKING, Any
 
 from scripts.dev import lan_run
 
+from src.ui_reflex.runtime.framework_config import DEFAULT_BACKEND_PORT
+
 if TYPE_CHECKING:
     import pytest
+
+
+def test_lan_port_reuses_backend_port_constant() -> None:
+    """LAN-режим печатает и добавляет origin на том же порту backend."""
+    assert lan_run.PORT == DEFAULT_BACKEND_PORT
+    assert f':{DEFAULT_BACKEND_PORT}' in lan_run.lan_origin('192.168.0.104')
 
 
 class _FakeSocket:
@@ -31,7 +39,7 @@ class _FakeSocket:
 
 def test_lan_origin_uses_port_of_build() -> None:
     """Origin — тот же порт, что слушает сборка: иначе CORS не совпадёт."""
-    assert lan_run.lan_origin('192.168.0.104') == 'http://192.168.0.104:8913'
+    assert lan_run.lan_origin('192.168.0.104') == f'http://192.168.0.104:{DEFAULT_BACKEND_PORT}'
 
 
 def test_origins_keep_loopback_and_add_lan() -> None:

@@ -1,8 +1,9 @@
 """Конфигурация логирования.
 
-Клиент конфигурации для `config/logging.toml` на базе `BaseAppConfig`. Из кода
-вынесены имя логгера, уровни, форматы и список шумных логгеров — всё, что
-меняется от окружения к окружению.
+Клиент конфигурации на базе `BaseAppConfig` (`LoggingConfig`). Файла
+`config/logging.toml` намеренно нет: все значения — дефолты класса, а файл из
+одних дефолтов замораживал бы их и валил контракт каталога. Настройка задаётся
+окружением процесса или dotenv-файлами стенда.
 
 Префикс `LOG_` выбран так, чтобы исторические переменные окружения продолжали
 работать без отдельной обработки:
@@ -55,7 +56,7 @@ class LoggingConfig(BaseAppConfig):
 
     model_config = BaseAppConfig.build_config(env_prefix='LOG_')
 
-    config_files: ClassVar[tuple[str, ...]] = ('config/logging.toml',)
+    config_files: ClassVar[tuple[str, ...]] = ()
 
     name: str = 'sisyphus'
     level: str = ''

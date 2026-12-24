@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from src.application.approvals.dto import Proposal
     from src.application.conversations.dto import (
+        ConversationForkView,
         ConversationRecord,
         ConversationState,
         ConversationSummary,
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 __all__ = [
     'iso_datetime',
     'serialize_conversation',
+    'serialize_conversation_fork',
     'serialize_conversation_summary',
     'serialize_event',
     'serialize_me',
@@ -111,6 +113,18 @@ def serialize_message(record: MessageRecord) -> dict[str, Any]:
         'caveat': record.caveat,
         'seq': record.seq,
         'created_at': iso_datetime(record.created_at),
+    }
+
+
+def serialize_conversation_fork(fork: ConversationForkView | None) -> dict[str, Any] | None:
+    """Сводка ветки разговора без идентификаторов источника."""
+    if fork is None:
+        return None
+    return {
+        'source_title': fork.source_title,
+        'source_excerpt': fork.source_excerpt,
+        'message_count': fork.message_count,
+        'created_at': iso_datetime(fork.created_at),
     }
 
 

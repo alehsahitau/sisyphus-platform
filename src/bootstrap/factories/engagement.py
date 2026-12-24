@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 _log = get_logger(__name__)
 
-__all__ = ['Engagement', 'build_engagement', 'build_support']
+__all__ = ['Engagement', 'SupportRuntime', 'build_engagement', 'build_support']
 
 
 class _LateGoalStarter:
@@ -132,6 +132,18 @@ def build_engagement(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SupportRuntime:
+    """Собранный контур поддержки: gateway для proposal_service и publisher.
+
+    Publisher хранится отдельно, чтобы `AppContainer.aclose()` закрыл его
+    общий `httpx.AsyncClient`; при выключенной фиче оба поля `None`.
+    """
+
+    gateway: SupportProposalGateway | None = None
+    publisher: GitHubIssuesClient | None = None
+
+
 def build_support(
     *,
     registry: AgentRegistry,
@@ -140,14 +152,15 @@ def build_support(
     runs: RunRepositoryPort,
     events: RunEventStorePort,
     internal_mcp: InternalMCPGateway,
-) -> SupportProposalGateway | None:
+) -> SupportRuntime:
     """Зарегистрировать read-only агента поддержки при включённом флаге.
 
-    Возвращает gateway для proposal_service либо `None`, если фича выключена.
+    Возвращает gateway и закрываемый publisher; при выключенной фиче — пустой
+    `SupportRuntime`.
     """
     support_config = SupportConfig.load()
     if FeatureConfig.load().support_assistant is not FeatureState.ON:
-        return None
+        return SupportRuntime()
     support_diagnostics = SupportDiagnosticsService(runs=runs, events=events)
     support_gateway = SupportProposalGateway(diagnostics=support_diagnostics, config=support_config)
     publisher = None
@@ -186,4 +199,4 @@ def build_support(
         )
     )
     _log.info('агент поддержки зарегистрирован', extra={'tools': [tool.name for tool in scoped_tools]})
-    return support_gateway
+    return SupportRuntime(gateway=support_gateway, publisher=publisher)

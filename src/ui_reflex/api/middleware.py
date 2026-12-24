@@ -1,4 +1,4 @@
-"""ASGI-мидлварь API v1: лимит тела и `no-store` + DEBUG-событие запроса."""
+"""ASGI-мидлварь API v1: политика лимита тела, `no-store` и DEBUG-событие запроса."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ from typing import TYPE_CHECKING
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.api.auth import PRINCIPAL_SCOPE_KEY
 from src.ui_reflex.api.limits import MAX_JSON_BODY_BYTES
-from src.ui_reflex.runtime.body_limit import BodyLimitMiddleware, BodyLimitPolicy, PayloadTooLargeError
+from src.ui_reflex.runtime.body_limit import BodyLimitPolicy, PayloadTooLargeError
 
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-__all__ = ['ApiBodyLimitMiddleware', 'ApiResponseMiddleware']
+__all__ = ['ApiResponseMiddleware', 'api_body_limit_policy']
 
 _log = get_logger(__name__)
 
@@ -23,29 +23,16 @@ _NO_STORE = b'no-store'
 _PayloadTooLargeError = PayloadTooLargeError
 
 
-def _is_http(scope: Scope) -> bool:
-    """Лимит действует на любой HTTP-запрос, попавший в смонтированный API."""
-    return str(scope.get('type', '')) == 'http'
-
-
-class ApiBodyLimitMiddleware(BodyLimitMiddleware):
-    """Отклонять JSON-тело больше `MAX_JSON_BODY_BYTES` до чтения обработчиком."""
-
-    def __init__(self, app: ASGIApp, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> None:
-        """Сохранить приложение и лимит."""
-        super().__init__(
-            app,
-            policy=BodyLimitPolicy(
-                max_bytes=max_bytes,
-                matches=_is_http,
-                log=lambda: _log,
-                warning_event='api: тело отклонено по размеру',
-                invalid_length_event='api: Content-Length не число',
-                rejection_message='Тело запроса слишком велико.',
-                code='payload_too_large',
-                no_store=True,
-            ),
-        )
+def api_body_limit_policy(*, max_bytes: int = MAX_JSON_BODY_BYTES) -> BodyLimitPolicy:
+    """Собрать политику для любого HTTP-запроса, попавшего в смонтированный API."""
+    return BodyLimitPolicy(
+        max_bytes=max_bytes,
+        path_prefixes=('/',),
+        mode='stream',
+        warning_event='api: тело отклонено по размеру',
+        invalid_length_event='api: Content-Length не число',
+        log=lambda: _log,
+    )
 
 
 class ApiResponseMiddleware:

@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from src.application.events import RunStatus
 from src.application.runs.dto import RunRecord
-from src.infrastructure.persistence.memory.jobs_postgres import PostgresMemoryJobRepository
 from src.infrastructure.persistence.runs.run_repository_postgres import PostgresRunRepository
 
 _MIGRATION = Path('db/migrations/270_research_tasks/010_research_tasks.sql')
@@ -102,23 +100,6 @@ async def test_user_run_list_sql_excludes_research() -> None:
 
     assert sqls
     assert "execution_class <> 'research'" in sqls[-1]
-
-
-async def test_memory_job_reconcile_sql_excludes_research() -> None:
-    """Reconcile памяти не ставит job для research-запусков."""
-    sqls: list[str] = []
-    repository = PostgresMemoryJobRepository(pool=_Pool(sqls))  # ty: ignore[invalid-argument-type]  # тестовый двойник пула psycopg
-
-    assert (
-        await repository.list_completed_without_job(
-            created_after=datetime(2026, 12, 16, tzinfo=UTC),
-            limit=10,
-        )
-        == []
-    )
-
-    assert sqls
-    assert "r.execution_class <> 'research'" in sqls[-1]
 
 
 def test_research_run_record_carries_execution_class() -> None:

@@ -6,18 +6,16 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
 
-from src.agent_core.mcp.client import MCPCallResult, MCPToolSpec
+import pytest
+
+from src.agent_core.mcp.client import MCPCallError, MCPCallResult, MCPTimeoutError, MCPToolSpec
 from src.agent_core.mcp.run_context import run_credential_scope
 from src.application.mcp.dto import ExposedMCPTool
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools
 from src.domain.mcp import MCPToolRisk, UserMCPTool, canonical_schema_hash
 from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
 from tests.support.storage import InMemoryMCPAuditRepository
-
-if TYPE_CHECKING:
-    import pytest
 
 _USER = 'usr_write'
 _RUN = 'run-write'
@@ -134,3 +132,124 @@ async def test_close_failure_does_not_discard_success(monkeypatch: pytest.Monkey
 
     assert envelope['status'] == 'ok'
     assert audit.records[-1].reason_code == 'OK'
+
+
+def _manager_raising(error: BaseException) -> type[_BaseManager]:
+    """Собрать fake-менеджер, чей `call_tool` поднимает заданную ошибку."""
+
+    class _ErrorManager(_BaseManager):
+        async def call_tool(
+            self,
+            server: str,
+            tool: str,
+            arguments: dict[str, object] | None = None,
+        ) -> MCPCallResult:
+            del server, tool, arguments
+            raise error
+
+    return _ErrorManager
+
+
+@pytest.mark.parametrize(
+    ('error', 'risk', 'expected_status', 'expected_code', 'expected_retryable', 'expected_audit'),
+    [
+        (
+            MCPCallError('bad args', code='invalid_argument', retryable=False, started=True),
+            MCPToolRisk.WRITE,
+            'error',
+            'invalid_argument',
+            False,
+            'MCP_ERROR',
+        ),
+        (
+            MCPCallError('mcp error', code='mcp_error', retryable=False, started=True),
+            MCPToolRisk.READ,
+            'error',
+            'mcp_error',
+            False,
+            'MCP_ERROR',
+        ),
+        (
+            MCPCallError('input required', code='input_required', retryable=False, started=True),
+            MCPToolRisk.READ,
+            'error',
+            'input_required',
+            False,
+            'MCP_ERROR',
+        ),
+        (
+            MCPCallError('not started', code='unavailable', retryable=True, started=False),
+            MCPToolRisk.WRITE,
+            'unavailable',
+            'unavailable',
+            True,
+            'EXECUTOR_UNAVAILABLE',
+        ),
+        (
+            MCPCallError('transport', code='unavailable', retryable=True, started=True),
+            MCPToolRisk.WRITE,
+            'error',
+            'unknown_outcome',
+            False,
+            'UNKNOWN_OUTCOME',
+        ),
+        (
+            MCPCallError('transport', code='unavailable', retryable=True, started=True),
+            MCPToolRisk.READ,
+            'unavailable',
+            'unavailable',
+            True,
+            'EXECUTOR_UNAVAILABLE',
+        ),
+        (
+            MCPTimeoutError('timeout', started=True),
+            MCPToolRisk.WRITE,
+            'error',
+            'unknown_outcome',
+            False,
+            'UNKNOWN_OUTCOME',
+        ),
+        (
+            MCPTimeoutError('timeout', started=False),
+            MCPToolRisk.WRITE,
+            'unavailable',
+            'unavailable',
+            True,
+            'MCP_ERROR',
+        ),
+        (
+            MCPTimeoutError('timeout', started=True),
+            MCPToolRisk.READ,
+            'unavailable',
+            'unavailable',
+            True,
+            'EXECUTOR_UNAVAILABLE',
+        ),
+    ],
+)
+async def test_normalized_mcp_errors_preserve_write_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+    risk: MCPToolRisk,
+    expected_status: str,
+    expected_code: str,
+    expected_retryable: bool,
+    expected_audit: str,
+) -> None:
+    """Типизированные ошибки SDK дают точный код; write unknown_outcome только после старта."""
+    # Arrange
+    store = InMemoryMCPCredentialStore()
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
+    monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _manager_raising(error))
+    audit = InMemoryMCPAuditRepository()
+    tool = build_user_mcp_tools(exposed=_exposed(risk=risk), credentials=store, audit=audit)[0]
+
+    # Act
+    with run_credential_scope(_RUN):
+        envelope = json.loads(await tool.ainvoke({'job': '1'}))
+
+    # Assert
+    assert envelope['status'] == expected_status
+    assert envelope['error_code'] == expected_code
+    assert envelope['retryable'] is expected_retryable
+    assert audit.records[-1].reason_code == expected_audit

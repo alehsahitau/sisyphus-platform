@@ -10,11 +10,18 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from src.agent_core.agent_tracing import current_trace_id, flush_tracing, run_span_context
+from src.agent_core.agent_tracing import (
+    current_trace_id,
+    current_traceparent,
+    flush_tracing,
+    run_span_context,
+)
 from src.application.approvals.resolve_approval import ResolveApprovalUseCase
 from src.application.approvals.resume_run import ResumeRunUseCase
+from src.application.conversations.fork_queries import GetForkContextQuery
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.credentials import RequiredCredentialsResolver
+from src.application.runs.fork_turn import StartForkedTurnUseCase
 from src.application.runs.lifecycle import (
     CancelRunUseCase,
     ExpireStaleProposalsUseCase,
@@ -33,6 +40,7 @@ from src.application.runs.turn import AcceptTurnUseCase
 from src.application.runs.worker import RunWorker
 from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY, side_effect_tool_names
 from src.infrastructure.agent_runtime import RegistryRunExecutor
+from src.infrastructure.agent_runtime.file_memory_context import build_file_memory_context_provider
 
 if TYPE_CHECKING:
     from src.agent_core.registry import AgentRegistry
@@ -44,7 +52,7 @@ if TYPE_CHECKING:
     from src.application.identity.selection import ResolveAgentSelectionUseCase
     from src.application.llm.service import UserLLMProviderService
     from src.application.mcp.service import UserMCPService
-    from src.application.memory.service import MemoryService
+    from src.application.memory_workspace.service import MemoryWorkspaceService
     from src.application.runs.ports import (
         RunEventStorePort,
         RunFinalizerPort,
@@ -77,7 +85,6 @@ class RunStackDeps:
     llm_providers: UserLLMProviderService | None = None
     mcp_servers: UserMCPService | None = None
     memory_context_provider: Any | None = None
-    memory_job_service: Any | None = None
     user_handle_resolver: Any | None = None
     mcp_credentials: Any | None = None
     tombstones: AccountDataPort | None = None
@@ -95,6 +102,7 @@ class RunStack:
     coordinator: RunCoordinator
     executor: RegistryRunExecutor
     accept_turn_use_case: AcceptTurnUseCase
+    start_forked_turn_use_case: StartForkedTurnUseCase
     resolve_approval_use_case: ResolveApprovalUseCase
     resume_run_use_case: ResumeRunUseCase
     cancel_run_use_case: CancelRunUseCase
@@ -121,6 +129,7 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         registry=deps.registry,
         proposals=deps.proposal_service,
         memory_context_provider=deps.memory_context_provider,
+        fork_context_provider=GetForkContextQuery(conversations=deps.conversations).execute,
         user_handle_resolver=deps.user_handle_resolver,
         required_tools=frozenset(name for name, kind in TOOL_CRITICALITY.items() if kind == 'required'),
         side_effect_tools=side_effect_tool_names(),
@@ -135,7 +144,23 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         # Без резолвера `required_credentials` остаётся пустым (fail-open приёма):
         # имена ключей — подсказка клиенту, а не условие запуска.
         credentials=RequiredCredentialsResolver(llm=deps.llm_providers, mcp=deps.mcp_servers),
+        model_capabilities=deps.llm_providers,
         trace_context=run_span_context,
+        trace_parent_provider=current_traceparent,
+        trace_id_provider=current_trace_id,
+    )
+    fork_turn = StartForkedTurnUseCase(
+        selection=deps.selection,
+        runs=coordinator,
+        execution_mode='worker' if deps.worker_mode else 'inprocess',
+        unit_of_work=deps.turn_accept_uow,
+        history=deps.history,
+        conversations=deps.conversations,
+        credentials=RequiredCredentialsResolver(llm=deps.llm_providers, mcp=deps.mcp_servers),
+        model_capabilities=deps.llm_providers,
+        trace_context=run_span_context,
+        trace_parent_provider=current_traceparent,
+        trace_id_provider=current_trace_id,
     )
     resolve = ResolveApprovalUseCase(
         uow=deps.decision_uow,
@@ -173,7 +198,6 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
             history=deps.history,
             expire_stale=expire.execute,
             sweep_deleted=deps.sweep_deleted,
-            memory_jobs=deps.memory_job_service,
             mcp_credentials=deps.mcp_credentials,
             tombstones=deps.tombstones,
             terminal_hooks=deps.terminal_hooks,
@@ -192,6 +216,7 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         coordinator=coordinator,
         executor=executor,
         accept_turn_use_case=accept,
+        start_forked_turn_use_case=fork_turn,
         resolve_approval_use_case=resolve,
         resume_run_use_case=resume,
         cancel_run_use_case=cancel,
@@ -206,13 +231,18 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
     )
 
 
-def memory_context_provider(service: MemoryService) -> Any:
-    """Вернуть async-провайдер pinned-контекста для executor'а."""
+def memory_context_provider(
+    *,
+    file_memory: MemoryWorkspaceService | None = None,
+) -> Any | None:
+    """Вернуть async-провайдер pinned-контекста `MEMORY.md` или `None`.
 
-    async def _provider(user_id: str) -> Any:
-        return await service.build_context(user_id=user_id)
-
-    return _provider
+    Файловая память — единственный контур: при `file_memory=None` (disabled)
+    провайдер отсутствует, и executor не вставляет блок памяти.
+    """
+    if file_memory is None:
+        return None
+    return build_file_memory_context_provider(file_memory)
 
 
 __all__ = [

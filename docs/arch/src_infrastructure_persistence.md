@@ -41,9 +41,13 @@ Production OIDC/BFF не выбран.
   отказывает до удаления данных.
 - Повторная запись допустима; `read_deletion_records` разбирает JSONL, а
   `unique_user_ids` дедуплицирует пользователей для replay.
-- `scripts/db/replay_deletions.py` повторяет удаление через
+- `scripts/db/replay_deletions.py` загружает dotenv-файлы стенда до чтения DSN
+  (переменная процесса приоритетнее файла) и повторяет удаление через
   `PostgresAccountData.delete_user_data`; DSN только из `--dsn` или
-  `REPLAY_DELETIONS_DATABASE_URL`. Обязательный шаг runbook restore — в
+  `REPLAY_DELETIONS_DATABASE_URL` (fallback на `DATABASE_URL` запрещён). Пул
+  открывается общим `postgres_pool.open_postgres_pool_for_dsn` с теми же
+  `connection_kwargs` (`autocommit`, `row_factory=dict_row`,
+  `prepare_threshold`), что у приложения. Обязательный шаг runbook restore — в
   [deployment](./deployment.md#реестр-удалений-и-replay-после-restore).
 
 ## 2. История разговоров (S6/Q8)
@@ -54,11 +58,17 @@ Production OIDC/BFF не выбран.
 |---|---|---|
 | `app.conversations` | Разговор: владелец, тред графа, заголовок, вид (`chat`/скрытый `research`), активность | `conversation_id` PK; `conversation_kind ∈ {chat, research}` (`research` не удаляется `purge_inactive_conversations`); индекс `(user_id, updated_at DESC)` |
 | `app.messages` | Сообщения хода | `message_id` UNIQUE — идемпотентность; у пользователя может быть несколько ходов на run (очередь), у ассистента — один (`messages_run_assistant_uniq`); `seq` — identity; `caveat` — оговорка к ответу; FK с `ON DELETE CASCADE` |
+| `app.conversation_forks` | Ветка разговора: источник, точка ответа, тема/выдержка и снимок `user`/`assistant` до cut-off | `conversation_id` PK → `app.conversations` `ON DELETE CASCADE`; `context_messages` JSONB-массив с CHECK; частичный UNIQUE `(source_conversation_id, idempotency_key)`; `source_conversation_id` без FK — ветка переживает удаление источника |
 | `app.run_messages` | Очередь сообщений внутри активного запуска | `state ∈ {queued, delivered, cancelled}`; `(run_id, idempotency_key)` UNIQUE; порядок по `seq`; `redacted_at` — когда текст заменён на `[redacted]`; FK на `app.runs`/`app.conversations` с каскадом |
 | `app.research_tasks` | Карточка фонового исследования 1:1 с durable-запуском | `run_id` UNIQUE → `app.runs` (`ON DELETE SET NULL`); `status ∈ {queued, running, completed, failed, cancelled, degraded}`; индекс `(user_id, created_at DESC, research_task_id DESC)` |
 
 `redacted_at` и частичный индекс по нему добавляет
-`db/migrations/240_run_message_redaction/010_run_message_redaction.sql`.
+`db/migrations/240_run_message_redaction/010_run_message_redaction.sql`, а
+`db/migrations/330_conversation_forks/010_conversation_forks.sql` добавляет
+`app.conversation_forks`; снимок создаётся в той же транзакции приёма первого
+хода ветки, что запуск и сообщение пользователя. В `app.messages` контекст
+ветки не копируется: там глобально уникальны `message_id` и пара
+`(run_id, role)`.
 `db/migrations/271_run_status_indexes/010_run_status_indexes.sql` добавляет
 частичные индексы фоновых sweep'ов: `proposals_pending_created_idx`
 (`app.proposals(created_at) WHERE status='pending'`),
@@ -78,8 +88,11 @@ WHERE status='awaiting_decision'`).
 ### Контракт
 
 - `ConversationRepositoryPort` (`application/conversations/ports.py`): `upsert`,
-  `append`, `get`, `list_for_user`, `list_messages`. Запись проверяет владельца
-  (чужой id → `ForbiddenError`).
+  `append`, `get`, `list_for_user`, `list_messages`, `get_fork`,
+  `get_fork_by_idempotency`, `lock_fork_idempotency`, `create_fork`,
+  `list_messages_up_to`. Запись проверяет владельца
+  (чужой id → `ForbiddenError`); идемпотентность fork сериализуется
+  transaction-level advisory lock по паре `(source_conversation_id, key)`.
 - `ConversationHistoryService`: идемпотентная запись «вопрос/финальный ответ»,
   заголовок из первой непустой строки (≤ 80 символов).
 - `ListConversationsQuery` / `GetConversationPageQuery`: ACL и `NotFoundError`,
@@ -235,24 +248,54 @@ PK `(conversation_id, run_id)`: у запуска ровно один финал
 нужен для выборки предпочтений пользователя. Оценки удаляются каскадом вместе с
 разговором.
 
-### 2c. Память: ограниченные выборки, аудит проекции и пауза записи
+### 2c. Файловая память: control plane без контента
 
-Порты памяти (`application/memory/ports.py`, `jobs_ports.py`) требуют, чтобы
-дорогие фильтры и проверки выполнялись в хранилище:
+Контент памяти, inbox и skills живёт в S3 (`MemoryContentPort`), а в PostgreSQL
+хранится только тонкий control plane (`app.memory_workspace_state`,
+`app.memory_workspace_revisions`, `app.memory_inbox`,
+`app.memory_workspace_events`, `app.memory_curation_jobs`; миграции
+`310_memory_workspace` и `320_memory_curator`): манифест ревизии содержит лишь
+путь, размер и sha256, текстов файлов в БД нет.
 
-| Операция | PostgreSQL | In-memory parity |
-|---|---|---|
-| `list_context_records` | `PostgresMemoryRepository`: `WHERE` по владельцу, `deleted_at IS NULL`, `status='active'`, `confirmation_state='confirmed'`, pinned semantic или procedural, применимому scope и `LIMIT`; `ORDER BY` semantic раньше procedural, затем `created_at DESC` | `InMemoryMemoryRepository` повторяет те же фильтры и сортировку; `build_context` не читает полную историю (`list_records`) |
-| `record_projection_event` | `INSERT ... SELECT ... WHERE NOT EXISTS` по `(user_id, event_type='memory.projection.built', revision, memory_epoch) RETURNING event_id` — повторная сборка той же ревизии, в том числе новым экземпляром сервиса, событие не дублирует | `InMemoryMemoryRepository` проверяет существующее событие по тому же ключу и возвращает `True/False` |
-| `list_claimable` | `PostgresMemoryJobRepository`: `NOT EXISTS (SELECT 1 FROM app.memory_user_state WHERE write_paused)` в SQL, без отдельного чтения состояния пользователя на job | `InMemoryMemoryJobRepository` связывается с `InMemoryMemoryRepository` через `bind_memory` и отсекает `write_paused` тем же правилом |
-| `suppress_many` | `INSERT ... SELECT FROM unnest(...) ON CONFLICT DO UPDATE` одним statement | `InMemoryMemoryJobRepository` обновляет карту маркеров пачкой |
-
-`list_context_records` ограничивает объём кандидатов для `build_context`, а
-`MemoryService` дополнительно хранит локальный кэш последней отмеченной
-`(memory_epoch, revision)` на процесс (до 1024 записей); сбой `record_projection_event`
-логируется `WARNING` и не ломает чтение. Поведение покрыто
-`tests/unit/application/test_memory_performance.py`; in-memory адаптеры
-`tests/support/storage` повторяют контракт портов.
+- **Ревизия.** `allocate_revision_id` берёт id из identity-последовательности
+  без удержания транзакции на S3 I/O; полный снимок пишется в immutable-префикс
+  S3, затем `activate_revision` одной транзакцией под `SELECT ... FOR UPDATE`
+  строки state проверяет `expected_epoch` и `expected_revision`, вставляет
+  ревизию, обновляет `active_revision` и пишет событие. Несовпадение даёт
+  `MemoryEpochChangedError`/`VersionConflictError`, а orphan S3-префикс
+  удаляется best-effort; родитель ревизии — прежняя активная ревизия.
+- **Куратор.** `finalize_curation` блокирует строки в порядке state → job (как
+  Forget All), проверяет `status='running' AND attempts=...` (устаревшая
+  попытка получает `job_lost`), `update_paused` (`paused`), `expected_epoch`
+  (`discarded`), `expected_revision` (конфликт → `pending` или `failed` по
+  `requeue_count`). При успехе одной транзакцией вставляется ревизия
+  `author=curator`, обновляются active/watermark, помечаются `processed`
+  только реально вошедшие inbox, пишется событие и терминальный статус job;
+  `no_changes` фиксирует watermark/inbox/статус без ревизии. S3-подготовка
+  идёт до транзакции, сбой транзакции откатывает её очисткой staging и
+  финального префикса. Уведомление `memory.updated` публикуется после commit
+  (детерминированный `notification_id`) и не откатывает ревизию.
+- **Inbox.** `create_inbox_item` в транзакции проверяет лимит pending-заметок и
+  создаёт строку с `object_key`; текст лежит в S3, при ошибке/лимите объект
+  удаляется best-effort. `discard_inbox_item` переводит заметку в `discarded`
+  и удаляет объект; `mark_inbox_processed` обновляет только pending владельца.
+- **Контролы и Forget All.** `set_controls` обновляет паузы и пишет событие
+  `controls.updated`; `forget_all` одной транзакцией увеличивает
+  `memory_epoch`, сбрасывает `active_revision`/watermark, удаляет ревизии и
+  inbox, переводит активные задачи куратора в `discarded` (`forget_all`) и
+  пишет `forget.completed`. Скиллы и `input/` не затрагиваются; S3-префиксы
+  memory/inbox/staging чистятся best-effort, а `content_cleaned` честно
+  сообщает о частичном сбое.
+- **Retention.** История ревизий — окно сервиса: `list_cleanup_candidates`,
+  `delete_revision` и удаление S3-префикса (последние 20 ревизий и не старше
+  90 дней; активная ревизия не удаляется). Отдельной SQL purge-функции для
+  файловой памяти нет; строки control plane удаляются с аккаунтом
+  (`ON DELETE CASCADE`), контент — префиксом `users/<id>/` в S3.
+- **Границы.** `require_memory_user` проверяет безопасный `user_id` (без
+  разделителей/управляющих символов) до сборки S3-ключей; владелец проверяется
+  в сервисе/репозитории. In-memory двойник
+  `tests/support/storage/memory_workspace_store.py` повторяет порты для unit-
+  тестов, но транзакционность PostgreSQL доказывают только integration-тесты.
 
 ## 3. Сборка без позднего связывания
 
@@ -287,9 +330,13 @@ PostgreSQL не создаётся. Для HITL `PostgresProposalDecisionUnitOfW
 показывает `maintenance_versions` — число записанных maintenance-файлов;
 удалённый записанный maintenance-файл останавливает `cron`. Миграция
 `273_redundant_indexes/010_drop_redundant_indexes.sql` удаляет дублирующий
-индекс `memories_current_idx` (рабочие слоты покрывает частичный unique
-`memories_active_slot_uniq`); второй `DROP INDEX IF EXISTS` — безопасный no-op
-для отсутствующего в платформе индекса.
+индекс `memories_current_idx` (безопасный no-op после `340_memory_v1_drop`).
+Миграция `274_langgraph_indexes/010_checkpoint_thread_indexes.sql` идемпотентно
+создаёт индексы LangGraph 3.3.0 по `thread_id`
+(`checkpoints_thread_id_idx`, `checkpoint_blobs_thread_id_idx`,
+`checkpoint_writes_thread_id_idx`): bootstrap помечает версии 0..9 и
+`AsyncPostgresSaver.setup()` их пропускает; legacy `public.*` копии удаляют
+`183`/`040`.
 
 ## 4a. Решение: raw SQL и ledger, без ORM и Python-ревизий
 
@@ -329,10 +376,12 @@ maintenance закрыто отдельным repeatable-ledger `app.maintenance
 
 ## 5. Production-политика
 
-- `config/persistence.prod.toml`: `allow_in_memory_fallback=false`,
-  `auto_setup=false`.
+- `config/persistence.prod.toml`: `auto_setup=false`.
 - В production недоступная БД — ошибка старта/readiness, а не `InMemorySaver`.
-- UI не выполняет reconcile/expiry/memory jobs: `ensure_runtime_ready(...,
+  In-memory fallback удалён из `PersistenceConfig` и bootstrap; явный
+  `create_in_memory_persistence()` остаётся тестовым helper'ом. Схема LangGraph
+  зафиксирована (`langgraph`), отдельного ключа настройки схемы нет.
+- UI не выполняет reconcile/expiry/курацию памяти: `ensure_runtime_ready(...,
   run_startup_maintenance=False)`. Это делает worker.
 - Схему меняет `make db-release` (`scripts/db/db_release.py`): держит session-level
   advisory lock `(72401, 30)`, применяет SQL-ledger и вызывает
@@ -340,7 +389,8 @@ maintenance закрыто отдельным repeatable-ledger `app.maintenance
 - `/readyz` проверяет пул (`SELECT 1`), ledger, обязательные таблицы и
   совпадение версии схемы со сборкой. Список таблиц — `REQUIRED_SCHEMA_TABLES`
   в `checkpointer.py`: `app.runs`, `app.schema_migrations`,
-  `app.conversations`, `app.memories`, `langgraph.checkpoints`, `langgraph.store`.
+  `app.conversations`, `app.memory_workspace_state`, `langgraph.checkpoints`,
+  `langgraph.store`.
 - Backup: `make db-backup` (`pg_dump` custom format + checksum), restore —
   `make db-restore FILE=...` с отдельным `RESTORE_DATABASE_URL` и явным
   подтверждением. Restore сверяет `.sha256` перед `pg_restore`; в compose-режиме
@@ -374,19 +424,19 @@ maintenance закрыто отдельным repeatable-ledger `app.maintenance
 
 | Срок | Таблицы | Механизм |
 |---|---|---|
-| 3 дня | бакет S3 `sisyphus-files` (опциональное объектное хранилище, задел под тяжёлые вложения) | lifecycle `Expiration.Days=3`; приложение best-effort удаляет префикс `documents/<user_id>/` при удалении аккаунта |
-| до удаления аккаунта | `app.users`, `app.memories`, `app.memory_user_state`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.goals`, `app.goal_runs`, `app.research_tasks`, `langgraph.store` | удаление аккаунта; Store — идемпотентный sweep по префиксу |
-| до удаления разговора | `app.conversation_shares`, `app.message_feedback`, `app.web_search_usage` | FK-каскад от `app.conversations` |
+| окно сервиса (20 ревизий / 90 дней) | S3 `users/<id>/memory/rev_<N>/` | `MemoryWorkspaceService.cleanup_history` удаляет ревизии вне окна (кроме активной) и их S3-префиксы best-effort; Forget All и удаление аккаунта чистят соответствующие префиксы; отдельной SQL purge-функции нет |
+| 3 дня (заявленный) | исходные файлы пользователя в S3 (`users/<id>/input/`) | `StorageConfig.ttl_days=3`; бакетный lifecycle не используется (общий бакет с бессрочной памятью); автоматический application sweeper пока не реализован (открытый долг в `docs/plans/plan.md`); приложение удаляет объект при удалении аккаунта/явном удалении |
+| до удаления аккаунта | `app.users`, `app.memory_workspace_state`, `app.memory_workspace_revisions`, `app.memory_inbox`, `app.memory_workspace_events`, `app.memory_curation_jobs`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.goals`, `app.goal_runs`, `app.research_tasks`, `langgraph.store` | удаление аккаунта (PG-строки и весь S3-префикс `users/<id>/`, включая память, skills, inbox, input, staging, и legacy `documents/<id>/`); Store — идемпотентный sweep по префиксу |
+| до удаления разговора | `app.conversation_shares`, `app.conversation_forks`, `app.message_feedback`, `app.web_search_usage` | FK-каскад от `app.conversations` |
 | до терминала запуска | `app.run_inputs` | worker удаляет вход после финала; каскад от `app.runs` |
 | сутки после терминала запуска | `app.run_messages` | текст обнуляется при терминале, `purge_run_messages(interval '1 day', 5000)` удаляет строку; каскад от `app.runs` |
 | 7 дней после удаления | `app.conversations` | `purge_soft_deleted_conversations(interval '7 days', 500)` — разговор с `deleted_at` старше окна удаляется физически вместе с сообщениями и тредом LangGraph; до этого он скрыт из списка, но восстановим |
 | 6 месяцев | `app.conversations`, `app.messages`, `langgraph.checkpoints`, `langgraph.checkpoint_blobs`, `langgraph.checkpoint_writes` | `purge_inactive_conversations(interval '6 months', 500)` — только разговоры `conversation_kind='chat'` без активности, кроме `accepted`/`running`/`awaiting_decision`; скрытые `research` живут до удаления аккаунта; сообщения и тред LangGraph уходят вместе с разговором; `purge_old_checkpoints(interval '6 months', 2000)` — целым тредом и без активного запуска |
-| 180 дней | `app.proposals`, `app.decisions`, `app.operations`, `app.runs`, `app.run_metrics`, `app.memory_events` | `purge_terminal_runs(interval '180 days', 500)` (каскад уносит proposals/decisions/operations/metrics), `purge_memory_events` |
-| 30 дней | `app.run_events`, `app.memory_jobs`, `app.deleted_conversations`, `app.notifications` | `purge_terminal_run_events(interval '30 days', 5000)`; `purge_expired_memories` удаляет завершённые jobs; `purge_deleted_conversations(interval '30 days', 5000)` — tombstone после окна «забытой вкладки»; `purge_expired_notifications(interval '30 days', 5000)` — транспорт уведомлений |
+| 180 дней | `app.proposals`, `app.decisions`, `app.operations`, `app.runs`, `app.run_metrics` | `purge_terminal_runs(interval '180 days', 500)` (каскад уносит proposals/decisions/operations/metrics) |
+| 30 дней | `app.run_events`, `app.deleted_conversations`, `app.notifications` | `purge_terminal_run_events(interval '30 days', 5000)`; `purge_deleted_conversations(interval '30 days', 5000)` — tombstone после окна «забытой вкладки»; `purge_expired_notifications(interval '30 days', 5000)` — транспорт уведомлений |
 | 90 дней | `app.mcp_call_events` | `purge_mcp_call_events` |
 | сутки после истечения | `app.sessions`, `app.password_reset_tokens` | `purge_expired_sessions(interval '1 day', 5000)` и `purge_expired_password_reset_tokens(interval '1 day', 5000)`, обычный индекс по `expires_at` |
 | до удаления аккаунта + 30 дней после отзыва | `app.api_tokens` | `purge_revoked_api_tokens(interval '30 days', 5000)` по `COALESCE(revoked_at, expires_at)` (индекс `api_tokens_purge_idx`): активный бессрочный токен даёт `NULL` и не удаляется, отзыв после истечения хранение не укорачивает |
-| до истечения TTL | `app.memory_suppressions` | `purge_expired_memories` удаляет маркеры с `expires_at <= CURRENT_TIMESTAMP` |
 | переживает удаление аккаунта | `app.deleted_users`, `app.deleted_user_threads` | durable tombstone и карта тредов для fencing и повторной очистки |
 | постоянно | `langgraph.checkpoint_migrations`, `langgraph.store_migrations` | версии схемы LangGraph, обновляются апгрейдом библиотеки |
 
@@ -399,10 +449,6 @@ maintenance закрыто отдельным repeatable-ledger `app.maintenance
 
 `langgraph.store` строки по префиксу `<user_id>.` — legacy от прежних
 версий приложения; их идемпотентно удаляет sweep аккаунта.
-
-`purge_expired_memories(...)` также удаляет `app.memories` со статусом
-`superseded` старше 180 дней и помеченные удалёнными старше 30 дней;
-`p_limit` ограничивает каждое из трёх удалений отдельным батчем.
 
 `purge_orphan_checkpoint_rows(...)` удаляет `checkpoint_writes`/`blobs` без
 родительского `checkpoints`; отдельный sweep не зависит от удаления старых
@@ -423,12 +469,22 @@ maintenance закрыто отдельным repeatable-ledger `app.maintenance
 
 `maintenance.retention_lag()` (`060_retention_lag.sql`) — read-only `STABLE`
 функция без advisory-lock: возвращает `zone`, `eligible_count`,
-`oldest_eligible_at`, `lag_seconds` по 15 возрастным retention-зонам
+`oldest_eligible_at`, `lag_seconds` по 11 возрастным retention-зонам
 `010/030/050`, `checkpoints_threads` (единица — тред, а не строка) и
 `checkpoint_orphan_rows` (без возраста). Условия и интервалы совпадают с
 `purge_*`; команда `sh scripts/db/db_manager.sh retention-lag` печатает backlog
 (`ORDER BY zone`) и не меняет данные. Функция доступна после применения
-maintenance через `make db-release`/`db-cron`.
+maintenance через `make db-release`/`db-cron`. Parity
+`eligible_count`/`oldest` с фактическим числом удаляемых строк на seeded данных
+проверяет `tests/integration/test_retention_parity.py` (составные зоны
+checkpoint-тредов исключены явно); unit-тест сверяет интервалы с дефолтами и
+запрещает дублировать аргументы в cron/cleanup.
+
+Read-only локальный замер latency планов readiness/checkpoint/store/retention —
+`scripts/ops/schema_perf.py` (`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, DSN
+только `SCHEMA_PERF_DATABASE_URL`/`--dsn`, `synthetic: true`, p50/p95 по
+`--repeats`, порог `--max-p95-ms` → exit 1). Запись в БД исключена:
+соединение read-only, только SELECT/EXPLAIN.
 
 ## 7. UI
 
@@ -444,15 +500,17 @@ maintenance через `make db-release`/`db-cron`.
   порядок `seq`, дедупликация;
 - `tests/integration/test_port_parity.py` и
   `tests/integration/test_postgres_ports_parity.py` — parity-контур портов:
-  базовые (`RunRepository`, `ConversationRepository`, `MemoryRepository`,
-  `UserMCPRepository`) и расширенные (goals, notifications, feedback, shares,
-  HITL proposals/UoW, user LLM providers, memory jobs). Один сценарий
-  исполняется на InMemory-двойнике и на PostgreSQL с одинаковыми ожиданиями.
-  Проверяется семантика, а не CRUD: порядок и владелец в выборках,
-  идемпотентность, дедупликация журнала и истории, optimistic locking/epoch,
-  границы soft-delete. Это единственные integration-модули, которым разрешён
-  импорт `tests.support`: предмет проверки — равенство реализаций, поэтому
-  contract-тест архитектуры делает узкое исключение ровно для parity-модулей;
+  базовые (`RunRepository`, `ConversationRepository`, `UserMCPRepository`) и
+  расширенные (`goals`, `notifications`, `feedback`, `shares`, HITL
+  proposals/UoW, user LLM providers). Один сценарий исполняется на
+  InMemory-двойнике и на PostgreSQL с одинаковыми ожиданиями. Проверяется
+  семантика, а не CRUD: порядок и владелец в выборках, идемпотентность,
+  дедупликация журнала и истории, optimistic locking/epoch, границы
+  soft-delete. Файловая память проверяется отдельными integration-тестами
+  (`test_postgres_memory_workspace.py`, `test_postgres_memory_curation.py`).
+  Это единственные integration-модули, которым разрешён импорт `tests.support`:
+  предмет проверки — равенство реализаций, поэтому contract-тест архитектуры
+  делает узкое исключение ровно для parity-модулей;
 - `tests/integration/test_postgres_shares.py` — хеш токена, заморозка среза,
   TTL/продление, отзыв, коллизия токена и каскадное удаление ссылок;
 - `tests/integration/test_postgres_feedback.py` — upsert оценки, снятие и каскад;

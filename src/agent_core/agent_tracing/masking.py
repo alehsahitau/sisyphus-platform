@@ -1,4 +1,4 @@
-"""Маскирование спанов Phoenix: атрибуты, события и статус.
+"""Маскирование спанов Phoenix: атрибуты, события, статус и ресурс.
 
 Модуль отделён от настройки провайдера: здесь только fail-closed очистка
 перед экспортом, без жизненного цикла коллектора и инструментации.
@@ -6,15 +6,14 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import warnings
 from collections.abc import Mapping
 from typing import Any
 
 from opentelemetry.sdk.trace.export import SpanExporter
 
-from src.infrastructure.logging import get_logger
+from src.agent_core.agent_tracing.errors import TracingError
+from src.infrastructure.logging import get_logger, mask_json_metadata_preserving_correlation
 from src.infrastructure.masking import mask_data, mask_text
 
 _log = get_logger(__name__)
@@ -32,89 +31,26 @@ def _mask_single_attr_value(val: Any) -> Any:
 #: Значение-заглушка, если маскирование не удалось (fail-closed, а не утечка).
 MASKING_FAILED = '<MASKING_FAILED>'
 
-
-def _redact_attributes(attrs: Any, *, preserve_keys: frozenset[str] = frozenset()) -> None:
-    """Аварийно вычистить атрибуты, если маскирование не удалось (fail-closed).
-
-    `BoundedAttributes` к моменту `Span.end()` уже immutable; без временного снятия
-    флага запись бросает `TypeError`, и fail-closed превращался бы в no-op.
-    """
-    was_immutable = getattr(attrs, '_immutable', False)
-    try:
-        if was_immutable:
-            attrs._immutable = False
-        for key in list(attrs.keys()):
-            if key not in preserve_keys:
-                attrs[key] = MASKING_FAILED
-    finally:
-        if was_immutable:
-            with contextlib.suppress(Exception):
-                attrs._immutable = True
-
-
-def _mask_attributes_map(attrs: Any, *, preserve_keys: frozenset[str] = frozenset()) -> None:
-    """Замаскировать строковые и списочные значения в `BoundedAttributes` спана или события."""
-    if attrs is None:
-        return
-    was_immutable = getattr(attrs, '_immutable', False)
-    try:
-        if was_immutable:
-            attrs._immutable = False
-        for key in list(attrs.keys()):
-            if key not in preserve_keys:
-                val = attrs[key]
-                masked = _mask_single_attr_value(val)
-                if masked != val:
-                    attrs[key] = masked
-    except Exception:  # noqa: BLE001 - ошибка маскирования не должна оставить PII в спане
-        _redact_attributes(attrs, preserve_keys=preserve_keys)
-    finally:
-        if was_immutable:
-            with contextlib.suppress(Exception):
-                attrs._immutable = True
-
-
 #: Атрибуты спанов OpenInference, которые не являются секретами по имени ключа
 #: (в отличие от строкового JSON-поля `metadata`, где `session_id` внутри строки иначе маскируется).
 _PRESERVED_SPAN_ATTRS: frozenset[str] = frozenset({'session.id', 'openinference.span.kind', 'tag.tags'})
 
 
 def _mask_json_metadata_preserving_ids(raw_meta: str) -> str:
-    """Замаскировать JSON-строку `metadata` в спане без замены поля `session_id` на `<SECRET>`."""
-    import json  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
-
-    try:
-        parsed = json.loads(raw_meta)
-    except Exception:  # noqa: BLE001 - широкий перехват на границе адаптера
-        return mask_text(raw_meta)
-    if not isinstance(parsed, dict):
-        return mask_text(raw_meta)
-
-    preserved_ids = {'session_id', 'thread_id', 'user_id', 'conversation_id'}
-    non_corr = {k: v for k, v in parsed.items() if k not in preserved_ids}
-    masked = mask_data(non_corr)
-    clean_dict: dict[str, Any] = dict(masked) if isinstance(masked, dict) else dict(non_corr)
-    for k in preserved_ids:
-        if k in parsed:
-            val = parsed[k]
-            clean_dict[k] = mask_text(val) if isinstance(val, str) else val
-    return json.dumps(clean_dict, ensure_ascii=False)
+    """Замаскировать JSON-строку `metadata` в спане без замены корреляционных полей."""
+    return mask_json_metadata_preserving_correlation(raw_meta)
 
 
-def _set_mutable_attr(attrs: Any, key: str, value: Any) -> None:
-    """Безопасно обновить один атрибут в `BoundedAttributes`, временно снимая `_immutable`."""
-    was_immutable = getattr(attrs, '_immutable', False)
-    try:
-        if was_immutable:
-            attrs._immutable = False
-        attrs[key] = value
-    except Exception:  # noqa: BLE001 - не смогли заменить: удаляем поле целиком
-        with contextlib.suppress(Exception):
-            attrs.pop(key, None)
-    finally:
-        if was_immutable:
-            with contextlib.suppress(Exception):
-                attrs._immutable = True
+def _pseudonymize_user_id(user_id: str) -> str:
+    """Псевдонимизировать открытый `user.id` в стабильный короткий хэш.
+
+    Уже хэшированное значение возвращается без повторного хеширования, чтобы
+    маскирование атрибутов было идемпотентным.
+    """
+    if not user_id or user_id.startswith('sha256:'):
+        return user_id
+    digest = hashlib.sha256(f'sisyphus:{user_id}'.encode()).hexdigest()[:16]
+    return f'sha256:{digest}'
 
 
 def _masked_attributes(
@@ -133,9 +69,8 @@ def _masked_attributes(
         if isinstance(raw_meta, str):
             masked['metadata'] = _mask_json_metadata_preserving_ids(raw_meta)
         user_id = attrs.get('user.id') if hasattr(attrs, 'get') else None
-        if isinstance(user_id, str) and user_id and not user_id.startswith('sha256:'):
-            digest = hashlib.sha256(f'sisyphus:{user_id}'.encode()).hexdigest()[:16]
-            masked['user.id'] = f'sha256:{digest}'
+        if isinstance(user_id, str) and user_id:
+            masked['user.id'] = _pseudonymize_user_id(user_id)
         return masked
     except Exception:  # noqa: BLE001 - fail-closed: лучше заглушка, чем PII
         _log.error('маскирование атрибутов спана не удалось', extra={'error_type': 'mask_attributes'})
@@ -158,8 +93,30 @@ def _masked_status(status: Any) -> Any:
         return Status(status.status_code, MASKING_FAILED)
 
 
+def _masked_resource(resource: Any) -> Any:
+    """Создать копию `Resource` с атрибутами, замаскированными теми же правилами.
+
+    `ReadableSpan.resource` по умолчанию передавался в экспортёр без изменений;
+    при этом метаданные окружения/сервиса могут содержать path, URL или иные
+    пользовательские строки. Исключение при создании ресурса всплывает к
+    экспортёру и отменяет отправку батча (fail-closed).
+    """
+    if resource is None:
+        return None
+    from opentelemetry.sdk.resources import Resource  # noqa: PLC0415 - ленивый импорт OTel
+
+    masked_attrs = _masked_attributes(
+        getattr(resource, 'attributes', None),
+        preserve_keys=_PRESERVED_SPAN_ATTRS,
+    )
+    return Resource(
+        attributes=masked_attrs,
+        schema_url=getattr(resource, 'schema_url', None) or '',
+    )
+
+
 def mask_readable_span(span: Any) -> Any:
-    """Создать новый `ReadableSpan` с маскированными атрибутами, событиями и статусом."""
+    """Создать новый `ReadableSpan` с маскированными атрибутами, событиями, статусом и ресурсом."""
     from opentelemetry.sdk.trace import Event, ReadableSpan  # noqa: PLC0415 - ленивый импорт OTel
     from opentelemetry.trace import Link  # noqa: PLC0415 - ленивый импорт OTel
 
@@ -182,7 +139,7 @@ def mask_readable_span(span: Any) -> Any:
         name=span.name,
         context=span.context,
         parent=span.parent,
-        resource=span.resource,
+        resource=_masked_resource(getattr(span, 'resource', None)),
         attributes=_masked_attributes(
             getattr(span, 'attributes', None),
             preserve_keys=_PRESERVED_SPAN_ATTRS | frozenset({'metadata'}),
@@ -231,113 +188,38 @@ def attach_masking_exporter(provider: Any) -> None:
     """Обернуть экспортёры процессоров провайдера в `MaskingSpanExporter`.
 
     Маскирование выполняется на уровне публичного `SpanExporter.export`: исходные
-    `BoundedAttributes._immutable` и `Status._description` не мутируются.
+    `BoundedAttributes._immutable` и `Status._description` не мутируются. Если
+    процессор/экспортёр не удалось обернуть, поднимается `TracingError`: оставлять
+    экспорт без маски нельзя, слой трейсинга отключается или падает при
+    `required=True`.
     """
     from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor  # noqa: PLC0415 - ленивый импорт OTel
 
     active = getattr(provider, '_active_span_processor', None)
-    processors = getattr(active, '_span_processors', None)
+    processors = tuple(getattr(active, '_span_processors', None) or ())
     if not processors:
-        _log.warning('masking-экспортёр спанов не подключён: PII может уйти в Phoenix')
-        return
-    wrapped = 0
+        _log.error('masking-экспортёр спанов не подключён: процессоры провайдера не найдены')
+        raise TracingError('Не удалось обернуть экспортёры спанов: процессоры провайдера не найдены')
+
     for processor in processors:
         if isinstance(processor, SimpleSpanProcessor):
             exporter = getattr(processor, 'span_exporter', None)
-            if exporter is not None and not isinstance(exporter, MaskingSpanExporter):
+            if exporter is None:
+                raise TracingError('Не удалось обернуть экспортёр спанов: SimpleSpanProcessor без экспортёра')
+            if not isinstance(exporter, MaskingSpanExporter):
                 processor.span_exporter = MaskingSpanExporter(exporter)
-                wrapped += 1
         elif isinstance(processor, BatchSpanProcessor):
             batch = getattr(processor, '_batch_processor', None)
-            if batch is not None:
-                exporter = getattr(batch, '_exporter', None)
-                if exporter is not None and not isinstance(exporter, MaskingSpanExporter):
-                    batch._exporter = MaskingSpanExporter(exporter)
-                    wrapped += 1
-    if not wrapped and not any(
-        isinstance(getattr(processor, 'span_exporter', None), MaskingSpanExporter) for processor in processors
-    ):
-        _log.warning('masking-экспортёр спанов не подключён: PII может уйти в Phoenix')
-
-
-def mask_span_in_place(span: Any) -> None:
-    """In-place маскер для обратной совместимости и тестов.
-
-    Runtime маскирует спаны через `MaskingSpanExporter`, не мутируя спан; эта
-    функция меняет `BoundedAttributes._immutable` и `Status._description`.
-
-    Обходит:
-        1. `span._attributes` (с сохранением корреляционных полей `session_id`/`thread_id` в JSON `metadata`);
-        2. `span._events` (например, `exception.message` и `exception.stacktrace`);
-        3. `span._status.description` (при `StatusCode.ERROR`).
-
-    Args:
-        span: Завершающийся спан OpenTelemetry (`Span` или `ReadableSpan`).
-    """
-    try:
-        attrs = getattr(span, '_attributes', None)
-        if attrs is not None:
-            raw_meta = attrs.get('metadata') if hasattr(attrs, 'get') else None
-            _mask_attributes_map(attrs, preserve_keys=_PRESERVED_SPAN_ATTRS | frozenset({'metadata'}))
-            if isinstance(raw_meta, str):
-                _set_mutable_attr(attrs, 'metadata', _mask_json_metadata_preserving_ids(raw_meta))
-            # user.id — псевдонимизированный коррелят, а не открытый идентификатор пользователя.
-            user_id = attrs.get('user.id') if hasattr(attrs, 'get') else None
-            if isinstance(user_id, str) and user_id and not user_id.startswith('sha256:'):
-                digest = hashlib.sha256(f'sisyphus:{user_id}'.encode()).hexdigest()[:16]
-                _set_mutable_attr(attrs, 'user.id', f'sha256:{digest}')
-
-        for event in getattr(span, '_events', None) or ():
-            _mask_attributes_map(getattr(event, '_attributes', None))
-
-        status = getattr(span, '_status', None)
-        if status is not None:
-            desc = getattr(status, 'description', None)
-            if isinstance(desc, str) and desc:
-                with contextlib.suppress(Exception):
-                    status._description = mask_text(desc)
-    except Exception:  # noqa: BLE001 - fail-closed: лучше потерять атрибуты, чем отправить PII
-        attrs = getattr(span, '_attributes', None)
-        if attrs is not None:
-            _redact_attributes(attrs, preserve_keys=_PRESERVED_SPAN_ATTRS)
-        status = getattr(span, '_status', None)
-        if status is not None:
-            with contextlib.suppress(Exception):
-                status._description = MASKING_FAILED
-
-
-class MaskingSpanProcessor:
-    """No-op процессор обратной совместимости: маскирует `MaskingSpanExporter`."""
-
-    def __init__(self) -> None:
-        """Предупредить о переходе на `MaskingSpanExporter`."""
-        warnings.warn(
-            'MaskingSpanProcessor устарел: используйте MaskingSpanExporter',
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-    def on_start(self, span: Any, parent_context: Any = None) -> None:
-        """Обработать старт спана (no-op)."""
-        del span, parent_context
-
-    def on_end(self, span: Any) -> None:
-        """No-op: спаны маскируются экспортёром, а не процессором."""
-        del span
-
-    def shutdown(self) -> None:
-        """Завершить работу процессора (no-op)."""
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        """Сбросить буфер процессора (всегда `True`)."""
-        del timeout_millis
-        return True
-
-
-def attach_masking_processor(provider: Any) -> None:
-    """Совместимый вход: обернуть экспортёры провайдера `MaskingSpanExporter`.
-
-    Имя сохранено для существующих вызовов; маскирование выполняется на уровне
-    `SpanExporter.export`, а не мутацией полей спана.
-    """
-    attach_masking_exporter(provider)
+            exporter = getattr(batch, '_exporter', None) if batch is not None else None
+            if exporter is None:
+                raise TracingError('Не удалось обернуть экспортёр спанов: BatchSpanProcessor без экспортёра')
+            if not isinstance(exporter, MaskingSpanExporter):
+                batch._exporter = MaskingSpanExporter(exporter)  # ty: ignore[invalid-assignment] - внутренний атрибут OTel SDK
+        else:
+            _log.error(
+                'masking-экспортёр спанов не подключён: неизвестный тип процессора',
+                extra={'processor_type': type(processor).__name__},
+            )
+            raise TracingError(
+                f'Не удалось обернуть экспортёр спанов: неизвестный процессор {type(processor).__name__}'
+            )

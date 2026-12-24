@@ -325,3 +325,41 @@ def test_main_fails_on_l1_and_passes_on_l2_l3_only(
 def test_main_reports_missing_path(tmp_path: Path) -> None:
     """Несуществующий путь — ошибка вызова (2), а не «чисто»."""
     assert lint.main([str(tmp_path / 'absent')]) == 2
+
+
+def test_l1_fatal_detected_for_log_method_with_fatal_level(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`.log(FATAL, ...)`, `logging.log(logging.FATAL, ...)` и `.log(50, ...)` — тоже L1."""
+    cases = (
+        '_log.log(FATAL, "нет")\n',
+        'import logging\nlogging.log(logging.FATAL, "нет")\n',
+        'ContextLogger.log(50, "нет")\n',
+        'self.logger.log(level=logging.FATAL, msg="нет")\n',
+    )
+    for source in cases:
+        findings = _scan(tmp_path, monkeypatch, source)
+
+        assert _rules(findings) == ['L1'], source
+        assert findings[0].error is True
+
+
+def test_l1_fatal_log_in_logger_allowlist_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Legacy-вызов `.log(FATAL, ...)` в самом логгере разрешён allowlist'ом."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'from logging import FATAL\nself.log(FATAL, "нет")\n',
+        rel='src/infrastructure/logging/logger.py',
+    )
+
+    assert findings == []
+
+
+def test_l1_non_fatal_log_method_is_not_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`.log(logging.WARNING, ...)` — обычная запись, не L1."""
+    findings = _scan(
+        tmp_path,
+        monkeypatch,
+        'import logging\n_log.log(logging.WARNING, "предупреждение")\n',
+    )
+
+    assert _rules(findings) == []

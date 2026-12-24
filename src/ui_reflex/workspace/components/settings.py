@@ -5,13 +5,12 @@
 
 from __future__ import annotations
 
+from src.ui_reflex.design.appearance import THEME_OPTIONS
 from src.ui_reflex.workspace.components.settings_appearance import (
     _LOCALE_LABEL_KEYS,
-    _THEME_OPTIONS,
     _appearance_section,
     _language_section,
     _locale_option,
-    _palette_option,
 )
 from src.ui_reflex.workspace.components.settings_common import (
     _SETTINGS_NAV,
@@ -22,6 +21,7 @@ from src.ui_reflex.workspace.components.settings_common import (
     _settings_nav,
 )
 from src.ui_reflex.workspace.components.settings_data import (
+    _CONFIRM_WORD,
     _danger_row,
     _data_section,
     _delete_account_control,
@@ -50,9 +50,10 @@ from src.ui_reflex.workspace.components.settings_tokens import (
 )
 
 __all__ = [
+    'THEME_OPTIONS',
+    '_CONFIRM_WORD',
     '_LOCALE_LABEL_KEYS',
     '_SETTINGS_NAV',
-    '_THEME_OPTIONS',
     '_appearance_section',
     '_cli_token_once_panel',
     '_cli_token_row',
@@ -69,7 +70,6 @@ __all__ = [
     '_llm_provider_card',
     '_locale_option',
     '_models_section',
-    '_palette_option',
     '_provider_form',
     '_retention_summary',
     '_reveal_key_script',

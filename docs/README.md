@@ -5,7 +5,7 @@
 [README](../README.md); правила разработки, инварианты и гейты — в
 [AGENTS.md](../AGENTS.md) и локальных `AGENTS.md` каталогов.
 
-> Актуализировано: 2026-12-21.
+> Актуализировано: 2026-12-22.
 
 ## С чего начать
 
@@ -17,7 +17,7 @@
 | Впервые в проекте | корневой [README](../README.md) → [capabilities](arch/capabilities.md) → [deployment](arch/deployment.md) |
 | Найти модули по возможности | [capabilities](arch/capabilities.md) — карта «возможность → слои» |
 | Понять жизненный цикл запуска | [src_application_runs](arch/src_application_runs.md) → [src_infrastructure_agent_runtime](arch/src_infrastructure_agent_runtime.md) → [worker_instances](arch/worker_instances.md) → [events](reference/events.md) |
-| Память и HITL | [src_application_memory](arch/src_application_memory.md) → [src_application_hitl](arch/src_application_hitl.md) |
+| Память, куратор и скиллы | [src_application_memory](arch/src_application_memory.md) → [src_agent_core_memory](arch/src_agent_core_memory.md) → [src_application_hitl](arch/src_application_hitl.md) |
 | Добавить/изменить инструмент агента | [src_bootstrap](arch/src_bootstrap.md) → [src_agent_core_agents](arch/src_agent_core_agents.md); если инструмент эмитит события — [events](reference/events.md) |
 | Добавить продуктовый скилл агенту | [src_agent_core_skills](arch/src_agent_core_skills.md) (формат, источники, контракт-тесты) |
 | Править агентное ядро | [src_agent_core](arch/src_agent_core.md) + `src/agent_core/AGENTS.md` |
@@ -92,6 +92,7 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_agent_core_agents](arch/src_agent_core_agents.md) — middleware, бюджеты, ретраи, саб-агенты и HITL.
 - [src_agent_core_registry](arch/src_agent_core_registry.md) — `AgentRegistry`, ACL, `warmup`, `bind_persistence`.
 - [src_agent_core_prompts](arch/src_agent_core_prompts.md) — `PromptRegistry` и изоляция недоверенного ввода.
+- [src_agent_core_memory](arch/src_agent_core_memory.md) — продуктовая память (`library/`, 2 файла), каталог и контракт куратора.
 - [src_agent_core_skills](arch/src_agent_core_skills.md) — библиотека продуктовых скиллов и `PackagedSkillsBackend` (`/skills/`).
 - [src_agent_core_persistence](arch/src_agent_core_persistence.md) — checkpointer, store, явный fallback и Windows/conninfo.
 - [src_agent_core_state_projection](arch/src_agent_core_state_projection.md) — нейтральные проекции состояния (`todos`, текст).
@@ -107,17 +108,18 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_application_tasks](arch/src_application_tasks.md) — durable task core: claim/lease, два режима владения.
 - [worker_instances](arch/worker_instances.md) — один run-worker по умолчанию, multi-instance по флагу, locks.
 - [deployment](arch/deployment.md) — образы, PgBouncer, TLS, роли БД, бэкапы, нагрузка и приёмка.
-- [src_application_memory](arch/src_application_memory.md) — Memory v1: `app.memories`, SlotRegistry, pinned-проекция.
+- [src_application_memory](arch/src_application_memory.md) — файловая память в S3 и control plane в PostgreSQL: ревизии, inbox, куратор, пользовательские скиллы.
 - [src_application_hitl](arch/src_application_hitl.md) — журнал операций, proposals/decisions, resume.
 - [src_infrastructure_agent_runtime](arch/src_infrastructure_agent_runtime.md) — `RegistryRunExecutor`, бюджеты, goal-predicate.
 - [src_infrastructure](arch/src_infrastructure.md) — `config`, `logging`, `masking`, `http`, `search`, `llm`, `mcp`, `screening`, `sandbox`, `storage`, `support`, `persistence`.
-- [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) — durable-хранилище, история разговоров и retention.
+- [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) — durable-хранилище, история разговоров, control plane памяти и retention.
 - [src_infrastructure_sandbox](arch/src_infrastructure_sandbox.md) — опциональный sandbox-workspace (Docker/E2B), VFS fallback и скиллы.
-- [src_infrastructure_storage](arch/src_infrastructure_storage.md) — S3-хранилище исходных файлов: TTL 3 дня, fail-closed, restore.
+- [src_infrastructure_storage](arch/src_infrastructure_storage.md) — приватный S3: память, skills, inbox, product и исходные файлы с заявленным TTL 3 дня (sweeper пока не реализован), fail-closed, restore.
 - [src_infrastructure_search](arch/src_infrastructure_search.md) — один инструмент веб-поиска, Exa/ddgs, квота.
 - [src_infrastructure_llm](arch/src_infrastructure_llm.md) — пользовательские LLM-провайдеры и ключ сессии.
 - [src_infrastructure_speech](arch/src_infrastructure_speech.md) — локальный STT голосового ввода (faster-whisper, int8 на CPU).
 - [screening](arch/screening.md) — pre-filter вызовов инструментов: порты, режимы `shadow`/`enforce`, egress и фазы.
+- [decision_models](arch/decision_models.md) — типизированный decision-model слой: router fail-open, auto mode fail-closed, TypeSafe/OpenAI/Google, флаги и kill switch.
 - [src_ui_reflex](arch/src_ui_reflex.md) — чат, история, HITL, остановка, guard клиента, запуск UI + worker.
 - [src_ui_reflex_i18n](arch/src_ui_reflex_i18n.md) — локализация RU/EN: каталоги, `t()`, даты, ошибки.
 - [config](arch/config.md) — классы `BaseAppConfig`, файлы `config/*.toml`, приоритет источников.

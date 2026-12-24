@@ -15,6 +15,10 @@ AGENT_SKILL_SOURCES: dict[str, tuple[str, ...]] = {
 #: Корень библиотеки скиллов внутри пакета.
 LIBRARY_ROOT = 'library'
 
+#: Источник пользовательских скиллов: маршрут монтируется только агентам с
+#: capability `user_skills`; он длиннее префикса `/skills/` и перекрывает его.
+USER_SKILLS_SOURCE = '/skills/user/'
+
 
 def library_dirs() -> tuple[str, ...]:
     """Вернуть каталоги библиотеки, на которые ссылаются источники спек."""
@@ -25,4 +29,4 @@ def library_dirs() -> tuple[str, ...]:
     return tuple(sorted(dirs))
 
 
-__all__ = ['AGENT_SKILL_SOURCES', 'LIBRARY_ROOT', 'library_dirs']
+__all__ = ['AGENT_SKILL_SOURCES', 'LIBRARY_ROOT', 'USER_SKILLS_SOURCE', 'library_dirs']

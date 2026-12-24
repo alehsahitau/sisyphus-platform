@@ -79,39 +79,6 @@ BEGIN
         WHERE t.expires_at < (v_now - INTERVAL '1 day')
         UNION ALL
         SELECT
-            'memories'::TEXT,
-            COUNT(*)::BIGINT,
-            MIN(CASE
-                WHEN m.deleted_at IS NOT NULL AND m.deleted_at < (v_now - INTERVAL '30 days')
-                    THEN m.deleted_at
-                WHEN m.status = 'expired' AND m.expires_at IS NOT NULL
-                     AND m.expires_at < (v_now - INTERVAL '30 days')
-                    THEN m.expires_at
-                WHEN m.status = 'superseded' AND m.created_at < (v_now - INTERVAL '180 days')
-                    THEN m.created_at
-            END)
-        FROM app.memories m
-        WHERE (m.deleted_at IS NOT NULL AND m.deleted_at < (v_now - INTERVAL '30 days'))
-           OR (m.status = 'expired' AND m.expires_at IS NOT NULL
-               AND m.expires_at < (v_now - INTERVAL '30 days'))
-           OR (m.status = 'superseded' AND m.created_at < (v_now - INTERVAL '180 days'))
-        UNION ALL
-        SELECT
-            'memory_suppressions'::TEXT,
-            COUNT(*)::BIGINT,
-            MIN(s.expires_at)
-        FROM app.memory_suppressions s
-        WHERE s.expires_at <= v_now
-        UNION ALL
-        SELECT
-            'memory_jobs'::TEXT,
-            COUNT(*)::BIGINT,
-            MIN(j.updated_at)
-        FROM app.memory_jobs j
-        WHERE j.status IN ('completed', 'discarded', 'failed')
-          AND j.updated_at < (v_now - INTERVAL '30 days')
-        UNION ALL
-        SELECT
             'terminal_runs'::TEXT,
             COUNT(*)::BIGINT,
             MIN(r.finished_at)
@@ -126,13 +93,6 @@ BEGIN
             MIN(e.created_at)
         FROM app.mcp_call_events e
         WHERE e.created_at < (v_now - INTERVAL '90 days')
-        UNION ALL
-        SELECT
-            'memory_events'::TEXT,
-            COUNT(*)::BIGINT,
-            MIN(e.created_at)
-        FROM app.memory_events e
-        WHERE e.created_at < (v_now - INTERVAL '180 days')
         UNION ALL
         SELECT
             'run_messages'::TEXT,

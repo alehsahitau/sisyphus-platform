@@ -12,7 +12,7 @@ from pathlib import Path
 
 _TOOLS_DIR = Path(__file__).resolve().parents[3] / 'src' / 'bootstrap' / 'tools'
 _DATA_TOOL_MODULES = (
-    'memory_tools.py',
+    'file_memory_tools.py',
     'search_tools.py',
     'browser_tools.py',
     'data_tools.py',

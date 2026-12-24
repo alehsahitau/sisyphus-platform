@@ -11,7 +11,14 @@ from typing import Any
 import pytest
 from scripts.dev import dev_stack
 
+from src.ui_reflex.runtime.framework_config import DEFAULT_BACKEND_PORT
+
 _APP_DSN = 'postgresql+psycopg://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev'
+
+
+def test_ui_url_uses_single_backend_port_constant() -> None:
+    """URL готовности UI строится из `DEFAULT_BACKEND_PORT`, а не литерала."""
+    assert f'http://127.0.0.1:{DEFAULT_BACKEND_PORT}/' == dev_stack.UI_URL
 
 
 def test_database_identity_normalizes_driver_and_credentials() -> None:
@@ -609,3 +616,42 @@ def test_build_failure_check_ignores_previous_attempt(monkeypatch: pytest.Monkey
     finally:
         for attempt in attempts:
             attempt.stop()
+
+
+def test_phoenix_config_uses_configured_endpoint_and_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Health/base URL берутся из `PhoenixTracingConfig`, а не из зашитого 127.0.0.1:6006."""
+    monkeypatch.setenv('PHOENIX_COLLECTOR_ENDPOINT', 'http://phoenix.local:7123')
+
+    config = dev_stack.phoenix_config()
+
+    assert config.base_url == 'http://phoenix.local:7123'
+    assert config.health_url == 'http://phoenix.local:7123/healthz'
+
+
+def test_launch_waits_and_prints_configured_phoenix_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`_launch` проверяет фактический health URL и печатает фактический base URL."""
+    monkeypatch.setenv('PHOENIX_COLLECTOR_ENDPOINT', 'http://phoenix.local:7123')
+    seen: list[str] = []
+
+    def _http_ready(url: str, *, timeout: float = 2.0) -> bool:
+        del timeout
+        seen.append(url)
+        return True
+
+    monkeypatch.setattr(dev_stack, '_http_ready', _http_ready)
+    monkeypatch.setattr(dev_stack, '_launch_ui', lambda **_kwargs: None)
+
+    dev_stack._launch(
+        with_phoenix=True,
+        no_worker=True,
+        timeout=1.0,
+        background=[],
+        with_s3=False,
+    )
+
+    output = capsys.readouterr().out
+    assert 'Phoenix: http://phoenix.local:7123' in output
+    assert seen == ['http://phoenix.local:7123/healthz']

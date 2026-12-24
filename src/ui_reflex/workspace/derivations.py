@@ -14,20 +14,18 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 __all__ = [
-    'MEMORY_FILTERS',
+    'MEMORY_TABS',
     'filter_conversations',
-    'filter_memories',
     'filter_review_items',
     'fold_text',
-    'normalize_memory_filter',
-    'partition_memories',
+    'normalize_memory_tab',
 ]
 
 type Row = dict[str, str]
 
-#: Допустимые значения фильтра памяти. Неизвестное значение клиента не меняет
-#: выбор: фильтр — это представление уже загруженного списка, а не запрос.
-MEMORY_FILTERS: tuple[str, ...] = ('all', 'candidates', 'accepted')
+#: Допустимые вкладки раздела памяти. Неизвестное значение клиента не меняет
+#: выбор: вкладка — представление загруженных данных, а не запрос.
+MEMORY_TABS: tuple[str, ...] = ('files', 'history', 'inbox', 'skills')
 
 
 def fold_text(value: str) -> str:
@@ -39,15 +37,15 @@ def fold_text(value: str) -> str:
     return str(value or '').strip().casefold()
 
 
-def normalize_memory_filter(value: str | list[str]) -> str | None:
-    """Привести значение фильтра из клиента к известному; иначе `None`.
+def normalize_memory_tab(value: str | list[str]) -> str | None:
+    """Привести значение вкладки памяти к известной; иначе `None`.
 
     `rx.tabs` присылает строку, `rx.segmented_control` — `str | list[str]`,
     поэтому список нормализуется до одного значения. Неизвестный вариант не
-    должен молчаливо сбрасывать выбор владельца на «все».
+    должен молчаливо сбрасывать выбор владельца на «Файлы».
     """
     candidate = str((value[0] if isinstance(value, list) and value else value) or '').strip().lower()
-    return candidate if candidate in MEMORY_FILTERS else None
+    return candidate if candidate in MEMORY_TABS else None
 
 
 def filter_conversations(items: Sequence[Row], query: str) -> list[Row]:
@@ -61,31 +59,6 @@ def filter_conversations(items: Sequence[Row], query: str) -> list[Row]:
     if not folded:
         return list(items)
     return [item for item in items if folded in str(item.get('title', '')).casefold()]
-
-
-def filter_memories(items: Sequence[Row], filter_key: str) -> list[Row]:
-    """Записи выбранного фильтра; источник не меняется.
-
-    `accepted` исключает историю намеренно: это текущие подтверждённые
-    предпочтения, а прошлые ревизии видны в `all` и в переключателе истории.
-    """
-    if filter_key == 'candidates':
-        return [item for item in items if item.get('is_candidate') == '1']
-    if filter_key == 'accepted':
-        return [item for item in items if item.get('is_candidate') != '1' and item.get('is_historical') != '1']
-    return list(items)
-
-
-def partition_memories(items: Sequence[Row], filter_key: str) -> tuple[list[Row], list[Row]]:
-    """Разделить видимые записи на кандидатов и подтверждённые.
-
-    Один проход по фильтру сохраняет общий порядок и гарантирует, что блоки
-    «На подтверждение» и «Подтверждённые» не пересекаются.
-    """
-    visible = filter_memories(items, filter_key)
-    candidates = [item for item in visible if item.get('is_candidate') == '1']
-    confirmed = [item for item in visible if item.get('is_candidate') != '1']
-    return candidates, confirmed
 
 
 def active_runs(items: Sequence[Row]) -> list[Row]:

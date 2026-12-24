@@ -71,7 +71,6 @@ def _ids(ns: Any, tag: str) -> dict[str, str]:
         'proposal': ns.name(f'proposal-{tag}'),
         'decision': ns.name(f'decision-{tag}'),
         'operation': ns.name(f'operation-{tag}'),
-        'memory': str(uuid4()),
         'server': ns.name(f'server-{tag}'),
         'provider': ns.name(f'provider-{tag}'),
         'reset': ns.name(f'reset-{tag}'),
@@ -141,6 +140,12 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
         (ids['share'], ids['conversation'], ids['user'], f'hash-{ids["share"]}'),
     )
     await cur.execute(
+        'INSERT INTO app.conversation_forks '
+        '(conversation_id, source_conversation_id, source_run_id, idempotency_key) '
+        'VALUES (%s, %s, %s, %s)',
+        (ids['conversation'], f'{ids["conversation"]}-source', ids['run'], f'fork-{ids["tag"]}'),
+    )
+    await cur.execute(
         'INSERT INTO app.runs (run_id, conversation_id, thread_id, user_id, agent_id, status, last_seq) '
         "VALUES (%s, %s, %s, %s, 'agent', 'completed', 0)",
         (ids['run'], ids['conversation'], ids['thread'], ids['user']),
@@ -180,33 +185,7 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
         "VALUES (%s, %s, 'tool', 'hash', 'committed')",
         (ids['operation'], ids['run']),
     )
-    await cur.execute(
-        'INSERT INTO app.memories '
-        '(memory_id, logical_id, revision, user_id, kind, slot_key, value, content, scope_type, '
-        'origin_type, assertion_mode, confirmation_state, status, observed_at, expires_at, policy_version, memory_epoch) '
-        "VALUES (%s, %s, 1, %s, 'semantic', 'task.output_format', '\"remote\"'::jsonb, 'remote', "
-        "'global', 'user_message', 'explicit', 'unreviewed', 'candidate', NOW(), NOW() + INTERVAL '1 day', "
-        "'seed', 0)",
-        (ids['memory'], ids['memory'], ids['user']),
-    )
-    await cur.execute(
-        'INSERT INTO app.memory_user_state (user_id, memory_revision, memory_epoch) VALUES (%s, 1, 0)',
-        (ids['user'],),
-    )
-    await cur.execute(
-        'INSERT INTO app.memory_events (event_id, user_id, memory_id, event_type, memory_epoch, actor) '
-        "VALUES (%s, %s, %s, 'proposed', 0, 'seed')",
-        (str(uuid4()), ids['user'], ids['memory']),
-    )
-    await cur.execute(
-        'INSERT INTO app.memory_jobs (job_id, user_id, source_segment_id, memory_epoch) VALUES (%s, %s, %s, 0)',
-        (str(uuid4()), ids['user'], f'segment-{ids["tag"]}'),
-    )
-    await cur.execute(
-        'INSERT INTO app.memory_suppressions (user_id, source_segment_id, slot_key, expires_at) '
-        "VALUES (%s, %s, 'task.output_format', NOW() + INTERVAL '1 day')",
-        (ids['user'], f'segment-{ids["tag"]}'),
-    )
+    await _seed_memory_workspace(cur, ids)
     await cur.execute(
         'INSERT INTO app.mcp_servers (server_id, user_id, name, url) VALUES (%s, %s, %s, %s)',
         (ids['server'], ids['user'], f'seed-{ids["tag"]}', 'https://mcp.example.com/mcp'),
@@ -261,6 +240,38 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
         '(research_task_id, user_id, title, question, agent_id, status, run_id, conversation_id) '
         "VALUES (%s, %s, 'seed research', 'seed question', 'research_assistant', 'completed', %s, %s)",
         (ids['research_task'], ids['user'], ids['run'], ids['conversation']),
+    )
+
+
+async def _seed_memory_workspace(cur: Any, ids: dict[str, str]) -> None:
+    """Засеять control plane файловой памяти одной строкой на таблицу."""
+    await cur.execute(
+        'INSERT INTO app.memory_workspace_revisions (user_id, author, manifest) '
+        "VALUES (%s, 'user', '{}'::jsonb) RETURNING revision_id",
+        (ids['user'],),
+    )
+    revision_row = await cur.fetchone()
+    revision_id = revision_row['revision_id'] if isinstance(revision_row, dict) else revision_row[0]
+    await cur.execute(
+        'INSERT INTO app.memory_workspace_state (user_id, active_revision, memory_epoch) VALUES (%s, %s, 0)',
+        (ids['user'], revision_id),
+    )
+    await cur.execute(
+        'INSERT INTO app.memory_inbox (inbox_id, user_id, object_key, source_run_id, status) '
+        "VALUES (%s, %s, %s, %s, 'pending')",
+        (str(uuid4()), ids['user'], f'users/{ids["user"]}/inbox/{uuid4()}.md', ids['run']),
+    )
+    await cur.execute(
+        'INSERT INTO app.memory_workspace_events '
+        '(event_id, user_id, revision_id, event_type, actor, metadata) '
+        "VALUES (%s, %s, %s, 'revision.created', 'user', '{}'::jsonb)",
+        (str(uuid4()), ids['user'], revision_id),
+    )
+    await cur.execute(
+        'INSERT INTO app.memory_curation_jobs '
+        '(job_id, user_id, "trigger", status, expected_epoch, base_revision, created_at, updated_at, finished_at) '
+        "VALUES (%s, %s, 'schedule', 'completed', 0, %s, NOW(), NOW(), NOW())",
+        (str(uuid4()), ids['user'], revision_id),
     )
 
 

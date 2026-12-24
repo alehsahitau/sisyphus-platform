@@ -29,6 +29,7 @@ from psycopg_pool import AsyncConnectionPool
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from scripts._errors import sanitize_error
+from scripts._stats import latency_summary_ms as _summary, percentile as _shared_percentile
 from scripts.ops.phase4_triggers import POLLING_QPS_LIMIT, POOL_WAIT_P95_LIMIT_MS
 
 if TYPE_CHECKING:
@@ -42,21 +43,8 @@ _SQL = (
 
 
 def _percentile(values: Sequence[float], fraction: float) -> float:
-    """Ближайший ранг."""
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
-    return ordered[index]
-
-
-def _summary(values: Sequence[float]) -> dict[str, float]:
-    """p50/p95/max в миллисекундах."""
-    return {
-        'p50_ms': round(_percentile(values, 0.5) * 1000, 1),
-        'p95_ms': round(_percentile(values, 0.95) * 1000, 1),
-        'max_ms': round((max(values) if values else 0.0) * 1000, 1),
-    }
+    """Совместимый вход к общему nearest-rank percentile."""
+    return _shared_percentile(values, fraction)
 
 
 async def _client(

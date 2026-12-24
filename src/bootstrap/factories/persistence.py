@@ -1,16 +1,20 @@
 """Стартовая maintenance-обвязка и provisioning поверх готового контейнера.
 
 Адаптеры выбраны до сборки контейнера; здесь остаются bootstrap-пользователь,
-reconcile/TTL, memory jobs и разрешение режима исполнения.
+reconcile/TTL proposals и разрешение режима исполнения.
 """
 
 from __future__ import annotations
 
 import inspect
-import os
 from typing import TYPE_CHECKING, Any, cast
 
-from src.infrastructure.config.app_config import TRUTHY_VALUES, Environment, detect_profile
+from src.infrastructure.config.app_config import Environment
+from src.infrastructure.config.runtime_env import (
+    DEFAULT_BOOTSTRAP_ROLE,
+    DEFAULT_BOOTSTRAP_USER_ID,
+    RuntimeEnvConfig,
+)
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -51,11 +55,6 @@ def resolve_execution_mode(requested: str, backend: str) -> tuple[str, str | Non
     return 'inprocess', 'mode_inprocess'
 
 
-def _env_flag(name: str) -> bool:
-    """Прочитать булев env-флаг (`1/true/yes/on`)."""
-    return os.getenv(name, '').strip().lower() in TRUTHY_VALUES
-
-
 async def _register_user(
     users: Any,
     *,
@@ -71,37 +70,46 @@ async def _register_user(
     return cast('User', result)
 
 
-def _bootstrap_admin_forbidden(role: str) -> bool:
+def _bootstrap_admin_forbidden(
+    role: str,
+    *,
+    profile: Environment | None = None,
+    allow_admin: bool | None = None,
+) -> bool:
     """Запрещена ли bootstrap-роль `admin` в текущем профиле.
 
     В production env-провижининг исполняется анонимным `/readyz` и не имеет
     отзыва, поэтому постоянный администратор с паролем из env допустим только
     при явном `SISYPHUS_BOOTSTRAP_ALLOW_ADMIN=1`.
     """
-    if role != 'admin' or detect_profile() != Environment.PROD:
+    current = profile if profile is not None else RuntimeEnvConfig.load().app_env
+    if role != 'admin' or current != Environment.PROD:
         return False
-    return not _env_flag('SISYPHUS_BOOTSTRAP_ALLOW_ADMIN')
+    allowed = allow_admin if allow_admin is not None else RuntimeEnvConfig.load().bootstrap_allow_admin
+    return not allowed
 
 
 async def ensure_bootstrap_user(container: AppContainer, handle: PersistenceHandle) -> None:
     """Создать bootstrap-пользователя из env, если он ещё не существует.
 
     Это provisioning для локального/multi-user контура, не публичная
-    регистрация. Пароль читается из env и в логи не попадает; создание и
-    наличие пользователя пишутся в INFO с `user_id`/`role`.
+    регистрация. Пароль читается из типизированного `RuntimeEnvConfig` (включая
+    `enc:`-расшифровку) и в логи не попадает; создание и наличие пользователя
+    пишутся в INFO с `user_id`/`role`.
 
     В `APP_ENV=prod` роль `admin` без `SISYPHUS_BOOTSTRAP_ALLOW_ADMIN` не
     создаётся: production-пользователей провижинит CLI `create_user`, а
     release-preflight требует отсутствия bootstrap-кредов в env.
     """
     del handle  # handle остаётся в сигнатуре composition root; репозиторий уже собран в нём
-    username = os.getenv('SISYPHUS_BOOTSTRAP_USERNAME', '').strip().lower()
-    password = os.getenv('SISYPHUS_BOOTSTRAP_PASSWORD', '')
+    config = RuntimeEnvConfig.load()
+    username = config.bootstrap_username.strip().lower()
+    password = config.bootstrap_password.get_secret_value()
     if not username or not password:
         return
-    user_id = os.getenv('SISYPHUS_BOOTSTRAP_USER_ID', 'usr_admin').strip() or 'usr_admin'
-    role = os.getenv('SISYPHUS_BOOTSTRAP_ROLE', 'admin').strip() or 'admin'
-    if _bootstrap_admin_forbidden(role):
+    user_id = config.bootstrap_user_id.strip() or DEFAULT_BOOTSTRAP_USER_ID
+    role = config.bootstrap_role.strip() or DEFAULT_BOOTSTRAP_ROLE
+    if _bootstrap_admin_forbidden(role, profile=config.app_env, allow_admin=config.bootstrap_allow_admin):
         _log.error(
             'bootstrap-администратор запрещён в production',
             extra={'user_id': user_id, 'role': role, 'reason': 'bootstrap_admin_forbidden'},
@@ -206,34 +214,10 @@ async def expire_stale_proposals(container: AppContainer) -> None:
         _log.info('устаревшие proposals погашены', extra={'count': expired})
 
 
-async def expire_memory(container: AppContainer) -> None:
-    """Применить retention памяти (candidate/episodic) при старте."""
-    try:
-        expired = await container.memory_service.expire_stale()
-    except Exception as exc:  # noqa: BLE001 - retention не должен блокировать чат
-        _log.warning('retention памяти не выполнен', extra={'error_type': type(exc).__name__})
-        return
-    if expired:
-        _log.info('истёкшие записи памяти помечены expired', extra={'count': expired})
-
-
-async def process_memory_jobs(container: AppContainer) -> None:
-    """Дочитать pending jobs памяти после рестарта (идемпотентно)."""
-    try:
-        processed = await container.memory_job_service.process_pending(limit=50)
-    except Exception as exc:  # noqa: BLE001 - jobs не должны блокировать старт
-        _log.warning('memory jobs не обработаны при старте', extra={'error_type': type(exc).__name__})
-        return
-    if processed:
-        _log.info('memory jobs обработаны при старте', extra={'count': processed})
-
-
 __all__ = [
     'assert_no_public_langgraph_copies',
     'ensure_bootstrap_user',
-    'expire_memory',
     'expire_stale_proposals',
-    'process_memory_jobs',
     'provision_user',
     'reconcile_runs',
     'resolve_execution_mode',

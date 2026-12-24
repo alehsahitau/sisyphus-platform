@@ -28,33 +28,26 @@ from __future__ import annotations
 import contextlib
 from typing import TYPE_CHECKING, Any
 
-from src.infrastructure.logging import log_context
-from src.infrastructure.masking import mask_data, mask_text
+from src.infrastructure.logging import log_context, mask_mapping_preserving_correlation
+from src.infrastructure.logging.trace_ids import (
+    current_trace_id as _shared_current_trace_id,
+    current_traceparent as _shared_current_traceparent,
+    traceparent_carrier,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
 
 
-#: Корреляционные ключи трассировки/сессии, чьи имена не должны маскироваться как секреты,
-#: но чьи строковые значения всё равно проверяются контент-правилами `mask_text`.
-_CORRELATION_META_KEYS: frozenset[str] = frozenset({'session_id', 'thread_id', 'user_id', 'conversation_id', 'run_id'})
-
-#: Длина trace id OTel в hex-представлении.
-_TRACE_ID_HEX_LENGTH = 32
+#: Корреляционные ключи задаёт общий контракт `CORRELATION_KEYS` из
+#: `src.infrastructure.masking`: имена не маскируются как секреты, строки — маскируются.
 
 
 def _sanitize_trace_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
     """Замаскировать словарь `metadata` для спанов Phoenix, сохранив идентификаторы корреляции."""
     if not metadata:
         return None
-    non_corr = {k: v for k, v in metadata.items() if k not in _CORRELATION_META_KEYS}
-    masked = mask_data(non_corr)
-    result: dict[str, Any] = dict(masked) if isinstance(masked, dict) else dict(non_corr)
-    for key in _CORRELATION_META_KEYS:
-        if key in metadata:
-            val = metadata[key]
-            result[key] = mask_text(val) if isinstance(val, str) else val
-    return result
+    return mask_mapping_preserving_correlation(metadata)
 
 
 def _merge_otel_context_metadata(new_metadata: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -99,6 +92,30 @@ def _merge_otel_context_tags(new_tags: Sequence[str] | None) -> list[str] | None
     return merged or None
 
 
+def _parent_context(trace_parent: str | None) -> Any | None:
+    """Извлечь remote OTel-контекст из W3C traceparent либо вернуть `None`.
+
+    `TraceContextTextMapPropagator` разбирает заголовок по стандарту W3C и
+    сохраняет trace-id/span-id/flags; невалидный или отсутствующий заголовок
+    не создаёт родителя, и спан остаётся корневым.
+    """
+    if not isinstance(trace_parent, str) or not trace_parent:
+        return None
+    try:
+        from opentelemetry import trace as trace_api  # noqa: PLC0415 - ленивый импорт опциональной зависимости
+        from opentelemetry.trace.propagation.tracecontext import (  # noqa: PLC0415 - ленивый импорт опциональной зависимости
+            TraceContextTextMapPropagator,
+        )
+
+        extracted = TraceContextTextMapPropagator().extract(carrier=traceparent_carrier(trace_parent))
+        span_context = trace_api.get_current_span(extracted).get_span_context()
+        if not getattr(span_context, 'is_valid', False):
+            return None
+        return extracted
+    except Exception:  # noqa: BLE001 - битый traceparent не должен ломать сценарий
+        return None
+
+
 @contextlib.contextmanager
 def trace_context(
     *,
@@ -106,6 +123,7 @@ def trace_context(
     user_id: str = '',
     metadata: dict[str, Any] | None = None,
     tags: Sequence[str] | None = None,
+    trace_parent: str | None = None,
 ) -> Generator[None]:
     """Привязать атрибуты к спанам и логам, создаваемым внутри блока.
 
@@ -115,12 +133,15 @@ def trace_context(
     вызовах (например, делегировании саб-агенту) метаданные и теги родительского
     контекста наследуются и дополняются. Метаданные спанов прогоняются через
     маскировщик для защиты от утечек PII без затирания `session_id` / `thread_id`.
+    `trace_parent` (W3C traceparent) привязывает remote-родителя к контексту
+    блока, чтобы спаны внутри были его дочерними.
 
     Args:
         session_id: Идентификатор диалога; в Phoenix группирует трейсы в сессию.
         user_id: Идентификатор пользователя.
         metadata: Произвольные поля (thread_id, версия промпта, tenant и т.п.).
         tags: Метки для фильтрации трейсов в UI.
+        trace_parent: Необязательный W3C traceparent родительского спана.
 
     Yields:
         Управление вызывающему коду.
@@ -146,19 +167,65 @@ def trace_context(
             if key in merged_metadata:
                 log_fields[key] = merged_metadata[key]
 
-    manager = _using_attributes()
-    with log_context(**log_fields):
-        if manager is None:
-            yield
-            return
+    parent_context = _parent_context(trace_parent)
+    attach_token: Any = None
+    if parent_context is not None:
+        try:
+            from opentelemetry import context as otel_context  # noqa: PLC0415 - ленивый импорт опциональной зависимости
 
-        with manager(
-            session_id=session_id,
-            user_id=user_id,
-            metadata=merged_metadata,
-            tags=merged_tags,
-        ):
-            yield
+            attach_token = otel_context.attach(parent_context)
+        except Exception:  # noqa: BLE001 - отсутствие OTel не отменяет лог-контекст
+            attach_token = None
+    try:
+        manager = _using_attributes()
+        with log_context(**log_fields):
+            if manager is None:
+                yield
+                return
+
+            with manager(
+                session_id=session_id,
+                user_id=user_id,
+                metadata=merged_metadata,
+                tags=merged_tags,
+            ):
+                yield
+    finally:
+        if attach_token is not None:
+            with contextlib.suppress(Exception):
+                from opentelemetry import context as otel_context  # noqa: PLC0415 - ленивый импорт опциональной зависимости
+
+                otel_context.detach(attach_token)
+
+
+def _run_tracer() -> Any | None:
+    """Вернуть OpenInference-трассировщик активного провайдера трейсинга либо `None`.
+
+    Провайдер принадлежит только `_HANDLE`: глобальный OTel-провайдер остаётся
+    чужим и не заменяется при повторной настройке. Трассировщик оборачивается
+    в `OITracer` с проектным `TraceConfig`, чтобы ручные спаны получали
+    `openinference.span.kind`, контекстные атрибуты и скрытие контента так же,
+    как инструментированные спаны LangChain.
+    """
+    from src.agent_core.agent_tracing.tracing import current_handle  # noqa: PLC0415 - разрыв импортного цикла
+
+    handle = current_handle()
+    if handle is None or not handle.enabled or handle.provider is None:
+        return None
+    try:
+        raw = handle.provider.get_tracer('sisyphus.runs')
+    except Exception:  # noqa: BLE001 - сбой провайдера не должен ронять запуск
+        return None
+    try:
+        from openinference.instrumentation import OITracer  # noqa: PLC0415 - ленивый импорт опциональной зависимости
+
+        from src.agent_core.agent_tracing.settings import PhoenixTracingConfig  # noqa: PLC0415 - разрыв цикла
+        from src.agent_core.agent_tracing.tracing import _trace_config  # noqa: PLC0415 - разрыв цикла
+
+        config = handle.config or PhoenixTracingConfig()
+        return OITracer(raw, config=_trace_config(config))
+    except Exception:  # noqa: BLE001 - без OpenInference остаётся сырой OTel-трассировщик
+        return raw
 
 
 @contextlib.contextmanager
@@ -168,24 +235,38 @@ def run_span_context(
     user_id: str = '',
     metadata: dict[str, Any] | None = None,
     tags: Sequence[str] | None = None,
+    trace_parent: str | None = None,
 ) -> Generator[None]:
     """Создать спан запуска и привязать к нему `log_context`.
 
     `run.claim` и `run.execute` — отдельные спаны с общими атрибутами
     `run.id`/`run.worker_id`/`run.attempt`; `execute` включает финализацию.
-    При выключенном трейсинге остаётся только `log_context`; сбой OTel не
-    роняет запуск.
+    Контекст OpenInference входит до старта спана, иначе `session.id`,
+    `user.id`, `metadata` и `tag.tags` не попадут в сам спан запуска.
+    `trace_parent` (W3C) создаёт спан дочерним к переданному remote-спану:
+    worker продолжает trace, начатый accept-спаном UI. При выключенном
+    трейсинге остаётся только `log_context`; сбой OTel не роняет запуск.
     """
     phase = str((metadata or {}).get('phase') or 'run')
-    try:
-        from opentelemetry import trace  # noqa: PLC0415 - опциональная зависимость наблюдаемости
-    except Exception:  # noqa: BLE001 - без SDK запуск продолжается
-        with trace_context(session_id=session_id, user_id=user_id, metadata=metadata, tags=tags):
+    with trace_context(
+        session_id=session_id,
+        user_id=user_id,
+        metadata=metadata,
+        tags=tags,
+        trace_parent=trace_parent,
+    ):
+        tracer = _run_tracer()
+        if tracer is None:
             yield
-        return
+            return
 
-    tracer = trace.get_tracer('sisyphus.runs')
-    with tracer.start_as_current_span(f'run.{phase}') as span:
+        try:
+            from openinference.semconv.trace import OpenInferenceSpanKindValues  # noqa: PLC0415 - опциональная зависимость
+        except Exception:  # noqa: BLE001 - без семантики остаётся обычный спан
+            span_kind = None
+        else:
+            span_kind = OpenInferenceSpanKindValues.CHAIN
+
         safe_metadata = _sanitize_trace_metadata(metadata) or {}
         attributes = {
             'run.id': safe_metadata.get('run_id'),
@@ -197,56 +278,46 @@ def run_span_context(
             'run.queue_wait_ms': safe_metadata.get('queue_wait_ms'),
             'run.checkpoint_ms': safe_metadata.get('checkpoint_ms'),
         }
-        for name, value in attributes.items():
-            if isinstance(value, (str, bool, int, float)):
-                span.set_attribute(name, value)
-        with trace_context(session_id=session_id, user_id=user_id, metadata=metadata, tags=tags):
+        start_kwargs: dict[str, Any] = {}
+        if span_kind is not None:
+            start_kwargs['openinference_span_kind'] = span_kind
+        start_context = _current_otel_context()
+        if start_context is not None:
+            start_kwargs['context'] = start_context
+        with tracer.start_as_current_span(f'run.{phase}', **start_kwargs) as span:
+            for name, value in attributes.items():
+                if isinstance(value, (str, bool, int, float)):
+                    span.set_attribute(name, value)
             yield
 
 
+def _current_otel_context() -> Any | None:
+    """Вернуть текущий контекст OTel вместе с привязанным remote-родителем."""
+    try:
+        from opentelemetry import context as otel_context  # noqa: PLC0415 - ленивый импорт опциональной зависимости
+
+        return otel_context.get_current()
+    except Exception:  # noqa: BLE001 - без OTel SDK спан не создаётся
+        return None
+
+
 def current_trace_id() -> str | None:
-    """Вернуть 32-hex trace id активного OTel-спана либо `None`.
+    """Вернуть 32-hex trace id активного спана либо `None`.
 
-    Значение читается из текущего OpenTelemetry-контекста; при выключенном
-    трейсинге или вне спана возвращается `None`. Функция не создаёт спан и
-    безопасна без установленного OTel SDK.
+    Использует общий для логгера helper: активный OTel-спан приоритетен,
+    LangChain/OpenInference — fallback. Функция не создаёт спан и безопасна без
+    установленного OTel SDK.
     """
-    try:
-        from opentelemetry import trace  # noqa: PLC0415 - ленивый импорт опциональной зависимости
-    except ImportError:
-        return None
-    try:
-        span_context = trace.get_current_span().get_span_context()
-    except Exception:  # noqa: BLE001 - сбой чтения контекста не должен ломать сценарий
-        return None
-    if not getattr(span_context, 'is_valid', False):
-        return None
-    raw_trace_id = getattr(span_context, 'trace_id', None)
-    if not isinstance(raw_trace_id, int) or raw_trace_id <= 0:
-        return None
-    value = f'{raw_trace_id:032x}'
-    if len(value) != _TRACE_ID_HEX_LENGTH or any(char not in '0123456789abcdef' for char in value):
-        return None
-    return value
+    return _shared_current_trace_id()
 
 
-@contextlib.contextmanager
-def suppressed_tracing() -> Generator[None]:
-    """Подавить создание спанов внутри блока.
+def current_traceparent() -> str | None:
+    """Вернуть W3C traceparent активного спана либо `None`.
 
-    Полезно для служебных LLM-вызовов, которые не должны попадать в трейсы:
-    прогрев модели, генерация заголовка диалога, health-check.
-
-    Yields:
-        Управление вызывающему коду.
+    Формат `00-<32hex trace_id>-<16hex span_id>-<2hex flags>` сохраняется в
+    `app.runs.trace_parent` и передаётся worker'у как remote parent.
     """
-    manager = _suppress_tracing()
-    if manager is None:
-        yield
-        return
-
-    with manager():
-        yield
+    return _shared_current_traceparent()
 
 
 def _using_attributes() -> Any:
@@ -260,16 +331,3 @@ def _using_attributes() -> Any:
     except ImportError:
         return None
     return using_attributes
-
-
-def _suppress_tracing() -> Any:
-    """Вернуть контекст-менеджер подавления спанов.
-
-    Returns:
-        `suppress_tracing` либо `None`, если пакет не установлен.
-    """
-    try:
-        from openinference.instrumentation import suppress_tracing  # noqa: PLC0415 - ленивый импорт
-    except ImportError:
-        return None
-    return suppress_tracing

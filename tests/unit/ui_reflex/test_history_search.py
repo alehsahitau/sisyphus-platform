@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from src.ui_reflex.workspace.components.history import _history_content
+import reflex as rx
+
+from src.ui_reflex.workspace.components.history import _history_content, _visible_conversation
 from src.ui_reflex.workspace.runs_state import RunsState
 
 
@@ -110,6 +112,21 @@ def test_history_screen_has_search_control() -> None:
     assert '"data-icon-button":"history-search"' in markup
     assert 'data-history-search' in markup
     assert 'set_history_query' in markup
+
+
+def test_visible_conversation_has_stable_key_on_cond_root() -> None:
+    """Строка поиска с `rx.cond` и confirm-диалогом не теряет стабильный ключ."""
+    item = {
+        'conversation_id': 'c-stable',
+        'title': 'Разбор задачи',
+        'title_folded': 'разбор задачи',
+        'updated_at': '',
+        'updated_at_iso': '',
+    }
+
+    rendered = _visible_conversation(rx.Var.create(item)).render()
+
+    assert any(str(prop).startswith('key:') and 'conversation_id' in str(prop) for prop in rendered['props'])
 
 
 def test_history_query_debounce_lives_on_client() -> None:

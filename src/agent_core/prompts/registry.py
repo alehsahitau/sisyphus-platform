@@ -6,7 +6,7 @@
        из `openinference.instrumentation` в спаны Arize Phoenix (с автоматическим скрытием
        значений пользовательских переменных при `capture_content=False`).
     3. Детерминированная обёртка изоляции недоверенных данных (`isolate_untrusted_block` и
-       `compose_safe_prompt`) для памяти и результатов инструментов.
+       `compose_runtime_user_prompt`) для памяти и результатов инструментов.
 """
 
 from __future__ import annotations
@@ -86,22 +86,52 @@ class PromptRegistry:
         Raises:
             ValueError: Если ключ не в формате `<agent>/<subagent>` или шаблон пуст.
         """
-        normalized = key.strip()
-        parent, separator, child = normalized.partition('/')
-        if not separator or not parent.strip() or not child.strip() or '/' in child:
-            raise ValueError(f'ключ промпта субагента должен быть <agent>/<subagent>, получено {key!r}')
-        if not template.strip():
-            raise ValueError(f'промпт субагента {normalized!r} пуст')
-        self._subagent_templates[normalized] = PromptTemplateSpec(
-            name=normalized,
+        normalized, spec = _build_subagent_prompt_spec(
+            key,
+            template,
             version=version,
-            template=template,
             description=description,
         )
+        self._subagent_templates[normalized] = spec
+
+    def replace_subagent_prompts(
+        self,
+        prompts: Mapping[str, str],
+        *,
+        version: str = '1.0.0',
+    ) -> None:
+        """Атомарно заменить снимок переопределений промптов субагентов.
+
+        Сначала валидируются все записи, затем словарь подменяется целиком:
+        удалённый из конфигурации override исчезает, а ошибка в одной записи
+        не оставляет реестр в полусобранном состоянии.
+
+        Args:
+            prompts: Отображение `<agent>/<subagent>` → текст промпта.
+            version: Версия для новых записей (конфиг хранит только текст).
+
+        Raises:
+            ValueError: Если ключ или шаблон хотя бы одной записи некорректен.
+        """
+        replacement: dict[str, PromptTemplateSpec] = {}
+        for key, template in prompts.items():
+            normalized, spec = _build_subagent_prompt_spec(
+                str(key),
+                str(template),
+                version=version,
+                description='',
+            )
+            replacement[normalized] = spec
+        # Замена ссылки атомарна для читателей в одном event loop.
+        self._subagent_templates = replacement
+
+    def subagent_prompt_spec(self, agent_name: str, subagent_name: str) -> PromptTemplateSpec | None:
+        """Вернуть переопределение промпта субагента с именем и версией для трейсинга."""
+        return self._subagent_templates.get(f'{agent_name}/{subagent_name}')
 
     def subagent_prompt(self, agent_name: str, subagent_name: str, *, default: str) -> str:
         """Вернуть промпт субагента: переопределение из реестра либо дефолт спеки."""
-        override = self._subagent_templates.get(f'{agent_name}/{subagent_name}')
+        override = self.subagent_prompt_spec(agent_name, subagent_name)
         return override.template if override is not None else default
 
     def subagent_prompt_keys(self) -> tuple[str, ...]:
@@ -121,7 +151,29 @@ class PromptRegistry:
 
     def clear_subagent_prompts(self) -> None:
         """Сбросить переопределения промптов субагентов (тесты и перезагрузка конфига)."""
-        self._subagent_templates.clear()
+        self._subagent_templates = {}
+
+
+def _build_subagent_prompt_spec(
+    key: str,
+    template: str,
+    *,
+    version: str,
+    description: str,
+) -> tuple[str, PromptTemplateSpec]:
+    """Провалидировать и собрать `PromptTemplateSpec` субагента."""
+    normalized = key.strip()
+    parent, separator, child = normalized.partition('/')
+    if not separator or not parent.strip() or not child.strip() or '/' in child:
+        raise ValueError(f'ключ промпта субагента должен быть <agent>/<subagent>, получено {key!r}')
+    if not template.strip():
+        raise ValueError(f'промпт субагента {normalized!r} пуст')
+    return normalized, PromptTemplateSpec(
+        name=normalized,
+        version=version,
+        template=template,
+        description=description,
+    )
 
 
 def _isolate_block(label: str, trust_level: str, raw_content: str) -> str:
@@ -191,9 +243,10 @@ def prompt_trace_context(
 ) -> Generator[None]:
     """Привязать метаданные `using_prompt_template` (OpenInference) к текущему спану Phoenix.
 
-    При `capture_content=False` (настройка приватности PII) значения пользовательских
-    переменных скрываются и заменяются маркером `'<REDACTED>'`. Имя и версия шаблона
-    дублируются атрибутами `prompt.name`/`prompt.version` активного спана.
+    При `capture_content=False` (настройка приватности PII) сырой текст шаблона и
+    значения пользовательских переменных не передаются: вместо них ставится
+    маркер `'<REDACTED>'`. Имя и версия шаблона дублируются атрибутами
+    `prompt.name`/`prompt.version` активного спана.
     """
     try:
         from openinference.instrumentation import using_prompt_template  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
@@ -210,9 +263,10 @@ def prompt_trace_context(
     safe_vars: dict[str, Any] = {}
     if variables:
         safe_vars = dict(variables) if effective_capture else dict.fromkeys(variables, '<REDACTED>')
+    safe_template = spec.template if effective_capture else '<REDACTED>'
 
     with using_prompt_template(
-        template=spec.template,
+        template=safe_template,
         version=spec.version,
         variables=safe_vars,
     ):
@@ -226,6 +280,7 @@ _PRODUCT_AGENT_PROMPTS = (
     'assistant',
     'support_assistant',
     'research_assistant',
+    'memory_curator',
 )
 
 
@@ -281,8 +336,7 @@ def load_configured_subagent_prompts(
 
         config = AgentRuntimeConfig.load()
     configured = getattr(config, 'subagent_prompts', {}) or {}
-    for key, template in configured.items():
-        target.register_subagent_prompt(str(key), str(template))
+    target.replace_subagent_prompts({str(key): str(template) for key, template in configured.items()})
     return target
 
 

@@ -3,7 +3,7 @@
 Почему не официальный SDK: у `exa-py` таймаут по умолчанию 600 секунд, а без
 явного `contents` он запрашивает полный текст до 10 000 символов. Для агентного
 поиска нужны свой таймаут, ровно `highlights` и 10 результатов, поэтому запрос
-собирается напрямую через `httpx`, а повторы настраиваются по HTTP-статусам.
+собирается напрямую через `httpx`, а HTTP-политика приходит из `HttpConfig`.
 
 Секрет живёт только в заголовке запроса: ни ключ, ни текст запроса не пишутся
 в лог. В лог уходят провайдер, длина/хэш запроса, статус и длительность.
@@ -13,23 +13,24 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta
-from typing import Any
-
-import httpx
-from httpx_retries import Retry, RetryTransport
+from typing import TYPE_CHECKING, Any
 
 from src.application.errors import SourceUnavailableError
 from src.application.search.dto import SearchResult
 from src.domain.net_policy import MAX_URL_CHARS
 from src.infrastructure.logging import get_logger
+from src.infrastructure.search.http_client import build_search_http_client
 from src.infrastructure.search.limits import MAX_RESULT_SNIPPET_CHARS, MAX_RESULT_TITLE_CHARS
+
+if TYPE_CHECKING:
+    import httpx
+
+    from src.application.search.limits import Freshness
+    from src.infrastructure.http.settings import HttpConfig
 
 __all__ = ['ExaSearchProvider']
 
 _log = get_logger(__name__)
-
-#: Статусы, при которых запрос имеет смысл повторить.
-_RETRY_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
 #: Статусы, после которых провайдер не имеет смысла вызывать до смены ключа/пополнения.
 _CRITICAL_STATUSES: frozenset[int] = frozenset({401, 402, 403})
@@ -55,10 +56,7 @@ class ExaSearchProvider:
         *,
         api_key: str,
         base_url: str,
-        timeout_sec: float,
-        attempts: int,
-        backoff_factor: float,
-        jitter_factor: float,
+        http_config: HttpConfig,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """Собрать провайдер.
@@ -66,18 +64,13 @@ class ExaSearchProvider:
         Args:
             api_key: Ключ Exa; пустая строка означает «не настроен».
             base_url: HTTPS-endpoint Exa.
-            timeout_sec: Таймаут одного HTTP-запроса.
-            attempts: Общее число попыток, включая первую.
-            backoff_factor: База экспоненциальной задержки.
-            jitter_factor: Доля случайного разброса задержки.
-            transport: Подмена транспорта для тестов; по умолчанию реальный TLS.
+            http_config: Общая HTTP-политика: таймаут, попытки, backoff,
+                джиттер, проверка TLS и пул соединений.
+            transport: Подмена транспорта для тестов; по умолчанию TLS из конфига.
         """
         self._api_key = api_key.strip()
         self._base_url = base_url.rstrip('/')
-        self._timeout = timeout_sec
-        self._attempts = attempts
-        self._backoff = backoff_factor
-        self._jitter = jitter_factor
+        self._http_config = http_config
         self._transport = transport
 
     def available(self) -> bool:
@@ -89,7 +82,7 @@ class ExaSearchProvider:
         query: str,
         *,
         max_results: int,
-        freshness: str = 'any',
+        freshness: Freshness = 'any',
         include_domains: tuple[str, ...] = (),
         engine: str = '',
     ) -> tuple[SearchResult, ...]:
@@ -154,28 +147,14 @@ class ExaSearchProvider:
         return results
 
     async def _request(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Отправить запрос с политикой повторов по статусам."""
-        if self._transport is not None:
-            transport: httpx.AsyncBaseTransport = self._transport
-        else:
-            transport = RetryTransport(
-                transport=httpx.AsyncHTTPTransport(verify=True),
-                retry=Retry(
-                    total=max(0, self._attempts - 1),
-                    backoff_factor=self._backoff,
-                    backoff_jitter=self._jitter,
-                    status_forcelist=_RETRY_STATUSES,
-                    allowed_methods=('POST',),
-                    respect_retry_after_header=True,
-                ),
-            )
-        async with httpx.AsyncClient(
+        """Отправить запрос через общий HTTP-клиент поисковой политики."""
+        client = build_search_http_client(
             base_url=self._base_url,
-            timeout=self._timeout,
-            transport=transport,
+            config=self._http_config,
             headers={'Authorization': f'Bearer {self._api_key}'},
-            trust_env=False,
-        ) as client:
+            transport=self._transport,
+        )
+        async with client:
             response = await client.post('/search', json=body)
         if response.status_code in _CRITICAL_STATUSES:
             raise SourceUnavailableError(
@@ -238,7 +217,7 @@ def _snippet(item: dict[str, Any]) -> str:
     return ''
 
 
-def _published_after(freshness: str) -> str:
+def _published_after(freshness: Freshness) -> str:
     """Перевести окно свежести в ISO-дату начала периода."""
     days = _FRESHNESS_DAYS.get(freshness.strip().lower())
     if not days:

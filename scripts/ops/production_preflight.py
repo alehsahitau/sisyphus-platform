@@ -21,19 +21,27 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import psycopg
+from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from scripts._errors import sanitize_error
 from scripts.ops.durability_probe import Limits, build_report, collect_snapshot
-from src.infrastructure.config.env import env_dir, load_env_file, load_env_files
+from src.agent_core.agent_tracing.ca import resolve_ca_certificate
+from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
+from src.agent_core.persistence.settings import PersistenceConfig
+from src.infrastructure.config.app_config import Environment, parse_env_bool
+from src.infrastructure.config.env import env_dir, load_env_files, resolve_env_files, resolve_env_value
 from src.infrastructure.config.registration import (
     REGISTRATION_ALLOW_PUBLIC_ENV,
     REGISTRATION_ENABLED_ENV,
 )
+from src.infrastructure.config.runtime_env import DEFAULT_BOOTSTRAP_ROLE
+from src.infrastructure.config.secrets import SecretStorageError
+from src.infrastructure.config.storage import StorageConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 _DSN_ENV = 'PREFLIGHT_DATABASE_URL'
 _SETTINGS = (
@@ -44,8 +52,6 @@ _SETTINGS = (
     'max_wal_senders',
     'ssl',
 )
-_TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
-_FALSY = frozenset({'0', 'false', 'no', 'off'})
 
 #: Минимальная длина ключа подписи сессий Reflex в байтах (docs/arch/deployment.md).
 _MIN_REFLEX_SECRET_BYTES = 32
@@ -70,9 +76,41 @@ _PLACEHOLDER_SECRETS = frozenset(
 _PLACEHOLDER_S3_CREDENTIALS = frozenset({'sisyphus', 'sisyphus_storage_pass', 'minioadmin', 'minioadmin123'})
 
 
-def _flag(env: Mapping[str, str], name: str) -> bool:
-    """Прочитать булев env-флаг (`1/true/yes/on`)."""
-    return env.get(name, '').strip().lower() in _TRUTHY
+def _flag(env: Mapping[str, str], name: str, *, default: bool = False) -> bool:
+    """Прочитать булев env-флаг по общему правилу pydantic-конфигурации."""
+    return parse_env_bool(env.get(name, ''), default=default, strict=False, name=name)
+
+
+def _strict_flag(env: Mapping[str, str], name: str, *, default: bool = False) -> tuple[bool, str | None]:
+    """Разобрать флаг строго; вернуть `(значение, причина_ошибки)`."""
+    try:
+        return parse_env_bool(env.get(name, ''), default=default, name=name), None
+    except ValueError as exc:
+        return default, str(exc)
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """Кратко перечислить поля/причины без значений секретов."""
+    parts: list[str] = []
+    for error in exc.errors(include_url=False):
+        location = '.'.join(str(part) for part in error.get('loc', ()))
+        message = str(error.get('msg', ''))
+        parts.append(f'{location}: {message}' if location else message)
+    return '; '.join(parts) or 'ошибка валидации'
+
+
+def _config_validation_status(
+    cls: type[PersistenceConfig] | type[StorageConfig],
+    env: Mapping[str, str],
+) -> tuple[bool, str]:
+    """Провалидировать production-конфиг через его же pydantic-инварианты."""
+    try:
+        cls.from_env_mapping(env, app_env=Environment.PROD)
+    except ValidationError as exc:
+        return False, _format_validation_error(exc)
+    except SecretStorageError as exc:
+        return False, str(exc)
+    return True, f'{cls.__name__}: production-инварианты выполнены'
 
 
 def _is_placeholder(value: str) -> bool:
@@ -89,6 +127,64 @@ def _s3_credential_is_placeholder(value: str) -> bool:
     """Кредо S3 пустое или совпадает с известным дефолтом compose/sample."""
     normalized = value.strip().casefold()
     return not normalized or normalized in _PLACEHOLDER_S3_CREDENTIALS
+
+
+def _is_ui_service(service_name: str) -> bool:
+    """UI-процесс помечается суффиксом `-ui`; его трейсинг fail-open."""
+    return service_name.strip().lower().endswith('-ui')
+
+
+def _evaluate_phoenix(env: Mapping[str, str], add: Callable[[str, str, str], None]) -> None:
+    """Провалидировать `PhoenixTracingConfig` и production-политику Phoenix.
+
+    Конфиг собирается тем же `from_env_mapping(..., app_env=PROD)`, что и
+    остальные production-настройки: опечатки и небезопасные значения дают
+    понятную причину блокировки. `PHOENIX_REQUIRED` в production-раскладке
+    обязателен для worker'ов (`true`); UI (`sisyphus-ui`) работает с `false`
+    и стартует без коллектора. Пустой/отсутствующий required в preflight
+    трактуется как `true` — как и раньше для production-стенда.
+    """
+    normalized = {str(key).strip().upper(): value for key, value in env.items()}
+    if not str(normalized.get('PHOENIX_REQUIRED', '')).strip():
+        normalized['PHOENIX_REQUIRED'] = 'true'
+    try:
+        config = PhoenixTracingConfig.from_env_mapping(normalized, app_env=Environment.PROD)
+    except ValidationError as exc:
+        add('phoenix_config', 'blocked', _format_validation_error(exc))
+        return
+    except (SecretStorageError, ValueError) as exc:
+        add('phoenix_config', 'blocked', str(exc))
+        return
+    add('phoenix_config', 'ok', 'PhoenixTracingConfig: production-инварианты выполнены')
+    if not config.enabled or 'PHOENIX_ENABLED' not in normalized:
+        return
+
+    api_key = config.api_key.get_secret_value() if config.api_key is not None else ''
+    add(
+        'phoenix_key',
+        'ok' if api_key.strip() else 'blocked',
+        'PHOENIX_ENABLED требует PHOENIX_API_KEY',
+    )
+    ca = resolve_ca_certificate(config.ca_certificate, env=normalized)
+    if ca.error is not None:
+        add('phoenix_ca', 'blocked', ca.detail or f'CA-сертификат Phoenix: {ca.error}')
+    else:
+        add('phoenix_ca', 'ok' if ca.path else 'blocked', 'нужен CA-сертификат Phoenix')
+    ui_service = _is_ui_service(config.service_name)
+    if config.required:
+        add('phoenix_required', 'ok', 'в production worker требует PHOENIX_REQUIRED=true')
+    elif ui_service:
+        add(
+            'phoenix_required',
+            'ok',
+            f'UI-процесс ({config.service_name}) работает с PHOENIX_REQUIRED=false: трейсинг fail-open',
+        )
+    else:
+        add(
+            'phoenix_required',
+            'blocked',
+            'в production worker обязан иметь PHOENIX_REQUIRED=true; false допустим только для UI',
+        )
 
 
 def evaluate_env(env: Mapping[str, str]) -> list[dict[str, object]]:
@@ -118,20 +214,21 @@ def evaluate_env(env: Mapping[str, str]) -> list[dict[str, object]]:
         'blocked' if bootstrap_set else 'ok',
         'bootstrap-креды не задаются в production: пользователь создаётся `create_user`',
     )
-    # Роль по умолчанию совпадает с рантаймом (`admin`), поэтому её отсутствие
-    # при заданных кредах тоже означает администратора.
-    bootstrap_role = env.get('SISYPHUS_BOOTSTRAP_ROLE', '').strip() or 'admin'
+    # Роль по умолчанию совпадает с рантаймом (`DEFAULT_BOOTSTRAP_ROLE`), поэтому её
+    # отсутствие при заданных кредах тоже означает администратора.
+    bootstrap_role = env.get('SISYPHUS_BOOTSTRAP_ROLE', '').strip() or DEFAULT_BOOTSTRAP_ROLE
+    allow_admin, allow_admin_error = _strict_flag(env, 'SISYPHUS_BOOTSTRAP_ALLOW_ADMIN')
     add(
         'bootstrap_admin_role',
-        'blocked'
-        if bootstrap_set and bootstrap_role == 'admin' and not _flag(env, 'SISYPHUS_BOOTSTRAP_ALLOW_ADMIN')
-        else 'ok',
-        'bootstrap-роль admin требует SISYPHUS_BOOTSTRAP_ALLOW_ADMIN=1',
+        'blocked' if bootstrap_set and bootstrap_role == 'admin' and not allow_admin else 'ok',
+        allow_admin_error or 'bootstrap-роль admin требует SISYPHUS_BOOTSTRAP_ALLOW_ADMIN=1',
     )
+    session_secure, session_secure_error = _strict_flag(env, 'SISYPHUS_SESSION_COOKIE_SECURE')
     add(
         'session_cookie_secure',
-        'ok' if _flag(env, 'SISYPHUS_SESSION_COOKIE_SECURE') else 'blocked',
-        'cookie в production только Secure: задайте SISYPHUS_SESSION_COOKIE_SECURE=1 (0 — plain-HTTP стенд)',
+        'ok' if session_secure else 'blocked',
+        session_secure_error
+        or 'cookie в production только Secure: задайте SISYPHUS_SESSION_COOKIE_SECURE=1 (0 — plain-HTTP стенд)',
     )
     reflex_secret = env.get('REFLEX_SECRET_KEY', '').strip()
     reflex_secret_ok = (
@@ -148,8 +245,8 @@ def evaluate_env(env: Mapping[str, str]) -> list[dict[str, object]]:
         'ok' if not _is_placeholder(application_key) else 'blocked',
         'APPLICATION_KEY обязателен в production и не может быть пустой заглушкой',
     )
-    # App читает STORAGE_S3__*, compose — SISYPHUS_S3__*; проверяем оба
-    # фактических имени, не раскрывая значения в отчёте.
+    # App и compose читают STORAGE_S3__*; legacy SISYPHUS_S3__* оставлен для
+    # старых стендов и проверяется тоже — значения в отчёт не попадают.
     s3_access = env.get('STORAGE_S3__ACCESS_KEY', '') or env.get('SISYPHUS_S3_ACCESS_KEY', '')
     s3_secret = env.get('STORAGE_S3__SECRET_KEY', '') or env.get('SISYPHUS_S3_SECRET_KEY', '')
     explicit_s3 = (
@@ -175,20 +272,26 @@ def evaluate_env(env: Mapping[str, str]) -> list[dict[str, object]]:
         'blocked' if _flag(env, REGISTRATION_ENABLED_ENV) and not _flag(env, REGISTRATION_ALLOW_PUBLIC_ENV) else 'ok',
         f'регистрация в prod требует {REGISTRATION_ENABLED_ENV}=1 и {REGISTRATION_ALLOW_PUBLIC_ENV}=1',
     )
-    if _flag(env, 'PHOENIX_ENABLED'):
-        add(
-            'phoenix_key',
-            'ok' if env.get('PHOENIX_API_KEY', '').strip() else 'blocked',
-            'PHOENIX_ENABLED требует PHOENIX_API_KEY',
-        )
-        cert = env.get('PHOENIX_CA_CERTIFICATE', '').strip() or env.get('OTEL_EXPORTER_OTLP_CERTIFICATE', '').strip()
-        add('phoenix_ca', 'ok' if cert else 'blocked', 'нужен CA-сертификат Phoenix')
-        add(
-            'phoenix_required',
-            'blocked' if env.get('PHOENIX_REQUIRED', '').strip().lower() in _FALSY else 'ok',
-            'в production коллектор обязателен: PHOENIX_REQUIRED=false отключает ветку отказа',
-        )
+    _evaluate_phoenix(env, add)
+    if env.get('APP_ENV', '').strip().lower() == 'prod':
+        for check_name, config_cls in (
+            ('persistence_config', PersistenceConfig),
+            ('storage_config', StorageConfig),
+        ):
+            valid, detail = _config_validation_status(config_cls, env)
+            add(check_name, 'ok' if valid else 'blocked', detail)
     return checks
+
+
+def env_file_paths(auto_paths: Sequence[Path], explicit_env_file: Path | None) -> tuple[Path, ...]:
+    """Собрать пути dotenv в порядке возрастания приоритета для `load_env_files`.
+
+    Явный `--env-file` сильнее автоматических файлов стенда, но слабее уже
+    заданных переменных процесса (`load_env_files` не перезаписывает `os.environ`).
+    """
+    if explicit_env_file is None:
+        return tuple(auto_paths)
+    return (*auto_paths, explicit_env_file)
 
 
 def evaluate_layout(env: Mapping[str, str], *, explicit_env_file: Path | None) -> list[dict[str, object]]:
@@ -313,14 +416,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
 
-    # Preflight обязан видеть то же окружение, что и приложение: dotenv-файлы
-    # стенда читаются до проверок, иначе `APP_ENV=prod` без export'ов даёт
-    # ложный `blocked` по отсутствующим значениям.
-    load_env_file()
-    if args.env_file is not None:
-        load_env_files([args.env_file])
+    # Preflight читает те же dotenv-файлы, что приложение: иначе APP_ENV=prod
+    # без export'ов даст ложный blocked. Явный файл сильнее auto, процесс — сильнее обоих.
+    load_env_files(env_file_paths(resolve_env_files(), args.env_file))
 
-    dsn = os.getenv(_DSN_ENV, '').strip() or os.getenv('DATABASE_URL', '').strip()
+    try:
+        dsn = resolve_env_value(_DSN_ENV).strip() or resolve_env_value('DATABASE_URL').strip()
+    except SecretStorageError as exc:
+        print(f'production_preflight: {sanitize_error(exc, "")}', file=sys.stderr)
+        return 2
     if not dsn:
         print(f'production_preflight: задайте {_DSN_ENV} или DATABASE_URL', file=sys.stderr)
         return 2

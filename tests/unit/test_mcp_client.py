@@ -11,8 +11,10 @@ from typing import cast
 
 import pytest
 from mcp import types
+from mcp.shared.exceptions import ConnectionClosedError, MCPError, RequestTimeoutError
 
 from src.agent_core.mcp import (
+    MCPCallError,
     MCPClientError,
     MCPConfig,
     MCPPolicy,
@@ -231,6 +233,165 @@ async def test_discovery_stops_at_tool_limit() -> None:
     specs = await _list_all_tools(session)  # ty: ignore[invalid-argument-type]  # тестовый двойник MCP-сессии
 
     assert len(specs) == _MAX_DISCOVERY_TOOLS
+
+
+class _RaisingSession:
+    """Сессия, чей `call_tool` воспроизводит типизированную ошибку SDK."""
+
+    def __init__(self, *, result: object | None = None, error: BaseException | None = None) -> None:
+        self.result = result
+        self.error = error
+
+    async def call_tool(self, name: str, arguments: dict[str, object] | None = None) -> object:
+        del name, arguments
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+@pytest.mark.parametrize(
+    ('error', 'expected_code', 'retryable'),
+    [
+        (MCPError(code=types.INVALID_PARAMS, message='bad args'), 'invalid_argument', False),
+        (MCPError(code=types.INVALID_REQUEST, message='bad request'), 'invalid_argument', False),
+        (MCPError(code=types.METHOD_NOT_FOUND, message='not found'), 'mcp_error', False),
+        (ConnectionClosedError(code=types.CONNECTION_CLOSED, message='closed'), 'unavailable', True),
+        (ConnectionError('reset'), 'unavailable', True),
+    ],
+)
+async def test_call_tool_normalizes_sdk_errors(
+    error: BaseException,
+    expected_code: str,
+    retryable: bool,
+) -> None:
+    """Ошибки SDK делятся на не-retryable отказ сервера и retryable транспорт."""
+    # Arrange
+    session = _RaisingSession(error=error)
+
+    # Act
+    with pytest.raises(MCPCallError) as raised:
+        await _call_tool(session, 'tool', {})  # ty: ignore[invalid-argument-type]  # тестовый двойник MCP-сессии
+
+    # Assert
+    assert raised.value.code == expected_code
+    assert raised.value.retryable is retryable
+    assert raised.value.started is True
+
+
+async def test_call_tool_maps_request_timeout_to_started_timeout() -> None:
+    """SDK read-timeout — начавшийся вызов с неизвестным исходом."""
+    error = RequestTimeoutError(code=types.REQUEST_TIMEOUT, message='timed out')
+    session = _RaisingSession(error=error)
+
+    with pytest.raises(MCPTimeoutError) as raised:
+        await _call_tool(session, 'tool', {})  # ty: ignore[invalid-argument-type]  # тестовый двойник MCP-сессии
+
+    assert raised.value.started is True
+
+
+@pytest.mark.parametrize(
+    'session',
+    [
+        _RaisingSession(result=types.InputRequiredResult(request_state='state')),
+        _RaisingSession(
+            error=RuntimeError(
+                'Server returned InputRequiredResult; pass allow_input_required=True to receive it '
+                'and retry call_tool(..., input_responses=..., request_state=result.request_state).'
+            )
+        ),
+    ],
+)
+async def test_call_tool_maps_input_required_non_retryable(session: _RaisingSession) -> None:
+    """`InputRequiredResult` получает явный не-retryable код, а не generic unavailable."""
+    with pytest.raises(MCPCallError) as raised:
+        await _call_tool(session, 'tool', {})  # ty: ignore[invalid-argument-type]  # тестовый двойник MCP-сессии
+
+    assert raised.value.code == 'input_required'
+    assert raised.value.retryable is False
+    assert raised.value.started is True
+
+
+class _RaisingCallClient:
+    """Клиент порта, отдающий нормализованную ошибку вызова."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    async def list_tools(self, server: str) -> list[MCPToolSpec]:
+        del server
+        return [MCPToolSpec(name='flaky', input_schema={'type': 'object', 'properties': {}})]
+
+    async def call_tool(self, server: str, tool: str, arguments: object = None) -> MCPCallResult:
+        del server, tool, arguments
+        raise self.error
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ('error', 'expected_code', 'expected_retryable', 'expected_status'),
+    [
+        (
+            MCPCallError('bad args', code='invalid_argument', retryable=False, started=True),
+            'invalid_argument',
+            False,
+            'error',
+        ),
+        (
+            MCPCallError('mcp error', code='mcp_error', retryable=False, started=True),
+            'mcp_error',
+            False,
+            'error',
+        ),
+        (
+            MCPCallError('input required', code='input_required', retryable=False, started=True),
+            'input_required',
+            False,
+            'error',
+        ),
+        (
+            MCPCallError('transport', code='unavailable', retryable=True, started=True),
+            'unavailable',
+            True,
+            'unavailable',
+        ),
+    ],
+)
+async def test_admin_tool_surfaces_normalized_call_error(
+    error: MCPCallError,
+    expected_code: str,
+    expected_retryable: bool,
+    expected_status: str,
+) -> None:
+    """Админский инструмент сохраняет машинный код и retryable из `MCPCallError`."""
+    config = _config(allowed=('flaky',))
+    tools = await build_mcp_tools(
+        config=config,
+        policy=_policy(config),
+        client=_RaisingCallClient(error),
+    )
+    envelope = cast('dict[str, object]', json.loads(await tools[0].ainvoke({})))
+
+    assert envelope['status'] == expected_status
+    assert envelope['error_code'] == expected_code
+    assert envelope['retryable'] is expected_retryable
+
+
+async def test_admin_write_transport_error_is_unknown_outcome() -> None:
+    """Для объявленного write-инструмента начавшийся транспортный сбой — unknown_outcome."""
+    config = _config(allowed=('flaky',), write_tools=('flaky',))
+    tools = await build_mcp_tools(
+        config=config,
+        policy=_policy(config),
+        client=_RaisingCallClient(MCPCallError('transport', code='unavailable', retryable=True, started=True)),
+    )
+    envelope = cast('dict[str, object]', json.loads(await tools[0].ainvoke({})))
+
+    assert envelope['status'] == 'error'
+    assert envelope['error_code'] == 'unknown_outcome'
+    assert envelope['retryable'] is False
+    assert envelope['impact'] == 'high'
 
 
 async def test_cancelled_request_is_not_executed() -> None:

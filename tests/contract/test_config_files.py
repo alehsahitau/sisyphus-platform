@@ -30,10 +30,12 @@ from src.agent_core.models.settings import LLMConfig
 from src.agent_core.persistence.settings import PersistenceConfig
 from src.infrastructure.config.api import ApiSettings
 from src.infrastructure.config.app_config import BaseAppConfig, clear_config_cache
+from src.infrastructure.config.decision_models import DecisionModelsConfig
 from src.infrastructure.config.features import FeatureConfig, FeatureState
+from src.infrastructure.config.file_memory import FileMemoryConfig
 from src.infrastructure.config.i18n import I18nConfig
-from src.infrastructure.config.memory import MemoryConfig
 from src.infrastructure.config.reflex import ReflexSettings
+from src.infrastructure.config.runtime_env import RuntimeEnvConfig
 from src.infrastructure.config.screening import ScreeningConfig
 from src.infrastructure.config.speech import SpeechConfig
 from src.infrastructure.config.storage import StorageConfig
@@ -63,6 +65,19 @@ _DELIVERY_FILES = {
 #: Файлы, все ключи которых пока равны дефолту. Пусто, когда дублей нет.
 _PENDING_DUPLICATES: dict[str, str] = {}
 
+#: Явный безопасный контракт трейсинга: базовый профиль перечисляет значения,
+#: совпадающие с безопасными дефолтами класса, чтобы не-prod профили (включая
+#: test) не получили debug-настройки; local-debug живёт в `tracing.local.toml`.
+_SECURITY_CONTRACT_FILES = {
+    'config/tracing.toml': 'явный безопасный контракт трейсинга (capture_content=false, mask_spans=true) '
+    'с документацией переменных и оверлеев; значения намеренно совпадают с безопасными дефолтами',
+}
+
+#: Точечные исключения для листьев, равных дефолту: `(файл, путь) -> причина`.
+#: Дубль листа замораживает значение так же, как дубль файла, поэтому каждое
+#: исключение объясняется и проверяется тестами на актуальность.
+_LEAF_DEFAULT_EXCEPTIONS: dict[tuple[str, str], str] = {}
+
 #: Классы, которые читают файл вне `APP_CONFIG_DIR` (данные поставки с base_dir).
 _SKIPS_TYPO_CHECK = frozenset({I18nConfig})
 
@@ -73,7 +88,8 @@ _CLASSES = (
     MCPConfig,
     LLMConfig,
     PersistenceConfig,
-    MemoryConfig,
+    FileMemoryConfig,
+    RuntimeEnvConfig,
     FeatureConfig,
     ReflexSettings,
     UiConfig,
@@ -81,6 +97,7 @@ _CLASSES = (
     LoggingConfig,
     MaskingConfig,
     SearchConfig,
+    DecisionModelsConfig,
     ScreeningConfig,
     SpeechConfig,
     StorageConfig,
@@ -105,12 +122,13 @@ _PROFILE_ENV: dict[tuple[type[BaseAppConfig], str], dict[str, str]] = {
 }
 
 _FOREIGN_ENV_PREFIXES = (
+    'SISYPHUS_',
     'AGENT_',
     'HARNESS_',
     'MCP_',
     'LLM_',
     'PERSISTENCE_',
-    'MEMORY_',
+    'FILE_MEMORY_',
     'FEATURES_',
     'SISYPHUS_UI_',
     'SISYPHUS_REFLEX_',
@@ -123,6 +141,7 @@ _FOREIGN_ENV_PREFIXES = (
     'PHOENIX_',
     'STORAGE_',
     'SCREENING_',
+    'DECISION_MODELS_',
     'SUPPORT_',
     'SANDBOX_',
     'DATABASE_URL',
@@ -267,7 +286,65 @@ def test_no_config_file_repeats_only_defaults() -> None:
     assert not offenders, f'файлы только из дефолтов: {offenders}'
 
 
-_EXCEPTIONS = {**_DELIVERY_FILES, **_PENDING_DUPLICATES}
+def _leaf_duplicate_rows(data: dict[str, Any], model: type[BaseModel], prefix: str = '') -> list[tuple[str, Any]]:
+    """Найти листья TOML, значение которых совпадает с дефолтом модели.
+
+    Секции `BaseModel` и словари раскрываются до листьев: одна строка TOML
+    замораживает ровно один параметр, поэтому проверка файла целиком
+    пропускала бы частичные дубли.
+    """
+    rows: list[tuple[str, Any]] = []
+    for key, raw in data.items():
+        field = model.model_fields[key]
+        default = field.get_default(call_default_factory=True)
+        path = f'{prefix}{key}'
+        if isinstance(raw, dict) and isinstance(default, BaseModel):
+            rows.extend(_leaf_duplicate_rows(raw, type(default), prefix=f'{path}.'))
+            continue
+        if isinstance(raw, dict) and isinstance(default, dict):
+            defaults = {str(item_key): _norm(item_value) for item_key, item_value in default.items()}
+            for item_key, item_value in raw.items():
+                string_key = str(item_key)
+                if string_key in defaults and _norm(item_value) == defaults[string_key]:
+                    rows.append((f'{path}.{string_key}', _norm(item_value)))
+            continue
+        if _norm(raw) == _norm(default):
+            rows.append((path, _norm(raw)))
+    return rows
+
+
+def test_no_config_leaf_repeats_default() -> None:
+    """Ни один лист не повторяет дефолт модели вне явного allowlist."""
+    offenders: list[str] = []
+    for path in _config_files():
+        relative = _relative(path)
+        if path.stem.split('.')[-1] in _PROFILES or relative in _EXCEPTIONS:
+            continue
+        data = tomllib.loads(path.read_text(encoding='utf-8'))
+        for leaf_path, _value in _leaf_duplicate_rows(data, _owner(path)):
+            if (relative, leaf_path) not in _LEAF_DEFAULT_EXCEPTIONS:
+                offenders.append(f'{relative}:{leaf_path}')
+    assert not offenders, f'листья TOML повторяют дефолты модели: {offenders}'
+
+
+@pytest.mark.parametrize(('filename', 'leaf_path'), sorted(_LEAF_DEFAULT_EXCEPTIONS))
+def test_leaf_default_exception_has_reason(filename: str, leaf_path: str) -> None:
+    """Точечное исключение объяснено, а не просто пропущено."""
+    assert _LEAF_DEFAULT_EXCEPTIONS[(filename, leaf_path)].strip(), f'{filename}:{leaf_path}'
+
+
+@pytest.mark.parametrize(('filename', 'leaf_path'), sorted(_LEAF_DEFAULT_EXCEPTIONS))
+def test_leaf_default_exception_is_still_a_duplicate(filename: str, leaf_path: str) -> None:
+    """Исключение не переживает удаление дубля."""
+    path = _ROOT / filename
+    assert path.is_file(), filename
+    duplicates = {
+        leaf for leaf, _value in _leaf_duplicate_rows(tomllib.loads(path.read_text(encoding='utf-8')), _owner(path))
+    }
+    assert leaf_path in duplicates, f'{filename}:{leaf_path} больше не дубль — удалите исключение'
+
+
+_EXCEPTIONS = {**_DELIVERY_FILES, **_PENDING_DUPLICATES, **_SECURITY_CONTRACT_FILES}
 
 
 @pytest.mark.parametrize('name', sorted(_EXCEPTIONS))
@@ -462,18 +539,16 @@ _EXPECTED_EFFECTIVE: tuple[tuple[type[BaseAppConfig], str, str, Any], ...] = (
     (MaskingConfig, 'prod', 'key_aware', True),
     (MCPConfig, 'local', 'default_deny', True),
     (MCPConfig, 'prod', 'enabled', False),
-    (MemoryConfig, 'local', 'read_enabled', False),
-    (MemoryConfig, 'prod', 'max_context_tokens', 1200),
     (SearchConfig, 'local', 'enabled', True),
     (SearchConfig, 'prod', 'max_query_chars', 300),
     (ReflexSettings, 'local', 'follower.poll_interval_seconds', 0.4),
     (ReflexSettings, 'prod', 'sharing.enabled', True),
     (PersistenceConfig, 'local', 'auto_setup', True),
     (PersistenceConfig, 'prod', 'auto_setup', False),
-    (PersistenceConfig, 'prod', 'allow_in_memory_fallback', False),
-    (PersistenceConfig, 'local', 'schema_name', 'langgraph'),
     (PhoenixTracingConfig, 'local', 'capture_content', True),
     (PhoenixTracingConfig, 'local', 'mask_spans', False),
+    (PhoenixTracingConfig, 'test', 'capture_content', False),
+    (PhoenixTracingConfig, 'test', 'mask_spans', True),
     (PhoenixTracingConfig, 'prod', 'capture_content', False),
     (PhoenixTracingConfig, 'prod', 'mask_spans', True),
     (PhoenixTracingConfig, 'prod', 'required', True),
@@ -534,6 +609,22 @@ def test_effective_configuration_is_frozen(
     assert value == expected
 
 
+def test_tracing_base_is_safe_and_local_debug_is_an_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Базовый профиль трейсинга безопасен для test; debug-контент — только local-оверлей."""
+    base = tomllib.loads((_ROOT / 'config' / 'tracing.toml').read_text(encoding='utf-8'))
+    local = tomllib.loads((_ROOT / 'config' / 'tracing.local.toml').read_text(encoding='utf-8'))
+    assert base['capture_content'] is False
+    assert base['mask_spans'] is True
+    assert local['capture_content'] is True
+    assert local['mask_spans'] is False
+
+    monkeypatch.setenv('APP_ENV', 'test')
+    clear_config_cache()
+    config = PhoenixTracingConfig.load()
+    assert config.capture_content is False
+    assert config.mask_spans is True
+
+
 def test_every_config_file_listed_in_docs_table() -> None:
     """Таблица в `docs/arch/config.md` перечисляет все файлы каталога."""
     # Arrange.
@@ -543,3 +634,68 @@ def test_every_config_file_listed_in_docs_table() -> None:
     missing = [name for name in (_relative(path) for path in _config_files()) if name not in doc]
 
     assert not missing, f'файлы не упомянуты в документации: {missing}'
+
+
+_CONFIG_REF = re.compile(r'config/[a-z0-9_]+\.toml')
+
+
+def test_absent_speech_and_reflex_config_files_are_not_declared() -> None:
+    """Классы без TOML не числят отсутствующий файл и не обещают его в docstring/шаблоне."""
+    # Arrange: файлы без TOML-поставки должны иметь пустой `config_files`.
+    assert SpeechConfig.config_files == ()
+    assert ReflexSettings.config_files == ()
+
+    # Act + Assert: ни шаблон, ни docstrings/комментарии этих модулей не ссылаются
+    # на несуществующие config/speech.toml и config/reflex.toml.
+    sample = (_ROOT / 'environment' / '.env.local.sample').read_text(encoding='utf-8')
+    assert 'config/speech.toml' not in sample
+    assert 'config/reflex.toml' not in sample
+    for relative in (
+        'src/infrastructure/config/speech.py',
+        'src/infrastructure/config/reflex.py',
+        'src/bootstrap/factories/speech.py',
+        'src/ui_reflex/chat/follow.py',
+        'src/ui_reflex/chat/state.py',
+    ):
+        text = (_ROOT / relative).read_text(encoding='utf-8')
+        assert 'config/speech.toml' not in text, relative
+        assert 'config/reflex.toml' not in text, relative
+
+
+def test_env_sample_references_only_existing_or_explicitly_absent_config_files() -> None:
+    """Комментарий шаблона не отправляет к отсутствующему `config/*.toml` без пометки."""
+    # Arrange
+    sample = (_ROOT / 'environment' / '.env.local.sample').read_text(encoding='utf-8')
+
+    # Act: ссылки на несуществующие файлы допустимы только в явном отрицании.
+    offenders: list[str] = []
+    for line in sample.splitlines():
+        for reference in _CONFIG_REF.findall(line):
+            if (_ROOT / reference).is_file():
+                continue
+            lowered = line.lower()
+            if ' нет' not in lowered and 'не нужен' not in lowered and 'отдельного' not in lowered:
+                offenders.append(f'{reference}: {line.strip()}')
+
+    # Assert
+    assert not offenders, f'шаблон ссылается на отсутствующие конфиги без пояснения: {offenders}'
+
+
+def test_python_dotenv_is_direct_project_dependency() -> None:
+    """`python-dotenv` импортируется напрямую, а не живёт только транзитивно."""
+    # Arrange
+    data = tomllib.loads((_ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
+
+    # Act
+    dependencies = [str(item).replace(' ', '') for item in data['project']['dependencies']]
+
+    # Assert
+    assert 'python-dotenv>=1.2.4' in dependencies
+
+
+def test_logging_and_masking_configs_do_not_claim_missing_toml_files() -> None:
+    """`LoggingConfig`/`MaskingConfig` не ищут несуществующие config/*.toml."""
+    assert LoggingConfig.config_files == ()
+    assert MaskingConfig.config_files == ()
+    assert not (_CONFIG / 'logging.toml').exists()
+    assert not (_CONFIG / 'masking.toml').exists()

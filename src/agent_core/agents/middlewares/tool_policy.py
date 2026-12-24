@@ -2,37 +2,31 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, ModelResponse
-from langchain_core.messages import AIMessage, ToolMessage
-from langchain_core.tools import BaseTool
+from deepagents.middleware._tool_exclusion import _ToolExclusionMiddleware
+from langchain_core.messages import ToolMessage
 
+from src.agent_core.agents.settings import CAPABILITY_DEFAULTS
+from src.agent_core.harness.tool_names import (
+    ALL_FILESYSTEM_TOOLS,
+    EXECUTE_TOOL_NAME,
+    WRITE_FILESYSTEM_TOOLS,
+)
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
-    from langchain.agents.middleware.types import ExtendedModelResponse, ToolCallRequest
-    from langgraph.types import Command
+    from langchain.agents.middleware.types import ToolCallRequest
 
     from src.agent_core.agents.settings import AgentCapabilities, FilesystemToolsMode
 
 _log = get_logger(__name__)
 
-#: Полный набор инструментов `FilesystemMiddleware` в `deepagents`.
-ALL_FILESYSTEM_TOOLS: frozenset[str] = frozenset(
-    {'ls', 'read_file', 'write_file', 'edit_file', 'delete', 'glob', 'grep', 'execute'}
-)
-
-#: Мутирующие и shell-инструменты `FilesystemMiddleware`, отключаемые в режиме `read_only`.
-WRITE_FILESYSTEM_TOOLS: frozenset[str] = frozenset({'write_file', 'edit_file', 'delete', 'execute'})
-
 
 def resolve_excluded_tools_by_mode(
     *,
-    filesystem_mode: FilesystemToolsMode = 'read_only',
-    allow_shell_execute: bool = False,
+    filesystem_mode: FilesystemToolsMode = CAPABILITY_DEFAULTS.filesystem_mode,
+    allow_shell_execute: bool = CAPABILITY_DEFAULTS.allow_shell_execute,
 ) -> frozenset[str]:
     """Вычислить набор скрываемых инструментов ФС по режиму `filesystem_mode` и `allow_shell_execute`.
 
@@ -51,9 +45,9 @@ def resolve_excluded_tools_by_mode(
         excluded = set()
 
     if not allow_shell_execute:
-        excluded.add('execute')
-    elif 'execute' in excluded and filesystem_mode != 'none':
-        excluded.discard('execute')
+        excluded.add(EXECUTE_TOOL_NAME)
+    elif EXECUTE_TOOL_NAME in excluded and filesystem_mode != 'none':
+        excluded.discard(EXECUTE_TOOL_NAME)
 
     return frozenset(excluded)
 
@@ -73,24 +67,14 @@ def resolve_excluded_tools(capabilities: AgentCapabilities) -> frozenset[str]:
     )
 
 
-def _extract_tool_name(tool: BaseTool | dict[str, Any]) -> str:
-    """Извлечь имя инструмента из `BaseTool` или словаря."""
-    if isinstance(tool, BaseTool):
-        return tool.name
-    if isinstance(tool, dict):
-        fn = tool.get('function')
-        if isinstance(fn, dict) and isinstance(fn.get('name'), str):
-            return str(fn['name'])
-        return str(tool.get('name', ''))
-    return str(getattr(tool, 'name', ''))
-
-
-class AgentToolPolicyMiddleware(AgentMiddleware[Any, Any, Any]):
+class AgentToolPolicyMiddleware(_ToolExclusionMiddleware):
     """По-агентная фильтрация инструментов виртуальной ФС и `execute`.
 
     В отличие от глобального `HarnessProfile.excluded_tools`, этот middleware
     создаётся при сборке конкретного агента и не затрагивает другие агенты
-    на том же провайдере/модели.
+    на том же провайдере/модели. Фильтрация модели и отклонение вызова
+    делегированы pinned `deepagents._ToolExclusionMiddleware`; локальный слой
+    добавляет только русское сообщение об отказе и `WARNING`-лог попытки.
 
     Attributes:
         excluded_tools: Множество скрываемых инструментов для данного агента.
@@ -102,22 +86,10 @@ class AgentToolPolicyMiddleware(AgentMiddleware[Any, Any, Any]):
         Args:
             excluded_tools: Набор имён инструментов для исключения.
         """
+        super().__init__(excluded=excluded_tools)
         self.excluded_tools = excluded_tools
 
-    def _filter_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
-        """Убрать исключённые инструменты из `ModelRequest`."""
-        if not self.excluded_tools or not request.tools:
-            return request
-        filtered = [tool for tool in request.tools if _extract_tool_name(tool) not in self.excluded_tools]
-        if len(filtered) != len(request.tools):
-            _log.debug(
-                'инструменты отфильтрованы политикой безопасности агента',
-                extra={'removed_count': len(request.tools) - len(filtered)},
-            )
-            return request.override(tools=filtered)
-        return request
-
-    def _reject_call(self, request: ToolCallRequest) -> ToolMessage | None:
+    def _rejection(self, request: ToolCallRequest) -> ToolMessage | None:
         """Отклонить вызов исключённого инструмента на границе `ToolNode`."""
         name = str(request.tool_call.get('name') or '')
         if name not in self.excluded_tools:
@@ -133,45 +105,11 @@ class AgentToolPolicyMiddleware(AgentMiddleware[Any, Any, Any]):
             status='error',
         )
 
-    def wrap_model_call(
-        self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
-    ) -> ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]:
-        """Синхронная фильтрация инструментов."""
-        return handler(self._filter_request(request))
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
-    ) -> ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]:
-        """Асинхронная фильтрация инструментов."""
-        return await handler(self._filter_request(request))
-
-    def wrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
-    ) -> ToolMessage | Command[Any]:
-        """Синхронная блокировка запрещённого инструмента."""
-        rejected = self._reject_call(request)
-        return rejected if rejected is not None else handler(request)
-
-    async def awrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
-    ) -> ToolMessage | Command[Any]:
-        """Асинхронная блокировка запрещённого инструмента."""
-        rejected = self._reject_call(request)
-        return rejected if rejected is not None else await handler(request)
-
 
 def create_agent_tool_policy_middleware(
     *,
-    filesystem_mode: FilesystemToolsMode = 'read_only',
-    allow_shell_execute: bool = False,
+    filesystem_mode: FilesystemToolsMode = CAPABILITY_DEFAULTS.filesystem_mode,
+    allow_shell_execute: bool = CAPABILITY_DEFAULTS.allow_shell_execute,
     extra_excluded_tools: frozenset[str] = frozenset(),
 ) -> AgentToolPolicyMiddleware | None:
     """Создать экземпляр `AgentToolPolicyMiddleware` либо вернуть `None`, если ограничений нет.

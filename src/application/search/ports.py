@@ -13,6 +13,7 @@ __all__ = ['PublicWebPort', 'WebSearchProviderPort', 'WebSearchUsagePort']
 
 if TYPE_CHECKING:
     from src.application.search.dto import FetchedDocument, SearchResult
+    from src.application.search.limits import Freshness
 
 
 @runtime_checkable
@@ -47,7 +48,7 @@ class WebSearchProviderPort(Protocol):
         query: str,
         *,
         max_results: int,
-        freshness: str = 'any',
+        freshness: Freshness = 'any',
         include_domains: tuple[str, ...] = (),
         engine: str = '',
     ) -> tuple[SearchResult, ...]:

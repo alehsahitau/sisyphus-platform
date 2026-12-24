@@ -1,8 +1,12 @@
-"""HTTP-слой: фабрики клиентов с ретраями и настройки HTTP-слоя."""
+"""HTTP-слой: фабрики клиентов с ретраями, одиночных и guarded-клиентов."""
 
 from src.infrastructure.http.http_factory import (
     create_async_http_factory,
+    create_guarded_async_client,
+    create_guarded_client,
     create_http_factory,
+    create_single_shot_async_client,
+    create_single_shot_client,
     make_retrying_async_client,
     make_retrying_client,
 )
@@ -17,7 +21,11 @@ __all__ = [
     'HttpConfig',
     'HttpLimitsSection',
     'create_async_http_factory',
+    'create_guarded_async_client',
+    'create_guarded_client',
     'create_http_factory',
+    'create_single_shot_async_client',
+    'create_single_shot_client',
     'make_retrying_async_client',
     'make_retrying_client',
 ]

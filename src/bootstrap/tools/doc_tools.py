@@ -22,6 +22,7 @@ from src.bootstrap.tools.sandbox_runner import (
 )
 from src.bootstrap.tools.tool_envelope import fail_envelope
 from src.infrastructure.logging import get_logger
+from src.infrastructure.masking import mask_text
 
 __all__ = [
     'ExtractDocumentArgs',
@@ -32,6 +33,11 @@ __all__ = [
 _log = get_logger(__name__)
 _DOC_RESULT_MARKER = '__SISYPHUS_DOC_RESULT__'
 _MAX_PATH_CHARS = 260
+#: Пределы разбора sandbox-документов: вшиваются в автономный runner-скрипт.
+_MAX_INFLATED_BYTES = 20 * 1024 * 1024
+_MAX_PDF_STREAMS = 256
+_MAX_PDF_PAGES = 20
+_MAX_PDF_CHARS = 200_000
 
 
 class ExtractDocumentArgs(BaseModel):
@@ -58,7 +64,7 @@ class SearchDocumentArgs(BaseModel):
     context_chars: int = Field(default=240, ge=80, le=500, description='Длина контекста вокруг совпадения.')
 
 
-_DOC_RUNNER_SCRIPT = r"""
+_DOC_RUNNER_TEMPLATE = r"""
 import base64
 import json
 import re
@@ -71,6 +77,11 @@ from xml.etree import ElementTree as ET
 MARKER = "__SISYPHUS_DOC_RESULT__"
 MAX_INPUT_BYTES = 50 * 1024 * 1024
 MAX_SEARCH_CHARS = 2_000_000
+MAX_TEXT_BYTES = MAX_SEARCH_CHARS * 4
+MAX_INFLATED_BYTES = __MAX_INFLATED_BYTES__
+MAX_PDF_STREAMS = __MAX_PDF_STREAMS__
+MAX_PDF_PAGES = __MAX_PDF_PAGES__
+MAX_PDF_CHARS = __MAX_PDF_CHARS__
 TEXT_SUFFIXES = {
     ".txt", ".md", ".markdown", ".log", ".rst", ".json", ".jsonl", ".yaml", ".yml",
     ".xml", ".csv", ".tsv", ".py", ".ts", ".tsx", ".js", ".jsx", ".css", ".scss",
@@ -105,7 +116,7 @@ def _resolve_path(raw, workspace):
     if root not in resolved.parents:
         raise ToolError("invalid_argument", "чтение разрешено только внутри /workspace")
     if not resolved.is_file():
-        raise ToolError("not_found", f"файл не найден: {text}")
+        raise ToolError("not_found", "файл не найден")
     if resolved.stat().st_size > MAX_INPUT_BYTES:
         raise ToolError("invalid_argument", "файл больше 50 MB")
     return resolved
@@ -113,6 +124,57 @@ def _resolve_path(raw, workspace):
 
 def _decode(raw):
     return raw.decode("utf-8-sig", errors="replace")
+
+
+def _read_text(path):
+    with path.open("rb") as stream:
+        return _decode(stream.read(MAX_TEXT_BYTES))
+
+
+def _page_slice(total, page_start, page_end):
+    start = max(1, int(page_start or 1))
+    requested_end = int(page_end or 0)
+    end = total if requested_end <= 0 else min(total, requested_end)
+    if end < start:
+        return start, end, False
+    capped_end = min(end, start + MAX_PDF_PAGES - 1)
+    return start, capped_end, capped_end < end
+
+
+def _read_zip_member(archive, name, remaining):
+    try:
+        info = archive.getinfo(name)
+    except KeyError as exc:
+        raise ToolError("invalid_argument", "в архиве отсутствует обязательный документ") from exc
+    if info.file_size > remaining:
+        raise ToolError("invalid_argument", "распакованное содержимое архива превышает лимит")
+    try:
+        with archive.open(info) as member:
+            data = member.read(remaining + 1)
+    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+        raise ToolError("invalid_argument", f"не удалось распаковать документ: {type(exc).__name__}") from exc
+    if len(data) > remaining:
+        raise ToolError("invalid_argument", "распакованное содержимое архива превышает лимит")
+    return data
+
+
+def _check_pdf_stream_limit(path):
+    pattern = re.compile(rb"stream\r?\n")
+    count = 0
+    carry = b""
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            data = carry + chunk
+            offset = len(carry)
+            for match in pattern.finditer(data):
+                if match.end() > offset:
+                    count += 1
+                    if count > MAX_PDF_STREAMS:
+                        raise ToolError("invalid_argument", "PDF содержит слишком много потоков")
+            carry = data[-16:]
 
 
 class _HtmlText(HTMLParser):
@@ -149,22 +211,35 @@ def _html_blocks(text):
     return _line_blocks(plain)
 
 
-def _pdf_blocks(path):
+def _pdf_blocks(path, page_start, page_end):
     try:
         from pypdf import PdfReader
     except ImportError as exc:
         raise ToolError("unavailable", "PDF-экстрактор недоступен: не установлен pypdf") from exc
     try:
+        _check_pdf_stream_limit(path)
         reader = PdfReader(str(path))
+        total = len(reader.pages)
+        start, end, range_truncated = _page_slice(total, page_start, page_end)
         blocks = []
-        for number, page in enumerate(reader.pages, 1):
+        used_chars = 0
+        for number in range(start, end + 1):
+            if used_chars >= MAX_PDF_CHARS:
+                range_truncated = True
+                break
+            page = reader.pages[number - 1]
             try:
                 text = str(page.extract_text() or "").strip()
             except Exception:
                 text = ""
             if text:
-                blocks.append((f"page {number}", text))
-        return blocks, {"page_count": len(reader.pages)}
+                remaining = MAX_PDF_CHARS - used_chars
+                take = text[:remaining]
+                used_chars += len(take)
+                blocks.append((f"page {number}", take))
+                if len(take) < len(text):
+                    range_truncated = True
+        return blocks, {"page_count": total, "range_truncated": range_truncated}
     except ToolError:
         raise
     except Exception as exc:
@@ -174,8 +249,10 @@ def _pdf_blocks(path):
 def _docx_blocks(path):
     try:
         with zipfile.ZipFile(path) as archive:
-            raw = archive.read("word/document.xml")
+            raw = _read_zip_member(archive, "word/document.xml", MAX_INFLATED_BYTES)
         root = ET.fromstring(raw)
+    except ToolError:
+        raise
     except Exception as exc:
         raise ToolError("invalid_argument", f"не удалось прочитать DOCX: {type(exc).__name__}") from exc
     namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -190,7 +267,7 @@ def _docx_blocks(path):
     return blocks, {"line_count": len(blocks)}
 
 
-def _pptx_blocks(path):
+def _pptx_blocks(path, page_start, page_end):
     slide_names = []
     try:
         with zipfile.ZipFile(path) as archive:
@@ -202,9 +279,15 @@ def _pptx_blocks(path):
             slide_names.sort()
             if not slide_names:
                 raise ToolError("invalid_argument", "в PPTX не найдены слайды")
+            start, end, range_truncated = _page_slice(len(slide_names), page_start, page_end)
+            remaining = MAX_INFLATED_BYTES
             blocks = []
             for order, (_, name) in enumerate(slide_names, 1):
-                root = ET.fromstring(archive.read(name))
+                if order < start or order > end:
+                    continue
+                raw = _read_zip_member(archive, name, remaining)
+                remaining -= len(raw)
+                root = ET.fromstring(raw)
                 parts = []
                 for node in root.iter():
                     if node.tag.endswith("}t") and node.text:
@@ -216,30 +299,34 @@ def _pptx_blocks(path):
         raise
     except Exception as exc:
         raise ToolError("invalid_argument", f"не удалось прочитать PPTX: {type(exc).__name__}") from exc
-    return blocks, {"page_count": len(slide_names), "line_count": len(blocks)}
+    return blocks, {
+        "page_count": len(slide_names),
+        "line_count": len(blocks),
+        "range_truncated": range_truncated,
+    }
 
 
-def _load_blocks(path):
+def _load_blocks(path, page_start=1, page_end=0):
     suffix = path.suffix.lower()
     if suffix == ".pdf":
-        return "pdf", *_pdf_blocks(path)
+        return "pdf", *_pdf_blocks(path, page_start, page_end)
     if suffix == ".docx":
         return "docx", *_docx_blocks(path)
     if suffix == ".pptx":
-        return "pptx", *_pptx_blocks(path)
+        return "pptx", *_pptx_blocks(path, page_start, page_end)
     if suffix in {".html", ".htm"}:
-        return "html", *_html_blocks(_decode(path.read_bytes()))
+        return "html", *_html_blocks(_read_text(path))
     if suffix in TEXT_SUFFIXES or suffix == "":
-        return (suffix.lstrip(".") or "text"), *_line_blocks(_decode(path.read_bytes()))
+        return (suffix.lstrip(".") or "text"), *_line_blocks(_read_text(path))
     raise ToolError("unsupported", f"формат {suffix or 'без расширения'} не поддержан")
 
 
 def op_extract(args, workspace):
     path = _resolve_path(args.get("path"), workspace)
-    document_format, blocks, meta = _load_blocks(path)
     page_start = max(1, int(args.get("page_start") or 1))
     page_end = int(args.get("page_end") or 0)
-    if document_format in {"pdf", "pptx", "docx"} and (page_start > 1 or page_end):
+    document_format, blocks, meta = _load_blocks(path, page_start, page_end)
+    if document_format == "docx" and (page_start > 1 or page_end):
         selected = blocks[page_start - 1 : (page_end or None)]
     else:
         selected = blocks
@@ -251,7 +338,7 @@ def op_extract(args, workspace):
         "path": str(path),
         "format": document_format,
         "text": text,
-        "truncated": len(full_text) > len(text),
+        "truncated": len(full_text) > len(text) or bool(meta.get("range_truncated")),
         "total_chars": len(full_text),
         "blocks_read": len(selected),
         "page_count": meta.get("page_count"),
@@ -294,7 +381,7 @@ def op_search(args, workspace):
         "query": query,
         "hit_count": total,
         "hits": hits,
-        "truncated": total > len(hits),
+        "truncated": total > len(hits) or bool(meta.get("range_truncated")),
         "scanned_chars": scanned,
         "page_count": meta.get("page_count"),
     }
@@ -315,7 +402,7 @@ def main():
         emit(False, error_code=exc.code, message=exc.message)
         return
     except Exception as exc:
-        emit(False, error_code="internal", message=f"{type(exc).__name__}: {str(exc)[:300]}")
+        emit(False, error_code="internal", message=f"{type(exc).__name__}: внутренняя ошибка runner")
         return
     emit(True, data=data)
 
@@ -323,6 +410,32 @@ def main():
 if __name__ == "__main__":
     main()
 """
+
+
+def _build_doc_runner_script(
+    *,
+    max_inflated_bytes: int,
+    max_pdf_streams: int,
+    max_pdf_pages: int,
+    max_pdf_chars: int,
+) -> str:
+    """Подставить общие пределы извлечения в автономный скрипт sandbox-а."""
+    return (
+        _DOC_RUNNER_TEMPLATE.replace('__MAX_INFLATED_BYTES__', str(max_inflated_bytes))
+        .replace('__MAX_PDF_STREAMS__', str(max_pdf_streams))
+        .replace('__MAX_PDF_PAGES__', str(max_pdf_pages))
+        .replace('__MAX_PDF_CHARS__', str(max_pdf_chars))
+    )
+
+
+#: Скрипт исполняется внутри sandbox и не может импортировать `src`, поэтому
+#: пределы вшиваются в шаблон при сборке строки.
+_DOC_RUNNER_SCRIPT = _build_doc_runner_script(
+    max_inflated_bytes=_MAX_INFLATED_BYTES,
+    max_pdf_streams=_MAX_PDF_STREAMS,
+    max_pdf_pages=_MAX_PDF_PAGES,
+    max_pdf_chars=_MAX_PDF_CHARS,
+)
 
 
 async def _run_doc_op(
@@ -333,7 +446,7 @@ async def _run_doc_op(
     op: str,
     args: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    return await invoke_runner(
+    data, error = await invoke_runner(
         backend,
         workspace_dir=workspace_dir,
         timeout_sec=timeout_sec,
@@ -342,6 +455,12 @@ async def _run_doc_op(
         op=op,
         args=args,
     )
+    if error is not None:
+        message = error.get('message')
+        if isinstance(message, str):
+            error = {**error, 'message': mask_text(message)}
+        return None, error
+    return data, None
 
 
 def build_doc_analyst_tools(

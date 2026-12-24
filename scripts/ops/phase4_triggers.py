@@ -22,10 +22,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import psycopg
+from psycopg import sql
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from scripts._errors import sanitize_error
+from scripts._stats import CHECKPOINT_TABLE_COLUMNS
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -55,11 +57,6 @@ _FALLBACK_DSN_ENV = 'DATABASE_URL'
 _EXTERNAL_KEYS = frozenset(
     {'aget_state_p95_ms', 'checkpoint_max_thread_bytes', 'polling_qps', 'pool_wait_p95_ms', 'ui_replicas'}
 )
-_CHECKPOINT_COLUMNS = {
-    'checkpoints': 'checkpoint',
-    'checkpoint_blobs': 'blob',
-    'checkpoint_writes': 'blob',
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,11 +179,13 @@ def evaluate_ui_replicas(replicas: int | None) -> dict[str, Trigger]:
 def _checkpoint_sizes(cur: Any) -> int | None:
     """Вернуть размер самого большого треда по трём checkpoint-таблицам."""
     totals: dict[str, int] = {}
-    for table, column in _CHECKPOINT_COLUMNS.items():
+    for table, column in CHECKPOINT_TABLE_COLUMNS.items():
         try:
             cur.execute(
-                f'SELECT thread_id, coalesce(sum(pg_column_size({column})), 0) AS bytes '  # noqa: S608 - таблица и колонка из статического словаря
-                f'FROM langgraph.{table} GROUP BY thread_id'
+                sql.SQL(
+                    'SELECT thread_id, coalesce(sum(pg_column_size({})), 0) AS bytes '
+                    'FROM langgraph.{} GROUP BY thread_id'
+                ).format(sql.Identifier(column), sql.Identifier(table))
             )
         except psycopg.errors.UndefinedTable:
             continue

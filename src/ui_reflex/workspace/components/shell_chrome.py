@@ -7,6 +7,7 @@ from typing import Any, Literal
 import reflex as rx
 from reflex.style import set_color_mode
 
+from src.ui_reflex.design.appearance import THEME_OPTIONS
 from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.layout import BORDERS, BRAND, ICONS, LAYERS, LAYOUT, MOTION, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.tokens import TOKENS
@@ -63,15 +64,6 @@ def _brand(*, labels_visible: Any | None = None, center_when_collapsed: bool = T
                 font_size=TYPE.lead,
                 weight='bold',
                 line_height=TYPE.title_line_height,
-                display=display,
-                white_space='nowrap',
-            ),
-            rx.text(
-                t('nav.personal_space'),
-                font_size=TYPE.micro,
-                letter_spacing=TYPE.eyebrow_tracking,
-                text_transform='uppercase',
-                color=TOKENS.text_muted,
                 display=display,
                 white_space='nowrap',
             ),
@@ -174,9 +166,7 @@ def _theme_toggle() -> rx.Component:
     component: rx.Component = rx.dropdown_menu.root(
         trigger,
         rx.dropdown_menu.content(
-            rx.dropdown_menu.item(t('nav.theme_light'), on_click=set_color_mode('light')),
-            rx.dropdown_menu.item(t('nav.theme_dark'), on_click=set_color_mode('dark')),
-            rx.dropdown_menu.item(t('nav.theme_system'), on_click=set_color_mode('system')),
+            *[rx.dropdown_menu.item(t(label_key), on_click=set_color_mode(mode)) for mode, label_key in THEME_OPTIONS],
         ),
     )
     return component

@@ -22,6 +22,7 @@ from src.ui_reflex.workspace.components.review import (
     _review_content,
     _review_resolved,
     _review_scope,
+    _visible_review_item,
 )
 from src.ui_reflex.workspace.navigation import (
     SECTION_ROUTES,
@@ -65,7 +66,11 @@ def _wire_runs(monkeypatch: pytest.MonkeyPatch) -> tuple[WorkspaceState, RunsSta
 
 
 def _router(path: str, params: dict[str, str] | None = None) -> RouterData:
-    return RouterData.from_router_data({'pathname': path, 'query': dict(params or {})})
+    """RouterData как у backend: шаблон в `pathname`, URL в `asPath`."""
+    pattern = path
+    if path.startswith('/review/') and '[' not in path:
+        pattern = '/review/[proposal_id]'
+    return RouterData.from_router_data({'pathname': pattern, 'asPath': path, 'query': dict(params or {})})
 
 
 def _item(proposal_id: str = 'p1', **overrides: str) -> dict[str, str]:
@@ -214,6 +219,13 @@ async def test_review_entry_resets_previous_screen_notice(monkeypatch: pytest.Mo
 
 
 # --- Отбор предложения -------------------------------------------------------
+
+
+def test_visible_review_item_has_stable_key_on_cond_root() -> None:
+    """Карточка проверки с confirm-диалогом получает ключ по `proposal_id`."""
+    rendered = _visible_review_item(_item('p-stable')).render()
+
+    assert 'key:"p-stable"' in rendered['props']
 
 
 def test_review_items_show_only_addressed_proposal() -> None:

@@ -18,6 +18,9 @@ from src.ui_reflex.workspace.components.settings import (
     _llm_provider_card,
     _settings_content,
 )
+from src.ui_reflex.workspace.components.settings_common import (
+    _SETTINGS_NAV,
+)
 
 if TYPE_CHECKING:
     import reflex as rx
@@ -75,6 +78,7 @@ def test_settings_has_local_nav_with_matching_section_anchors() -> None:
     """Каждый пункт локальной навигации ведёт на существующий якорь секции."""
     # Arrange
     component = _settings_content()
+    assert tuple(item.anchor for item in _SETTINGS_NAV) == _SETTINGS_ANCHORS
 
     # Act
     markup = _markup(component)
@@ -83,6 +87,8 @@ def test_settings_has_local_nav_with_matching_section_anchors() -> None:
     for anchor in _SETTINGS_ANCHORS:
         assert f'"data-settings-nav":"{anchor}"' in markup, anchor
         assert f'id:"{anchor}"' in markup, anchor
+        assert f'to:"#{anchor}"' in markup, anchor
+    assert markup.count('"data-anchor-nav":"true"') == 1
 
 
 def test_settings_language_is_a_single_row_switch() -> None:
@@ -292,7 +298,7 @@ def test_docs_puts_page_before_contents_on_mobile() -> None:
 
 
 def test_settings_appearance_marks_active_theme_and_palette() -> None:
-    """В настройках активная тема и схема читаются не только по цвету сегмента."""
+    """В настройках тема — нейтральные сегменты, активная тема и схема отмечены."""
     # Arrange
     component = _settings_content()
 
@@ -301,5 +307,15 @@ def test_settings_appearance_marks_active_theme_and_palette() -> None:
 
     # Assert
     assert markup.count('data-theme-option') == 3
+    assert '"data-theme-switch":"true"' in markup
+    for key in ('nav.theme_light', 'nav.theme_dark', 'nav.theme_system'):
+        assert f'"{key}"' in markup, key
+    # Сегменты сами отправляют выбор в браузер: у одиночного segmented_control
+    # on_change типизирован как `str | list[str]`, а `set_color_mode` ждёт Literal.
+    assert 'setColorMode(_value)' not in markup
+    for mode in ('light', 'dark', 'system'):
+        assert f'setColorMode("{mode}")' in markup
+    assert 'variant:"surface"' in markup
     assert 'aria-pressed' in markup
+    assert 'data-active' in markup
     assert 'data-palette-current' in markup

@@ -14,9 +14,13 @@ from tests.unit.infrastructure._observability_helpers import _capture_json_logs,
 
 from src.agent_core.persistence.schema_version import expected_schema_head
 from src.application.errors import TooManyAttemptsError
+from src.application.identity.auth import DEFAULT_SESSION_TTL
 from src.application.identity.dto import PasswordResetRequestResult
+from src.infrastructure.config.app_config import clear_config_cache
+from src.infrastructure.config.runtime_env import RuntimeEnvConfig
 from src.infrastructure.logging import clear_log_context
 from src.ui_reflex.auth import routes as auth_routes
+from src.ui_reflex.auth.http import SESSION_MAX_AGE
 from src.ui_reflex.auth.routes import (
     CSRF_HEADER,
     SESSION_COOKIE,
@@ -26,7 +30,7 @@ from src.ui_reflex.auth.routes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterator
 
 _TOKEN = 'sid-token-' + 'x' * 32
 
@@ -44,6 +48,16 @@ _HEADERS = {
 def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     """Разрешить тестовый origin в CSRF-проверке."""
     monkeypatch.setattr('src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS', ('https://app.example',))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime_config(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Cookie-политика читается из RuntimeEnvConfig без личного `.env.local`."""
+    monkeypatch.setattr(RuntimeEnvConfig, 'env_files', ())
+    monkeypatch.delenv('SISYPHUS_SESSION_COOKIE_SECURE', raising=False)
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 def _container(*, login: Any = None, logout: Any = None, resolve: Any = None) -> Any:
@@ -309,6 +323,11 @@ async def test_logout_without_csrf_header_is_rejected(monkeypatch: pytest.Monkey
     assert response.status_code == 403
 
 
+def test_session_max_age_matches_application_ttl() -> None:
+    """`SESSION_MAX_AGE` cookie выводится из TTL сессии, а не дублирует число."""
+    assert int(DEFAULT_SESSION_TTL.total_seconds()) == SESSION_MAX_AGE
+
+
 def test_read_session_cookie_accepts_only_host_cookie_in_secure_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     """В защищённом режиме legacy-cookie без `__Host-` отклоняется."""
     monkeypatch.setenv('SISYPHUS_SESSION_COOKIE_SECURE', '1')
@@ -527,3 +546,163 @@ async def test_forgot_prefers_configured_public_base_url(monkeypatch: pytest.Mon
 
     assert response.status_code == 200
     assert seen == ['https://canonical.example']
+
+
+def _empty_ui_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Зафиксировать пустой `public_base_url` независимо от env стенда."""
+
+    class _EmptyUiConfig:
+        @staticmethod
+        def load() -> Any:
+            return SimpleNamespace(brand=SimpleNamespace(public_base_url=''))
+
+    monkeypatch.setattr('src.infrastructure.config.ui.UiConfig', _EmptyUiConfig)
+
+
+async def test_forgot_resolves_origin_behind_proxy_without_host_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prod-like proxy: `Host: localhost` без порта + `X-Forwarded-Proto: https` даёт разрешённый origin."""
+    # Arrange: nginx срезает порт в Host, публичный origin в allowlist — `https://localhost:8443`.
+    seen: list[str] = []
+    _empty_ui_config(monkeypatch)
+    monkeypatch.setattr('src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS', ('https://localhost:8443',))
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
+    transport = ASGITransport(app=auth_app)
+
+    # Act: Origin браузера разрешён; схема и порт восстанавливаются из allowlist.
+    async with AsyncClient(transport=transport, base_url='http://localhost') as client:
+        response = await client.post(
+            '/auth/forgot',
+            json={'identifier': 'alice'},
+            headers={
+                CSRF_HEADER: '1',
+                'origin': 'https://localhost:8443',
+                'x-forwarded-proto': 'https',
+            },
+        )
+
+    # Assert
+    assert response.status_code == 200
+    assert seen == ['https://localhost:8443']
+
+
+async def test_forgot_uses_forwarded_proto_when_origin_header_is_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Без браузерного Origin схема берётся из X-Forwarded-Proto, порт — из allowlist."""
+    # Arrange
+    seen: list[str] = []
+    _empty_ui_config(monkeypatch)
+    monkeypatch.setattr('src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS', ('https://localhost:8443',))
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
+
+    # Act
+    async with AsyncClient(transport=ASGITransport(app=auth_app), base_url='http://localhost') as client:
+        response = await client.post(
+            '/auth/forgot',
+            json={'identifier': 'alice'},
+            headers={CSRF_HEADER: '1', 'x-forwarded-proto': 'https'},
+        )
+
+    # Assert
+    assert response.status_code == 200
+    assert seen == ['https://localhost:8443']
+
+
+async def test_forgot_rejects_foreign_origin_behind_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Чужой Origin отклоняется до резолвера и не попадает в reset-ссылку."""
+    # Arrange
+    seen: list[str] = []
+    _empty_ui_config(monkeypatch)
+    monkeypatch.setattr('src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS', ('https://localhost:8443',))
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
+
+    # Act
+    async with AsyncClient(transport=ASGITransport(app=auth_app), base_url='http://localhost') as client:
+        response = await client.post(
+            '/auth/forgot',
+            json={'identifier': 'alice'},
+            headers={
+                CSRF_HEADER: '1',
+                'origin': 'https://evil.example',
+                'x-forwarded-proto': 'https',
+            },
+        )
+
+    # Assert
+    assert response.status_code == 403
+    assert response.json()['code'] == 'csrf_rejected'
+    assert response.headers['cache-control'] == 'no-store'
+    assert seen == []
+
+
+async def test_forgot_rejects_ambiguous_allowed_ports_without_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Два разрешённых порта на тот же хост без Origin — отказ, а не догадка."""
+    # Arrange
+    seen: list[str] = []
+    _empty_ui_config(monkeypatch)
+    monkeypatch.setattr(
+        'src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS',
+        ('https://localhost:8443', 'https://localhost:9443'),
+    )
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _forgot_container(seen))
+
+    # Act
+    async with AsyncClient(transport=ASGITransport(app=auth_app), base_url='http://localhost') as client:
+        response = await client.post(
+            '/auth/forgot',
+            json={'identifier': 'alice'},
+            headers={CSRF_HEADER: '1', 'x-forwarded-proto': 'https'},
+        )
+
+    # Assert
+    assert response.status_code == 400
+    assert response.json()['code'] == 'invalid_request'
+    assert seen == []
+
+
+_AUTH_CSRF_PATHS = (
+    '/auth/login',
+    '/auth/register',
+    '/auth/logout',
+    '/auth/forgot',
+    '/auth/reset',
+    '/auth/password/request',
+    '/auth/password/reset',
+    '/api/transcribe',
+)
+
+
+@pytest.mark.parametrize('path', _AUTH_CSRF_PATHS)
+@pytest.mark.parametrize(
+    'headers',
+    [
+        {'origin': 'https://app.example'},  # нет X-Sisyphus-CSRF
+        {'origin': 'https://evil.example', CSRF_HEADER: '1'},  # чужой Origin
+    ],
+    ids=['missing_csrf', 'foreign_origin'],
+)
+async def test_auth_mutating_routes_share_csrf_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    headers: dict[str, str],
+) -> None:
+    """Все mutating auth-роуты отклоняют запрос до сценария единым 403 no-store."""
+    # Arrange: контейнер не должен вызываться вообще.
+    called = False
+
+    def _deny_container() -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError('контейнер не должен вызываться при CSRF-отказе')
+
+    monkeypatch.setattr(auth_routes, 'get_app_container', _deny_container)
+
+    # Act
+    async with _client() as client:
+        response = await client.post(path, json={'identifier': 'alice'}, headers=headers)
+
+    # Assert
+    assert response.status_code == 403
+    assert response.json()['code'] == 'csrf_rejected'
+    assert response.headers['cache-control'] == 'no-store'
+    assert called is False

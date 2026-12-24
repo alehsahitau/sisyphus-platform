@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,10 @@ if TYPE_CHECKING:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if not (REPO_ROOT / 'pyproject.toml').is_file():
     raise SystemExit(f'не найден корень репозитория: {REPO_ROOT}')
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from scripts.quality._common import LOG_METHODS, LOG_OWNERS  # noqa: E402 - путь к корню выставлен выше
+
 SRC_ROOT = REPO_ROOT / 'src'
 EXCLUDED_DIRS = frozenset({'__pycache__', '.venv', '.git', 'node_modules'})
 
@@ -56,10 +61,11 @@ FATAL_ALLOWED = frozenset(
         'tests/unit/infrastructure/test_logging.py',
     }
 )
-LOG_METHODS = frozenset({'debug', 'info', 'warning', 'error', 'exception', 'critical', 'fatal'})
-LOG_OWNERS = frozenset({'_log', 'log', 'logger', 'self._log', 'self.logger'})
 #: Исключения управления ходом исполнения: их перехват без лога — не L2.
 CONTROL_FLOW_EXCEPTIONS = frozenset({'CancelledError', 'TimeoutError', 'StopAsyncIteration'})
+
+#: Имена уровней, дающих `FATAL` при вызове `.log(level, ...)`.
+_FATAL_LEVEL_NAMES = frozenset({'FATAL', 'CRITICAL'})
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,9 +110,12 @@ def _owner_name(node: ast.expr) -> str:
 def _is_log_call(node: ast.AST) -> bool:
     if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
         return False
-    if node.func.attr not in LOG_METHODS:
-        return False
-    return _owner_name(node.func.value) in LOG_OWNERS
+    owner = _owner_name(node.func.value)
+    if node.func.attr in LOG_METHODS:
+        return owner in LOG_OWNERS
+    if node.func.attr == 'log':
+        return owner in LOG_OWNERS or owner == 'logging'
+    return False
 
 
 def _is_logger_call(node: ast.AST) -> bool:
@@ -263,11 +272,35 @@ def _classify_handler(
     return 'L2'
 
 
+def _log_level_arg(node: ast.Call) -> ast.expr | None:
+    """Вернуть выражение уровня из `.log(level, ...)` (позиционно или `level=`)."""
+    if node.args:
+        return node.args[0]
+    for keyword in node.keywords:
+        if keyword.arg == 'level':
+            return keyword.value
+    return None
+
+
+def _is_fatal_level(level: ast.expr | None) -> bool:
+    """Уровень `.log(...)` означает FATAL: имя/атрибут FATAL|CRITICAL или число >= 50."""
+    if level is None:
+        return False
+    if isinstance(level, ast.Constant) and isinstance(level.value, int) and not isinstance(level.value, bool):
+        return level.value >= logging.FATAL
+    if isinstance(level, ast.Name):
+        return level.id in _FATAL_LEVEL_NAMES
+    if isinstance(level, ast.Attribute):
+        return level.attr in _FATAL_LEVEL_NAMES
+    return False
+
+
 def _fatal_calls(tree: ast.AST, source_lines: list[str]) -> Iterator[int]:
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
-        if node.func.attr != 'fatal':
+        is_fatal = node.func.attr == 'fatal' or (node.func.attr == 'log' and _is_fatal_level(_log_level_arg(node)))
+        if not is_fatal:
             continue
         if not _line_has_noqa(source_lines, node.lineno):
             yield node.lineno

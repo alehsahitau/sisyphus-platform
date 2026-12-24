@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from deepagents.middleware.skills import SkillsMiddleware
@@ -61,7 +61,7 @@ def _gates(spec: AgentSpec) -> list[DeferredToolGateMiddleware]:
 
 def test_deferred_helper_installs_single_skills_middleware_and_gate() -> None:
     """Хелпер ставит один SkillsMiddleware и один gate со списком deferred-имён."""
-    tools = (_deferred_tool('search_memory'), _deferred_tool('propose_memory'))
+    tools = (_deferred_tool('search_memory'), _deferred_tool('propose_memory_note'))
     other = object()
     stale = SkillsMiddleware(backend=build_agent_backend(), sources=list(_SKILLS))
     spec = _spec(tools=tools, extra=(stale, other))
@@ -75,10 +75,8 @@ def test_deferred_helper_installs_single_skills_middleware_and_gate() -> None:
         assert len(middlewares) == 1
         assert middlewares[0] is not stale
         assert middlewares[0].sources == list(_SKILLS)
-        resolver = cast('Any', middlewares[0]._skill_tool_resolver)
-        assert [tool.name for tool in resolver('propose_memory', None)] == ['propose_memory']
         assert len(gates) == 1
-        assert gates[0].deferred_tools == {'search_memory', 'propose_memory'}
+        assert gates[0].deferred_tools == {'search_memory', 'propose_memory_note'}
         assert gates[0].native_tool_search_enabled is True
         assert any(item is other for item in candidate.capabilities.extra_middleware)
 

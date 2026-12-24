@@ -6,15 +6,19 @@ from typing import Any
 
 import reflex as rx
 
+from src.application.events import RunStatus
+
 # Композер живёт в отдельном модуле: `_submit_slot` остаётся реэкспортом для
 # прежней точки импорта тестов, обратной зависимости от ленты нет.
 from src.ui_reflex.chat.activity_state import activity_expanded_by_default
 from src.ui_reflex.chat.components_messages import _card_markdown
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.chat.tool_preview import tool_preview_sections
-from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, RADII, SIZES, SPACE, TYPE
+from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, MOTION, RADII, SIZES, SPACE, TYPE
+from src.ui_reflex.design.links import link_button
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
+from src.ui_reflex.workspace.navigation import section_route
 
 #: Стартовое раскрытие групп шагов из настроек UI-адаптера. Нативные
 #: `<details>` дальше не зависят от сервера: каждая группа раскрывается сама.
@@ -43,14 +47,63 @@ def _activity_icon(severity: Any) -> rx.Component:
     return component
 
 
+#: Коды провенанса `affects` из событий инструмента → подписи каталога.
+_AFFECT_LABEL_KEYS: dict[str, str] = {
+    'public_page': 'chat.affect.public_page',
+    'web_search': 'chat.affect.web_search',
+    'memory': 'chat.affect.memory',
+    'shell_execution': 'chat.affect.shell_execution',
+    'support_issue': 'chat.affect.support_issue',
+    'external_service': 'chat.affect.external_service',
+}
+
+
+def _based_on_row(affects: Any, label: Any) -> rx.Component:
+    """Строка провенанса раскрытого шага: «На основе: память»."""
+    component: rx.Component = rx.hstack(
+        rx.text(t('chat.activity.based_on'), font_size=TYPE.meta, color=TOKENS.text_muted),
+        rx.text(label, font_size=TYPE.meta, color=TOKENS.text_secondary),
+        spacing='1',
+        align='center',
+        wrap='wrap',
+        width='100%',
+        custom_attrs={'data-activity-based-on': affects},
+    )
+    return component
+
+
+def _has_known_affect(affects: Any) -> Any:
+    """Есть ли у строки известный провенанс: раскрытие шага доступно и без превью."""
+    if isinstance(affects, str):
+        return affects in _AFFECT_LABEL_KEYS
+    return (affects != '') & (affects != 'unknown')
+
+
+def _activity_based_on(item: Any) -> rx.Component:
+    """Провенанс шага по `affects`; пустой или неизвестный код скрыт."""
+    affects = item.get('affects', '')
+    if isinstance(affects, str):
+        key = _AFFECT_LABEL_KEYS.get(affects)
+        if key is None:
+            component: rx.Component = rx.fragment()
+            return component
+        return _based_on_row(affects, t(key))
+    return rx.match(
+        affects,
+        *[(code, _based_on_row(code, t(key))) for code, key in _AFFECT_LABEL_KEYS.items()],
+        rx.fragment(),
+    )
+
+
 def _activity_row(item: Any) -> rx.Component:
     """Строка шага в ленте: иконка, что сделано и длительность.
 
     Подпись статуса, число попыток и причина живут в заголовке только у
-    отказов: сбой нельзя прятать за кликом. Аргументы и результат раскрываются
-    по шагу, потому что это отдельный, более глубокий уровень деталей.
+    отказов: сбой нельзя прятать за кликом. Аргументы, результат и провенанс
+    `affects` раскрываются по шагу, потому что это отдельный, более глубокий
+    уровень деталей.
     """
-    has_preview = item['args_preview'] + item['result_preview'] != ''
+    has_preview = (item['args_preview'] + item['result_preview'] != '') | _has_known_affect(item.get('affects', ''))
     status_note = rx.match(
         item['status'],
         *[
@@ -135,6 +188,7 @@ def _activity_row(item: Any) -> rx.Component:
                     item['detail'] != '',
                     rx.text(item['detail'], font_size=TYPE.meta, color=TOKENS.text_muted, white_space='normal'),
                 ),
+                _activity_based_on(item),
                 tool_preview_sections(item),
                 spacing='1',
                 width='100%',
@@ -289,7 +343,11 @@ def _activity_details(rows: Any, hidden_label: Any) -> rx.Component:
         margin_left=SPACE.gap_md,
         padding_left=SPACE.gap_sm,
         border_left=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        width='100%',
+        # `width: auto` забирает остаток ширины после отступа: `100%` вместе с
+        # `margin-left` расширял группу за край ленты и браузер сдвигал её по
+        # горизонтали при клике по вложенному шагу, обрезая ответ слева.
+        width='auto',
+        min_width='0',
     )
     return component
 
@@ -316,6 +374,123 @@ def _activity_announcer(*, state: Any = ChatState) -> rx.Component:
     return component
 
 
+def _live_run_row(item: Any) -> rx.Component:
+    """Живая строка активного запуска, пока у него ещё нет видимых шагов.
+
+    Занимает всю ширину ленты той же карточкой, что и свёрнутая группа шагов:
+    сводка меняется на месте, без отдельной панели и без таймеров на клиенте.
+    """
+    summary = item.get('summary', '')
+    summary_short = item.get('summary_short', '')
+    full_text: Any = rx.cond(summary != '', summary, t('chat.activity.processing'))
+    short_text: Any = rx.cond(
+        summary_short != '',
+        summary_short,
+        rx.cond(summary != '', summary, t('chat.activity.processing_short')),
+    )
+    component: rx.Component = rx.hstack(
+        rx.box(
+            rx.spinner(size='1', class_name='activity-motion'),
+            rx.icon('circle-dot', size=ICONS.md, class_name='activity-static'),
+            display='inline-flex',
+            align_items='center',
+            flex_shrink='0',
+        ),
+        rx.text(
+            full_text,
+            display=rx.breakpoints(initial='none', md='block'),
+            font_size=TYPE.body,
+            color=TOKENS.text_secondary,
+            white_space='normal',
+            overflow_wrap='anywhere',
+            flex='1',
+            min_width='0',
+            title=full_text,
+        ),
+        rx.text(
+            short_text,
+            display=rx.breakpoints(initial='block', md='none'),
+            font_size=TYPE.body,
+            color=TOKENS.text_secondary,
+            white_space='normal',
+            overflow_wrap='anywhere',
+            flex='1',
+            min_width='0',
+            title=full_text,
+        ),
+        spacing='2',
+        align='center',
+        role='status',
+        aria_live='polite',
+        aria_atomic='true',
+        width='100%',
+        min_height=SIZES.row,
+        padding=SPACE.gap_sm,
+        background=TOKENS.surface_card,
+        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        border_radius=RADII.surface,
+        custom_attrs={'data-live-run': 'true', 'data-run-id': item.get('run_id', '')},
+    )
+    return component
+
+
+def _steps_details(
+    item: Any,
+    *,
+    rows: Any,
+    hidden_label: Any,
+    details_id: Any,
+    open_attr: Any,
+) -> rx.Component:
+    """Нативный `<details>` группы шагов с фиксированным стартовым `open`."""
+    component: rx.Component = rx.el.details(
+        rx.el.summary(
+            _activity_icon(item['severity']),
+            rx.text(
+                item['summary'],
+                display=rx.breakpoints(initial='none', md='block'),
+                font_size=TYPE.body,
+                truncate=True,
+                flex='1',
+                min_width='0',
+                text_align='left',
+                # Обрезанную подпись запуска можно прочитать целиком наведением.
+                title=item['summary'],
+            ),
+            rx.text(
+                item['summary_short'],
+                display=rx.breakpoints(initial='block', md='none'),
+                font_size=TYPE.body,
+                truncate=True,
+                flex='1',
+                min_width='0',
+                text_align='left',
+                title=item['summary'],
+            ),
+            rx.icon('chevron-down', size=ICONS.md, flex_shrink='0', class_name='activity-chevron'),
+            aria_label=t('chat.activity.aria'),
+            custom_attrs={'data-activity': 'true', 'data-run-id': item['run_id']},
+            display='flex',
+            align_items='center',
+            gap='0.5em',
+            width='100%',
+            min_height=SIZES.row,
+            padding_x='0.25em',
+            cursor='pointer',
+            text_align='left',
+            border_radius=RADII.control,
+            list_style='none',
+        ),
+        _activity_details(rows, hidden_label),
+        aria_live='off',
+        open=open_attr,
+        id=details_id,
+        custom_attrs={'data-activity-group': 'true'},
+        width='100%',
+    )
+    return component
+
+
 def _steps_group(item: Any, *, state: Any = ChatState) -> rx.Component:
     """Компактная группа шагов запуска внутри ленты.
 
@@ -325,8 +500,11 @@ def _steps_group(item: Any, *, state: Any = ChatState) -> rx.Component:
     читал бы каждый вызов.
 
     Раскрытие — нативный `<details>`: группы не делят серверное состояние и
-    раскрываются независимо, без раундтрипа. `open` задаёт только стартовое
-    состояние из настройки; после монтирования им владеет браузер.
+    раскрываются независимо, без раундтрипа. Активная группа открыта по
+    умолчанию, завершённая — по настройке раскрытия; после монтирования
+    состоянием владеет браузер. Стартовый `open` — константа в своей ветке
+    `rx.cond`: связанный с состоянием `open` React переписывал бы на каждом
+    обновлении и закрывал группу после клика пользователя.
 
     `item` — элемент ленты вида `{'kind': 'steps', 'run_id', 'summary',
     'summary_short', 'severity', 'hidden_label', 'active'}`. Строки текущего
@@ -338,54 +516,26 @@ def _steps_group(item: Any, *, state: Any = ChatState) -> rx.Component:
     # `.get(..., [])` — безопасная форма: неактивная ветка `rx.cond` строится,
     # но для активной группы её ключа в карте нет и без default был бы `undefined`.
     archived_rows = state.activity_groups.get(item['run_id'], [])
-    rows = rx.cond(item['active'] == '1', state.activity, archived_rows)
-    hidden_label = rx.cond(item['active'] == '1', state.activity_hidden_label, item['hidden_label'])
-    component: rx.Component = rx.box(
-        rx.el.details(
-            rx.el.summary(
-                _activity_icon(item['severity']),
-                rx.text(
-                    item['summary'],
-                    display=rx.breakpoints(initial='none', md='block'),
-                    font_size=TYPE.body,
-                    truncate=True,
-                    flex='1',
-                    min_width='0',
-                    text_align='left',
-                    # Обрезанную подпись запуска можно прочитать целиком наведением.
-                    title=item['summary'],
-                ),
-                rx.text(
-                    item['summary_short'],
-                    display=rx.breakpoints(initial='block', md='none'),
-                    font_size=TYPE.body,
-                    truncate=True,
-                    flex='1',
-                    min_width='0',
-                    text_align='left',
-                    title=item['summary'],
-                ),
-                rx.icon('chevron-down', size=ICONS.md, flex_shrink='0', class_name='activity-chevron'),
-                aria_label=t('chat.activity.aria'),
-                custom_attrs={'data-activity': 'true', 'data-run-id': item['run_id']},
-                display='flex',
-                align_items='center',
-                gap='0.5em',
-                width='100%',
-                min_height=SIZES.row,
-                padding_x='0.25em',
-                cursor='pointer',
-                text_align='left',
-                border_radius=RADII.control,
-                list_style='none',
-            ),
-            _activity_details(rows, hidden_label),
-            aria_live='off',
-            open=_ACTIVITY_OPEN_DEFAULT,
-            id=details_id,
-            custom_attrs={'data-activity-group': 'true'},
-            width='100%',
+    is_active = item['active'] == '1'
+    # Авто-раскрытие — только пока ход реально исполняется: после терминала
+    # группа принадлежит ленте и должна быть свёрнута, даже если новый ход ещё
+    # не начат. На паузе HITL шаги уступают место карточке решения.
+    live = is_active & (state.status == RunStatus.RUNNING.value)
+    rows = rx.cond(is_active, state.activity, archived_rows)
+    hidden_label = rx.cond(is_active, state.activity_hidden_label, item['hidden_label'])
+    details = rx.cond(
+        live,
+        _steps_details(item, rows=rows, hidden_label=hidden_label, details_id=details_id, open_attr=True),
+        _steps_details(
+            item,
+            rows=rows,
+            hidden_label=hidden_label,
+            details_id=details_id,
+            open_attr=_ACTIVITY_OPEN_DEFAULT,
         ),
+    )
+    component: rx.Component = rx.box(
+        details,
         rx.cond(
             state.answer_caveat != '',
             rx.text(
@@ -412,7 +562,8 @@ def _steps_group_style() -> rx.Component:
     return rx.el.style(
         'details[data-activity-group] > summary{list-style:none;}'
         'details[data-activity-group] > summary::-webkit-details-marker{display:none;}'
-        'details[data-activity-group] > summary .activity-chevron{transition:transform .15s ease;}'
+        f'details[data-activity-group] > summary .activity-chevron{{'
+        f'transition:transform {MOTION.fast} {MOTION.easing};}}'
         'details[data-activity-group][open] > summary .activity-chevron{transform:rotate(180deg);}'
     )
 
@@ -481,14 +632,28 @@ def _terminal_status_row(item: Any, *, state: Any = ChatState) -> rx.Component:
             color_scheme='gray',
             color=TOKENS.text_secondary,
             size='1',
-            min_height=SIZES.touch_compact,
+            min_height=SIZES.touch_min,
+            padding_x=SPACE.gap_sm,
             margin='0',
             box_sizing='border-box',
             custom_attrs={'data-action': 'retry-turn'},
             _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
         ),
+        rx.cond(
+            item['status'] == 'failed',
+            link_button(
+                'chat.action.open_model_settings',
+                href=section_route('settings'),
+                icon='settings',
+                variant='ghost',
+                size='md',
+                data_action='open-model-settings',
+            ),
+            rx.fragment(),
+        ),
         spacing='2',
         align='center',
+        wrap='wrap',
         width='fit-content',
         max_width=COMPONENTS.bubble_max_width,
         padding_x=SPACE.gap_sm,

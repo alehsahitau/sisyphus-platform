@@ -202,19 +202,20 @@ retention = 'conversation'
 deletion = 'cascade'
 source = 'system_of_record'
 
-# --- память -------------------------------------------------------------
-
 [[tables]]
-name = 'app.memories'
-owner = 'memory'
+name = 'app.conversation_forks'
+owner = 'conversations'
 tier = 'T1'
 pii = 'sensitive'
-retention = 'account'
-deletion = 'explicit'
+retention = 'conversation'
+deletion = 'cascade'
 source = 'system_of_record'
 
+# --- память -------------------------------------------------------------
+
+# Файловая память: контент в S3, в PostgreSQL только метаданные и пути.
 [[tables]]
-name = 'app.memory_user_state'
+name = 'app.memory_workspace_state'
 owner = 'memory'
 tier = 'T2'
 pii = 'personal'
@@ -223,31 +224,40 @@ deletion = 'explicit'
 source = 'derived'
 
 [[tables]]
-name = 'app.memory_events'
+name = 'app.memory_workspace_revisions'
+owner = 'memory'
+tier = 'T1'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.memory_inbox'
+owner = 'memory'
+tier = 'T2'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'derived'
+
+[[tables]]
+name = 'app.memory_workspace_events'
 owner = 'memory'
 tier = 'T3'
 pii = 'personal'
-retention = '180 days'
+retention = 'account'
 deletion = 'explicit'
 source = 'transport'
 
 [[tables]]
-name = 'app.memory_jobs'
+name = 'app.memory_curation_jobs'
 owner = 'memory'
 tier = 'T2'
 pii = 'personal'
-retention = '30 days'
+retention = 'account'
 deletion = 'explicit'
 source = 'derived'
-
-[[tables]]
-name = 'app.memory_suppressions'
-owner = 'memory'
-tier = 'T1'
-pii = 'personal'
-retention = 'ttl'
-deletion = 'explicit'
-source = 'system_of_record'
 
 # --- пользовательский MCP ----------------------------------------------
 

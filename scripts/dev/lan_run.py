@@ -21,8 +21,9 @@ __all__ = ['lan_origin', 'local_ipv4', 'main']
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts._bootstrap import REPO_ROOT as ROOT
+from src.ui_reflex.runtime.framework_config import DEFAULT_BACKEND_PORT
 
-PORT = 8913
+PORT = DEFAULT_BACKEND_PORT
 
 
 #: RFC 1918: `172.16.0.0/12` — приватный диапазон; WSL-адаптеры тоже сюда попадают.

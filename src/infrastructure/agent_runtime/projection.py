@@ -14,7 +14,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.agent_core.agents.middlewares.degraded import mark_degraded
 from src.agent_core.harness import THINK_TOOL_NAME
@@ -40,8 +40,17 @@ from src.application.tool_events import (
 )
 from src.infrastructure.agent_runtime.budget import _delegation_final_status, _tool_outcome
 from src.infrastructure.agent_runtime.stream_helpers import _chunk_reasoning, _chunk_text, _payload_messages
+from src.infrastructure.agent_runtime.usage import (
+    is_generated_message_id,
+    message_dedup_key,
+    message_usage_map,
+    usage_tokens,
+)
 from src.infrastructure.logging import get_logger
 from src.infrastructure.masking import get_masker
+
+if TYPE_CHECKING:
+    from src.infrastructure.agent_runtime.usage import UsageLedger
 
 # Проекция пишет в канал исполнителя: один ход остаётся одним потоком структурных
 # логов, и фильтры по `agent_runtime.executor` продолжают видеть его целиком.
@@ -62,24 +71,6 @@ _DELEGATION_TOOL_PREFIX = 'task_'
 #: `hitl_tools` — динамические MCP write-инструменты из `interrupt_on`.
 _DETAIL_EXCLUDED_PREFIXES: tuple[str, ...] = ('propose_',)
 _DETAIL_EXCLUDED_TOOLS: frozenset[str] = frozenset({'task', 'write_todos', 'think'})
-
-#: Ключи usage-метаданных LangChain.
-_USAGE_KEYS: tuple[str, ...] = ('input_tokens', 'output_tokens', 'total_tokens')
-
-#: Auto-id langchain-core (`lc_<uuid4>`) не переносится со стрима в снимок состояния;
-#: id провайдера и run-id (`lc_run-`) стабильны и идентифицируют один ответ.
-_AUTO_MESSAGE_ID_PREFIX = 'lc_'
-_STABLE_RUN_ID_PREFIX = 'lc_run-'
-
-
-def _is_generated_message_id(value: Any) -> bool:
-    """Отличить auto-id langchain-core от id провайдера или run-id."""
-    return (
-        isinstance(value, str)
-        and value.startswith(_AUTO_MESSAGE_ID_PREFIX)
-        and not value.startswith(_STABLE_RUN_ID_PREFIX)
-    )
-
 
 #: Терминальные коды ошибок инструмента, при которых run нельзя считать `completed`.
 _TERMINAL_GOAL_CODES: frozenset[str] = frozenset({'unknown_outcome', 'version_conflict', 'forbidden'})
@@ -103,6 +94,9 @@ class _ProjectionAccumulator:
     side_effect_tools: frozenset[str] = frozenset()
     prime_existing: bool = False
     hitl_tools: frozenset[str] = frozenset()
+    provider: str = ''
+    model_name: str = ''
+    usage_ledger: UsageLedger | None = None
     _primed: bool = field(default=False, init=False)
     _seen_messages: set[Any] = field(default_factory=set, init=False)
     _seen_usage: set[Any] = field(default_factory=set, init=False)
@@ -164,8 +158,23 @@ class _ProjectionAccumulator:
         if any(getattr(event, 'kind', None) == EventKind.MESSAGE_DELTA for event in events):
             self.first_token_sec = max(0.0, perf_counter() - started)
 
+    def sync_usage(self) -> None:
+        """Перенести totals ledger'а в accumulator после добавлений субагентов."""
+        if self.usage_ledger is None:
+            return
+        self.input_tokens = self.usage_ledger.input_tokens
+        self.output_tokens = self.usage_ledger.output_tokens
+        self.total_tokens = self.usage_ledger.total_tokens
+
+    def cost_tokens(self) -> tuple[int, int]:
+        """Вернуть входные/выходные токены родителя для расчёта его стоимости."""
+        if self.usage_ledger is not None:
+            return self.usage_ledger.root_input_tokens, self.usage_ledger.root_output_tokens
+        return self.input_tokens, self.output_tokens
+
     def usage_payload(self) -> dict[str, int] | None:
         """Вернуть накопленный usage в виде, пригодном для события/лога."""
+        self.sync_usage()
         if not self.total_tokens:
             return None
         return {
@@ -179,23 +188,12 @@ class _ProjectionAccumulator:
 
         Usage может прийти только в последнем чанке с тем же `message.id`, а
         дедупликация сообщений и дедупликация usage — разные вещи. Иначе первый
-        чанк «закрывает» id, и финальный usage теряется.
+        чанк «закрывает» id, и финальный usage теряется. Привязанный ledger сам
+        владеет дедупликацией и бакетами `(provider, model)`.
         """
         for message in _payload_messages(payload):
-            usage = getattr(message, 'usage_metadata', None)
-            if not isinstance(usage, Mapping):
-                response_meta = getattr(message, 'response_metadata', None)
-                usage = response_meta.get('token_usage') if isinstance(response_meta, Mapping) else None
-            usage_map = usage if isinstance(usage, Mapping) else {}
-            key = getattr(message, 'id', None)
-            if not key or _is_generated_message_id(key):
-                # У fake/стриминговых сообщений нет стабильного id: дедуплицируем по
-                # содержимому и usage, иначе один usage придёт из дельты и из снимка.
-                key = (
-                    'content',
-                    str(getattr(message, 'content', ''))[:200],
-                    tuple(sorted((str(k), str(v)) for k, v in usage_map.items())),
-                )
+            usage = message_usage_map(message) or {}
+            key = message_dedup_key(message, usage)
             first_seen = key not in self._seen_messages
             if first_seen:
                 self._seen_messages.add(key)
@@ -204,14 +202,22 @@ class _ProjectionAccumulator:
                     self._log_tool_digest(call)
             self._register_model_call(message, mode=mode, first_seen=first_seen)
 
-            if not usage_map or not any(usage_key in usage_map for usage_key in _USAGE_KEYS):
+            tokens = usage_tokens(usage)
+            if tokens is None:
+                continue
+            if self.usage_ledger is not None:
+                self.usage_ledger.record_message(
+                    message,
+                    provider=self.provider,
+                    model=self.model_name,
+                    scope='root',
+                )
+                self.sync_usage()
                 continue
             if key in self._seen_usage:
                 continue
             self._seen_usage.add(key)
-            input_tokens = int(usage_map.get('input_tokens') or usage_map.get('prompt_tokens') or 0)
-            output_tokens = int(usage_map.get('output_tokens') or usage_map.get('completion_tokens') or 0)
-            total = int(usage_map.get('total_tokens') or (input_tokens + output_tokens))
+            input_tokens, output_tokens, total = tokens
             self.input_tokens += input_tokens
             self.output_tokens += output_tokens
             self.total_tokens += total
@@ -231,7 +237,7 @@ class _ProjectionAccumulator:
             return
         content = _tool_content_text(getattr(message, 'content', ''))
         message_id = getattr(message, 'id', None)
-        stable_id = isinstance(message_id, str) and bool(message_id) and not _is_generated_message_id(message_id)
+        stable_id = isinstance(message_id, str) and bool(message_id) and not is_generated_message_id(message_id)
         if stable_id:
             if first_seen and not (self._generated_call_open and _text_continues(self._generated_call_text, content)):
                 self.model_call_count += 1

@@ -12,12 +12,19 @@ from src.ui_reflex.design.layout import BORDERS, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.components.settings_common import (
+    SETTINGS_ANCHOR_DATA,
+    SETTINGS_ANCHOR_DIAGNOSTICS,
+    SETTINGS_ANCHOR_SHORTCUTS,
     _definition,
     _field_label,
     _section,
 )
-from src.ui_reflex.workspace.navigation import SHORTCUT_SECTIONS
+from src.ui_reflex.workspace.confirmation import CONFIRM_WORD
+from src.ui_reflex.workspace.shortcuts import shortcut_rows
 from src.ui_reflex.workspace.state import WorkspaceState
+
+#: Совместимый алиас для прежней точки импорта: владелец слова — `confirmation`.
+_CONFIRM_WORD = CONFIRM_WORD
 
 
 def _shortcut_item(keys: str, action: Any) -> rx.Component:
@@ -45,17 +52,9 @@ def _shortcut_item(keys: str, action: Any) -> rx.Component:
 
 def _shortcuts_section() -> rx.Component:
     """Горячие клавиши сеткой кейкапов, а не карточкой на строку."""
-    items = [(f'Alt+{key}', t(f'nav.{section}')) for key, section in SHORTCUT_SECTIONS]
-    items.extend(
-        [
-            ('Alt+N', t('settings.shortcut_new_chat')),
-            ('Alt+M', t('settings.shortcut_prompt')),
-            ('Alt+D', t('settings.shortcut_decisions')),
-            ('Esc', t('settings.shortcut_blur')),
-        ]
-    )
+    items = [(keys, t(label_key)) for keys, label_key in shortcut_rows()]
     component: rx.Component = _section(
-        'settings-shortcuts',
+        SETTINGS_ANCHOR_SHORTCUTS,
         'settings.shortcuts_title',
         'settings.shortcuts_description',
         rx.grid(
@@ -142,7 +141,7 @@ def _data_section() -> rx.Component:
         font_size=TYPE.body,
     )
     component: rx.Component = _section(
-        'settings-data',
+        SETTINGS_ANCHOR_DATA,
         'settings.data_title',
         'settings.data_description',
         rx.vstack(
@@ -158,7 +157,7 @@ def _data_section() -> rx.Component:
 def _diagnostics_section() -> rx.Component:
     """Диагностика отдельной секцией: definition list в две колонки."""
     component: rx.Component = _section(
-        'settings-diagnostics',
+        SETTINGS_ANCHOR_DIAGNOSTICS,
         'settings.diagnostics',
         'settings.diagnostics_description',
         rx.grid(

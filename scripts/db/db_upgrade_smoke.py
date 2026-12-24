@@ -224,7 +224,6 @@ async def _verify_readyz_equivalent(dsn: str) -> None:
         dsn=SecretStr(dsn),
         app_env=Environment.LOCAL,
         auto_setup=False,
-        allow_in_memory_fallback=False,
     )
     async with create_postgres_persistence(config, run_setup=False) as runtime:
         handle = PersistenceHandle(

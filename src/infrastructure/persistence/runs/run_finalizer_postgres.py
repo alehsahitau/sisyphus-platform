@@ -73,6 +73,7 @@ class PostgresRunFinalizer:
         attempt: int | None = None,
         final_reply: FinalReply | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord | None:
         """Зафиксировать финал; недоступность БД — типизированная транзиентная ошибка."""
         try:
@@ -89,6 +90,7 @@ class PostgresRunFinalizer:
                 attempt=attempt,
                 final_reply=final_reply,
                 trace_id=trace_id,
+                trace_parent=trace_parent,
             )
         except (OperationalError, PoolTimeout) as exc:
             raise RunFinalizeUnavailableError(
@@ -111,6 +113,7 @@ class PostgresRunFinalizer:
         attempt: int | None = None,
         final_reply: FinalReply | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord | None:
         """Одной транзакцией: статус + событие + метрики + финальный ответ."""
         if event.run_id != run_id:
@@ -162,7 +165,8 @@ class PostgresRunFinalizer:
                            ELSE COALESCE(resume_payload, '{{}}'::jsonb) || %s::jsonb
                        END,
                        last_seq = GREATEST(last_seq, %s),
-                       trace_id = COALESCE(%s, trace_id)
+                       trace_id = COALESCE(%s, trace_id),
+                       trace_parent = COALESCE(%s, trace_parent)
                  WHERE run_id = %s
                    AND status <> ALL(%s::text[])
                    AND status <> %s
@@ -192,6 +196,7 @@ class PostgresRunFinalizer:
                     _json(resume_payload) if resume_payload is not None else None,
                     event.seq,
                     trace_id,
+                    trace_parent,
                     run_id,
                     list(_TERMINAL_STATUSES),
                     status.value,

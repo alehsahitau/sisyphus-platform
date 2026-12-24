@@ -13,7 +13,7 @@ from src.agent_core import (
     build_agent,
 )
 from src.agent_core.agents import CapabilityDefaults, MiddlewareDependencies, build_main_middlewares
-from src.agent_core.agents.middlewares import ModelRetryMiddleware, model_retry as model_retry_module
+from src.agent_core.agents.middlewares import ModelRetryMiddleware
 from src.agent_core.agents.middlewares.degraded import reset_degraded
 from src.agent_core.agents.middlewares.loop_guard import reset_loop_guard
 from src.agent_core.registry import AgentRegistry
@@ -74,7 +74,7 @@ def test_model_retry_middleware_always_raises_on_exhaustion(with_fallback: bool)
 async def test_exhausted_model_retries_fail_run_without_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Без fallback исчерпание ретраев даёт `failed(provider_unavailable)`, а не `completed`."""
     # Arrange
-    monkeypatch.setattr(model_retry_module, 'calculate_delay', lambda *args, **kwargs: 0.0)
+    monkeypatch.setattr('langchain.agents.middleware.model_retry.calculate_delay', lambda *args, **kwargs: 0.0)
     _reset_harness_profiles()
     reset_degraded()
     reset_loop_guard()

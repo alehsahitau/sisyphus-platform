@@ -1074,7 +1074,7 @@ def test_layer_allowlist_keeps_stdlib_and_declared_layers() -> None:
     source = """
 from __future__ import annotations
 import asyncio
-from src.domain.memory import DEFAULT_SLOT_REGISTRY
+from src.domain.goal import Goal
 from src.application.errors import InvalidCommandError
 """
 
@@ -1229,7 +1229,7 @@ _AGENT_CORE_MODULE_EDGES: dict[str, frozenset[str]] = {
     'agents': frozenset({'agent_tracing', 'harness', 'models', 'prompts'}),
     'harness': frozenset({'models'}),
     'prompts': frozenset({'agent_tracing'}),
-    'registry': frozenset({'agents', 'harness', 'prompts', 'skills'}),
+    'registry': frozenset({'agents', 'harness', 'memory', 'prompts', 'skills'}),
 }
 
 #: Ленивые импорты между подпакетами: разрешены только как разрыв цикла.

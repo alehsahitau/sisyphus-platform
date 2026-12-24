@@ -26,24 +26,18 @@ from typing import Any, Literal
 
 import reflex as rx
 
-from src.ui_reflex.design.layout import BORDERS, DATETIME, RADII, SPACE, TYPE
+from src.ui_reflex.design.layout import BORDERS, RADII, SPACE, TYPE
 from src.ui_reflex.design.tokens import TOKENS
+from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, LOCALES
+from src.ui_reflex.i18n.dates import datetime_formats
 
 __all__ = ['absolute_title', 'iso_moment', 'timestamp']
 
-#: Локаль, для которой формат отличается от формы по умолчанию.
-_EN = 'en'
+#: Английская локаль — вторая в реестре: момент получает её литеральной веткой.
+_EN = LOCALES[1]
 
 #: Локаль второй ветки `rx.cond`; совпадает со значением `I18nState.locale`.
-_BASE = 'ru'
-
-#: Форматы повторяют серверный `format_short_datetime`: «14.11 13:30» / «Nov 14, 13:30».
-#: Относительных форм нет: в read-модели нет поля «обновлено», а текст без таймера устаревает.
-_FORMATS: dict[str, str] = {_BASE: DATETIME.short_ru, _EN: DATETIME.short_en}
-
-#: Полный `title`: дата, время, год и пояс. Месяц локализует сам момент по `locale`,
-#: поэтому формат один на обе локали; пояс — UTC, в котором компонент и считает.
-_TITLE_FORMAT = DATETIME.title
+_BASE = DEFAULT_LOCALE
 
 
 def absolute_title(text: Any) -> dict[str, Any]:
@@ -57,14 +51,16 @@ def absolute_title(text: Any) -> dict[str, Any]:
 
 def _branch(iso: Any, *, locale: str, title: bool = False) -> rx.Component:
     """Ветка с литеральной локалью: только литерал не тянет все локали moment."""
+    formats = datetime_formats()
+    format_string = formats.short_en if locale == _EN else formats.short_ru
     full_title: dict[str, Any] = {}
     if title:
-        full_title = {'with_title': True, 'title_format': _TITLE_FORMAT}
+        full_title = {'with_title': True, 'title_format': formats.title}
     component: rx.Component = rx.moment(
         date=iso,
         locale=locale,
         utc=True,
-        format=_FORMATS[locale],
+        format=format_string,
         **full_title,
     )
     return component

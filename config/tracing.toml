@@ -11,7 +11,8 @@ protocol = "http/protobuf"
 traces_path = "/v1/traces"
 health_path = "/healthz"
 
-# Порт gRPC-коллектора по умолчанию: используется, когда его нет в collector_endpoint.
+# Порт gRPC-коллектора по умолчанию для protocol=grpc; стандартная переменная
+# PHOENIX_GRPC_PORT (grpc_port) переопределяет его, HTTP-порт :6006 не подставляется.
 default_grpc_port = 4317
 
 # Хосты, которые считаются локальными: для них разрешён autostart.
@@ -62,12 +63,11 @@ exporter_log_level = "WARNING"
 # В production ставьте true: лучше упасть на старте, чем молча потерять наблюдаемость.
 required = false
 
-# Тексты промптов и ответов в спанах. Локальный профиль включён для отладки;
-# Локально контент пишется в спаны для отладки; prod-оверлей выключает это.
-capture_content = true
-
-# Локально атрибуты спанов не маскируются: значения вида `__REDACTED__`
-# мешают отладке. Production-профиль возвращает маскирование, а инвариант
-# `PhoenixTracingConfig` не даёт запуститься с `mask_spans=false`.
-mask_spans = false
+# Базовый профиль безопасен для любого не-prod окружения (включая test):
+# тексты промптов/ответов в спаны не пишутся, атрибуты маскируются.
+# Для локальной отладки включите `config/tracing.local.toml` (capture_content=true,
+# mask_spans=false); инвариант `PhoenixTracingConfig` не даёт запуститься в prod
+# с небезопасными значениями.
+capture_content = false
+mask_spans = true
 

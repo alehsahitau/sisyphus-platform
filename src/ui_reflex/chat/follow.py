@@ -220,7 +220,10 @@ class _ChatFollowPort(_SessionGuardPort):
             proposal_ids=tuple(approval_ids(list(events))),
             actor_user_id=self._user_id,
         )
-        return {proposal.proposal_id: approval_view(proposal, locale=self._locale) for proposal in proposals}
+        return cast(
+            'Mapping[str, dict[str, str]]',
+            {proposal.proposal_id: approval_view(proposal, locale=self._locale) for proposal in proposals},
+        )
 
     async def apply(self, snapshot: RunSnapshot, cards: Mapping[str, dict[str, str]]) -> FollowStep:
         """Применить события страницы к проекции."""
@@ -319,8 +322,8 @@ async def follow_run(state: Any, *, policy: FollowerSection) -> None:
     """Читать журнал текущего запуска до терминального статуса или выхода.
 
     Повторный вызов для того же run игнорируется: `_following_run_id` держит
-    одного наблюдателя, пока задача жива. Policy берётся из `config/reflex.toml`
-    и покрыта тестами `RunFollower`.
+    одного наблюдателя, пока задача жива. Policy берётся из `ReflexSettings`
+    (env `SISYPHUS_REFLEX_*` и дефолты класса) и покрыта тестами `RunFollower`.
     """
     async with state:
         run_id = state._run_id

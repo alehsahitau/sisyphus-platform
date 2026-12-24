@@ -15,8 +15,13 @@ from reflex.istate.data import RouterData
 from src.application.events import EventKind, RunStatus
 from src.ui_reflex.chat import watch_state as chat_watch_state
 from src.ui_reflex.chat.components import (
+    _activity_based_on,
     _activity_details,
+    _activity_row,
+    _approval_card,
     _approvals_dock,
+    _chat_panel,
+    _feedback_row,
     _panel_notice,
     _terminal_status_row,
     _timeline_item,
@@ -84,7 +89,8 @@ def test_terminal_failure_adds_inline_status_and_survives_next_turn() -> None:
 
     view.start_turn('второй вопрос', run_id='run-2')
     kinds = [item['kind'] for item in view.timeline]
-    assert kinds == ['message', 'status', 'message']
+    # Активный запуск без шагов добавляет живую строку после реплики.
+    assert kinds == ['message', 'status', 'message', 'live']
 
 
 def test_cancelled_turn_gets_compact_status_under_user_message() -> None:
@@ -100,7 +106,7 @@ def test_cancelled_turn_gets_compact_status_under_user_message() -> None:
 
 
 def test_terminal_status_row_marks_retry_action() -> None:
-    """Строка статуса показывает причину и кнопку повтора хода."""
+    """Строка статуса показывает причину, повтор и настройки модели при сбое."""
     item = {
         'kind': 'status',
         'status': 'failed',
@@ -117,7 +123,228 @@ def test_terminal_status_row_marks_retry_action() -> None:
     assert '"data-action":"retry-turn"' in rendered
     assert 'common.retry' in rendered
     assert 'Провайдер недоступен' in rendered
+    assert '/profile/settings' in rendered
+    assert '"data-action":"open-model-settings"' in rendered
+    assert 'chat.action.open_model_settings' in rendered
     assert _timeline_item(item) is not None
+
+    cancelled = {**item, 'status': 'cancelled', 'label': 'Запуск отменён'}
+    cancelled_render = _terminal_status_row(cancelled).render()
+    assert _cond_state(cancelled_render, 'open-model-settings') == ['false']
+
+
+def _cond_state(node: Any, marker: str) -> list[str]:
+    """Значения `cond_state` у условных узлов, содержащих маркер в true-ветке."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        if 'cond_state' in node and marker in str(node.get('true_value')):
+            found.append(str(node['cond_state']))
+        for value in node.values():
+            found.extend(_cond_state(value, marker))
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            found.extend(_cond_state(value, marker))
+    return found
+
+
+def test_chat_notice_visible_hides_inline_outcome_and_hitl_duplicate() -> None:
+    """Верхний баннер молчит у inline-исхода и у HITL-паузы с карточками."""
+    state = ChatState(_reflex_internal_init=True, init_substates=False)
+    assert state.notice_visible is False
+
+    state.notice = 'Ошибка'
+    assert state.notice_visible is True
+
+    state.status = RunStatus.FAILED.value
+    state.timeline = [{'kind': 'status'}]
+    assert state.notice_visible is False
+    state.timeline = []
+    assert state.notice_visible is True
+
+    state.status = RunStatus.AWAITING_DECISION.value
+    state.approvals = [{'proposal_id': 'p1'}]
+    state.notice_kind = 'info'
+    assert state.notice_visible is False
+    state.notice_kind = 'error'
+    assert state.notice_visible is True
+    state.approvals = []
+    state.notice_kind = 'info'
+    assert state.notice_visible is True
+    assert 'ChatState.notice_visible' in inspect.getsource(_chat_panel)
+
+
+@pytest.mark.parametrize(
+    ('status', 'payload'),
+    [
+        (RunStatus.CANCELLED, {'status': RunStatus.CANCELLED.value}),
+        (RunStatus.FAILED, {'status': RunStatus.FAILED.value, 'error': {'code': 'provider_unavailable'}}),
+    ],
+)
+def test_partial_answer_outcome_hides_notice_and_keeps_single_inline_status(
+    status: RunStatus,
+    payload: dict[str, Any],
+) -> None:
+    """Частичный ответ и исход дают один inline status; верхний баннер скрыт."""
+    view = ChatView(locale='ru')
+    view.start_turn('вопрос', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.MESSAGE_DELTA, payload={'text': 'Частичный ответ.'})
+    view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload=payload)
+
+    state = ChatState(_reflex_internal_init=True, init_substates=False)
+    state.status = status.value
+    state.notice = 'Запуск отменён.' if status is RunStatus.CANCELLED else 'Ошибка'
+    state.notice_kind = 'info' if status is RunStatus.CANCELLED else 'error'
+    state.timeline = [dict(item) for item in view.timeline]
+
+    statuses = [item for item in state.timeline if item['kind'] == 'status']
+    assert len(statuses) == 1
+    assert state.timeline[-1]['kind'] == 'status'
+    assert state.notice_visible is False
+
+
+@pytest.mark.parametrize(
+    ('status', 'payload'),
+    [
+        (RunStatus.COMPLETED, {'status': RunStatus.COMPLETED.value, 'final_text': 'Готово'}),
+        (
+            RunStatus.DEGRADED,
+            {'status': RunStatus.DEGRADED.value, 'degraded_reason': 'token_budget', 'final_text': 'Готово'},
+        ),
+    ],
+)
+def test_normal_terminal_keeps_no_inline_status_and_notice(
+    status: RunStatus,
+    payload: dict[str, Any],
+) -> None:
+    """`completed`/`degraded` не получают status-item и сохраняют показ notice."""
+    view = ChatView(locale='ru')
+    view.start_turn('вопрос', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.MESSAGE_DELTA, payload={'text': 'Готово'})
+    view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload=payload)
+
+    state = ChatState(_reflex_internal_init=True, init_substates=False)
+    state.status = status.value
+    state.notice = 'Сообщение'
+    state.notice_kind = 'info'
+    state.timeline = [dict(item) for item in view.timeline]
+
+    assert all(item['kind'] != 'status' for item in state.timeline)
+    assert state.notice_visible is True
+
+
+_APPROVAL_BASE: dict[str, str] = {
+    'proposal_id': 'p1',
+    'kind': 'mcp_tool',
+    'kind_label': 'внешний инструмент',
+    'tool': '',
+    'section': 'mcp_tool',
+    'base_version': 'v1',
+    'rationale': 'причина',
+    'before_text': 'старое',
+    'after_text': 'новое',
+    'origin_subagent': '',
+    'issue_title': '',
+    'issue_repo': '',
+    'issue_labels': '',
+}
+
+
+@pytest.mark.parametrize(
+    ('kind', 'overrides', 'expected'),
+    [
+        ('mcp_tool', {'tool': 'send_message'}, ('send_message',)),
+        (
+            'support_issue',
+            {'issue_title': 'Broken button', 'issue_repo': 'owner/repo', 'after_text': 'body'},
+            ('Broken button', 'owner/repo'),
+        ),
+    ],
+)
+def test_approval_card_shows_kind_specific_consequence(
+    kind: str,
+    overrides: dict[str, str],
+    expected: tuple[str, ...],
+) -> None:
+    """Карточка называет вид и последствие подтверждения для своего вида."""
+    item = {**_APPROVAL_BASE, 'kind': kind, **overrides}
+
+    rendered = _markup(_approval_card(item, state=ChatState))
+
+    assert '"data-approval-consequence":"true"' in rendered
+    assert f'"data-approval-kind":"{kind}"' in rendered
+    assert f'chat.approval.consequence.{kind}' in rendered
+    for value in expected:
+        assert value in rendered
+
+
+def test_feedback_row_adds_retry_and_hides_for_failed_or_empty_answer() -> None:
+    """У успешного ответа есть повтор; сбой, пустой ответ и busy его скрывают."""
+    state = SimpleNamespace(
+        is_busy=False,
+        rate_message=lambda *_: None,
+        retry_turn=lambda *_: None,
+    )
+    success = {'role': 'assistant', 'text': 'Ответ', 'run_id': 'run-1', 'rating': '0', 'outcome': ''}
+    rendered = _markup(_feedback_row(success))
+
+    assert '"data-answer-action":"retry"' in rendered
+    assert 'LucideRotateCcw' in rendered
+    assert 'common.retry' in rendered
+    assert 'chat.feedback.up' in rendered
+    assert 'chat.feedback.down' in rendered
+    assert 'retry_turn' in rendered
+    assert _cond_state(_feedback_row(success, state=state).render(), 'data-answer-action') == ['true']
+
+    failed = {**success, 'outcome': 'failed'}
+    empty = {**success, 'text': ''}
+    busy = SimpleNamespace(
+        is_busy=True,
+        rate_message=lambda *_: None,
+        retry_turn=lambda *_: None,
+    )
+    for item, owner in ((failed, state), (empty, state), (success, busy)):
+        hidden = _feedback_row(item, state=owner).render()
+        assert _cond_state(hidden, 'data-answer-action') == ['false']
+
+
+def test_activity_row_shows_provenance_only_for_known_affects() -> None:
+    """Раскрытый шаг называет провенанс `affects` и скрывает пустой/неизвестный."""
+    item = {
+        'row_id': 'c1',
+        'run_id': 'run-1',
+        'label': 'Ищу в памяти',
+        'status': 'ok',
+        'status_label': 'готово',
+        'detail': '',
+        'duration': '0,4 с',
+        'attempts': '1',
+        'attempts_label': '',
+        'scope': 'root',
+        'affects': 'memory',
+        'args_preview': '{"query": "x"}',
+        'result_preview': '',
+        'args_truncated': '0',
+        'result_truncated': '0',
+        'preview_format': 'text',
+    }
+
+    rendered = _markup(_activity_row(item))
+
+    assert '"data-activity-based-on":"memory"' in rendered
+    assert 'chat.activity.based_on' in rendered
+    assert 'chat.affect.memory' in rendered
+    assert 'chat.activity.based_on' in _markup(_activity_based_on({'affects': 'web_search'}))
+    provenance_only = _markup(_activity_row({**item, 'args_preview': '', 'result_preview': ''}))
+    assert 'chat.affect.memory' in provenance_only
+    assert 'data-activity-based-on":"memory"' in provenance_only
+
+    for unknown in ('', 'unknown', 'not_a_real_affect'):
+        hidden = _markup(_activity_row({**item, 'affects': unknown}))
+        assert 'data-activity-based-on' not in hidden
+        assert 'chat.activity.based_on' not in hidden
+        hidden_helper = _markup(_activity_based_on({'affects': unknown}))
+        assert 'data-activity-based-on' not in hidden_helper
+        assert 'chat.activity.based_on' not in hidden_helper
 
 
 def test_approvals_dock_has_no_outer_card_and_activity_has_guide() -> None:
@@ -149,7 +376,7 @@ def test_notice_supports_close_button_and_workspace_dismiss() -> None:
     assert '"data-notice-dismiss"' not in _markup(notice('Текст', 'info'))
 
     state = WorkspaceState(_reflex_internal_init=True, init_substates=False)
-    state.notice = 'Вариант создан.'
+    state.notice = 'Настройки сохранены.'
     state.notice_kind = 'success'
     state.dismiss_notice()
     assert state.notice == ''

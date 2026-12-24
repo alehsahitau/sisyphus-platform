@@ -77,11 +77,11 @@ async def test_annotate_posts_exact_url_payload_auth_and_ca(
     captured: dict[str, Any] = {}
     ca_context = ssl.create_default_context()
     seen_ca: list[str | None] = []
-    real_async_client = httpx.AsyncClient
+    real_single_shot = phoenix_annotations.create_single_shot_async_client
 
     def _client_factory(**kwargs: Any) -> httpx.AsyncClient:
         captured.update(kwargs)
-        return real_async_client(**kwargs)
+        return real_single_shot(**kwargs)
 
     def _create_ca(*, cafile: str | None = None) -> ssl.SSLContext:
         seen_ca.append(cafile)
@@ -94,7 +94,7 @@ async def test_annotate_posts_exact_url_payload_auth_and_ca(
         captured['json'] = json.loads(request.content.decode('utf-8'))
         return httpx.Response(200, json={'status': 'ok'})
 
-    monkeypatch.setattr(phoenix_annotations.httpx, 'AsyncClient', _client_factory)
+    monkeypatch.setattr(phoenix_annotations, 'create_single_shot_async_client', _client_factory)
     monkeypatch.setattr(phoenix_annotations.ssl, 'create_default_context', _create_ca)
     config = _config(api_key=SecretStr('phoenix-secret'), ca_certificate='/certs/phoenix-ca.pem')
     annotator = PhoenixFeedbackAnnotator(
@@ -123,6 +123,9 @@ async def test_annotate_posts_exact_url_payload_auth_and_ca(
     }
     assert captured['timeout'] == ANNOTATION_TIMEOUT_SEC
     assert captured['verify'] is ca_context
+    assert captured['trust_env'] is False
+    assert captured['follow_redirects'] is False
+    assert isinstance(captured['transport'], httpx.MockTransport)
     assert seen_ca == ['/certs/phoenix-ca.pem']
 
 
@@ -186,6 +189,26 @@ async def test_annotate_fails_open_with_warning_without_payload(
         assert warnings[0].__dict__.get('status_code') == status
     assert 'user_id' not in warnings[0].getMessage()
     assert 'Текст' not in warnings[0].getMessage()
+
+
+async def test_annotate_single_shot_does_not_retry() -> None:
+    """Сбой аннотации не повторяется: фабрика single-shot делает ровно один запрос."""
+    calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(500)
+
+    annotator = PhoenixFeedbackAnnotator(
+        config=_config(),
+        transport=httpx.MockTransport(_handler),
+    )
+
+    await annotator.annotate(trace_id=_TRACE, run_id=_RUN, rating=1)
+
+    assert calls == 1
 
 
 async def test_repository_trace_lookup_reads_saved_trace_id() -> None:

@@ -1,13 +1,20 @@
-"""Порт хранения пользовательских LLM-провайдеров."""
+"""Порты пользовательских LLM-провайдеров, каталога моделей и capability."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from src.application.llm.dto import ModelCapability, ModelDescriptor
     from src.domain.llm_provider import UserLLMProvider
 
-__all__ = ['ModelCatalogPort', 'UserLLMProbePort', 'UserLLMProviderRepositoryPort']
+__all__ = [
+    'ModelCapabilityResolverPort',
+    'ModelCatalogPort',
+    'ModelDescriptorCatalogPort',
+    'UserLLMProbePort',
+    'UserLLMProviderRepositoryPort',
+]
 
 
 @runtime_checkable
@@ -55,4 +62,47 @@ class ModelCatalogPort(Protocol):
             SourceUnavailableError: Провайдер недоступен или ответил отказом;
                 `details['critical']` — `True`, если ключ или доступ отклонены.
         """
+        ...
+
+
+@runtime_checkable
+class ModelDescriptorCatalogPort(Protocol):
+    """Каталог моделей с capability-метаданными (расширение `ModelCatalogPort`)."""
+
+    async def list_descriptors(self, *, base_url: str, api_key: str) -> tuple[ModelDescriptor, ...]:
+        """Вернуть модели провайдера с разобранными метаданными.
+
+        Raises:
+            SourceUnavailableError: Провайдер недоступен или ответил отказом.
+        """
+        ...
+
+
+@runtime_checkable
+class ModelCapabilityResolverPort(Protocol):
+    """Единый резолвер возможностей модели: manual > live API > profile > unknown."""
+
+    def resolve_offline(
+        self,
+        *,
+        provider: str,
+        model: str,
+        live: ModelCapability | None = None,
+    ) -> ModelCapability:
+        """Разрешить capability без сети; `live` — заранее полученные метаданные."""
+        ...
+
+    async def resolve(
+        self,
+        *,
+        provider: str,
+        model: str,
+        live: ModelCapability | None = None,
+        refresh: bool = False,
+    ) -> ModelCapability:
+        """Разрешить capability с live-скаутингом и TTL-кэшем."""
+        ...
+
+    def resolve_cached(self, *, provider: str, model: str) -> ModelCapability | None:
+        """Вернуть свежее закэшированное значение без сети либо `None`."""
         ...

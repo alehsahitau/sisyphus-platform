@@ -1,4 +1,4 @@
-"""Тесты политики UI-адаптера (`config/reflex.toml`)."""
+"""Тесты политики UI-адаптера (`SISYPHUS_REFLEX_`, дефолты класса)."""
 
 from __future__ import annotations
 
@@ -96,14 +96,16 @@ def test_history_page_size_bounds(monkeypatch: pytest.MonkeyPatch, value: str) -
         ReflexSettings()
 
 
-def test_unknown_root_section_rejected(tmp_path: Path) -> None:
-    """Опечатка в имени секции TOML падает, а не игнорируется."""
+def test_stray_config_file_is_ignored(tmp_path: Path) -> None:
+    """TOML-файла для ReflexSettings нет: посторонний `config/reflex.toml` не читается."""
     target = tmp_path / 'config'
     target.mkdir()
     (target / 'reflex.toml').write_text('[folower]\npoll_interval_seconds = 1\n', encoding='utf-8')
 
-    with pytest.raises((ValueError, ValidationError), match='folower'):
-        ReflexSettings()
+    settings = ReflexSettings()
+
+    assert ReflexSettings.config_files == ()
+    assert settings.follower.poll_interval_seconds == 0.4
 
 
 def test_activity_can_open_by_default(monkeypatch: pytest.MonkeyPatch) -> None:

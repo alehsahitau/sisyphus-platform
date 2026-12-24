@@ -18,7 +18,7 @@ def create_transcription_service(config: SpeechConfig | None = None) -> SpeechTr
     """Создать прикладной фасад поверх транскрайбера с настройками стенда.
 
     Args:
-        config: Готовый конфиг; при `None` читается из env и `config/speech.toml`.
+        config: Готовый конфиг; при `None` читается из env `SPEECH_*` и дефолтов `SpeechConfig`.
 
     Returns:
         Сервис с ленивой загрузкой модели: старт процесса не ждёт веса, а предел

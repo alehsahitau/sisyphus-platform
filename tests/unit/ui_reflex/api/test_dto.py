@@ -6,12 +6,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from src.application.approvals.dto import Proposal, ProposalStatus
-from src.application.conversations.dto import ConversationRecord, MessageRecord
+from src.application.conversations.dto import ConversationForkView, ConversationRecord, MessageRecord
 from src.application.events import EventEnvelope, EventKind, RunStatus
 from src.application.runs.dto import RunEventRecord, RunRecord
 from src.ui_reflex.api.dto import (
     iso_datetime,
     serialize_conversation,
+    serialize_conversation_fork,
     serialize_event,
     serialize_message,
     serialize_proposal,
@@ -150,3 +151,23 @@ def test_public_iso_datetime_helper_handles_none_and_aware_values() -> None:
     """Единый публичный helper сохраняет `None` и offset осознанного времени."""
     assert iso_datetime(None) is None
     assert iso_datetime(datetime(2026, 12, 10, 9, 0, tzinfo=UTC)) == '2026-12-10T09:00:00+00:00'
+
+
+def test_serialize_fork_view_hides_source_ids_and_serializes_time() -> None:
+    """Сводка ветки отдаёт только тему, выдержку, счётчик и время."""
+    payload = serialize_conversation_fork(
+        ConversationForkView(
+            source_title='Исходный',
+            source_excerpt='Ответ',
+            message_count=4,
+            created_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
+        )
+    )
+
+    assert payload == {
+        'source_title': 'Исходный',
+        'source_excerpt': 'Ответ',
+        'message_count': 4,
+        'created_at': '2026-12-10T09:00:00+00:00',
+    }
+    assert serialize_conversation_fork(None) is None

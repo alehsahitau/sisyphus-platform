@@ -68,15 +68,16 @@ UI устанавливает каталог при импорте `src.ui_refle
 `notifications.*`, `research.*`, `common.*` и `errors.*` (машинные коды
 `ApplicationError`). Точка внутри ключа — часть имени
 (`chat.composer.placeholder`); вложенных словарей нет, потому что компонент
-обращается к словарю по строке. Актуальный объём — 1014 leaf-ключей на локаль;
-сериализованный словарь состояния занимает 84 717 Б (RU) и 60 207 Б (EN) при
-пороге 128 КБ.
+обращается к словарю по строке. Актуальный объём — 1100 leaf-ключей на локаль;
+сериализованный словарь состояния укладывается в порог 128 КБ (проверяет
+`tests/unit/ui_reflex/test_i18n.py`).
 
 Пользовательские тексты выключенных MCP и памяти не упоминают несуществующие
-`config/mcp.toml`/`config/memory.toml`: подписи
+`config/mcp.toml`, `config/memory.toml` и `config/file_memory.toml`: подписи
 `workspace.mcp.disabled_note`/`notice_disabled` и
-`workspace.memory.notice_disabled`/`procedural_disabled`/`write_disabled_note`
-говорят «настройкой установки».
+`workspace.memory.disabled_title`/`disabled_hint`/`skills_disabled_*`/
+`curation_disabled` говорят «настройкой установки», серверный текст отказа MCP
+— тот же смысл.
 
 `chat.welcome.starter_1..3` — заголовки нейтральных сценарных подсказок
 платформы, `chat.welcome.starter_1..3_prompt` — их промпты для черновика; клик
@@ -84,7 +85,8 @@ UI устанавливает каталог при импорте `src.ui_refle
 
 
 Проекции рабочей области генерируют подписи на сервере: `mcp_server_view`,
-`mcp_tool_view`, `memory_view`, `approval_view`, `proposal_queue_view`,
+`mcp_tool_view`, `memory_file_row`, `memory_inbox_row`, `memory_revision_row`,
+`memory_skill_row`, `approval_view`, `proposal_queue_view`,
 `decision_history_view`, `share_link_view` и `run_view` (включая
 `agent_label`) принимают `locale` и форматируют даты тем же языком. Разделы
 передают `view.locale`; отсутствие поля у фейка даёт RU-фолбэк, поэтому
@@ -124,7 +126,8 @@ UI устанавливает каталог при импорте `src.ui_refle
 `SetLocaleUseCase`, который принимает `user_id` из проверенной сессии и
 отклоняет значение вне набора. `AuthenticatedSessionDTO.locale` доносит выбор до
 `PrincipalState`, а `I18nState.apply_locale` синхронизирует зеркало. Анонимный
-посетитель всегда видит RU.
+посетитель всегда видит RU; страница публичной ссылки читает локаль из
+`PrincipalState`, если сессия есть.
 
 ## Даты
 
@@ -132,16 +135,20 @@ UI устанавливает каталог при импорте `src.ui_refle
 интерфейсом. Поэтому месяцы заданы явными таблицами, а выбор формы идёт по
 локали аккаунта: `format_short_datetime` повторяет текущий вид `14.11 13:30`
 (EN — `Nov 14, 13:30`), `format_datetime` даёт `14 ноября, 13:30`, `format_date`
-— `14 ноября 2026`. Время выводится в той зоне, в которой пришло значение.
+— `14 ноября 2026`. Шаблон короткой формы один на сервер и клиент:
+`format_short_datetime` и `iso_moment` читают `config/ui.toml [datetime]`
+(`short_ru`/`short_en`), поэтому override конфигурации меняет обе отрисовки.
+Время выводится в той зоне, в которой пришло значение.
 
 ## Язык документа
 
 `rx.App(html_lang=...)` фиксирует `<html lang="ru">` при компиляции: SSR не
 знает аккаунт и не должен зависеть от сессии, поэтому компиляция всегда даёт
 RU. Фактический язык переносит `assets/lang.js`: он читает `data-locale` с
-корня авторизованной оболочки и присваивает `document.documentElement.lang`
-после гидратации и при каждом переключении. Скрипт статический и не отправляет
-события на сервер; анонимный посетитель остаётся с RU.
+корня авторизованной оболочки или страницы ссылки и присваивает
+`document.documentElement.lang` после гидратации и при каждом переключении.
+Скрипт статический и не отправляет события на сервер; анонимный посетитель
+остаётся с RU.
 
 ## Принятые ограничения
 
@@ -158,16 +165,19 @@ RU. Фактический язык переносит `assets/lang.js`: он ч
 - **Справка и SSR-метаданные.** Тела `docs/user/*.md`, навигация и заголовки
   справки, `SECTION_TITLES`/`SECTION_DESCRIPTIONS` в `<title>` и meta остаются
   RU: контент справки — поставка на русском, а заголовок страницы компилируется
-  до сессии.
+  до сессии. Полноту справки по разделам, ссылки README и страницу
+  «Исследования» проверяет `tests/contract/test_user_docs_coverage.py`.
 - **Отказ ссылки на разговор.** Серверные `UNIFORM_SHARE_DENIAL` и
   `EXPIRED_SHARE_MESSAGE` остаются RU в application-слое, но UI
   `SharedChatState.on_load_share` не показывает `exc.message`: истёкшая ссылка
   маппится на `chat.share.link_invalid`, остальные `ApplicationError` — на
   единое `chat.share.link_unavailable`, поэтому существование разговора не
   раскрывается, а текст зависит от `locale`.
-- **Подтверждающее слово.** Формы удаления проверяют литерал `УДАЛИТЬ` на
-  сервере, поэтому EN-подписи честно просят русское слово; это значение
-  исключено из проверки «EN без кириллицы».
+- **Подтверждающее слово.** Формы удаления проверяет обработчик состояния UI
+  до вызова use case: слово `УДАЛИТЬ` сравнивается без учёта регистра и
+  пробелов по краям (`workspace/confirmation.py`), прикладной слой его не
+  получает. EN-подписи честно просят русское слово; это значение исключено из
+  проверки «EN без кириллицы».
 - **Служебные тексты оператора.** Валидация конфигурации (`runtime/*`) и
   лимит загрузки (`upload_guard`) адресованы администратору стенда и остаются
   RU.
@@ -205,6 +215,9 @@ Notice-пути чата, терминальный исход запуска (pa
 «тексты не изменились», `translate_error`/`error_hint`, `t()` как Var-выражение,
 даты, числовые формы, размер словаря, отсутствие локализованного текста в
 конверте события.
+`tests/contract/test_ui_catalog_hygiene.py` — ни одного мёртвого ключа каталога
+с явным allow-list динамических семейств и ни одной роли `TokenName` без
+потребителя в UI-коде.
 `tests/contract/test_error_codes_catalog.py` — покрытие `errors.<code>` всех
 реестров (запуск, API, речь, `ApplicationError`), `chat.tool_error.<code>` для
 `ERROR_CODES`, `error_reasons.provider_unavailable_<reason>` для всех причин и
@@ -221,7 +234,7 @@ Notice-пути чата, терминальный исход запуска (pa
 `tests/unit/ui_reflex/test_share_localization.py` — локализованный отказ
 просмотра по ссылке (истёкшая/недоступная) без серверного текста.
 `tests/unit/ui_reflex/test_i18n_installation_texts.py` — тексты MCP и памяти не
-ссылаются на `config/`.
+ссылаются на `config/` и упоминают выключенное состояние «настройкой установки».
 `tests/unit/application/test_user_locale.py` — владелец, допустимые значения,
 неизменность чужого профиля.
 `tests/integration/test_postgres_identity.py` — запись/чтение `locale` на живом

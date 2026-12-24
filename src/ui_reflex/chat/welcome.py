@@ -55,11 +55,23 @@ def _motif() -> rx.Component:
     return component
 
 
+def _agent_label(option: Any) -> Any:
+    """Локализованное имя агента без служебных аббревиатур; сырой label — fallback."""
+    return rx.match(
+        option['agent_id'],
+        ('assistant', t('agent_labels.assistant')),
+        ('support_assistant', t('agent_labels.support_assistant')),
+        ('research_assistant', t('agent_labels.research_assistant')),
+        ('support', t('agent_labels.support')),
+        option['label'],
+    )
+
+
 def _agent_pill(option: Any) -> rx.Component:
     """Пилюля выбора агента: активный подсвечен, подпись из каталога application."""
     selected = ChatState.effective_agent_id == option['agent_id']
     component: rx.Component = rx.el.button(
-        option['label'],
+        _agent_label(option),
         type='button',
         on_click=ChatState.select_agent(option['agent_id']),
         cursor='pointer',

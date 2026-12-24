@@ -17,8 +17,10 @@
  *
  * Контейнер принадлежит `rx.auto_scroll`: он держит базовое прижатие и свой
  * `ResizeObserver`, который пересоздаётся на каждый рендер. Поэтому здесь нет
- * своего наблюдателя за высотой: листенер `scroll` вешается один раз на узел
- * `[data-transcript="true"]` и снимается при его замене.
+ * своего наблюдателя за высотой: листенер `scroll` вешается один раз на каждый
+ * узел `[data-transcript="true"]` (основной чат и виджет поддержки) и
+ * снимается при его замене; явное действие адресуется поверхности через
+ * `[data-chat-surface]`.
  */
 (() => {
   const TRANSCRIPT = '[data-transcript="true"]';
@@ -40,9 +42,10 @@
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   // Полный текст на текстовый узел: React приносит его целиком, в DOM виден префикс.
   const nodeState = new WeakMap();
-  let transcript = null;
-  let pinned = true;
-  let lastScrollHeight = 0;
+  // Лент может быть две одновременно (основной чат и виджет поддержки):
+  // состояние скролла хранится на каждую ленту, а не на первую в документе.
+  let transcripts = [];
+  const transcriptStates = new WeakMap();
   let frame = 0;
   let streamNodes = [];
   let streamFrame = 0;
@@ -60,46 +63,64 @@
 
   // Кнопка «Вниз» включается атрибутом, а не отдельным рендером: CSS-сосед
   // показывает её, пока лента откреплена от низа.
-  function setUnpinned(unpinned) {
+  function setUnpinned(transcript, unpinned) {
     if (!transcript) return;
     if (unpinned) transcript.setAttribute('data-unpinned', 'true');
     else transcript.removeAttribute('data-unpinned');
   }
 
-  function jumpToBottom() {
+  function jumpToBottom(transcript) {
     if (!transcript) return;
-    lastScrollHeight = transcript.scrollHeight;
-    transcript.scrollTop = lastScrollHeight;
+    const state = transcriptStates.get(transcript);
+    const height = transcript.scrollHeight;
+    if (state) state.lastScrollHeight = height;
+    transcript.scrollTop = height;
   }
 
   // Явное действие пользователя (отправка реплики) прокручивается плавно;
   // при `prefers-reduced-motion` переход мгновенный — так же, как у потока.
-  function glideToBottom() {
+  function glideToBottom(transcript) {
     if (!transcript) return;
     if (reducedMotion.matches) {
-      jumpToBottom();
+      jumpToBottom(transcript);
       return;
     }
     // Следующая мутация должна снова подхватить прижатие: плавный переход
     // не обновляет высоту синхронно.
-    lastScrollHeight = 0;
+    const state = transcriptStates.get(transcript);
+    if (state) state.lastScrollHeight = 0;
     transcript.scrollTo({top: transcript.scrollHeight, behavior: 'smooth'});
   }
 
+  // Лента нужной поверхности: поле/кнопка виджета поддержки скроллит только
+  // свой виджет, а не первый `[data-transcript]` в документе.
+  function transcriptFor(node) {
+    const surface =
+      node && typeof node.closest === 'function' ? node.closest('[data-chat-surface]') : null;
+    if (surface) return surface.querySelector(TRANSCRIPT);
+    return transcripts[0] || document.querySelector(TRANSCRIPT);
+  }
+
   // Явное действие может прийти раньше гидратации ленты или после смены раздела,
-  // когда прошлый узел уже отцеплен: сначала подхватываем текущий, затем крутим.
-  function pinAndGlide() {
+  // когда прошлый узел уже отцеплен: сначала подхватываем текущие, затем крутим.
+  function pinAndGlide(target) {
     sync();
-    pinned = true;
-    setUnpinned(false);
-    glideToBottom();
+    const transcript = transcriptFor(target);
+    if (!transcript) return;
+    const state = transcriptStates.get(transcript);
+    if (state) state.pinned = true;
+    setUnpinned(transcript, false);
+    glideToBottom(transcript);
   }
 
   function follow() {
-    if (!transcript || !pinned) return;
-    // Прокрутка только при реальном росте: иначе каждый кадр двигал бы ленту.
-    if (transcript.scrollHeight === lastScrollHeight) return;
-    jumpToBottom();
+    for (const transcript of transcripts) {
+      const state = transcriptStates.get(transcript);
+      if (!state || !state.pinned) continue;
+      // Прокрутка только при реальном росте: иначе каждый кадр двигал бы ленту.
+      if (transcript.scrollHeight === state.lastScrollHeight) continue;
+      jumpToBottom(transcript);
+    }
   }
 
   function isOwnWrite(record) {
@@ -114,8 +135,8 @@
   }
 
   function insideTranscript(node) {
-    if (!transcript || !node) return false;
-    return node === transcript || transcript.contains(node);
+    if (!node) return false;
+    return transcripts.some((transcript) => transcript === node || transcript.contains(node));
   }
 
   function isRelevant(record) {
@@ -153,30 +174,32 @@
   }
 
   function sync() {
-    const next = document.querySelector(TRANSCRIPT);
-    if (next === transcript) return;
-    if (transcript) transcript.removeEventListener('scroll', onScroll);
-    transcript = next;
-    lastScrollHeight = 0;
-    streamNodes = [];
-    if (transcript) {
+    const next = Array.from(document.querySelectorAll(TRANSCRIPT));
+    for (const transcript of transcripts) {
+      if (!next.includes(transcript)) transcript.removeEventListener('scroll', onScroll);
+    }
+    transcripts = next;
+    for (const transcript of transcripts) {
+      if (transcriptStates.has(transcript)) continue;
+      transcriptStates.set(transcript, {pinned: true, lastScrollHeight: 0});
       transcript.addEventListener('scroll', onScroll, {passive: true});
-      pinned = true;
-      setUnpinned(false);
-      jumpToBottom();
+      setUnpinned(transcript, false);
+      jumpToBottom(transcript);
     }
   }
 
-  function onScroll() {
-    if (!transcript) return;
-    pinned = distanceToBottom(transcript) <= STICK_THRESHOLD_PX;
-    setUnpinned(!pinned);
+  function onScroll(event) {
+    const transcript = event.currentTarget;
+    const state = transcriptStates.get(transcript);
+    if (!state) return;
+    const pinned = distanceToBottom(transcript) <= STICK_THRESHOLD_PX;
+    state.pinned = pinned;
+    setUnpinned(transcript, !pinned);
   }
 
   function transcriptIdle() {
-    // Лента без узла ещё не смонтирована: сглаживать нечего.
-    if (!transcript) return true;
-    return transcript.getAttribute('aria-busy') !== 'true';
+    // Ленты без узла ещё не смонтированы: сглаживать нечего.
+    return transcripts.every((transcript) => transcript.getAttribute('aria-busy') !== 'true');
   }
 
   function textNodes(root) {
@@ -290,13 +313,15 @@
       flush();
       return;
     }
-    const body = document.querySelector(STREAMING_TEXT);
-    if (!body) {
+    const bodies = document.querySelectorAll(STREAMING_TEXT);
+    if (!bodies.length) {
       flush();
       return;
     }
-    const nodes = capture(body);
-    const restarted = !streamNodes.length || streamNodes[0] !== nodes[0];
+    let nodes = [];
+    for (const body of bodies) nodes = nodes.concat(capture(body));
+    const restarted =
+      streamNodes.length !== nodes.length || streamNodes.some((node, index) => node !== nodes[index]);
     streamNodes = nodes;
     if (restarted) resetSampling(window.performance.now());
     paint(nodes, total(nodes, shownLength));
@@ -417,7 +442,7 @@
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' || event.shiftKey) return;
     if (event.target instanceof Element && event.target.closest('[data-chat-input]')) {
-      pinAndGlide();
+      pinAndGlide(event.target);
     }
   }, true);
 
@@ -425,13 +450,13 @@
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     if (target.closest('[data-action="send"], [data-action="queue"]')) {
-      pinAndGlide();
+      pinAndGlide(target);
     }
 
     const bottom = target.closest('[data-transcript-action="bottom"]');
     if (bottom) {
       event.preventDefault();
-      pinAndGlide();
+      pinAndGlide(bottom);
       return;
     }
 

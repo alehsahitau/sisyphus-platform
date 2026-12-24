@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from src.application.notifications.dto import NotificationCursor
 from src.ui_reflex.i18n import format_short_datetime, plural, resolve
+from src.ui_reflex.workspace.navigation import memory_route, section_route
 
 if TYPE_CHECKING:
     from src.bootstrap import AppContainer
@@ -24,21 +25,24 @@ _log = logging.getLogger(__name__)
 #: Размер страницы колокольчика: совпадает с `NotificationsConfig.page_size` по смыслу.
 PAGE_SIZE = 20
 
-#: Маршрут артефакта по типу. Уведомления ссылаются только на цель.
-_ARTIFACT_PATHS: dict[str, str] = {
-    'goal': '/goals',
-}
-
 
 def _kind_key(kind: str) -> str:
     """Ключ каталога для вида уведомления: `goal.ready` → `...kind.goal_ready`."""
     return f'notifications.kind.{kind.replace(".", "_")}'
 
 
+def _artifact_path(artifact_type: str, artifact_id: str) -> str:
+    """Маршрут артефакта по типу; цель и память живут на разделах реестра."""
+    if artifact_type == 'goal':
+        return section_route('goals')
+    if artifact_type == 'memory_revision':
+        return memory_route(tab='history', revision=str(artifact_id or ''))
+    return ''
+
+
 def _view(item: Any, locale: str) -> dict[str, str]:
     """Собрать JSON-примитивы для UI: без доменного объекта в state."""
-    template = _ARTIFACT_PATHS.get(item.artifact_type.value, '')
-    path = template.format(artifact_id=item.artifact_id) if template else ''
+    path = _artifact_path(item.artifact_type.value, str(item.artifact_id or ''))
     return {
         'notification_id': item.notification_id,
         'kind_label': resolve(_kind_key(item.kind.value), locale),

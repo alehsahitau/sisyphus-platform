@@ -430,6 +430,24 @@ def _set_span_error(code: str) -> None:
         _log.debug('не удалось записать код ошибки в спан', extra={'run_span_error': True})
 
 
+def _terminal_failed_event(
+    exc: BaseException,
+    *,
+    details: dict[str, Any] | None = None,
+) -> RuntimeEvent:
+    """Собрать терминальное событие `failed` с типизированной ошибкой и OTel-атрибутами."""
+    payload = _translate_runtime_error(exc, details=details).to_payload()
+    _set_span_error(str(payload.get('code') or ''))
+    _set_span_status(RunStatus.FAILED.value)
+    return RuntimeEvent(
+        EventKind.RUN_TERMINAL,
+        {
+            'status': RunStatus.FAILED.value,
+            'error': payload,
+        },
+    )
+
+
 def _batch_failure_events(
     *,
     actions: int,

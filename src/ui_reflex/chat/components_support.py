@@ -19,8 +19,9 @@ from src.ui_reflex.i18n import t
 def support_launcher() -> rx.Component:
     """Круглая кнопка «Помощь» в правом нижнем углу рабочей области.
 
-    На мобильном кнопку заменяет строка «Помощь» в drawer: фиксированный
-    виджет перекрыл бы композер. Кнопка скрыта, пока панель открыта.
+    Показывается только с `lg` (1280 px): на 1024 кнопка перекрывала композер,
+    а ниже доступ к поддержке даёт строка «Помощь» в drawer/меню. Кнопка скрыта,
+    пока панель открыта.
     """
     component: rx.Component = rx.cond(
         SupportChatState.support_widget_open,
@@ -46,7 +47,7 @@ def support_launcher() -> rx.Component:
             right=LAYOUT.page_padding,
             bottom=LAYOUT.page_padding,
             z_index=LAYERS.drawer,
-            display=rx.breakpoints(initial='none', md='flex'),
+            display=rx.breakpoints(initial='none', lg='flex'),
         ),
     )
     return component
@@ -119,6 +120,7 @@ def support_widget() -> rx.Component:
             z_index=LAYERS.drawer,
             custom_attrs={
                 'data-support-widget': 'true',
+                'data-chat-surface': 'support',
                 'role': 'region',
                 'aria-label': t('chat.support.title'),
             },

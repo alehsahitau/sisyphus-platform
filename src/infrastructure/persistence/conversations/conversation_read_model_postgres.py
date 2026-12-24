@@ -25,6 +25,7 @@ from src.application.conversations.dto import (
 from src.application.conversations.read_models import ConversationSnapshot
 from src.application.events import RunStatus
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
+from src.infrastructure.persistence.conversations.fork_store_postgres import select_fork_view
 from src.infrastructure.persistence.conversations.history_store_postgres import _conversation, _message
 from src.infrastructure.persistence.hitl.hitl_store_postgres import _PROPOSAL_COLUMNS, _to_proposal
 from src.infrastructure.persistence.runs.run_store_postgres import _COLUMNS, _to_event, _to_record
@@ -191,6 +192,7 @@ class PostgresConversationReadModel:
             conversation = await self._select_conversation(conn, conversation_id, actor_user_id)
             if conversation is None:
                 return None
+            fork = await select_fork_view(conn, conversation_id)
             message_seq = await self._select_message_seq(conn, conversation_id)
             fetched = await self._select_message_page(conn, conversation_id, message_seq, message_limit + 1)
             has_more = len(fetched) > message_limit
@@ -218,6 +220,7 @@ class PostgresConversationReadModel:
             next_seq=next_seq,
             pending_proposals=proposals,
             queue_count=queue_count,
+            fork=fork,
         )
 
     async def _select_conversation(

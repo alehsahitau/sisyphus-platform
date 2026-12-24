@@ -20,6 +20,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from src.agent_core.persistence.schema import LANGGRAPH_CLEANUP_SCHEMAS
+
 if TYPE_CHECKING:
     from datetime import datetime
 
@@ -32,8 +34,8 @@ _log = logging.getLogger(__name__)
 #: Ключ advisory lock: параллельные sweep'ы не должны конкурировать за одни строки.
 _SWEEP_LOCK_KEY = 'sisyphus.deleted_user_sweep'
 
-#: Схемы, где LangGraph держит рабочую и резервную копии.
-_GRAPH_SCHEMAS: tuple[str, ...] = ('langgraph', 'public')
+#: Схемы очистки: каноническая `langgraph` и legacy-копия `public`.
+_GRAPH_SCHEMAS: tuple[str, ...] = LANGGRAPH_CLEANUP_SCHEMAS
 
 
 class PostgresDeletedUserSweep:

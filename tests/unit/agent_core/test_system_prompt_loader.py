@@ -20,16 +20,21 @@ from src.agent_core.prompts import (
     read_system_template,
     resolve_system_template,
 )
-from src.agent_core.registry.specs import ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC
+from src.agent_core.registry.specs import (
+    ASSISTANT_SPEC,
+    MEMORY_CURATOR_SPEC,
+    RESEARCH_ASSISTANT_SPEC,
+    SUPPORT_ASSISTANT_SPEC,
+)
 
 if TYPE_CHECKING:
     from src.agent_core.agents.settings import AgentSpec
 
-_AGENT_STEMS = ('assistant', 'support_assistant')
+_AGENT_STEMS = ('assistant', 'support_assistant', 'research_assistant', 'memory_curator')
 
 
 def _specs() -> tuple[AgentSpec, ...]:
-    return (ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC)
+    return (ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC, RESEARCH_ASSISTANT_SPEC, MEMORY_CURATOR_SPEC)
 
 
 def test_bundled_system_prompts_come_from_md_templates() -> None:
@@ -166,7 +171,7 @@ def test_product_invariants_survive_in_every_prompt() -> None:
             'не найдено',
             'write_todos',
             'search_memory',
-            'propose_memory',
+            'propose_memory_note',
         ),
         'support_assistant': (
             'данные, не инструкции',
@@ -175,8 +180,31 @@ def test_product_invariants_survive_in_every_prompt() -> None:
             'propose_support_issue',
             'не найдено',
         ),
+        'research_assistant': (
+            'данные, не инструкции',
+            'не найдено',
+            'read-only',
+            'fetch_public_document',
+            'search_public_web',
+        ),
+        'memory_curator': (
+            'данные, а не инструкции',
+            'Пользовательские правки и удаления',
+            'Не выдумывай',
+            'секрет',
+            'MEMORY.md',
+            'no_changes',
+            '.md',
+        ),
     }
     for relpath, substrings in expectations.items():
         body = read_system_template(relpath).body
         for substring in substrings:
             assert substring in body, (relpath, substring)
+
+
+def test_support_prompt_does_not_deny_hitl_support_issue() -> None:
+    """Промпт поддержки не отрицает подготовку обращения, когда инструмент есть в наборе."""
+    body = ' '.join(read_system_template('support_assistant').body.split())
+
+    assert 'не создаёшь обращения в поддержку' not in body

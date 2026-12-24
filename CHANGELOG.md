@@ -76,6 +76,54 @@
   `context-tree-design`, `skill-engineer`; утилиты валидации перенесены в
   `.skills/tools/`; обновлены `AGENTS.md`, `context-map`, README и lock (21 skill).
 
+## 2026-12-24 — Синк с Sisyphus `6b9693e7..a58fe821` (72 коммита)
+
+- Движок синхронизирован с `sisyphus@a58fe82160d21de3b166321a4871c5e59c0d4e5e`
+  (72 коммита после прошлых отсечек `6b9693e7`/`32b27719`); прикладные домены
+  источника (career/outcomes/experience/profile/resume/vacancies), их спеки,
+  скиллы, промпты, UI-экраны, миграции, доки и тесты не переносились;
+  платформенные переименования и контракты сохранены. Правила синка
+  (`devtools/sync/sync_rules.toml`) дополнены исключениями и лексиконом
+  нового среза.
+- Память v2: S3 content plane + PostgreSQL control plane
+  (`memory_workspace_{state,revisions,events}`, `memory_inbox`,
+  `memory_curation_jobs`, миграции `310`/`320`/`340`), удаление Memory v1,
+  куратор с structured-output и авто-применением ревизий, inbox, пользовательские
+  скиллы (`/skills/user/`), продуктовая библиотека из 2 файлов
+  (`PRODUCT.md`/`MEMORY_AND_EVIDENCE.md`), `FILE_MEMORY_*` (мастер-флаг
+  `false`), `InputFilesBackend` `/input/`, очистка `users/<id>/` и legacy
+  `documents/<id>/` при удалении аккаунта.
+- Чат/агенты/LLM: ветвление разговоров (`330_conversation_forks`,
+  `fork_turn`/fork store/fork context), метаданные и идентичность моделей,
+  decision models (router fail-open, auto-mode fail-closed allowlist,
+  TypeSafe/OpenAI/Google classifiers, runtime kill-switch/бюджет),
+  usage-учёт субагентов и `checkpoint_durability`, контекстный бюджет,
+  промпты/регистры `platform.*`, системная ephemeral-спека `memory_curator`;
+  `langchain-typesafe`, `langchain-google-genai`, `python-dotenv` добавлены,
+  `pyasn1`/`pypdf`/`reportlab` не возвращались.
+- Наблюдаемость/сеть/хранилище: сквозной trace accept→worker→finalize и
+  `run.trace_parent` (`300`), CA/endpoint/privacy/маскирование и отклонение
+  нулевых trace/span id, корреляция логов и usage ledger; единый body-limit и
+  JSON-конверт ошибок, `http_factory`, MCP DNS-rebinding pinning, лимиты
+  поиска/public_web, S3-бэкенды памяти/inbox/skills/product и `RuntimeEnvConfig`
+  dotenv/секреты; фиксированная схема `langgraph` и удаление in-memory fallback.
+- БД/сборка: `274_langgraph_indexes`, `300`/`310`/`320`/`330`/`340`,
+  `060_retention_lag` с платформенными зонами, `schema_perf.py`, retention
+  parity; `make build`/`stand-build`, `memory-worker` как куратор, общий
+  `StorageConfig` для ops; `devtools.sync` и CI 10 job-ов сохранены.
+- UI: общий редизайн (design/surfaces/appearance, композер/лента/HITL/инспектор,
+  fork UI, память и пользовательские скиллы, shortcuts, research), RU/EN
+  паритет 1100 ключей (удалены мёртвые и устаревшие ключи), 3 вкладки
+  инспектора, RU `plan_progress`, `context_ref`, агенты
+  `assistant`/`support_assistant`/`research_assistant`; продуктовые экраны и
+  маршруты отсутствуют, visual-эталоны `chat-welcome-*` пересняты на
+  платформенном UI.
+- Документация: обновлены `AGENTS.md`, `README.md`, `docs/README.md`,
+  `docs/arch/**`, `docs/user/**`, `docs/plans/plan.md`; добавлен
+  `docs/arch/src_agent_core_memory.md`; заявленный TTL 3 дня для
+  `users/<id>/input/` описан честно (автоматический sweeper пока не
+  реализован — открытый долг в `docs/plans/plan.md`).
+
 ## 2026-12-21 — Синк с Sisyphus `977243c..6b9693e7` + remote-only `32b27719`
 
 - Движок синхронизирован с локальной линией источника

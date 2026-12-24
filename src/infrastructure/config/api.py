@@ -13,7 +13,10 @@ from pydantic import Field
 
 from src.infrastructure.config.app_config import BaseAppConfig, ConfigSection
 
-__all__ = ['ApiRateLimitSection', 'ApiSettings']
+__all__ = ['DEFAULT_MAX_TRACKED_USERS', 'ApiRateLimitSection', 'ApiSettings']
+
+#: Верхняя граница числа отслеживаемых пользователей лимитера `/api/v1`.
+DEFAULT_MAX_TRACKED_USERS = 4096
 
 
 class ApiRateLimitSection(ConfigSection):
@@ -29,7 +32,7 @@ class ApiRateLimitSection(ConfigSection):
     enabled: bool = True
     requests: int = Field(default=1200, ge=1)
     window_seconds: float = Field(default=60.0, gt=0)
-    max_tracked_users: int = Field(default=4096, ge=1)
+    max_tracked_users: int = Field(default=DEFAULT_MAX_TRACKED_USERS, ge=1)
 
 
 class ApiSettings(BaseAppConfig):

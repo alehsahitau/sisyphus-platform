@@ -1,7 +1,9 @@
 """Управление жизненным циклом `AsyncPostgresSaver` и `AsyncPostgresStore`.
 
 Модуль открывает общий пул через `src.infrastructure.persistence.postgres_pool`
-и отдаёт `PersistenceHandle` с checkpointer/store либо честный fallback на in-memory.
+и отдаёт `PersistenceHandle` с checkpointer/store. In-memory fallback удалён:
+недоступная БД останавливает старт, а `create_in_memory_persistence()` — только
+явный тестовый helper.
 Пул используется и LangGraph, и `app.*`-адаптерами; второй пул не создаётся.
 LZ4-компрессия и retention в этом модуле не реализованы: retention живёт в
 SQL-функциях `maintenance.purge_*`. Legacy-таблицы рантаймом не используются.
@@ -16,6 +18,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse
 
+from src.agent_core.persistence.schema import LANGGRAPH_SCHEMA, PUBLIC_SCHEMA
 from src.agent_core.persistence.schema_version import (
     SchemaVersionError,
     SchemaVersionStatus,
@@ -29,6 +32,7 @@ from src.infrastructure.persistence.postgres_pool import open_postgres_pool
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
     from contextlib import AbstractAsyncContextManager
+    from typing import NoReturn
 
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     from langgraph.store.postgres.aio import AsyncPostgresStore
@@ -41,20 +45,23 @@ REQUIRED_SCHEMA_TABLES: Final[tuple[str, ...]] = (
     'app.runs',
     'app.schema_migrations',
     'app.conversations',
-    'app.memories',
-    'langgraph.checkpoints',
-    'langgraph.store',
+    'app.memory_workspace_state',
+    f'{LANGGRAPH_SCHEMA}.checkpoints',
+    f'{LANGGRAPH_SCHEMA}.store',
 )
 
 #: Legacy-копии LangGraph в `public`: запрещены, удаляются миграцией 183 и maintenance 040.
-PUBLIC_LANGGRAPH_COPIES: Final[tuple[str, ...]] = ('public.checkpoints', 'public.store')
+PUBLIC_LANGGRAPH_COPIES: Final[tuple[str, ...]] = (
+    f'{PUBLIC_SCHEMA}.checkpoints',
+    f'{PUBLIC_SCHEMA}.store',
+)
 
 #: Схемы DSN, пригодные для `psycopg`/`AsyncConnectionPool` (после отбрасывания драйвера).
 _POSTGRES_SCHEMES: Final[frozenset[str]] = frozenset({'postgresql', 'postgres', 'psycopg'})
 
 
 class PersistenceUnavailableError(RuntimeError):
-    """Durable-хранилище недоступно, а fallback в память запрещён конфигурацией."""
+    """Durable-хранилище недоступно: in-memory fallback удалён из bootstrap."""
 
 
 class CheckpointStateError(RuntimeError):
@@ -156,7 +163,8 @@ class PersistenceHandle:
         checkpointer: `AsyncPostgresSaver` либо `InMemorySaver()`.
         store: `AsyncPostgresStore` либо `InMemoryStore()`.
         postgres_runtime: Пул и сервисы обслуживания БД (`None` в in-memory режиме).
-        fallback_reason: Причина перехода на `InMemorySaver()` (`None` при живом PostgreSQL).
+        fallback_reason: Причина in-memory режима (`None` при PostgreSQL; заполняется
+            только явным тестовым helper'ом `create_in_memory_persistence()`).
         close_hook: Внутренний колбэк освобождения пула; вызывается один раз из `aclose()`.
     """
 
@@ -312,13 +320,16 @@ class PersistenceHandle:
 
 
 def create_in_memory_persistence(*, reason: str | None = None) -> PersistenceHandle:
-    """Собрать in-memory слой персистентности (`InMemorySaver` + `InMemoryStore`).
+    """Собрать in-memory handle (`InMemorySaver` + `InMemoryStore`) как тестовый helper.
+
+    Продуктовый bootstrap этот путь не вызывает: недоступная БД останавливает
+    старт (`PersistenceUnavailableError`). Явный вызов допустим только тестам и
+    короткоживущим инструментам без durable-гарантий.
 
     Args:
-        reason: Причина выбора in-memory режима. Причины вида `initial_*` — это
-            штатная стартовая привязка до `init_persistence_with_fallback()`, они
-            логируются уровнем `DEBUG`; всё остальное считается реальной деградацией
-            и логируется `WARNING`.
+        reason: Причина выбора in-memory режима. Причины вида `initial_*` —
+            штатная тестовая привязка до PostgreSQL, они логируются `DEBUG`;
+            всё остальное считается деградацией и логируется `WARNING`.
 
     Returns:
         Готовый `PersistenceHandle` без внешних ресурсов.
@@ -339,14 +350,14 @@ def create_in_memory_persistence(*, reason: str | None = None) -> PersistenceHan
     )
 
 
-def _dsn_fallback_reason(config: PersistenceConfig) -> str | None:
+def _dsn_unavailable_reason(config: PersistenceConfig) -> str | None:
     """Вернуть причину отказа от PostgreSQL по DSN либо `None`, если DSN пригоден.
 
     Args:
         config: Конфигурация персистентности.
 
     Returns:
-        Причина fallback (`missing_dsn:*`, `non_postgres_dsn_scheme:*`) либо `None`.
+        Причина недоступности (`missing_dsn:*`, `non_postgres_dsn_scheme:*`) либо `None`.
     """
     try:
         dsn = config.resolved_raw_dsn()
@@ -374,52 +385,50 @@ async def _enter_postgres(
     manager = create_postgres_persistence(config)
     try:
         runtime = await manager.__aenter__()
-    except Exception as exc:  # noqa: BLE001 - старт приложения не должен падать из-за недоступной БД
+    except Exception as exc:  # noqa: BLE001 - старт приложения не должен терять причину недоступной БД
         _log.error(
-            'PostgreSQL для LangGraph недоступен, включён InMemorySaver',
-            extra={'error_type': type(exc).__name__, 'schema': config.schema_name},
+            'PostgreSQL для LangGraph недоступен',
+            extra={'error_type': type(exc).__name__, 'schema': LANGGRAPH_SCHEMA},
             exc_info=True,
         )
         return None, None, f'postgres_unavailable:{type(exc).__name__}: {exc}'
     return manager, runtime, None
 
 
-def _fallback_handle(resolved: PersistenceConfig, reason: str) -> PersistenceHandle:
-    """Вернуть in-memory handle либо остановить старт, если fallback запрещён."""
-    if not resolved.allow_in_memory_fallback:
-        _log.fatal(
-            'durable-хранилище недоступно, fallback в память запрещён',
-            extra={'reason': reason, 'profile': resolved.app_env.value},
-        )
-        raise PersistenceUnavailableError(reason)
-    return create_in_memory_persistence(reason=reason)
+def _raise_unavailable(resolved: PersistenceConfig, reason: str) -> NoReturn:
+    """Остановить старт: in-memory fallback удалён, durable-хранилище обязательно."""
+    _log.fatal(
+        'durable-хранилище недоступно: запуск остановлен',
+        extra={'reason': reason, 'profile': resolved.app_env.value},
+    )
+    raise PersistenceUnavailableError(reason)
 
 
 @asynccontextmanager
 async def create_persistence_with_fallback(
     config: PersistenceConfig | None = None,
 ) -> AsyncGenerator[PersistenceHandle]:
-    """Открыть персистентность с автоматическим fallback на `InMemorySaver()`.
+    """Открыть персистентность без in-memory fallback.
 
-    Контекстный вариант для тестов и короткоживущих процессов: пул PostgreSQL
-    закрывается при выходе из блока.
+    Контекстный вариант для короткоживущих процессов: пул PostgreSQL
+    закрывается при выходе из блока. Если DSN отсутствует/непригоден или БД
+    недоступна, поднимается `PersistenceUnavailableError`; `InMemorySaver()`
+    создаётся только явным тестовым helper'ом `create_in_memory_persistence()`.
 
     Args:
         config: Конфигурация персистентности; при `None` загружается `PersistenceConfig.load()`.
 
     Yields:
-        Активный `PersistenceHandle`.
+        Активный `PersistenceHandle` поверх PostgreSQL.
     """
     resolved = config or PersistenceConfig.load()
-    reason = _dsn_fallback_reason(resolved)
+    reason = _dsn_unavailable_reason(resolved)
     if reason is not None:
-        yield _fallback_handle(resolved, reason)
-        return
+        _raise_unavailable(resolved, reason)
 
     manager, runtime, failure = await _enter_postgres(resolved)
     if manager is None or runtime is None:
-        yield _fallback_handle(resolved, failure or 'postgres_unavailable')
-        return
+        _raise_unavailable(resolved, failure or 'postgres_unavailable')
 
     close = manager.__aexit__
     try:
@@ -436,22 +445,26 @@ async def create_persistence_with_fallback(
 async def init_persistence_with_fallback(
     config: PersistenceConfig | None = None,
 ) -> PersistenceHandle:
-    """Открыть долгоживущую персистентность процесса с fallback на `InMemorySaver()`.
+    """Открыть долгоживущую персистентность процесса без in-memory fallback.
 
     Args:
         config: Конфигурация персистентности; при `None` загружается `PersistenceConfig.load()`.
 
     Returns:
         Активный `PersistenceHandle`; пул закрывается через `handle.aclose()`.
+
+    Raises:
+        PersistenceUnavailableError: DSN отсутствует/непригоден или PostgreSQL
+            недоступен; тихий переход в память запрещён.
     """
     resolved = config or PersistenceConfig.load()
-    reason = _dsn_fallback_reason(resolved)
+    reason = _dsn_unavailable_reason(resolved)
     if reason is not None:
-        return _fallback_handle(resolved, reason)
+        _raise_unavailable(resolved, reason)
 
     manager, runtime, failure = await _enter_postgres(resolved)
     if manager is None or runtime is None:
-        return _fallback_handle(resolved, failure or 'postgres_unavailable')
+        _raise_unavailable(resolved, failure or 'postgres_unavailable')
 
     close = manager.__aexit__
 
@@ -507,11 +520,11 @@ async def create_postgres_persistence(
             except Exception as exc:
                 _log.error(
                     'схема LangGraph не создана',
-                    extra={'schema': resolved.schema_name, 'error_type': type(exc).__name__},
+                    extra={'schema': LANGGRAPH_SCHEMA, 'error_type': type(exc).__name__},
                     exc_info=True,
                 )
                 raise
-            _log.debug('схема LangGraph создана или уже существует', extra={'schema': resolved.schema_name})
+            _log.debug('схема LangGraph создана или уже существует', extra={'schema': LANGGRAPH_SCHEMA})
         yield PostgresPersistenceRuntime(
             config=resolved,
             pool=pool,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
@@ -14,13 +14,10 @@ from src.agent_core.mcp.client import MCPCallResult
 from src.agent_core.mcp.tools import mcp_error_envelope, mcp_result_envelope
 from src.application.shared.envelope import ENVELOPE_KEYS, ERROR_ENVELOPE_KEYS
 from src.application.shared.operations import operation_error
-from src.bootstrap.tools.memory_tools import build_memory_tools
+from src.bootstrap.tools.file_memory_tools import build_file_memory_tools
 from src.bootstrap.tools.tool_envelope import fail_envelope, ok_envelope
 from src.infrastructure.logging import clear_log_context
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
-
-if TYPE_CHECKING:
-    from src.application.memory.service import MemoryService
 
 
 def _assert_success_shape(envelope: dict[str, Any]) -> None:
@@ -111,7 +108,7 @@ async def test_memory_tool_rejection_matches_envelope_and_alert_logging() -> Non
     buf, _ = _capture_json_logs()
     tool = cast(
         'Any',
-        {item.name: item for item in build_memory_tools(service=cast('MemoryService', object()))}['search_memory'],
+        {item.name: item for item in build_file_memory_tools(workspace=None, inbox=None)}['search_memory'],
     )
 
     # Act
@@ -126,3 +123,22 @@ async def test_memory_tool_rejection_matches_envelope_and_alert_logging() -> Non
     assert records[0]['level'] == 'WARNING'
     assert records[0]['error_code'] == 'unauthenticated'
     assert records[0]['tool_name'] == 'search_memory'
+
+
+async def test_disabled_file_memory_tools_return_degraded_envelopes() -> None:
+    """При выключенной файловой памяти инструменты не падают, а честно деградируют."""
+    # Arrange
+    tools = {item.name: item for item in build_file_memory_tools(workspace=None, inbox=None)}
+    config: Any = {'configurable': {'user_id': 'usr-disabled', 'run_id': 'run-1'}}
+
+    # Act
+    search = await tools['search_memory'].ainvoke({'query': 'Python'}, config=config)
+    note = await tools['propose_memory_note'].ainvoke({'text': 'Запомнить цель'}, config=config)
+
+    # Assert
+    assert search['status'] == 'degraded'
+    assert search['error_code'] == 'disabled'
+    assert search['data']['degradation_status'] == 'disabled'
+    assert note['status'] == 'degraded'
+    assert note['error_code'] == 'disabled'
+    assert note['data']['status'] == 'disabled'

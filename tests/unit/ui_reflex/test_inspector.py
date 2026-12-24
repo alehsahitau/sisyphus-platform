@@ -14,6 +14,7 @@ from src.ui_reflex.chat.components import _transcript, chat_view
 from src.ui_reflex.design.layout import LAYOUT
 from src.ui_reflex.i18n import CATALOGS
 from src.ui_reflex.workspace.components.inspector import (
+    _actions_tab,
     inspector_body,
     inspector_drawer,
     inspector_panel,
@@ -61,8 +62,8 @@ def _style(component: rx.Component, key: str) -> Any:
     return getattr(raw, '_var_value', raw)
 
 
-def test_inspector_panel_is_static_column_from_lg() -> None:
-    """Статичная колонка: 320 px, sticky под шапкой, видна только от 1280."""
+def test_inspector_panel_is_static_column_from_xl() -> None:
+    """Статичная колонка: 320 px, sticky под шапкой, видна только от 1536."""
     panel = inspector_panel()
     display = _style(panel, 'display')
 
@@ -71,10 +72,22 @@ def test_inspector_panel_is_static_column_from_lg() -> None:
     assert _style(panel, 'top') == LAYOUT.header_height
     assert _style(panel, 'height') == f'calc(100dvh - {LAYOUT.header_height})'
     assert _style(panel, 'flexShrink') == '0'
-    # Порог `lg` в Reflex — 80em (1280 px), как в макете.
-    assert display['80em']._var_value == 'flex'
+    # `xl` в Reflex — 96em (1536 px): на 1280/1440 колонка скрыта, на 1920 видна.
+    assert set(display) == {'0px', '96em'}
     assert display['0px']._var_value == 'none'
+    assert display['96em']._var_value == 'flex'
     assert _find_by_attr(panel, 'data-inspector') is not None
+
+
+def test_inspector_drawer_trigger_is_shown_below_xl() -> None:
+    """Триггер шторки виден до `xl` и скрыт там, где панель уже статична."""
+    drawer = inspector_drawer()
+    trigger = _find_by_attr(drawer, 'data-inspector-trigger')
+    display = _style(trigger, 'display')
+
+    assert set(display) == {'0px', '96em'}
+    assert display['0px']._var_value == 'flex'
+    assert display['96em']._var_value == 'none'
 
 
 def test_inspector_body_keeps_active_tab_in_dom() -> None:
@@ -96,6 +109,29 @@ def test_inspector_body_keeps_active_tab_in_dom() -> None:
         'value:"actions"',
         'value:"params"',
     }
+    markup = str(inspector_body().render())
+    assert '"data-inspector-tab":"plan"' in markup
+    assert '"data-inspector-tab":"actions"' in markup
+    assert '"data-inspector-tab":"params"' in markup
+
+
+def test_inspector_actions_shows_run_summary_and_history_link() -> None:
+    """«Действия»: сводка запуска даже без шагов, шаги и ссылка в историю."""
+    # Act
+    markup = str(_actions_tab().render())
+
+    # Assert
+    assert 'data-inspector-run-summary' in markup
+    assert 'activity_summary' in markup
+    assert 'is_busy' in markup
+    assert 'chat.activity.processing' in markup
+    assert 'has_activity' in markup
+    assert 'activity_rx_state_' in markup
+    assert 'chat.inspector.actions_empty' in markup
+    assert '"data-action":"open-run-history"' in markup
+    assert 'to:"/history"' in markup
+    assert 'nav.history' in markup
+    assert markup.index('data-inspector-run-summary') < markup.index('open-run-history')
 
 
 def test_transcript_has_no_todos_block() -> None:

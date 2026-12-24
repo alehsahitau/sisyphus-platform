@@ -9,16 +9,27 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import src.ui_reflex.runtime.upload_guard as upload_guard_module
-from src.ui_reflex.runtime.upload_guard import UploadSizeLimitMiddleware
+from src.ui_reflex.i18n import CATALOGS
+from src.ui_reflex.runtime.body_limit import BodyLimitMiddleware
+from src.ui_reflex.runtime.upload_guard import upload_body_limit_policy
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
 
-def _scope(*, content_length: int | None = None) -> dict[str, Any]:
+def _scope(*, content_length: int | None = None, locale: str = 'en') -> dict[str, Any]:
     """ASGI-scope загрузки."""
     headers = [(b'content-length', str(content_length).encode())] if content_length is not None else []
-    return {'type': 'http', 'path': '/_upload', 'headers': headers}
+    return {
+        'type': 'http',
+        'path': '/_upload',
+        'headers': headers,
+        'query_string': f'locale={locale}'.encode(),
+    }
+
+
+def _response_headers(message: Mapping[str, Any]) -> dict[str, str]:
+    return {name.decode().lower(): value.decode() for name, value in message.get('headers', [])}
 
 
 async def test_upload_with_declared_oversize_is_rejected() -> None:
@@ -30,16 +41,25 @@ async def test_upload_with_declared_oversize_is_rejected() -> None:
         called = True
 
     messages: list[dict[str, Any]] = []
-    middleware = UploadSizeLimitMiddleware(app, max_bytes=10)
+    middleware = BodyLimitMiddleware(app, policies=(upload_body_limit_policy(max_bytes=10),))
 
     await middleware(_scope(content_length=11), _receive([]), _send(messages))
 
     assert called is False
     assert messages[0]['status'] == 413
-    body = json.loads(messages[1]['body'])
-    assert body['ok'] is False
-    assert body['code'] == 'payload_too_large'
-    assert body['params'] == {'max_bytes': 10}
+    headers = _response_headers(messages[0])
+    assert headers['content-type'] == 'application/json'
+    assert headers['cache-control'] == 'no-store'
+    assert headers['connection'] == 'close'
+    body_bytes = b''.join(message.get('body', b'') for message in messages if message['type'] == 'http.response.body')
+    assert headers['content-length'] == str(len(body_bytes))
+    body = json.loads(body_bytes)
+    assert body == {
+        'ok': False,
+        'code': 'payload_too_large',
+        'message': CATALOGS['en']['errors.payload_too_large'],
+        'params': {'max_bytes': 10},
+    }
 
 
 async def test_upload_stream_over_limit_is_rejected() -> None:
@@ -53,7 +73,7 @@ async def test_upload_stream_over_limit_is_rejected() -> None:
                 return
 
     messages: list[dict[str, Any]] = []
-    middleware = UploadSizeLimitMiddleware(app, max_bytes=10)
+    middleware = BodyLimitMiddleware(app, policies=(upload_body_limit_policy(max_bytes=10),))
 
     await middleware(
         _scope(),
@@ -70,6 +90,34 @@ async def test_upload_stream_over_limit_is_rejected() -> None:
     body = json.loads(messages[1]['body'])
     assert body['code'] == 'payload_too_large'
     assert body['params'] == {'max_bytes': 10}
+
+
+async def test_upload_fake_content_length_is_rejected_on_stream() -> None:
+    """Заниженный `Content-Length` не обходит фактический потоковый лимит."""
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        while True:
+            message = await receive()
+            if not message.get('more_body'):
+                return
+
+    messages: list[dict[str, Any]] = []
+    middleware = BodyLimitMiddleware(app, policies=(upload_body_limit_policy(max_bytes=10),))
+
+    await middleware(
+        _scope(content_length=5),
+        _receive(
+            [
+                {'type': 'http.request', 'body': b'123456', 'more_body': True},
+                {'type': 'http.request', 'body': b'789012', 'more_body': False},
+            ]
+        ),
+        _send(messages),
+    )
+
+    assert messages[0]['status'] == 413
+    assert _response_headers(messages[0])['connection'] == 'close'
 
 
 async def test_upload_stream_over_limit_after_response_started_is_not_swallowed(
@@ -91,7 +139,7 @@ async def test_upload_stream_over_limit_after_response_started_is_not_swallowed(
         await receive()
 
     messages: list[dict[str, Any]] = []
-    middleware = UploadSizeLimitMiddleware(app, max_bytes=10)
+    middleware = BodyLimitMiddleware(app, policies=(upload_body_limit_policy(max_bytes=10),))
 
     with pytest.raises(upload_guard_module._PayloadTooLargeError):
         await middleware(

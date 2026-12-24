@@ -41,15 +41,45 @@ Example:
 from __future__ import annotations
 
 import logging
-from typing import ClassVar, Literal
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, ClassVar, Literal, Self
+from urllib.parse import urlparse, urlunparse
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 
-from src.infrastructure.config.app_config import BaseAppConfig
+from src.infrastructure.config.app_config import BaseAppConfig, Environment
+from src.infrastructure.config.env import resolve_env_value
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 #: Протокол экспорта: HTTP/protobuf на порт 6006 либо gRPC.
 type ExportProtocol = Literal['http/protobuf', 'grpc']
+
+#: Каноническая переменная проекта Phoenix (как в pinned `phoenix.otel.settings`)
+#: и поддерживаемый алиас исторического имени.
+PHOENIX_PROJECT_ENV: str = 'PHOENIX_PROJECT'
+PHOENIX_PROJECT_NAME_ENV: str = 'PHOENIX_PROJECT_NAME'
+
+_log = logging.getLogger(__name__)
+
+
+def _project_env_values(env: Mapping[str, str]) -> tuple[str, str]:
+    """Вернуть `(canonical, alias)` значения переменных проекта без пробелов."""
+    canonical = env.get(PHOENIX_PROJECT_ENV, '')
+    alias = env.get(PHOENIX_PROJECT_NAME_ENV, '')
+    return (
+        canonical.strip() if isinstance(canonical, str) else '',
+        alias.strip() if isinstance(alias, str) else '',
+    )
+
+
+def _warn_project_conflict(canonical: str, alias: str) -> None:
+    """Предупредить о расхождении canonical/alias без раскрытия секретов."""
+    if canonical and alias and canonical != alias:
+        _log.warning(
+            'PHOENIX_PROJECT и PHOENIX_PROJECT_NAME заданы по-разному: используется PHOENIX_PROJECT',
+            extra={'canonical': PHOENIX_PROJECT_ENV, 'alias': PHOENIX_PROJECT_NAME_ENV},
+        )
 
 
 class PhoenixTracingConfig(BaseAppConfig):
@@ -61,7 +91,10 @@ class PhoenixTracingConfig(BaseAppConfig):
             OTLP-адрес; `traces_path` добавляется автоматически.
         traces_path: Путь приёма OTLP-трейсов.
         health_path: Путь health-check коллектора.
-        default_grpc_port: Порт gRPC-коллектора, если его нет в `collector_endpoint`.
+        default_grpc_port: Порт gRPC-коллектора по умолчанию, если не задан
+            явный `grpc_port`/`PHOENIX_GRPC_PORT`.
+        grpc_port: Явный порт gRPC-коллектора (совместим с `PHOENIX_GRPC_PORT`);
+            переопределяет `default_grpc_port`.
         local_hosts: Хосты, которые считаются локальными для `autostart`.
         project_name: Проект Phoenix, в который складываются трейсы.
         service_name: `service.name` в спанах: `sisyphus-worker`,
@@ -98,8 +131,8 @@ class PhoenixTracingConfig(BaseAppConfig):
         exporter_loggers: Логгеры экспортёра, которым поднимается порог.
         exporter_log_level: Уровень, ниже которого сообщения экспортёра подавляются.
         capture_content: Писать в спаны тексты промптов и ответов. По умолчанию выключено:
-            спаны не должны содержать промпты/ответы. Включайте осознанно для отладки.
-            если в диалогах есть персональные данные.
+            спаны не должны содержать промпты/ответы и пользовательские данные. Включайте
+            осознанно для локальной отладки.
         mask_spans: Маскировать ли строковые атрибуты спанов через `Masker`
             (`src/infrastructure/masking`) перед отправкой в Phoenix.
         feedback_annotations_enabled: Opt-in отправка оценок ответов в Phoenix
@@ -107,7 +140,7 @@ class PhoenixTracingConfig(BaseAppConfig):
             `enabled=True`; выключена по умолчанию.
     """
 
-    model_config = BaseAppConfig.build_config(env_prefix='PHOENIX_')
+    model_config = BaseAppConfig.build_config(env_prefix='PHOENIX_', populate_by_name=True)
 
     config_files: ClassVar[tuple[str, ...]] = ('config/tracing.toml',)
 
@@ -116,8 +149,12 @@ class PhoenixTracingConfig(BaseAppConfig):
     traces_path: str = '/v1/traces'
     health_path: str = '/healthz'
     default_grpc_port: int = Field(default=4317, gt=0, le=65535)
+    grpc_port: int | None = Field(default=None, gt=0, le=65535)
     local_hosts: frozenset[str] = frozenset({'localhost', '127.0.0.1', '0.0.0.0', '::1'})  # noqa: S104 - bind на localhost для dev-сервера
-    project_name: str = 'sisyphus'
+    project_name: str = Field(
+        default='sisyphus',
+        validation_alias=AliasChoices(PHOENIX_PROJECT_ENV, PHOENIX_PROJECT_NAME_ENV),
+    )
     service_name: str = 'sisyphus'
     api_key: SecretStr | None = None
     ca_certificate: str | None = None
@@ -172,9 +209,58 @@ class PhoenixTracingConfig(BaseAppConfig):
         stripped = value.strip().rstrip('/')
         return stripped if stripped.startswith('/') else f'/{stripped}'
 
+    @classmethod
+    def load(cls, **overrides: object) -> Self:
+        """Загрузить конфиг, предупредив о конфликте canonical/alias проекта."""
+        if not overrides:
+            _warn_project_conflict(
+                resolve_env_value(PHOENIX_PROJECT_ENV).strip(),
+                resolve_env_value(PHOENIX_PROJECT_NAME_ENV).strip(),
+            )
+        return super().load(**overrides)
+
+    @classmethod
+    def from_env_mapping(
+        cls,
+        env: Mapping[str, str],
+        *,
+        app_env: Environment | str | None = None,
+    ) -> Self:
+        """Собрать конфиг из снимка env с canonical-приоритетом `PHOENIX_PROJECT`.
+
+        Pinned `phoenix.otel.settings.get_env_project_name()` читает
+        `PHOENIX_PROJECT` как каноническое имя проекта, а
+        `PHOENIX_PROJECT_NAME` — как поддерживаемый алиас с предупреждением при
+        расхождении. Повторяем это для preflight и изолированной валидации.
+        """
+        mapping = {str(key).strip().upper(): value for key, value in env.items()}
+        canonical, alias = _project_env_values(mapping)
+        _warn_project_conflict(canonical, alias)
+        if canonical:
+            mapping[PHOENIX_PROJECT_NAME_ENV] = canonical
+        # model_validate у BaseSettings всё равно строит источники: задаём
+        # дефолты явно, чтобы файлы TOML не подмешивали debug-профиль в preflight.
+        values: dict[str, object] = {}
+        for field_name, field in cls.model_fields.items():
+            if field_name == 'app_env':
+                continue
+            env_key = f'PHOENIX_{field_name}'.upper()
+            values[field_name] = (
+                mapping[env_key] if env_key in mapping else field.get_default(call_default_factory=True)
+            )
+        if app_env is not None:
+            values['app_env'] = app_env
+        else:
+            raw_profile = str(mapping.get('APP_ENV', '')).strip()
+            values['app_env'] = raw_profile or Environment.LOCAL.value
+        return cls.model_validate(values)
+
     @property
     def base_url(self) -> str:
-        """Базовый URL Phoenix без пути OTLP.
+        """Базовый HTTP/REST URL Phoenix без пути OTLP.
+
+        Это адрес UI/health-check и REST API аннотаций (`/v1/trace_annotations`):
+        gRPC-экспортёр использует отдельный `traces_url` с gRPC-портом.
 
         Returns:
             Адрес вида `http://host:6006`, пригодный для health-check и ссылки на UI.
@@ -182,15 +268,36 @@ class PhoenixTracingConfig(BaseAppConfig):
         return self.collector_endpoint.removesuffix(self.traces_path).rstrip('/')
 
     @property
-    def traces_url(self) -> str:
-        """Полный OTLP-адрес приёма трейсов.
+    def effective_grpc_port(self) -> int:
+        """Порт gRPC-коллектора: явный `PHOENIX_GRPC_PORT`/`grpc_port` либо `default_grpc_port`."""
+        return self.grpc_port if self.grpc_port is not None else self.default_grpc_port
+
+    @property
+    def grpc_url(self) -> str:
+        """Эффективный OTLP/gRPC-адрес коллектора.
+
+        Как и `phoenix.otel._construct_grpc_endpoint`, берёт схему и хост из
+        `base_url`, но подставляет gRPC-порт (`PHOENIX_GRPC_PORT` или
+        `default_grpc_port`): HTTP-порт `:6006` не является gRPC-портом.
 
         Returns:
-            Для `http/protobuf` — `<base_url><traces_path>`; для gRPC — базовый адрес,
-            так как gRPC-экспортёр путь не использует.
+            Адрес вида `http://host:4317` без пути.
+        """
+        parsed = urlparse(self.base_url)
+        hostname = parsed.hostname or ''
+        host = f'[{hostname}]' if ':' in hostname else hostname
+        return urlunparse((parsed.scheme, f'{host}:{self.effective_grpc_port}', '', '', '', ''))
+
+    @property
+    def traces_url(self) -> str:
+        """Полный эффективный OTLP-адрес приёма трейсов.
+
+        Returns:
+            Для `http/protobuf` — `<base_url><traces_path>`; для gRPC — `grpc_url`
+            с корректным gRPC-портом (путь gRPC-экспортёр не использует).
         """
         if self.protocol == 'grpc':
-            return self.base_url
+            return self.grpc_url
         return f'{self.base_url}{self.traces_path}'
 
     @property

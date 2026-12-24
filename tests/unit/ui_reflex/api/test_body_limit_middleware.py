@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import src.ui_reflex.api.middleware as middleware_module
-from src.ui_reflex.api.middleware import ApiBodyLimitMiddleware
+from src.ui_reflex.api.middleware import api_body_limit_policy
+from src.ui_reflex.i18n import CATALOGS
+from src.ui_reflex.runtime.body_limit import BodyLimitMiddleware
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -29,7 +32,7 @@ class _Log:
 
 
 def _scope() -> dict[str, Any]:
-    return {'type': 'http', 'path': '/api/v1/me', 'headers': []}
+    return {'type': 'http', 'path': '/api/v1/me', 'headers': [], 'query_string': b''}
 
 
 async def test_stream_over_limit_before_response_sends_413(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -42,7 +45,7 @@ async def test_stream_over_limit_before_response_sends_413(monkeypatch: pytest.M
         await receive()
 
     messages: list[dict[str, Any]] = []
-    middleware = ApiBodyLimitMiddleware(app, max_bytes=10)
+    middleware = BodyLimitMiddleware(app, policies=(api_body_limit_policy(max_bytes=10),))
 
     await middleware(
         _scope(),
@@ -51,7 +54,13 @@ async def test_stream_over_limit_before_response_sends_413(monkeypatch: pytest.M
     )
 
     assert messages[0]['status'] == 413
-    assert messages[1]['body']
+    headers = {name.decode().lower(): value.decode() for name, value in messages[0]['headers']}
+    assert headers['cache-control'] == 'no-store'
+    assert headers['connection'] == 'close'
+    assert headers['content-type'] == 'application/json'
+    body = b''.join(message.get('body', b'') for message in messages if message['type'] == 'http.response.body')
+    assert headers['content-length'] == str(len(body))
+    assert json.loads(body)['message'] == CATALOGS['ru']['errors.payload_too_large']
     assert log.warnings[-1]['stage'] == 'stream'
     assert log.warnings[-1]['response_started'] is False
 
@@ -67,7 +76,7 @@ async def test_stream_over_limit_after_response_started_propagates(monkeypatch: 
         await receive()
 
     messages: list[dict[str, Any]] = []
-    middleware = ApiBodyLimitMiddleware(app, max_bytes=10)
+    middleware = BodyLimitMiddleware(app, policies=(api_body_limit_policy(max_bytes=10),))
 
     with pytest.raises(middleware_module._PayloadTooLargeError):
         await middleware(

@@ -13,6 +13,12 @@ from src.agent_core.persistence.checkpointer import (
     init_persistence_with_fallback,
     validate_checkpoint_channel_values,
 )
+from src.agent_core.persistence.schema import (
+    LANGGRAPH_CLEANUP_SCHEMAS,
+    LANGGRAPH_SCHEMA,
+    LANGGRAPH_SEARCH_PATH,
+    PUBLIC_SCHEMA,
+)
 from src.agent_core.persistence.schema_version import (
     MIGRATIONS_DIR,
     SchemaVersionError,
@@ -24,7 +30,11 @@ from src.agent_core.persistence.schema_version import (
 from src.agent_core.persistence.settings import PersistenceConfig, PostgresPoolSection
 
 __all__ = [
+    'LANGGRAPH_CLEANUP_SCHEMAS',
+    'LANGGRAPH_SCHEMA',
+    'LANGGRAPH_SEARCH_PATH',
     'MIGRATIONS_DIR',
+    'PUBLIC_SCHEMA',
     'REQUIRED_SCHEMA_TABLES',
     'CheckpointStateError',
     'PersistenceBackend',

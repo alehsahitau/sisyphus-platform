@@ -4,6 +4,12 @@
 выключенным и приложение работает без спанов.
 """
 
+from src.agent_core.agent_tracing.ca import (
+    OTEL_CA_CERTIFICATE_ENV,
+    PHOENIX_CA_CERTIFICATE_ENV,
+    CaCertificateResolution,
+    resolve_ca_certificate,
+)
 from src.agent_core.agent_tracing.collector import (
     CollectorHealth,
     check_collector,
@@ -13,8 +19,8 @@ from src.agent_core.agent_tracing.collector import (
 )
 from src.agent_core.agent_tracing.context import (
     current_trace_id,
+    current_traceparent,
     run_span_context,
-    suppressed_tracing,
     trace_context,
 )
 from src.agent_core.agent_tracing.errors import (
@@ -24,11 +30,8 @@ from src.agent_core.agent_tracing.errors import (
 )
 from src.agent_core.agent_tracing.masking import (
     MaskingSpanExporter,
-    MaskingSpanProcessor,
     attach_masking_exporter,
-    attach_masking_processor,
     mask_readable_span,
-    mask_span_in_place,
 )
 from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
 from src.agent_core.agent_tracing.tracing import (
@@ -41,29 +44,30 @@ from src.agent_core.agent_tracing.tracing import (
 )
 
 __all__ = [
+    'OTEL_CA_CERTIFICATE_ENV',
+    'PHOENIX_CA_CERTIFICATE_ENV',
+    'CaCertificateResolution',
     'CollectorHealth',
     'CollectorUnavailableError',
     'MaskingSpanExporter',
-    'MaskingSpanProcessor',
     'PhoenixTracingConfig',
     'TracingError',
     'TracingHandle',
     'TracingNotInstalledError',
     'attach_masking_exporter',
-    'attach_masking_processor',
     'check_collector',
     'close_local_collector',
     'current_handle',
     'current_trace_id',
+    'current_traceparent',
     'flush_tracing',
     'is_tracing_enabled',
     'launch_local_collector',
     'local_session_url',
     'mask_readable_span',
-    'mask_span_in_place',
+    'resolve_ca_certificate',
     'run_span_context',
     'setup_tracing',
     'shutdown_tracing',
-    'suppressed_tracing',
     'trace_context',
 ]

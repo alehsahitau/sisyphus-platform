@@ -1,14 +1,14 @@
-"""Анонимный principal в пользовательских сценариях: отказ до записи."""
+"""Анонимный principal в новых пользовательских сценариях: отказ до записи."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
 
 import pytest
 from tests.support.storage import (
-    InMemoryMemoryRepository,
+    InMemoryMemoryContent,
+    InMemoryMemoryWorkspaceRepository,
     InMemoryUserLLMProviderRepository,
     InMemoryUserMCPRepository,
 )
@@ -22,17 +22,10 @@ from src.application.mcp.dto import (
     UserMCPServersQuery,
 )
 from src.application.mcp.service import UserMCPPolicy, UserMCPService
-from src.application.memory.dto import (
-    ConfirmMemoryCommand,
-    DeleteMemoryCommand,
-    ForgetAllMemoryCommand,
-    ListMemoriesQuery,
-    ProposeMemoryCommand,
-    SearchMemoryQuery,
-    SetMemoryControlsCommand,
-)
-from src.application.memory.service import MemoryPolicy, MemoryService
-from src.domain.memory import AssertionMode, MemoryOrigin, ScopeType
+from src.application.memory_workspace.inbox import MemoryInboxService
+from src.application.memory_workspace.policy import FileMemoryPolicy
+from src.application.memory_workspace.service import MemoryWorkspaceService
+from src.application.user_skills import UserSkillFields, UserSkillsService
 
 _NOW = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
 
@@ -75,50 +68,62 @@ async def test_llm_provider_requires_owner() -> None:
     assert await repository.list_for_user(user_id='') == []
 
 
-async def test_memory_requires_owner() -> None:
-    """Аноним не пишет и не читает память."""
-    repository = InMemoryMemoryRepository()
-    service = MemoryService(
-        repository=repository,
-        policy=MemoryPolicy(
-            read_enabled=True,
-            write_enabled=True,
-            pinned_enabled=True,
-            episodic_enabled=True,
-            semantic_candidates_enabled=True,
-        ),
-        clock=lambda: _NOW,
+@pytest.mark.parametrize('user_id', ['', ' ', 'u1/../u2', 'u1\\u2', '.', '..', 'u\x001'])
+async def test_memory_workspace_and_inbox_require_safe_owner(user_id: str) -> None:
+    """Небезопасный/пустой владелец отклоняется до записи в S3 и PostgreSQL."""
+    policy = FileMemoryPolicy(enabled=True)
+    repository = InMemoryMemoryWorkspaceRepository()
+    content = InMemoryMemoryContent()
+    workspace = MemoryWorkspaceService(repository=repository, content=content, policy=policy, clock=lambda: _NOW)
+    inbox = MemoryInboxService(repository=repository, content=content, policy=policy, clock=lambda: _NOW)
+
+    with pytest.raises(InvalidCommandError):
+        await workspace.get_state(user_id)
+    with pytest.raises(InvalidCommandError):
+        await workspace.save_file(user_id, path='MEMORY.md', content='x', expected_revision=None)
+    with pytest.raises(InvalidCommandError):
+        await workspace.delete_file(user_id, path='MEMORY.md', expected_revision=None)
+    with pytest.raises(InvalidCommandError):
+        await workspace.set_controls(user_id, read_paused=True)
+    with pytest.raises(InvalidCommandError):
+        await workspace.forget_all(user_id)
+    with pytest.raises(InvalidCommandError):
+        await inbox.add_note(user_id, 'note')
+    with pytest.raises(InvalidCommandError):
+        await inbox.list_items(user_id)
+    with pytest.raises(InvalidCommandError):
+        await inbox.discard(user_id, '00000000-0000-0000-0000-000000000001')
+    with pytest.raises(InvalidCommandError):
+        await inbox.clear_all(user_id)
+
+    assert repository.states == {}
+    assert repository.events == []
+    assert content.objects == {}
+
+
+async def test_user_skills_require_safe_owner() -> None:
+    """Пользовательские скиллы отклоняют анонимный/небезопасный principal до S3."""
+    policy = FileMemoryPolicy(enabled=True)
+    content = InMemoryMemoryContent()
+    service = UserSkillsService(content, policy)
+    fields = UserSkillFields(
+        name='План интервью',
+        description='Готовит вопросы к интервью.',
+        when_to_use='Перед интервью',
+        when_not_to_use='Нет данных',
+        steps=('Собрать факты',),
+        boundaries='Не менять заметки',
+        verification='Сверить с фактами',
     )
-    memory_id = uuid4()
 
     with pytest.raises(InvalidCommandError):
-        await service.propose(
-            ProposeMemoryCommand(
-                user_id='',
-                slot_key='task.output_format',
-                value='markdown',
-                origin_type=MemoryOrigin.USER_MESSAGE,
-                assertion_mode=AssertionMode.EXPLICIT,
-                scope_type=ScopeType.GLOBAL,
-                source_segment_id='seg-anon',
-            )
-        )
+        await service.list_skills('')
     with pytest.raises(InvalidCommandError):
-        await service.confirm(ConfirmMemoryCommand(user_id='', memory_id=memory_id))
+        await service.save_skill('', fields=fields)
     with pytest.raises(InvalidCommandError):
-        await service.delete(DeleteMemoryCommand(user_id='', memory_id=memory_id))
-    with pytest.raises(InvalidCommandError):
-        await service.forget_all(ForgetAllMemoryCommand(user_id=''))
-    with pytest.raises(InvalidCommandError):
-        await service.set_controls(SetMemoryControlsCommand(user_id='', read_paused=True, write_paused=True))
-    with pytest.raises(InvalidCommandError):
-        await service.search(SearchMemoryQuery(user_id='', query='markdown'))
-    with pytest.raises(InvalidCommandError):
-        await service.list_memories(ListMemoriesQuery(user_id=''))
-    with pytest.raises(InvalidCommandError):
-        await service.build_context(user_id='')
+        await service.delete_skill('', 'plan-interview')
 
-    assert await repository.list_records(user_id='', include_history=True) == []
+    assert content.objects == {}
 
 
 async def test_mcp_requires_owner_before_discovery() -> None:

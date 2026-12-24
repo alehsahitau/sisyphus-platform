@@ -3,8 +3,8 @@
 Поднимает стек E2E, входит и снимает: форму входа в обеих темах, разделы, чат в
 динамических состояниях (tool-call, HITL, running, cancelled, ошибка, портал),
 историю с разными статусами запусков и ширины 390–1920. Рядом пишется
-`geometry.json` с замерами документа, скроллера, композера и колец фокуса.
-Файлы идут в `.project_docs/ui_audit/`, имена детерминированные.
+`geometry.json` с замерами документа, скроллера, композера, лаунчера
+поддержки и колец фокуса. Файлы идут в `.ui_tests/`, имена детерминированные.
 
 Запуск: `uv run python -m tests.e2e._capture_ui`.
 """
@@ -15,7 +15,6 @@ import contextlib
 import json
 import os
 import re
-import time
 from pathlib import Path
 from typing import Any
 
@@ -23,13 +22,15 @@ from playwright.sync_api import Page, expect, sync_playwright
 
 from tests.e2e import test_reflex_worker_acceptance as e2e
 
-OUT = Path(os.environ.get('SISYPHUS_UI_AUDIT_OUT', '.project_docs/ui_audit'))
+OUT = Path(os.environ.get('SISYPHUS_UI_AUDIT_OUT', '.ui_tests'))
 
-#: Маршрут и имя файла для каждого раздела.
+#: Маршрут и имя файла для каждого раздела платформы.
 SECTIONS: tuple[tuple[str, str], ...] = (
     ('/today', 'today'),
     ('/memory', 'memory'),
     ('/mcp', 'mcp'),
+    ('/goals', 'goals'),
+    ('/research', 'research'),
     ('/history', 'history'),
     ('/profile/settings', 'settings'),
     ('/docs', 'docs'),
@@ -45,8 +46,8 @@ _CHAT_URL = re.compile(r'/chat/([0-9a-zA-Z_-]+)$')
 
 
 def _shot(page: Page, name: str) -> None:
-    """Снять текущий экран без прокрутки всей страницы."""
-    page.screenshot(path=str(OUT / f'{name}.png'), full_page=False)
+    """Снять текущий экран без прокрутки всей страницы и без переходов."""
+    page.screenshot(path=str(OUT / f'{name}.png'), full_page=False, animations='disabled', caret='hide')
 
 
 def _wait_screen(page: Page, name: str) -> None:
@@ -98,7 +99,13 @@ def _capture_sections(page: Page) -> None:
         _shot(page, f'section_{name}')
 
 
-def _capture_chat_states(page: Page) -> str:
+def _wait_turn_done(page: Page) -> None:
+    """Дождаться терминального завершения хода: слот снова показывает отправку."""
+    expect(page.locator('[data-composer-dock] [data-action="send"]')).to_be_visible(timeout=60_000)
+    expect(page.locator('[data-status-badge]')).not_to_contain_text('выполняется')
+
+
+def _capture_chat_states(page: Page) -> str:  # noqa: PLR0915 - линейный сценарий съёмки состояний чата
     """Снять чат: tool-call, HITL, running, cancelled и терминальную ошибку."""
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto(f'{e2e._BASE_URL}/chat', wait_until='domcontentloaded')
@@ -106,20 +113,27 @@ def _capture_chat_states(page: Page) -> str:
     expect(page.locator('[data-mode="welcome"]')).to_be_visible()
     _shot(page, 'chat_welcome')
 
-    tool_prompt = 'tool: покажи действия ассистента'
+    tool_prompt = 'Найди в памяти подтверждённые факты для ответа'
     e2e._send_message(page, tool_prompt)
     expect(page.locator('[data-activity="true"]')).to_have_count(1)
-    expect(page.get_by_text(f'e2e-ответ: {tool_prompt}', exact=False)).to_be_visible(timeout=30_000)
+    expect(page.get_by_text('В памяти нашлось два подтверждённых факта', exact=False).first).to_be_visible(
+        timeout=30_000
+    )
+    _wait_turn_done(page)
     _shot(page, 'chat_tool_call')
     bar = page.locator('[data-transcript] [data-activity="true"]').first
     group = bar.locator('xpath=ancestor::details[1]')
     bar.click()
     expect(group).to_have_js_property('open', True)
+    step_details = group.locator('[data-step] details > summary').first
+    if step_details.count():
+        step_details.click()
+        expect(group.locator('[data-activity-based-on="memory"]')).to_be_visible()
     _shot(page, 'chat_tool_expanded')
     bar.click()
     expect(group).to_have_js_property('open', False)
 
-    e2e._send_message(page, f'hitl: снимок подтверждения {int(time.time() * 1000)}')
+    e2e._send_message(page, 'Проверь внешний вызов перед отправкой')
     expect(page.get_by_text('Требуется подтверждение', exact=True)).to_be_visible(timeout=60_000)
     dock = page.locator('[data-approvals="true"]')
     expect(dock).to_be_visible()
@@ -127,18 +141,33 @@ def _capture_chat_states(page: Page) -> str:
     # Карточку надо закрыть решением: при `awaiting_decision` очередь хода не
     # принимается, и следующие сценарии упёрлись бы в паузу, а не в запуск.
     dock.get_by_role('button', name='Отклонить', exact=True).click()
-    expect(page.get_by_text('e2e-hitl: продолжение завершено: reject', exact=True)).to_be_visible(timeout=60_000)
+    expect(page.get_by_text('Действие отклонено. Продолжаю работу.', exact=True)).to_be_visible(timeout=60_000)
+    _wait_turn_done(page)
+    _shot(page, 'chat_hitl_resolved')
 
-    e2e._send_message(page, f'slow: снимок выполнения {int(time.time())}')
-    expect(page.get_by_text('работа ещё идёт', exact=False).first).to_be_visible(timeout=30_000)
+    e2e._send_message(page, 'Сделай развёрнутый план проверки результата')
+    expect(page.get_by_text('Проверяю условие задачи', exact=False).first).to_be_visible(timeout=30_000)
     expect(page.locator('[data-status-badge]')).to_contain_text('выполняется')
+    expect(page.locator('[data-live-run="true"]').first).to_be_visible(timeout=10_000)
     _shot(page, 'chat_running')
+    # Пока агент работает, непустой черновик возвращает на место кнопку
+    # отправки/очереди, а Stop остаётся только при пустом поле.
+    field = page.locator('[data-chat-panel] [data-chat-input]')
+    field.fill('Уточни: добавь примеры измеримых результатов')
+    page.wait_for_timeout(600)
+    expect(page.locator('[data-composer-dock] [data-action="send"]')).to_be_visible()
+    expect(page.locator('[data-action="cancel-run"]')).to_have_count(0)
+    _shot(page, 'chat_running_steer')
+    field.fill('')
+    page.wait_for_timeout(600)
+    expect(page.locator('[data-composer-dock] [data-action="cancel-run"]')).to_be_visible()
     e2e._cancel_run(page).click()
-    expect(page.get_by_text('Запуск отменён.', exact=True)).to_be_visible(timeout=30_000)
+    expect(page.locator('[data-terminal-status="cancelled"]').first).to_be_visible(timeout=30_000)
     expect(page.locator('[data-status-badge]')).to_contain_text('отменён')
+    _wait_turn_done(page)
     _shot(page, 'chat_cancelled')
 
-    e2e._send_message(page, f'fail: снимок ошибки {int(time.time())}')
+    e2e._send_message(page, 'Сформируй ответ при недоступном провайдере')
     expect(
         page.get_by_text(
             'Провайдер модели недоступен. Проверьте ключ и модель в настройках или выберите другую модель.', exact=True
@@ -175,12 +204,12 @@ def _capture_chat_dark_portals(page: Page) -> None:
 def _capture_history_states(page: Page) -> None:
     """Снять историю, где одновременно живут completed, cancelled и running."""
     page.set_viewport_size({'width': 1440, 'height': 1100})
-    e2e._send_message(page, f'slow: снимок истории {int(time.time())}')
-    expect(page.get_by_text('работа ещё идёт', exact=False).first).to_be_visible(timeout=30_000)
+    e2e._send_message(page, 'Сделай развёрнутый план проверки для истории')
+    expect(page.get_by_text('Проверяю условие задачи', exact=False).first).to_be_visible(timeout=30_000)
     expect(page.locator('[data-status-badge]')).to_contain_text('выполняется')
     match = _CHAT_URL.search(page.url)
     assert match is not None, page.url
-    conversation_id = str(match.group(1))
+    conversation_id = match.group(1)
 
     e2e._nav(page, 'history').click()
     expect(page.get_by_role('heading', name='История', exact=True)).to_be_visible()
@@ -195,13 +224,13 @@ def _capture_history_states(page: Page) -> None:
     # Живой запуск останавливаем до широких кадров: иначе он завершится сам и
     # кадр `running` перестал бы быть воспроизводимым.
     page.goto(f'{e2e._BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
-    expect(page.get_by_text('работа ещё идёт', exact=False).first).to_be_visible(timeout=30_000)
+    expect(page.get_by_text('Проверяю условие задачи', exact=False).first).to_be_visible(timeout=30_000)
     e2e._cancel_run(page).click()
-    expect(page.get_by_text('Запуск отменён.', exact=True)).to_be_visible(timeout=30_000)
+    expect(page.locator('[data-terminal-status="cancelled"]').first).to_be_visible(timeout=30_000)
     page.set_viewport_size({'width': 1440, 'height': 900})
 
 
-#: Замер документа, основного скроллера и композера на текущем viewport.
+#: Замер документа, основного скроллера, композера и лаунчера поддержки на текущем viewport.
 _MEASURE_JS = """
 () => {
   const rect = (node) => {
@@ -209,10 +238,26 @@ _MEASURE_JS = """
     const r = node.getBoundingClientRect();
     return {x: r.x, y: r.y, width: r.width, height: r.height, right: r.right, bottom: r.bottom};
   };
+  const isVisible = (node) => {
+    if (!node) return false;
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const r = node.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
   const doc = document.documentElement;
   const scroller = document.querySelector('[data-workspace-scroll]');
   const field = document.querySelector('[data-chat-input]');
   const card = document.querySelector('[data-composer-card]');
+  const launcher = document.querySelector('[data-support-launcher]');
+  const launcherVisible = isVisible(launcher);
+  const launcherRect = launcherVisible ? launcher.getBoundingClientRect() : null;
+  const cardRect = isVisible(card) ? card.getBoundingClientRect() : null;
+  const launcherComposerOverlap = Boolean(
+    launcherRect && cardRect &&
+    launcherRect.left < cardRect.right && launcherRect.right > cardRect.left &&
+    launcherRect.top < cardRect.bottom && launcherRect.bottom > cardRect.top,
+  );
   return {
     document: {scrollWidth: doc.scrollWidth, clientWidth: doc.clientWidth},
     bodyScrollWidth: document.body ? document.body.scrollWidth : null,
@@ -223,6 +268,17 @@ _MEASURE_JS = """
       scroller: scroller ? scroller.scrollWidth > scroller.clientWidth + 1 : null,
     },
     composer: {field: rect(field), wrapper: rect(card)},
+    supportLauncher: launcherVisible
+      ? {
+          x: launcherRect.x,
+          y: launcherRect.y,
+          width: launcherRect.width,
+          height: launcherRect.height,
+          right: launcherRect.right,
+          bottom: launcherRect.bottom,
+        }
+      : null,
+    launcherComposerOverlap: launcherComposerOverlap,
   };
 }
 """
@@ -246,21 +302,24 @@ _ACTIVE_FOCUS_JS = """
 }
 """
 
-#: Кольцо поля композера и его Radix-обёртки: рамку рисует обёртка.
+#: Кольцо поля композера, его Radix-обёртки и карточки: рамку и тень рисует карточка.
 _COMPOSER_FOCUS_JS = """
 () => {
   const field = document.querySelector('[data-chat-input]');
   if (!field) return null;
   const read = (node) => {
+    if (!node) return null;
     const style = getComputedStyle(node);
     return {
+      borderColor: style.borderColor,
+      boxShadow: style.boxShadow,
       outlineStyle: style.outlineStyle,
       outlineWidth: style.outlineWidth,
-      boxShadow: style.boxShadow,
     };
   };
   const root = field.closest('.rt-TextAreaRoot') || field;
-  return {field: read(field), wrapper: read(root)};
+  const card = field.closest('[data-composer-card]') || document.querySelector('[data-composer-card]');
+  return {field: read(field), wrapper: read(root), card: read(card)};
 }
 """
 
@@ -284,7 +343,7 @@ def _tab_focus_samples(page: Page, *, limit: int = 6) -> list[dict[str, Any]]:
 
 
 def _composer_focus(page: Page) -> dict[str, Any] | None:
-    """Прочитать стиль поля после клика: кольцо рисует Radix-обёртка."""
+    """Прочитать стили поля, Radix-обёртки и карточки после клика: видно ли кольцо фокуса."""
     field = page.locator('[data-chat-input]')
     with contextlib.suppress(Exception):
         if field.count() == 0 or not field.first.is_visible():
@@ -339,7 +398,9 @@ def main() -> None:
     # Медленный запуск живёт минуту: кадр `running` в чате и истории должен
     # успеть сняться до финала, а не зависеть от скорости машины.
     previous_slow = os.environ.get('SISYPHUS_E2E_SLOW_SECONDS')
+    previous_capture = os.environ.get('SISYPHUS_E2E_CAPTURE_UI')
     os.environ['SISYPHUS_E2E_SLOW_SECONDS'] = '60'
+    os.environ['SISYPHUS_E2E_CAPTURE_UI'] = '1'
     server = worker = None
     try:
         server = e2e._spawn('src.ui_reflex.run')
@@ -368,6 +429,10 @@ def main() -> None:
             os.environ.pop('SISYPHUS_E2E_SLOW_SECONDS', None)
         else:
             os.environ['SISYPHUS_E2E_SLOW_SECONDS'] = previous_slow
+        if previous_capture is None:
+            os.environ.pop('SISYPHUS_E2E_CAPTURE_UI', None)
+        else:
+            os.environ['SISYPHUS_E2E_CAPTURE_UI'] = previous_capture
 
 
 if __name__ == '__main__':

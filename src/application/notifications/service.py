@@ -15,13 +15,12 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from src.application.errors import InvalidCommandError
-from src.domain.notification import Notification, artifact_for
+from src.domain.notification import Notification, NotificationKind, artifact_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from src.application.notifications.ports import NotificationStorePort
-    from src.domain.notification import NotificationKind
 
 __all__ = ['NotificationPolicy', 'NotificationService']
 
@@ -95,8 +94,11 @@ class NotificationService:
             raise InvalidCommandError('Не указан артефакт уведомления.')
         if not self._policy.enabled:
             return None
+        notification_id = (
+            f'memory-revision-{artifact}' if kind is NotificationKind.MEMORY_UPDATED else self._id_factory()
+        )
         notification = Notification(
-            notification_id=self._id_factory(),
+            notification_id=notification_id,
             user_id=actor,
             kind=kind,
             artifact_type=artifact_for(kind),

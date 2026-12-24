@@ -18,7 +18,9 @@ from src.infrastructure.config.ui import UiConfig
 __all__ = [
     'BORDERS',
     'BRAND',
+    'CARD_LINE_HEIGHT',
     'COMPONENTS',
+    'CONTROL_LINE_HEIGHT',
     'DATETIME',
     'FOCUS',
     'ICONS',
@@ -28,6 +30,7 @@ __all__ = [
     'RADII',
     'SIZES',
     'SPACE',
+    'TABLE_OF_CONTENTS_LINE_HEIGHT',
     'TYPE',
     'UI',
     'inspector_drawer_height',
@@ -75,6 +78,13 @@ DATETIME = UI.datetime
 
 #: Геометрия общих блоков, повторяющаяся больше одного раза.
 COMPONENTS = UI.components
+
+#: Роли интерлиньяжа без отдельной настройки в `TypographySection`: значения
+#: проверены эталонами и отличаются от `TYPE.line_height` только осознанно
+#: (markdown карточки, однострочные ссылки, оглавление справки).
+CARD_LINE_HEIGHT = '1.55'
+CONTROL_LINE_HEIGHT = '1'
+TABLE_OF_CONTENTS_LINE_HEIGHT = '1.4'
 
 
 def inspector_drawer_height() -> str:

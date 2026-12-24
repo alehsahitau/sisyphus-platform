@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
 from src.bootstrap.container import (
     AppContainer,
     bootstrap_app_container,
@@ -48,4 +49,6 @@ __all__ = [
     'create_bootstrap_container',
     'get_app_container',
     'reset_app_container',
+    'setup_tracing',
+    'shutdown_tracing',
 ]

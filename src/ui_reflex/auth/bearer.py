@@ -14,8 +14,6 @@ Middleware стоит снаружи cookie-барьера W2 и работае�
 
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -23,7 +21,10 @@ from src.application.errors import TooManyAttemptsError
 from src.application.identity.api_tokens import MAX_API_TOKEN_LENGTH, MIN_API_TOKEN_LENGTH
 from src.application.identity.confirmation import ConfirmationCache
 from src.bootstrap import get_app_container
+from src.infrastructure.config import clear_config_cache
+from src.infrastructure.config.runtime_env import DEFAULT_API_TOKEN_RECHECK_SECONDS, RuntimeEnvConfig
 from src.infrastructure.logging import get_logger
+from src.ui_reflex.auth.http import localized_error_response
 from src.ui_reflex.auth.principal_scope import API_PRINCIPAL_KEY
 
 if TYPE_CHECKING:
@@ -52,7 +53,7 @@ API_AUTH_SOURCE_KEY: Final = 'sisyphus.api_auth_source'  # 'token' | 'cookie'
 
 #: Окно, в котором токен считается подтверждённым без обращения к БД.
 #: Оно же — гарантированная задержка отзыва, как у сессий.
-API_TOKEN_RECHECK_SECONDS: Final = 5.0
+API_TOKEN_RECHECK_SECONDS: Final = DEFAULT_API_TOKEN_RECHECK_SECONDS
 
 #: Сколько терпим недоступную БД после успешного подтверждения, прежде чем отказать.
 API_TOKEN_STALE_LIMIT_SECONDS: Final = 60.0
@@ -67,25 +68,21 @@ _BEARER_SCHEME = 'Bearer'
 _MIN_TOKEN_LENGTH: Final = MIN_API_TOKEN_LENGTH
 _MAX_TOKEN_LENGTH: Final = MAX_API_TOKEN_LENGTH
 
-_NO_STORE = b'no-store'
-
 
 def reset_api_token_checks() -> None:
     """Очистить кэш подтверждений (тесты, смена конфигурации)."""
     _TOKEN_CACHE.clear()
+    clear_config_cache()
 
 
 def _recheck_seconds() -> float:
-    """Окно перепроверки: env стенда важнее дефолта, мусор не ломает запуск."""
-    raw = os.getenv('SISYPHUS_API_TOKEN_RECHECK_SECONDS', '').strip()
-    if not raw:
-        return API_TOKEN_RECHECK_SECONDS
+    """Окно перепроверки из типизированного конфига; мусор не ломает запуск."""
     try:
-        return max(0.0, float(raw))
-    except ValueError:
+        return RuntimeEnvConfig.load().api_token_recheck_seconds
+    except ValueError as exc:
         _log.warning(
             'CLI-токен: некорректное окно перепроверки',
-            extra={'error_type': 'ValueError'},
+            extra={'error_type': type(exc).__name__},
         )
         return API_TOKEN_RECHECK_SECONDS
 
@@ -194,34 +191,29 @@ def _bearer_token(header: str) -> str | None:
 
 
 async def _reject(
+    receive: Receive,
     send: Send,
     scope: Scope,
     status: int,
     code: str,
-    message: str,
     *,
     retry_after: int | None = None,
     www_authenticate: bool = False,
 ) -> None:
     """Ответить отказом единого формата до вызова приложения.
 
-    Заголовки ставим сами: `StaticCacheMiddleware` стоит внутри, и её политика
-    кэша на этом ответе уже не выполнится.
+    Ответ уходит через общий ASGI-хелпер: `Starlette` сам выставляет
+    `Content-Type`/`Content-Length`, а `no-store` и `WWW-Authenticate` остаются
+    на границе, которую `StaticCacheMiddleware` уже не увидит.
     """
-    payload: dict[str, object] = {'ok': False, 'code': code, 'message': message}
-    if retry_after is not None:
-        payload['retry_after_seconds'] = retry_after
-    headers = [
-        (b'content-type', b'application/json; charset=utf-8'),
-        (b'cache-control', _NO_STORE),
-    ]
-    if www_authenticate:
-        headers.append((b'www-authenticate', b'Bearer'))
-    if retry_after is not None:
-        headers.append((b'retry-after', str(retry_after).encode('latin-1')))
-    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-    await send({'type': 'http.response.start', 'status': status, 'headers': headers})
-    await send({'type': 'http.response.body', 'body': body})
+    response = localized_error_response(
+        scope,
+        status,
+        code,
+        retry_after=retry_after,
+        www_authenticate=www_authenticate,
+    )
+    await response(scope, receive, send)
     _log_rejection(scope, status=status, code=code)
 
 
@@ -255,16 +247,16 @@ class ApiTokenAuthMiddleware:
             return
         token = _bearer_token(header)
         if token is None:
-            await _reject(send, scope, 401, 'unauthenticated', 'Войдите в аккаунт.', www_authenticate=True)
+            await _reject(receive, send, scope, 401, 'unauthenticated', www_authenticate=True)
             return
         try:
             service = self._auth_service()
         except _AuthUnavailableError:
-            await _reject(send, scope, 503, 'auth_unavailable', 'Сервис временно недоступен.')
+            await _reject(receive, send, scope, 503, 'auth_unavailable')
             return
         outcome = await confirm_api_token(service, token)
         if outcome.principal is None:
-            await _reject_confirmation(send, scope, outcome)
+            await _reject_confirmation(receive, send, scope, outcome)
             return
         state = scope.setdefault('state', {})
         state[API_PRINCIPAL_KEY] = outcome.principal
@@ -289,22 +281,22 @@ class _AuthUnavailableError(RuntimeError):
     """Внутренний сигнал: сервис проверки недоступен (отвечаем 503, не 401)."""
 
 
-async def _reject_confirmation(send: Send, scope: Scope, outcome: TokenConfirmation) -> None:
+async def _reject_confirmation(receive: Receive, send: Send, scope: Scope, outcome: TokenConfirmation) -> None:
     """Перевести неуспешную проверку в HTTP-отказ: 429 → 503 → 401."""
     if outcome.retry_after is not None:
         await _reject(
+            receive,
             send,
             scope,
             429,
             'too_many_attempts',
-            'Слишком много попыток. Повторите позже.',
             retry_after=outcome.retry_after,
         )
         return
     if outcome.infrastructure_error:
-        await _reject(send, scope, 503, 'auth_unavailable', 'Сервис временно недоступен.')
+        await _reject(receive, send, scope, 503, 'auth_unavailable')
         return
-    await _reject(send, scope, 401, 'unauthenticated', 'Войдите в аккаунт.', www_authenticate=True)
+    await _reject(receive, send, scope, 401, 'unauthenticated', www_authenticate=True)
 
 
 def api_principal(request: Request) -> AuthenticatedSessionDTO | None:

@@ -150,7 +150,7 @@ async def test_init_persistence_checks_copies_before_handing_handle(monkeypatch:
     async def _enter(_config: object) -> tuple[_Manager, object, None]:
         return _Manager(), runtime, None
 
-    monkeypatch.setattr(persistence_checkpointer, '_dsn_fallback_reason', lambda _config: None)
+    monkeypatch.setattr(persistence_checkpointer, '_dsn_unavailable_reason', lambda _config: None)
     monkeypatch.setattr(persistence_checkpointer, '_enter_postgres', _enter)
 
     with pytest.raises(RuntimeError, match='public'):

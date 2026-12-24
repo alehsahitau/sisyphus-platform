@@ -1,7 +1,9 @@
 """Именованные bundles инструментов: один источник набора для агента.
 
 Наборы задаются именами, а не индексами кортежа: добавление инструмента не
-меняет порядок и не ломает регистрацию агента.
+меняет порядок. `assistant` получает платформенный набор с файловой памятью,
+support и research — строго ограниченные. Чтение памяти — активные файлы,
+запись — одна заметка в inbox (`propose_memory_note`).
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ['BUNDLES', 'select_bundle']
+__all__ = ['BUNDLES', 'FILE_MEMORY_BUNDLES', 'select_bundle']
 
 
 BUNDLES: dict[str, tuple[str, ...]] = {
@@ -19,21 +21,23 @@ BUNDLES: dict[str, tuple[str, ...]] = {
         'fetch_public_document',
         'search_public_web',
         'search_memory',
-        'propose_memory',
-        'propose_procedure',
+        'propose_memory_note',
     ),
-    # Поддержка намеренно не получает память и веб-поиск.
+    # Поддержка намеренно не получает память, профиль и веб-поиск.
     'support_assistant': (
         'search_product_docs',
         'get_run_diagnostics',
     ),
-    # Системный агент исследования: только чтение, без записи и HITL.
+    # Системный агент исследования: только публичный веб, без памяти и записи.
     'research_assistant': (
-        'search_memory',
         'fetch_public_document',
         'search_public_web',
     ),
 }
+
+
+#: Совместимое имя единственного набора: старое разделение на v1-память удалено.
+FILE_MEMORY_BUNDLES: dict[str, tuple[str, ...]] = BUNDLES
 
 
 def select_bundle(tools: Mapping[str, Any], agent: str) -> tuple[Any, ...]:

@@ -6,21 +6,25 @@ Checkpoint'ы живут в отдельной схеме и не имеют FK 
 считает её удалённой. Здесь один набор запросов для всех трёх путей, чтобы
 schema-qualified SQL и проверки `to_regclass` не расходились между копиями.
 
-`public` — резервная копия LangGraph для DSN без `search_path` (bootstrap):
-чистим обе схемы, иначе PII остаётся в неиспользуемой копии.
+`public` — место legacy-копий LangGraph (bootstrap прошлых версий): рабочий
+режим хранит таблицы только в `langgraph`, но очистка обязана уносить и
+неиспользуемую копию, иначе PII остаётся в ней. Список схем приходит из общего
+модуля `schema` и не дублируется в вызывающих путях.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from src.agent_core.persistence.schema import LANGGRAPH_CLEANUP_SCHEMAS
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-__all__ = ['delete_store_prefix', 'delete_thread_state', 'table_exists']
+__all__ = ['GRAPH_SCHEMAS', 'delete_store_prefix', 'delete_thread_state', 'table_exists']
 
-#: Схемы, где LangGraph держит рабочую и резервную копии.
-GRAPH_SCHEMAS: tuple[str, ...] = ('langgraph', 'public')
+#: Схемы очистки: каноническая `langgraph` и legacy-копия `public`.
+GRAPH_SCHEMAS: tuple[str, ...] = LANGGRAPH_CLEANUP_SCHEMAS
 
 #: Таблицы треда в порядке «дочерние → родитель».
 _THREAD_TABLES: tuple[str, ...] = ('checkpoint_writes', 'checkpoint_blobs', 'checkpoints')

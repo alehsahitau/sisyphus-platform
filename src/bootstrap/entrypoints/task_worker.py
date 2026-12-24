@@ -1,4 +1,4 @@
-"""Unified task-worker: run и memory extraction в одном процессе.
+"""Unified task-worker: run и куратор файловой памяти в одном процессе.
 
 Флаг `SISYPHUS_UNIFIED_TASK_WORKER` переключает `worker` entrypoint на этот
 режим. Процесс держит оба advisory lock (21 и 22), поэтому отдельный
@@ -14,13 +14,11 @@ from typing import TYPE_CHECKING
 
 from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
 from src.application.tasks import (
-    MemoryOutcomeSink,
-    MemoryTaskHandler,
-    MemoryTaskQueue,
     NullOutcomeSink,
     RunTaskHandler,
     RunTaskQueue,
     TaskLoop,
+    build_memory_curation_loop,
 )
 from src.bootstrap import create_bootstrap_container
 from src.bootstrap.entrypoints._common import (
@@ -28,7 +26,6 @@ from src.bootstrap.entrypoints._common import (
     EXIT_UNAVAILABLE,
     UNIFIED_TASK_WORKER_ENV,
     _lock_dsn,
-    _memory_config,
     _no_lock,
     unified_task_worker_enabled,
 )
@@ -49,7 +46,7 @@ _log = get_logger(__name__)
 
 
 async def run_task_worker(container: AppContainer) -> int:
-    """Крутить оба task-loop'а до остановки; вернуть код выхода."""
+    """Крутить run и curation task-loop'ы до остановки; вернуть код выхода."""
     handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
     worker = container.run_worker
     if not handle.is_postgres or worker is None:
@@ -116,7 +113,7 @@ async def run_task_worker(container: AppContainer) -> int:
 
 
 async def _run_loops(container: AppContainer, worker: Any, stop: asyncio.Event) -> None:
-    """Собрать run/memory loop'ы и крутить их параллельно."""
+    """Собрать run-loop и, при активном кураторе, curation-loop; крутить параллельно."""
     run_queue = RunTaskQueue(
         runs=container.run_coordinator,
         worker_id=worker.worker_id,
@@ -132,24 +129,14 @@ async def _run_loops(container: AppContainer, worker: Any, stop: asyncio.Event) 
         reconcile_interval=worker.reconcile_interval,
         maintenance=worker.maintenance_tick,
     )
-    memory_service = container.memory_job_service
-    memory_settings = _memory_config(container)
-    memory_queue = MemoryTaskQueue(service=memory_service)
-    memory_loop = TaskLoop(
-        queue=memory_queue,
-        handler=MemoryTaskHandler(service=memory_service),
-        outcome=MemoryOutcomeSink(jobs=container.memory_jobs_repo),
-        max_concurrent=1,
-        lease_seconds=memory_service.lease_seconds,
-        poll_seconds=memory_settings.worker_poll_seconds,
-        reconcile_interval=memory_settings.worker_reconcile_seconds,
-        maintenance=_memory_ttl(container),
-        backfill_limit=memory_settings.worker_process_batch,
-    )
-    tasks = [
-        asyncio.create_task(run_loop.run_forever(stop), name='task-loop:run'),
-        asyncio.create_task(memory_loop.run_forever(stop), name='task-loop:memory'),
-    ]
+    tasks = [asyncio.create_task(run_loop.run_forever(stop), name='task-loop:run')]
+    curation_service = getattr(container, 'memory_curation_service', None)
+    if curation_service is not None:
+        curation_loop = build_memory_curation_loop(curation_service)
+        tasks.append(asyncio.create_task(curation_loop.run_forever(stop), name='task-loop:memory-curation'))
+        _log.info('unified task worker: куратор файловой памяти запущен')
+    else:
+        _log.info('unified task worker: куратор памяти не активен')
     try:
         await asyncio.gather(*tasks)
     finally:
@@ -158,15 +145,6 @@ async def _run_loops(container: AppContainer, worker: Any, stop: asyncio.Event) 
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-
-
-def _memory_ttl(container: AppContainer) -> Any:
-    """Callable для TTL памяти в memory-loop."""
-
-    async def _expire() -> None:
-        await container.memory_service.expire_stale()
-
-    return _expire
 
 
 def main() -> None:

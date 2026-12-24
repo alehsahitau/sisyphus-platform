@@ -10,6 +10,7 @@
  *   [data-nav-href="<url>"]    адрес перехода, если раздел — кнопка меню, а не ссылка;
  *   [data-action="new-chat"]   кнопка нового чата (в разделе «Чат»);
  *   [data-chat-panel="true"]   панель раздела «Чат» — владелец своего композера;
+ *   [data-chat-surface]        поверхность диалога: `main` или `support`;
  *   [data-chat-input]          поле ввода сообщения;
  *   [data-approvals="true"]    контейнер карточек подтверждения.
  */
@@ -23,6 +24,15 @@
     '6': 'memory',
     '7': 'mcp',
     '8': 'settings'
+  };
+
+  /* Действия под Alt и Esc: карта совпадает с реестром workspace/shortcuts.py
+   * (контракт-тест сверяет коды и идентификаторы действий). */
+  var ACTIONS = {
+    KeyN: 'new-chat',
+    KeyM: 'focus-prompt',
+    KeyD: 'focus-approvals',
+    Escape: 'blur'
   };
 
   function isTyping(element) {
@@ -159,15 +169,24 @@
     return isFocusable(target) && document.activeElement === target;
   }
 
+  var MAIN_INPUT = '[data-chat-surface="main"] [data-chat-input]';
+  var MAIN_APPROVALS = '[data-chat-surface="main"] [data-approvals="true"]';
+
+  function mainField() {
+    // Виджет поддержки несёт собственный композер: шорткат основного чата
+    // не должен фокусировать поле поддержки, если основной экран ещё грузится.
+    return document.querySelector(MAIN_INPUT) || document.querySelector('[data-chat-panel] [data-chat-input]');
+  }
+
   function focusComposer() {
     // Ищется последнее отрисованное поле: после Alt+4 это сначала поле
     // «Сегодня», а удержание переносит фокус в композер уже отрисованного чата.
-    if (!document.querySelector('[data-chat-input]') && !navigate('chat')) return false;
-    return holdFocus('[data-chat-input]', true);
+    if (!mainField() && !navigate('chat')) return false;
+    return holdFocus(MAIN_INPUT + ', [data-chat-panel] [data-chat-input]', true);
   }
 
   function focusApprovals() {
-    var box = document.querySelector('[data-approvals="true"]');
+    var box = document.querySelector(MAIN_APPROVALS) || document.querySelector('[data-approvals="true"]');
     if (!box) return false;
     box.scrollIntoView({ behavior: 'smooth', block: 'center' });
     var button = box.querySelector('button');
@@ -199,20 +218,26 @@
     return match ? match[1] : '';
   }
 
-  function shortcutLetter(event) {
-    var byCode = {KeyN: 'n', KeyM: 'm', KeyD: 'd'};
+  /* Физическая клавиша (`event.code`) важнее раскладки; `event.key` —
+   * fallback для старых браузеров без `code`. */
+  function physicalAction(event) {
     var code = String(event.code || '');
-    if (byCode[code]) return byCode[code];
+    if (ACTIONS[code]) return ACTIONS[code];
     if (code) return '';
-    var key = String(event.key || '').toLowerCase();
-    return key === 'n' || key === 'm' || key === 'd' ? key : '';
+    var key = String(event.key || '');
+    if (key.length === 1) {
+      var byLetter = {n: 'KeyN', m: 'KeyM', d: 'KeyD'};
+      var alias = byLetter[key.toLowerCase()];
+      return alias ? ACTIONS[alias] : '';
+    }
+    return ACTIONS[key] || '';
   }
 
   window.addEventListener('keydown', function (event) {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.isComposing) return;
 
     if (!event.altKey) {
-      if (event.key === 'Escape' && isTyping(document.activeElement)) {
+      if (physicalAction(event) === 'blur' && isTyping(document.activeElement)) {
         document.activeElement.blur();
       }
       return;
@@ -225,20 +250,20 @@
       return;
     }
 
-    var key = shortcutLetter(event);
-    if (key === 'n') {
+    var action = physicalAction(event);
+    if (action === 'new-chat') {
       event.preventDefault();
       inChatThen(function () {
         return click('[data-action="new-chat"]');
       });
       return;
     }
-    if (key === 'm') {
+    if (action === 'focus-prompt') {
       event.preventDefault();
       focusComposer();
       return;
     }
-    if (key === 'd') {
+    if (action === 'focus-approvals') {
       event.preventDefault();
       if (!focusApprovals()) inChatThen(focusApprovals);
     }

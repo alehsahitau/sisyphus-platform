@@ -136,18 +136,22 @@ _LLM_CASES: list[tuple[str, tuple[Any, ...]]] = [
 ]
 
 _MEMORY_CASES: list[tuple[str, tuple[Any, ...]]] = [
-    ('toggle_memory_read_paused', ()),
-    ('toggle_memory_write_paused', ()),
+    ('load_memory', ()),
+    ('open_memory_tab', ('history',)),
+    ('open_memory_file', ('MEMORY.md',)),
+    ('save_memory_file', ()),
+    ('refresh_memory_file', ()),
+    ('delete_memory_file', ('MEMORY.md',)),
+    ('select_memory_revision', ('1',)),
+    ('restore_memory_revision', ('1',)),
+    ('discard_memory_inbox_item', ('00000000-0000-0000-0000-000000000001',)),
+    ('save_memory_skill', ()),
+    ('delete_memory_skill', ('weekly-review', 'rev-1')),
     ('set_memory_read_paused', (True,)),
-    ('set_memory_write_paused', (True,)),
-    ('toggle_memory_history', ()),
-    ('confirm_memory', ('mem-1', '1')),
-    ('reject_memory', ('mem-1',)),
-    ('toggle_memory_pin', ('mem-1', 'on')),
-    ('delete_memory', ('mem-1',)),
-    ('forget_all_memory', ({},)),
-    ('create_procedure', ({},)),
-    ('revise_memory', ({},)),
+    ('set_memory_update_paused', (True,)),
+    ('request_memory_curation', ()),
+    ('poll_memory_curation', ()),
+    ('forget_all_memory', ()),
 ]
 
 _WORKSPACE_CASES: list[tuple[str, tuple[Any, ...]]] = [

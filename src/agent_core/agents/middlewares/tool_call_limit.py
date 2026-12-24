@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Literal
 
 from langchain.agents.middleware import ToolCallLimitMiddleware as _BaseToolCallLimitMiddleware
+from langchain.agents.middleware.types import hook_config
 
 from src.agent_core.agents.middlewares.degraded import mark_degraded
+from src.agent_core.agents.settings import CAPABILITY_DEFAULTS
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -21,6 +23,7 @@ type ToolLimitExitBehavior = Literal['continue', 'end', 'error']
 class ToolCallLimitMiddleware(_BaseToolCallLimitMiddleware[Any, Any]):
     """`ToolCallLimitMiddleware` с логированием блокировки лишних вызовов инструментов."""
 
+    @hook_config(can_jump_to=['end'])
     def after_model(self, state: Any, runtime: Runtime[Any]) -> dict[str, Any] | None:
         """Проверить лимит вызовов инструментов после ответа модели и залогировать превышение."""
         try:
@@ -49,6 +52,7 @@ class ToolCallLimitMiddleware(_BaseToolCallLimitMiddleware[Any, Any]):
             )
         return result
 
+    @hook_config(can_jump_to=['end'])
     async def aafter_model(self, state: Any, runtime: Runtime[Any]) -> dict[str, Any] | None:
         """Асинхронная проверка лимита вызовов инструментов после ответа модели."""
         return self.after_model(state, runtime)
@@ -56,7 +60,7 @@ class ToolCallLimitMiddleware(_BaseToolCallLimitMiddleware[Any, Any]):
 
 def create_tool_call_limit_middleware(
     *,
-    run_limit: int | None = 10,
+    run_limit: int | None = CAPABILITY_DEFAULTS.tool_call_limit,
     thread_limit: int | None = None,
     tool_name: str | None = None,
     exit_behavior: ToolLimitExitBehavior = 'continue',

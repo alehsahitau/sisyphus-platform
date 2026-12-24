@@ -26,10 +26,9 @@ type ToolCriticality = Literal['required', 'optional', 'side-effect']
 #: Разметка критичности: новый инструмент обязан быть добавлен сюда.
 #: Правило и поведение при сбое — в docstring модуля.
 TOOL_CRITICALITY: dict[str, ToolCriticality] = {
-    # Память: поиск — чтение, обе propose-операции создают кандидатов.
+    # Память: поиск по активным файлам — чтение, inbox-заметка — side effect.
     'search_memory': 'optional',
-    'propose_memory': 'side-effect',
-    'propose_procedure': 'side-effect',
+    'propose_memory_note': 'side-effect',
     # Внешние источники — обогащение, их сбой не отменяет задачу.
     'search_public_web': 'optional',
     'fetch_public_document': 'optional',
@@ -66,8 +65,7 @@ def side_effect_tool_names() -> frozenset[str]:
 #: Side-effect инструменты без HITL: закрытый список с причиной исключения.
 #: Новый side-effect обязан попасть в `interrupt_on` спеки или сюда.
 HITL_EXEMPT_SIDE_EFFECTS: dict[str, str] = {
-    'propose_memory': 'кандидат памяти, активируется подтверждением',
-    'propose_procedure': 'кандидат procedural-правила',
+    'propose_memory_note': 'inbox-заметка памяти, не меняет активную память до решения пользователя',
     'propose_support_issue': 'HITL добавляется только при включённом publisher',
     'render_chart': 'пишет график только в sandbox /workspace, не канонические данные',
     'export_table': 'пишет артефакт только в sandbox /workspace, не канонические данные',

@@ -113,6 +113,28 @@ async def test_data_tools_map_vfs_fallback_to_unavailable() -> None:
     assert result['error_code'] == 'unavailable'
 
 
+async def test_data_tools_mask_runner_error_message_before_envelope() -> None:
+    """Сообщение ошибки data-runner маскируется на хосте: email/DSN/ключ не уходят."""
+    backend = _FakeExecBackend(
+        {
+            'ok': False,
+            'data': {},
+            'error_code': 'internal',
+            'message': 'RuntimeError: ivan@example.com postgresql://u:secret@db/app sk-1234567890abcdef1234567890abcdef',
+        }
+    )
+    tools = _tools(backend)
+
+    result = await tools['inspect_dataset'].ainvoke({'path': '/workspace/data.csv'})
+
+    assert result['status'] == 'error'
+    assert 'ivan@example.com' not in str(result)
+    assert 'secret@db' not in str(result)
+    assert 'sk-1234567890abcdef' not in str(result)
+    assert '<EMAIL>' in result['message']
+    assert '<API_KEY>' in result['message']
+
+
 async def test_chart_tool_exposes_artifact_ref(monkeypatch: pytest.MonkeyPatch) -> None:
     """render_chart возвращает artifact_ref из результата runner-а."""
     backend = _FakeExecBackend(

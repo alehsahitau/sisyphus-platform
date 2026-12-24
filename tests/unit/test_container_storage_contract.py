@@ -33,12 +33,14 @@ def test_persistence_and_storage_are_passed_together() -> None:
 async def test_bootstrap_persistence_rejects_memory_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Entrypoints не стартуют на memory-fallback: handle закрывается, ошибка явная.
 
-    Ambient `DATABASE_URL` из CI-окружения иначе даёт рабочий durable-handle,
-    и отсутствие ошибки зависело бы от хоста, а не от кода.
+    Ambient `DATABASE_URL` из CI-окружения или локального `environment/.env.local`
+    иначе даёт попытку подключения к PostgreSQL с сетевым таймаутом, и исход
+    зависел бы от хоста, а не от кода.
     """
     monkeypatch.setenv('APP_ENV', 'test')
     monkeypatch.delenv('DATABASE_URL', raising=False)
     monkeypatch.delenv('PERSISTENCE_DSN', raising=False)
+    monkeypatch.setattr(PersistenceConfig, 'env_files', ())
 
     with pytest.raises(PersistenceUnavailableError, match='durable bootstrap'):
         await bootstrap_persistence(PersistenceConfig(dsn=None))

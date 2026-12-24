@@ -6,6 +6,8 @@ import logging
 from typing import TYPE_CHECKING
 
 from src.agent_core.agent_tracing import (
+    current_trace_id,
+    current_traceparent,
     trace_context,
 )
 from src.infrastructure.logging import (
@@ -116,7 +118,7 @@ def test_log_context_and_trace_context_correlation() -> None:
         session_id='sess-777',
         user_id='user-42',
         metadata={
-            'agent': 'workspace_advisor',
+            'agent': 'assistant',
             'thread_id': 'thr-9',
             'run_id': 'run-5',
             'email': 'secret@example.com',
@@ -137,7 +139,7 @@ def test_log_context_and_trace_context_correlation() -> None:
     assert first['tenant'] == 'cis'
     assert first['session_id'] == 'sess-777'
     assert first['user_id'] == 'user-42'
-    assert first['agent'] == 'workspace_advisor'
+    assert first['agent'] == 'assistant'
     assert first['thread_id'] == 'thr-9'
     assert first['run_id'] == 'run-5'
     assert first['step'] == 'scoring'
@@ -154,10 +156,10 @@ def test_src_namespace_logs_are_json_and_masked() -> None:
     `MaskingFilter` — в обход инварианта «PII не попадает в логи».
     """
     buf, _ = _capture_json_logs()
-    logging.getLogger('src.application.runs.turn').warning('обращение кандидата ivan@example.com')
+    logging.getLogger('src.application.runs.turn').warning('обращение пользователя ivan@example.com')
 
     records = _parse_json_lines(buf)
-    turn_records = [r for r in records if 'обращение кандидата' in str(r.get('message', ''))]
+    turn_records = [r for r in records if 'обращение пользователя' in str(r.get('message', ''))]
     assert turn_records, f'запись из namespace src.* не дошла до хендлера: {records}'
     assert turn_records[0]['message'].endswith('<EMAIL>')
     assert turn_records[0].get('logger') or turn_records[0].get('name')
@@ -171,3 +173,63 @@ def test_context_logger_process() -> None:
     assert msg == 'hello'
     assert kwargs['extra']['user_id'] == 'u-1'
     assert kwargs['extra']['step'] == 1
+
+
+def test_logger_and_context_share_trace_ids_from_active_otel_span() -> None:
+    """Один helper даёт логгеру и `current_trace_id`/`current_traceparent` один trace."""
+    from opentelemetry.sdk.trace import TracerProvider  # noqa: PLC0415 - ленивый импорт OTel
+
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+    log = get_logger('test.trace.parity')
+    tracer = TracerProvider().get_tracer('test.trace.parity')
+
+    with tracer.start_as_current_span('active') as span:
+        context = span.get_span_context()
+        trace_id = current_trace_id()
+        trace_parent = current_traceparent()
+        log.info('событие внутри активного спана')
+
+    record = next(item for item in _parse_json_lines(buf) if item['message'] == 'событие внутри активного спана')
+    expected_trace = f'{context.trace_id:032x}'
+    expected_span = f'{context.span_id:016x}'
+    assert trace_id == expected_trace
+    assert record['trace_id'] == expected_trace
+    assert record['span_id'] == expected_span
+    assert trace_parent == f'00-{expected_trace}-{expected_span}-{int(context.trace_flags):02x}'
+    assert current_trace_id() is None
+    assert current_traceparent() is None
+
+
+def test_logger_and_context_share_langchain_span_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Без активного OTel-спана оба consumers берут trace/span из LangChain-контекста."""
+    from opentelemetry.trace import SpanContext, TraceFlags  # noqa: PLC0415 - ленивый импорт OTel
+
+    class _FakeLangChainSpan:
+        def __init__(self, context: SpanContext) -> None:
+            self._context = context
+
+        def get_span_context(self) -> SpanContext:
+            return self._context
+
+    span_context = SpanContext(
+        trace_id=int('a' * 32, 16),
+        span_id=int('b' * 16, 16),
+        is_remote=False,
+        trace_flags=TraceFlags(1),
+    )
+    monkeypatch.setattr(
+        'openinference.instrumentation.langchain.get_current_span',
+        lambda: _FakeLangChainSpan(span_context),
+    )
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+    log = get_logger('test.trace.langchain')
+
+    assert current_trace_id() == 'a' * 32
+    assert current_traceparent() == f'00-{"a" * 32}-{"b" * 16}-01'
+    log.info('событие из LangChain-контекста')
+
+    record = next(item for item in _parse_json_lines(buf) if item['message'] == 'событие из LangChain-контекста')
+    assert record['trace_id'] == 'a' * 32
+    assert record['span_id'] == 'b' * 16

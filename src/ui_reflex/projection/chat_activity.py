@@ -469,7 +469,7 @@ class _ChatActivityMixin:
             self._activity_rows,
             status=self.status,
             waiting=waiting or self.status == RunStatus.AWAITING_DECISION.value,
-            has_tool=_approval_scope(self.approvals),
+            scope=_approval_scope(self.approvals),
             locale=self.locale,
         )
         self.activity_summary = summary

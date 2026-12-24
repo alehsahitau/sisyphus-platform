@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+import pytest
+from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import INVALID_SPAN_CONTEXT, Link, Status, StatusCode
 
-from src.agent_core.agent_tracing import MaskingSpanExporter, attach_masking_exporter, mask_readable_span
-
-if TYPE_CHECKING:
-    import pytest
+from src.agent_core.agent_tracing import (
+    MaskingSpanExporter,
+    attach_masking_exporter,
+    mask_readable_span,
+)
+from src.agent_core.agent_tracing.errors import TracingError
 
 
 def _span(*, description: str = '') -> ReadableSpan:
@@ -141,3 +145,37 @@ def test_nested_dict_attribute_is_masked() -> None:
     raw_source = dict(source.attributes)['payload']
     assert isinstance(raw_source, dict)
     assert raw_source['email'] == 'ivan@example.com'
+
+
+def test_resource_attributes_are_masked_without_mutating_source() -> None:
+    """`ReadableSpan.resource` маскируется тем же контрактом; исходный ресурс не меняется."""
+    resource = Resource.create(
+        {
+            'service.name': 'sisyphus-worker',
+            'deployment.environment': 'prod',
+            'custom.contact': 'ivan@example.com',
+        }
+    )
+    source = ReadableSpan(
+        name='llm.completion',
+        context=INVALID_SPAN_CONTEXT,
+        resource=resource,
+        attributes={'input.value': 'ok'},
+        start_time=0,
+        end_time=1,
+    )
+
+    masked = mask_readable_span(source)
+
+    assert resource.attributes['custom.contact'] == 'ivan@example.com'
+    masked_resource = dict(masked.resource.attributes)
+    assert masked_resource['service.name'] == 'sisyphus-worker'
+    assert masked_resource['deployment.environment'] == 'prod'
+    assert masked_resource['custom.contact'] == '<EMAIL>'
+
+
+def test_attach_masking_fails_closed_when_provider_has_no_processors() -> None:
+    """Без обёрнутого экспортёра настройка падает, а не оставляет экспорт без маски."""
+    provider = TracerProvider()
+    with pytest.raises(TracingError, match='экспортёр'):
+        attach_masking_exporter(provider)

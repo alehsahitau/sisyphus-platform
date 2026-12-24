@@ -267,6 +267,32 @@ def test_conversation_item_exposes_delete_contract() -> None:
     assert 'delete-conversation' in rendered
     assert 'data-conversation-delete' in rendered
     assert 'data-conversation-delete-confirm' in rendered
+    assert (
+        'key:"conv-1"'
+        in _conversation_item(
+            {
+                'conversation_id': 'conv-1',
+                'title': 'Чат',
+                'updated_at': _NOW.strftime('%d.%m %H:%M'),
+                'updated_at_iso': _NOW.isoformat(),
+            }
+        ).render()['props']
+    )
+
+
+def test_conversation_item_key_is_stable_for_foreach() -> None:
+    """Элемент `rx.foreach` с диалогом подтверждения получает ключ по id."""
+    item = {
+        'conversation_id': 'conv-stable',
+        'title': 'Чат',
+        'updated_at': '',
+        'updated_at_iso': '',
+    }
+
+    rendered = _conversation_item(item).render()
+    assert 'key:"conv-stable"' in rendered['props']
+    var_rendered = _conversation_item(rx.Var.create(item)).render()
+    assert any(str(prop).startswith('key:') and 'conversation_id' in str(prop) for prop in var_rendered['props'])
 
 
 def _iter(node: Any) -> Iterator[rx.Component]:

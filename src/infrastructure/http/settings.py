@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 import httpx
 from httpx import ConnectError, Limits, TimeoutException
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from src.infrastructure.config.app_config import BaseAppConfig, ConfigSection
 
@@ -45,6 +45,30 @@ RETRY_EXCEPTIONS: Final[Iterable[type[Exception]]] = (
 
 START_CODE: int = 400
 LAST_CODE: int = 599
+
+#: Дефолты HTTP-политики: единый источник для `HttpConfig` и клиентов без env.
+DEFAULT_TIMEOUT_SEC: float = 10.0
+DEFAULT_ATTEMPTS: int = 3
+DEFAULT_BACKOFF_FACTOR: float = 0.5
+DEFAULT_JITTER_FACTOR: float = 0.2
+
+#: Максимум байт публичного документа, который читает `HttpPublicWeb`.
+PUBLIC_WEB_MAX_BYTES: int = 2_000_000
+
+#: Допустимые MIME-типы публичных документов.
+PUBLIC_WEB_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        'text/html',
+        'text/plain',
+        'text/markdown',
+        'application/json',
+        'application/xml',
+        'text/xml',
+    }
+)
+
+#: User-Agent публичного чтения страниц.
+PUBLIC_WEB_USER_AGENT: str = 'SisyphusPlatform/1.0 (+https://github.com/alehsahitau/sisyphus-platform)'
 
 
 class HttpLimitsSection(ConfigSection):
@@ -88,16 +112,19 @@ class HttpConfig(BaseAppConfig):
         verify_ssl: Проверка SSL-сертификатов.
         retry_statuses: HTTP-статусы, при которых запрос повторяется.
         limits: Ограничения пула соединений.
+        max_response_bytes: Предел тела публичного документа.
+        allowed_mime_types: Разрешённые MIME публичных документов.
+        user_agent: User-Agent исходящих запросов публичного чтения.
     """
 
     model_config = BaseAppConfig.build_config(env_prefix='HTTP_')
 
     config_files: ClassVar[tuple[str, ...]] = ()
 
-    timeout: float = Field(default=10.0, gt=0)
-    attempts: int = Field(default=3, ge=1)
-    backoff_factor: float = Field(default=0.5, ge=0)
-    jitter_factor: float = Field(default=0.2, ge=0)
+    timeout: float = Field(default=DEFAULT_TIMEOUT_SEC, gt=0)
+    attempts: int = Field(default=DEFAULT_ATTEMPTS, ge=1)
+    backoff_factor: float = Field(default=DEFAULT_BACKOFF_FACTOR, ge=0)
+    jitter_factor: float = Field(default=DEFAULT_JITTER_FACTOR, ge=0, le=1)
     verify_ssl: bool = True
     retry_statuses: frozenset[int] = frozenset(
         {
@@ -109,6 +136,18 @@ class HttpConfig(BaseAppConfig):
     )
     limits: HttpLimitsSection = HttpLimitsSection()
     browser: BrowserSection = BrowserSection()
+    max_response_bytes: int = Field(default=PUBLIC_WEB_MAX_BYTES, ge=1024)
+    allowed_mime_types: frozenset[str] = PUBLIC_WEB_MIME_TYPES
+    user_agent: str = Field(default=PUBLIC_WEB_USER_AGENT, min_length=1, max_length=200)
+
+    @field_validator('allowed_mime_types')
+    @classmethod
+    def _normalize_mime_types(cls, value: frozenset[str]) -> frozenset[str]:
+        """Привести MIME к нижнему регистру и запретить пустой allowlist."""
+        normalized = frozenset(item.strip().lower() for item in value if item.strip())
+        if not normalized:
+            raise ValueError('allowed_mime_types не может быть пустым')
+        return normalized
 
     def httpx_limits(self) -> Limits:
         """Собрать `httpx.Limits` по секции `[limits]`.

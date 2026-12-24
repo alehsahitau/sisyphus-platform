@@ -21,17 +21,16 @@ __all__ = ['build_public_web', 'build_web_search_service']
 def build_web_search_service(
     *,
     config: SearchConfig | None = None,
+    http_config: HttpConfig | None = None,
     usage: WebSearchUsagePort,
 ) -> WebSearchService | None:
     """Собрать `WebSearchService` по конфигу или вернуть `None`, если поиск выключен."""
     search_config = config or SearchConfig.load()
+    resolved_http = http_config or HttpConfig.load()
     providers: dict[str, Any] = {}
     if search_config.ddg_available:
         providers['ddg'] = DdgsSearchProvider(
-            timeout_sec=search_config.ddg_timeout_sec,
-            attempts=search_config.ddg_attempts,
-            backoff_factor=search_config.ddg_backoff_factor,
-            jitter_factor=search_config.ddg_jitter_factor,
+            http_config=resolved_http,
             region=search_config.ddg_region,
             safesearch=search_config.ddg_safesearch,
             backend=search_config.ddg_backend,
@@ -42,10 +41,7 @@ def build_web_search_service(
         providers['exa'] = ExaSearchProvider(
             api_key=search_config.exa_api_key_value,
             base_url=search_config.exa_base_url,
-            timeout_sec=search_config.exa_timeout_sec,
-            attempts=search_config.exa_attempts,
-            backoff_factor=search_config.exa_backoff_factor,
-            jitter_factor=search_config.exa_jitter_factor,
+            http_config=resolved_http,
         )
     if not search_config.enabled or not providers:
         return None
@@ -65,7 +61,12 @@ def build_web_search_service(
 def build_public_web(*, config: HttpConfig | None = None) -> PublicWebPort:
     """Собрать HTTP-адаптер публичного веба с браузерным fallback по конфигу."""
     http_config = config or HttpConfig.load()
-    http = HttpPublicWeb(timeout_sec=http_config.timeout)
+    http = HttpPublicWeb(
+        timeout_sec=http_config.timeout,
+        max_bytes=http_config.max_response_bytes,
+        allowed_mime_types=http_config.allowed_mime_types,
+        user_agent=http_config.user_agent,
+    )
     if not http_config.browser.render_js:
         return http
     return RenderedPublicWeb(

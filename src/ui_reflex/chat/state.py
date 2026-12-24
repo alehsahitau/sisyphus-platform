@@ -27,12 +27,18 @@ from typing import TYPE_CHECKING, Any
 import reflex as rx
 
 from src.application.errors import ApplicationError, BusyError
+from src.application.events import RunStatus
 from src.application.identity.user_locale import DEFAULT_LOCALE
 from src.application.shared.query_limits import MAX_EVENT_PAGE, MAX_WORKSPACE_PAGE
 from src.bootstrap import get_app_container
 from src.infrastructure.config.reflex import ReflexSettings
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.chat import agents as chat_agents, feedback as chat_feedback, models as chat_models
+from src.ui_reflex.chat import (
+    agents as chat_agents,
+    branch as chat_branch,
+    feedback as chat_feedback,
+    models as chat_models,
+)
 from src.ui_reflex.chat.activity_state import ActivityUiState
 from src.ui_reflex.chat.conversation import BUSY_STATUSES, FOLLOW_POLICY, ConversationCore
 from src.ui_reflex.i18n import format_short_datetime, resolve, translate_error
@@ -44,6 +50,15 @@ from src.ui_reflex.projection import (
     terminal_restore_notice,
 )
 from src.ui_reflex.projection.chat import approval_receipts_from_events
+from src.ui_reflex.workspace.navigation import (
+    ROOT_ROUTE,
+    SHARE_ROUTE,
+    conversation_route,
+    router_param,
+    router_path,
+    router_route_id,
+    section_route,
+)
 from src.ui_reflex.workspace.sections.errors import execution_unavailable_notice
 
 if TYPE_CHECKING:
@@ -68,20 +83,15 @@ STARTER_PROMPT_KEYS: dict[str, str] = {
     'web': 'chat.welcome.starter_3_prompt',
 }
 
-#: Снимок политики UI-адаптера (`config/reflex.toml`): читается один раз, чтобы
-#: все параметры одного запуска брались из одного источника.
+#: Снимок политики UI-адаптера (`ReflexSettings`: env и дефолты класса): читается
+#: один раз, чтобы все параметры одного запуска брались из одного источника.
 _SETTINGS = ReflexSettings.load()
 
 #: Размер страницы списка разговоров.
 HISTORY_PAGE_SIZE = _SETTINGS.history.page_size
 
 #: Канонический адрес списка чатов; разговор адресуется `/chat/<id>`.
-CHAT_ROUTE = '/chat'
-
-
-def conversation_route(conversation_id: str) -> str:
-    """Адрес разговора: без id — список чатов, с id — конкретный разговор."""
-    return f'{CHAT_ROUTE}/{conversation_id}' if conversation_id else CHAT_ROUTE
+CHAT_ROUTE = section_route('chat')
 
 
 def _share_expiry_label(value: datetime | None, locale: str = DEFAULT_LOCALE) -> str:
@@ -142,6 +152,11 @@ def _sharing_enabled() -> bool:
 class ChatState(ConversationCore, rx.State):
     """Основной чат: проекция, история разговоров и ссылки на них."""
 
+    @classmethod
+    def supports_fork(cls) -> bool:
+        """Основной чат умеет ответвлять диалог."""
+        return True
+
     conversations: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     #: Каталог продуктовых агентов для переключателя welcome: метаданные из application.
     agent_options: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
@@ -165,6 +180,28 @@ class ChatState(ConversationCore, rx.State):
     def show_agent_switcher(self) -> bool:
         """Показывать ли выбор агента: один общий агент не требует переключателя."""
         return len(self.agent_options) > 1
+
+    @rx.var
+    def notice_visible(self) -> bool:
+        """Показывать ли верхнюю плашку notice: inline-исход и HITL её заменяют.
+
+        Пустой текст скрыт. Терминальный сбой/отмена/прерывание уже показаны
+        строкой под репликой пользователя, а пауза HITL с карточками —
+        информационным дублем, поэтому верхний баннер им не нужен.
+        """
+        if not self.notice:
+            return False
+        outcome_statuses = {
+            RunStatus.FAILED.value,
+            RunStatus.CANCELLED.value,
+            RunStatus.INTERRUPTED.value,
+        }
+        if self.status in outcome_statuses and any(item.get('kind') == 'status' for item in self.timeline):
+            return False
+        awaiting_with_cards = (
+            self.status == RunStatus.AWAITING_DECISION.value and bool(self.approvals) and self.notice_kind == 'info'
+        )
+        return not awaiting_with_cards
 
     @rx.var
     def effective_agent_id(self) -> str:
@@ -226,12 +263,24 @@ class ChatState(ConversationCore, rx.State):
         if prompt_key is None:
             return None
         self.draft = resolve(prompt_key, self.locale)
-        return rx.call_script("document.querySelector('[data-chat-input]')?.focus()")
+        return rx.call_script(
+            'document.querySelector(\'[data-chat-surface="main"] [data-chat-input], [data-chat-input]\')?.focus()'
+        )
 
     @rx.event
     def select_agent(self, agent_id: str) -> None:
         """Выбрать агента для следующих ходов, не трогая черновик и ленту."""
         self.selected_agent_id = agent_id
+
+    @rx.event
+    async def start_fork(self, run_id: str) -> Any:
+        """Начать черновик ответвления от финального ответа без записи на сервер.
+
+        Логика и проверка сессии вынесены в `chat.branch`, как и у остальных
+        событий-делегатов; модель, reasoning и агент переживают переход в новый
+        черновик, а серверный разговор создаётся только первым `send`.
+        """
+        return await chat_branch.start_fork(self, run_id)
 
     @rx.event
     def set_history_open(self, value: bool) -> None:
@@ -252,7 +301,7 @@ class ChatState(ConversationCore, rx.State):
             self._reset_after_auth()
             return
         self._principal_user_id = user_id
-        conversation_id = str(dict(self.router.page.params or {}).get('conversation_id') or '')
+        conversation_id = router_param(self.router, 'conversation_id')
         route_is_chat = self._on_chat_route()
         if not route_is_chat:
             # Уход с маршрута чата останавливает наблюдение: открытого разговора
@@ -296,7 +345,7 @@ class ChatState(ConversationCore, rx.State):
                 # Чужой или удалённый разговор не подтверждаем: общий ответ и уход.
                 self._notify(resolve('chat.notice.conversation_unavailable', self.locale), 'error')
                 await self._set_workspace_notice(resolve('chat.notice.conversation_unavailable', self.locale))
-                yield rx.redirect('/history')
+                yield rx.redirect(section_route('history'), replace=True)
 
     def _set_share_notice(self, text: str, kind: str = 'error') -> None:
         """Записать сообщение панели ссылок вместе с тоном."""
@@ -329,7 +378,7 @@ class ChatState(ConversationCore, rx.State):
             self._set_share_notice(resolve('chat.notice.share_create_failed', self.locale))
             return
         origin = str(self.router.url.origin or '').rstrip('/')
-        self.share_url = f'{origin}/share/{token}'
+        self.share_url = f'{origin}{SHARE_ROUTE}/{token}'
         self._set_share_notice(
             resolve(
                 'chat.share.created',
@@ -439,7 +488,7 @@ class ChatState(ConversationCore, rx.State):
             return None
         self._reset_view()
         self.active_conversation = ''
-        if str(self.router.page.path or '') == CHAT_ROUTE:
+        if router_path(self.router) == CHAT_ROUTE:
             return None
         return rx.redirect(CHAT_ROUTE)
 
@@ -495,7 +544,7 @@ class ChatState(ConversationCore, rx.State):
             self._reset_view()
             self.active_conversation = ''
             self._notify(resolve('chat.notice.conversation_deleted', self.locale), 'success')
-            yield rx.redirect(CHAT_ROUTE)
+            yield rx.redirect(CHAT_ROUTE, replace=True)
             return
         self._notify(resolve('chat.notice.conversation_deleted', self.locale), 'success')
 
@@ -655,6 +704,7 @@ class ChatState(ConversationCore, rx.State):
         self._conversation_id = page.conversation.conversation_id
         self._thread_id = page.conversation.thread_id
         self.active_conversation = page.conversation.conversation_id
+        chat_branch.apply_page_branch(self, page)
         self.selected_agent_id = str(getattr(page.conversation, 'agent_id', '') or '')
         ratings = await chat_feedback.load_feedback(
             get_app_container(),
@@ -732,16 +782,17 @@ class ChatState(ConversationCore, rx.State):
     def _on_chat_route(self) -> bool:
         """Текущий маршрут — чат: `/chat` или `/chat/<id>`.
 
-        `router.page.path` — шаблон маршрута (`/chat/[conversation_id]`), поэтому
-        проверяется префикс, а не конкретный URL. Без метаданных маршрута
-        (юнит-фейк) признаком чата остаётся загруженный `conversation_id`.
+        В Reflex 0.12.1 `route_id` (и прежний `page.path`) — matched route
+        pattern (`/chat/[conversation_id]`), поэтому шаблон проверяется по
+        префиксу; браузерный `url.path` — резерв для фейков без `route_id`.
         """
-        page = getattr(self.router, 'page', None)
-        path = str(getattr(page, 'path', '') or '')
+        route = router_route_id(self.router)
+        if route:
+            return route == CHAT_ROUTE or route.startswith(f'{CHAT_ROUTE}/')
+        path = router_path(self.router)
         if path:
             return path == CHAT_ROUTE or path.startswith(f'{CHAT_ROUTE}/')
-        params = dict(getattr(page, 'params', None) or {})
-        return bool(params.get('conversation_id'))
+        return bool(router_param(self.router, 'conversation_id'))
 
     def _on_today_route(self) -> bool:
         """Текущий маршрут — стартовый экран: `/` или `/today`.
@@ -749,30 +800,32 @@ class ChatState(ConversationCore, rx.State):
         Селектор моделей в композере общий с чатом, поэтому каталог нужен и
         здесь: иначе чип «Параметры» открывается без вариантов выбора.
         """
-        page = getattr(self.router, 'page', None)
-        path = str(getattr(page, 'path', '') or '')
-        return path in {'/', '/today'}
+        route = router_route_id(self.router)
+        if route:
+            return route in {ROOT_ROUTE, section_route('today')}
+        return router_path(self.router) in {ROOT_ROUTE, section_route('today')}
 
     def _keeps_live_view(self, conversation_id: str) -> bool:
         """Разговор уже открыт, и наблюдение за его запуском не завершено."""
         return conversation_id == self.active_conversation and bool(self._run_id)
 
-    def _route_to_conversation(self, conversation_id: str) -> Any:
+    def _route_to_conversation(self, conversation_id: str, *, replace: bool = False) -> Any:
         """SPA-переход на адрес открытого разговора; `None` — переход не нужен.
 
         Адрес меняется только у подтверждённого разговора: отказ в доступе или
         пустой id оставляют текущий URL, чтобы не закреплять чужой ресурс.
+        Сравнение идёт с браузерным путём: `route_id` — шаблон маршрута.
         """
         if not conversation_id or self.active_conversation != conversation_id:
             return None
         target = conversation_route(conversation_id)
-        if str(self.router.page.path or '') == target:
+        if router_path(self.router) == target:
             return None
-        return rx.redirect(target)
+        return rx.redirect(target, replace=replace)
 
     def _post_turn_redirect(self, conversation_id: str) -> Any:
-        """Закрепить разговор в адресе основного чата."""
-        return self._route_to_conversation(conversation_id)
+        """Закрепить разговор в адресе основного чата без новой записи истории."""
+        return self._route_to_conversation(conversation_id, replace=True)
 
     async def _set_workspace_notice(self, message: str) -> None:
         """Показать сообщение на странице, куда уводит редирект.

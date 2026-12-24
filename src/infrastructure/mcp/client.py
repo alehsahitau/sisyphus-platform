@@ -20,20 +20,27 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
+import httpcore2
 import httpx2
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import get_default_environment, stdio_client
-from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import ConnectionClosedError, MCPError, RequestTimeoutError, SessionNotFoundError
 
-from src.agent_core.mcp.client import MCPCallResult, MCPClientError, MCPTimeoutError, MCPToolSpec
+from src.agent_core.mcp.client import MCPCallError, MCPCallResult, MCPClientError, MCPTimeoutError, MCPToolSpec
+from src.domain.net_policy import parse_host_ip
+from src.infrastructure.http.url_guard import UrlGuard
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
+    import ssl
+    from collections.abc import Iterable
+
     from src.agent_core.mcp.settings import MCPConfig, MCPServerConfig
 
 _log = get_logger(__name__)
@@ -74,6 +81,160 @@ _MAX_TOOL_DESCRIPTION_CHARS = 4_000
 #: Очередь запросов к одному серверу: ограничивает накопление ожидающих вызовов.
 _MAX_QUEUE_SIZE = 64
 
+#: MCP SDK держит read timeout SSE-потока 300 с, чтобы поток не рвался между событиями.
+_MCP_SSE_READ_TIMEOUT_SEC = 300.0
+
+#: Пределы keep-alive пула httpx2 по умолчанию для одного MCP-клиента.
+_HTTP_MAX_CONNECTIONS = 100
+_HTTP_MAX_KEEPALIVE_CONNECTIONS = 20
+_HTTP_KEEPALIVE_EXPIRY_SEC = 5.0
+
+type _GuardFactory = Callable[[frozenset[str]], UrlGuard]
+
+#: Фабрика pinned-транспорта: подменяется в тестах, чтобы не открывать сеть.
+type _TransportFactory = Callable[..., httpx2.AsyncBaseTransport]
+
+
+def _new_url_guard(extra_allowed_hosts: frozenset[str]) -> UrlGuard:
+    """Собрать `UrlGuard` с тестовыми исключениями хостов."""
+    return UrlGuard(extra_allowed_hosts=extra_allowed_hosts)
+
+
+def _host_key(host: str) -> str:
+    """Нормализовать хост для ключа pinning'а: IDNA, регистр, скобки, точка."""
+    normalized = host.strip().strip('[]').rstrip('.').casefold()
+    parsed = parse_host_ip(normalized)
+    if parsed is not None:
+        return str(parsed)
+    if normalized.isascii():
+        return normalized
+    try:
+        return normalized.encode('idna').decode('ascii')
+    except UnicodeError as exc:
+        _log.debug('хост не приводится к IDNA', extra={'error_type': type(exc).__name__})
+        return normalized
+
+
+class _PinnedNetworkBackend(httpcore2.AsyncNetworkBackend):
+    """TCP-бэкенд, подставляющий проверенный IP вместо повторного DNS-резолва.
+
+    Имя хоста приходит из origin запроса; `httpcore2` выполняет TLS отдельно с
+    `server_hostname` исходного хоста, а `Host` строит `httpx2` по URL, поэтому
+    pinning меняет только TCP-адрес, не ослабляя проверку сертификата.
+    """
+
+    def __init__(
+        self,
+        *,
+        pins: Mapping[str, tuple[str, ...]],
+        backend: httpcore2.AsyncNetworkBackend | None = None,
+    ) -> None:
+        self._pins = {_host_key(host): tuple(dict.fromkeys(addresses)) for host, addresses in pins.items()}
+        self._backend = backend if backend is not None else httpcore2.AutoBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,  # noqa: ASYNC109 - сигнатура httpcore2 AsyncNetworkBackend
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore2.SOCKET_OPTION] | None = None,
+    ) -> httpcore2.AsyncNetworkStream:
+        """Подключиться только к проверенным IP хоста, перебирая их при отказе."""
+        addresses = self._pins.get(_host_key(host), ())
+        if not addresses:
+            raise httpcore2.ConnectError('MCP: хост соединения не закреплён')
+        last_error: Exception | None = None
+        for address in addresses:
+            try:
+                return await self._backend.connect_tcp(
+                    address,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore2.ConnectError, httpcore2.ConnectTimeout, OSError) as exc:
+                _log.debug('pinned IP не принял соединение', extra={'error_type': type(exc).__name__})
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise httpcore2.ConnectError('MCP: не удалось подключиться к проверенным адресам')
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,  # noqa: ASYNC109 - сигнатура httpcore2 AsyncNetworkBackend
+        socket_options: Iterable[httpcore2.SOCKET_OPTION] | None = None,
+    ) -> httpcore2.AsyncNetworkStream:
+        """Запретить unix-сокеты: MCP-транспорт работает только по HTTP(S)."""
+        del path, timeout, socket_options
+        raise httpcore2.ConnectError('MCP: unix-сокеты не используются')
+
+    async def sleep(self, seconds: float) -> None:
+        """Передать паузу внутреннему бэкенду."""
+        await self._backend.sleep(seconds)
+
+
+class _PinnedHTTPTransport(httpx2.AsyncHTTPTransport):
+    """Транспорт httpx2 с pinned-пулом без прокси и env-настроек.
+
+    Наследуемые `handle_async_request`/`aclose` используют только `_pool`,
+    поэтому переопределяется лишь создание пула с сетевым бэкендом.
+    """
+
+    def __init__(
+        self,
+        *,
+        pins: Mapping[str, tuple[str, ...]],
+        network_backend: httpcore2.AsyncNetworkBackend | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        resolved_ssl = ssl_context if ssl_context is not None else httpcore2.default_ssl_context(_trust_env=False)
+        self._pool = httpcore2.AsyncConnectionPool(
+            ssl_context=resolved_ssl,
+            max_connections=_HTTP_MAX_CONNECTIONS,
+            max_keepalive_connections=_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+            keepalive_expiry=_HTTP_KEEPALIVE_EXPIRY_SEC,
+            http1=True,
+            http2=False,
+            network_backend=_PinnedNetworkBackend(pins=pins, backend=network_backend),
+        )
+
+
+def _build_pinned_http_client(
+    *,
+    pins: Mapping[str, tuple[str, ...]],
+    headers: Mapping[str, str] | None,
+    timeout: httpx2.Timeout,
+    transport_factory: _TransportFactory | None = None,
+    network_backend: httpcore2.AsyncNetworkBackend | None = None,
+) -> httpx2.AsyncClient:
+    """Создать `httpx2.AsyncClient` с pinned-транспортом и дефолтами MCP SDK."""
+    transport = (
+        _PinnedHTTPTransport(pins=pins, network_backend=network_backend)
+        if transport_factory is None
+        else transport_factory(pins=pins, network_backend=network_backend)
+    )
+    # `trust_env=False` и явный `transport` исключают прокси из окружения,
+    # которые обошли бы pinning; redirects ведёт `stream_within_origin` SDK.
+    return httpx2.AsyncClient(
+        headers=dict(headers) if headers else None,
+        timeout=timeout,
+        transport=transport,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+async def _resolve_pinned_hosts(guard: UrlGuard, url: str) -> dict[str, tuple[str, ...]]:
+    """Получить pinned IP проверенного хоста для сетевого бэкенда."""
+    addresses = await guard.resolve_public_hosts(url)
+    if not addresses:
+        raise MCPClientError('MCP-сервер: хост URL не разрешился')
+    host = _host_key(httpx2.URL(url).raw_host.decode('ascii'))
+    return {host: addresses}
+
 
 @dataclass(slots=True)
 class _Request:
@@ -95,6 +256,10 @@ class _ServerWorker:
 
     config: MCPServerConfig
     token: str | None = None
+    extra_allowed_hosts: frozenset[str] = frozenset()
+    transport_factory: _TransportFactory | None = None
+    network_backend: httpcore2.AsyncNetworkBackend | None = None
+    guard_factory: _GuardFactory = _new_url_guard
     _queue: asyncio.Queue[_Request | None] = field(default_factory=lambda: asyncio.Queue(maxsize=_MAX_QUEUE_SIZE))
     _ready: asyncio.Event = field(default_factory=asyncio.Event)
     _task: asyncio.Task[None] | None = None
@@ -189,9 +354,17 @@ class _ServerWorker:
         try:
             await asyncio.wait_for(self._ready.wait(), timeout=self.config.timeout_sec)
         except TimeoutError as exc:
-            raise MCPClientError(f'MCP-сервер {self.config.name!r} не ответил на initialize') from exc
+            raise MCPTimeoutError(
+                f'MCP-сервер {self.config.name!r} не ответил на initialize',
+                started=False,
+            ) from exc
         if self._error is not None:
-            raise MCPClientError(f'MCP-сервер {self.config.name!r} недоступен: {type(self._error).__name__}')
+            raise MCPCallError(
+                f'MCP-сервер {self.config.name!r} недоступен: {type(self._error).__name__}',
+                code='unavailable',
+                retryable=True,
+                started=False,
+            ) from self._error
 
     async def _run(self) -> None:
         """Владеть соединением и обслуживать очередь запросов."""
@@ -235,6 +408,9 @@ class _ServerWorker:
                 env=env,
             )
             return await stack.enter_async_context(stdio_client(params, errlog=sys.stderr))
+        guard = self.guard_factory(self.extra_allowed_hosts)
+        url = guard.validate(server.url or '')
+        pins = await _resolve_pinned_hosts(guard, url)
         headers: dict[str, str] = {}
         token = self.token
         if not token and server.bearer_token_env:
@@ -243,12 +419,19 @@ class _ServerWorker:
             headers['Authorization'] = f'Bearer {token}'
         elif server.bearer_token_env:
             raise MCPClientError(f'Не задан токен MCP-сервера {server.name!r}: {server.bearer_token_env}')
-        http_client = create_mcp_http_client(
+        timeout = httpx2.Timeout(
+            server.timeout_sec,
+            read=max(server.timeout_sec, _MCP_SSE_READ_TIMEOUT_SEC),
+        )
+        http_client = _build_pinned_http_client(
+            pins=pins,
             headers=headers or None,
-            timeout=httpx2.Timeout(server.timeout_sec),
+            timeout=timeout,
+            transport_factory=self.transport_factory,
+            network_backend=self.network_backend,
         )
         stack.push_async_callback(http_client.aclose)
-        read, write = await stack.enter_async_context(streamable_http_client(server.url or '', http_client=http_client))
+        read, write = await stack.enter_async_context(streamable_http_client(url, http_client=http_client))
         return read, write
 
     async def _serve(self, session: ClientSession) -> None:
@@ -333,14 +516,103 @@ async def _list_all_tools(session: ClientSession) -> list[MCPToolSpec]:
     return specs
 
 
-async def _call_tool(session: ClientSession, tool: str, arguments: Mapping[str, Any] | None) -> MCPCallResult:
-    """Вызвать инструмент и нормализовать контент."""
-    result = await session.call_tool(tool, arguments=dict(arguments or {}))
+def _normalize_mcp_error(exc: MCPError) -> MCPCallError:
+    """Свести JSON-RPC-ошибку сервера к стабильному не-retryable коду.
+
+    `INVALID_PARAMS`/`INVALID_REQUEST` — ошибка аргументов; `METHOD_NOT_FOUND`
+    и прочие коды сервера — `mcp_error`. Запрос дошёл до сервера, но side
+    effect не подтверждён как выполненный: повтор без исправления бессмыслен.
+    """
+    if exc.code in {types.INVALID_PARAMS, types.INVALID_REQUEST}:
+        return MCPCallError(
+            'MCP-сервер отклонил аргументы вызова',
+            code='invalid_argument',
+            retryable=False,
+            started=True,
+        )
+    if exc.code == types.URL_ELICITATION_REQUIRED:
+        return MCPCallError(
+            'MCP-сервер требует дополнительный ввод',
+            code='input_required',
+            retryable=False,
+            started=True,
+        )
+    return MCPCallError('MCP-сервер вернул ошибку вызова', code='mcp_error', retryable=False, started=True)
+
+
+def _normalize_session_error(exc: Exception) -> MCPClientError | None:  # noqa: PLR0911 - явная классификация типов ошибок SDK
+    """Свести исключение сессии SDK к нормализованному `MCPCallError`/таймауту."""
+    if isinstance(exc, RequestTimeoutError):
+        return MCPTimeoutError('MCP-сервер не ответил вовремя', started=True)
+    if isinstance(exc, ConnectionClosedError):
+        return MCPCallError(
+            'MCP-соединение закрылось до ответа',
+            code='unavailable',
+            retryable=True,
+            started=True,
+        )
+    if isinstance(exc, SessionNotFoundError):
+        return MCPCallError(
+            'MCP-сервер потерял сессию',
+            code='mcp_error',
+            retryable=False,
+            started=True,
+        )
+    if isinstance(exc, MCPError):
+        return _normalize_mcp_error(exc)
+    # SDK 2.4.0 без `allow_input_required` сообщает о таком результате
+    # через RuntimeError; интерактивный ввод вне политики инструментов.
+    if isinstance(exc, RuntimeError) and 'InputRequiredResult' in str(exc):
+        return MCPCallError(
+            'MCP-сервер требует дополнительный ввод; такой вызов не поддерживается',
+            code='input_required',
+            retryable=False,
+            started=True,
+        )
+    if isinstance(exc, TimeoutError | httpx2.TimeoutException):
+        return MCPTimeoutError('MCP-сервер не ответил вовремя', started=True)
+    if isinstance(exc, (httpx2.HTTPError, OSError, ExceptionGroup)):
+        return MCPCallError(
+            'MCP-транспорт недоступен',
+            code='unavailable',
+            retryable=True,
+            started=True,
+        )
+    return None
+
+
+def _require_call_tool_result(result: object) -> types.CallToolResult:
+    """Принять только обычный `CallToolResult`; интерактивный ввод — вне политики."""
+    if isinstance(result, types.InputRequiredResult):
+        raise MCPCallError(
+            'MCP-сервер требует дополнительный ввод; такой вызов не поддерживается',
+            code='input_required',
+            retryable=False,
+            started=True,
+        )
     if not isinstance(result, types.CallToolResult):
-        # Интерактивный сценарий (доп. ввод/claim) вне политики инструментов.
-        raise MCPClientError('MCP-сервер требует дополнительный ввод; такой вызов не поддерживается')
+        # Claimed-результат расширения вне нашей политики инструментов.
+        raise MCPCallError(
+            'MCP-сервер вернул неподдерживаемый результат вызова',
+            code='mcp_error',
+            retryable=False,
+            started=True,
+        )
+    return result
+
+
+async def _call_tool(session: ClientSession, tool: str, arguments: Mapping[str, Any] | None) -> MCPCallResult:
+    """Вызвать инструмент и нормализовать ошибки SDK и контент."""
+    try:
+        result = await session.call_tool(tool, arguments=dict(arguments or {}))
+    except Exception as exc:
+        normalized = _normalize_session_error(exc)
+        if normalized is None:
+            raise
+        raise normalized from exc
+    call_result = _require_call_tool_result(result)
     parts: list[str] = []
-    for block in result.content:
+    for block in call_result.content:
         block_type = getattr(block, 'type', '')
         if block_type == 'text':
             parts.append(str(getattr(block, 'text', '')))
@@ -358,14 +630,14 @@ async def _call_tool(session: ClientSession, tool: str, arguments: Mapping[str, 
                 else str(block)
             )
     text = '\n'.join(part for part in parts if part)
-    if not text and result.structured_content:
-        text = _bounded_json_text(result.structured_content)
+    if not text and call_result.structured_content:
+        text = _bounded_json_text(call_result.structured_content)
     if len(text) > MAX_MCP_RESULT_CHARS:
         text = text[:MAX_MCP_RESULT_CHARS] + '\n[truncated: MCP result too large]'
-    structured = _bounded_structured(result.structured_content)
+    structured = _bounded_structured(call_result.structured_content)
     return MCPCallResult(
         text=text,
-        is_error=bool(result.is_error),
+        is_error=bool(call_result.is_error),
         structured=structured,
     )
 
@@ -441,16 +713,34 @@ def _clip(value: Any, *, depth: int, budget: list[int]) -> tuple[Any, bool]:  # 
 class MCPClientManager:
     """Ленивый менеджер MCP-серверов: один worker-task на сервер."""
 
-    def __init__(self, config: MCPConfig, *, token: str | None = None) -> None:
+    def __init__(
+        self,
+        config: MCPConfig,
+        *,
+        token: str | None = None,
+        extra_allowed_hosts: frozenset[str] = frozenset(),
+        transport_factory: _TransportFactory | None = None,
+        network_backend: httpcore2.AsyncNetworkBackend | None = None,
+        guard_factory: _GuardFactory = _new_url_guard,
+    ) -> None:
         """Сохранить конфиг и создать ленивые worker'ы.
 
         Args:
             config: Серверы и таймауты.
             token: Прямой Bearer-токен (пользовательская сессия). Не пишется в лог
                 и не сохраняется: менеджер живёт только на один вызов.
+            extra_allowed_hosts: Исключения SSRF-гарда только для тестов и
+                локальной разработки; в production пуст.
+            transport_factory: Подмена фабрики pinned-транспорта для тестов.
+            network_backend: Подмена сетевого бэкенда (fake-соединения в тестах).
+            guard_factory: Сборщик `UrlGuard`; подменяется в тестах резолвера.
         """
         self._config = config
         self._token = token
+        self._extra_allowed_hosts = extra_allowed_hosts
+        self._transport_factory = transport_factory
+        self._network_backend = network_backend
+        self._guard_factory = guard_factory
         self._servers = {server.name: server for server in config.servers}
         self._workers: dict[str, _ServerWorker] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -491,7 +781,14 @@ class MCPClientManager:
         async with lock:
             worker = self._workers.get(server)
             if worker is None:
-                worker = _ServerWorker(config=config, token=self._token)
+                worker = _ServerWorker(
+                    config=config,
+                    token=self._token,
+                    extra_allowed_hosts=self._extra_allowed_hosts,
+                    transport_factory=self._transport_factory,
+                    network_backend=self._network_backend,
+                    guard_factory=self._guard_factory,
+                )
                 worker.start()
                 self._workers[server] = worker
             return worker

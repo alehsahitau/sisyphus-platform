@@ -109,3 +109,34 @@ async def test_find_issue_returns_none_for_empty_search() -> None:
     client = _client(lambda _request: httpx.Response(200, json={'items': []}))
 
     assert await client.find_issue(marker='sisyphus-op:abc') is None
+
+
+def test_support_config_rejects_http_api_url() -> None:
+    """PAT не может уйти по открытому HTTP: `api_url` обязан быть HTTPS."""
+    from src.infrastructure.config.support import GithubSection, SupportConfig  # noqa: PLC0415 - конфиг проверяется точечно
+
+    with pytest.raises(ValueError, match='https'):
+        GithubSection(api_url='http://api.github.com')
+    with pytest.raises(ValueError, match='https'):
+        SupportConfig(github=GithubSection(api_url='http://127.0.0.1:8080'))
+
+    section = GithubSection(api_url='https://github.enterprise/api/v3/')
+    assert section.api_url == 'https://github.enterprise/api/v3'
+
+
+def test_github_client_rejects_http_api_url() -> None:
+    """Прямой клиент тоже не принимает HTTP-endpoint."""
+    with pytest.raises(ValueError, match='https'):
+        GitHubIssuesClient(token=_TOKEN, repo=_REPO, api_url='http://api.github.test')
+
+
+async def test_github_client_reuses_trust_env_false_client() -> None:
+    """Клиент один на адаптер, не читает proxy env и закрывается явно."""
+    client = _client(lambda _request: httpx.Response(200, json={'items': []}))
+
+    http_client = client._client()
+
+    assert http_client._trust_env is False
+    assert client._client() is http_client
+    await client.aclose()
+    assert http_client.is_closed

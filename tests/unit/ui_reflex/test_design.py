@@ -42,6 +42,7 @@ from src.ui_reflex.design.theme import (
     build_theme,
     composer_field_css,
     dark_tokens_css,
+    geometry_style,
     motion_style,
     page_background_css,
     radius_style,
@@ -237,9 +238,39 @@ def test_motion_stylesheet_is_wired_and_respects_reduced_motion() -> None:
     assert 'var(--sis-motion-easing)' in motion
     assert '400ms' not in motion
     assert 'motion_style(UI)' in app
+    assert 'geometry_style(UI)' in app
     assert '/motion.css' in app
     assert '.welcome-in' in reduced
     assert 'animation: none' in reduced
+    assert '64px' not in motion
+    assert '8px' not in motion
+    assert 'var(--sis-size-composer)' in motion
+    assert 'var(--sis-space-sm)' in motion
+
+
+def test_geometry_style_feeds_static_assets_from_config() -> None:
+    """Ассеты берут толщину, радиусы и размеры из объявленных переменных."""
+    ui = UiConfig()
+    style = geometry_style(ui)
+    anchors = (_ROOT / 'assets' / 'anchors.css').read_text(encoding='utf-8')
+
+    assert style == {
+        '--sis-border-hairline': ui.borders.hairline,
+        '--sis-border-focus': ui.borders.focus,
+        '--sis-border-accent': ui.borders.accent,
+        '--sis-radius-control': ui.radii.control,
+        '--sis-radius-card': ui.radii.card,
+        '--sis-radius-pill': ui.radii.pill,
+        '--sis-space-xs': ui.spacing.gap_xs,
+        '--sis-space-sm': ui.spacing.gap_sm,
+        '--sis-size-composer': ui.sizes.composer_height,
+        '--sis-size-row': ui.sizes.row,
+    }
+    assert 'var(--sis-border-accent)' in anchors
+    assert 'var(--sis-motion-fast)' in anchors
+    assert 'var(--sis-motion-easing)' in anchors
+    assert '3px' not in anchors
+    assert '120ms' not in anchors
 
 
 def test_motion_style_matches_stylesheet_contract() -> None:
@@ -510,6 +541,8 @@ _TOKENISED_LITERALS: tuple[tuple[str, str], ...] = (
     (r"padding='0\.75rem'", 'LAYOUT.drawer_padding'),
     (r"width='22rem'", 'COMPONENTS.popover_width'),
     (r"width='3px'", 'BORDERS.accent'),
+    (r"line_height='1(?:\.\d+)?'", 'TYPE/line-height token'),
+    (r'\.15s\s+ease', 'MOTION'),
 )
 
 #: Маркер осознанного исключения: строка пропускается и попадает в вывод.
@@ -647,12 +680,14 @@ def test_shortcuts_asset_declares_dom_contract() -> None:
         'data-nav-target',
         'data-action',
         'data-chat-panel',
+        'data-chat-surface',
         'data-chat-input',
         'data-approvals',
         'data-conversation',
     ):
         assert attribute in source
         assert attribute in markup
+    assert 'data-chat-surface="main"' in source
 
 
 def test_shortcuts_map_matches_python_constant() -> None:
@@ -682,9 +717,12 @@ def test_rxconfig_wires_theme_through_plugin() -> None:
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(('SISYPHUS_UI_', 'SISYPHUS_REFLEX_')) and key != 'APP_CONFIG_DIR'
+        if not key.startswith(('SISYPHUS_UI_', 'SISYPHUS_REFLEX_'))
+        and key not in {'APP_CONFIG_DIR', 'SISYPHUS_CORS_ALLOWED_ORIGINS'}
     }
     code = (
+        'from src.infrastructure.config import env as env_module\n'
+        'env_module.load_env_file = lambda: ()\n'
         'import rxconfig\n'
         'import src.ui_reflex.app as app_module\n'
         'from reflex_components_radix.plugin import RadixThemesPlugin\n'
@@ -749,9 +787,11 @@ def test_composer_field_css_keeps_scrollbar_and_placeholder_visible() -> None:
     assert 'var(--sis-text-placeholder)' in placeholder.group(1)
     # `::-webkit-scrollbar` выключает overlay-полосу: иначе прокрутка невидима.
     assert scrollbar is not None
-    assert 'width:8px' in scrollbar.group(1)
+    assert 'width:var(--sis-space-sm)' in scrollbar.group(1)
+    assert 'height:var(--sis-space-sm)' in scrollbar.group(1)
     assert thumb is not None
     assert 'var(--sis-border-strong)' in thumb.group(1)
+    assert 'border-radius:var(--sis-radius-pill)' in thumb.group(1)
 
 
 def test_composer_field_keeps_focus_ring_disabled() -> None:

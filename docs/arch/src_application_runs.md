@@ -56,6 +56,8 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 | `cancel_requested_at` | Время запроса отмены |
 | `required_credentials` | Несекретные имена ключей для resume (`llm:<provider>`, `mcp:<server>`); значения не хранятся |
 | `error_code` / `error_message` | Типизированная ошибка `failed` |
+| `trace_id` | 32-hex trace id accept-спана/финализации; resume не затирает сохранённый (`COALESCE`) |
+| `trace_parent` | W3C traceparent accept-спана (`00-<32hex>-<16hex>-<2hex>`); worker передаёт его в `run_span_context` для дочерних спанов; resume/finalize не затирают сохранённый |
 | `finished_at` | Момент терминального статуса |
 
 `command_fingerprint` хранится в `app.runs`, но не входит в `RunRecord`: это
@@ -100,7 +102,9 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
    с тем же ключом безопасен). Повтор не перезаписывает `prompt`; `secrets`
    дозаполняются, пока запуск ещё `accepted` и ключей нет. Пустой `prompt` —
    терминальная валидация порта (в PostgreSQL дополнительно CHECK
-   `length(prompt) > 0`).
+   `length(prompt) > 0`). Внутри accept-спана (если UI-трейсинг включён)
+   снимаются `trace_parent` и `trace_id` и сохраняются вместе с запуском;
+   повтор возвращает уже сохранённые значения и не затирает их.
 2. **Fingerprint команды.** При непустом `idempotency_key` вместе с запуском
    сохраняется `app.runs.command_fingerprint` — SHA-256 структурной части
    команды (разговор, `thread_id`, разрешённый агент, текст хода, `command`,
@@ -380,10 +384,14 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 `db/migrations/010_runs/010_durable_runs.sql` + `030_worker_inputs.sql` +
 `040_runs_lifecycle/010_run_lifecycle.sql` + `040_run_secrets.sql` +
 `140_runs/010_run_command_fingerprint.sql` +
-`190_runs_resume_count/010_run_resume_count.sql`:
+`190_runs_resume_count/010_run_resume_count.sql` +
+`260_run_trace_id/010_run_trace_id.sql` +
+`300_run_trace_parent/010_run_trace_parent.sql`:
 
 - `app.runs` — статус/lease/idempotency, `command_fingerprint`, `resume_count`,
-  CHECK на статусы, `last_seq >= -1`;
+  CHECK на статусы, `last_seq >= -1`, nullable `trace_id` (32 hex) и
+  `trace_parent` (W3C `00-<32hex>-<16hex>-<2hex>`); оба trace-поля обновляются
+  через `COALESCE`, чтобы resume/finalize не затирали сохранённое;
 - уникальный `(conversation_id, idempotency_key)`; частичный Q1-индекс;
 - `cancel_requested_at`; индекс `(status, lease_expires_at)`;
 - `app.run_events (run_id, seq)` PK + уникальный `event_id`; append и terminal
@@ -457,9 +465,10 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 Терминальные реакции подсистем собраны в `CompositeRunTerminalHook`
 (`runs/terminal_hooks.py`): каждый хук (`GoalProgressService`,
 `ResearchProgressService`) вызывается независимо, ошибка одного логируется и
-не отменяет остальные и уже зафиксированный финал. Memory jobs для
-`execution_class='research'` не ставятся ни worker'ом, ни reconcile-выборкой
-`list_completed_without_job`.
+не отменяет остальные и уже зафиксированный финал. Куратор памяти читает
+только `completed`-run'ы обычных `chat`-разговоров: `execution_class='research'`
+и удалённые разговоры исключены из его выборки (`list_runs_for_curation`,
+`list_due_users`).
 
 `GetRunResumePlanQuery` восстанавливает безопасное продолжение после сбоя
 между записью решений и `resume`: для `awaiting_decision` собирает решения
@@ -509,7 +518,7 @@ capability на чтение; он не даёт доступа к запуск�
 | Операция | SQL-механика |
 |---|---|
 | `create` | `INSERT ... ON CONFLICT (conversation_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING` |
-| `accept_with_input` | Одна транзакция: `INSERT ... ON CONFLICT DO NOTHING` запуска и `app.run_inputs` с колонкой `required_credentials`; при повторе — `SELECT ... FOR UPDATE` по ключу, сверка `command_fingerprint` и возврат зафиксированного статуса. С `conn` выполняется в уже открытой транзакции приёма (вложенный `conn.transaction()` — savepoint), без него открывает и коммитит свою |
+| `accept_with_input` | Одна транзакция: `INSERT ... ON CONFLICT DO NOTHING` запуска и `app.run_inputs` с колонкой `required_credentials` (и `trace_parent`/`trace_id`); при повторе — `SELECT ... FOR UPDATE` по ключу, сверка `command_fingerprint` и возврат зафиксированного статуса. С `conn` выполняется в уже открытой транзакции приёма (вложенный `conn.transaction()` — savepoint), без него открывает и коммитит свою |
 | `claim` | Один `UPDATE ... WHERE status <> ALL(terminal) AND (leased_by IS NULL OR leased_by = $worker OR lease_expires_at <= now) RETURNING`; при лимите — `pg_advisory_xact_lock` по `user_id` до счётчика |
 | `heartbeat` | `UPDATE ... WHERE leased_by = $worker AND status = 'running' AND attempt = $attempt RETURNING` |
 | `heartbeat_status` | Один `UPDATE app.runs SET lease_expires_at=..., updated_at=... WHERE run_id=$id AND leased_by=$worker AND status='running' AND ($attempt IS NULL OR attempt=$attempt) RETURNING cancel_requested_at IS NOT NULL, steer_requested_at IS NOT NULL, EXISTS(SELECT 1 FROM app.deleted_users WHERE user_id=r.user_id)` (см. `RunHeartbeatStatus`) |
@@ -543,7 +552,7 @@ reconcile и `cancel_pending`, поэтому статус и redaction не р�
 | `SISYPHUS_WORKER_CLAIM_BATCH` | `5` | Кандидатов за однопроходный `tick`; `run_forever` ограничен свободными слотами |
 | `SISYPHUS_WORKER_MAX_CONCURRENT_RUNS` | `4` | Запусков одновременно в одном процессе |
 | `SISYPHUS_MAX_ACTIVE_RUNS_PER_USER` | `5` | `running` одного пользователя; остальные ждут в `accepted` (`0` — без лимита) |
-| `SISYPHUS_WORKER_ALLOW_MULTIPLE` | `false` | Несколько run-worker'ов на одной БД; memory-worker остаётся один |
+| `SISYPHUS_WORKER_ALLOW_MULTIPLE` | `false` | Несколько run-worker'ов на одной БД; memory-worker (куратор) остаётся один |
 | `SISYPHUS_WORKER_LOCK_DSN` | DSN пула | Прямой DSN для advisory lock (обязателен при PgBouncer) |
 | `SISYPHUS_WORKER_DRAIN_SECONDS` | `30` | Ожидание активных запусков после SIGTERM |
 | `SISYPHUS_WORKER_DELTA_FLUSH_MS` | `100` | Потолок паузы между записями батчированных дельт, мс; `0` — только порог символов |

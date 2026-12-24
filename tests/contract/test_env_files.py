@@ -48,6 +48,7 @@ _NOT_IN_TEMPLATES = {
     'BACKUP_DIR': 'каталог копий для shell-скриптов, а не настройка приложения',
     'EXA_API_KEY': 'алиас SEARCH_EXA_API_KEY; в шаблоне описан комментарием',
     'LOADTEST_LATENCY_SEC': 'параметр нагрузочного стенда (compose.loadtest.yml)',
+    'SISYPHUS_BACKEND_PORT': 'порт 8913 задаёт rxconfig.py по умолчанию; переопределяется только процессом',
     'SISYPHUS_LAN_HOST': 'адрес LAN-стенда для scripts/dev/lan_run.py',
     'SISYPHUS_UI_REPLICAS': 'число реплик dev-стека (scripts/dev/dev_stack.py)',
     'UI_REPLICAS': 'алиас SISYPHUS_UI_REPLICAS для dev-стека',
@@ -428,6 +429,25 @@ def test_local_template_keeps_ollama_defaults_opt_in() -> None:
     # Assert
     assert opt_in_keys.isdisjoint(active), f'активные ключи Ollama в шаблоне: {sorted(opt_in_keys & active)}'
     assert opt_in_keys <= _keys(sample)
+
+
+def test_local_template_keeps_ui_perimeter_on_8913_only() -> None:
+    """Шаблон не тянет legacy :3000 и не дублирует дефолтный порт rxconfig."""
+    # Arrange
+    sample = _ENV_DIR / '.env.local.sample'
+    text = sample.read_text(encoding='utf-8')
+
+    # Act
+    active = set(re.findall(r'^([A-Z][A-Z0-9_]*(?:__[A-Z0-9_]+)*)=', text, re.MULTILINE))
+    keys = _keys(sample)
+
+    # Assert
+    assert 'http://localhost:8913,http://127.0.0.1:8913' in text
+    assert ':3000' not in text
+    assert 'SISYPHUS_BACKEND_PORT' not in keys
+    assert 'SISYPHUS_BACKEND_PORT' not in active
+    assert 'PERSISTENCE_SCHEMA_NAME' not in keys
+    assert 'PERSISTENCE_ALLOW_IN_MEMORY_FALLBACK' not in keys
 
 
 def test_template_secrets_are_placeholders_or_ciphertext() -> None:

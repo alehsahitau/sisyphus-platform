@@ -139,7 +139,7 @@ class ModelArgsSection(ConfigSection):
 
 
 class ReasoningCapabilitySection(ConfigSection):
-    """Ручное переопределение reasoning-возможностей модели.
+    """Ручное переопределение возможностей модели.
 
     Заполняется, когда live API провайдера не отдаёт capability-метаданные
     (например, OpenAI `/models`) или когда нужна политика стенда.
@@ -150,6 +150,9 @@ class ReasoningCapabilitySection(ConfigSection):
         default: Уровень по умолчанию, если известен.
         toggle: Можно ли выключить thinking.
         budget: Диапазон thinking-токенов `(min, max)`, если провайдер его задаёт.
+        context_window: Максимальное входное окно модели в токенах.
+        vision: Поддержка изображений на входе: `True`/`False`/`None` (неизвестно).
+        tools: Поддержка вызова инструментов: `True`/`False`/`None` (неизвестно).
     """
 
     supported: bool | None = None
@@ -157,6 +160,9 @@ class ReasoningCapabilitySection(ConfigSection):
     default: str | None = None
     toggle: bool | None = None
     budget: tuple[int, int] | None = None
+    context_window: int | None = Field(default=None, gt=0)
+    vision: bool | None = None
+    tools: bool | None = None
 
     @model_validator(mode='after')
     def _validate_capability(self) -> ReasoningCapabilitySection:

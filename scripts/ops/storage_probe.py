@@ -3,7 +3,8 @@
 Скрипт пишет короткий технический объект, сравнивает прочитанные байты и
 удаляет его. Ключи и endpoint не печатаются. Коды возврата: 0 — все три
 операции успешны, 1 — проверка или удаление не удались, 2 — ошибка
-конфигурации.
+конфигурации. Подключение берётся из общего `StorageConfig`, как у приложения
+и `storage_init`.
 
 Пример:
     STORAGE_S3__ENDPOINT_URL=http://127.0.0.1:8333 \
@@ -39,12 +40,12 @@ _OK = 0
 _FAILED = 1
 _CONFIG_ERROR = 2
 
-#: Префикс пробных объектов: не пересекается с документами пользователей.
+#: Префикс пробных объектов: не пересекается с пользовательскими `users/`.
 _PROBE_PREFIX = '_probe/'
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    """Разобрать аргументы CLI; значения по умолчанию — из env."""
+    """Разобрать аргументы CLI; значения по умолчанию — из окружения."""
     parser = argparse.ArgumentParser(
         prog='storage_probe.py',
         description='Проверить S3-хранилище пробником put/get/delete.',
@@ -66,7 +67,6 @@ def _config_from_args(args: argparse.Namespace) -> StorageConfig:
         access_key=args.access_key,
         secret_key=args.secret_key,
         region=args.region,
-        timeout=args.timeout,
     )
 
 
@@ -77,7 +77,7 @@ def _probe_body() -> bytes:
 
 def _delete_probe(client: Any, config: StorageConfig, key: str) -> None:
     """Удалить пробный объект, чтобы проверка не оставляла мусор."""
-    client.delete_object(Bucket=config.bucket, Key=key)
+    client.delete_object(Bucket=config.s3.bucket, Key=key)
     print('delete: ok', flush=True)
 
 
@@ -86,16 +86,17 @@ def _run_probe(client: Any, config: StorageConfig) -> int:
     key = f'{_PROBE_PREFIX}{uuid.uuid4().hex}.txt'
     body = _probe_body()
     created = False
+    received = b''
     try:
         client.put_object(
-            Bucket=config.bucket,
+            Bucket=config.s3.bucket,
             Key=key,
             Body=body,
             ContentType='text/plain',
         )
         created = True
         print('put: ok', flush=True)
-        response = client.get_object(Bucket=config.bucket, Key=key)
+        response = client.get_object(Bucket=config.s3.bucket, Key=key)
         received = response['Body'].read()
     finally:
         if created:
@@ -113,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = _parse_args(argv)
         config = _config_from_args(args)
-        return _run_probe(build_client(config), config)
+        return _run_probe(build_client(config, timeout=args.timeout), config)
     except StorageConfigError as exc:
         print(f'[ERROR] {safe_message(exc, config)}', file=sys.stderr)
         return _CONFIG_ERROR

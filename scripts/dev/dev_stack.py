@@ -31,14 +31,15 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts._bootstrap import REPO_ROOT as ROOT
+from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
 from src.infrastructure.config.app_config import clear_config_cache
 from src.infrastructure.sandbox.settings import SandboxConfig
+from src.ui_reflex.runtime.framework_config import DEFAULT_BACKEND_PORT
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
 __all__ = [
-    'HEALTH_URL',
     'UI_URL',
     'StackAlreadyRunningError',
     'Step',
@@ -47,6 +48,7 @@ __all__ = [
     'database_identity',
     'db_setup_command',
     'memory_worker_command',
+    'phoenix_config',
     'ui_command',
     'worker_already_running',
     'worker_command',
@@ -59,15 +61,23 @@ LOGS_DIR = ROOT / 'logs'
 _BIND_HOST = os.getenv('SISYPHUS_BACKEND_HOST', '127.0.0.1').strip() or '127.0.0.1'
 _PROBE_HOST = '127.0.0.1' if _BIND_HOST in {'0.0.0.0', '::'} else _BIND_HOST  # noqa: S104 - сравнение, не bind
 
-#: UI в прод-сборке Reflex слушает единственный порт.
-UI_URL = f'http://{_PROBE_HOST}:8913/'
-
-#: Health-check коллектора Phoenix.
-HEALTH_URL = 'http://127.0.0.1:6006/healthz'
+#: UI в прод-сборке Reflex слушает единственный порт backend.
+UI_URL = f'http://{_PROBE_HOST}:{DEFAULT_BACKEND_PORT}/'
 
 #: Endpoint dev-хранилища S3. Процессы работают на хосте, поэтому идут в
 #: loopback-порт compose-сервиса `s3`.
 DEFAULT_S3_ENDPOINT = 'http://127.0.0.1:8333'
+
+
+def phoenix_config(env: Mapping[str, str] | None = None) -> PhoenixTracingConfig:
+    """Собрать конфиг Phoenix по окружению стенда.
+
+    Health-check и печатаемый адрес UI берутся из `PhoenixTracingConfig`
+    (`health_url`/`base_url`), а не из зашитого `127.0.0.1:6006`: стенд с
+    нестандартным endpoint/портом проверяется по фактическому адресу.
+    """
+    return PhoenixTracingConfig.from_env_mapping(os.environ if env is None else env)
+
 
 #: Dev-креды стенда: совпадают с compose-дефолтами SeaweedFS.
 DEFAULT_S3_ACCESS_KEY = 'sisyphus'
@@ -171,14 +181,6 @@ def assert_separate_phoenix_db(env: Mapping[str, str]) -> None:
         raise ValueError(msg)
 
 
-def _flag(env: Mapping[str, str], name: str, *, default: bool) -> bool:
-    """Разобрать булев флаг окружения."""
-    raw = env.get(name, '').strip().lower()
-    if not raw:
-        return default
-    return raw not in {'0', 'false', 'no', 'off'}
-
-
 def db_setup_command(
     compose: Sequence[str],
     *,
@@ -280,7 +282,7 @@ def memory_worker_command() -> tuple[str, ...]:
 
 
 def ui_command() -> tuple[str, ...]:
-    """Команда запуска Reflex UI (прод-сборка, порт 8913)."""
+    """Команда запуска Reflex UI (прод-сборка, порт `DEFAULT_BACKEND_PORT`)."""
     return ('uv', 'run', 'python', '-m', 'src.ui_reflex.run')
 
 
@@ -701,8 +703,9 @@ def _launch(
     _launch_ui(timeout=timeout, background=background, with_s3=with_s3)
 
     if with_phoenix:
-        _wait_for(lambda: _http_ready(HEALTH_URL), timeout=timeout, what='Phoenix')
-        print('Phoenix: http://localhost:6006', flush=True)
+        phoenix = phoenix_config()
+        _wait_for(lambda: _http_ready(phoenix.health_url), timeout=timeout, what='Phoenix')
+        print(f'Phoenix: {phoenix.base_url}', flush=True)
 
 
 def _report_already_running(exc: StackAlreadyRunningError) -> int:
@@ -814,7 +817,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print('OK: Phoenix не использует БД приложения')
         return 0
 
-    with_phoenix = not args.no_phoenix and _flag(env, 'PHOENIX_ENABLED', default=True)
+    try:
+        phoenix = phoenix_config(env)
+    except ValueError as exc:
+        print(f'[ERROR] конфигурация Phoenix некорректна: {type(exc).__name__}', file=sys.stderr)
+        return 2
+    with_phoenix = not args.no_phoenix and phoenix.enabled
     with_s3 = not args.no_s3
     try:
         plan = build_plan(

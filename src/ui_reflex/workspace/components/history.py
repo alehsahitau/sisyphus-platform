@@ -9,6 +9,7 @@ import reflex as rx
 from src.ui_reflex.blocks.conversations import conversation_row
 from src.ui_reflex.chat.tool_preview import tool_preview_sections
 from src.ui_reflex.components import timestamp
+from src.ui_reflex.design.anchor_nav import AnchorItem, anchor_nav
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.buttons import icon_button, icon_link
 from src.ui_reflex.design.headings import eyebrow, page_lead, page_title, section_title
@@ -22,14 +23,19 @@ from src.ui_reflex.workspace.components.helpers import (
     _list_row,
     _notice,
 )
+from src.ui_reflex.workspace.navigation import conversation_route, review_route, section_route
 from src.ui_reflex.workspace.runs_state import RunsState
 from src.ui_reflex.workspace.state import WorkspaceState
 
 #: Якоря групп: локальная навигация и заголовки ссылаются на один и тот же id.
-_ANCHORS: tuple[tuple[str, str], ...] = (
-    ('workspace.history.conversations', 'history-conversations'),
-    ('workspace.history.runs', 'history-runs'),
-    ('workspace.history.decisions', 'history-decisions'),
+HISTORY_ANCHOR_CONVERSATIONS = 'history-conversations'
+HISTORY_ANCHOR_RUNS = 'history-runs'
+HISTORY_ANCHOR_DECISIONS = 'history-decisions'
+
+_ANCHORS: tuple[AnchorItem, ...] = (
+    AnchorItem(HISTORY_ANCHOR_CONVERSATIONS, 'workspace.history.conversations'),
+    AnchorItem(HISTORY_ANCHOR_RUNS, 'workspace.history.runs'),
+    AnchorItem(HISTORY_ANCHOR_DECISIONS, 'workspace.history.decisions'),
 )
 
 
@@ -81,7 +87,7 @@ def _run_chat_link(item: Any) -> rx.Component:
     """
     component: rx.Component = icon_link(
         'arrow-up-right',
-        href=f'/chat/{item["conversation_id"]}',
+        href=conversation_route(item['conversation_id']),
         label_key='workspace.history.open',
         data_action='open-run-chat',
     )
@@ -254,7 +260,7 @@ def _decision_row(item: Any) -> rx.Component:
             item['is_pending'] == '1',
             icon_link(
                 'shield_check',
-                href=f'/review/{item["proposal_id"]}',
+                href=review_route(item['proposal_id']),
                 label_key='workspace.history.open_review',
                 color=TOKENS.accent_text,
                 hover_color=TOKENS.accent_text,
@@ -265,7 +271,7 @@ def _decision_row(item: Any) -> rx.Component:
         ),
         icon_link(
             'arrow-up-right',
-            href=f'/chat/{item["conversation_id"]}',
+            href=conversation_route(item['conversation_id']),
             label_key='workspace.history.open_chat',
         ),
     )
@@ -287,27 +293,7 @@ def _group(anchor: str, title: Any, body: Any) -> rx.Component:
 
 def _group_nav() -> rx.Component:
     """Локальные якоря групп: переход внутри страницы, без отдельного меню."""
-    links = [
-        rx.link(
-            t(key),
-            href=f'#{anchor}',
-            font_size=TYPE.meta,
-            color=TOKENS.text_secondary,
-            padding_x=SPACE.gap_sm,
-            padding_y=SPACE.gap_xs,
-            border_radius=RADII.control,
-            text_decoration='none',
-            _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
-        )
-        for key, anchor in _ANCHORS
-    ]
-    component: rx.Component = rx.hstack(
-        *links,
-        spacing='1',
-        wrap='wrap',
-        width='100%',
-        custom_attrs={'data-anchor-nav': 'true'},
-    )
+    component: rx.Component = anchor_nav(_ANCHORS, variant='inline')
     return component
 
 
@@ -317,10 +303,13 @@ def _visible_conversation(item: Any) -> rx.Component:
     Совпадение считается по свёрнутому полю строки: список разговоров приходит
     в дельте один раз, а фильтр — часть представления, а не второй массив.
     """
-    component: rx.Component = rx.cond(
-        item['title_folded'].contains(RunsState.history_query_folded),
-        _conversation_row(item),
-        rx.fragment(),
+    component: rx.Component = rx.fragment(
+        rx.cond(
+            item['title_folded'].contains(RunsState.history_query_folded),
+            _conversation_row(item),
+            rx.fragment(),
+        ),
+        key=item['conversation_id'],
     )
     return component
 
@@ -366,7 +355,7 @@ def _conversations_group() -> rx.Component:
             )
         ),
     )
-    return _group('history-conversations', t('workspace.history.conversations'), body)
+    return _group(HISTORY_ANCHOR_CONVERSATIONS, t('workspace.history.conversations'), body)
 
 
 def _runs_group() -> rx.Component:
@@ -401,7 +390,7 @@ def _runs_group() -> rx.Component:
             )
         ),
     )
-    return _group('history-runs', t('workspace.history.runs'), body)
+    return _group(HISTORY_ANCHOR_RUNS, t('workspace.history.runs'), body)
 
 
 def _decisions_group() -> rx.Component:
@@ -417,7 +406,7 @@ def _decisions_group() -> rx.Component:
             )
         ),
     )
-    return _group('history-decisions', t('workspace.history.decisions'), body)
+    return _group(HISTORY_ANCHOR_DECISIONS, t('workspace.history.decisions'), body)
 
 
 def _history_content() -> rx.Component:
@@ -485,7 +474,7 @@ def _history_content() -> rx.Component:
                     icon='history',
                     action=rx.link(
                         t('workspace.history.open_chat'),
-                        href='/chat',
+                        href=section_route('chat'),
                         font_size=TYPE.body_sm,
                         weight='medium',
                         color=TOKENS.accent_text,

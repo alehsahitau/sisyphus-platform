@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -37,6 +40,8 @@ from src.infrastructure.sandbox import (
     SandboxWorkspaceBackend,
     WorkspaceKey,
     build_sandbox_workspace,
+    docker as docker_module,
+    make_workspace_provider,
     workspace_scope,
 )
 from src.infrastructure.sandbox.docker import (
@@ -44,6 +49,7 @@ from src.infrastructure.sandbox.docker import (
     DockerResult,
     DockerSandboxBackend,
     DockerWorkspaceProvider,
+    _error_text,
 )
 from src.infrastructure.sandbox.e2b import E2BWorkspaceProvider
 from tests.unit.agent_core._fakes import ToolSupportingFakeModel
@@ -212,6 +218,25 @@ def test_docker_backend_execute_upload_download() -> None:
     assert downloaded[0].content == b'content'
     assert downloaded[0].error is None
     assert bad[0].error == 'file_not_found'
+
+
+def test_docker_error_text_masks_secret_pii_and_limits_length() -> None:
+    """Docker-ошибка маскирует DSN/email/ключ общим helper'ом и остаётся короткой."""
+    result = DockerResult(
+        1,
+        b'',
+        b'failed: ivan@example.com postgresql://u:topsecret@db/app sk-1234567890abcdef1234567890abcdef ' + b'x' * 500,
+    )
+
+    text = _error_text(result, 'fallback')
+
+    assert len(text) <= 300
+    assert 'ivan@example.com' not in text
+    assert 'topsecret' not in text
+    assert 'sk-1234567890abcdef' not in text
+    assert '<EMAIL>' in text
+    assert '<API_KEY>' in text
+    assert _error_text(DockerResult(1), 'fallback') == 'fallback'
 
 
 def test_docker_remove_user_uses_hashed_label() -> None:
@@ -673,3 +698,140 @@ def test_sandbox_allows_execute_even_for_reasoning_harness_profile() -> None:
         assert 'execute' not in with_sandbox.excluded_tools
     finally:
         set_shell_execute_allowed(previous)
+
+
+def test_docker_binary_comes_from_sandbox_config_not_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`SANDBOX_DOCKER_BIN` из env не читается сырым `getenv`: путь задаёт SandboxConfig."""
+    monkeypatch.setenv('SANDBOX_DOCKER_BIN', '/env/ignored-docker')
+    monkeypatch.setattr(docker_module.shutil, 'which', lambda _name: None)
+
+    with pytest.raises(SandboxUnavailableError):
+        docker_module._resolve_docker_binary()
+
+    provider = make_workspace_provider(
+        SandboxConfig(enabled=True, provider=SandboxProviderKind.DOCKER, docker_bin='/opt/custom/docker')
+    )
+    assert isinstance(provider, DockerWorkspaceProvider)
+    assert provider._docker.binary == '/opt/custom/docker'
+    assert SandboxConfig(docker_bin='  /usr/bin/docker  ').docker_bin == '/usr/bin/docker'
+
+
+class _RecordingSdk:
+    """E2B SDK-двойник: принимает ключ явно и не требует env."""
+
+    calls: ClassVar[list[tuple[str, dict[str, Any]]]] = []
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        timeout: int,
+        template: str | None = None,
+        lifecycle: dict[str, Any] | None = None,
+        api_key: str | None = None,
+    ) -> _FakeSandbox:
+        cls.calls.append(
+            ('create', {'timeout': timeout, 'template': template, 'lifecycle': lifecycle, 'api_key': api_key})
+        )
+        return _FakeSandbox()
+
+    @classmethod
+    def connect(cls, sandbox_id: str, *, timeout: int | None = None, api_key: str | None = None) -> _FakeSandbox:
+        cls.calls.append(('connect', {'sandbox_id': sandbox_id, 'timeout': timeout, 'api_key': api_key}))
+        raise RuntimeError('expired')
+
+    @classmethod
+    def kill(cls, sandbox_id: str, *, api_key: str | None = None) -> bool:
+        cls.calls.append(('kill', {'sandbox_id': sandbox_id, 'api_key': api_key}))
+        return True
+
+
+def test_e2b_passes_api_key_explicitly_without_mutating_process_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ключ уходит в SDK явно; глобальный `E2B_API_KEY` процесса не меняется."""
+    _RecordingSdk.calls = []
+    monkeypatch.setenv('E2B_API_KEY', 'env-key-must-stay')
+    module = types.ModuleType('e2b')
+    module.Sandbox = _RecordingSdk  # ty: ignore[missing-attribute]
+    monkeypatch.setitem(sys.modules, 'e2b', module)
+    provider = E2BWorkspaceProvider(
+        api_key='secret-key',
+        template='bench',
+        timeout_sec=300,
+        workspace_dir='/workspace',
+        command_timeout_sec=10,
+        max_output_bytes=1000,
+        state_file=tmp_path / 'e2b.json',
+    )
+
+    provider.probe()
+    provider.ensure(WorkspaceKey('conv-key', 'user-key'))
+    provider.prune()
+
+    assert os.environ['E2B_API_KEY'] == 'env-key-must-stay'
+    create_call = next(payload for name, payload in _RecordingSdk.calls if name == 'create')
+    assert create_call['api_key'] == 'secret-key'
+    assert create_call['lifecycle'] == {'on_timeout': 'pause', 'auto_resume': True}
+    assert all(
+        payload.get('api_key') == 'secret-key'
+        for name, payload in _RecordingSdk.calls
+        if name in {'create', 'connect', 'kill'}
+    )
+
+
+def test_e2b_legacy_sdk_without_lifecycle_or_key_is_called_once(tmp_path: Path) -> None:
+    """Старый SDK без `lifecycle`/`api_key` получает только поддерживаемые аргументы."""
+
+    class _LegacySdk:
+        calls: ClassVar[list[dict[str, Any]]] = []
+
+        @classmethod
+        def create(cls, *, timeout: int) -> _FakeSandbox:
+            cls.calls.append({'timeout': timeout})
+            return _FakeSandbox()
+
+    provider = E2BWorkspaceProvider(
+        api_key='secret-key',
+        template='',
+        timeout_sec=300,
+        workspace_dir='/workspace',
+        command_timeout_sec=10,
+        max_output_bytes=1000,
+        state_file=tmp_path / 'e2b.json',
+        sdk_factory=lambda: _LegacySdk,
+    )
+
+    backend = provider.ensure(WorkspaceKey('conv-legacy', 'user-legacy'))
+
+    assert backend.id
+    assert _LegacySdk.calls == [{'timeout': 300}]
+
+
+def test_e2b_type_error_on_create_is_not_retried(tmp_path: Path) -> None:
+    """Произвольный `TypeError` внутри create не вызывает второй create."""
+
+    class _TypeErrorSdk:
+        create_calls: ClassVar[int] = 0
+
+        @classmethod
+        def create(cls, *, timeout: int, lifecycle: dict[str, Any] | None = None) -> _FakeSandbox:
+            cls.create_calls += 1
+            del timeout, lifecycle
+            raise TypeError('unexpected lifecycle handling')
+
+    provider = E2BWorkspaceProvider(
+        api_key='secret-key',
+        template='',
+        timeout_sec=300,
+        workspace_dir='/workspace',
+        command_timeout_sec=10,
+        max_output_bytes=1000,
+        state_file=tmp_path / 'e2b.json',
+        sdk_factory=lambda: _TypeErrorSdk,
+    )
+
+    with pytest.raises(SandboxUnavailableError, match='TypeError'):
+        provider.ensure(WorkspaceKey('conv-type-error', 'user-type-error'))
+
+    assert _TypeErrorSdk.create_calls == 1

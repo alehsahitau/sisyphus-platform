@@ -27,6 +27,11 @@ class TraceContextFactory(Protocol):
         user_id: str = '',
         metadata: dict[str, Any] | None = None,
         tags: Sequence[str] | None = None,
+        trace_parent: str | None = None,
     ) -> AbstractContextManager[None]:
-        """Вернуть контекст-менеджер с атрибутами запуска."""
+        """Вернуть контекст-менеджер с атрибутами запуска.
+
+        `trace_parent` — необязательный W3C traceparent родительского спана,
+        которому должны быть подчинены созданные внутри спаны.
+        """
         ...

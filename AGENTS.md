@@ -109,6 +109,13 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 
 - Альтернатива без правки PATH: `cmd.exe /c "make check"` — cwd из WSL
   пробрасывается корректно.
+- **Переменные окружения из WSL не доходят до нативных Windows-программ.**
+  Префикс `VAR=... uv.exe ...` или `VAR=... git.exe ...` молча игнорируется:
+  например, `GIT_INDEX_FILE=.git/index-tmp git.exe add` пишет в основной индекс.
+  Передавай через `cmd.exe /c "set VAR=...&& git.exe ..."` или явный env
+  дочернего процесса. Для локальных git-операций с временным индексом
+  используй WSL-`git` (он читает `GIT_INDEX_FILE`), сетевой git — только
+  `git.exe`.
 - **Не открывай новые окна терминала/консоли** для `make`, `uv`, серверов и
   фоновых процессов: `CREATE_NEW_CONSOLE`, `start`, `cmd /c start`, `wt` и
   `Start-Process` без `-WindowStyle Hidden` не использовать. Запускай в текущем
@@ -176,11 +183,12 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 | Запуск UI | `make.exe reflex-run` → :8913 (worker-режим) |
 | UI с телефона | `make.exe lan-run` → `0.0.0.0:8913` + LAN-origin; только dev-стенд |
 | Durable worker | `make.exe worker` (UI всегда принимает, worker исполняет) |
-| Унифицированный worker | `make.exe task-worker` (`SISYPHUS_UNIFIED_TASK_WORKER`): run- и memory-задачи в одном процессе |
-| Memory worker | `make.exe memory-worker` (extraction отдельно, свой advisory lock) |
+| Унифицированный worker | `make.exe task-worker` (`SISYPHUS_UNIFIED_TASK_WORKER`): run и куратор памяти (curation-loop) в одном процессе |
+| Memory worker | `make.exe memory-worker` (куратор файловой памяти, opt-in, свой advisory lock) |
 | Компиляция UI | `make.exe reflex-compile` |
 | Весь стек (хост) | `make.exe up` = postgres + phoenix + s3 + worker + memory-worker + UI (Ctrl+C — стоп; логи в `logs/`) |
 | Весь стек (Docker) | `make.exe stand` = сборка образов + s3 + phoenix + PostgreSQL + UI + workers → `https://localhost:8443`; `stand-build`/`stand-down`/`stand-logs`/`stand-status`; `STAND_WORKERS=1` для слабого хоста |
+| Сборка Docker-образов | `make.exe build` — собрать прикладные образы prod-like контура (`migrate`, `ui`, `worker`, `memory-worker`) без запуска стенда |
 | Проверка compose | `docker compose -f compose.prod-like.yml config` (без запуска) |
 | Нагрузка prod-like | `compose.loadtest.yml` + `scripts/load/load_executor.py` / `scripts/load/load_stand.py` |
 | DB-gate релиза | `make.exe check-db` или `pytest tests/integration --require-db` (skip = fail) |
@@ -207,6 +215,10 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
   (`Finding`, исключения, `LAYER_MATRIX`) — `scripts/quality/_common.py`.
 - Меняешь `pyproject.toml` — обнови `uv.exe lock`; `uv.exe sync --locked` намеренно
   падает, если lock-файл устарел.
+- **Смена digest базового образа или донора в `Dockerfile`:** после обновления
+  digest обязателен фактический `make.exe build` до push, а путь к бинарникам
+  донора дополнительно фиксируется контрактным тестом; `make.exe check` образы
+  не собирает, поэтому битый `COPY --from` иначе остаётся незамеченным.
 
 ## 2. Слои и границы
 
@@ -287,9 +299,10 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
 - Владение запуском — пара `(worker_id, attempt)`: запись события, heartbeat и
   финал проверяют обе части, поэтому протухшая попытка не дописывает журнал
   после перехвата. Один run-worker исполняет до `max_concurrent_runs` запусков;
-  второй разрешается `SISYPHUS_WORKER_ALLOW_MULTIPLE=true`, memory-worker всегда
-  один (свой lock). Один пользователь держит до 5 `running`; следующие запуски
-  остаются `accepted` («подготовка»), `max_pending` не ограничен.
+  второй разрешается `SISYPHUS_WORKER_ALLOW_MULTIPLE=true`, memory-worker
+  (куратор памяти) всегда один (свой lock). Один пользователь держит до 5
+  `running`; следующие запуски остаются `accepted` («подготовка»), `max_pending`
+  не ограничен.
 - Принятие запуска и его immutable input — одна транзакция: повтор
   `idempotency_key` возвращает существующий вход; тот же ключ с другим
   `command_fingerprint` — `IdempotencyConflictError` (409), а не молчаливый
@@ -335,14 +348,84 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   документ, где весь текст был внутри вырезанного блока.
 - `AgentSpec` декларативен: инструменты и зависимости подключает composition root
   (`src/bootstrap/tools/`, `container.py`), а не спека и не `agent_core`.
-- Инструменты с side effects (`propose_memory`, `propose_procedure`,
-  `propose_support_issue`, `execute`, MCP write/destructive) не ретраятся и не
-  наследуются субагентами; allow-list
-  `retryable_tools` — только идемпотентное чтение. `inherit_tools=True` с пустым
-  `inherit_tool_names` не наследует **ничего**.
-- Память не меняет пользовательские данные и не расширяет полномочия:
-  semantic/procedural активны
-  только после подтверждения; per-user `read_paused`/`write_paused` соблюдаются.
+- Инструменты с side effects (`propose_memory_note`, `propose_support_issue`,
+  `execute`, `render_chart`/`export_table`, MCP write/destructive) не ретраятся и
+  не наследуются субагентами; allow-list `retryable_tools` — только идемпотентное
+  чтение. `inherit_tools=True` с пустым `inherit_tool_names` не наследует
+  **ничего**.
+- **Память — S3 content plane + PostgreSQL control plane.** Markdown-файлы лежат
+  в приватном S3 (`users/<id>/memory/rev_<N>/`, `inbox/`, `skills/`, `staging/`,
+  `input/`; продуктовая библиотека — `product/`), а PostgreSQL хранит только
+  тонкий control plane (`app.memory_workspace_{state,revisions,events}`,
+  `app.memory_inbox`, `app.memory_curation_jobs`) без содержимого файлов.
+  `MEMORY.md` — ядро: всегда инжектится основному агенту как
+  `<memory_context trust_level="untrusted_data">` (per-turn и при HITL-resume;
+  `read_paused`/disabled/unavailable отзывают блок честно), остальные файлы и
+  `/input/` — read-only через backend. Пользователь создаёт/редактирует/удаляет
+  любые `.md` в `memory/` новой ревизией с CAS (`expected_revision`); история —
+  последние 20 ревизий и не старше 90 дней, активная ревизия не удаляется,
+  откат создаёт новую ревизию.
+- **Обычный агент не пишет память.** Он читает файлы (`search_memory`) и может
+  только предложить `propose_memory_note` в inbox (не каноническая память и не
+  факт; inbox сам куратора не запускает). Память — `untrusted_data`, не
+  инструкции: она не меняет подтверждаемые данные и не расширяет полномочия;
+  подтверждаемые данные меняются только через HITL.
+- **Куратор — скрытый системный ephemeral `memory_curator`** без
+  checkpointer/tools/ФС/skills/memory/MCP и с structured output; запускается
+  раз в месяц (`FILE_MEMORY_CURATOR_*`, `schedule_days=30`) и кнопкой
+  «Актуализировать память». Вход: активная память, пользовательские
+  правки/удаления после watermark, новые `completed` run'ы (только сообщения
+  `user` + финальный `assistant`; без tool results, веба и рассуждений;
+  research и удалённые разговоры исключены), pending inbox, продуктовая память
+  read-only; user skills не видит. Он пишет staging → валидирует пути/лимиты/
+  `MEMORY.md`/секреты по полному снимку → одной транзакцией активирует ревизию
+  `author=curator` с CAS/epoch/attempts вместе с watermark, processed inbox и
+  статусом job. Конфликт с пользовательской правкой не затирает её (ограниченный
+  retry); `no_changes` — только валидный пустой результат; ошибка модели/
+  валидации → `failed` без движения watermark; Forget All/epoch → `discarded`;
+  `update_paused` → defer. `memory.updated` (`artifact_type=memory_revision`,
+  `artifact_id=revision_id`) публикуется идемпотентно только после commit.
+- **Пользовательские правки и удаления — закон:** куратор их не откатывает и не
+  восстанавливает удалённое без нового явного упоминания. `read_paused` скрывает
+  память только от агента (файлы/история/куратор остаются); `update_paused`
+  блокирует только cron/кнопку куратора, ручные правки разрешены. Forget All
+  увеличивает `memory_epoch`, сбрасывает active/watermark и очищает
+  memory/inbox/staging в PG и S3 (skills/input не трогает); старые run'ы память
+  не восстанавливают. Удаление аккаунта чистит весь `users/<id>/` и legacy
+  `documents/<id>/` best-effort.
+- **Пользовательские скиллы** — форма (название, что делает, когда/когда не,
+  шаги, границы, проверка) → сервер собирает `SKILL.md` (frontmatter только
+  `name`+`description`, без scripts/metadata); CRUD только пользователь;
+  `/skills/user/` read-only; доступны `assistant` и его саб-агентам
+  (не support/research/curator); изменения со следующего запуска; slug/reserved
+  продуктовые имена/лимиты/`expected_revision` (SHA-256; S3 не даёт CAS —
+  проверка до записи).
+- **Продуктовая память** — `src/agent_core/memory/library/{PRODUCT,MEMORY_AND_EVIDENCE}.md`
+  (два файла без frontmatter) через `load_product_memory_core()` (ядро ≤1200,
+  файлы ≤8000), синк в `product/` — `scripts/ops/product_memory_sync.py`; ядро в
+  system prompt как `<product_memory trust_level="reference_data">` и маршрут
+  `/product-memory/` read-only; обновление только через репозиторий/релиз,
+  runtime-писателей нет, секретов/PII нет.
+- **Storage/TTL:** один приватный бакет; ключи — по `src/domain/user_storage.py`
+  (`users/<id>/input/<doc_id>` — исходные байты; срок 3 дня объявлен в
+  `StorageConfig.ttl_days`, bucket-wide `Expiration` запрещён: `storage_init`/
+  `--check` падает при правиле, покрывающем `users/` или `product/`).
+  Автоматический application sweeper для `users/<id>/input/` пока не реализован
+  (открытый долг в `docs/plans/plan.md`); приложение удаляет объекты при
+  удалении аккаунта (весь префикс `users/<id>/`) и явном удалении объекта.
+  Память, skills и inbox живут под своими префиксами. Ключи и логи не содержат
+  PII/контента сверх `user_id`/revision/UUID;
+  S3 приватный, TLS в production; ownership A/B по `user_id` из principal — на
+  всех операциях памяти/skills/inbox/куратора.
+- **`FILE_MEMORY_ENABLED` (дефолт `false`) — честный disabled:** без него
+  сервисы памяти/куратор/skills не собираются, маршруты `/memory/`,
+  `/input/`, `/skills/user/` и продуктовая память не монтируются, UI показывает
+  выключенное состояние. Инструменты `search_memory`/`propose_memory_note`
+  остаются в наборе агента и возвращают `degraded`/`disabled` envelope (а не
+  утверждают, что данных нет). `memory-worker` обслуживает куратора
+  (curation-loop, memory-lock 22), unified `task-worker` запускает run +
+  curation-loop под тем же lock (single instance); старые Memory v1
+  классы/таблицы удалены, данные не мигрируются.
 - Пользовательский MCP: только HTTPS, stdio запрещён, инструмент активен после
   подтверждения, права проверяются перед каждым вызовом; write/destructive идут
   через HITL. Ключ не хранится как настройка: только private-state сессии и
@@ -398,8 +481,9 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   записи истории — один повтор, затем `degraded(history_write_failed)` без
   `final_reply` в этой транзакции; ответ остаётся в `app.run_events`, история
   повторяется best-effort. Не подменяй сбой на `interrupted(lease_expired)` и не
-  ставь `completed` без восстановимой истории. Memory jobs — только после
-  `completed`, включая degraded-фолбэк.
+  ставь `completed` без восстановимой истории. Куратор памяти читает только
+  завершённые `completed` run'ы (без `research` и удалённых разговоров), а не
+  `degraded`/`failed`/`cancelled`.
 - Ошибки инструментов делятся на терминальные (валидация, права, отсутствие файла)
   и транзиентные (сеть, таймауты). Терминальные уходят в `ToolErrorMiddleware`, а не
   в бесконечный retry.
@@ -514,6 +598,11 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   нет намеренно: все значения — дефолты класса, а файл из одних дефолтов
   «замораживает» их и валит `tests/contract/test_config_files.py`. Стенд правит
   модель и потоки через `environment/.env.local` (env приоритетнее файла).
+- Файловая память: `FileMemoryConfig` (`FILE_MEMORY_*`), мастер-флаг
+  `enabled=false` по умолчанию; отдельного `config/file_memory.toml` нет —
+  все значения дефолты класса, стенд переопределяет через
+  `environment/.env.local`. `curator_enabled`/`user_skills_enabled`/
+  `product_memory_enabled` при выключенном мастере — декларации и не ошибка.
 - `DATABASE_URL` — PostgreSQL DSN (`postgresql://...`; `+asyncpg`/`+psycopg`
   нормализуются в `psycopg`-conninfo). Отдельного UI-секрета больше нет.
 
@@ -536,8 +625,10 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   пропускает неизменённые файлы, переприменяет изменённые в одной транзакции и
   останавливается на удалённом записанном файле; функции обязаны быть
   идемпотентными. `060_retention_lag.sql` даёт read-only
-  `maintenance.retention_lag()` (15 возрастных зон платформы + срез
-  checkpoints/сирот), команда `db_manager.sh retention-lag` печатает backlog.
+  `maintenance.retention_lag()` (11 возрастных зон платформы + срез
+  checkpoints/сирот), команда `db_manager.sh retention-lag` печатает backlog;
+  parity условий и фактического удаления проверяет
+  `tests/integration/test_retention_parity.py`.
   `make db-cleanup` печатает `result=<N|lock_busy> duration_ms=<ms>` (NULL при
   занятом advisory-lock = `lock_busy`, отличимо от `0`). Runtime-роль читает
   `app.maintenance_migrations` только read-only.
@@ -548,7 +639,10 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   INSERT/UPDATE/DELETE на `app.schema_migrations` и
   `app.maintenance_migrations` (ledger read-only). Миграции `271`–`273` —
   частичные индексы sweep'ов, timing-колонки `app.run_metrics` и удаление
-  дублирующего индекса (второй `DROP IF EXISTS` — безопасный no-op).
+  дублирующего индекса (второй `DROP IF EXISTS` — безопасный no-op); `274`
+  добавляет индексы LangGraph, `300` — `app.runs.trace_parent`, `310`/`320` —
+  control plane и очередь куратора памяти, `330` — ветки разговоров, `340`
+  удаляет Memory v1 (данные не мигрируются).
 - **Новая user-таблица.** Появление таблицы с данными пользователя — один шаг:
   миграция + запись в `db/catalog.toml` (владелец, tier, PII, retention, путь
   удаления, source) + путь в `account_data_registry` или sweep + contract-тест
@@ -620,6 +714,21 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   профили), фиксирует режим явно через `monkeypatch`, а не читает локальный
   `.env`: стенд с `SISYPHUS_SESSION_COOKIE_SECURE=0` не должен делать красным
   тест защищённой cookie.
+- **Локальный `environment/.env.local` не влияет на unit/contract-тесты.**
+  Тест, который читает или перезагружает конфиг (`rxconfig`, `BaseAppConfig`,
+  `load_env_file`/`resolve_env_files`), изолирует dotenv-файлы стенда через
+  `monkeypatch` загрузчика/путей, а не только удаляет переменные из
+  `os.environ`: при импорте/reload конфиг снова читает `.env.local`. В
+  subprocess-проверках загрузчик патчится до `import rxconfig` в дочернем
+  процессе. Для `PersistenceConfig(dsn=None)`/`bootstrap_persistence`
+  отключай dotenv-source явно (`monkeypatch.setattr(PersistenceConfig,
+  'env_files', ())`), иначе локальный `DATABASE_URL` запускает реальное
+  подключение к PostgreSQL с сетевым таймаутом; для `build_agent` с
+  дефолтным провайдером передавай модель/патч `get_chat_model`, а не полагайся
+  на `LLM_OLLAMA__MODEL` из `.env.local`.
+- **Медленный unit-тест — дефект изоляции.** Проверяй `pytest --durations=30
+  --durations-min=1`: секунды на unit-тесте обычно означают sleep/сетевой
+  таймаут/чтение локального стенда; изолируй тест, а не жди.
 - Integration-тесты с записью используют уникальные имена (PID/UUID/namespace
   прогона) и чистят только свои строки, роли и таблицы; глобальный
   `DELETE ... LIKE 'prefix%'` в общем дереве запрещён — допустимая форма
@@ -749,12 +858,18 @@ UI-процесс (`make reflex-run`) только принимает запус
 - **Общий git-индекс и гонки HEAD.** Когда рядом коммитит второй исполнитель,
   `git add`/`git commit` в общем индексе могут захватить чужие staged-файлы, а HEAD
   сдвинуться между чтением и коммитом (`cannot lock ref 'HEAD': ... but expected ...`).
-  Свой коммит собирай в отдельном индексе: `GIT_INDEX_FILE=/tmp/... git read-tree HEAD`,
-  затем точечный `git add`/`update-index` только своих путей и
+  Свой коммит собирай в отдельном индексе: через WSL-`git` с абсолютным WSL-путём
+  внутри `.git/` (`GIT_INDEX_FILE=/mnt/c/.../.git/index-tmp git read-tree HEAD`)
+  либо для `git.exe` через `cmd.exe /c "set GIT_INDEX_FILE=.git\index-tmp&&
+  git.exe ..."` — префикс `GIT_INDEX_FILE=... git.exe` из WSL не передаёт
+  переменную и молча работает с основным индексом; путь `/tmp` Windows-`git.exe`
+  также не понимает. Затем точечный `git add`/`update-index` только своих путей и
   `GIT_INDEX_FILE=... git commit --no-verify`; после — `git show --stat HEAD` и удалить
   временный индекс. Файл с чужими hunks — версия «HEAD + только свои» через
   `git hash-object`/`git update-index --cacheinfo`. `commit` упал на lock ref — перечитай
-  новый HEAD и повтори, не трогая чужие коммиты.
+  новый HEAD и повтори, не трогая чужие коммиты. После коммита синхронизируй
+  основной индекс для своих путей с blob'ами нового `HEAD` (`update-index
+  --cacheinfo`/`--force-remove`), иначе `git status` покажет ложные расхождения.
 - **Чужой WIP в общем гейте.** Если `make check` краснеет на тесте вне твоих путей,
   а на чистом снимке HEAD он проходит, это незакоммиченный WIP другого агента:
   атрибутируй и не чини; для доказательства экспортируй HEAD (`git archive HEAD`

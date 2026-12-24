@@ -8,7 +8,17 @@ import reflex as rx
 
 from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.headings import eyebrow, page_lead, page_title, section_title
-from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE, narrow_container
+from src.ui_reflex.design.layout import (
+    BORDERS,
+    ICONS,
+    LAYOUT,
+    RADII,
+    SIZES,
+    SPACE,
+    TABLE_OF_CONTENTS_LINE_HEIGHT,
+    TYPE,
+    narrow_container,
+)
 from src.ui_reflex.design.markdown import MARKDOWN_COMPONENT_MAP, MARKDOWN_STYLE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
@@ -67,7 +77,7 @@ def _doc_row(item: Any) -> rx.Component:
         font_family='inherit',
         # Оглавление справки — основная навигация, а не подпись: держим рабочий кегль.
         font_size=TYPE.body,
-        line_height='1.4',
+        line_height=TABLE_OF_CONTENTS_LINE_HEIGHT,
         cursor='pointer',
         background=rx.cond(selected, TOKENS.accent_subtle_bg, 'transparent'),
         color=rx.cond(selected, TOKENS.accent_text, TOKENS.text_primary),

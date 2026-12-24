@@ -43,9 +43,9 @@ class _RunAcceptMixin:
             INSERT INTO app.runs (
                 run_id, conversation_id, thread_id, user_id, agent_id, status,
                 provider, model, reasoning, goal_id, execution_class,
-                required_credentials, idempotency_key, attempt, last_seq, created_at, updated_at, trace_id
+                required_credentials, idempotency_key, attempt, last_seq, created_at, updated_at, trace_id, trace_parent
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (conversation_id, idempotency_key) WHERE idempotency_key IS NOT NULL
             DO NOTHING
             RETURNING {_COLUMNS}
@@ -69,6 +69,7 @@ class _RunAcceptMixin:
             run.created_at,
             run.updated_at,
             run.trace_id,
+            run.trace_parent,
         )
         async with self._pool.connection() as conn, conn.cursor() as cur:
             try:
@@ -215,9 +216,9 @@ class _RunAcceptMixin:
             INSERT INTO app.runs (
                 run_id, conversation_id, thread_id, user_id, agent_id, status,
                 provider, model, reasoning, goal_id, execution_class,
-                required_credentials, idempotency_key, command_fingerprint, attempt, last_seq, created_at, updated_at, trace_id
+                required_credentials, idempotency_key, command_fingerprint, attempt, last_seq, created_at, updated_at, trace_id, trace_parent
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT DO NOTHING
             RETURNING {_COLUMNS}
         """
@@ -241,6 +242,7 @@ class _RunAcceptMixin:
             run.created_at,
             run.updated_at,
             run.trace_id,
+            run.trace_parent,
         )
         async with conn.transaction(), conn.cursor() as cur:
             await cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (run.user_id,))

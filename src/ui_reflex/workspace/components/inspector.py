@@ -5,7 +5,7 @@
 активная вкладка живёт в DOM Radix (`default_value`) — переключение не
 отправляет websocket-событие.
 
-На широком экране (`lg`, 1280 px) панель — статичная колонка справа от ленты.
+На широком экране (`xl`, 1536 px) панель — статичная колонка справа от ленты.
 Ниже порога её содержимое открывается тем же компонентом в правой шторке.
 """
 
@@ -27,8 +27,10 @@ from src.ui_reflex.design.layout import (
     TYPE,
     inspector_drawer_height,
 )
+from src.ui_reflex.design.links import link_button
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
+from src.ui_reflex.workspace.navigation import section_route
 from src.ui_reflex.workspace.state import WorkspaceState
 
 __all__ = ['inspector_body', 'inspector_drawer', 'inspector_panel']
@@ -44,17 +46,17 @@ _LABEL_STYLE: dict[str, Any] = {
 
 
 def _inspector_display() -> Any:
-    """Статичная панель только от `lg` (80em = 1280 px).
+    """Статичная панель только от `xl` (96em = 1536 px).
 
-    Ниже порога три колонки (рейл, лента, инспектор) не помещаются: там
-    инспектор открывается шторкой из шапки.
+    Ниже порога статичная колонка скрыта: инспектор открывается шторкой из
+    шапки, поэтому лента и док не делят ширину с колонкой на ноутбуках.
     """
-    return rx.breakpoints(initial='none', lg='flex')
+    return rx.breakpoints(initial='none', xl='flex')
 
 
 def _drawer_trigger_display() -> Any:
     """Триггер шторки виден ровно там, где статичная панель скрыта."""
-    return rx.breakpoints(initial='flex', lg='none')
+    return rx.breakpoints(initial='flex', xl='none')
 
 
 def _kv(label: Any, value: Any) -> rx.Component:
@@ -192,64 +194,109 @@ def _plan_tab() -> rx.Component:
     return component
 
 
+def _action_row(item: Any) -> rx.Component:
+    """Строка действия запуска: подпись, статус и необязательная деталь."""
+    component: rx.Component = rx.vstack(
+        rx.hstack(
+            rx.text(
+                item['label'],
+                font_size=TYPE.body_sm,
+                color=TOKENS.text_primary,
+                flex='1',
+                min_width='0',
+                white_space='normal',
+            ),
+            rx.text(
+                item['status_label'],
+                font_size=TYPE.micro,
+                color=TOKENS.text_muted,
+                flex_shrink='0',
+            ),
+            spacing='2',
+            align='start',
+            width='100%',
+        ),
+        rx.cond(
+            item['detail'] != '',
+            rx.text(
+                item['detail'],
+                font_size=TYPE.meta,
+                color=TOKENS.text_muted,
+                white_space='normal',
+                word_break='break-word',
+                min_width='0',
+                width='100%',
+            ),
+            rx.fragment(),
+        ),
+        spacing='1',
+        width='100%',
+        min_width='0',
+        align_items='start',
+        padding_y=SPACE.gap_sm,
+        border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+    )
+    return component
+
+
 def _actions_tab() -> rx.Component:
-    """«Действия»: живые шаги запуска, а не рассуждения модели.
+    """«Действия»: сводка и живые шаги запуска, а внизу — переход к истории.
 
     Строки берутся из `ChatState.activity` — это проекция `app.run_events`,
-    поэтому в панели нет отдельного канала и второго источника истины.
+    поэтому в панели нет отдельного канала и второго источника истины. Пока
+    шагов нет, но запуск идёт, вкладка показывает сводку, а не пустоту.
     """
-    component: rx.Component = rx.cond(
-        ChatState.has_activity,
-        rx.vstack(
-            rx.foreach(
-                ChatState.activity,
-                lambda item: rx.vstack(
-                    rx.hstack(
-                        rx.text(
-                            item['label'],
-                            font_size=TYPE.body_sm,
-                            color=TOKENS.text_primary,
-                            flex='1',
-                            min_width='0',
-                            white_space='normal',
-                        ),
-                        rx.text(
-                            item['status_label'],
-                            font_size=TYPE.micro,
-                            color=TOKENS.text_muted,
-                            flex_shrink='0',
-                        ),
-                        spacing='2',
-                        align='start',
-                        width='100%',
-                    ),
-                    rx.cond(
-                        item['detail'] != '',
-                        rx.text(
-                            item['detail'],
-                            font_size=TYPE.meta,
-                            color=TOKENS.text_muted,
-                            white_space='normal',
-                        ),
-                        rx.fragment(),
-                    ),
-                    spacing='1',
-                    width='100%',
-                    align_items='start',
-                    padding_y=SPACE.gap_sm,
-                    border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+    component: rx.Component = rx.vstack(
+        rx.cond(
+            (ChatState.activity_summary != '') | ChatState.is_busy,
+            rx.text(
+                rx.cond(
+                    ChatState.activity_summary != '',
+                    ChatState.activity_summary,
+                    t('chat.activity.processing'),
+                ),
+                font_size=TYPE.meta,
+                color=TOKENS.text_secondary,
+                white_space='normal',
+                word_break='break-word',
+                min_width='0',
+                width='100%',
+                custom_attrs={'data-inspector-run-summary': 'true'},
+            ),
+            rx.fragment(),
+        ),
+        rx.cond(
+            ChatState.has_activity,
+            rx.vstack(
+                rx.foreach(ChatState.activity, _action_row),
+                spacing='0',
+                width='100%',
+                min_width='0',
+                align_items='start',
+            ),
+            rx.cond(
+                ChatState.is_busy | (ChatState.activity_summary != ''),
+                rx.fragment(),
+                rx.text(
+                    t('chat.inspector.actions_empty'),
+                    font_size=TYPE.body_sm,
+                    color=TOKENS.text_muted,
+                    white_space='normal',
                 ),
             ),
-            spacing='0',
-            width='100%',
-            align_items='start',
         ),
-        rx.text(
-            t('chat.inspector.actions_empty'),
-            font_size=TYPE.body_sm,
-            color=TOKENS.text_muted,
-            white_space='normal',
+        link_button(
+            'nav.history',
+            href=section_route('history'),
+            icon='history',
+            variant='ghost',
+            size='sm',
+            data_action='open-run-history',
         ),
+        spacing='3',
+        width='100%',
+        min_width='0',
+        align_items='start',
     )
     return component
 
@@ -313,7 +360,7 @@ def inspector_body() -> rx.Component:
 
 
 def inspector_panel() -> rx.Component:
-    """Статичная колонка инспектора от `lg`; иначе занимает ноль места."""
+    """Статичная колонка инспектора от `xl`; ниже порога занимает ноль места."""
     component: rx.Component = rx.el.aside(
         rx.vstack(
             rx.text(t('chat.inspector.title'), **_LABEL_STYLE),
@@ -343,12 +390,14 @@ def inspector_panel() -> rx.Component:
 
 
 def inspector_drawer() -> rx.Component:
-    """Правая шторка инспектора для экранов уже `lg`."""
+    """Правая шторка инспектора для экранов уже `xl`."""
     component: rx.Component = rx.drawer.root(
         rx.drawer.trigger(
             rx.button(
                 rx.icon('panel-right', size=ICONS.lg),
                 variant='ghost',
+                color_scheme='gray',
+                color=TOKENS.text_secondary,
                 size='2',
                 min_width=SIZES.touch_min,
                 min_height=SIZES.touch_min,
@@ -357,7 +406,7 @@ def inspector_drawer() -> rx.Component:
                 border_radius=RADII.control,
                 background='transparent',
                 aria_label=t('chat.inspector.open'),
-                _hover={'background': TOKENS.surface_muted_bg},
+                _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
                 display=_drawer_trigger_display(),
                 custom_attrs={'data-inspector-trigger': 'true'},
             ),

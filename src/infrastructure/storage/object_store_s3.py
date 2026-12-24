@@ -15,29 +15,90 @@ import boto3
 from botocore.client import Config as BotoConfig
 from botocore.exceptions import ClientError
 
+from src.infrastructure.logging import get_logger
+
 if TYPE_CHECKING:
     from src.infrastructure.config import StorageS3Config
 
-__all__ = ['S3ObjectStore']
-#: Коды S3, которыми хранилище сообщает об отсутствии объекта.
-_MISSING_CODES = frozenset({'NoSuchKey', 'NotFound', '404'})
+_log = get_logger(__name__)
 
-#: HTTP-статус S3 для отсутствующего ключа.
-_HTTP_NOT_FOUND = 404
+__all__ = [
+    'ObjectStoreDeleteError',
+    'S3ObjectStore',
+    'build_s3_client',
+]
+
+#: Таймауты и повторы S3-клиента по умолчанию (секунды/попытки).
+DEFAULT_CONNECT_TIMEOUT = 3.0
+DEFAULT_READ_TIMEOUT = 15.0
+DEFAULT_MAX_ATTEMPTS = 3
+
+#: Коды S3, которыми хранилище сообщает об отсутствии именно объекта.
+_MISSING_CODES = frozenset({'NoSuchKey', 'NotFound', '404'})
 
 #: Максимум ключей в одном `DeleteObjects` (ограничение S3 API).
 _DELETE_BATCH = 1000
 
 
-def _is_missing(exc: ClientError) -> bool:
-    """Отличить отсутствие объекта/бакета от прочих ошибок S3.
+class ObjectStoreDeleteError(RuntimeError):
+    """Частичное удаление префикса в объектном хранилище.
 
-    Отсутствующий бакет не считается «объекта нет»: это ошибка конфигурации,
-    и её нельзя выдавать за истёкший TTL.
+    Атрибуты не содержат ключей: ключ включает пользовательский путь, а
+    `failed`/`error_codes` достаточны для диагностики и повтора очистки.
+    """
+
+    def __init__(self, *, failed: int, error_codes: tuple[str, ...]) -> None:
+        """Зафиксировать число неудалённых объектов и коды ошибок S3."""
+        codes = ', '.join(error_codes) or 'unknown'
+        super().__init__(f'не удалось удалить объектов: {failed} ({codes})')
+        self.failed = failed
+        self.error_codes = error_codes
+
+
+def build_s3_client(
+    s3: StorageS3Config,
+    *,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> Any:
+    """Собрать boto3 S3-клиент из общей секции `StorageS3Config`.
+
+    Один builder для приложения и ops-скриптов (`storage_init`/`storage_probe`):
+    style адресации, CA, креды, регион и повторы не расходятся. CA применяется
+    только к `https://` endpoint; для `http://` проверка сертификата остаётся
+    системной (True), как и раньше.
+    """
+    verify: Any = True
+    if s3.ca_path and s3.endpoint_url.lower().startswith('https://'):
+        verify = s3.ca_path
+    return boto3.client(
+        's3',
+        endpoint_url=s3.endpoint_url,
+        aws_access_key_id=s3.access_key.get_secret_value(),
+        aws_secret_access_key=s3.secret_key.get_secret_value(),
+        region_name=s3.region,
+        config=BotoConfig(
+            s3={'addressing_style': s3.addressing_style},
+            signature_version='s3v4',
+            retries={'max_attempts': max_attempts, 'mode': 'standard'},
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+        ),
+        verify=verify,
+    )
+
+
+def _is_missing(exc: ClientError) -> bool:
+    """Отличить отсутствие объекта от ошибки бакета или доступа.
+
+    Отсутствующий бакет (`NoSuchBucket`) и отказ прав — ошибка конфигурации
+    или хранилища, а не истёкший TTL, поэтому HTTP 404 без ключевого кода
+    отсутствия объекта не считается `None`/`False`.
     """
     error = exc.response.get('Error', {})
-    status = exc.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
-    return bool(str(error.get('Code', '')) in _MISSING_CODES or status == _HTTP_NOT_FOUND)
+    code = str(error.get('Code', '')).strip() if isinstance(error, dict) else ''
+    return code in _MISSING_CODES
 
 
 class S3ObjectStore:
@@ -62,23 +123,7 @@ class S3ObjectStore:
 
     def _build_client(self) -> Any:
         """Собрать клиент с path-style адресацией и короткими таймаутами."""
-        verify: Any = True
-        if self._config.ca_path and self._config.endpoint_url.lower().startswith('https://'):
-            verify = self._config.ca_path
-        return boto3.client(
-            's3',
-            endpoint_url=self._config.endpoint_url,
-            aws_access_key_id=self._config.access_key.get_secret_value(),
-            aws_secret_access_key=self._config.secret_key.get_secret_value(),
-            region_name=self._config.region,
-            config=BotoConfig(
-                s3={'addressing_style': self._config.addressing_style},
-                retries={'max_attempts': 3, 'mode': 'standard'},
-                connect_timeout=3,
-                read_timeout=15,
-            ),
-            verify=verify,
-        )
+        return build_s3_client(self._config)
 
     async def put(
         self,
@@ -136,18 +181,59 @@ class S3ObjectStore:
         return await asyncio.to_thread(self._delete_prefix_sync, prefix)
 
     def _delete_prefix_sync(self, prefix: str) -> int:
-        """Синхронное постраничное удаление префикса для `to_thread`."""
-        paginator = self._get_client().get_paginator('list_objects_v2')
+        """Синхронное постраничное удаление префикса для `to_thread`.
+
+        `DeleteObjects` вызывается с `Quiet=False`: успешный ключ обязан быть
+        подтверждён в `Deleted`. `Errors`, отсутствие `Deleted` или ключ вне
+        подтверждения считаются неуспехом; после обработки остальных батчей
+        поднимается `ObjectStoreDeleteError`.
+        """
+        client = self._get_client()
+        paginator = client.get_paginator('list_objects_v2')
         deleted = 0
+        failed = 0
+        error_codes: set[str] = set()
         for page in paginator.paginate(Bucket=self._config.bucket, Prefix=prefix):
             keys = [{'Key': item['Key']} for item in page.get('Contents', ())]
             for start in range(0, len(keys), _DELETE_BATCH):
                 chunk = keys[start : start + _DELETE_BATCH]
-                self._get_client().delete_objects(
+                requested = {str(item['Key']) for item in chunk}
+                response = client.delete_objects(
                     Bucket=self._config.bucket,
-                    Delete={'Objects': chunk, 'Quiet': True},
+                    Delete={'Objects': chunk, 'Quiet': False},
                 )
-                deleted += len(chunk)
+                errors = _response_items(response.get('Errors'))
+                failed_here = len(errors)
+                error_keys: set[str] = set()
+                for item in errors:
+                    if isinstance(item, dict):
+                        code = str(item.get('Code', '')).strip() or 'Unknown'
+                        key = item.get('Key')
+                        if isinstance(key, str):
+                            error_keys.add(key)
+                    else:
+                        code = 'Unknown'
+                    error_codes.add(code)
+                deleted_keys = {
+                    str(item['Key'])
+                    for item in _response_items(response.get('Deleted'))
+                    if isinstance(item, dict) and isinstance(item.get('Key'), str)
+                }
+                confirmed = (deleted_keys - error_keys) & requested
+                accounted = confirmed | (error_keys & requested)
+                unaccounted = requested - accounted
+                deleted += len(confirmed)
+                if unaccounted:
+                    failed_here += len(unaccounted)
+                    error_codes.add('Unaccounted')
+                failed += failed_here
+        if failed:
+            codes = tuple(sorted(error_codes))
+            _log.warning(
+                's3: префикс удалён не полностью',
+                extra={'failed': failed, 'deleted': deleted, 'error_codes': list(codes)},
+            )
+            raise ObjectStoreDeleteError(failed=failed, error_codes=codes)
         return deleted
 
     async def exists(self, key: str) -> bool:
@@ -163,3 +249,24 @@ class S3ObjectStore:
                 return False
             raise
         return True
+
+    async def list_keys(self, prefix: str) -> list[str]:
+        """Вернуть ключи префикса постранично (только имена, без тела)."""
+        return await asyncio.to_thread(self._list_keys_sync, prefix)
+
+    def _list_keys_sync(self, prefix: str) -> list[str]:
+        """Синхронный обход страниц `list_objects_v2` для `to_thread`."""
+        client = self._get_client()
+        paginator = client.get_paginator('list_objects_v2')
+        keys: list[str] = []
+        for page in paginator.paginate(Bucket=self._config.bucket, Prefix=prefix):
+            for item in page.get('Contents', ()):
+                key = item.get('Key') if isinstance(item, dict) else None
+                if isinstance(key, str):
+                    keys.append(key)
+        return keys
+
+
+def _response_items(value: Any) -> list[Any]:
+    """Вернуть список элементов ответа `DeleteObjects`, игнорируя пустые поля."""
+    return value if isinstance(value, list) else []

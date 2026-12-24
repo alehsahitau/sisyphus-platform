@@ -2,9 +2,11 @@
 
 Чистые функции без состояния Reflex. `document_head` собирает статическую
 часть `<head>`, одинаковую для всех маршрутов: иконки, manifest, два
-`theme-color` под светлую и тёмную схему, карточку OG/Twitter. `page_meta`
-возвращает теги конкретной страницы для `add_page(meta=...)`: заголовок и
-описание маршрута, `robots` и canonical при заданном публичном адресе.
+`theme-color` под светлую и тёмную схему, `og:type`/`og:site_name` и
+Twitter-карточку. `og:image` выводит `add_page(image=...)` — ровно один тег на
+страницу; здесь он не дублируется. `page_meta` возвращает теги конкретной
+страницы для `add_page(meta=...)`: заголовок и описание маршрута, заголовки
+OG/Twitter, `robots` и canonical при заданном публичном адресе.
 
 Картинка OG одна на продукт: per-route изображения не рендерятся, но
 `og:title`/`og:description` и Twitter-пара идут по маршруту. Заголовок и
@@ -90,7 +92,8 @@ def document_head(ui: UiConfig) -> list[rx.Component]:
         ),
         rx.el.Meta.create(property='og:type', content='website'),
         rx.el.Meta.create(property='og:site_name', content=brand.name),
-        rx.el.Meta.create(property='og:image', content=image),
+        # `og:image` приходит из `add_page(image=...)` одним тегом на страницу:
+        # второй такой же тег в общем `<head>` дублировал бы карточку.
         rx.el.Meta.create(name='twitter:card', content='summary_large_image'),
         rx.el.Meta.create(name='twitter:image', content=image),
     ]

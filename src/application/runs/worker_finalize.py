@@ -52,7 +52,6 @@ if TYPE_CHECKING:
     from src.application.conversations.history import ConversationHistoryService
     from src.application.identity.ports import DeletionTombstonePort
     from src.application.mcp.ports import MCPRunCredentialPort
-    from src.application.memory.jobs import MemoryJobService
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RunMessageQueuePort
@@ -78,7 +77,6 @@ class WorkerFinalizeMixin:
     worker_id: str
     _history: ConversationHistoryService | None
     _proposals: ProposalRepositoryPort | None
-    _memory_jobs: MemoryJobService | None
     _mcp_credentials: MCPRunCredentialPort | None
     _terminal_hooks: CompositeRunTerminalHook
     _tombstones: DeletionTombstonePort | None
@@ -305,6 +303,7 @@ class WorkerFinalizeMixin:
             ),
             final_reply=final_reply,
             trace_id=trace_id,
+            trace_parent=record.trace_parent,
         )
 
     async def _finalize_history_fallback(
@@ -316,11 +315,13 @@ class WorkerFinalizeMixin:
         attempted_status: RunStatus,
         event_seq: int,
         trace_id: str | None,
-    ) -> RunStatus:
+    ) -> tuple[RunStatus, dict[str, Any]]:
         """Зафиксировать терминал без атомарной истории и попробовать её отдельно.
 
         `completed` при сбое истории становится `degraded(history_write_failed)`:
         ответ остаётся в `app.run_events`, но не выдаётся как восстановимый.
+        Возвращает effective-статус и effective payload, чтобы финальный лог
+        отражал фактически зафиксированный degraded-исход, а не исходный `completed`.
         """
         status = RunStatus.DEGRADED if attempted_status is RunStatus.COMPLETED else attempted_status
         payload = dict(terminal)
@@ -350,7 +351,7 @@ class WorkerFinalizeMixin:
             extra={'run_id': record.run_id, 'status': status.value},
         )
         if self._history is None:
-            return status
+            return status, payload
         try:
             saved = await self._history.record_final_reply(
                 conversation_id=record.conversation_id,
@@ -371,7 +372,7 @@ class WorkerFinalizeMixin:
         else:
             if saved:
                 _log.info('ответ записан в историю после деградации', extra={'run_id': record.run_id})
-        return status
+        return status, payload
 
     async def _finish(  # noqa: C901, PLR0912, PLR0915 - линейный протокол финализации
         self,
@@ -425,6 +426,7 @@ class WorkerFinalizeMixin:
             else None
         )
         finalized_status = status
+        effective_terminal = terminal
         finalized = False
         try:
             # Одна транзакция: событие, статус, удаление входа (C5). При отказе
@@ -466,7 +468,7 @@ class WorkerFinalizeMixin:
                         extra={'run_id': record.run_id, 'status': status.value, 'error_type': type(exc).__name__},
                         exc_info=True,
                     )
-                    finalized_status = await self._finalize_history_fallback(
+                    finalized_status, effective_terminal = await self._finalize_history_fallback(
                         record,
                         factory,
                         terminal,
@@ -475,28 +477,6 @@ class WorkerFinalizeMixin:
                         trace_id=trace_id,
                     )
                     finalized = True
-            if (
-                finalized_status is RunStatus.COMPLETED
-                and self._memory_jobs is not None
-                and record.execution_class != 'research'
-            ):
-                if await self._user_deleted(record.user_id):
-                    _log.info(
-                        'memory jobs не создаются: аккаунт удалён',
-                        extra={'run_id': record.run_id, 'user_id': record.user_id},
-                    )
-                else:
-                    try:
-                        await self._memory_jobs.enqueue_from_run(
-                            user_id=record.user_id,
-                            run_id=record.run_id,
-                            run_created_at=record.created_at,
-                        )
-                    except Exception as memory_exc:  # noqa: BLE001 - память не должна ломать финал
-                        _log.warning(
-                            'memory jobs не обработаны',
-                            extra={'run_id': record.run_id, 'error_type': type(memory_exc).__name__},
-                        )
         except Exception as exc:  # noqa: BLE001 - второй run.terminal писать нельзя
             _log.error(
                 'терминальное событие и статус не зафиксированы',
@@ -569,17 +549,17 @@ class WorkerFinalizeMixin:
                         extra={'run_id': record.run_id, 'error_type': type(hook_exc).__name__},
                     )
             await self._flush_traces(record)
-            error = terminal.get('error')
+            effective_error = effective_terminal.get('error')
             _log.info(
                 'запуск завершён',
                 extra={
                     'run_id': record.run_id,
                     'conversation_id': record.conversation_id,
-                    'status': str(terminal.get('status') or status.value),
+                    'status': str(effective_terminal.get('status') or finalized_status.value),
                     'attempt': record.attempt,
                     'worker_id': self.worker_id,
-                    'degraded_reason': terminal.get('degraded_reason'),
-                    'error_code': error.get('code') if isinstance(error, dict) else None,
+                    'degraded_reason': effective_terminal.get('degraded_reason'),
+                    'error_code': effective_error.get('code') if isinstance(effective_error, dict) else None,
                 },
             )
 

@@ -23,6 +23,7 @@ from src.bootstrap.tools.sandbox_runner import (
 )
 from src.bootstrap.tools.tool_envelope import fail_envelope
 from src.infrastructure.logging import get_logger
+from src.infrastructure.masking import mask_text
 
 __all__ = [
     'ExportTableArgs',
@@ -153,7 +154,7 @@ def _resolve_path(raw, workspace, *, for_output=False):
         try:
             resolved = candidate.resolve(strict=False)
         except OSError as exc:
-            raise ToolError("invalid_argument", f"некорректный путь вывода: {exc}") from exc
+            raise ToolError("invalid_argument", "некорректный путь вывода") from exc
         if resolved.exists() and resolved.is_dir():
             raise ToolError("invalid_argument", "путь вывода указывает на каталог")
         if resolved != workspace and workspace not in resolved.parents:
@@ -163,11 +164,11 @@ def _resolve_path(raw, workspace, *, for_output=False):
     try:
         resolved = candidate.resolve(strict=True)
     except (FileNotFoundError, OSError) as exc:
-        raise ToolError("not_found", f"файл не найден: {text}") from exc
+        raise ToolError("not_found", "файл не найден") from exc
     if resolved != workspace and workspace not in resolved.parents:
         raise ToolError("invalid_argument", "чтение разрешено только внутри /workspace")
     if not resolved.is_file():
-        raise ToolError("not_found", f"файл не найден: {text}")
+        raise ToolError("not_found", "файл не найден")
     if resolved.stat().st_size > MAX_INPUT_BYTES:
         raise ToolError("invalid_argument", "файл больше 50 MB")
     return resolved
@@ -381,7 +382,7 @@ def main():
         emit(False, error_code=exc.code, message=exc.message)
         return
     except Exception as exc:
-        emit(False, error_code="internal", message=f"{type(exc).__name__}: {str(exc)[:300]}")
+        emit(False, error_code="internal", message=f"{type(exc).__name__}: внутренняя ошибка runner")
         return
     emit(True, data=data)
 
@@ -399,7 +400,7 @@ async def _invoke_runner(
     op: str,
     args: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    return await invoke_runner(
+    data, error = await invoke_runner(
         backend,
         workspace_dir=workspace_dir,
         timeout_sec=timeout_sec,
@@ -408,6 +409,12 @@ async def _invoke_runner(
         op=op,
         args=args,
     )
+    if error is not None:
+        message = error.get('message')
+        if isinstance(message, str):
+            error = {**error, 'message': mask_text(message)}
+        return None, error
+    return data, None
 
 
 def _success_envelope(data: dict[str, Any], *, artifact_ref: str = '') -> dict[str, Any]:

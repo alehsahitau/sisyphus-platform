@@ -2,11 +2,13 @@
 
 Общий контракт для фоновых задач, которые отличаются доменной семантикой, но
 имеют одинаковый жизненный цикл: взять → удержать → выполнить → завершить →
-восстановить после сбоя. Сейчас типы — `agent_run` и `memory_extraction`;
-единая таблица и единая реализация очереди в этот срез не входят.
+восстановить после сбоя. Сейчас типы — `agent_run` и `memory_curation`
+(куратор файловой памяти); старая `memory_extraction` удалена вместе с
+Memory v1. Единая таблица `app.tasks` не вводится — адаптеры работают поверх
+существующих `app.runs` и `app.memory_curation_jobs`.
 
-**Статус:** контракт, адаптеры, `TaskLoop`, memory-handler, unified task worker
-и удаление транзитных дельт при терминале реализованы (WP3.1–3.4). Осталось
+**Статус:** контракт, адаптеры, `TaskLoop`, очередь куратора, unified task
+worker и удаление транзитных дельт при терминале реализованы. Осталось
 production-подтверждение на реальном объёме.
 
 ## Границы
@@ -24,21 +26,24 @@ production-подтверждение на реальном объёме.
 | Режим | Lease | Восстановление |
 |---|---|---|
 | run | `owner` + `attempt`, heartbeat с fencing | `reconcile_ownership`: повтор из checkpoint или `interrupted` |
-| memory | `cas_token` (`updated_at`, `lease_until`), heartbeat не обязателен | повтор `running` с истёкшим lease; CAS не даёт второму завершить |
+| memory_curation | `attempts` + `lease_until` в задаче, heartbeat loop не вызывает | истёкший `running` снова попадает в claimable-выборку; владение проверяется по `attempts` при каждом переходе |
 
-`write_paused` — фильтр claimable-набора, а не неудачная попытка. Epoch-проверка
-остаётся в memory-handler после claim: stale-epoch — терминальный `discarded`
-с system event, а не вечный `pending`.
+У куратора нет отдельного фильтра claimable-набора по паузе: `update_paused`
+проверяется в SQL-выборке `list_due_users`/`claim_job` и в `process_claimed`
+(взятая задача возвращается в `pending` с `error_code='paused'`).
+`memory_epoch` сверяется с `expected_epoch` до вызова модели и в транзакции
+`finalize_curation`: сменившаяся epoch отбрасывает задачу (`discarded`), не
+оставляя её вечно `pending`.
 
 ## Границы реализации
 
 - Run-handler переиспользует `RunWorker.process`; терминал, события и HITL
   остаются в run-финализаторе. Отдельный generic run-outcome sink не нужен.
-- Memory-handler использует post-claim путь `MemoryJobService.process_claimed`;
-  `MemoryOutcomeSink` остаётся для типизированных исходов.
-- Единая `app.tasks` и миграция данных не входят — адаптеры работают поверх
-  существующих `app.runs` и `app.memory_jobs`.
-- Продуктовые фоновые задачи (мониторинг внешних источников, напоминания) не добавляются.
+- Куратор использует `MemoryCurationService.process_claimed`/`run_claimed`;
+  терминальный статус, watermark, ревизия и отметки inbox фиксируются одной
+  транзакцией репозитория, а не `TaskOutcomeSink`.
+- Продуктовые фоновые задачи (мониторинг внешних источников, напоминания) не
+  добавляются.
 
 ## Адаптеры
 
@@ -47,18 +52,35 @@ production-подтверждение на реальном объёме.
   без предварительного `get` атомарно отклоняет любой живой lease (включая
   свой); `RunTaskLease` несёт захваченную запись, `RunTaskHandler` не делает
   повторный `get`.
-- `MemoryTaskQueue`: `task_id = job_id`, `write_paused` фильтруется в
-  claimable-наборе, claim — CAS, `reconcile_ownership` не нужен (истёкший
-  `running` снова попадает в `list_pending`), `backfill` — `MemoryJobService.reconcile`.
-- `MemoryOutcomeSink`: `completed/failed/deferred/discarded` → `mark_*` с
-  CAS-токенами claim'а.
+- `MemoryCurationTaskQueue` (`curation_queue.py`): `task_id = job_id`;
+  `list_claimable` возвращает `pending`/просроченные `running` задачи
+  владельца; `claim` вызывает `MemoryCurationService.claim_job` (атомарный
+  `UPDATE ... RETURNING` с `attempts+1` и lease), `heartbeat` не продлевает
+  lease (это делает сервис вокруг LLM-вызова), `reconcile_ownership` ничего не
+  пишет, `backfill` вызывает `enqueue_due` (ограниченно ≤20 пользователей за
+  скан).
+- `MemoryCurationTaskHandler`: передаёт задачу в
+  `MemoryCurationService.run_claimed(job_id, attempts)`; при несовпадении
+  `attempts` или статуса `run_claimed` молча выходит.
 - `TaskLoop`: общий polling/claim/слоты/shutdown и периодические
   ownership/backfill sweep'ы; терминал пишет handler.
 - `RunTaskHandler`: отдаёт claimed run существующему `RunWorker.process`, не
   дублирует события и финал.
-- `MemoryTaskHandler`: claimed job проходит post-claim путь
-  `MemoryJobService.process_claimed`; epoch/`write_paused` проверяются после
-  claim с CAS-токенами.
+- `build_memory_curation_loop(service)`: `max_concurrent=1`, lease из
+  политики, poll ≤1 с, `reconcile_interval=scan_seconds` и
+  `backfill_limit=20`. Loop не создаётся при выключенном кураторе или
+  `FILE_MEMORY_ENABLED=false`.
 - Unified entrypoint `task_worker` (`SISYPHUS_UNIFIED_TASK_WORKER`) держит
-  run-lock 21 и memory-lock 22; отдельный memory-worker при нём не стартует.
-  Run-слоты масштабируются обычными run-worker'ами, unified-процесс — один.
+  run-lock 21 и memory-lock 22: параллельно крутит run-loop и curation-loop;
+  отдельный `memory-worker` при нём не стартует. Run-слоты масштабируются
+  обычными run-worker'ами, unified-процесс — один.
+
+## Тесты
+
+- `tests/unit/application/test_task_loop.py`, `test_task_contract.py`,
+  `test_task_adapters.py` — контракт loop, run-адаптера и запусков.
+- `tests/unit/application/test_memory_curation_task_queue.py` — CAS-очередь
+  куратора: claim/lease/backfill/attempts, отсутствие heartbeat-продления.
+- `tests/unit/test_task_worker_entrypoint.py`,
+  `tests/unit/test_memory_curation_worker_entrypoints.py` — unified worker,
+  locks и отказ второго memory-worker.

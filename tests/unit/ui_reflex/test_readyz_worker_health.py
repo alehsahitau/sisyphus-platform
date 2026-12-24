@@ -91,8 +91,8 @@ def test_worker_health_allows_busy_worker_with_live_leases() -> None:
 
 
 def test_readiness_lock_key_matches_worker_lock_constant() -> None:
-    """Probe не разъедется с ключом, который реально берёт worker."""
-    assert auth_routes._WORKER_ADVISORY_LOCK == WORKER_LOCK_KEY
+    """Probe берёт ключ из владельца, а не из числового литерала в UI."""
+    assert auth_routes.WORKER_LOCK_KEY == WORKER_LOCK_KEY
 
 
 def test_worker_health_sql_measures_oldest_expired_lease() -> None:
@@ -100,6 +100,47 @@ def test_worker_health_sql_measures_oldest_expired_lease() -> None:
     sql = auth_routes._WORKER_HEALTH_SQL
     assert 'min(lease_expires_at)' in sql
     assert 'max(lease_expires_at)' not in sql
+
+
+async def test_probe_worker_health_passes_lock_key_from_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Readiness SQL получает ключ блокировки из константы владельца, а не литерала."""
+    monkeypatch.setattr(auth_routes, 'WORKER_LOCK_KEY', (111, 222))
+    captured: list[tuple[Any, ...]] = []
+
+    class _Cursor:
+        async def __aenter__(self) -> _Cursor:
+            return self
+
+        async def __aexit__(self, *_: object) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            del sql
+            captured.append(params)
+
+        async def fetchone(self) -> Mapping[str, Any]:
+            return _row()
+
+    class _Connection:
+        def cursor(self) -> _Cursor:
+            return _Cursor()
+
+        async def __aenter__(self) -> _Connection:
+            return self
+
+        async def __aexit__(self, *_: object) -> bool:
+            return False
+
+    class _Pool:
+        def connection(self) -> _Connection:
+            return _Connection()
+
+    handle = SimpleNamespace(postgres_runtime=SimpleNamespace(pool=_Pool()))
+
+    health = await auth_routes._probe_worker_health(handle)
+
+    assert health.healthy is True
+    assert captured[-1][-2:] == (111, 222)
 
 
 class _FakeCursor:

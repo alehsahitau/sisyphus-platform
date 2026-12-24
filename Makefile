@@ -55,7 +55,7 @@ STAND_WORKERS ?= 1
 
 DB_MGR = $(SH) scripts/db/db_manager.sh
 
-.PHONY: help up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import sync-status sync-plan sync-snapshot sync-briefs sync-verify sync-record sync-mirror sync-domain-trace sync-db-check sync-gates
+.PHONY: help build up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import sync-status sync-plan sync-snapshot sync-briefs sync-verify sync-record sync-mirror sync-domain-trace sync-db-check sync-gates
 
 help:
 	@echo Available targets:
@@ -130,8 +130,9 @@ help:
 	@echo   sync-db-check      сверка SQL источника с каталогом и схемой платформы
 	@echo   sync-gates         план затронутых гейтов по изменённым путям
 	@echo   down               stop containers
+	@echo   build              собрать прикладные образы prod-like (migrate, ui, worker, memory-worker)
 	@echo   stand              собрать и поднять весь стек в Docker (s3, phoenix, postgres, UI, workers) на https://localhost:8443
-	@echo   stand-build        только собрать образы prod-like
+	@echo   stand-build        алиас build: собрать образы prod-like без запуска стенда
 	@echo   stand-down         остановить prod-like стенд (volumes сохраняются)
 	@echo   stand-logs         логи prod-like стенда
 	@echo   stand-status       статус контейнеров prod-like
@@ -154,14 +155,19 @@ help:
 up: env
 	$(UV) run python -m scripts.dev.dev_stack
 
+# Собрать все прикладные образы prod-like контура (migrate, ui, worker,
+# memory-worker) из текущего дерева без запуска инфраструктуры.
+build: env-prod
+	$(STAND_COMPOSE) build
+	@echo build: sisyphus-migrate:prodlike sisyphus-ui:prodlike sisyphus-worker:prodlike sisyphus-memory-worker:prodlike
+
 # Полный стек в Docker: образы приложения собираются из текущего дерева.
 # Ollama должен быть доступен хосту (host.docker.internal:11434).
 stand: env-prod
 	$(STAND_COMPOSE) up -d --build --scale run-worker-2=$(STAND_WORKERS)
 	@echo Stand: https://localhost:8443 (self-signed TLS); статус: make stand-status
 
-stand-build: env-prod
-	$(STAND_COMPOSE) build
+stand-build: build
 
 stand-down:
 	$(STAND_COMPOSE) down

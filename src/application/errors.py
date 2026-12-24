@@ -19,6 +19,7 @@ __all__ = [
     'API_BOUNDARY_ERROR_CODES',
     'CONTROL_FLOW_EXCEPTIONS',
     'SPEECH_REJECTED_CODES',
+    'SPEECH_REJECTED_HTTP_STATUS',
     'AccountDeletedError',
     'AlreadyResolvedError',
     'ApplicationError',
@@ -359,30 +360,41 @@ class SpeechUnavailableError(ApplicationError):
     http_status = 503
 
 
+#: HTTP-статус каждого кода отказа записи: формат — 415, размер/длительность —
+#: 413, пустой вход или результат — 422. Один маппинг для HTTP-границы и тестов.
+SPEECH_REJECTED_HTTP_STATUS: dict[str, int] = {
+    'unsupported_audio': 415,
+    'too_large': 413,
+    'too_long': 413,
+    'empty_audio': 422,
+    'empty_transcript': 422,
+}
+
+#: Коды отказа записи, которые экземпляр `SpeechRejectedError` отдаёт клиенту.
+SPEECH_REJECTED_CODES: frozenset[str] = frozenset(SPEECH_REJECTED_HTTP_STATUS)
+
+
 class SpeechRejectedError(ApplicationError):
     """Запись отклонена до/во время распознавания: формат, размер, длительность, тишина.
 
-    `code` передаётся экземпляром (`unsupported_audio`, `too_large`, `too_long`,
-    `empty_audio`, `empty_transcript`), потому что отказ пользователю нужно
-    объяснить точнее, чем «не получилось».
+    `code` и `http_status` задаются экземпляром (`unsupported_audio`,
+    `too_large`, `too_long`, `empty_audio`, `empty_transcript`), потому что отказ
+    пользователю нужно объяснить точнее, чем «не получилось».
     """
 
     code = 'speech_rejected'
     http_status = 422
 
     def __init__(self, code: str, message: str) -> None:
-        """Зафиксировать машинный код отказа вместе с безопасным сообщением."""
+        """Зафиксировать машинный код отказа, HTTP-статус и безопасное сообщение."""
+        status = SPEECH_REJECTED_HTTP_STATUS.get(code)
+        if status is None:
+            raise ValueError(f'Неизвестный код отказа записи: {code!r}')
         super().__init__(message)
-        # Код отказа — часть экземпляра: `unsupported_audio` и `too_long` ведут
-        # к разным HTTP-статусам, а класс остаётся один.
+        # Код и статус отказа — часть экземпляра: одни коды требуют 415/413, другие 422.
         # ClassVar переопределяется экземпляром осознанно: код отказа зависит от вызова.
         self.code = code  # ty: ignore[invalid-attribute-access]
-
-
-#: Коды отказа записи, которые экземпляр `SpeechRejectedError` отдаёт клиенту.
-SPEECH_REJECTED_CODES: frozenset[str] = frozenset(
-    {'unsupported_audio', 'too_large', 'too_long', 'empty_audio', 'empty_transcript'}
-)
+        self.http_status = status  # ty: ignore[invalid-attribute-access]
 
 
 class MCPUnavailableError(ApplicationError):

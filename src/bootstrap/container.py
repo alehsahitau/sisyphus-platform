@@ -20,9 +20,7 @@ from src.bootstrap.factories.assembly import create_app_container
 from src.bootstrap.factories.mcp import register_mcp_tools
 from src.bootstrap.factories.persistence import (
     ensure_bootstrap_user,
-    expire_memory,
     expire_stale_proposals,
-    process_memory_jobs,
     provision_user as _provision_user_factory,
     reconcile_runs,
 )
@@ -100,10 +98,14 @@ if TYPE_CHECKING:
     from src.application.llm.service import UserLLMProviderService
     from src.application.mcp.ports import MCPAuditPort, MCPCredentialStorePort, UserMCPRepositoryPort
     from src.application.mcp.service import UserMCPService
-    from src.application.memory.jobs import MemoryJobService
-    from src.application.memory.jobs_ports import MemoryJobRepositoryPort
-    from src.application.memory.ports import MemoryRepositoryPort
-    from src.application.memory.service import MemoryService
+    from src.application.memory_workspace.curation import (
+        GetMemoryCurationStatusQuery,
+        MemoryCurationService,
+        RequestMemoryCurationUseCase,
+    )
+    from src.application.memory_workspace.inbox import MemoryInboxService
+    from src.application.memory_workspace.service import MemoryWorkspaceService
+    from src.application.memory_workspace.ui_queries import MemoryUiFacade
     from src.application.notifications.queries import (
         CountUnreadNotificationsQuery,
         ListNotificationsQuery,
@@ -119,6 +121,7 @@ if TYPE_CHECKING:
     from src.application.research_tasks.reconcile import ReconcileUserResearchTasksUseCase
     from src.application.research_tasks.start import StartResearchTaskUseCase
     from src.application.runs.coordinator import RunCoordinator
+    from src.application.runs.fork_turn import StartForkedTurnUseCase
     from src.application.runs.lifecycle import (
         CancelRunUseCase,
         ExpireStaleProposalsUseCase,
@@ -145,7 +148,9 @@ if TYPE_CHECKING:
     from src.application.speech.service import SpeechTranscriptionService
     from src.application.support.docs import UserDocsService
     from src.domain.entities import User
-    from src.infrastructure.config import MemoryConfig, RunExecutionConfig
+    from src.infrastructure.config import RunExecutionConfig
+    from src.infrastructure.decision_models import DecisionModelRuntimePolicy
+    from src.infrastructure.github import GitHubIssuesClient
     from src.infrastructure.mcp import MCPClientManager
     from src.infrastructure.screening.policy import ScreeningRuntimePolicy
 
@@ -173,6 +178,7 @@ _REQUIRED_FIELDS: frozenset[str] = frozenset(
         'proposal_service',
         'selection_use_case',
         'accept_turn_use_case',
+        'start_forked_turn_use_case',
         'resolve_approval_use_case',
         'resume_run_use_case',
         'cancel_run_use_case',
@@ -187,8 +193,6 @@ _REQUIRED_FIELDS: frozenset[str] = frozenset(
         'get_research_task_result_query',
         'reconcile_user_research_tasks_use_case',
         'research_progress_service',
-        'memory_service',
-        'memory_job_service',
         'user_mcp_service',
         'user_llm_service',
         'user_agent_provider',
@@ -260,7 +264,9 @@ class AppContainer:
         cancel_run_use_case: Durable-отмена запуска (сразу или кооперативно).
         expire_stale_proposals_use_case: TTL/погашение proposals зависших запусков.
         screening_runtime: Рантайм screening-слоя (kill switch); `None`, если слой выключен.
+        decision_models_runtime: Политика decision models (kill switch); `None`, если слой выключен.
         public_web: Публичный веб-адаптер процесса; закрывается в `aclose()`.
+        support_publisher: GitHub-клиент поддержки; общий httpx-клиент закрывается в `aclose()`.
     """
 
     registry: AgentRegistry
@@ -317,10 +323,7 @@ class AppContainer:
     run_execution_config: RunExecutionConfig
     accept_turn_use_case: AcceptTurnUseCase
     operation_journal: WriteOperationJournalPort
-    memory_repo: MemoryRepositoryPort
-    memory_jobs_repo: MemoryJobRepositoryPort
-    memory_service: MemoryService
-    memory_job_service: MemoryJobService
+    start_forked_turn_use_case: StartForkedTurnUseCase
     notification_service: NotificationService
     list_notifications_query: ListNotificationsQuery
     count_unread_notifications_query: CountUnreadNotificationsQuery
@@ -337,6 +340,9 @@ class AppContainer:
     reconcile_user_research_tasks_use_case: ReconcileUserResearchTasksUseCase
     research_progress_service: ResearchProgressService
     memory_tools: tuple[Any, ...]
+    request_memory_curation_use_case: RequestMemoryCurationUseCase
+    get_memory_curation_status_query: GetMemoryCurationStatusQuery
+    memory_ui_service: MemoryUiFacade
     search_usage: WebSearchUsagePort
     web_search_service: WebSearchService | None
     user_mcp_repo: UserMCPRepositoryPort
@@ -360,8 +366,10 @@ class AppContainer:
     list_run_queue_query: ListRunQueueQuery
     expire_stale_proposals_use_case: ExpireStaleProposalsUseCase
     run_worker: RunWorker | None = None
-    #: Настройки памяти, включая цикл memory-worker'а; `None` — сборка без памяти.
-    memory_config: MemoryConfig | None = None
+    #: Файловая память и куратор; `None` при `FILE_MEMORY_ENABLED=false` или curator off.
+    memory_workspace_service: MemoryWorkspaceService | None = None
+    memory_inbox_service: MemoryInboxService | None = None
+    memory_curation_service: MemoryCurationService | None = None
     storage_backend: str = 'postgres'
     run_execution_mode: str = 'inprocess'
     run_fallback_reason: str | None = None
@@ -372,8 +380,11 @@ class AppContainer:
     mcp_manager: MCPClientManager | None = None
     #: Рантайм screening-слоя: kill switch и снимок политики; `None` — слой выключен.
     screening_runtime: ScreeningRuntimePolicy | None = None
+    decision_models_runtime: DecisionModelRuntimePolicy | None = None
     #: Публичный веб-адаптер процесса; `aclose()` закрывает его браузерный fallback.
     public_web: PublicWebPort | None = None
+    #: GitHub-клиент поддержки; общий `httpx.AsyncClient` закрывается в `aclose()`.
+    support_publisher: GitHubIssuesClient | None = None
     #: Инструменты, обнаруженные у MCP-серверов (пусто, если слой выключен).
     mcp_tools: tuple[Any, ...] = ()
     #: Диагностика рантайма для UI без доступа к адаптерам.
@@ -400,11 +411,6 @@ class AppContainer:
                 persistence_backend=lambda: self.persistence_handle.backend.value,
                 storage_backend=lambda: self.storage_backend,
                 proposals_backend=lambda: self.storage_backend,
-                memory_flags=lambda: (
-                    self.memory_service.policy.read_enabled,
-                    self.memory_service.policy.write_enabled,
-                    self.memory_service.policy.procedural_enabled,
-                ),
                 mcp_enabled=lambda: self.user_mcp_service.policy.enabled,
                 notifications_enabled=lambda: self.notification_service.enabled,
                 fallback_reason=lambda: self.run_fallback_reason,
@@ -445,8 +451,6 @@ class AppContainer:
                     # живой worker продлевает его, поэтому «протухший» значит брошенный.
                     await self._reconcile_runs()
                     await self._expire_stale_proposals()
-                    await self._expire_memory()
-                    await self._process_memory_jobs()
                 if check_llm_provider:
                     self.default_provider_health = await check_default_provider_on_startup()
                 self._runtime_initialized = True
@@ -506,14 +510,6 @@ class AppContainer:
         """Погасить proposals терминальных/просроченных запусков при старте."""
         await expire_stale_proposals(self)
 
-    async def _expire_memory(self) -> None:
-        """Применить retention памяти при старте."""
-        await expire_memory(self)
-
-    async def _process_memory_jobs(self) -> None:
-        """Дочитать pending jobs памяти после рестарта."""
-        await process_memory_jobs(self)
-
     async def aclose(self) -> None:
         """Закрыть ресурсы MCP, браузерного веба и персистентности (идемпотентно)."""
         if self.mcp_manager is not None:
@@ -522,6 +518,8 @@ class AppContainer:
             close = getattr(self.public_web, 'aclose', None)
             if close is not None:
                 await close()
+        if self.support_publisher is not None:
+            await self.support_publisher.aclose()
         await self.persistence_handle.aclose()
         self._runtime_initialized = False
 

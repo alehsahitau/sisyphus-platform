@@ -167,16 +167,79 @@ class FinalReply:
 
 
 @dataclass(frozen=True, slots=True)
+class ConversationForkView:
+    """Сводка ветки разговора для UI.
+
+    Идентификаторы исходного разговора и запуска остаются серверными: ссылка на
+    источник не даёт доступа к чужому контексту.
+
+    Attributes:
+        source_title: Заголовок исходного разговора на момент ветвления.
+        source_excerpt: Сжатый фрагмент финального ответа, от которого ветвятся.
+        message_count: Сколько сообщений исходного контекста перенесено в ветку.
+        created_at: Время создания ветки.
+    """
+
+    source_title: str = ''
+    source_excerpt: str = ''
+    message_count: int = 0
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationForkRecord:
+    """Запись ветки разговора (`app.conversation_forks`).
+
+    Attributes:
+        conversation_id: Новый разговор-ветка.
+        source_conversation_id: Разговор-источник (только серверная сторона).
+        source_run_id: Запуск источника, чей финальный ответ стал срезом.
+        source_title: Заголовок источника на момент ветвления.
+        source_excerpt: Первые ~280 символов ответа среза, пробелы сжаты.
+        context_messages: Нормализованный снимок `(role, content)` до среза.
+        idempotency_key: Ключ повтора команды ветвления либо `None`.
+        run_id: Запуск, созданный для первого хода ветки, если уже записан.
+        created_at: Время создания записи.
+    """
+
+    conversation_id: str
+    source_conversation_id: str
+    source_run_id: str
+    source_title: str = ''
+    source_excerpt: str = ''
+    context_messages: tuple[tuple[str, str], ...] = ()
+    idempotency_key: str | None = None
+    run_id: str | None = None
+    created_at: datetime | None = None
+
+    @property
+    def message_count(self) -> int:
+        """Число сообщений перенесённого контекста."""
+        return len(self.context_messages)
+
+    def to_view(self) -> ConversationForkView:
+        """Свернуть запись в безопасную для UI сводку без идентификаторов источника."""
+        return ConversationForkView(
+            source_title=self.source_title,
+            source_excerpt=self.source_excerpt,
+            message_count=self.message_count,
+            created_at=self.created_at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationPage:
     """Страница истории разговора для UI.
 
     Attributes:
         conversation: Метаданные разговора.
         messages: Сообщения в порядке `seq`.
+        fork: Сводка ветки, если разговор создан ветвлением.
     """
 
     conversation: ConversationRecord
     messages: tuple[MessageRecord, ...] = ()
+    fork: ConversationForkView | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,6 +379,8 @@ __all__ = [
     'ConversationDeleteStatus',
     'ConversationDeletionOutcome',
     'ConversationDeletionResult',
+    'ConversationForkRecord',
+    'ConversationForkView',
     'ConversationPage',
     'ConversationRecord',
     'ConversationShareRecord',

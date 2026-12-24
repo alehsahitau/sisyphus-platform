@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 _MIGRATIONS = Path(__file__).resolve().parents[2] / 'db' / 'migrations'
 _CREATE_TABLE = re.compile(r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?app\.([a-z_][a-z0-9_]*)\s*\(', re.IGNORECASE)
+_DROP_TABLE = re.compile(r'DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?app\.([a-z_][a-z0-9_]*)', re.IGNORECASE)
 _REFERENCES = re.compile(r'REFERENCES\s+app\.([a-z_][a-z0-9_]*)', re.IGNORECASE)
 _COMMENT = re.compile(r'--[^\n]*')
 _COLUMN = re.compile(r'^\s*([a-z_][a-z0-9_]*)\s', re.IGNORECASE)
@@ -68,7 +69,11 @@ def _columns(body: str) -> set[str]:
 
 
 def _schema() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    """Собрать `(колонки по таблицам, FK-родители по таблицам)`."""
+    """Собрать `(колонки по таблицам, FK-родители по таблицам)` с учётом DROP TABLE.
+
+    Миграции обходятся в порядке применения: удалённая таблица исчезает из
+    схемы и не обязана иметь путь удаления в реестре аккаунта.
+    """
     columns: dict[str, set[str]] = {}
     references: dict[str, set[str]] = {}
     for path in _sql_files():
@@ -78,6 +83,9 @@ def _schema() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
             parents = {parent.lower() for parent in _REFERENCES.findall(body)}
             if parents:
                 references.setdefault(table, set()).update(parents)
+        for table in _DROP_TABLE.findall(sql):
+            columns.pop(table.lower(), None)
+            references.pop(table.lower(), None)
     return columns, references
 
 
@@ -136,3 +144,11 @@ def test_required_tables_are_deleted_before_users() -> None:
     assert tables[-1] == 'users'
     assert {'user_llm_providers', 'web_search_usage'} <= set(tables)
     assert {'conversations', 'runs', 'sessions'} <= set(tables)
+
+
+def test_dropped_tables_are_not_required_in_schema_registry() -> None:
+    """Memory v1 удалена миграцией 340: её таблиц нет в схеме и реестре удаления."""
+    columns, _references = _schema()
+    removed = {'memories', 'memory_user_state', 'memory_events', 'memory_jobs', 'memory_suppressions'}
+    assert removed.isdisjoint(columns)
+    assert removed.isdisjoint({entry.table for entry in DELETION_PATHS})

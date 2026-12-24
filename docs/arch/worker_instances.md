@@ -10,8 +10,9 @@
   `pg_try_advisory_lock(72401, 21)`, второй получает `EXIT_ALREADY_RUNNING = 4`.
   С `SISYPHUS_WORKER_ALLOW_MULTIPLE=true` глобальный lock не берётся, и на одну
   БД можно запускать несколько run-worker'ов.
-- **Memory-worker.** Всегда один процесс: отдельный lock `(72401, 22)`.
-  Несколько extraction-процессов не поддерживаются.
+- **Memory-worker (куратор памяти).** Всегда один процесс: отдельный lock
+  `(72401, 22)`. Он обслуживает curation-loop файловой памяти, а не старый
+  extraction; второй memory-worker не поддерживается.
 
 Соединение lock'а открывается **прямо по `SISYPHUS_WORKER_LOCK_DSN`** (fallback —
 DSN пула), а не через PgBouncer transaction mode: session-level lock не переживает
@@ -32,8 +33,8 @@ DSN пула), а не через PgBouncer transaction mode: session-level lock
 - `seq` журнала сериализуется `FOR UPDATE`, а terminal/отмена/TTL/reconcile пишут
   статус, `run.terminal` и метрику одной транзакцией — второго terminal-события
   или терминала без журнала не появляется.
-- `reconcile_stale`, `delete_stale_inputs`, `expire_stale_proposals` и
-  постановка memory jobs идемпотентны: повторный проход не меняет результат.
+- `reconcile_stale`, `delete_stale_inputs`, `expire_stale_proposals`
+  идемпотентны: повторный проход не меняет результат.
 
 ## Что это значит для пользователя
 
@@ -50,8 +51,9 @@ DSN пула), а не через PgBouncer transaction mode: session-level lock
   попытку checkpoint-resume, а после лимита — `interrupted`.
 - Пауза HITL не занимает слот: пока пользователь думает над карточкой, очередь
   движется.
-- Memory extraction не блокирует ответы: это отдельный процесс
-  (`make memory-worker`), у него свой lock и своя очередь.
+- Курация памяти не блокирует ответы: её ведёт отдельный процесс
+  (`make memory-worker`) или curation-loop unified task-worker под
+  memory-lock; плановый скан и ручная кнопка ставят durable-задачи куратора.
 
 ## Прогрев на старте
 
@@ -65,11 +67,26 @@ DSN пула), а не через PgBouncer transaction mode: session-level lock
 ## Unified task worker
 
 `SISYPHUS_UNIFIED_TASK_WORKER=true` переключает `worker` entrypoint на один
-процесс с двумя loop'ами: run и memory extraction. Процесс держит оба lock
-(21 и 22), поэтому отдельный `memory-worker` при нём не запускается
+процесс с двумя loop'ами: run и курация памяти (curation-loop). Процесс держит
+оба lock (21 и 22), поэтому отдельный `memory-worker` при нём не запускается
 (`EXIT_ALREADY_RUNNING`). Unified-процесс не масштабируется: memory-lock один;
 run-слоты добавляются обычными run-worker'ами. Без флага поведение прежнее:
-`worker` + отдельный `memory-worker`.
+`worker` + отдельный `memory-worker` (куратор).
+
+## Куратор файловой памяти в memory-lock
+
+При `FILE_MEMORY_ENABLED=true` и `curator_active=true` и `memory-worker`, и
+unified task-worker запускают `TaskLoop` куратора (`TaskType.MEMORY_CURATION`)
+внутри того же memory-lock (72401/22): отдельный процесс и lock для куратора
+не вводятся. Конкурентность — 1; ручная задача claimable сразу после
+постановки, плановый скан (`enqueue_due`) выполняется раз в
+`FILE_MEMORY_CURATOR_SCAN_SECONDS`. Продление lease и проверка `attempts`
+вокруг LLM-вызова выполняются в `MemoryCurationService`, а не общим loop;
+потеря lease отменяет вызов без commit. При выключенном кураторе или
+`FILE_MEMORY_ENABLED=false` curation-loop не создаётся; память при этом честно
+выключена, а не пуста. Старт без доступной модели не падает: worker пишет
+`WARNING`, а конкретная задача куратора завершается `failed` с безопасным
+`error_code`.
 
 ## Ограничения
 
@@ -77,7 +94,8 @@ run-слоты добавляются обычными run-worker'ами. Без
   потеряет различие попыток, а lease-диагностика станет неоднозначной.
 - Нельзя масштабировать UI без внешнего state manager: `ChatState` живёт в
   памяти процесса.
-- Нельзя запускать второй memory-worker: extraction должен быть один.
+- Нельзя запускать второй memory-worker: куратор памяти должен иметь один
+  порядок активаций.
 - Автоповтора `interrupted` нет; допускается ровно один checkpoint-resume на
   сегмент до терминального `interrupted`, включая HITL-resume.
 

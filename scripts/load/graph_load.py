@@ -27,11 +27,13 @@ from uuid import uuid4
 
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
+from psycopg import sql
 from pydantic import SecretStr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
 from scripts._errors import sanitize_error
+from scripts._stats import CHECKPOINT_TABLE_COLUMNS, latency_summary_ms as _summary, percentile as _shared_percentile
 from src.agent_core.persistence import PersistenceConfig, create_postgres_persistence
 from src.agent_core.registry import default_registry, register_default_specs
 from src.agent_core.registry.specs import ASSISTANT_SPEC
@@ -43,11 +45,6 @@ if TYPE_CHECKING:
 
 _DSN_ENV = 'GRAPH_LOAD_DATABASE_URL'
 _PAYLOAD_UNIT = 'Ответ ассистента на пользовательский вопрос. ' * 40
-_CHECKPOINT_COLUMNS = {
-    'checkpoints': 'checkpoint',
-    'checkpoint_blobs': 'blob',
-    'checkpoint_writes': 'blob',
-}
 
 
 class _ToolSupportingFakeModel(GenericFakeChatModel):
@@ -80,31 +77,20 @@ def _fresh_messages() -> Iterator[AIMessage]:
 
 
 def _percentile(values: Sequence[float], fraction: float) -> float:
-    """Ближайший ранг, как в checkpoint_metrics."""
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
-    return ordered[index]
-
-
-def _summary(values: Sequence[float]) -> dict[str, float]:
-    """p50/p95/max в миллисекундах."""
-    return {
-        'p50_ms': round(_percentile(values, 0.5) * 1000, 1),
-        'p95_ms': round(_percentile(values, 0.95) * 1000, 1),
-        'max_ms': round((max(values) if values else 0.0) * 1000, 1),
-    }
+    """Совместимый вход к общему nearest-rank percentile."""
+    return _shared_percentile(values, fraction)
 
 
 async def _checkpoint_sizes(pool: Any, prefix: str) -> dict[str, int]:
     """Размеры payload-колонок checkpoint по thread_id, как в checkpoint_metrics."""
     totals: dict[str, int] = {}
-    for table, column in _CHECKPOINT_COLUMNS.items():
+    for table, column in CHECKPOINT_TABLE_COLUMNS.items():
         async with pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                f'SELECT thread_id, coalesce(sum(pg_column_size({column})), 0)::bigint AS bytes '  # noqa: S608 - таблица и колонка из статического словаря
-                f'FROM langgraph.{table} WHERE thread_id LIKE %s GROUP BY thread_id',
+                sql.SQL(
+                    'SELECT thread_id, coalesce(sum(pg_column_size({})), 0)::bigint AS bytes '
+                    'FROM langgraph.{} WHERE thread_id LIKE %s GROUP BY thread_id'
+                ).format(sql.Identifier(column), sql.Identifier(table)),
                 (f'{prefix}%',),
             )
             rows = await cur.fetchall()
@@ -117,10 +103,12 @@ async def _checkpoint_sizes(pool: Any, prefix: str) -> dict[str, int]:
 async def _row_count(pool: Any, prefix: str) -> int:
     """Число своих checkpoint-строк; после cleanup должно быть нулём."""
     total = 0
-    for table in _CHECKPOINT_COLUMNS:
+    for table in CHECKPOINT_TABLE_COLUMNS:
         async with pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                f'SELECT count(*) AS rows FROM langgraph.{table} WHERE thread_id LIKE %s',  # noqa: S608 - таблица из статического словаря
+                sql.SQL('SELECT count(*) AS rows FROM langgraph.{} WHERE thread_id LIKE %s').format(
+                    sql.Identifier(table)
+                ),
                 (f'{prefix}%',),
             )
             row = await cur.fetchone()
@@ -138,10 +126,10 @@ async def _store_rows(pool: Any) -> int:
 
 async def _cleanup(pool: Any, prefix: str) -> None:
     """Удалить только checkpoint-строки своих thread_id."""
-    for table in ('checkpoint_writes', 'checkpoint_blobs', 'checkpoints'):
+    for table in reversed(tuple(CHECKPOINT_TABLE_COLUMNS)):
         async with pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                f'DELETE FROM langgraph.{table} WHERE thread_id LIKE %s',  # noqa: S608 - таблица из статического кортежа
+                sql.SQL('DELETE FROM langgraph.{} WHERE thread_id LIKE %s').format(sql.Identifier(table)),
                 (f'{prefix}%',),
             )
 
@@ -157,7 +145,7 @@ def phase4_metrics(report: Mapping[str, Any]) -> dict[str, float | int | None]:
 
 
 async def _build_agent(*, checkpointer: Any, store: Any) -> Any:
-    """Собрать реальный продуктовый агент с fake-моделью."""
+    """Собрать платформенного агента с fake-моделью."""
     registry = default_registry()
     register_default_specs(registry)
     model = _ToolSupportingFakeModel(messages=_fresh_messages())
@@ -182,7 +170,6 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         dsn=SecretStr(dsn),
         app_env=Environment.LOCAL,
         auto_setup=True,
-        allow_in_memory_fallback=False,
     )
     invoke: list[float] = []
     state_reads: list[float] = []

@@ -425,6 +425,7 @@ class RunCoordinator:
         error: dict[str, str] | None = None,
         attempt: int | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord:
         """Перевести запуск в терминальный статус (или `awaiting_decision`).
 
@@ -435,6 +436,7 @@ class RunCoordinator:
             error: Типизированная ошибка `{'code','message'}` для неуспеха.
             attempt: Номер попытки; с ним переход разрешён только этой попытке.
             trace_id: Trace id запуска; `None` не затирает сохранённый.
+            trace_parent: W3C traceparent accept-спана; `None` не затирает сохранённый.
 
         Returns:
             Обновлённая запись запуска.
@@ -450,6 +452,7 @@ class RunCoordinator:
             attempt=attempt,
             error=error,
             trace_id=trace_id,
+            trace_parent=trace_parent,
         )
 
     @property
@@ -475,6 +478,7 @@ class RunCoordinator:
         attempt: int | None = None,
         final_reply: FinalReply | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord:
         """Атомарно зафиксировать терминальное событие, статус и удаление входа.
 
@@ -490,6 +494,8 @@ class RunCoordinator:
             final_reply: Финальный ответ для записи в той же транзакции.
             trace_id: 32-hex trace id активного спана запуска; `None` не затирает
                 уже сохранённое значение при resume.
+            trace_parent: W3C traceparent accept-спана; `None` не затирает
+                сохранённое значение при resume.
 
         Returns:
             Обновлённая запись запуска.
@@ -518,6 +524,7 @@ class RunCoordinator:
                 attempt=attempt,
                 final_reply=final_reply,
                 trace_id=trace_id,
+                trace_parent=trace_parent,
             )
             if updated is None:
                 raise NotFoundError(
@@ -535,6 +542,7 @@ class RunCoordinator:
             attempt=attempt,
             error=error,
             trace_id=trace_id,
+            trace_parent=trace_parent,
         )
         try:
             # `finish` уже проверил владельца и снял lease: lease-guard здесь
@@ -554,6 +562,7 @@ class RunCoordinator:
         error: dict[str, str] | None = None,
         attempt: int | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord:
         """Применить смену статуса через порт и типизировать отказ."""
         updated = await self._runs.transition(
@@ -565,6 +574,7 @@ class RunCoordinator:
             error_message=(error or {}).get('message'),
             attempt=attempt,
             trace_id=trace_id,
+            trace_parent=trace_parent,
         )
         if updated is None:
             raise NotFoundError('Запуск не найден или уже завершён другим worker-ом.', details={'run_id': run_id})

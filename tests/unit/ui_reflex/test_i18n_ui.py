@@ -31,15 +31,9 @@ _CYRILLIC = re.compile('[А-Яа-яЁё]')
 #: Ссылка на словарь подписей в скомпилированном `Var`.
 _KEY_REF = re.compile(r'messages_rx_state_\?\.\["([^"]+)"\]')
 
-#: Подтверждающее слово проверяет сервер, поэтому EN-подпись честно просит
-#: русское слово: это не непереведённый текст, а значение, которое примет форма.
-_SERVER_CONSTANT_KEYS = frozenset(
-    {
-        'settings.confirm_placeholder',
-        'workspace.memory.clear_placeholder',
-        'workspace.memory.clear_body',
-    }
-)
+#: Подтверждающее слово проверяет обработчик состояния UI (без учёта регистра),
+#: поэтому EN-подпись честно просит русское слово как значение формы.
+_SERVER_CONSTANT_KEYS = frozenset({'settings.confirm_placeholder'})
 
 _USER = 'usr_i18n_owner'
 
@@ -129,7 +123,7 @@ def test_chat_and_today_use_catalog_keys_without_cyrillic_english() -> None:
     keys = _catalog_keys(chat_view()) | _catalog_keys(_today_content())
 
     assert {
-        'chat.role.user',
+        'chat.role.assistant',
         'chat.approval.title',
         'chat.activity.aria',
         'chat.share.copy',
@@ -159,10 +153,14 @@ def test_workspace_sections_use_catalog_keys_without_cyrillic_english() -> None:
 
 def test_document_lang_follows_locale_marker() -> None:
     """`<html lang>` выставляется из `data-locale`, а не только при компиляции."""
+    from src.ui_reflex.chat.share_components import shared_page  # noqa: PLC0415 - отдельная страница
+
     root = Path(__file__).resolve().parents[3]
     script = (root / 'assets' / 'lang.js').read_text(encoding='utf-8')
 
     assert 'data-locale' in _render_text(workspace_page())
+    assert 'data-locale' in _render_text(shared_page())
+    assert 'SharedChatState.locale' in _render_text(shared_page()) or 'shared_chat_state' in _render_text(shared_page())
     assert "document.documentElement.setAttribute('lang'" in script
     assert "getAttribute('lang') !== value" in script
     assert "'[data-locale]'" in script

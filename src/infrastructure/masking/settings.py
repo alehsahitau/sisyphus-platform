@@ -1,9 +1,11 @@
 """Конфигурация маскирования секретов и PII.
 
-Клиент конфигурации для `config/masking.toml`, построенный на `BaseAppConfig`.
-Из кода вынесено всё, что является значением: заглушки, границы алгоритма Луна,
-регулярки «секретных» имён ключей и меток документов, а также состав активного
-набора правил (`strict`, `disabled_tags`).
+Клиент конфигурации на базе `BaseAppConfig` (`MaskingConfig`). Файла
+`config/masking.toml` намеренно нет: все значения — дефолты класса и правила
+`masking/rules.py`; файл из одних дефолтов замораживал бы их. Из кода вынесены
+заглушки, границы алгоритма Луна, регулярки «секретных» имён ключей и меток
+документов, а также состав активного набора правил (`strict`, `disabled_tags`);
+стенд переопределяет их env `MASK_*` или dotenv-файлами.
 
 В коде осознанно оставлены сами наборы правил (`src/infrastructure/masking/rules.py`):
 у части из них есть python-валидатор (алгоритм Луна), который в toml не выражается,
@@ -51,7 +53,7 @@ class MaskingConfig(BaseAppConfig):
 
     model_config = BaseAppConfig.build_config(env_prefix='MASK_')
 
-    config_files: ClassVar[tuple[str, ...]] = ('config/masking.toml',)
+    config_files: ClassVar[tuple[str, ...]] = ()
 
     secret_placeholder: str = '<SECRET>'  # noqa: S105 - плейсхолдер маскирования, не секрет
     document_placeholder: str = '<DOC_ID>'

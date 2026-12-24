@@ -9,27 +9,28 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
-from uuid import UUID
+from typing import TYPE_CHECKING, Any
 
 import reflex as rx
 
 from src.application.approvals.dto import Proposal
 from src.application.conversations.dto import ConversationShareRecord
-from src.application.memory.dto import MemoryView
+from src.application.memory_workspace.ui_queries import MemoryRevisionSummary
 from src.application.runs.dto import RunRecord
-from src.domain.memory import AssertionMode, ConfirmationState, MemoryKind, MemoryOrigin, MemoryStatus, ScopeType
 from src.ui_reflex.components.time import _branch, absolute_title, iso_moment, timestamp
 from src.ui_reflex.design.layout import RADII, TYPE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.projection import (
     decision_history_view,
-    memory_view,
+    memory_revision_row,
     proposal_queue_view,
     run_view,
     share_link_view,
 )
 from src.ui_reflex.workspace.state import WorkspaceState
+
+if TYPE_CHECKING:
+    import pytest
 
 #: Строковое поле пары для тех представлений, где подпись срока названа иначе.
 _PAIRED_TEXT: dict[str, str] = {'expires_at_iso': 'expires_label'}
@@ -108,6 +109,25 @@ def test_iso_moment_formats_follow_server_short_style() -> None:
     assert 'format:"MMM D, HH:mm"' in props
 
 
+def test_short_datetime_and_iso_moment_follow_ui_config_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Один источник `config/ui.toml [datetime]` питает и сервер, и props момента."""
+    from src.infrastructure.config.app_config import clear_config_cache  # noqa: PLC0415 - сброс кэша env
+    from src.ui_reflex.i18n.dates import format_short_datetime  # noqa: PLC0415 - формат с override
+
+    monkeypatch.setenv('SISYPHUS_UI_DATETIME__SHORT_RU', 'DD/MM HH:mm')
+    monkeypatch.setenv('SISYPHUS_UI_DATETIME__SHORT_EN', 'D MMM HH:mm')
+    clear_config_cache()
+
+    moment_props = _props(iso_moment(_ISO, locale_var=WorkspaceState.locale))
+
+    assert format_short_datetime(_NOW, 'ru') == '15/11 13:30'
+    assert format_short_datetime(_NOW, 'en') == '15 Nov 13:30'
+    assert 'format:"DD/MM HH:mm"' in moment_props
+    assert 'format:"D MMM HH:mm"' in moment_props
+
+
 def test_iso_moment_without_value_falls_back_to_placeholder() -> None:
     """Пустое ISO остаётся прочерком: `Moment` живёт только в ветке «есть дата»."""
     # Act: значение — обычный `Var`, как в строке списка.
@@ -146,24 +166,15 @@ def _proposal() -> Proposal:
     )
 
 
-def _memory() -> MemoryView:
-    return MemoryView(
-        memory_id=UUID('00000000-0000-0000-0000-000000000001'),
-        logical_id=UUID('00000000-0000-0000-0000-000000000001'),
-        revision=1,
-        kind=MemoryKind.SEMANTIC,
-        content='c',
-        status=MemoryStatus.ACTIVE,
-        confirmation_state=ConfirmationState.CONFIRMED,
-        scope_type=ScopeType.GLOBAL,
-        scope_id=None,
-        origin_type=MemoryOrigin.USER_UI,
-        assertion_mode=AssertionMode.EXPLICIT,
-        is_pinned=False,
-        is_historical=False,
-        observed_at=_NOW,
-        valid_from=_NOW,
-        valid_to=None,
+def _memory() -> MemoryRevisionSummary:
+    return MemoryRevisionSummary(
+        revision_id=3,
+        parent_revision=2,
+        author='user',
+        created_at=_NOW,
+        is_active=True,
+        file_count=2,
+        changed_paths=('MEMORY.md',),
     )
 
 
@@ -184,7 +195,7 @@ def _date_views() -> list[dict[str, str]]:
     return [
         decision_history_view(_proposal()),
         proposal_queue_view(_proposal()),
-        memory_view(_memory()),
+        memory_revision_row(_memory()),
         run_view(_run()),
         share_link_view(
             ConversationShareRecord(
@@ -208,7 +219,7 @@ def test_every_rendered_moment_has_iso_next_to_the_string() -> None:
     pairs = [(view, key) for view in views for key in view if key.endswith('_iso')]
 
     # Assert: у каждой пары есть строковое поле, и обе части пусты одновременно.
-    assert len(pairs) >= 8
+    assert len(pairs) >= 7
     for view, key in pairs:
         text_key = _PAIRED_TEXT.get(key, key.removesuffix('_iso'))
         assert text_key in view

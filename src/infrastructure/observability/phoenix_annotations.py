@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from src.infrastructure.http.http_factory import create_single_shot_async_client
+
 if TYPE_CHECKING:
     from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
     from src.application.conversations.ports import FeedbackAnnotationPort, RunTraceLookupPort
@@ -92,21 +94,29 @@ class PhoenixFeedbackAnnotator:
         return headers
 
     def _verify(self) -> bool | ssl.SSLContext:
-        """Вернуть проверку TLS: CA из конфига Phoenix либо системные корни."""
-        if self._config.ca_certificate:
-            return ssl.create_default_context(cafile=self._config.ca_certificate)
+        """Вернуть проверку TLS: единый CA Phoenix либо системные корни."""
+        from src.agent_core.agent_tracing.ca import resolve_ca_certificate  # noqa: PLC0415 - разрыв импортного цикла
+
+        resolution = resolve_ca_certificate(self._config.ca_certificate, validate=False)
+        if resolution.error is not None:
+            raise ValueError(resolution.detail or resolution.error)
+        if resolution.path is not None:
+            return ssl.create_default_context(cafile=resolution.path)
         return True
 
     async def annotate(self, *, trace_id: str, run_id: str, rating: int) -> None:
         """Отправить аннотацию; любой отказ логируется и не поднимается наружу."""
         payload = self.build_payload(trace_id=trace_id, run_id=run_id, rating=rating)
         try:
-            async with httpx.AsyncClient(
+            async with create_single_shot_async_client(
                 timeout=self._timeout_sec,
                 verify=self._verify(),
+                headers=self._headers(),
                 transport=self._transport,
+                trust_env=False,
+                follow_redirects=False,
             ) as client:
-                response = await client.post(self._endpoint, json=payload, headers=self._headers())
+                response = await client.post(self._endpoint, json=payload)
         except httpx.TimeoutException as exc:
             _log.warning(
                 'аннотация оценки не отправлена: таймаут Phoenix',

@@ -13,24 +13,38 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any, overload
+from urllib.parse import quote
 
 from src.ui_reflex.design.layout import BRAND
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 
 __all__ = [
+    'CATCH_ALL_ROUTE',
+    'DEEPLINK_ROUTE_PATTERNS',
+    'ROOT_ROUTE',
     'SECTIONS',
     'SECTION_DESCRIPTIONS',
     'SECTION_GROUPS',
     'SECTION_REGISTRY',
     'SECTION_ROUTES',
     'SECTION_TITLES',
+    'SHARE_ROUTE',
+    'SHARE_ROUTE_PATTERN',
     'SHORTCUT_SECTIONS',
     'SPA_ANCHORS',
     'Menu',
     'Section',
     'SectionGroup',
+    'conversation_route',
     'is_known_route',
+    'memory_route',
+    'review_route',
+    'router_param',
+    'router_path',
+    'router_route_id',
     'section_from_path',
+    'section_route',
     'section_spec',
     'sections_in',
     'sections_of_group',
@@ -130,7 +144,7 @@ SECTION_REGISTRY: tuple[Section, ...] = (
         key='memory',
         route='/memory',
         icon='brain',
-        description='Память: предпочтения и процедуры, подтверждённые пользователем.',
+        description='Память: файлы, история ревизий, предложения и пользовательские скиллы.',
         group=SectionGroup.CONTEXT,
         shortcut='6',
     ),
@@ -207,6 +221,20 @@ _BY_KEY: dict[str, Section] = {section.key: section for section in SECTION_REGIS
 #: Канонические URL разделов.
 SECTION_ROUTES: dict[str, str] = {section.key: section.route for section in SECTION_REGISTRY}
 
+#: Маршруты, не принадлежащие реестру разделов: корень, catch-all и ссылка.
+ROOT_ROUTE = '/'
+CATCH_ALL_ROUTE = '/[[...splat]]'
+SHARE_ROUTE = '/share'
+SHARE_ROUTE_PATTERN = f'{SHARE_ROUTE}/[token]'
+
+#: Шаблоны динамических страниц: `RouterData.route_id` в Reflex 0.12.1 отдаёт
+#: именно шаблон, поэтому приложение регистрирует их из одного владельца.
+_DEEPLINK_ARGS: dict[str, str] = {
+    'chat': 'conversation_id',
+    'review': 'proposal_id',
+}
+DEEPLINK_ROUTE_PATTERNS: dict[str, str] = {key: f'{SECTION_ROUTES[key]}/[{arg}]' for key, arg in _DEEPLINK_ARGS.items()}
+
 #: Заголовки вкладки: подпись раздела и бренд. В усечённой вкладке читается
 #: начало, поэтому название раздела важнее бренда.
 SECTION_TITLES: dict[str, str] = {section.key: section.title for section in SECTION_REGISTRY}
@@ -238,6 +266,131 @@ _ROUTES_BY_LENGTH: tuple[Section, ...] = tuple(
 
 #: Путь вида `/<раздел>/<id>`: ровно два сегмента.
 _DEEP_LINK_SEGMENTS = 2
+
+
+def section_route(section: str) -> str:
+    """Канонический URL раздела из реестра.
+
+    Raises:
+        KeyError: Раздел не зарегистрирован.
+    """
+    return SECTION_ROUTES[section]
+
+
+@overload
+def _with_id(base: str, identifier: str) -> str: ...
+
+
+@overload
+def _with_id(base: str, identifier: Any) -> Any: ...
+
+
+def _with_id(base: str, identifier: Any) -> Any:
+    """Адрес сущности раздела: строка для Python, конкатенация для `Var`."""
+    if isinstance(identifier, str):
+        return f'{base}/{identifier}' if identifier else base
+    # `Var` из item-выражения бывает `ArrayCastedVar`: без `.to(str)` `+`
+    # отклоняет объединённый тип, а f-string подставляет Python-объект, не JS.
+    cast = getattr(identifier, 'to', None)
+    if callable(cast):
+        return base + '/' + cast(str)
+    return f'{base}/{identifier}'
+
+
+@overload
+def conversation_route(conversation_id: str = '') -> str: ...
+
+
+@overload
+def conversation_route(conversation_id: Any) -> Any: ...
+
+
+def conversation_route(conversation_id: Any = '') -> Any:
+    """Адрес разговора: без id — список чатов, с id — конкретный разговор."""
+    return _with_id(section_route('chat'), conversation_id)
+
+
+@overload
+def review_route(proposal_id: str = '') -> str: ...
+
+
+@overload
+def review_route(proposal_id: Any) -> Any: ...
+
+
+def review_route(proposal_id: Any = '') -> Any:
+    """Адрес проверки предложения: без id — очередь решений."""
+    return _with_id(section_route('review'), proposal_id)
+
+
+def memory_route(*, tab: str = '', revision: str = '') -> str:
+    """Адрес раздела памяти с выбранной вкладкой и ревизией истории.
+
+    Query-параметры собираются здесь: компоненты и уведомления не держат
+    литеральный адрес `/memory?...` и переживают изменение маршрута раздела.
+    """
+    base = section_route('memory')
+    params: list[str] = []
+    if tab:
+        params.append(f'tab={quote(str(tab), safe="")}')
+    if revision:
+        params.append(f'revision={quote(str(revision), safe="")}')
+    if not params:
+        return base
+    return f'{base}?{"&".join(params)}'
+
+
+def _router_page(router: Any) -> Any:
+    """Страница роутера без deprecated-свойства `RouterData.page` по умолчанию.
+
+    Настоящий `RouterData` хранит страницу в поле `_page`; свойство `page`
+    оставлено только фолбэком для фейковых роутеров старых юнит-тестов.
+    """
+    page = getattr(router, '_page', None)
+    if page is not None:
+        return page
+    return getattr(router, 'page', None)
+
+
+def router_route_id(router: Any) -> str:
+    """Шаблон сработавшего маршрута из `RouterData.route_id` (Reflex 0.12.1)."""
+    route = str(getattr(router, 'route_id', '') or '')
+    if route:
+        return route
+    page = _router_page(router)
+    return str(getattr(page, 'path', '') or '')
+
+
+def router_path(router: Any) -> str:
+    """Браузерный путь из `RouterData.url.path`, с фолбэком на шаблон маршрута.
+
+    `route_id` и `page.path` в Reflex 0.12.1 — matched route pattern
+    (`/chat/[conversation_id]`), а не адрес браузера; сравнивать с конкретным
+    `/chat/<id>` можно только `url.path`.
+    """
+    url = getattr(router, 'url', None)
+    path = str(getattr(url, 'path', '') or '')
+    if path:
+        # React Router отдаёт asPath с завершающим `/`; корень остаётся `/`.
+        return path.rstrip('/') or '/'
+    return router_route_id(router)
+
+
+def router_param(router: Any, name: str) -> str:
+    """Значение параметра маршрута или query из router data.
+
+    В 0.12.1 `RouterData.page` помечен deprecated, но динамические параметры
+    приходят в `query` и попадают в `params` поля `_page`; чтение поля напрямую
+    не поднимает deprecation-warning. `url.query_parameters` — резерв для
+    фейковых роутеров без `_page`.
+    """
+    page = _router_page(router)
+    params = getattr(page, 'params', None) or {}
+    if name in params:
+        return str(params.get(name) or '')
+    url = getattr(router, 'url', None)
+    query = getattr(url, 'query_parameters', None) or {}
+    return str(query.get(name) or '')
 
 
 def section_spec(key: str) -> Section:

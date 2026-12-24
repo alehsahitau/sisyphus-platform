@@ -101,7 +101,12 @@ class GetConversationPageQuery:
         if conversation.user_id != actor:
             raise ForbiddenError('История другого пользователя недоступна.')
         messages = await self._conversations.list_messages(conversation_id, limit=limit)
-        return ConversationPage(conversation=conversation, messages=messages)
+        fork_record = await self._conversations.get_fork(conversation_id)
+        return ConversationPage(
+            conversation=conversation,
+            messages=messages,
+            fork=fork_record.to_view() if fork_record is not None else None,
+        )
 
 
 __all__ = [

@@ -17,13 +17,12 @@ from src.ui_reflex.design.layout import (
     COMPONENTS,
     ICONS,
     LAYOUT,
-    RADII,
-    SIZES,
     SPACE,
     TYPE,
     narrow_container,
 )
 from src.ui_reflex.design.notices import notice
+from src.ui_reflex.design.surfaces import SKELETON_WIDTHS, SURFACE_PLAIN_PANEL, skeleton_rows, surface_style
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.state import WorkspaceState
@@ -42,6 +41,7 @@ __all__ = [
     '_notice',
     '_primary',
     '_skeleton',
+    '_visible_poll_trigger',
 ]
 
 #: Одна колонка формы: поля не растягиваются на всю ширину карточки.
@@ -77,8 +77,33 @@ def _notice() -> rx.Component:
     return component
 
 
+def _visible_poll_trigger(
+    handler: Any,
+    *,
+    poll_id: str,
+    interval_ms: int,
+    extra_attrs: dict[str, str] | None = None,
+) -> rx.Component:
+    """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` на видимой вкладке."""
+    attrs: dict[str, Any] = {
+        'data-visible-poll': poll_id,
+        'data-poll-interval': str(interval_ms),
+        'tabindex': '-1',
+        'aria-hidden': 'true',
+    }
+    if extra_attrs:
+        attrs.update(extra_attrs)
+    component: rx.Component = rx.el.button(
+        type='button',
+        on_click=handler,
+        style={'display': 'none'},
+        custom_attrs=attrs,
+    )
+    return component
+
+
 #: Общие ширины строк скелетона для разделов и стартового кадра.
-_SKELETON_WIDTHS: tuple[str, ...] = ('100%', '92%', '76%')
+_SKELETON_WIDTHS: tuple[str, ...] = SKELETON_WIDTHS
 
 
 def _skeleton(rows: int = 3) -> rx.Component:
@@ -87,18 +112,7 @@ def _skeleton(rows: int = 3) -> rx.Component:
     Разные ширины не дают блоку читаться как таблица. `aria-busy` сообщает
     скринридеру, что содержимое ещё грузится, а не отсутствует.
     """
-    component: rx.Component = rx.vstack(
-        *[
-            rx.skeleton(height=SIZES.row, width=_SKELETON_WIDTHS[index % len(_SKELETON_WIDTHS)])
-            for index in range(rows)
-        ],
-        spacing='2',
-        width='100%',
-        role='status',
-        aria_busy='true',
-        aria_label=t('common.loading'),
-        custom_attrs={'data-skeleton': 'true'},
-    )
+    component: rx.Component = skeleton_rows(rows)
     return component
 
 
@@ -140,11 +154,7 @@ def _empty_state(title: Any, text: Any, *, icon: str = 'inbox', action: Any | No
         role='region',
         aria_label=t('common.empty_state'),
         custom_attrs={'data-empty-state': 'true'},
-        background=TOKENS.surface_card,
-        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        border_radius=RADII.card,
-        padding=SPACE.gap_lg,
-        width='100%',
+        **surface_style(SURFACE_PLAIN_PANEL),
     )
     component: rx.Component = narrow_container(card, width=_EMPTY_MAX_WIDTH)
     return component
@@ -237,11 +247,7 @@ def _form_panel(
         rows.append(action)
     card: rx.Component = rx.box(
         rx.vstack(*rows, spacing='3', align_items='start', width='100%'),
-        background=TOKENS.surface_card,
-        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        border_radius=RADII.card,
-        padding=SPACE.gap_lg,
-        width='100%',
+        **surface_style(SURFACE_PLAIN_PANEL),
     )
     if centered:
         return narrow_container(card, width=max_width)

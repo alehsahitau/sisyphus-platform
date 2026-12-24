@@ -25,6 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from psycopg import AsyncConnection, Error as PsycopgError
 
 import scripts._bootstrap  # noqa: F401 - проверка корня до импорта src.*
+from scripts._stats import latency_summary_ms as _summary, percentile as _shared_percentile
+from src.application.events import TERMINAL_RUN_STATUSES, RunStatus
 from src.infrastructure.config.env import load_env_file
 from src.infrastructure.runtime import run_compatible
 
@@ -35,23 +37,12 @@ if TYPE_CHECKING:
 __all__ = ['main', 'run_profile']
 
 _AGENT = 'assistant'
-_TERMINAL = ('completed', 'degraded', 'failed', 'cancelled', 'interrupted')
+_TERMINAL = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
 
 
 def _percentile(values: Sequence[float], fraction: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
-    return ordered[index]
-
-
-def _summary(values: Sequence[float]) -> dict[str, float]:
-    return {
-        'p50_ms': round(_percentile(values, 0.5) * 1000, 1),
-        'p95_ms': round(_percentile(values, 0.95) * 1000, 1),
-        'max_ms': round((max(values) if values else 0.0) * 1000, 1),
-    }
+    """Совместимый вход к общему nearest-rank percentile."""
+    return _shared_percentile(values, fraction)
 
 
 def _max_overlap(intervals: Sequence[tuple[float, float]]) -> int:
@@ -215,7 +206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(json.dumps(result, ensure_ascii=False, indent=2))
     output = result.get('output')
     statuses = output.get('statuses') if isinstance(output, dict) else None
-    if not (isinstance(statuses, dict) and set(statuses) <= {'completed'}):
+    if not (isinstance(statuses, dict) and set(statuses) <= {RunStatus.COMPLETED.value}):
         print(f'[ERROR] не все запуски completed: {json.dumps(statuses, ensure_ascii=False)}', file=sys.stderr)
         return 1
     return 0

@@ -8,7 +8,6 @@ import re
 from datetime import UTC, datetime
 
 import pytest
-import reflex as rx
 
 from src.application.errors import ApplicationError, ForbiddenError
 from src.application.events import EventEnvelope, EventKind
@@ -42,8 +41,8 @@ _MOMENT = datetime(2026, 11, 14, 13, 30, tzinfo=UTC)
 #: канонический JSON (`sort_keys`, компактные разделители). Меняется только
 #: вместе с осознанной правкой текстов и новыми ключами раздела.
 _SNAPSHOT: dict[str, tuple[int, int, str]] = {
-    'ru': (1014, 84_717, '79f2d4ef37f9cb180e0ce0c3bfe99f76feaf64931d9b3368a99df6193a9ea5fb'),
-    'en': (1014, 60_207, 'd8f1300af846e072d995484efff4013ca65a77e5df26e3fb3dff0ca9ff079c46'),
+    'ru': (1100, 91_239, 'ec8ca810def5fb85d4c2ba952ef6fd20df5a77cefb1aedcc21eb8dceac4684e6'),
+    'en': (1100, 65_236, '67af695a5f760942fc90c143261558713d4965a029e3077ef845b2eea4db25bc'),
 }
 
 
@@ -222,7 +221,7 @@ def test_messages_is_a_bounded_json_primitive() -> None:
     """Словарь уходит в состояние сессии: только строки и разумный размер."""
     payload = json.dumps(CATALOGS['ru'], ensure_ascii=False).encode('utf-8')
     assert all(isinstance(key, str) and isinstance(value, str) for key, value in CATALOGS['ru'].items())
-    # Бюджет ограничивает объём состояния: 1195 ключей — это 95.1 КБ при пороге
+    # Бюджет ограничивает объём состояния: 1512 ключей — это 124.4 КБ при пороге
     # 128 КБ. Когда запас кончится, каталог делим на группы, а не поднимаем порог.
     assert len(payload) < 128_000, f'каталог вырос до {len(payload)} байт: делите на группы'
 
@@ -234,9 +233,14 @@ def test_t_compiles_to_dictionary_index() -> None:
     assert '?.["nav.today"]' in expression
 
 
-def test_locale_options_is_derived_from_catalog() -> None:
-    """Список вариантов — Var-выражение, а не Python-список в props."""
-    assert isinstance(I18nState.locale_options, rx.Var)
+def test_locale_label_keys_match_locales() -> None:
+    """Подписи языков заданы одним словарём на набор локалей реестра."""
+    from src.ui_reflex.i18n.catalog import LOCALE_LABEL_KEYS  # noqa: PLC0415 - проверяем публичный реестр
+
+    assert set(LOCALE_LABEL_KEYS) == set(LOCALES)
+    for code, label_key in LOCALE_LABEL_KEYS.items():
+        assert label_key in KEYS
+        assert CATALOGS[code][label_key].strip()
 
 
 def test_error_payload_carries_code_without_localized_text() -> None:

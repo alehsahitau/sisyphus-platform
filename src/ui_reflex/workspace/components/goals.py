@@ -14,10 +14,16 @@ import reflex as rx
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.buttons import icon_button
 from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
-from src.ui_reflex.design.layout import BORDERS, RADII, SPACE, TYPE
-from src.ui_reflex.design.tokens import ELEVATION, TOKENS
+from src.ui_reflex.design.layout import TYPE
+from src.ui_reflex.design.surfaces import SURFACE_PANEL, surface_style
+from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
-from src.ui_reflex.workspace.components.helpers import _empty_or_skeleton, _form_field, _local_notice
+from src.ui_reflex.workspace.components.helpers import (
+    _empty_or_skeleton,
+    _form_field,
+    _local_notice,
+    _visible_poll_trigger,
+)
 from src.ui_reflex.workspace.goals_state import GoalsState
 
 __all__ = ['goals_content']
@@ -93,12 +99,7 @@ def _form() -> rx.Component:
             align_items='start',
             width='100%',
         ),
-        width='100%',
-        background=TOKENS.surface_card,
-        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        border_radius=RADII.card,
-        box_shadow=ELEVATION.card,
-        padding=SPACE.gap_lg,
+        **surface_style(SURFACE_PANEL),
     )
     return component
 
@@ -197,13 +198,8 @@ def _card(item: dict[str, Any]) -> rx.Component:
             align_items='start',
             width='100%',
         ),
-        width='100%',
-        background=TOKENS.surface_card,
-        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        border_radius=RADII.card,
-        box_shadow=ELEVATION.card,
-        padding=SPACE.gap_lg,
         custom_attrs={'data-goal': item['goal_id']},
+        **surface_style(SURFACE_PANEL),
     )
     return component
 
@@ -216,18 +212,7 @@ def _empty() -> rx.Component:
 
 def _poll_trigger() -> rx.Component:
     """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` только на видимой вкладке."""
-    component: rx.Component = rx.el.button(
-        type='button',
-        on_click=GoalsState.poll_goals,
-        style={'display': 'none'},
-        custom_attrs={
-            'data-visible-poll': 'goals',
-            'data-poll-interval': '10000',
-            'tabindex': '-1',
-            'aria-hidden': 'true',
-        },
-    )
-    return component
+    return _visible_poll_trigger(GoalsState.poll_goals, poll_id='goals', interval_ms=10_000)
 
 
 def goals_content() -> rx.Component:

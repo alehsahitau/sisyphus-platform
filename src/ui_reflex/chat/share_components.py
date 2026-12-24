@@ -10,11 +10,13 @@ import reflex as rx
 
 from src.ui_reflex.blocks.chat import message_bubble
 from src.ui_reflex.chat.share_state import SharedChatState
+from src.ui_reflex.components.time import timestamp
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.headings import page_title
 from src.ui_reflex.design.layout import BORDERS, BRAND, LAYOUT, RADII, SPACE, TYPE
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
+from src.ui_reflex.workspace.navigation import section_route
 
 __all__ = ['shared_page']
 
@@ -25,7 +27,7 @@ def _error_card() -> rx.Component:
         rx.vstack(
             page_title(t('chat.share.page_denied')),
             rx.text(SharedChatState.notice, font_size=TYPE.body, color=TOKENS.text_muted),
-            rx.link(t('chat.share.to_workspace'), href='/today'),
+            rx.link(t('chat.share.to_workspace'), href=section_route('today')),
             spacing='3',
             align_items='start',
             width='100%',
@@ -41,11 +43,17 @@ def _transcript() -> rx.Component:
         rx.vstack(
             page_title(SharedChatState.conversation_title),
             rx.cond(
-                SharedChatState.shared_at_label != '',
-                rx.text(
-                    f'{t("chat.share.snapshot")} {SharedChatState.shared_at_label}',
-                    font_size=TYPE.meta,
-                    color=TOKENS.text_subtle,
+                SharedChatState.shared_at_iso != '',
+                rx.hstack(
+                    rx.text(t('chat.share.snapshot'), font_size=TYPE.meta, color=TOKENS.text_subtle),
+                    timestamp(
+                        SharedChatState.shared_at_iso,
+                        locale_var=SharedChatState.locale,
+                        emphasis='subtle',
+                        as_='span',
+                    ),
+                    spacing='1',
+                    align='center',
                 ),
             ),
             spacing='1',
@@ -114,5 +122,6 @@ def shared_page() -> rx.Component:
         width='100%',
         min_height='100dvh',
         background=TOKENS.surface_page,
+        custom_attrs={'data-locale': SharedChatState.locale},
     )
     return component

@@ -106,7 +106,7 @@ def test_share_and_catch_all_are_neutral_and_noindex() -> None:
 
 
 def test_head_declares_manifest_icons_and_theme_color() -> None:
-    """Общий `<head>` содержит иконки, manifest, theme-color и OG-карточку."""
+    """Общий `<head>` содержит иконки, manifest, theme-color и Twitter-картинку."""
     markup = _markup(app.head_components)
 
     assert 'href:"/favicon.svg"' in markup
@@ -115,8 +115,19 @@ def test_head_declares_manifest_icons_and_theme_color() -> None:
     assert 'href:"/manifest.json"' in markup
     assert 'media:"(prefers-color-scheme: light)"' in markup
     assert 'media:"(prefers-color-scheme: dark)"' in markup
-    assert 'property:"og:image"' in markup
+    assert 'name:"twitter:image"' in markup
     assert 'content:"/og-default.png"' in markup
+
+
+def test_og_image_is_declared_exactly_once_per_page() -> None:
+    """`og:image` приходит только из `add_page(image=...)`, без дубля в `<head>`."""
+    head_markup = _markup(app.head_components)
+    assert 'property:"og:image"' not in head_markup
+    for route, page in app._unevaluated_pages.items():
+        page_meta_markup = _markup(page.meta)
+        occurrences = head_markup.count('property:"og:image"') + page_meta_markup.count('property:"og:image"')
+        occurrences += 1 if getattr(page, 'image', '') else 0
+        assert occurrences == 1, route
 
 
 def test_branding_assets_exist_and_manifest_matches_brand() -> None:

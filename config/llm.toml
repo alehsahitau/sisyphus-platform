@@ -1,12 +1,8 @@
-# Конфигурация LLM-слоя (src/agent_core/models/settings.py).
-# Приоритет источников: init kwargs -> env (LLM_*) -> .env -> этот файл -> secrets.
-# Профильный оверлей `config/<name>.<profile>.toml` читается, только если файл существует.
+# Конфигурация LLM-слоя (src/agent_core/models/settings.py): только отличия от дефолтов LLMConfig.
+# Приоритет: kwargs → env LLM_* → dotenv → файл → secrets; профильный оверлей config/<name>.<profile>.toml.
 
 # Провайдер по умолчанию — имя профиля; класс-дефолт `ollama` без модели безвреден.
 # default_provider = "ollama"
-
-# Таймаут health-check запроса к провайдеру (секунды): проверка должна быть быстрой.
-health_check_timeout = 5.0
 
 # Локальный сервинг Ollama — opt-in пример: раскомментируйте и укажите свою модель.
 # [ollama]
@@ -22,43 +18,14 @@ health_check_timeout = 5.0
 
 # Внешнее API: ключ держим в окружении (LLM_MISTRAL__API_KEY или MISTRAL_API_KEY).
 [mistral]
-model = "mistral-large-latest"
 temperature = 0.2
 timeout = 60.0
-max_retries = 0  # повторы — в ModelRetryMiddleware, не в SDK
-# rate_limit_rps = 2.0          # общий InMemoryRateLimiter (запросов/сек) на профиль провайдера
 
 [openai]
-model = "gpt-4.1-mini"
 timeout = 60.0
-max_retries = 0  # повторы — в ModelRetryMiddleware, не в SDK
 
 [deepseek]
-model = "deepseek-chat"
 timeout = 60.0
-max_retries = 0  # повторы — в ModelRetryMiddleware, не в SDK
-
-# Endpoint'ы внешних API. Нужны только там, где профиль не задал base_url явно:
-# health-check должен знать, куда стучаться. Ключи — значения ProviderKind.
-[base_urls]
-ollama = "http://localhost:11434"
-mistralai = "https://api.mistral.ai/v1"
-openai = "https://api.openai.com/v1"
-deepseek = "https://api.deepseek.com/v1"
-
-# Переменные окружения, из которых SDK провайдеров читают ключ доступа.
-# Меняйте, если ключи приходят под другими именами (например, из vault-агента).
-[api_key_env_vars]
-mistralai = "MISTRAL_API_KEY"
-openai = "OPENAI_API_KEY"
-deepseek = "DEEPSEEK_API_KEY"
-openai_compatible = "OPENAI_API_KEY"
-
-# Пользовательские провайдеры: endpoint, протокол и модели задаёт пользователь,
-# ключ живёт только в памяти сессии и на время запуска.
-[user_providers]
-enabled = true
-max_per_user = 10
 
 # Кастомные OpenAI-совместимые провайдеры: требуют `uv add langchain-openai`.
 # [custom.openrouter]

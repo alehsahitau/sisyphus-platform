@@ -30,6 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts._bootstrap import REPO_ROOT as ROOT
 from scripts._errors import sanitize_error
 from src.agent_core.persistence import (
+    LANGGRAPH_SCHEMA,
+    PUBLIC_SCHEMA,
     REQUIRED_SCHEMA_TABLES,
     PersistenceConfig,
     create_postgres_persistence,
@@ -47,6 +49,10 @@ __all__ = ['RELEASE_LOCK_KEY', 'main']
 RELEASE_LOCK_KEY = (72401, 30)
 
 _REQUIRED_TABLES = REQUIRED_SCHEMA_TABLES
+
+#: Схемы, которым runtime-роль получает DML после release. Схема LangGraph
+#: зафиксирована общей константой; `public` нужен расширениям.
+_GRANT_SCHEMAS: tuple[str, ...] = ('app', LANGGRAPH_SCHEMA, PUBLIC_SCHEMA)
 
 #: WSL-дистрибутив для release с Windows-хоста: default-дистрибутивом часто
 #: оказывается `docker-desktop`, где нет `psql` и `sh`-утилит Linux.
@@ -121,10 +127,8 @@ def _plain_dsn(raw: str) -> str:
     """Нормализовать DSN для psql/psycopg без загрузки production-конфига."""
     config = PersistenceConfig(
         dsn=SecretStr(raw),
-        schema_name=os.getenv('PERSISTENCE_SCHEMA_NAME', 'langgraph').strip() or 'langgraph',
         app_env=Environment.LOCAL,
         auto_setup=False,
-        allow_in_memory_fallback=False,
     )
     return config.psycopg_conninfo()
 
@@ -262,7 +266,7 @@ async def _grant_runtime(dsn: str, role: str) -> None:
             if await cur.fetchone() is None:
                 raise RuntimeError(f'Runtime-роль {role!r} не существует')
             ident = sql.Identifier(role)
-            for schema in ('app', 'langgraph', 'public'):
+            for schema in _GRANT_SCHEMAS:
                 schema_ident = sql.Identifier(schema)
                 await cur.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(schema_ident, ident))
                 await cur.execute(

@@ -60,10 +60,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_expired_notifications(
-                    INTERVAL '30 days',
-                    5000
-                );
+                SELECT maintenance.purge_expired_notifications();
             $cron$
         );
 

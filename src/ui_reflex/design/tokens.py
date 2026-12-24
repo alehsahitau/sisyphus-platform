@@ -54,9 +54,7 @@ class TokenVars:
     nav_active_text: str = css_var(TokenName.NAV_ACTIVE_TEXT)
 
     message_user_bg: str = css_var(TokenName.MESSAGE_USER_BG)
-    message_assistant_bg: str = css_var(TokenName.MESSAGE_ASSISTANT_BG)
     surface_muted_bg: str = css_var(TokenName.SURFACE_MUTED_BG)
-    surface_panel_bg: str = css_var(TokenName.SURFACE_PANEL_BG)
     selection_bg: str = css_var(TokenName.SELECTION_BG)
     selection_text: str = css_var(TokenName.SELECTION_TEXT)
     accent_text: str = css_var(TokenName.ACCENT_TEXT)
@@ -66,7 +64,6 @@ class TokenVars:
     accent_solid: str = css_var(TokenName.ACCENT_SOLID)
     accent_solid_hover: str = css_var(TokenName.ACCENT_SOLID_HOVER)
     accent_subtle_bg: str = css_var(TokenName.ACCENT_SUBTLE_BG)
-    accent_subtle_border: str = css_var(TokenName.ACCENT_SUBTLE_BORDER)
     on_accent: str = css_var(TokenName.ON_ACCENT)
     on_danger: str = css_var(TokenName.ON_DANGER)
     danger_solid: str = css_var(TokenName.DANGER_SOLID)
@@ -88,13 +85,6 @@ class TokenVars:
     diff_removed_bg: str = css_var(TokenName.DIFF_REMOVED_BG)
     diff_added_text: str = css_var(TokenName.DIFF_ADDED_TEXT)
     diff_removed_text: str = css_var(TokenName.DIFF_REMOVED_TEXT)
-
-    kpi_up_bg: str = css_var(TokenName.KPI_UP_BG)
-    kpi_up_text: str = css_var(TokenName.KPI_UP_TEXT)
-    kpi_down_bg: str = css_var(TokenName.KPI_DOWN_BG)
-    kpi_down_text: str = css_var(TokenName.KPI_DOWN_TEXT)
-    highlight_bg: str = css_var(TokenName.HIGHLIGHT_BG)
-    highlight_text: str = css_var(TokenName.HIGHLIGHT_TEXT)
 
 
 #: Единственный экземпляр: строки неизменяемы, отдельное состояние не нужно.

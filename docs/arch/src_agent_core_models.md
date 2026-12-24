@@ -8,8 +8,21 @@ models/
 ├── settings.py   # ProviderKind, профили, LLMConfig (env_prefix='LLM_')
 ├── providers.py  # реестр ProviderKind -> builder, rate limiter, ленивые импорты
 ├── factory.py    # get_chat_model(), кэш, check_provider()
+├── capabilities.py # скаутинг возможностей модели: live/manual/profile, TTL-кэш
+├── metadata.py     # нормализованная capability и парсеры `/models`/`/api/show`/profile
+├── identity.py   # единый get_model_identifier/get_model_provider
 └── errors.py     # ChatModelError -> UnknownProvider / ProviderNotInstalled / ProviderConfig
 ```
+
+## Identity модели
+
+`get_model_identifier(model)` и `get_model_provider(model)` (`identity.py`) —
+единственный источник пары `(id, provider)` для фабрики агентов, harness-профилей,
+capability-каталога и логов. Приоритет идентификатора повторяет pinned
+`deepagents`: непустые `model_name`, затем `model`, затем fallback на
+`_get_ls_params()` (`ls_model_name`/`model_name`/`model`). Провайдер берётся из
+`_get_ls_params()['ls_provider']`; исключение или не-отображение
+`_get_ls_params()` не роняет сборку и трактуется как отсутствие провайдера.
 
 ## Модель конфигурации
 
@@ -21,8 +34,9 @@ models/
   `custom` как `CustomProviderProfile` с обязательным `base_url` и опциональным
   `default_headers`. Задаются секцией `[custom.<name>]` или JSON-переменной
   `LLM_CUSTOM`.
-- Базовые URL для health-check (`[base_urls]`), имена env-переменных с ключами
-  (`[api_key_env_vars]`) и `health_check_timeout` — в `config/llm.toml`.
+- Базовые URL для health-check (`base_urls`), имена env-переменных с ключами
+  (`api_key_env_vars`) и `health_check_timeout` имеют дефолты в `LLMConfig`;
+  `config/llm.toml` и env (`LLM_*`) задают только отличия.
 - `params: dict[str, Any]` — сквозной проброс kwargs конструктора без правки кода.
 - `[models."provider:model"]` — аргументы генерации для конкретной модели:
   `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
@@ -33,8 +47,10 @@ models/
   `omit` применяется последним и очищает поле и его SDK-алиас в `params`.
   Неподдерживаемый провайдером аргумент — ошибка загрузки конфига, а не
   молчаливое игнорирование.
-- `[user_providers]` — гейт исполнения и лимит на пользователя: при выключенном
-  флаге сохранённые провайдеры не исполняются и не попадают в каталог моделей.
+- `LLMConfig.user_providers` — гейт исполнения и лимит на пользователя: при
+  выключенном флаге сохранённые провайдеры не исполняются и не попадают в
+  каталог моделей (`LLM_USER_PROVIDERS__ENABLED=false` или секция TOML
+  `[user_providers]` при необходимости отличия от дефолта).
   Их endpoint/протокол/модели живут в БД
   (`docs/arch/src_infrastructure_llm.md`), ключ — только в памяти сессии; в
   `LLMConfig` их нет, потому что это пользовательские данные, а не конфиг
@@ -75,38 +91,62 @@ models/
 или его SDK-алиас (`num_predict`, `random_seed`): такая пара валит загрузку
 конфига.
 
-## Скаутинг reasoning
+## Возможности модели и reasoning
 
-`ReasoningCapabilityService` (`src/agent_core/models/capabilities.py`) —
-read-only: он не меняет конфиг и не вызывается на пользовательском ходе.
-Источники и приоритет:
+`ReasoningCapabilityService` (`models/capabilities.py`) и парсеры
+`models/metadata.py` — read-only: они не меняют конфиг. Модель `ReasoningCapability`
+несёт tri-state `vision`/`tools`/`reasoning_known`, `context_window`, уровни
+`levels`/`default`/`toggle`/`budget`, а также `source`/`source_ref`. Отсутствие
+данных — `None`/`unknown`, а не выдуманный `False`.
+
+Приоритет источников: **ручной `[capabilities."provider:model"]` > live
+`/models` или `/api/show` > `model.profile` LangChain > `unknown`**. Ручная
+секция задаёт `supported/levels/default/toggle/budget`, а также
+`context_window`, `vision`, `tools`; она сильнее live и является авторитетной
+политикой: при её наличии live API не опрашивается, а отсутствующие поля
+добираются из переданного кэша каталога/`model.profile`.
 
 | Источник | Где | Что даёт |
 |---|---|---|
-| Ручной | `[capabilities."provider:model"]` в `config/llm.toml` | политика стенда; сильнее live API |
-| Ollama | `POST /api/show` | `capabilities` содержит `thinking`; `thinking.values/default` |
-| DeepSeek | `GET /models` | `effort.supported_levels`, `effort.default_level` |
-| OpenCode / OpenAI-compatible | `GET /models` | `capabilities.reasoning.{supported,effort,toggle,budget}`, `supported_parameters` |
-| Anthropic | `GET /v1/models` | `capabilities.effort`, `capabilities.thinking` (парсер есть; live-скаутинг для пользовательских Anthropic-провайдеров — следующий шаг) |
-| LangChain profile | `model.profile` | `reasoning_output`, `reasoning_effort_levels/default` (offline fallback) |
-| OpenAI | `/models` не отдаёт capability | используйте `model.profile` или ручную секцию |
+| Ручной | `[capabilities."provider:model"]` | поля политики стенда; сильнее live API |
+| Ollama | `POST /api/show` | `capabilities` (`thinking`/`vision`/`tools`), `thinking.values/default`, окно `model_info`/`num_ctx` |
+| DeepSeek | `GET /models` | `effort.supported_levels/default_level` и метаданные записи |
+| OpenCode / OpenAI-compatible / OpenRouter | `GET /models` | `capabilities.reasoning.{supported,effort,toggle,budget}`, `context_length`/`top_provider`, modalities, `tools`, `supported_parameters` |
+| Anthropic | `GET /v1/models` | парсер `capabilities.effort`/`thinking`; профиля Anthropic в `LLMConfig` пока нет |
+| LangChain profile | `model.profile` | `reasoning_output`, `reasoning_effort_levels/default`, `max_input_tokens`, `image_inputs`, `tool_calling` |
+| unknown | — | все поля `None`, `reasoning_known=False` |
 
-`ReasoningCapability` нормализует `supported/levels/default/toggle/budget` и
-всегда несёт `source` + `source_ref`. Ошибка провайдера не поднимается наружу:
-возвращается `unknown`, а причина пишется `WARNING` без ключей.
+`resolve()` использует live с TTL/LRU-кэшем, `resolve_offline()` — manual >
+свежий live-кэш/переданный дескриптор каталога > profile, `resolve_cached()` —
+только кэш. Ошибка провайдера не поднимается наружу: возвращается `unknown`, а
+причина пишется `WARNING` без ключей. Для серверного каталога `/models`
+дескрипторы моделей кэширует `ServerProviderCatalog`, а
+`ModelCapabilityResolver` (`infrastructure/llm/capability_resolver.py`) отдаёт
+плоский `ModelCapability` для каталога и приёма хода.
 
-Диагностика: `make model-capabilities ARGS="--provider deepseek"` (JSON —
-`--json`). Startup-скаутинг не включён: сетевые запросы не должны задерживать
-старт и влиять на детерминированный gate. Пользовательские провайдеры
-(`user_providers`) в этот каталог не входят: для них источник — `model.profile`
-собранной модели или ручная секция.
+Runtime-выбор из UI-пикера поддержан: `UserAgentProvider` разрешает capability
+выбранной модели, кладёт `context_window`/`reasoning_capability` в
+`AgentHandle`, а `ReasoningEffortMiddleware` применяет уровень к запросу модели
+(для OpenAI Chat Completions с tools `reasoning_effort` не отправляется;
+`auto` не переопределяет `[models.*]`). `AcceptTurnUseCase` и
+`StartForkedTurnUseCase` проверяют явный уровень по capability до записи
+запуска; неизвестная capability не блокирует ход, подтверждённый отказ —
+`InvalidCommandError(reason=unsupported_reasoning)`. Ключ кэша графов включает
+отпечаток capability, поэтому смена метаданных пересобирает стек с новыми
+порогами контекста.
+
+Бренд модели для UI выводится из идентификатора `src/domain/model_brand.py`
+(`qwen`, `deepseek`, `openai`, `anthropic`, `google`, `mistral`, `meta`,
+`moonshot`, `zhipu`, `xai`); неизвестное имя даёт пустой бренд и нейтральный
+знак.
 
 После изменения `[models.*]`/`[capabilities.*]` недостаточно перечитать конфиг:
 `LLMConfig.reload()` → `reset_model_cache()` → `default_registry().clear_cache()`.
 Иначе скомпилированные графы останутся на старом экземпляре модели.
-Runtime-переопределение reasoning (UI-пикер) в этот слой не входит; до его
-согласования статический каталог остаётся единственным источником
-`reasoning_effort`.
+
+Диагностика: `make model-capabilities ARGS="--provider deepseek"` (JSON —
+`--json`). Startup-скаутинг не включён: сетевые запросы не должны задерживать
+старт и влиять на детерминированный gate.
 
 ## Нюансы конструкторов
 

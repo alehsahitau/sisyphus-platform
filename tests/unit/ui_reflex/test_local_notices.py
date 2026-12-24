@@ -13,13 +13,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from tests.unit.ui_reflex.memory_support import FakeMemoryFacade, make_container
 
 from src.application.errors import (
     ApplicationError,
     InvalidCommandError,
     MCPUnavailableError,
     ProviderUnavailableError,
-    VersionConflictError,
 )
 from src.application.mcp.dto import MCPServerView
 from src.ui_reflex.chat.state import ChatState
@@ -121,56 +121,36 @@ def test_share_notice_declares_a_tone() -> None:
     assert state.share_notice_kind == 'success'
 
 
-class _MemoryService:
-    """Фейк памяти: мутация либо проходит, либо падает."""
-
-    def __init__(self, *, failure: Exception | None = None) -> None:
-        self._failure = failure
-
-    async def confirm(self, command: Any) -> None:
-        del command
-        if self._failure is not None:
-            raise self._failure
-
-
 def _memory_view() -> Any:
     return SimpleNamespace(
-        memories=[],
-        memory_read_paused=False,
-        memory_write_paused=False,
+        locale='ru',
         memory_notice='',
         memory_notice_kind='info',
-        memory_read_enabled=True,
-        memory_show_history=False,
+        memory_read_paused=False,
+        memory_update_paused=False,
     )
 
 
 async def test_memory_success_and_failure_get_different_tones() -> None:
-    """Подтверждение записи и отказ мутации не сливаются в один янтарный тон."""
-
-    async def _reload() -> None:
-        return None
-
+    """Успешное управление памятью и отказ мутации не сливаются в один тон."""
     # Arrange: успешная мутация.
     success_view = _memory_view()
-    await memory_section.confirm(
+    await memory_section.set_controls(
         success_view,
-        cast('Any', SimpleNamespace(memory_service=_MemoryService())),
+        cast('Any', make_container()),
         user_id=_USER,
-        memory_id='6f9619ff-8b86-d011-b42d-00c04fc964ff',
-        revision='1',
-        reload=_reload,
+        read_paused=True,
     )
 
     # Act: отказ мутации.
     failure_view = _memory_view()
-    await memory_section.confirm(
+    facade = FakeMemoryFacade()
+    facade.failures['set_controls'] = RuntimeError('down')
+    await memory_section.set_controls(
         failure_view,
-        cast('Any', SimpleNamespace(memory_service=_MemoryService(failure=RuntimeError('down')))),
+        cast('Any', make_container(facade=facade)),
         user_id=_USER,
-        memory_id='6f9619ff-8b86-d011-b42d-00c04fc964ff',
-        revision='1',
-        reload=_reload,
+        read_paused=True,
     )
 
     # Assert
@@ -366,36 +346,12 @@ async def test_mcp_notice_resets_when_section_changes(monkeypatch: pytest.Monkey
     assert mcp.mcp_notice_kind == 'info'
 
 
-class _MemoryCatalog:
-    """Фейк памяти: список читается, мутация падает."""
-
-    def __init__(self, *, failure: Exception | None = None) -> None:
-        self._failure = failure
-
-    async def list_memories(self, query: Any) -> list[Any]:
-        del query
-        return []
-
-    async def user_state(self, user_id: str) -> Any:
-        del user_id
-        return SimpleNamespace(read_paused=False, write_paused=False)
-
-    async def confirm(self, command: Any) -> None:
-        del command
-        if self._failure is not None:
-            raise self._failure
-
-    async def set_pinned(self, command: Any) -> None:
-        del command
-        if self._failure is not None:
-            raise self._failure
-
-
-def _memory_state(monkeypatch: pytest.MonkeyPatch, service: Any) -> MemoryState:
-    """MemoryState с поддельной памятью и уже подтверждённым владельцем."""
+def _memory_state(monkeypatch: pytest.MonkeyPatch, facade: FakeMemoryFacade) -> MemoryState:
+    """MemoryState с поддельным фасадом памяти и подтверждённым владельцем."""
+    container = make_container(facade=facade)
     monkeypatch.setattr(
         'src.ui_reflex.workspace.memory_state.get_app_container',
-        lambda: SimpleNamespace(memory_service=service),
+        lambda: container,
     )
 
     class _Principal:
@@ -409,50 +365,39 @@ def _memory_state(monkeypatch: pytest.MonkeyPatch, service: Any) -> MemoryState:
 
     monkeypatch.setattr(MemoryState, 'get_state', _get_state)
     state = MemoryState(_reflex_internal_init=True, init_substates=False)
-    state.memory_read_enabled = True
+    state.memory_enabled = True
     return state
 
 
-async def test_failed_memory_confirm_reason_survives_reload(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Отказ подтверждения памяти виден после перечитывания списка.
-
-    Перечитывание входит в само действие: если оно стирает сообщение, причина
-    отказа остаётся только в логе сервера.
-    """
-    # Arrange: сообщение прошлого успеха не должно пережить новый отказ.
-    state = _memory_state(monkeypatch, _MemoryCatalog(failure=VersionConflictError('stale')))
-    state.memory_notice = 'Запись подтверждена.'
-    state.memory_notice_kind = 'success'
-
-    # Act
-    await state.confirm_memory('6f9619ff-8b86-d011-b42d-00c04fc964ff', '1')
-
-    # Assert
-    assert state.memory_notice == 'Запись изменилась. Обновите и повторите.'
-    assert state.memory_notice_kind == 'error'
-
-
-async def test_memory_action_without_message_clears_previous_notice(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Действие без своего сообщения не оставляет на экране прошлый исход."""
+async def test_failed_memory_action_shows_safe_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отказ действия с памятью показывает причину и сохраняет её после перечитывания."""
     # Arrange
-    state = _memory_state(monkeypatch, _MemoryCatalog())
-    state.memory_notice = 'Запись подтверждена.'
+    facade = FakeMemoryFacade()
+    facade.failures['save_file'] = InvalidCommandError('Файл памяти превышает допустимый размер.')
+    state = _memory_state(monkeypatch, facade)
+    state.memory_notice = 'Файл сохранён.'
     state.memory_notice_kind = 'success'
+    state.memory_editor_is_new = True
+    state.memory_editor_path = 'notes/big.md'
+    state.memory_editor_content = 'x'
 
     # Act
-    await state.toggle_memory_pin('6f9619ff-8b86-d011-b42d-00c04fc964ff', '1')
+    async for _ in state.save_memory_file():
+        pass
 
     # Assert
-    assert state.memory_notice == ''
-    assert state.memory_notice_kind == 'info'
+    assert state.memory_notice == 'Файл памяти превышает допустимый размер.'
+    assert state.memory_notice_kind == 'error'
 
 
 async def test_memory_notice_resets_when_section_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Сообщение памяти принадлежит разделу и не всплывает при возврате."""
     # Arrange: сообщение родилось в действии собственного состояния раздела.
-    memory = _memory_state(monkeypatch, _MemoryCatalog(failure=VersionConflictError('stale')))
-    await memory.confirm_memory('6f9619ff-8b86-d011-b42d-00c04fc964ff', '1')
-    assert memory.memory_notice == 'Запись изменилась. Обновите и повторите.'
+    facade = FakeMemoryFacade()
+    facade.failures['set_controls'] = RuntimeError('down')
+    memory = _memory_state(monkeypatch, facade)
+    await memory.set_memory_read_paused(True)
+    assert memory.memory_notice_kind == 'error'
 
     state = WorkspaceState(_reflex_internal_init=True, init_substates=False)
     state.section = 'memory'

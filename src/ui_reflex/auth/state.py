@@ -31,6 +31,7 @@ from src.ui_reflex.auth.routes import read_session_cookie
 from src.ui_reflex.design.layout import UI
 from src.ui_reflex.i18n.catalog import catalog_for, resolve
 from src.ui_reflex.i18n.state import I18nState
+from src.ui_reflex.workspace.navigation import router_param
 
 if TYPE_CHECKING:
     from src.application.shared.dto import AuthenticatedSessionDTO
@@ -286,15 +287,14 @@ class PrincipalState(rx.State):
         Режим `reset` без токена бессмысленен: карточка покажет форму ввода, а
         сервер всё равно отклонит пустой токен.
         """
-        params = self.router.page.params
-        mode = str(params.get('mode') or '').strip().lower()
+        mode = router_param(self.router, 'mode').strip().lower()
         if mode in AUTH_MODES:
             self.auth_mode = mode
-        route_token = str(params.get('token') or '')
+        route_token = router_param(self.router, 'token')
         if route_token:
             self._reset_token = route_token
             self.has_reset_ticket = True
-        self.next_url = safe_next_path(str(params.get('next') or ''))
+        self.next_url = safe_next_path(router_param(self.router, 'next'))
 
     async def ensure_valid(self) -> str:
         """Подтвердить сессию на сервере и вернуть `user_id` либо пустую строку.

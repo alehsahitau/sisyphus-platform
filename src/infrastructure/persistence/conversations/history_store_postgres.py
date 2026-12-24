@@ -26,6 +26,7 @@ from src.application.conversations.dto import (
 from src.application.errors import AccountDeletedError, ForbiddenError, NotFoundError
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
 from src.infrastructure.logging import get_logger
+from src.infrastructure.persistence.conversations.fork_store_postgres import _ConversationForkMixin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -71,7 +72,7 @@ def _message(row: dict[str, Any]) -> MessageRecord:
     )
 
 
-class PostgresConversationRepository:
+class PostgresConversationRepository(_ConversationForkMixin):
     """История разговоров в PostgreSQL (переживает рестарт процесса)."""
 
     def __init__(self, *, pool: AsyncConnectionPool[Any], conn: AsyncConnection[Any] | None = None) -> None:
@@ -291,6 +292,21 @@ class PostgresConversationRepository:
                 ORDER BY seq ASC
                 """,  # noqa: S608 - подставляется только константа списка колонок
                 (conversation_id, max_seq, limit),
+            )
+            rows = await cur.fetchall()
+        return tuple(_message(row) for row in rows)
+
+    async def list_messages_up_to(self, conversation_id: str, *, max_seq: int) -> tuple[MessageRecord, ...]:
+        """Вернуть все сообщения разговора с `seq <= max_seq` в порядке `seq`."""
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT {_MESSAGE_COLUMNS}
+                FROM app.messages
+                WHERE conversation_id = %s AND seq <= %s
+                ORDER BY seq ASC
+                """,  # noqa: S608 - подставляется только константа списка колонок
+                (conversation_id, max_seq),
             )
             rows = await cur.fetchall()
         return tuple(_message(row) for row in rows)

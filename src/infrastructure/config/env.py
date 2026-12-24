@@ -11,16 +11,18 @@ dotenv автоматически, поэтому без загрузчика `D
 корневой `.env`. Один список файлов (`resolve_env_files`) используют и этот
 загрузчик, и `BaseAppConfig`, иначе процессы расходились бы в том, что читают.
 
-`python-dotenv` приходит через `pydantic-settings`; импорт опционален.
+`python-dotenv` — прямая зависимость проекта (`pyproject.toml`), поэтому
+загрузчик читает файлы напрямую без optional-ветки.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from dotenv import dotenv_values
 
 from src.infrastructure.config.secrets import decrypt_value, is_encrypted
 
@@ -35,6 +37,7 @@ __all__ = [
     'load_env_files',
     'repo_root',
     'resolve_env_files',
+    'resolve_env_value',
 ]
 
 #: Переменная окружения с профилем запуска. Литерал объявлен здесь: профиль
@@ -81,6 +84,58 @@ def env_dir(base_dir: Path | None = None) -> Path:
         Путь `<корень>/environment`.
     """
     return (base_dir or _REPO_ROOT) / ENV_DIR_NAME
+
+
+def resolve_env_value(
+    name: str,
+    *,
+    default: str = '',
+    base_dir: Path | None = None,
+    use_dotenv: bool = True,
+) -> str:
+    """Прочитать одну переменную с тем же приоритетом, что и конфигурация.
+
+    Порядок источников: переменная процесса (сильнее всего) → dotenv-файлы
+    стенда от `.env.local` к `.env` → `default`. Значение `enc:` расшифровывается
+    независимо от источника; ошибка отсутствующего или неверного
+    `APPLICATION_KEY` содержит имя переменной, чтобы было понятно, что именно
+    не удалось прочитать. Нужна для редких читателей вне `BaseAppConfig`
+    (DSN advisory-lock, ops-скрипты), чтобы они не теряли dotenv и шифрование.
+
+    Args:
+        name: Имя переменной окружения.
+        default: Значение при отсутствии переменной в процессе и dotenv-файлах.
+        base_dir: Корень репозитория для `environment/`; по умолчанию фактический.
+        use_dotenv: Читать ли dotenv-файлы (`False` для классов с отключённым
+            dotenv-источником — тесты и изолированные вызовы).
+
+    Returns:
+        Открытое (расшифрованное, если было `enc:`) значение либо `default`.
+
+    Raises:
+        SecretsKeyMissingError: Значение зашифровано, но `APPLICATION_KEY` не задан.
+        SecretsDecryptError: Ключ не подходит к шифротексту.
+    """
+    raw = os.environ.get(name)
+    if raw is None and use_dotenv:
+        raw = _dotenv_env_value(name, base_dir=base_dir)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    if is_encrypted(stripped):
+        return decrypt_value(stripped, name=name)
+    return raw
+
+
+def _dotenv_env_value(name: str, *, base_dir: Path | None) -> str | None:
+    """Найти имя в существующих dotenv-файлах от сильного к слабому."""
+    wanted = name.strip().upper()
+    for path in reversed(resolve_env_files(base_dir=base_dir)):
+        values = dotenv_values(path)
+        for key, value in values.items():
+            if key.strip().upper() == wanted and value is not None:
+                return value
+    return None
 
 
 def resolve_env_files(profile: str | None = None, *, base_dir: Path | None = None) -> tuple[Path, ...]:
@@ -180,10 +235,6 @@ def load_env_files(paths: Iterable[Path]) -> tuple[Path, ...]:
     Returns:
         Фактически прочитанные файлы в переданном порядке.
     """
-    if find_spec('dotenv') is None:  # pragma: no cover - пакет есть в lock-файле
-        return ()
-    from dotenv import dotenv_values  # noqa: PLC0415 - необязательная зависимость entrypoint'ов
-
     loaded: list[Path] = []
     for path in reversed(tuple(paths)):
         if not path.is_file():

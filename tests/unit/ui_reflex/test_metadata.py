@@ -56,12 +56,14 @@ def test_document_head_has_theme_color_for_both_schemes() -> None:
 
 
 def test_document_head_has_og_and_twitter_card() -> None:
-    """OG/Twitter описывают продукт одной карточкой с общей картинкой."""
+    """OG-шапка и Twitter-карточка описывают продукт; `og:image` даёт страница."""
     head = _props(document_head(UiConfig()))
 
     assert _with(head, property='og:type', content='website')
     assert _with(head, property='og:site_name', content='Sisyphus')
-    assert _with(head, property='og:image', content='/og-default.png')
+    # `og:image` выводит `add_page(image=...)`; второй тег в общем `<head>`
+    # дублировал бы карточку, поэтому здесь остаётся только Twitter-картинка.
+    assert _with(head, property='og:image') == []
     assert _with(head, name='twitter:card', content='summary_large_image')
     assert _with(head, name='twitter:image', content='/og-default.png')
     # Заголовок и описание Twitter идут по маршруту, а не из общего head.
@@ -119,7 +121,7 @@ def test_page_meta_skips_canonical_without_base_url() -> None:
 def test_page_meta_skips_canonical_for_dynamic_route() -> None:
     """Без раздела canonical не ставится: адрес документа не подменяется списком."""
     ui = UiConfig(brand=BrandSection(public_base_url='https://example.com'))
-    meta = _props(page_meta(ui, title='Обзор — Sisyphus', description='Вариант.', section=None, robots=False))
+    meta = _props(page_meta(ui, title='Обзор — Sisyphus', description='Кратко.', section=None, robots=False))
 
     assert _with(meta, rel='canonical') == []
 

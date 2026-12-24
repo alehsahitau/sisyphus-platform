@@ -1,4 +1,4 @@
-"""Durable task core: типы задач, lease и исходы без привязки к run/memory."""
+"""Durable task core: типы задач, lease и исходы без привязки к run/памяти."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ class TaskType(StrEnum):
     """Тип фоновой задачи; стабильная строка для БД, логов и метрик."""
 
     AGENT_RUN = 'agent_run'
-    MEMORY_EXTRACTION = 'memory_extraction'
+    MEMORY_CURATION = 'memory_curation'
 
 
 class TaskOutcomeKind(StrEnum):
@@ -61,9 +61,8 @@ class TaskRecord:
 class TaskLease:
     """Владение задачей на время исполнения.
 
-    Run-режим использует `owner` + `attempt` (fencing). Memory-режим использует
-    непрозрачный `cas_token` (например, `updated_at` и `lease_until`): heartbeat
-    для него не обязателен, а переходы защищены compare-and-set.
+    Run-режим использует `owner` + `attempt` (fencing). CAS-очереди могут
+    использовать непрозрачный `cas_token`: переходы защищены compare-and-set.
     """
 
     task_id: str

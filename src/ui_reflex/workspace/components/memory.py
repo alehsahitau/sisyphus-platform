@@ -1,9 +1,9 @@
-"""Раздел «Память»: записи, кандидаты, история и паузы чтения/записи.
+"""Раздел «Память»: файлы, история ревизий, inbox-предложения, скиллы и куратор.
 
-Список управляется фильтром `all`/`candidates`/`accepted`, но запись остаётся
-одной карточкой: кандидат и подтверждённая запись различаются бейджем и
-действиями, а не формой. Пауза записи не скрывает причину: кнопка
-подтверждения гаснет, рядом видно объяснение, отказ сервера тоже не глушится.
+Экран работает с JSON-строками `MemoryState`: файл редактируется явной кнопкой
+сохранения, конфликт версий оставляет черновик и требует кнопку «Обновить»,
+история показывает unified-diff, предложения inbox удаляются без второго
+подтверждения, а скиллы редактируются только по человеческим полям формы.
 """
 
 from __future__ import annotations
@@ -14,216 +14,81 @@ import reflex as rx
 
 from src.ui_reflex.components import timestamp
 from src.ui_reflex.design.badges import status_badge
-from src.ui_reflex.design.buttons import icon_button
 from src.ui_reflex.design.dialogs import confirm_dialog
-from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
-from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, MOTION, RADII, SPACE, TYPE
+from src.ui_reflex.design.headings import eyebrow, page_lead, page_title, section_title
+from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SPACE, TYPE
+from src.ui_reflex.design.surfaces import SURFACE_PLAIN_PANEL, surface_style
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.components.helpers import (
-    _empty_or_skeleton,
     _empty_state,
     _form_field,
-    _form_panel,
     _local_notice,
     _primary,
+    _skeleton,
+    _visible_poll_trigger,
 )
+from src.ui_reflex.workspace.components.memory_history import _history_tab
+from src.ui_reflex.workspace.components.memory_skills import _skills_tab
 from src.ui_reflex.workspace.memory_state import MemoryState
 
-#: Предел длины правила: то же ограничение проверяет сервис памяти, поэтому UI
-#: не даёт ввести больше и не показывает ошибку после отправки.
-RULE_MAX_CHARS = 2000
 
-#: Пункты фильтра: значение совпадает с тем, что принимает `set_memory_filter`.
-_MEMORY_FILTER_ITEMS: tuple[tuple[str, Any], ...] = (
-    ('all', t('workspace.memory.filter_all')),
-    ('candidates', t('workspace.memory.filter_candidates')),
-    ('accepted', t('workspace.memory.filter_accepted')),
-)
-
-
-def _memory_actions(item: Any) -> rx.Component:
-    """Действия строки: подтверждение кандидата или закрепление и удаление.
-
-    Подтверждение гаснет на паузе записи: сервер всё равно откажет, но клик по
-    живой кнопке выглядел бы как «ничего не произошло». Отклонение остаётся
-    доступным — пауза записи не запрещает убрать кандидата.
-    """
-    component: rx.Component = rx.cond(
-        item['is_candidate'] == '1',
-        rx.hstack(
-            rx.button(
-                t('common.confirm'),
-                size='1',
-                variant='solid',
-                background=TOKENS.success_solid,
-                color=TOKENS.on_success,
-                _hover={'background': TOKENS.success_solid_hover},
-                disabled=MemoryState.memory_write_paused,
-                on_click=MemoryState.confirm_memory(item['memory_id'], item['revision']),
-            ),
-            rx.button(
-                t('common.reject'),
-                size='1',
-                variant='soft',
-                color_scheme='gray',
-                on_click=MemoryState.reject_memory(item['memory_id']),
-            ),
-            spacing='2',
-            align='center',
-        ),
-        rx.hstack(
-            rx.cond(
-                item['kind'] == 'procedural',
-                rx.fragment(),
-                rx.cond(
-                    item['is_pinned'] == '1',
-                    icon_button(
-                        'pin_off',
-                        label_key='workspace.memory.unpin',
-                        on_click=MemoryState.toggle_memory_pin(item['memory_id'], item['is_pinned']),
-                        variant='soft',
-                        size='sm',
-                        data_action='unpin-memory',
-                    ),
-                    icon_button(
-                        'pin',
-                        label_key='workspace.memory.pin',
-                        on_click=MemoryState.toggle_memory_pin(item['memory_id'], item['is_pinned']),
-                        variant='soft',
-                        size='sm',
-                        data_action='pin-memory',
-                    ),
-                ),
-            ),
-            confirm_dialog(
-                icon_button(
-                    'trash_2',
-                    label_key='workspace.memory.delete',
-                    variant='danger',
-                    size='sm',
-                    tooltip=False,
-                    data_action='delete-memory',
-                ),
-                title=t('workspace.memory.delete_title'),
-                description=t('workspace.memory.delete_description'),
-                on_confirm=MemoryState.delete_memory(item['memory_id']),
-                confirm_label=t('workspace.memory.delete_confirm'),
-                confirm_attrs={'data-action': 'delete-memory-confirm'},
-            ),
-            spacing='2',
-            align='center',
-        ),
-    )
-    return component
-
-
-def _memory_edit_form(item: Any) -> rx.Component:
-    """Правка значения: раскрывается по требованию, а не занимает каждую строку."""
-    value_id = f'memory-value-{item["memory_id"]}'
-    component: rx.Component = rx.el.details(
-        rx.el.summary(
-            t('workspace.memory.fix'),
-            cursor='pointer',
-            font_size=TYPE.meta,
-            color=TOKENS.accent_text,
-            list_style='none',
-        ),
-        rx.form(
-            rx.vstack(
-                rx.input(name='memory_id', value=item['memory_id'], type='hidden'),
-                rx.input(name='revision', value=item['revision'], type='hidden'),
-                rx.input(name='slot_key', value=item['slot_key'], type='hidden'),
-                _form_field(
-                    t('workspace.memory.new_value_label'),
-                    rx.input(
-                        name='value',
-                        id=value_id,
-                        default_value=item['value_text'],
-                        placeholder=t('workspace.memory.new_value_placeholder'),
-                        width='100%',
-                    ),
-                    for_id=value_id,
-                ),
-                _primary(t('common.save'), size='2'),
-                spacing='2',
-                align_items='start',
-                width='100%',
-            ),
-            on_submit=MemoryState.revise_memory,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
-            reset_on_submit=False,
-            width='100%',
-        ),
+def _head() -> rx.Component:
+    """Шапка раздела: одна шкала заголовка и предмет памяти."""
+    component: rx.Component = rx.vstack(
+        eyebrow(t('workspace.memory.eyebrow')),
+        page_title(t('workspace.memory.title')),
+        page_lead(t('workspace.memory.lead')),
+        spacing='2',
+        align_items='start',
         width='100%',
     )
     return component
 
 
-def _memory_status_tone(is_candidate: Any) -> Any:
-    """Тон статуса: кандидат ждёт решения, подтверждённая запись уже применена.
+def _notice() -> rx.Component:
+    """Локальное сообщение раздела с тоном из состояния."""
+    component: Any = rx.cond(
+        MemoryState.memory_notice != '',
+        _local_notice(
+            MemoryState.memory_notice,
+            MemoryState.memory_notice_kind,
+            max_width=LAYOUT.reading_width,
+        ),
+        rx.fragment(),
+    )
+    return cast('rx.Component', component)
 
-    Литеральное значение разрешается сразу — серверу незачем отдавать клиенту
-    ветвление, которое известно из строки записи.
-    """
-    if isinstance(is_candidate, str):
-        return 'warning' if is_candidate == '1' else 'success'
-    return rx.cond(is_candidate == '1', 'warning', 'success')
 
-
-def _memory_card(item: Any) -> rx.Component:
-    """Запись памяти строкой: тип, статус, дата, действия и правка по требованию.
-
-    Статус кандидата — предупреждение, подтверждённой записи — успех: цвет не
-    единственный сигнал, рядом стоит текст статуса.
-    """
-    component: rx.Component = rx.card(
-        rx.vstack(
-            rx.hstack(
-                status_badge(item['kind_label'], 'neutral'),
-                status_badge(item['status_label'], _memory_status_tone(item['is_candidate'])),
-                rx.cond(
-                    item['is_historical'] == '1',
-                    status_badge(t('workspace.memory.history_badge'), 'neutral'),
-                ),
-                rx.text(item['scope'], font_size=TYPE.meta, color=TOKENS.text_muted, truncate=True),
-                rx.spacer(),
-                timestamp(item['observed_at_iso'], locale_var=MemoryState.locale, chip=True),
-                _memory_actions(item),
-                width='100%',
-                spacing='2',
-                align='center',
-                wrap='wrap',
-            ),
-            # Длинное значение без пробелов (URL, идентификатор) переносится:
-            # иначе слово задаёт ширину карточке и выносит её из колонки.
-            rx.text(item['content'], font_size=TYPE.body, color=TOKENS.text_primary, overflow_wrap='anywhere'),
-            rx.cond(
-                item['source_refs_text'] != '',
-                rx.text(
-                    t('workspace.memory.sources'),
-                    ' ',
-                    item['source_refs_text'],
-                    font_size=TYPE.meta,
-                    color=TOKENS.text_muted,
-                    overflow_wrap='anywhere',
-                ),
-            ),
-            _memory_edit_form(item),
-            spacing='2',
-            width='100%',
-            min_width='0',
-            align_items='start',
+def _disabled_state() -> rx.Component:
+    """Честное выключенное состояние: без старых карточек и операций."""
+    component: rx.Component = rx.box(
+        _empty_state(
+            t('workspace.memory.disabled_title'),
+            t('workspace.memory.disabled_hint'),
+            icon='brain',
         ),
         width='100%',
-        min_width='0',
-        padding=SPACE.gap_md,
-        # Карточка не кликабельна целиком, но наведение показывает границу
-        # записи: без отклика список читался как статичный текст.
-        _hover={'background': TOKENS.surface_muted_bg},
-        transition=f'background-color {MOTION.fast} ease',
-        # Стабильный ключ: без него после удаления записи `on_unmount` карточки
-        # выполняется для последнего элемента списка.
-        key=item['memory_id'],
+        custom_attrs={'data-memory-disabled': 'true'},
+    )
+    return component
+
+
+def _load_error_state() -> rx.Component:
+    """Ошибка первичного чтения с единственным следующим шагом."""
+    component: rx.Component = _empty_state(
+        t('workspace.memory.error_load_failed'),
+        t('workspace.memory.load_error_hint'),
+        icon='triangle_alert',
+        action=rx.button(
+            t('common.retry'),
+            on_click=MemoryState.load_memory,
+            variant='soft',
+            color_scheme='gray',
+            size='1',
+            margin='0',
+            custom_attrs={'data-action': 'memory-retry-load'},
+        ),
     )
     return component
 
@@ -238,12 +103,7 @@ def _memory_switch(
     tone: Any,
     action: str,
 ) -> rx.Component:
-    """Тумблер с постоянной подписью и текстовым статусом.
-
-    `rx.switch` присылает `bool` и сам рендерит `role='switch'`, поэтому подпись
-    связана через `aria_label`, а не вторым `role` и не скрытым заголовком.
-    Статус — текст вместе с цветом: одно положение тумблера не читается.
-    """
+    """Тумблер с постоянной подписью и текстовым статусом рядом."""
     component: rx.Component = rx.hstack(
         rx.switch(
             checked=checked,
@@ -262,386 +122,648 @@ def _memory_switch(
         ),
         spacing='2',
         align='center',
+        min_width='0',
     )
     return component
 
 
-def _memory_controls() -> rx.Component:
-    """Шапка раздела: тумблеры чтения/записи и отдельный переключатель истории."""
-    component: rx.Component = rx.hstack(
-        _memory_switch(
-            label=t('workspace.memory.read_label'),
-            # Reflex-поле — Var[bool], но ty видит bool и ругается на устаревший `~`.
-            checked=~cast('rx.Var[bool]', MemoryState.memory_read_paused),
-            disabled=~cast('rx.Var[bool]', MemoryState.memory_read_enabled),
-            on_change=MemoryState.set_memory_read_paused,
-            status=rx.cond(
-                MemoryState.memory_read_enabled,
-                rx.cond(
-                    MemoryState.memory_read_paused,
-                    t('workspace.memory.read_paused'),
-                    t('workspace.memory.read_on'),
-                ),
-                t('workspace.memory.read_disabled'),
+def _curation_poll_trigger() -> rx.Component:
+    """Скрытый опрос статуса куратора: быстрый вначале, затем медленный."""
+    component: rx.Component = rx.cond(
+        MemoryState.memory_curation_polling,
+        rx.cond(
+            MemoryState.memory_curation_fast_poll,
+            _visible_poll_trigger(
+                MemoryState.poll_memory_curation,
+                poll_id='memory-curation-fast',
+                interval_ms=1500,
+                extra_attrs={'data-memory-curation-poll': 'fast'},
             ),
-            tone=rx.cond(
-                ~cast('rx.Var[bool]', MemoryState.memory_read_enabled),
-                'neutral',
-                rx.cond(MemoryState.memory_read_paused, 'warning', 'success'),
+            _visible_poll_trigger(
+                MemoryState.poll_memory_curation,
+                poll_id='memory-curation-slow',
+                interval_ms=8000,
+                extra_attrs={'data-memory-curation-poll': 'slow'},
             ),
-            action='read',
         ),
-        _memory_switch(
-            label=t('workspace.memory.write_label'),
-            checked=~cast('rx.Var[bool]', MemoryState.memory_write_paused),
-            disabled=~cast('rx.Var[bool]', MemoryState.memory_write_enabled),
-            on_change=MemoryState.set_memory_write_paused,
-            status=rx.cond(
-                MemoryState.memory_write_enabled,
-                rx.cond(
-                    MemoryState.memory_write_paused,
-                    t('workspace.memory.write_paused'),
-                    t('workspace.memory.write_on'),
-                ),
-                t('workspace.memory.write_disabled'),
-            ),
-            tone=rx.cond(
-                ~cast('rx.Var[bool]', MemoryState.memory_write_enabled),
-                'neutral',
-                rx.cond(MemoryState.memory_write_paused, 'warning', 'success'),
-            ),
-            action='write',
-        ),
-        rx.spacer(),
-        rx.button(
-            MemoryState.memory_history_label,
-            variant='soft',
-            color_scheme='gray',
-            size='1',
-            on_click=MemoryState.toggle_memory_history,
-        ),
-        width='100%',
-        align='center',
-        wrap='wrap',
-        spacing='4',
+        rx.fragment(),
     )
     return component
 
 
-def _memory_filters() -> rx.Component:
-    """Фильтр списка: вертикальные вкладки на широком экране, сегменты на узком.
-
-    Оба контрола управляются одним `memory_filter`. Вкладки дают нативные
-    `role=tab` и стрелки, сегменты — компактную строку. Узкий экран прокручивает
-    сегменты внутри своего блока: Radix держит `min-width: max-content`, и три
-    русские подписи шире колонки, но тянуть полосу фильтров на всю страницу они
-    не должны.
-    """
+def _controls_panel() -> rx.Component:
+    """Панель управления: сводка, актуализация, паузы и статус куратора."""
     component: rx.Component = rx.box(
-        rx.box(
-            rx.tabs.root(
-                rx.tabs.list(*(rx.tabs.trigger(label, value=value) for value, label in _MEMORY_FILTER_ITEMS)),
-                value=MemoryState.memory_filter,
-                # tabs присылает str, а общий обработчик принимает и list[str] от segmented_control.
-                on_change=MemoryState.set_memory_filter,  # ty: ignore[invalid-argument-type]
-                orientation='vertical',
+        rx.vstack(
+            rx.hstack(
+                section_title(t('workspace.memory.controls_title')),
+                rx.spacer(),
+                _primary(
+                    t('workspace.memory.curate'),
+                    type='button',
+                    on_click=MemoryState.request_memory_curation,
+                    loading=MemoryState.memory_curation_requesting,
+                    disabled=MemoryState.memory_curate_disabled,
+                    size='2',
+                    custom_attrs={'data-action': 'memory-curate', 'data-memory-curate': 'true'},
+                ),
                 width='100%',
+                align='center',
+                wrap='wrap',
+                spacing='3',
             ),
-            display=rx.breakpoints(initial='none', md='block'),
+            rx.hstack(
+                rx.vstack(
+                    rx.text(
+                        t('workspace.memory.active_revision_label'),
+                        font_size=TYPE.meta,
+                        color=TOKENS.text_muted,
+                    ),
+                    rx.text(
+                        MemoryState.memory_active_revision_label,
+                        font_size=TYPE.body_sm,
+                        weight='medium',
+                        color=TOKENS.text_primary,
+                    ),
+                    spacing='0',
+                    align_items='start',
+                    min_width='0',
+                ),
+                rx.vstack(
+                    rx.text(
+                        t('workspace.memory.last_curated_label'),
+                        font_size=TYPE.meta,
+                        color=TOKENS.text_muted,
+                    ),
+                    rx.cond(
+                        MemoryState.memory_last_curated_at_iso != '',
+                        timestamp(
+                            MemoryState.memory_last_curated_at_iso,
+                            locale_var=MemoryState.locale,
+                            as_='span',
+                        ),
+                        rx.text(
+                            t('workspace.memory.last_curated_none'),
+                            font_size=TYPE.body_sm,
+                            color=TOKENS.text_secondary,
+                        ),
+                    ),
+                    spacing='0',
+                    align_items='start',
+                    min_width='0',
+                ),
+                spacing='5',
+                width='100%',
+                wrap='wrap',
+                align_items='start',
+            ),
+            rx.cond(
+                MemoryState.memory_curation_status != '',
+                rx.hstack(
+                    rx.text(
+                        t('workspace.memory.curation_status_label'),
+                        font_size=TYPE.meta,
+                        color=TOKENS.text_muted,
+                    ),
+                    status_badge(
+                        MemoryState.memory_curation_status_label,
+                        MemoryState.memory_curation_status_tone,
+                        size='1',
+                        custom_attrs={'data-memory-curation-status': MemoryState.memory_curation_status},
+                    ),
+                    spacing='2',
+                    align='center',
+                ),
+                rx.fragment(),
+            ),
+            rx.hstack(
+                _memory_switch(
+                    label=t('workspace.memory.read_switch'),
+                    checked=MemoryState.memory_read_paused,
+                    disabled=False,
+                    on_change=MemoryState.set_memory_read_paused,
+                    status=MemoryState.memory_read_status_label,
+                    tone=MemoryState.memory_read_status_tone,
+                    action='read',
+                ),
+                _memory_switch(
+                    label=t('workspace.memory.update_switch'),
+                    checked=MemoryState.memory_update_paused,
+                    disabled=MemoryState.memory_update_switch_disabled,
+                    on_change=MemoryState.set_memory_update_paused,
+                    status=MemoryState.memory_update_status_label,
+                    tone=MemoryState.memory_update_status_tone,
+                    action='update',
+                ),
+                spacing='5',
+                width='100%',
+                wrap='wrap',
+                align_items='start',
+            ),
+            rx.cond(
+                MemoryState.memory_update_paused & MemoryState.memory_curator_enabled,
+                _local_notice(t('workspace.memory.update_paused_hint'), 'info'),
+                rx.fragment(),
+            ),
+            _curation_poll_trigger(),
+            spacing='4',
+            align_items='start',
             width='100%',
-            min_width='0',
         ),
+        **surface_style(SURFACE_PLAIN_PANEL, padding=SPACE.gap_md),
+    )
+    return component
+
+
+def _tabs() -> rx.Component:
+    """Вкладки раздела: файлы, история, предложения со счётчиком, скиллы."""
+    component: rx.Component = rx.tabs.root(
         rx.box(
-            rx.segmented_control.root(
-                *(rx.segmented_control.item(label, value=value) for value, label in _MEMORY_FILTER_ITEMS),
-                type='single',
-                value=MemoryState.memory_filter,
-                on_change=MemoryState.set_memory_filter,
-                width='100%',
+            rx.tabs.list(
+                rx.tabs.trigger(
+                    rx.text(t('workspace.memory.tab_files')),
+                    value='files',
+                    custom_attrs={'data-memory-tab': 'files'},
+                ),
+                rx.tabs.trigger(
+                    rx.text(t('workspace.memory.tab_history')),
+                    value='history',
+                    custom_attrs={'data-memory-tab': 'history'},
+                ),
+                rx.tabs.trigger(
+                    rx.hstack(
+                        rx.text(t('workspace.memory.tab_inbox')),
+                        rx.cond(
+                            MemoryState.memory_inbox_count > 0,
+                            status_badge(
+                                MemoryState.memory_inbox_count,
+                                'accent',
+                                size='1',
+                                custom_attrs={'data-memory-inbox-count': 'true'},
+                            ),
+                            rx.fragment(),
+                        ),
+                        spacing='1',
+                        align='center',
+                    ),
+                    value='inbox',
+                    custom_attrs={'data-memory-tab': 'inbox'},
+                ),
+                rx.tabs.trigger(
+                    rx.text(t('workspace.memory.tab_skills')),
+                    value='skills',
+                    custom_attrs={'data-memory-tab': 'skills'},
+                ),
+                width='max-content',
+                custom_attrs={'role': 'tablist', 'aria-label': t('workspace.memory.tabs_aria')},
             ),
-            display=rx.breakpoints(initial='block', md='none'),
             width='100%',
             min_width='0',
             overflow_x='auto',
         ),
-        role='navigation',
-        aria_label=t('workspace.memory.filters_label'),
+        rx.box(
+            rx.match(
+                MemoryState.memory_tab,
+                ('history', _history_tab()),
+                ('inbox', _inbox_tab()),
+                ('skills', _skills_tab()),
+                _files_tab(),
+            ),
+            width='100%',
+            min_width='0',
+            padding_top=SPACE.gap_md,
+        ),
+        value=MemoryState.memory_tab,
+        on_change=MemoryState.open_memory_tab,  # ty: ignore[invalid-argument-type]  # rx.tabs присылает str, обработчик принимает и list[str]
         width='100%',
-        min_width='0',
     )
     return component
 
 
-def _memory_group_title(title: Any) -> rx.Component:
-    """Заголовок блока записей: кандидаты и подтверждённые читаются раздельно."""
-    component: rx.Component = rx.text(title, font_size=TYPE.lead, weight='medium', color=TOKENS.text_primary)
+def _file_row(item: Any) -> rx.Component:
+    """Строка файла в дереве: путь, признак ядра и выбранное состояние."""
+    component: rx.Component = rx.button(
+        rx.hstack(
+            rx.icon('file_text', size=ICONS.md, flex_shrink='0'),
+            rx.text(
+                item['path'],
+                font_size=TYPE.body_sm,
+                weight='medium',
+                overflow_wrap='anywhere',
+                text_align='left',
+                flex='1',
+                min_width='0',
+            ),
+            rx.cond(
+                item['is_core'] == '1',
+                status_badge(t('workspace.memory.file_core_badge'), 'accent', size='1'),
+                rx.fragment(),
+            ),
+            spacing='2',
+            align='center',
+            width='100%',
+            min_width='0',
+        ),
+        on_click=MemoryState.open_memory_file(item['path']),
+        variant='soft',
+        color_scheme='gray',
+        background=rx.cond(
+            item['is_selected'] == '1',
+            TOKENS.accent_subtle_bg,
+            TOKENS.surface_muted_bg,
+        ),
+        color=rx.cond(
+            item['is_selected'] == '1',
+            TOKENS.accent_text,
+            TOKENS.text_secondary,
+        ),
+        _hover={'background': TOKENS.surface_muted_bg},
+        margin='0',
+        width='100%',
+        justify='start',
+        size='1',
+        key=item['path'],
+        custom_attrs={'data-memory-file': item['path'], 'data-selected': item['is_selected']},
+    )
     return component
 
 
-def _memory_visible(item: Any, *, candidate: bool) -> Any:
-    """Условие видимости записи в блоке кандидатов или подтверждённых.
-
-    Фильтр — представление уже загруженного списка: блоки считают видимость из
-    `memory_filter`, поэтому сервер не шлёт вторую копию памяти в дельте.
-    """
-    filter_key = MemoryState.memory_filter
-    if candidate:
-        return ((filter_key == 'all') | (filter_key == 'candidates')) & (item['is_candidate'] == '1')
-    is_confirmed = item['is_candidate'] != '1'
-    return ((filter_key == 'all') & is_confirmed) | (
-        (filter_key == 'accepted') & is_confirmed & (item['is_historical'] != '1')
+def _file_conflict_block() -> rx.Component:
+    """Конфликт версий: объяснение и явная кнопка перечитывания файла."""
+    component: rx.Component = rx.box(
+        rx.hstack(
+            rx.icon('triangle_alert', size=ICONS.md, color=TOKENS.danger_text, flex_shrink='0'),
+            rx.text(
+                t('workspace.memory.file_conflict'),
+                role='alert',
+                font_size=TYPE.body_sm,
+                color=TOKENS.danger_text,
+                flex='1',
+                min_width='0',
+            ),
+            rx.button(
+                t('common.refresh'),
+                on_click=MemoryState.refresh_memory_file,
+                variant='soft',
+                color_scheme='gray',
+                size='1',
+                margin='0',
+                custom_attrs={'data-action': 'memory-refresh-file', 'data-memory-refresh-file': 'true'},
+            ),
+            spacing='2',
+            align='center',
+            wrap='wrap',
+            width='100%',
+        ),
+        border=f'{BORDERS.hairline} solid {TOKENS.danger_text}',
+        border_radius=RADII.surface,
+        padding=SPACE.gap_sm,
+        width='100%',
+        custom_attrs={'data-memory-editor-conflict': 'true'},
     )
+    return component
 
 
-def _memory_list() -> rx.Component:
-    """Кандидаты сверху, подтверждённые ниже; пустой блок не рисуется.
+def _file_path_field() -> rx.Component:
+    """Поле пути нового файла с подсказкой `.md`."""
+    component: rx.Component = _form_field(
+        t('workspace.memory.file_path_label'),
+        rx.input(
+            value=MemoryState.memory_editor_path,
+            on_change=MemoryState.set_memory_editor_path,
+            id='memory-file-path',
+            width='100%',
+            custom_attrs={'data-memory-editor-path': 'true'},
+        ),
+        hint=t('workspace.memory.file_path_hint'),
+        for_id='memory-file-path',
+    )
+    return component
 
-    На паузе записи блок кандидатов объясняет, почему подтверждение недоступно:
-    причина видна рядом с действием, а не только после отказа сервера.
-    """
+
+def _file_editor_panel() -> rx.Component:
+    """Редактор выбранного или нового файла с явным сохранением."""
+    delete_dialog: rx.Component = confirm_dialog(
+        rx.button(
+            t('workspace.memory.file_delete'),
+            variant='soft',
+            color_scheme='gray',
+            size='1',
+            margin='0',
+            disabled=(MemoryState.memory_deleting_path != '') | MemoryState.memory_saving,
+            custom_attrs={'data-action': 'memory-file-delete', 'data-memory-delete-file': 'true'},
+        ),
+        title=t('workspace.memory.file_delete_title'),
+        description=t('workspace.memory.file_delete_description'),
+        on_confirm=MemoryState.delete_memory_file(MemoryState.memory_selected_path),
+        confirm_label=t('workspace.memory.file_delete_confirm'),
+        confirm_attrs={'data-action': 'memory-file-delete-confirm'},
+    )
     component: rx.Component = rx.vstack(
-        rx.cond(
-            MemoryState.has_filtered_candidates,
-            rx.vstack(
-                _memory_group_title(t('workspace.memory.filter_candidates')),
+        rx.hstack(
+            rx.text(
                 rx.cond(
-                    MemoryState.memory_write_paused,
-                    _local_notice(
-                        t('workspace.memory.write_paused_notice'),
-                        'info',
-                        max_width=LAYOUT.reading_width,
-                    ),
-                    rx.fragment(),
+                    MemoryState.memory_editor_is_new,
+                    t('workspace.memory.new_file'),
+                    MemoryState.memory_selected_path,
                 ),
-                rx.foreach(
-                    MemoryState.memories,
-                    lambda item: rx.cond(
-                        _memory_visible(item, candidate=True),
-                        _memory_card(item),
-                        rx.fragment(),
-                    ),
-                ),
-                spacing='3',
-                align_items='start',
-                width='100%',
+                font_size=TYPE.lead,
+                weight='medium',
+                color=TOKENS.text_primary,
+                overflow_wrap='anywhere',
+                flex='1',
                 min_width='0',
+                custom_attrs={'data-memory-editor-path': 'true'},
             ),
-            rx.fragment(),
+            rx.cond(MemoryState.memory_editor_is_new, rx.fragment(), delete_dialog),
+            width='100%',
+            align='center',
+            wrap='wrap',
+            spacing='2',
         ),
-        rx.cond(
-            MemoryState.has_filtered_confirmed,
-            rx.vstack(
-                _memory_group_title(t('workspace.memory.filter_accepted')),
-                rx.foreach(
-                    MemoryState.memories,
-                    lambda item: rx.cond(
-                        _memory_visible(item, candidate=False),
-                        _memory_card(item),
-                        rx.fragment(),
-                    ),
-                ),
-                spacing='3',
-                align_items='start',
+        rx.cond(MemoryState.memory_file_conflict, _file_conflict_block(), rx.fragment()),
+        rx.cond(MemoryState.memory_editor_is_new, _file_path_field(), rx.fragment()),
+        _form_field(
+            t('workspace.memory.file_content_label'),
+            rx.text_area(
+                value=MemoryState.memory_editor_content,
+                on_change=MemoryState.set_memory_editor_content,
+                id='memory-file-content',
+                min_height='18rem',
                 width='100%',
-                min_width='0',
+                custom_attrs={'data-memory-editor': 'true'},
             ),
-            rx.fragment(),
+            for_id='memory-file-content',
         ),
-        spacing='5',
-        align_items='start',
-        width='100%',
-        min_width='0',
-    )
-    return component
-
-
-def _memory_empty() -> rx.Component:
-    """Пустое состояние фильтра: следующая запись или следующий шаг, а не пустота."""
-    component: rx.Component = _empty_or_skeleton(
-        _empty_state(
-            rx.match(
-                MemoryState.memory_filter,
-                ('candidates', t('workspace.memory.empty_candidates_title')),
-                ('accepted', t('workspace.memory.empty_accepted_title')),
-                t('workspace.memory.empty_title'),
+        rx.hstack(
+            _primary(
+                t('common.save'),
+                type='button',
+                on_click=MemoryState.save_memory_file,
+                loading=MemoryState.memory_saving,
+                disabled=MemoryState.memory_save_disabled,
+                size='2',
+                custom_attrs={'data-action': 'memory-save', 'data-memory-save': 'true'},
             ),
-            rx.match(
-                MemoryState.memory_filter,
-                ('candidates', t('workspace.memory.empty_candidates_hint')),
-                ('accepted', t('workspace.memory.empty_accepted_hint')),
-                t('workspace.memory.empty_hint'),
-            ),
-            icon='brain',
-            action=rx.cond(
-                MemoryState.memory_procedural_enabled & MemoryState.memory_write_enabled,
-                rx.link(
-                    t('workspace.memory.propose_rule'),
-                    href='#memory-rule',
-                    font_size=TYPE.body_sm,
-                    weight='medium',
-                    color=TOKENS.accent_text,
+            rx.cond(
+                MemoryState.memory_editor_is_new,
+                rx.button(
+                    t('common.cancel'),
+                    on_click=MemoryState.cancel_memory_file_edit,
+                    variant='soft',
+                    color_scheme='gray',
+                    size='2',
+                    margin='0',
+                    type='button',
                 ),
                 rx.fragment(),
             ),
-        )
-    )
-    return component
-
-
-def _memory_head() -> rx.Component:
-    """Шапка раздела: надзаголовок, предмет памяти и её границы."""
-    component: rx.Component = rx.vstack(
-        eyebrow(t('workspace.memory.eyebrow')),
-        page_title(t('workspace.memory.headline')),
-        page_lead(t('workspace.memory.intro')),
-        spacing='2',
-        align_items='start',
+            rx.spacer(),
+            rx.text(
+                MemoryState.memory_editor_meta_label,
+                font_size=TYPE.meta,
+                color=TOKENS.text_muted,
+            ),
+            width='100%',
+            align='center',
+            wrap='wrap',
+            spacing='3',
+        ),
+        spacing='3',
         width='100%',
+        align_items='start',
     )
     return component
 
 
-def _rule_panel() -> rx.Component:
-    """Форма нового правила: подпись, пример и один primary."""
-    component: rx.Component = _form_panel(
-        t('workspace.memory.new_rule_title'),
-        rx.form(
-            rx.vstack(
-                _form_field(
-                    t('workspace.memory.new_rule_label'),
-                    rx.text_area(
-                        name='content',
-                        id='memory-rule',
-                        placeholder=t('workspace.memory.new_rule_placeholder'),
-                        max_length=RULE_MAX_CHARS,
+def _file_editor() -> rx.Component:
+    """Правая колонка вкладки файлов: редактор или пустое состояние."""
+    new_file_button: rx.Component = rx.button(
+        t('workspace.memory.new_file'),
+        on_click=MemoryState.start_new_memory_file,
+        variant='soft',
+        color_scheme='gray',
+        size='1',
+        margin='0',
+        custom_attrs={'data-action': 'memory-new-file', 'data-memory-new-file': 'true'},
+    )
+    component: rx.Component = rx.cond(
+        MemoryState.memory_editor_is_new | (MemoryState.memory_selected_path != ''),
+        _file_editor_panel(),
+        _empty_state(
+            t('workspace.memory.editor_empty_title'),
+            t('workspace.memory.editor_empty_hint'),
+            icon='file_text',
+            action=new_file_button,
+        ),
+    )
+    return component
+
+
+def _files_tab() -> rx.Component:
+    """Вкладка файлов: дерево `.md` слева, редактор справа."""
+    component: rx.Component = rx.vstack(
+        rx.hstack(
+            section_title(t('workspace.memory.files_title')),
+            rx.spacer(),
+            rx.button(
+                t('workspace.memory.new_file'),
+                on_click=MemoryState.start_new_memory_file,
+                variant='soft',
+                color_scheme='gray',
+                size='1',
+                margin='0',
+                custom_attrs={'data-action': 'memory-new-file', 'data-memory-new-file': 'true'},
+            ),
+            width='100%',
+            align='center',
+            wrap='wrap',
+            spacing='3',
+        ),
+        rx.text(
+            MemoryState.memory_limits_hint,
+            font_size=TYPE.meta,
+            color=TOKENS.text_muted,
+        ),
+        rx.grid(
+            rx.box(
+                rx.cond(
+                    MemoryState.has_memory_files,
+                    rx.vstack(
+                        rx.foreach(MemoryState.memory_files, _file_row),
+                        spacing='1',
                         width='100%',
-                        min_height='96px',
                     ),
-                    hint=t('workspace.memory.new_rule_hint'),
-                    for_id='memory-rule',
+                    rx.text(
+                        t('workspace.memory.files_empty_title'),
+                        font_size=TYPE.body_sm,
+                        color=TOKENS.text_secondary,
+                    ),
                 ),
+                width='100%',
+                min_width='0',
+            ),
+            rx.box(_file_editor(), width='100%', min_width='0'),
+            columns=rx.breakpoints(initial='minmax(0, 1fr)', lg='240px minmax(0, 1fr)'),
+            spacing='5',
+            width='100%',
+            align_items='start',
+        ),
+        spacing='3',
+        width='100%',
+        align_items='start',
+    )
+    return component
+
+
+def _inbox_row(item: Any) -> rx.Component:
+    """Строка предложения inbox: обычный текст, дата и удаление без подтверждения."""
+    component: rx.Component = rx.hstack(
+        rx.vstack(
+            rx.cond(
+                item['content_missing'] == '1',
                 rx.text(
-                    t('workspace.memory.new_rule_limit'),
-                    font_size=TYPE.micro,
+                    t('workspace.memory.inbox_content_missing'),
+                    font_size=TYPE.body,
                     color=TOKENS.text_muted,
                 ),
-                _primary(t('workspace.memory.propose_rule')),
-                spacing='3',
-                align_items='start',
-                width='100%',
+                rx.text(
+                    item['text'],
+                    font_size=TYPE.body,
+                    color=TOKENS.text_primary,
+                    white_space='pre-wrap',
+                    overflow_wrap='anywhere',
+                ),
             ),
-            on_submit=MemoryState.create_procedure,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
+            timestamp(item['created_at_iso'], locale_var=MemoryState.locale, emphasis='subtle', as_='span'),
+            spacing='1',
+            align_items='start',
             width='100%',
+            min_width='0',
         ),
+        rx.button(
+            t('workspace.memory.inbox_discard'),
+            on_click=MemoryState.discard_memory_inbox_item(item['inbox_id']),
+            loading=MemoryState.memory_inbox_busy_id == item['inbox_id'],
+            disabled=MemoryState.memory_inbox_busy_id == item['inbox_id'],
+            variant='soft',
+            color_scheme='gray',
+            size='1',
+            margin='0',
+            flex_shrink='0',
+            custom_attrs={'data-action': 'memory-inbox-discard'},
+        ),
+        spacing='3',
+        align='start',
+        wrap='wrap',
+        width='100%',
+        padding_y=SPACE.gap_sm,
+        border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        key=item['inbox_id'],
+        custom_attrs={'data-memory-inbox-item': item['inbox_id']},
+    )
+    return component
+
+
+def _inbox_tab() -> rx.Component:
+    """Вкладка предложений чат-агента с честным отсутствием текста."""
+    component: rx.Component = rx.vstack(
+        rx.cond(
+            MemoryState.memory_inbox_loading,
+            _skeleton(3),
+            rx.cond(
+                MemoryState.has_memory_inbox,
+                rx.vstack(
+                    rx.foreach(MemoryState.memory_inbox, _inbox_row),
+                    spacing='0',
+                    width='100%',
+                    custom_attrs={'data-memory-inbox': 'true'},
+                ),
+                _empty_state(
+                    t('workspace.memory.inbox_empty_title'),
+                    t('workspace.memory.inbox_empty_hint'),
+                    icon='inbox',
+                ),
+            ),
+        ),
+        spacing='3',
+        width='100%',
+        align_items='start',
     )
     return component
 
 
 def _danger_section() -> rx.Component:
-    """Очистка памяти: свёрнутый danger-блок, не в общем потоке раздела."""
-    component: rx.Component = rx.el.details(
-        rx.el.summary(
-            rx.hstack(
-                rx.icon('triangle_alert', size=ICONS.md, color=TOKENS.danger_text, flex_shrink='0'),
-                rx.text(
+    """Опасное действие очистки памяти в отдельной рамке и диалоге подтверждения."""
+    component: rx.Component = rx.box(
+        rx.vstack(
+            section_title(t('workspace.memory.clear_title')),
+            rx.text(
+                t('workspace.memory.clear_description'),
+                font_size=TYPE.body_sm,
+                color=TOKENS.text_secondary,
+                max_width=LAYOUT.reading_width,
+            ),
+            confirm_dialog(
+                rx.button(
                     t('workspace.memory.clear_title'),
-                    font_size=TYPE.body_sm,
-                    weight='medium',
-                    color=TOKENS.danger_text,
+                    variant='soft',
+                    color_scheme='gray',
+                    size='2',
+                    loading=MemoryState.memory_forgetting,
+                    disabled=MemoryState.memory_forgetting,
+                    custom_attrs={'data-action': 'memory-forget', 'data-memory-forget': 'true'},
                 ),
-                spacing='2',
-                align='center',
+                title=t('workspace.memory.clear_title'),
+                description=t('workspace.memory.clear_description'),
+                on_confirm=MemoryState.forget_all_memory,
+                confirm_label=t('workspace.memory.clear_confirm'),
+                confirm_attrs={'data-action': 'memory-forget-confirm'},
             ),
-            cursor='pointer',
-            list_style='none',
-        ),
-        rx.box(
-            rx.vstack(
-                rx.text(t('workspace.memory.clear_body'), font_size=TYPE.meta, color=TOKENS.text_secondary),
-                rx.form(
-                    rx.hstack(
-                        _form_field(
-                            t('workspace.memory.clear_label'),
-                            rx.input(
-                                name='confirm',
-                                id='memory-clear-confirm',
-                                placeholder=t('workspace.memory.clear_placeholder'),
-                                size='2',
-                                width='100%',
-                            ),
-                            for_id='memory-clear-confirm',
-                            width='240px',
-                        ),
-                        rx.button(t('workspace.memory.clear_action'), type='submit', color_scheme='red', size='2'),
-                        spacing='3',
-                        align='end',
-                        wrap='wrap',
-                        width='100%',
-                    ),
-                    on_submit=MemoryState.forget_all_memory,  # ty: ignore[invalid-argument-type]  # Reflex не принимает Optional form_data
-                    width='100%',
-                ),
-                spacing='2',
-                align_items='start',
-                width='100%',
-            ),
-            border=f'{BORDERS.hairline} solid {TOKENS.danger_text}',
-            border_radius=RADII.surface,
-            padding=SPACE.gap_md,
-            margin_top=SPACE.gap_sm,
+            spacing='3',
+            align_items='start',
             width='100%',
-            max_width=LAYOUT.panel_width,
         ),
+        border=f'{BORDERS.hairline} solid {TOKENS.danger_text}',
+        border_radius=RADII.surface,
+        padding=SPACE.gap_md,
         width='100%',
+        custom_attrs={'data-memory-danger': 'true'},
+    )
+    return component
+
+
+def _enabled_content() -> rx.Component:
+    """Содержимое включённой памяти: управление, вкладки и опасная зона."""
+    component: rx.Component = rx.vstack(
+        _controls_panel(),
+        _tabs(),
+        _danger_section(),
+        spacing='5',
+        width='100%',
+        align_items='start',
     )
     return component
 
 
 def _memory_content() -> rx.Component:
-    """Раздел «Память»: фильтры, кандидаты, подтверждённые, история и удаление."""
+    """Раздел «Память» целиком: шапка, notice, загрузка, disabled или вкладки."""
     component: rx.Component = rx.vstack(
-        _memory_head(),
-        _memory_controls(),
+        _head(),
+        _notice(),
         rx.cond(
-            MemoryState.memory_notice != '',
-            _local_notice(
-                MemoryState.memory_notice,
-                MemoryState.memory_notice_kind,
-                max_width=LAYOUT.reading_width,
+            MemoryState.memory_loaded,
+            rx.cond(
+                MemoryState.memory_enabled,
+                _enabled_content(),
+                _disabled_state(),
+            ),
+            rx.cond(
+                MemoryState.memory_load_error,
+                _load_error_state(),
+                _skeleton(4),
             ),
         ),
-        rx.cond(
-            MemoryState.memory_procedural_enabled & MemoryState.memory_write_enabled,
-            _rule_panel(),
-            rx.text(
-                rx.cond(
-                    MemoryState.memory_write_enabled,
-                    t('workspace.memory.procedural_disabled'),
-                    t('workspace.memory.write_disabled_note'),
-                ),
-                font_size=TYPE.meta,
-                color=TOKENS.text_muted,
-            ),
-        ),
-        rx.cond(
-            MemoryState.memory_read_enabled,
-            rx.grid(
-                _memory_filters(),
-                rx.cond(
-                    MemoryState.has_filtered_memories,
-                    _memory_list(),
-                    _memory_empty(),
-                ),
-                # `minmax(0, 1fr)` вместо `1fr`: у `1fr` минимум — `auto`, и
-                # неразрывный ребёнок задаёт ширину колонке шире экрана.
-                columns=rx.breakpoints(initial='minmax(0, 1fr)', lg='210px minmax(0, 1fr)'),
-                spacing='5',
-                width='100%',
-                align_items='start',
-            ),
-            rx.fragment(),
-        ),
-        _danger_section(),
         role='region',
         aria_label=t('workspace.memory.title'),
         spacing='5',

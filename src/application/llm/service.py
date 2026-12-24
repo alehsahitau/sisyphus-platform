@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from src.application.errors import InvalidCommandError, NotFoundError
 from src.application.llm.dto import (
     AddUserLLMProviderCommand,
     DeleteUserLLMProviderCommand,
+    ModelCapability,
     ModelOptionView,
     ServerProviderView,
     SetUserLLMProviderEnabledCommand,
@@ -33,7 +35,11 @@ from src.domain.llm_provider import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from src.application.llm.ports import UserLLMProbePort, UserLLMProviderRepositoryPort
+    from src.application.llm.ports import (
+        ModelCapabilityResolverPort,
+        UserLLMProbePort,
+        UserLLMProviderRepositoryPort,
+    )
     from src.application.llm.server_catalog import ServerProviderCatalog
 
 __all__ = ['UserLLMProviderPolicy', 'UserLLMProviderService']
@@ -68,7 +74,7 @@ class UserLLMProviderPolicy:
 class UserLLMProviderService:
     """Каталог провайдеров пользователя."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - явный DI зависимостей каталога
         self,
         *,
         repository: UserLLMProviderRepositoryPort,
@@ -79,6 +85,7 @@ class UserLLMProviderService:
         probe: UserLLMProbePort | None = None,
         invalidate: Callable[[str], None] | None = None,
         server_catalog: ServerProviderCatalog | None = None,
+        capability_resolver: ModelCapabilityResolverPort | None = None,
     ) -> None:
         """Собрать сервис.
 
@@ -91,15 +98,18 @@ class UserLLMProviderService:
             probe: Адаптер дешёвой проверки ключа.
             invalidate: Сброс кэша графов пользователя после изменения каталога.
             server_catalog: Серверный провайдер по умолчанию и его модели.
+            capability_resolver: Резолвер метаданных модели для обогащения каталога
+                (offline, без сетевых запросов на каждый вызов).
         """
         self._repository = repository
         self._policy = policy or UserLLMProviderPolicy()
         self._clock = clock or (lambda: datetime.now(tz=UTC))
         self._id_factory = id_factory or (lambda: uuid4().hex[:16])
-        self._builtin_models = dict(builtin_models or {})
+        self._builtin_models: dict[str, str] = dict(builtin_models or {})
         self._probe = probe
         self._invalidate = invalidate
         self._server_catalog = server_catalog
+        self._capability_resolver = capability_resolver
 
     @property
     def policy(self) -> UserLLMProviderPolicy:
@@ -117,12 +127,18 @@ class UserLLMProviderService:
 
         Выключенная политика убирает пользовательские модели целиком: иначе
         сохранённый провайдер оставался бы выбираемым при запрете функции.
+        Метаданные обогащаются без сетевых запросов: для серверных моделей
+        берётся кэш `/models`, для остальных — offline-резолвер (manual/profile).
         """
         actor = _require_user(user_id)
-        options = [
-            ModelOptionView(id=f'{name}:{model}', label=f'{name} · {model}')
-            for name, model in self._builtin_models.items()
-        ]
+        options = list(
+            await asyncio.gather(
+                *(
+                    self._builtin_catalog_option(provider=name, model=model, label=f'{name} · {model}')
+                    for name, model in self._builtin_models.items()
+                )
+            )
+        )
         if not self._policy.enabled:
             return options
         preferred_taken = False
@@ -135,8 +151,9 @@ class UserLLMProviderService:
                 preferred = not preferred_taken and model == provider.default_model
                 preferred_taken = preferred_taken or preferred
                 options.append(
-                    ModelOptionView(
-                        id=f'{provider.provider_id}:{model}',
+                    self._catalog_option(
+                        provider=provider.provider_id,
+                        model=model,
                         label=f'{provider.label} · {model}',
                         preferred=preferred,
                     )
@@ -151,14 +168,140 @@ class UserLLMProviderService:
                 # профиля и модели, иначе чат не соберёт её в рантайме.
                 preferred = not preferred_taken and model == server.default_model
                 preferred_taken = preferred_taken or preferred
+                descriptor = server.descriptor(model)
+                live = descriptor.capability if descriptor is not None else None
                 options.append(
-                    ModelOptionView(
-                        id=f'{server.provider_id}:{model}',
+                    self._catalog_option(
+                        provider=server.provider_id,
+                        model=model,
                         label=f'{server.label} · {model}',
                         preferred=preferred,
+                        live=live,
                     )
                 )
         return options
+
+    async def _builtin_catalog_option(
+        self,
+        *,
+        provider: str,
+        model: str,
+        label: str,
+    ) -> ModelOptionView:
+        """Собрать опцию встроенной модели с live-метаданными по TTL-кэшу.
+
+        Внешний пользовательский провайдер без ключа остаётся offline, а
+        встроенные профили получают `/models`/`/api/show` через резолвер.
+        """
+        if not model.strip():
+            capability = ModelCapability()
+        else:
+            capability = await self.resolve_capability(provider=provider, model=model)
+        return ModelOptionView.from_capability(
+            provider=provider,
+            model=model,
+            label=label,
+            capability=capability,
+        )
+
+    def _catalog_option(
+        self,
+        *,
+        provider: str,
+        model: str,
+        label: str,
+        preferred: bool = False,
+        live: ModelCapability | None = None,
+    ) -> ModelOptionView:
+        """Собрать опцию селектора с метаданными модели и безопасным fallback."""
+        capability = self.resolve_capability_offline(provider=provider, model=model, live=live)
+        return ModelOptionView.from_capability(
+            provider=provider,
+            model=model,
+            label=label,
+            preferred=preferred,
+            capability=capability,
+        )
+
+    def _server_live_capability(self, *, provider: str, model: str) -> ModelCapability | None:
+        """Вернуть capability модели серверного провайдера из кэша `/models`."""
+        catalog = self._server_catalog
+        if catalog is None or not catalog.enabled:
+            return None
+        if provider.strip().lower() != catalog.provider_id.strip().lower():
+            return None
+        descriptor = catalog.cached_descriptor(model)
+        return descriptor.capability if descriptor is not None else None
+
+    def resolve_capability_offline(
+        self,
+        *,
+        provider: str,
+        model: str,
+        live: ModelCapability | None = None,
+    ) -> ModelCapability:
+        """Разрешить метаданные модели без сети (manual > live-кэш > profile)."""
+        resolver = self._capability_resolver
+        resolved_model = self._effective_model(provider=provider, model=model)
+        if live is None:
+            live = self._server_live_capability(provider=provider, model=resolved_model)
+        if resolver is None:
+            return live or ModelCapability()
+        try:
+            return resolver.resolve_offline(provider=provider, model=resolved_model, live=live)
+        except Exception as exc:  # noqa: BLE001 - capability не должна ронять приём хода
+            _log.warning(
+                'каталог: capability модели не разрешена',
+                extra={'provider': provider, 'model': resolved_model, 'error_type': type(exc).__name__},
+            )
+            return live or ModelCapability()
+
+    async def resolve_capability(
+        self,
+        *,
+        provider: str,
+        model: str,
+        live: ModelCapability | None = None,
+        refresh: bool = False,
+    ) -> ModelCapability:
+        """Разрешить метаданные модели через единый резолвер (live с TTL-кэшем).
+
+        Используется приёмом хода и runtime для проверки уровня reasoning по
+        конкретной модели; сбой резолвера даёт неизвестные поля, а не отказ.
+        """
+        resolver = self._capability_resolver
+        resolved_model = self._effective_model(provider=provider, model=model)
+        if live is None:
+            live = self._server_live_capability(provider=provider, model=resolved_model)
+        if resolver is None:
+            return live or ModelCapability()
+        try:
+            return await resolver.resolve(
+                provider=provider,
+                model=resolved_model,
+                live=live,
+                refresh=refresh,
+            )
+        except Exception as exc:  # noqa: BLE001 - capability не должна ронять приём хода
+            _log.warning(
+                'каталог: capability модели не разрешена',
+                extra={'provider': provider, 'model': resolved_model, 'error_type': type(exc).__name__},
+            )
+            return live or ModelCapability()
+
+    def _effective_model(self, *, provider: str, model: str) -> str:
+        """Вернуть выбранную модель либо модель профиля по умолчанию."""
+        selected = model.strip()
+        if selected:
+            return selected
+        norm_provider = provider.strip().lower()
+        if (
+            self._server_catalog is not None
+            and self._server_catalog.enabled
+            and norm_provider == self._server_catalog.provider_id.strip().lower()
+        ):
+            return self._server_catalog.default_model.strip()
+        return self._builtin_models.get(norm_provider, '').strip()
 
     def server_provider(self) -> ServerProviderView | None:
         """Вернуть серверного провайдера стенда и кэш его моделей.

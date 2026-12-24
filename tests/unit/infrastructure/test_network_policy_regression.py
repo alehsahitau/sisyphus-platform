@@ -136,7 +136,7 @@ async def test_probe_rejects_dns_name_resolving_to_loopback_before_http(monkeypa
             calls += 1
             raise AssertionError('HTTP-клиент не должен создаваться для внутреннего адреса')
 
-    monkeypatch.setattr(user_models.httpx, 'AsyncClient', _FailClient)
+    monkeypatch.setattr(user_models, 'create_guarded_async_client', _FailClient)
 
     result = await user_models.probe_user_provider(
         _provider(base_url='https://127.0.0.1.nip.io/v1'),

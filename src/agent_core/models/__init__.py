@@ -17,6 +17,7 @@ from src.agent_core.models.factory import (
     get_chat_model,
     reset_model_cache,
 )
+from src.agent_core.models.identity import get_model_identifier, get_model_provider
 from src.agent_core.models.providers import (
     register_builder,
     reset_rate_limiters,
@@ -53,6 +54,8 @@ __all__ = [
     'check_default_provider_on_startup',
     'check_provider',
     'get_chat_model',
+    'get_model_identifier',
+    'get_model_provider',
     'register_builder',
     'reset_model_cache',
     'reset_rate_limiters',

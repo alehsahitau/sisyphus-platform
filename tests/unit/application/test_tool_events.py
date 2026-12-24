@@ -87,6 +87,7 @@ def test_memory_read_degradation_codes_map_to_catalog() -> None:
     """Пауза и отключение чтения памяти — не «внутренняя ошибка» инструмента."""
     assert normalize_error_code('read_paused') == 'source_unavailable'
     assert normalize_error_code('read_disabled') == 'source_unavailable'
+    assert normalize_error_code('disabled') == 'source_unavailable'
 
 
 def test_all_aliases_point_to_catalog_codes() -> None:

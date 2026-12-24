@@ -1,8 +1,8 @@
 """Линейная сборка `AppContainer`: адаптеры, фабрики сервисов и run-стек.
 
 Доменные блоки собираются фабриками `factories.*` с явными входами; здесь
-остаются порядок вызовов, общие адаптеры и memory-extractor. Позднее связывание
-с PostgreSQL выполняет `factories.persistence`, а run-стек собирает
+остаются порядок вызовов, общие адаптеры и файловая память с куратором. Позднее
+связывание с PostgreSQL выполняет `factories.persistence`, а run-стек собирает
 `factories.runs`, поэтому обе точки используют один набор зависимостей.
 """
 
@@ -10,9 +10,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
-from src.agent_core.agent_tracing import PhoenixTracingConfig, trace_context
+from src.agent_core.agent_tracing import PhoenixTracingConfig
 from src.agent_core.mcp import MCPConfig
-from src.agent_core.models import get_chat_model
 from src.agent_core.models.settings import LLMConfig
 from src.agent_core.registry import AgentRegistry, default_registry, register_default_specs
 from src.application.approvals.proposal_service import ProposalService
@@ -46,15 +45,21 @@ from src.application.goals.start import StartGoalUseCase
 from src.application.identity.agents import ListAgentOptionsQuery
 from src.application.identity.data_lifecycle import DeleteAccountUseCase
 from src.application.identity.selection import ResolveAgentSelectionUseCase
-from src.application.memory.extraction import DeterministicMemoryExtractor
-from src.application.memory.jobs import MemoryJobService
-from src.application.memory.service import MemoryService
+from src.application.memory_workspace.curation import (
+    GetMemoryCurationStatusQuery,
+    MemoryCurationService,
+    RequestMemoryCurationUseCase,
+)
+from src.application.memory_workspace.inbox import MemoryInboxService
+from src.application.memory_workspace.service import MemoryWorkspaceService
+from src.application.memory_workspace.ui_queries import MemoryUiFacade
 from src.application.runs.queries import (
     GetRunQuery,
     GetRunResumePlanQuery,
     ListRunsQuery,
 )
 from src.application.support.docs import UserDocsService
+from src.bootstrap.agents.user_skills import build_user_skills_service
 from src.bootstrap.factories.agent_options import product_agent_options
 from src.bootstrap.factories.agent_stack import build_agent_stack
 from src.bootstrap.factories.auth import build_auth
@@ -65,11 +70,14 @@ from src.bootstrap.factories.research import build_research_progress, build_rese
 from src.bootstrap.factories.runs import RunStackDeps, build_run_stack, memory_context_provider
 from src.bootstrap.factories.speech import create_transcription_service
 from src.bootstrap.factories.web_access import build_public_web, build_web_search_service
-from src.bootstrap.tools.memory_tools import build_memory_tools
+from src.bootstrap.tools.file_memory_tools import build_file_memory_tools
 from src.bootstrap.tools.search_tools import build_fetch_document_tool, build_search_tool
 from src.bootstrap.tools.tool_catalog import side_effect_tool_names
-from src.infrastructure.config import MemoryConfig, RunExecutionConfig
-from src.infrastructure.llm.memory_extraction import LLMMemoryExtractor
+from src.infrastructure.agent_runtime.memory_curator import (
+    AgentCoreProductMemorySource,
+    RegistryMemoryCuratorAgent,
+)
+from src.infrastructure.config import FileMemoryConfig, RunExecutionConfig
 from src.infrastructure.logging import get_logger, setup_logging
 from src.infrastructure.mcp import MCPClientManager
 from src.infrastructure.observability import build_feedback_annotation_adapters
@@ -83,32 +91,11 @@ from src.infrastructure.support.user_docs import FileDocsCatalog
 if TYPE_CHECKING:
     from src.agent_core.persistence import PersistenceHandle
     from src.application.identity.ports import IdentityUserRepositoryPort
+    from src.application.user_skills.service import UserSkillsService
     from src.bootstrap.container import AppContainer
     from src.bootstrap.factories.storage import StorageBundle
 
 _log = get_logger(__name__)
-
-
-def _memory_extractor(config: MemoryConfig) -> Any:
-    """Собрать LLM-extractor при включённом флаге, иначе детерминированный baseline.
-
-    Ошибка сборки модели не останавливает старт: пишется ERROR с типом ошибки,
-    а извлечение памяти деградирует на детерминированный baseline.
-    """
-    fallback = DeterministicMemoryExtractor()
-    if not config.llm_extractor_enabled:
-        _log.debug('LLM-extractor памяти выключен конфигурацией, используется baseline')
-        return fallback
-    try:
-        model = get_chat_model(cache=True)
-    except Exception as exc:  # noqa: BLE001 - сбой сборки модели не должен ронять приложение
-        _log.error(
-            'LLM-извлечение памяти не собрано — используется baseline',
-            extra={'error_type': type(exc).__name__},
-            exc_info=True,
-        )
-        return fallback
-    return LLMMemoryExtractor(model=model, fallback=fallback)
 
 
 def create_app_container(  # noqa: PLR0915 - линейная сборка composition root
@@ -122,8 +109,6 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
 
     Оба аргумента обязательны и передаются только вместе: backend выбирается до
     сборки сервисов, а контейнер всегда получает готовый handle и storage-bundle.
-    Ошибка сборки LLM-extractor при включённом извлечении памяти деградирует на
-    детерминированный baseline и пишет ERROR, не останавливая старт.
     """
     # Локальный импорт разрывает цикл: `container` импортирует этот модуль ради
     # реэкспорта, а фабрике нужен класс контейнера только в момент сборки.
@@ -153,8 +138,6 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     # StorageBundle хранит доменный порт хранения; auth/identity нужен составной
     # прикладной порт, который реализует тот же адаптер.
     user_repo = cast('IdentityUserRepositoryPort', storage.users)
-    memory_repo = storage.memory
-    memory_jobs_repo = storage.memory_jobs
     sessions = storage.sessions
     memory_purge = None
     if backend == 'postgres':
@@ -166,13 +149,42 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         store=effective_store,
         purge=memory_purge,
     )
-    memory_config = MemoryConfig.load()
-    memory_service = MemoryService(
-        repository=cast('Any', memory_repo),
-        jobs=cast('Any', memory_jobs_repo),
-        policy=memory_config.to_policy(),
+    file_memory_config = FileMemoryConfig.load()
+    file_memory_policy = file_memory_config.to_policy()
+    memory_workspace_service: MemoryWorkspaceService | None = None
+    memory_inbox_service: MemoryInboxService | None = None
+    memory_curation_service: MemoryCurationService | None = None
+    user_skills_service: UserSkillsService | None = None
+    if file_memory_config.enabled:
+        memory_workspace_repo = storage.memory_workspace
+        memory_inbox_repo = storage.memory_inbox
+        memory_content = storage.memory_content
+        if memory_workspace_repo is None or memory_inbox_repo is None or memory_content is None:
+            raise ValueError('Файловая память включена, но storage bundle не содержит workspace/inbox/content')
+        memory_workspace_service = MemoryWorkspaceService(
+            repository=memory_workspace_repo,
+            content=memory_content,
+            policy=file_memory_policy,
+        )
+        memory_inbox_service = MemoryInboxService(
+            repository=memory_inbox_repo,
+            content=memory_content,
+            policy=file_memory_policy,
+        )
+        user_skills_service = build_user_skills_service(
+            content=memory_content,
+            policy=file_memory_policy,
+        )
+    memory_ui_facade = MemoryUiFacade(
+        service=memory_workspace_service,
+        inbox=memory_inbox_service,
+        skills=user_skills_service,
+        policy=file_memory_policy,
     )
-    memory_tools = build_memory_tools(service=memory_service)
+    memory_tools = build_file_memory_tools(
+        workspace=memory_workspace_service,
+        inbox=memory_inbox_service,
+    )
     auth = build_auth(
         users=user_repo,
         sessions=sessions,
@@ -201,6 +213,31 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     notification_service = engagement.notification_service
     list_notifications_query = engagement.list_notifications_query
     count_unread_notifications_query = engagement.count_unread_notifications_query
+    if (
+        file_memory_config.curator_active
+        and memory_workspace_service is not None
+        and memory_inbox_service is not None
+        and storage.memory_curation_jobs is not None
+    ):
+        memory_curation_service = MemoryCurationService(
+            repository=storage.memory_curation_jobs,
+            workspace=memory_workspace_service,
+            inbox=memory_inbox_service,
+            agent=RegistryMemoryCuratorAgent(registry=active_registry),
+            policy=file_memory_policy,
+            notifications=notification_service,
+            tombstones=cast('Any', storage.account_data),
+            product_memory=(AgentCoreProductMemorySource() if file_memory_policy.product_memory_active else None),
+        )
+    request_memory_curation_use_case = RequestMemoryCurationUseCase(
+        service=memory_curation_service,
+        policy=file_memory_policy,
+    )
+    get_memory_curation_status_query = GetMemoryCurationStatusQuery(
+        repository=storage.memory_curation_jobs,
+        workspace_repository=storage.memory_workspace,
+        policy=file_memory_policy,
+    )
     goal_service = engagement.goal_service
     goal_starter = engagement.goal_starter
     goal_progress = engagement.goal_progress
@@ -232,6 +269,10 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         user_mcp=storage.user_mcp,
         mcp_audit=storage.mcp_audit,
         run_messages=storage.run_messages,
+        file_memory_config=file_memory_config,
+        memory_workspace=memory_workspace_service,
+        object_store=storage.object_store,
+        user_skills_service=user_skills_service,
     )
     user_llm_repo = storage.user_llm
     user_mcp_repo = storage.user_mcp
@@ -252,20 +293,13 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     conversation_shares = storage.shares
     message_feedback = storage.feedback
     history = ConversationHistoryService(conversations=conversations)
-    memory_job_service = MemoryJobService(
-        jobs=cast('Any', memory_jobs_repo),
-        memory=memory_service,
-        history=history,
-        extractor=_memory_extractor(memory_config),
-        trace_context=trace_context,
-    )
     run_repository = storage.runs
     run_events = storage.run_events
     finalizer = storage.finalizer
     decision_uow = storage.decision_uow
     account_data = storage.account_data
     sweep_deleted = storage.deleted_user_sweep
-    support_gateway = build_support(
+    support_runtime = build_support(
         registry=active_registry,
         proposals=proposals,
         journal=operation_journal,
@@ -273,6 +307,7 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         events=run_events,
         internal_mcp=internal_mcp,
     )
+    support_gateway = support_runtime.gateway
     list_agent_options_query = ListAgentOptionsQuery(options=product_agent_options(active_registry))
     # Файловый адаптер справки собирается в composition root: UI и инструменты
     # поддержки получают прикладной сервис, а не путь и не чтение диска.
@@ -302,8 +337,7 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
             worker_mode=worker_mode,
             llm_providers=user_llm_service,
             mcp_servers=user_mcp_service,
-            memory_context_provider=memory_context_provider(memory_service),
-            memory_job_service=memory_job_service,
+            memory_context_provider=memory_context_provider(file_memory=memory_workspace_service),
             user_handle_resolver=user_agent_provider.resolve,
             mcp_credentials=mcp_credentials,
             tombstones=account_data,
@@ -435,20 +469,17 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         reconcile_user_research_tasks_use_case=research.reconcile,
         research_progress_service=research.progress,
         run_execution_config=run_config,
-        memory_config=memory_config,
         accept_turn_use_case=run_stack.accept_turn_use_case,
+        start_forked_turn_use_case=run_stack.start_forked_turn_use_case,
         operation_journal=operation_journal,
-        memory_repo=memory_repo,
-        memory_jobs_repo=memory_jobs_repo,
-        memory_service=memory_service,
-        memory_job_service=memory_job_service,
         memory_tools=memory_tools,
-        search_usage=search_usage,
-        web_search_service=web_search_service,
         proposals=proposals,
         proposal_service=proposal_service,
         resolve_approval_use_case=run_stack.resolve_approval_use_case,
         resume_run_use_case=run_stack.resume_run_use_case,
+        request_memory_curation_use_case=request_memory_curation_use_case,
+        get_memory_curation_status_query=get_memory_curation_status_query,
+        memory_ui_service=memory_ui_facade,
         cancel_run_use_case=run_stack.cancel_run_use_case,
         enqueue_run_message_use_case=run_stack.enqueue_run_message_use_case,
         request_steer_use_case=run_stack.request_steer_use_case,
@@ -459,9 +490,16 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         run_worker=run_stack.run_worker if worker_mode else None,
         run_execution_mode=execution_mode,
         run_fallback_reason=fallback_reason,
+        memory_workspace_service=memory_workspace_service,
+        memory_inbox_service=memory_inbox_service,
+        memory_curation_service=memory_curation_service,
         product_tools=tuple(tool_map.values()),
         screening_runtime=screening.runtime if screening is not None else None,
+        decision_models_runtime=(
+            agent_stack.decision_models.policy if agent_stack.decision_models is not None else None
+        ),
         public_web=public_web,
+        support_publisher=support_runtime.publisher,
         mcp_manager=mcp_manager,
         user_mcp_repo=user_mcp_repo,
         user_mcp_service=user_mcp_service,
@@ -471,6 +509,8 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         mcp_audit_repo=mcp_audit_repo,
         user_agent_provider=user_agent_provider,
         transcription_service=create_transcription_service(),
+        search_usage=search_usage,
+        web_search_service=web_search_service,
     )
 
 

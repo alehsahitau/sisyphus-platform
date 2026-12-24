@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
@@ -10,7 +10,14 @@ from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
-from src.agent_core.harness.reasoning import ReasoningEffortMiddleware
+from src.agent_core.agents.factory import AgentHandle
+from src.agent_core.harness.reasoning import (
+    MODEL_REASONING_CAPABILITY_KEY,
+    ReasoningEffortMiddleware,
+    deserialize_reasoning_capability,
+    serialize_reasoning_capability,
+)
+from src.agent_core.models.capabilities import ReasoningCapability
 from src.agent_core.models.settings import (
     LLMConfig,
     LocalProviderProfile,
@@ -161,3 +168,157 @@ def test_handler_sees_prepared_request() -> None:
     middleware.wrap_model_call(_request(ChatOllama(model='qwen3:8b')), _handler)
 
     assert captured[0].model_settings['reasoning'] == 'high'
+
+
+def test_runtime_capability_from_configurable_overrides_static(monkeypatch: Any) -> None:
+    """Серверная capability из configurable важнее статического каталога."""
+    config = _config(**{'openai:gpt-4.1-mini': ReasoningCapabilitySection(supported=False)})
+    payload = {'supported': True, 'levels': ['low', 'high'], 'model': 'gpt-4.1-mini'}
+    monkeypatch.setattr(
+        'langgraph.config.get_config',
+        lambda: {'configurable': {'reasoning': 'high', MODEL_REASONING_CAPABILITY_KEY: payload}},
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='openai')
+
+    prepared = middleware._prepare(_request(ChatOpenAI(model='gpt-4.1-mini', api_key=SecretStr('x'))))
+
+    assert prepared.model_settings['reasoning_effort'] == 'high'
+
+
+def test_runtime_unsupported_capability_skips_and_warns_once(monkeypatch: Any) -> None:
+    """Серверный отказ capability перекрывает статику и пишет один WARNING."""
+    config = _config(**{'openai:gpt-4.1-mini': ReasoningCapabilitySection(supported=True, levels=('high',))})
+    payload = {'supported': False, 'model': 'gpt-4.1-mini'}
+    monkeypatch.setattr(
+        'langgraph.config.get_config',
+        lambda: {'configurable': {'reasoning': 'high', MODEL_REASONING_CAPABILITY_KEY: payload}},
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='openai')
+    request = _request(ChatOpenAI(model='gpt-4.1-mini', api_key=SecretStr('x')))
+
+    first = middleware._prepare(request)
+    second = middleware._prepare(request)
+
+    assert first.model_settings == {}
+    assert second.model_settings == {}
+    assert middleware._warned == {('gpt-4.1-mini', 'high:capability_unsupported')}
+
+
+def test_runtime_capability_accepts_plain_level_list(monkeypatch: Any) -> None:
+    """Список уровней в configurable трактуется как supported capability."""
+    config = _config(**{'ollama:qwen3:8b': ReasoningCapabilitySection(supported=False)})
+    monkeypatch.setattr(
+        'langgraph.config.get_config',
+        lambda: {'configurable': {'reasoning': 'high', MODEL_REASONING_CAPABILITY_KEY: ['low', 'high']}},
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='ollama')
+
+    prepared = middleware._prepare(_request(ChatOllama(model='qwen3:8b')))
+
+    assert prepared.model_settings['reasoning'] == 'high'
+
+
+def test_malformed_runtime_capability_falls_back_to_static(monkeypatch: Any) -> None:
+    """Некорректный payload не отключает статический каталог."""
+    config = _config(**{'ollama:qwen3:8b': ReasoningCapabilitySection(supported=True, levels=('high',))})
+    monkeypatch.setattr(
+        'langgraph.config.get_config',
+        lambda: {'configurable': {'reasoning': 'high', MODEL_REASONING_CAPABILITY_KEY: {'unexpected': True}}},
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='ollama')
+
+    prepared = middleware._prepare(_request(ChatOllama(model='qwen3:8b')))
+
+    assert prepared.model_settings['reasoning'] == 'high'
+
+
+def test_auto_reasoning_ignores_runtime_capability(monkeypatch: Any) -> None:
+    """`auto` не переопределяет запрос даже при наличии runtime capability."""
+    payload = {'supported': True, 'levels': ['high']}
+    monkeypatch.setattr(
+        'langgraph.config.get_config',
+        lambda: {'configurable': {'reasoning': 'auto', MODEL_REASONING_CAPABILITY_KEY: payload}},
+    )
+    middleware = ReasoningEffortMiddleware(config=_config(), provider_hint='ollama')
+    request = _request(ChatOllama(model='qwen3:8b'))
+
+    prepared = middleware._prepare(request)
+
+    assert prepared is request
+
+
+def test_agent_handle_prepare_serializes_reasoning_capability_payload() -> None:
+    """`AgentHandle._prepare` кладёт capability plain-dict/списком в configurable."""
+    capability = ReasoningCapability(
+        supported=True,
+        levels=('low', 'high'),
+        default='high',
+        toggle=True,
+        budget=(1024, 8192),
+    )
+    handle = AgentHandle(
+        name='probe',
+        graph=cast('Any', object()),
+        provider='ollama',
+        model_name='qwen3:8b',
+        reasoning_capability=capability,
+    )
+
+    run_config, _ = handle._prepare(reasoning='high')
+
+    configurable = run_config['configurable']
+    assert configurable[MODEL_REASONING_CAPABILITY_KEY] == {
+        'supported': True,
+        'levels': ['low', 'high'],
+        'reasoning_known': True,
+        'model': 'qwen3:8b',
+        'default': 'high',
+        'toggle': True,
+        'budget': [1024, 8192],
+    }
+    assert configurable['reasoning'] == 'high'
+
+
+def test_serialize_keeps_unknown_reasoning_flag() -> None:
+    """Unknown-capability с окном контекста не превращается в подтверждённый отказ."""
+    capability = ReasoningCapability(supported=False, reasoning_known=False, context_window=8192)
+
+    payload = serialize_reasoning_capability(capability)
+    restored = deserialize_reasoning_capability(payload)
+
+    assert payload is not None
+    assert payload['reasoning_known'] is False
+    assert restored is not None
+    assert restored.reasoning_known is False
+
+
+def test_runtime_unknown_capability_allows_ollama_and_skips_cloud(monkeypatch: Any) -> None:
+    """При неизвестной capability Ollama получает уровень, облачная модель — нет."""
+    payload = {'supported': False, 'levels': [], 'reasoning_known': False}
+    monkeypatch.setattr(
+        'langgraph.config.get_config',
+        lambda: {'configurable': {'reasoning': 'high', MODEL_REASONING_CAPABILITY_KEY: payload}},
+    )
+    middleware = ReasoningEffortMiddleware(config=_config(), provider_hint='ollama')
+
+    ollama = middleware._prepare(_request(ChatOllama(model='qwen3:8b')))
+    cloud = middleware._prepare(_request(ChatOpenAI(model='gpt-4.1-mini', api_key=SecretStr('x'))))
+
+    assert ollama.model_settings['reasoning'] == 'high'
+    assert cloud.model_settings == {}
+    assert ('gpt-4.1-mini', 'high:capability_unknown') in middleware._warned
+
+
+def test_runtime_capability_for_another_model_is_ignored(monkeypatch: Any) -> None:
+    """Capability, привязанная к другой модели, не применяется к текущему запросу."""
+    config = _config(**{'openai:gpt-4.1-mini': ReasoningCapabilitySection(supported=False)})
+    payload = {'supported': True, 'levels': ['high'], 'model': 'other-model'}
+    monkeypatch.setattr(
+        'langgraph.config.get_config',
+        lambda: {'configurable': {'reasoning': 'high', MODEL_REASONING_CAPABILITY_KEY: payload}},
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='openai')
+
+    prepared = middleware._prepare(_request(ChatOpenAI(model='gpt-4.1-mini', api_key=SecretStr('x'))))
+
+    assert prepared.model_settings == {}

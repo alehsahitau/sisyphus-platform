@@ -31,14 +31,14 @@ class PostgresNotificationRepository:
         self._pool = pool
 
     async def create(self, notification: Notification) -> Notification:
-        """Сохранить уведомление; повтор с тем же id возвращает существующее."""
+        """Сохранить уведомление; повтор с тем же id/артефактом возвращает существующее."""
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
                 INSERT INTO app.notifications
                     (notification_id, user_id, kind, artifact_type, artifact_id, created_at, read_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (notification_id) DO NOTHING
+                ON CONFLICT DO NOTHING
                 RETURNING {_COLUMNS}
                 """,  # noqa: S608 - подставляется только константа списка колонок
                 (
@@ -59,6 +59,23 @@ class PostgresNotificationRepository:
                 (notification.notification_id,),
             )
             row = await cur.fetchone()
+            if row is None:
+                await cur.execute(
+                    f"""
+                    SELECT {_COLUMNS}
+                      FROM app.notifications
+                     WHERE user_id = %s AND kind = %s AND artifact_type = %s AND artifact_id = %s
+                     ORDER BY created_at ASC
+                     LIMIT 1
+                    """,  # noqa: S608 - подставляется только константа колонок
+                    (
+                        notification.user_id,
+                        notification.kind.value,
+                        notification.artifact_type.value,
+                        notification.artifact_id,
+                    ),
+                )
+                row = await cur.fetchone()
         if row is None:  # pragma: no cover - конфликт без строки невозможен при живом FK/идемпотентности
             return notification
         return _notification(row)

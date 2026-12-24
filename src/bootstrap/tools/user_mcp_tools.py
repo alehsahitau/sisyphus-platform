@@ -27,11 +27,12 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import StructuredTool
 
-from src.agent_core.mcp.client import MCPTimeoutError, MCPToolSpec
+from src.agent_core.mcp.client import MCPCallError, MCPTimeoutError, MCPToolSpec
 from src.agent_core.mcp.policy import tool_alias
 from src.agent_core.mcp.run_context import current_run_id
 from src.agent_core.mcp.settings import MCPConfig, MCPServerConfig
 from src.agent_core.mcp.tools import (
+    mcp_call_error_message,
     mcp_error_envelope,
     mcp_result_envelope,
     mcp_tool_metadata,
@@ -94,7 +95,7 @@ def build_user_mcp_tools(
     credentials: InMemoryMCPCredentialStore,
     audit: MCPAuditPort | None = None,
     grant_check: Callable[[str, str, str], Awaitable[bool]] | None = None,
-    timeout_sec: float = 30.0,
+    timeout_sec: float | None = None,
 ) -> tuple[StructuredTool, ...]:
     """Собрать инструменты из подтверждённого снимка каталога.
 
@@ -103,15 +104,17 @@ def build_user_mcp_tools(
         credentials: Сессионные ключи MCP (только память).
         audit: Durable-аудит вызовов (best-effort).
         grant_check: Повторная проверка «сервер активен + инструмент подтверждён».
-        timeout_sec: Таймаут discovery и вызова.
+        timeout_sec: Таймаут discovery и вызова; при `None` берётся
+            `MCPConfig.user_timeout_sec` (единый дефолт конфигурации MCP).
     """
+    effective_timeout = MCPConfig().user_timeout_sec if timeout_sec is None else timeout_sec
     return tuple(
         _make_user_tool(
             item,
             credentials=credentials,
             audit=audit,
             grant_check=grant_check,
-            timeout_sec=timeout_sec,
+            timeout_sec=effective_timeout,
         )
         for item in exposed
     )
@@ -196,6 +199,29 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
             if live is None:
                 try:
                     live = await _live_spec(manager, server_name, tool_name)
+                except MCPCallError as exc:
+                    _log.warning(
+                        'MCP-сервер пользователя недоступен',
+                        extra={'server_id': item.server_id, 'error_type': type(exc).__name__, 'code': exc.code},
+                    )
+                    if exc.code in {'invalid_argument', 'mcp_error', 'input_required'}:
+                        await _audit(audit, item, tool_name, status='error', code=REASON_MCP_ERROR, digest=digest)
+                        return mcp_error_envelope(
+                            exc.code,
+                            mcp_call_error_message(exc.code),
+                            retryable=False,
+                            impact=exc.impact,
+                        )
+                    await _audit(
+                        audit, item, tool_name, status='error', code=REASON_EXECUTOR_UNAVAILABLE, digest=digest
+                    )
+                    # Discovery читает каталог и не исполняет инструмент: повтор не
+                    # повторяет запись, даже если инструмент объявлен write/destructive.
+                    return mcp_error_envelope(
+                        'unavailable',
+                        mcp_call_error_message('unavailable'),
+                        retryable=exc.retryable,
+                    )
                 except Exception as exc:  # noqa: BLE001 - MCP-сбой не должен ронять граф
                     _log.warning(
                         'MCP-сервер пользователя недоступен',
@@ -258,6 +284,35 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                     'MCP-сервер не ответил вовремя. Продолжай без этого инструмента.',
                     retryable=True,
                 )
+            except MCPCallError as exc:
+                discovery_cache.pop(discovery_key, None)
+                _log.warning(
+                    'вызов MCP-инструмента пользователя завершился ошибкой',
+                    extra={'server_id': item.server_id, 'error_type': type(exc).__name__, 'code': exc.code},
+                )
+                if exc.code == 'unavailable' and is_write and exc.started:
+                    await _audit(audit, item, tool_name, status='error', code=REASON_UNKNOWN_OUTCOME, digest=digest)
+                    return mcp_error_envelope(
+                        'unknown_outcome',
+                        'MCP-сервер не подтвердил результат записи: повтор требует проверки состояния.',
+                        retryable=False,
+                        impact='high',
+                    )
+                if exc.code in {'invalid_argument', 'mcp_error', 'input_required'}:
+                    await _audit(audit, item, tool_name, status='error', code=REASON_MCP_ERROR, digest=digest)
+                    return mcp_error_envelope(
+                        exc.code,
+                        mcp_call_error_message(exc.code),
+                        retryable=False,
+                        impact=exc.impact,
+                    )
+                await _audit(audit, item, tool_name, status='error', code=REASON_EXECUTOR_UNAVAILABLE, digest=digest)
+                return mcp_error_envelope(
+                    'unavailable',
+                    mcp_call_error_message('unavailable'),
+                    retryable=exc.retryable,
+                    impact=exc.impact,
+                )
             except MCPTimeoutError as exc:
                 discovery_cache.pop(discovery_key, None)
                 # Таймаут до старта безопасно повторить; после старта исход
@@ -274,8 +329,8 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                 await _audit(audit, item, tool_name, status='error', code=code, digest=digest)
                 return mcp_error_envelope(
                     'unavailable',
-                    'MCP-сервер не ответил вовремя. Продолжай без этого инструмента.',
-                    retryable=not exc.started,
+                    'MCP-сервер не ответил вовремя. Продолжай без этого инструмента или повтори позже.',
+                    retryable=True,
                 )
             except Exception as exc:  # noqa: BLE001 - MCP-сбой не должен ронять граф
                 discovery_cache.pop(discovery_key, None)

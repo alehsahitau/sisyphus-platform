@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from src.application.support.ports import IssuePublishError, IssueRef
+from src.infrastructure.http.http_factory import create_single_shot_async_client
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ['GitHubIssuesClient']
+__all__ = ['GITHUB_API_VERSION', 'GITHUB_USER_AGENT', 'GitHubIssuesClient']
 
 _log = get_logger(__name__)
 
-#: Заголовок, который не должен попасть в лог или исключение.
-_API_VERSION = '2022-11-28'
+#: Версия REST API GitHub: фиксируется, чтобы ответ не зависел от дефолта GitHub.
+GITHUB_API_VERSION = '2022-11-28'
+
+#: User-Agent обращений поддержки; значение не содержит токена и данных пользователя.
+GITHUB_USER_AGENT = 'sisyphus-support'
 
 #: Коды HTTP, которые adapter различает по смыслу.
 _HTTP_BAD_REQUEST = 400
@@ -52,34 +57,53 @@ class GitHubIssuesClient:
         """
         if not token:
             raise ValueError('GitHub token не задан')
+        normalized_api = api_url.strip().rstrip('/')
+        parsed = urlsplit(normalized_api)
+        if (
+            parsed.scheme.lower() != 'https'
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError('GitHub api_url обязан быть https://-адресом без логина')
         self._token = token
         self._repo = repo
-        self._api_url = api_url.rstrip('/')
+        self._api_url = normalized_api
         self._timeout = timeout_sec
         self._transport = transport
+        self._http: httpx.AsyncClient | None = None
 
     def _client(self) -> httpx.AsyncClient:
-        """Клиент с заголовками API; токен не логируется."""
-        return httpx.AsyncClient(
-            base_url=self._api_url,
-            timeout=self._timeout,
-            transport=self._transport,
-            headers={
-                'Authorization': f'Bearer {self._token}',
-                'Accept': 'application/vnd.github+json',
-                'X-GitHub-Api-Version': _API_VERSION,
-                'User-Agent': 'sisyphus-support',
-            },
-        )
+        """Вернуть общий клиент с заголовками API; токен не логируется."""
+        if self._http is None:
+            self._http = create_single_shot_async_client(
+                base_url=self._api_url,
+                timeout=self._timeout,
+                transport=self._transport,
+                headers={
+                    'Authorization': f'Bearer {self._token}',
+                    'Accept': 'application/vnd.github+json',
+                    'X-GitHub-Api-Version': GITHUB_API_VERSION,
+                    'User-Agent': GITHUB_USER_AGENT,
+                },
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        """Закрыть общий клиент адаптера; повторный вызов безопасен."""
+        client = self._http
+        if client is None:
+            return
+        self._http = None
+        await client.aclose()
 
     async def create_issue(self, *, title: str, body: str, labels: tuple[str, ...]) -> IssueRef:
         """Создать issue; таймаут считается неизвестным исходом, а не поводом для повтора."""
         try:
-            async with self._client() as client:
-                response = await client.post(
-                    f'/repos/{self._repo}/issues',
-                    json={'title': title, 'body': body, 'labels': list(labels)},
-                )
+            response = await self._client().post(
+                f'/repos/{self._repo}/issues',
+                json={'title': title, 'body': body, 'labels': list(labels)},
+            )
         except httpx.TimeoutException as exc:
             _log.warning('github: таймаут создания issue', extra={'repo': self._repo, 'error_type': type(exc).__name__})
             raise IssuePublishError(
@@ -102,8 +126,7 @@ class GitHubIssuesClient:
         """Найти issue по маркеру в теле для сверки неизвестного исхода."""
         query = f'repo:{self._repo} in:body "{marker}"'
         try:
-            async with self._client() as client:
-                response = await client.get('/search/issues', params={'q': query, 'per_page': 1})
+            response = await self._client().get('/search/issues', params={'q': query, 'per_page': 1})
         except (httpx.TimeoutException, httpx.RequestError) as exc:
             _log.warning(
                 'github: поиск issue не выполнен', extra={'repo': self._repo, 'error_type': type(exc).__name__}

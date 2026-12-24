@@ -7,7 +7,7 @@ from typing import Any, Literal, cast
 import reflex as rx
 
 from src.infrastructure.config.features import FeatureConfig, FeatureState
-from src.ui_reflex.chat.state import CHAT_ROUTE, ChatState
+from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.chat.support_state import SupportChatState
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.focus import focus_outline
@@ -17,6 +17,8 @@ from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.navigation import (
     SECTION_GROUPS,
     SPA_ANCHORS,
+    conversation_route,
+    section_route,
     section_spec,
     sections_of_group,
 )
@@ -106,18 +108,6 @@ def _nav_item(
                 flex_shrink='0',
             )
         )
-    if section in {'vacancies', 'development'}:
-        children.append(
-            rx.text(
-                t('nav.soon'),
-                font_size=TYPE.micro,
-                color=TOKENS.text_muted,
-                display=display,
-                white_space='nowrap',
-                margin_left='auto',
-                flex_shrink='0',
-            )
-        )
     inner = rx.hstack(
         *children,
         align='center',
@@ -158,10 +148,10 @@ def _nav_item(
     }
     if section == 'chat':
         # Активный разговор попадает в URL: reload и Back возвращают в него.
-        href: str | rx.Var[str] | None = rx.cond(
+        href: Any = rx.cond(
             ChatState.active_conversation != '',
-            '/chat/' + ChatState.active_conversation,
-            '/chat',
+            conversation_route(ChatState.active_conversation),
+            section_route('chat'),
         )
     else:
         href = spec.route
@@ -184,11 +174,10 @@ def _nav_item(
     if not tooltip_when_collapsed:
         return item
     # В схлопнутом виде подпись дублируем тултипом справа — как у Perplexity.
-    tooltip_content = f'{label} — {t("nav.soon")}' if section in {'vacancies', 'development'} else label
     return rx.cond(
         WorkspaceState.sidebar_open,
         item,
-        rx.tooltip(item, content=tooltip_content, side='right'),
+        rx.tooltip(item, content=label, side='right'),
     )
 
 
@@ -256,7 +245,7 @@ def _support_nav_item(
         _focus_visible=focus_outline() if enabled else {},
         custom_attrs={
             'data-nav': 'support',
-            'data-nav-href': CHAT_ROUTE,
+            'data-nav-href': section_route('chat'),
             'aria-label': label,
             'aria-disabled': 'false' if enabled else 'true',
         },

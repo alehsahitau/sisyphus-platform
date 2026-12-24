@@ -136,3 +136,21 @@ def test_resolver_uses_default_model_for_builtin() -> None:
     result = resolver.execute(SelectionRequest(modes={'model': 'ollama'}))
     assert result.provider == 'ollama'
     assert result.model == 'qwen3:8b'
+
+
+@pytest.mark.parametrize('raw_level', ['none', 'minimal', 'medium', 'xhigh', 'max', ' High '])
+def test_resolver_accepts_normalized_reasoning_levels(raw_level: str) -> None:
+    """Приём выбора принимает общие уровни reasoning и нормализует регистр."""
+    resolver = ResolveAgentSelectionUseCase(registry=_Registry())
+
+    result = resolver.execute(SelectionRequest(modes={'model': 'ollama:qwen3:8b', 'reasoning': raw_level}))
+
+    assert result.reasoning_effort == raw_level.strip().lower()
+
+
+def test_resolver_rejects_unknown_reasoning_level() -> None:
+    """Неизвестное значение reasoning отклоняется, а не сводится молча."""
+    resolver = ResolveAgentSelectionUseCase(registry=_Registry())
+
+    with pytest.raises(ValueError, match='Недопустимый режим reasoning'):
+        resolver.execute(SelectionRequest(modes={'model': 'ollama:qwen3:8b', 'reasoning': 'maximum'}))

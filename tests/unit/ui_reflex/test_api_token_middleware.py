@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -21,6 +21,8 @@ from tests.unit.infrastructure._observability_helpers import _capture_json_logs,
 from src.application.errors import TooManyAttemptsError
 from src.application.shared.dto import AuthenticatedSessionDTO
 from src.domain.value_objects import OnboardingStatus
+from src.infrastructure.config.app_config import clear_config_cache
+from src.infrastructure.config.runtime_env import RuntimeEnvConfig
 from src.infrastructure.logging import clear_log_context
 from src.ui_reflex.auth import bearer as bearer_module
 from src.ui_reflex.auth.bearer import (
@@ -35,11 +37,24 @@ from src.ui_reflex.auth.bearer import (
 _TOKEN = 'cli-token-' + 'q' * 32
 _COOKIE = 'sid-token-' + 'x' * 32
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 
 @pytest.fixture(autouse=True)
 def _clean_cache() -> None:
     """Кэш подтверждений — состояние процесса: каждый тест начинает с пустого."""
     reset_api_token_checks()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime_config(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Окно перепроверки читается из RuntimeEnvConfig без личного `.env.local`."""
+    monkeypatch.setattr(RuntimeEnvConfig, 'env_files', ())
+    monkeypatch.delenv('SISYPHUS_API_TOKEN_RECHECK_SECONDS', raising=False)
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 @pytest.fixture(autouse=True)

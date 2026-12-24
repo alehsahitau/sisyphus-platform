@@ -14,6 +14,8 @@ __all__ = [
     'COMMON_EXCLUDED_DIRS',
     'EXCLUDED_PREFIXES',
     'LAYER_MATRIX',
+    'LOG_METHODS',
+    'LOG_OWNERS',
     'REPO_ROOT',
     'Finding',
     'is_excluded_project',
@@ -21,6 +23,12 @@ __all__ = [
 
 #: Базовые каталоги вне исходников; конкретный сканер добавляет свои границы.
 COMMON_EXCLUDED_DIRS = frozenset({'.git', '.venv', '.web', '__pycache__', 'node_modules', 'logs'})
+
+#: Методы stdlib/AppLogger с уровнем в имени: общий словарь линтеров.
+LOG_METHODS: frozenset[str] = frozenset({'debug', 'info', 'warning', 'error', 'exception', 'critical', 'fatal'})
+
+#: Владельцы логгера, чьи вызовы считаются записью в лог.
+LOG_OWNERS: frozenset[str] = frozenset({'_log', 'log', 'logger', 'self._log', 'self.logger'})
 
 #: `devtools/agent` — отдельный проект со своим gate; `devtools/audit` проверяется.
 EXCLUDED_PREFIXES = ('devtools/agent/',)

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from src.application.approvals.dto import Proposal
-    from src.application.conversations.dto import ConversationRecord, MessageRecord
+    from src.application.conversations.dto import ConversationForkView, ConversationRecord, MessageRecord
     from src.application.runs.dto import RunEventRecord, RunRecord
 
 __all__ = ['ConversationSnapshot']
@@ -33,6 +33,7 @@ class ConversationSnapshot:
         next_seq: Курсор продолжения журнала.
         pending_proposals: `pending`-предложения активного запуска.
         queue_count: Сколько сообщений ждёт доставки в активном запуске.
+        fork: Сводка ветки, если разговор создан ветвлением.
     """
 
     conversation: ConversationRecord
@@ -46,3 +47,4 @@ class ConversationSnapshot:
     next_seq: int
     pending_proposals: tuple[Proposal, ...]
     queue_count: int
+    fork: ConversationForkView | None = None

@@ -19,15 +19,49 @@ def test_reflex_app_registers_pg_bootstrap_lifespan() -> None:
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_lifespan_awaits_bootstrap_before_yield(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Контекстный менеджер завершает bootstrap до входа в lifespan."""
-    awaited = False
+async def test_bootstrap_lifespan_awaits_bootstrap_and_tracing_before_yield(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Контекстный менеджер поднимает bootstrap и трейсинг до входа и гасит трейсинг на выходе."""
+    calls: list[str] = []
 
     async def _fake_bootstrap() -> None:
-        nonlocal awaited
-        awaited = True
+        calls.append('bootstrap')
+
+    async def _fake_setup() -> None:
+        calls.append('setup')
+
+    async def _fake_shutdown() -> None:
+        calls.append('shutdown')
 
     monkeypatch.setattr(app_module, 'bootstrap_app_container', _fake_bootstrap)
+    monkeypatch.setattr(app_module, 'setup_tracing', _fake_setup)
+    monkeypatch.setattr(app_module, 'shutdown_tracing', _fake_shutdown)
 
     async with _bootstrap_lifespan():
-        assert awaited is True
+        assert calls == ['bootstrap', 'setup']
+
+    assert calls == ['bootstrap', 'setup', 'shutdown']
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_lifespan_shuts_tracing_down_after_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Исключение внутри lifespan не оставляет трейсинг неостановленным."""
+    calls: list[str] = []
+
+    async def _fake_bootstrap() -> None:
+        calls.append('bootstrap')
+
+    async def _fake_setup() -> None:
+        calls.append('setup')
+
+    async def _fake_shutdown() -> None:
+        calls.append('shutdown')
+
+    monkeypatch.setattr(app_module, 'bootstrap_app_container', _fake_bootstrap)
+    monkeypatch.setattr(app_module, 'setup_tracing', _fake_setup)
+    monkeypatch.setattr(app_module, 'shutdown_tracing', _fake_shutdown)
+
+    with pytest.raises(RuntimeError, match='boom'):
+        async with _bootstrap_lifespan():
+            raise RuntimeError('boom')
+
+    assert calls == ['bootstrap', 'setup', 'shutdown']

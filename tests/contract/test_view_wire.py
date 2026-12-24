@@ -33,6 +33,7 @@ _TOP_LEVEL = frozenset(
         'view_cursor',
         'locale',
         'conversation',
+        'fork',
         'run_status',
         'stream',
         'queue',

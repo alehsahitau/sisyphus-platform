@@ -6,6 +6,7 @@ from typing import Any
 
 import reflex as rx
 
+from src.application.llm.dto import DEFAULT_LLM_COMPATIBILITY, LLM_COMPATIBILITY_OPTIONS
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.buttons import icon_button
 from src.ui_reflex.design.dialogs import confirm_dialog
@@ -21,6 +22,7 @@ from src.ui_reflex.workspace.components.helpers import (
     _primary,
 )
 from src.ui_reflex.workspace.components.settings_common import (
+    SETTINGS_ANCHOR_MODELS,
     _field_label,
     _reveal_key_script,
     _section,
@@ -265,10 +267,10 @@ def _provider_form() -> rx.Component:
         _form_field(
             t('settings.models_field_compatibility'),
             rx.select(
-                ['openai_chat', 'openai_responses', 'anthropic', 'ollama'],
+                list(LLM_COMPATIBILITY_OPTIONS),
                 name='compatibility',
                 id=compatibility_id,
-                default_value='openai_chat',
+                default_value=DEFAULT_LLM_COMPATIBILITY,
                 width='100%',
                 max_width='280px',
             ),
@@ -358,7 +360,7 @@ def _provider_form() -> rx.Component:
 def _models_section() -> rx.Component:
     """Провайдеры, уведомление о результате и форма добавления."""
     component: rx.Component = _section(
-        'settings-models',
+        SETTINGS_ANCHOR_MODELS,
         'settings.models_title',
         'settings.models_description',
         rx.vstack(

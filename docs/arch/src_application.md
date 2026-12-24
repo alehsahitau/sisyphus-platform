@@ -15,10 +15,10 @@ UI (Reflex) не разбирает `AIMessageChunk`, `state['todos']` или `i
 
 ## Раскладка пакета
 
-Возможности собираются в самодостаточные пакеты: `memory/`, `runs/`,
-`approvals/`, `conversations/`, `identity/`, `mcp/`, `llm/`, `search/`,
-`speech/`, `goals/`, `notifications/`, `screening/`, `support/`, `tasks/`,
-`research_tasks/` и `shared/`.
+Возможности собираются в самодостаточные пакеты: `memory_workspace/`,
+`user_skills/`, `runs/`, `approvals/`, `conversations/`, `identity/`, `mcp/`,
+`llm/`, `search/`, `goals/`, `notifications/`, `screening/`, `speech/`,
+`support/`, `tasks/`, `research_tasks/` и `shared/`.
 Внутри пакета — `dto.py`, `ports.py` и сценарии; capability-модули
 импортируются напрямую (`src.application.runs.coordinator`,
 `src.application.conversations.queries`). Плоские `dto/`, `ports/` и
@@ -35,7 +35,9 @@ capability не тянут реализации, чтобы не создава�
 `screening/` (контракт вероятностного pre-filter вызовов, порты и сервис
 воздержания) — [screening](./screening.md); `support/` (справка через
 `DocsCatalogPort`/`UserDocsService` и read-only диагностика запуска) —
-[src_application_support](./src_application_support.md).
+[src_application_support](./src_application_support.md). Файловая память,
+inbox, куратор и пользовательские скиллы (`memory_workspace/`, `user_skills/`)
+описаны в [src_application_memory](./src_application_memory.md).
 
 `speech/` — порт `SpeechTranscriptionPort` (`transcribe`) и прикладной фасад
 `SpeechTranscriptionService` (`max_audio_bytes` + `transcribe`) для локального

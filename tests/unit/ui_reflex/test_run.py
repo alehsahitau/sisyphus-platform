@@ -8,7 +8,6 @@ import sys
 from typing import cast
 
 import pytest
-import rxconfig
 
 from src.infrastructure.runtime import RecoveringSelectorEventLoop
 from src.ui_reflex.run import LOOP_FACTORY
@@ -55,9 +54,14 @@ def test_loop_factory_path_is_importable() -> None:
 
 def test_ui_security_defaults_are_local_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """По умолчанию UI слушает loopback, CORS не wildcard, auto-setters выключены."""
+    from src.infrastructure.config import env as env_module  # noqa: PLC0415 - патчится до импорта rxconfig
+
+    monkeypatch.setattr(env_module, 'load_env_file', lambda: ())
     monkeypatch.delenv('SISYPHUS_BACKEND_HOST', raising=False)
     monkeypatch.delenv('SISYPHUS_CORS_ALLOWED_ORIGINS', raising=False)
     try:
+        import rxconfig  # noqa: PLC0415 - модуль конфигурации Reflex читается на импорте
+
         config = importlib.reload(rxconfig).config
 
         assert config.backend_host == '127.0.0.1'

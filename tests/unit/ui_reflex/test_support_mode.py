@@ -181,7 +181,18 @@ def test_turn_modes_carries_agent_and_model() -> None:
 
     state.selected_model = 'ollama:qwen3'
     state.selected_reasoning = 'low'
+    # Уровень уходит только если его объявила выбранная модель; иначе
+    # неизвестная возможность не превращается в обещание поддержки.
+    assert state._turn_modes()['reasoning'] == 'auto'
 
+    state.model_options = [
+        {
+            'id': 'ollama:qwen3',
+            'label': 'Ollama · qwen3',
+            'reasoning_supported': True,
+            'reasoning_levels': ['low', 'high'],
+        }
+    ]
     assert state._turn_modes() == {
         'agent': SUPPORT_AGENT_ID,
         'model': 'ollama:qwen3',
@@ -216,3 +227,29 @@ def test_support_widget_binds_support_state() -> None:
     assert 'support_chat_state' in launcher
     assert 'chat_state' not in widget.replace('support_chat_state', '')
     assert 'chat_state' not in launcher.replace('support_chat_state', '')
+
+
+def test_main_chat_and_support_widget_mark_their_surfaces() -> None:
+    """Две одновременно смонтированные поверхности различимы по `data-chat-surface`."""
+    from src.ui_reflex.chat.components import chat_view, support_widget  # noqa: PLC0415 - тяжёлый UI-импорт
+    from src.ui_reflex.workspace.components.today import _today_content  # noqa: PLC0415 - тяжёлый UI-импорт
+
+    panel = str(chat_view().render())
+    widget = str(support_widget().render())
+    today = str(_today_content().render())
+
+    assert '"data-chat-surface":"main"' in panel
+    assert '"data-chat-panel":"true"' in panel
+    assert '"data-chat-surface":"support"' in widget
+    assert '"data-support-widget":"true"' in widget
+    assert '"data-chat-surface":"main"' in today
+
+
+def test_support_launcher_shows_only_from_lg() -> None:
+    """Лаунчер поддержки не виден ниже `lg` и не перекрывает композер на 1024."""
+    from src.ui_reflex.chat.components import support_launcher  # noqa: PLC0415 - тяжёлый UI-импорт
+
+    rendered = str(support_launcher().render())
+
+    assert '@media screen and (min-width: 80em)' in rendered
+    assert '@media screen and (min-width: 62em)' not in rendered

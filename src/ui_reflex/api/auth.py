@@ -16,7 +16,7 @@ from src.application.errors import UnauthenticatedError
 from src.application.identity.auth import confirm_session
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.auth.http import error_response, read_session_cookie, same_origin
+from src.ui_reflex.auth.http import csrf_rejection, localized_error_response, read_session_cookie
 from src.ui_reflex.auth.principal_scope import PRINCIPAL_SCOPE_KEY
 
 if TYPE_CHECKING:
@@ -48,10 +48,9 @@ async def _reject(
     send: Send,
     status: int,
     code: str,
-    message: str,
 ) -> None:
     """Отправить JSON-ошибку единого формата до вызова приложения."""
-    response = error_response(status, code, message)
+    response = localized_error_response(scope, status, code)
     await response(scope, receive, send)
 
 
@@ -77,14 +76,15 @@ class ApiCookieAuthMiddleware:
                 'api: запрос отклонён',
                 extra={'code': 'unauthenticated', 'http_status': 401, 'reason': 'bearer_without_principal'},
             )
-            await _reject(scope, receive, send, 401, 'unauthenticated', 'Войдите в аккаунт.')
+            await _reject(scope, receive, send, 401, 'unauthenticated')
             return
-        if not same_origin(Request(scope)):
-            _log.warning(
-                'api: запрос отклонён',
-                extra={'code': 'csrf_rejected', 'http_status': 403, 'reason': 'csrf_or_origin'},
-            )
-            await _reject(scope, receive, send, 403, 'csrf_rejected', 'Запрос отклонён.')
+        rejected = csrf_rejection(
+            Request(scope),
+            message='api: запрос отклонён',
+            extra={'code': 'csrf_rejected', 'http_status': 403, 'reason': 'csrf_or_origin'},
+        )
+        if rejected is not None:
+            await rejected(scope, receive, send)
             return
         container = get_app_container()
         token = read_session_cookie(_headers(scope).get('cookie', ''))
@@ -106,7 +106,7 @@ class ApiCookieAuthMiddleware:
                     'error_type': error_type,
                 },
             )
-            await _reject(scope, receive, send, 503, 'api_unavailable', 'Сервис временно недоступен.')
+            await _reject(scope, receive, send, 503, 'api_unavailable')
             return
         session = confirmation.principal if confirmation is not None else None
         if session is None:
@@ -114,7 +114,7 @@ class ApiCookieAuthMiddleware:
                 'api: запрос отклонён',
                 extra={'code': 'unauthenticated', 'http_status': 401},
             )
-            await _reject(scope, receive, send, 401, 'unauthenticated', 'Войдите в аккаунт.')
+            await _reject(scope, receive, send, 401, 'unauthenticated')
             return
         state[PRINCIPAL_SCOPE_KEY] = session
         await self._app(scope, receive, send)

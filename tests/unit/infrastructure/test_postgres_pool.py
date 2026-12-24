@@ -12,7 +12,12 @@ from pydantic import SecretStr
 from src.agent_core.persistence import PersistenceConfig
 from src.agent_core.persistence.checkpointer import create_postgres_persistence
 from src.infrastructure.persistence import postgres_pool
-from src.infrastructure.persistence.postgres_pool import connection_kwargs, open_postgres_pool
+from src.infrastructure.persistence.postgres_pool import (
+    build_async_pool,
+    connection_kwargs,
+    open_postgres_pool,
+    open_postgres_pool_for_dsn,
+)
 
 _LOGGER_NAME = 'src.infrastructure.persistence.postgres_pool'
 
@@ -156,6 +161,7 @@ async def test_open_postgres_pool_logs_missing_dsn(
     # Arrange
     monkeypatch.delenv('DATABASE_URL', raising=False)
     monkeypatch.delenv('PERSISTENCE_DSN', raising=False)
+    monkeypatch.setattr(PersistenceConfig, 'env_files', ())
     cfg = PersistenceConfig(dsn=None)
 
     # Act / Assert
@@ -216,6 +222,33 @@ async def test_create_postgres_persistence_closes_pool_on_setup_failure(monkeypa
 
     assert created[0].close_calls == 1
     assert created[0].opened is False
+
+
+def test_build_async_pool_uses_shared_connection_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Фабрика пула передаёт единые kwargs соединения и параметры размера."""
+    created = _install_fake_pool(monkeypatch)
+
+    pool = build_async_pool(conninfo='postgresql://u:p@db/app', min_size=1, max_size=3, prepared_statements=False)
+
+    assert pool is created[0]
+    assert created[0].kwargs['conninfo'] == 'postgresql://u:p@db/app'
+    assert created[0].kwargs['min_size'] == 1
+    assert created[0].kwargs['max_size'] == 3
+    assert created[0].kwargs['timeout'] == 10.0
+    assert created[0].kwargs['kwargs'] == connection_kwargs(prepared_statements=False)
+    assert created[0].kwargs['open'] is False
+
+
+async def test_open_postgres_pool_for_dsn_uses_shared_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DSN-пул открывается с теми же kwargs и закрывается в любом исходе."""
+    created = _install_fake_pool(monkeypatch)
+
+    async with open_postgres_pool_for_dsn('postgresql://u:p@db/app', min_size=1, max_size=1) as pool:
+        assert pool is created[0]
+        assert created[0].opened is True
+
+    assert created[0].close_calls == 1
+    assert created[0].kwargs['kwargs'] == connection_kwargs(prepared_statements=True)
 
 
 class _BrokenSaver:

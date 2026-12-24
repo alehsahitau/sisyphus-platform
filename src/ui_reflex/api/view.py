@@ -24,7 +24,7 @@ from src.application.runs.turn import MAX_TURN_PROMPT_CHARS
 from src.application.shared.query_limits import MAX_CONVERSATION_PAGE, MAX_EVENT_PAGE
 from src.application.tool_events import sanitize_server_label, split_mcp_tool
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.api.dto import API_VERSION, iso_datetime, serialize_conversation
+from src.ui_reflex.api.dto import API_VERSION, iso_datetime, serialize_conversation, serialize_conversation_fork
 from src.ui_reflex.api.limits import DEFAULT_CONVERSATION_PAGE, DEFAULT_EVENT_PAGE, MAX_JSON_BODY_BYTES
 from src.ui_reflex.api.writes.limits import MAX_DECISION_COMMENT_CHARS, MAX_WRITE_FIELD_CHARS
 from src.ui_reflex.i18n import DEFAULT_LOCALE, LOCALES, resolve
@@ -314,6 +314,7 @@ def assemble_view(
         'view_cursor': cursor,
         'locale': locale,
         'conversation': serialize_conversation(snapshot.conversation),
+        'fork': serialize_conversation_fork(snapshot.fork),
         'run_status': {
             'run_id': run.run_id if run is not None else '',
             'status': view.status,

@@ -26,7 +26,6 @@ from src.agent_core.agents import (
     middleware_names,
 )
 from src.agent_core.agents.middlewares._retry_compat import (
-    calculate_delay,
     default_retry_on,
     retry_tool_on,
     should_retry_exception,
@@ -140,9 +139,10 @@ def test_repository_defaults_enable_windowing() -> None:
     config = Path(__file__).resolve().parents[3] / 'config' / 'agents.toml'
     data = tomllib.loads(config.read_text(encoding='utf-8'))
     caps = data['capabilities']
+    runtime = AgentRuntimeConfig.load()
     assert caps['summarization'] is True
     assert caps['summarization_trigger'] == 40
-    assert caps['summarization_keep'] == 20
+    assert runtime.capabilities.summarization_keep == 20
 
 
 def test_capabilities_take_defaults_from_runtime_config() -> None:
@@ -170,16 +170,12 @@ def test_explicit_capability_wins_over_runtime_default() -> None:
 
 
 def test_retry_compat_helpers_match_langchain_contract() -> None:
-    """Локальные retry-утилиты повторяют семантику LangChain 1.4."""
+    """Минимальные retry-предикаты совпадают по семантике с pinned LangChain."""
     assert default_retry_on(RuntimeError('boom')) is True
     assert default_retry_on(KeyboardInterrupt()) is False
     assert should_retry_exception(RuntimeError('boom'), (ValueError,)) is False
     assert should_retry_exception(ValueError('bad'), (ValueError,)) is True
     assert should_retry_exception(RuntimeError('boom'), lambda exc: isinstance(exc, RuntimeError)) is True
-
-    assert calculate_delay(0, backoff_factor=2.0, initial_delay=0.5, max_delay=10.0, jitter=False) == 0.5
-    assert calculate_delay(2, backoff_factor=2.0, initial_delay=0.5, max_delay=10.0, jitter=False) == 2.0
-    assert calculate_delay(10, backoff_factor=2.0, initial_delay=0.5, max_delay=3.0, jitter=False) == 3.0
     assert retry_tool_on(ConnectionError('network')) is True
     assert retry_tool_on(ValueError('bad args')) is False
 

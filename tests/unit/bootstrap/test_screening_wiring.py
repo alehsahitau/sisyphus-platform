@@ -162,14 +162,14 @@ def test_monitored_tool_cannot_be_side_effect_or_hitl(monkeypatch: pytest.Monkey
     monkeypatch.setitem(
         screening_factory._TASK_TOOL_NAMES,
         screening_factory.REVIEWER_GATE_TASK,
-        frozenset({'propose_memory'}),
+        frozenset({'propose_memory_note'}),
     )
 
     # Act + Assert
     with pytest.raises(screening_factory.ScreeningSafetyConflict, match='побочный эффект'):
         screening_factory.build_screening(
             _enabled_config(),
-            side_effect_tools=('propose_memory',),
+            side_effect_tools=('propose_memory_note',),
             specs=(),
         )
 
@@ -244,12 +244,12 @@ def test_safety_conflict_degrades_to_disabled_with_error_log(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Конфликт с HITL выключает слой с ERROR-логом, но приложение собирается."""
-    # Arrange: задача начинает наблюдать HITL-инструмент.
+    # Arrange: задача начинает наблюдать side-effect инструмент.
     _patch_config(monkeypatch, _enabled_config())
     monkeypatch.setitem(
         screening_factory._TASK_TOOL_NAMES,
         screening_factory.REVIEWER_GATE_TASK,
-        frozenset({'propose_memory'}),
+        frozenset({'propose_memory_note'}),
     )
     caplog.set_level(logging.WARNING)
 

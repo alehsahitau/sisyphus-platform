@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from deepagents.backends.composite import CompositeBackend
@@ -9,17 +10,20 @@ from langchain.agents.middleware import ToolSearchMiddleware
 from langchain_core.tools import StructuredTool
 
 from src.agent_core.mcp import MCPConfig, MCPServerConfig
-from src.agent_core.mcp.internal import is_internal_mcp_tool
+from src.agent_core.mcp.internal import InternalMCPGateway, is_internal_mcp_tool
 from src.agent_core.mcp.tools import mcp_tool_metadata
 from src.agent_core.registry import ASSISTANT_ID, AgentRegistry
 from src.agent_core.skills import AGENT_SKILL_SOURCES
 from src.bootstrap.agents.user_agents import UserAgentProvider
-from src.bootstrap.factories import assembly
+from src.bootstrap.factories import assembly, engagement
+from src.bootstrap.factories.engagement import SupportRuntime
 from src.bootstrap.factories.mcp import register_mcp_tools
 from src.bootstrap.support.proposals import SupportProposalGateway
 from src.bootstrap.tools.mcp_tool_search import McpToolSearchMiddleware
 from src.bootstrap.tools.skill_tool_disclosure import DeferredToolGateMiddleware
 from src.bootstrap.tools.tool_bundles import BUNDLES
+from src.infrastructure.config.features import FeatureState
+from src.infrastructure.github import GitHubIssuesClient
 from src.infrastructure.persistence import FailClosedGoalArtifactAdapter
 from tests.support.container import build_test_container
 
@@ -54,7 +58,7 @@ def test_product_tools_carry_the_same_catalog_instruments() -> None:
     container = build_test_container()
 
     names = {getattr(tool, 'name', '') for tool in container.product_tools}
-    assert {'search_memory', 'propose_memory', 'propose_procedure', 'fetch_public_document'} <= names
+    assert {'search_memory', 'propose_memory_note', 'search_public_web', 'fetch_public_document'} <= names
 
 
 def test_goal_service_uses_fail_closed_artifact_adapter() -> None:
@@ -89,6 +93,61 @@ async def test_container_aclose_closes_public_web(monkeypatch: pytest.MonkeyPatc
     await container.aclose()
 
     assert closed == [True]
+
+
+async def test_container_aclose_closes_support_publisher(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`aclose()` закрывает общий GitHub-клиент поддержки из `build_support`."""
+    closed: list[bool] = []
+
+    class _Publisher:
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    def _build_support(**_: Any) -> SupportRuntime:
+        return SupportRuntime(publisher=cast('Any', _Publisher()))
+
+    monkeypatch.setattr(assembly, 'build_support', _build_support)
+    container = build_test_container(registry=AgentRegistry())
+
+    await container.aclose()
+
+    assert closed == [True]
+
+
+def test_build_support_exposes_publisher_for_container_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Включённый GitHub-публикатор возвращается вместе с gateway для закрытия."""
+    github = SimpleNamespace(
+        enabled=True,
+        repo='owner/repo',
+        token=SimpleNamespace(get_secret_value=lambda: 'test-token'),
+        api_url='https://api.github.com',
+        timeout_sec=10.0,
+        labels=('support',),
+    )
+    monkeypatch.setattr(
+        engagement.FeatureConfig,
+        'load',
+        classmethod(lambda cls: SimpleNamespace(support_assistant=FeatureState.ON)),
+    )
+    monkeypatch.setattr(
+        engagement.SupportConfig,
+        'load',
+        classmethod(lambda cls: SimpleNamespace(github=github)),
+    )
+    registry = AgentRegistry()
+
+    runtime = engagement.build_support(
+        registry=registry,
+        proposals=cast('Any', object()),
+        journal=cast('Any', object()),
+        runs=cast('Any', object()),
+        events=cast('Any', object()),
+        internal_mcp=InternalMCPGateway(),
+    )
+
+    assert runtime.gateway is not None
+    assert isinstance(runtime.publisher, GitHubIssuesClient)
+    assert runtime.publisher is not None
 
 
 async def test_agent_options_query_exposes_product_agents() -> None:

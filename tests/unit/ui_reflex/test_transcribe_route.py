@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -15,9 +16,12 @@ from src.application.errors import SpeechRejectedError, SpeechUnavailableError
 from src.infrastructure.logging import clear_log_context
 from src.ui_reflex.auth import routes as auth_routes
 from src.ui_reflex.auth.routes import CSRF_HEADER, SESSION_COOKIE, auth_app
+from src.ui_reflex.i18n import CATALOGS
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
+
+    from starlette.types import Message, Scope
 
 _TOKEN = 'sid-token-' + 'x' * 32
 
@@ -34,12 +38,12 @@ def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS', ('https://app.example',))
 
 
-def _container(*, transcribe: Any, resolve: Any = None) -> Any:
+def _container(*, transcribe: Any, resolve: Any = None, max_audio_bytes: int = 1024) -> Any:
     """Fake-контейнер: сессия и транскрайбер без PostgreSQL и модели."""
 
     async def _resolve(token: str) -> Any:
         del token
-        return SimpleNamespace(user_id='user-1')
+        return SimpleNamespace(user_id='user-1', locale='ru')
 
     async def _no_session(token: str) -> None:
         del token
@@ -48,7 +52,7 @@ def _container(*, transcribe: Any, resolve: Any = None) -> Any:
         auth_service=SimpleNamespace(resolve=resolve or _resolve),
         transcription_service=SimpleNamespace(
             transcribe=transcribe,
-            max_audio_bytes=1024,
+            max_audio_bytes=max_audio_bytes,
         ),
     )
 
@@ -125,25 +129,44 @@ async def test_transcribe_rejects_oversized_body_before_inference(monkeypatch: p
     monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_deny))
 
     async with _client() as client:
-        response = await client.post('/api/transcribe', content=b'x' * 2048, headers={**_HEADERS, **_cookie()})
+        response = await client.post(
+            '/api/transcribe?locale=en',
+            content=b'x' * 2048,
+            headers={**_HEADERS, **_cookie()},
+        )
 
     assert response.status_code == 413
-    assert response.json()['code'] == 'too_large'
+    assert response.json() == {
+        'ok': False,
+        'code': 'too_large',
+        'message': CATALOGS['en']['errors.too_large'],
+    }
+    assert response.headers['content-type'] == 'application/json'
+    assert int(response.headers['content-length']) == len(response.content)
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.headers['connection'] == 'close'
+
+
+def _speech_rejection(code: str, message: str, status: int) -> SpeechRejectedError:
+    """Собрать отказ с индивидуальным `http_status` — контракт IO-блока."""
+    error = SpeechRejectedError(code, message)
+    error.http_status = status  # ty: ignore[invalid-attribute-access] - контракт IO-блока до его интеграции
+    return error
 
 
 @pytest.mark.parametrize(
     ('error', 'status', 'code'),
     [
-        (SpeechRejectedError('unsupported_audio', 'Формат записи не поддерживается.'), 415, 'unsupported_audio'),
-        (SpeechRejectedError('too_long', 'Запись слишком длинная.'), 413, 'too_long'),
-        (SpeechRejectedError('empty_audio', 'Запись пустая.'), 422, 'empty_audio'),
-        (SpeechRejectedError('empty_transcript', 'В записи не распознано речи.'), 422, 'empty_transcript'),
+        (_speech_rejection('unsupported_audio', 'Формат записи не поддерживается.', 415), 415, 'unsupported_audio'),
+        (_speech_rejection('too_long', 'Запись слишком длинная.', 413), 413, 'too_long'),
+        (_speech_rejection('empty_audio', 'Запись пустая.', 422), 422, 'empty_audio'),
+        (_speech_rejection('empty_transcript', 'В записи не распознано речи.', 422), 422, 'empty_transcript'),
     ],
 )
 async def test_transcribe_maps_rejections_to_http(
     monkeypatch: pytest.MonkeyPatch, error: SpeechRejectedError, status: int, code: str
 ) -> None:
-    """Отказы записи не выглядят как сбой сервера."""
+    """Отказы записи берут HTTP-статус из контракта исключения, а не из локальной карты."""
 
     def _transcribe(*_: Any, **__: Any) -> str:
         raise error
@@ -155,6 +178,117 @@ async def test_transcribe_maps_rejections_to_http(
 
     assert response.status_code == status
     assert response.json()['code'] == code
+
+
+async def test_transcribe_uses_instance_status_even_for_known_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Маршрут не переопределяет статус по коду: источник — `exc.http_status`."""
+    error = _speech_rejection('too_long', 'Запись слишком длинная.', 418)
+
+    def _transcribe(*_: Any, **__: Any) -> str:
+        raise error
+
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe))
+
+    async with _client() as client:
+        response = await client.post('/api/transcribe', content=b'audio', headers={**_HEADERS, **_cookie()})
+
+    assert response.status_code == 418
+    assert response.json()['code'] == 'too_long'
+
+
+async def _post_transcribe_asgi(
+    *,
+    chunks: Sequence[bytes],
+    declared_length: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+    transcriber_calls: list[str],
+) -> tuple[int, dict[str, str], dict[str, Any]]:
+    """Выполнить POST `/api/transcribe` напрямую в ASGI с управляемым потоком."""
+
+    def _transcribe(*_: Any, **__: Any) -> str:
+        transcriber_calls.append('called')
+        return 'текст'
+
+    monkeypatch.setattr(
+        auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe, max_audio_bytes=16)
+    )
+
+    raw_headers: list[tuple[bytes, bytes]] = [
+        (b'origin', b'https://app.example'),
+        (CSRF_HEADER.encode(), b'1'),
+        (b'cookie', f'{SESSION_COOKIE}={_TOKEN}'.encode()),
+        (b'content-type', b'audio/webm'),
+    ]
+    if declared_length is not None:
+        raw_headers.append((b'content-length', str(declared_length).encode()))
+    scope: Scope = {
+        'type': 'http',
+        'asgi': {'version': '3.0'},
+        'http_version': '1.1',
+        'method': 'POST',
+        'scheme': 'https',
+        'path': '/api/transcribe',
+        'raw_path': b'/api/transcribe',
+        'query_string': b'locale=en',
+        'root_path': '',
+        'headers': raw_headers,
+        'client': ('127.0.0.1', 12345),
+        'server': ('app.example', 443),
+    }
+    pending = list(chunks)
+
+    async def _receive() -> Message:
+        if not pending:
+            return {'type': 'http.disconnect'}
+        chunk = pending.pop(0)
+        return {'type': 'http.request', 'body': chunk, 'more_body': bool(pending)}
+
+    sent: list[Message] = []
+
+    async def _send(message: Message) -> None:
+        sent.append(message)
+
+    await auth_app(scope, _receive, _send)
+    start = next(message for message in sent if message['type'] == 'http.response.start')
+    body = b''.join(message.get('body', b'') for message in sent if message['type'] == 'http.response.body')
+    headers = {name.decode('latin-1').lower(): value.decode('latin-1') for name, value in start.get('headers', [])}
+    return int(start['status']), headers, json.loads(body)
+
+
+@pytest.mark.parametrize(
+    ('chunks', 'declared_length'),
+    [
+        ([b'x' * 10, b'y' * 10], None),
+        ([b'x' * 10, b'y' * 10], 5),
+    ],
+    ids=['chunked', 'fake_content_length'],
+)
+async def test_transcribe_stream_limit_returns_413_without_inference(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[bytes],
+    declared_length: int | None,
+) -> None:
+    """Chunked и заниженный `Content-Length` ограничены общим потоковым helper'ом."""
+    transcriber_calls: list[str] = []
+
+    status, headers, payload = await _post_transcribe_asgi(
+        chunks=chunks,
+        declared_length=declared_length,
+        monkeypatch=monkeypatch,
+        transcriber_calls=transcriber_calls,
+    )
+
+    assert status == 413
+    assert payload == {
+        'ok': False,
+        'code': 'too_large',
+        'message': CATALOGS['en']['errors.too_large'],
+    }
+    assert headers['content-type'] == 'application/json'
+    assert headers['cache-control'] == 'no-store'
+    assert headers['connection'] == 'close'
+    assert int(headers['content-length']) > 0
+    assert transcriber_calls == []
 
 
 async def test_transcribe_reports_unavailable_model(monkeypatch: pytest.MonkeyPatch) -> None:

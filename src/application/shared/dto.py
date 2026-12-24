@@ -108,6 +108,44 @@ class SubmitTurnCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class StartForkedTurnCommand:
+    """Команда первого хода новой ветки разговора.
+
+    Идентификатор ветки генерируется сервером: клиент передаёт только источник
+    и подсказку, а выбор агента проходит тот же серверный ACL, что и обычный ход.
+
+    Attributes:
+        user_id: Проверенный на сервере владелец (не из payload).
+        user_role: Роль пользователя для серверной ACL-проверки.
+        source_conversation_id: Исходный разговор-владелец.
+        source_run_id: Запуск источника, чей финальный ответ задаёт срез контекста.
+        prompt: Текст первого хода ветки.
+        command: Команда выбора агента (например, `'agent.select.<id>'`).
+        modes: Клиентские пикеры (`agent`, `model`, `reasoning`) — недоверенный ввод.
+        session_agent_id: Ранее выбранный агент из сессии UI (подсказка).
+        chat_profile: Имя профиля чата, если UI его использует.
+        idempotency_key: Ключ повтора ветвления (пустой — повтор не поддерживается).
+        run_secrets: Кратковременные ключи MCP из сессии браузера; не логируются.
+        execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
+        phrase: Сопроводительная фраза UI; входит в идентичность команды.
+    """
+
+    user_id: str
+    user_role: str
+    source_conversation_id: str
+    source_run_id: str
+    prompt: str
+    command: str | None = None
+    modes: dict[str, str] | None = None
+    session_agent_id: str | None = None
+    chat_profile: str | None = None
+    idempotency_key: str = ''
+    run_secrets: dict[str, str] | None = None
+    execution_class: str = 'interactive'
+    phrase: str = ''
+
+
+@dataclass(frozen=True, slots=True)
 class RunRequest:
     """Запрос исполнения хода для `RunExecutorPort` (уже после ACL и валидации).
 
@@ -176,9 +214,6 @@ class RuntimeStatus:
         persistence_backend: Активный бэкенд LangGraph-персистентности.
         storage_backend: Активный бэкенд хранилища приложения.
         proposals_backend: Активный бэкенд предложений HITL.
-        memory_read_enabled: Разрешено ли чтение декларативной памяти.
-        memory_write_enabled: Разрешена ли запись памяти.
-        memory_procedural_enabled: Разрешены ли процедурные правила.
         mcp_enabled: Включены ли пользовательские MCP-коннекторы.
         notifications_enabled: Включены ли уведомления в шапке.
         fallback_reason: Причина деградации исполнения; `None`, если режим поддерживаемый.
@@ -188,9 +223,6 @@ class RuntimeStatus:
     persistence_backend: str
     storage_backend: str
     proposals_backend: str
-    memory_read_enabled: bool
-    memory_write_enabled: bool
-    memory_procedural_enabled: bool
     mcp_enabled: bool
     notifications_enabled: bool = False
     fallback_reason: str | None = None
@@ -203,5 +235,6 @@ __all__ = [
     'SelectionRequest',
     'SelectionResult',
     'SelectionSource',
+    'StartForkedTurnCommand',
     'SubmitTurnCommand',
 ]

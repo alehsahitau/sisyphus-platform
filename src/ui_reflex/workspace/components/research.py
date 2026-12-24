@@ -14,8 +14,9 @@ import reflex as rx
 from src.ui_reflex.components import timestamp
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.headings import page_lead, page_title
-from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, RADII, SPACE, TYPE
-from src.ui_reflex.design.tokens import ELEVATION, TOKENS
+from src.ui_reflex.design.layout import BORDERS, ICONS, LAYOUT, SPACE, TYPE
+from src.ui_reflex.design.surfaces import SURFACE_PANEL, surface_style
+from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.components.helpers import (
     _empty_state,
@@ -24,6 +25,7 @@ from src.ui_reflex.workspace.components.helpers import (
     _local_notice,
     _primary,
     _skeleton,
+    _visible_poll_trigger,
 )
 from src.ui_reflex.workspace.research_state import ResearchTasksState
 from src.ui_reflex.workspace.sections.research import (
@@ -229,13 +231,8 @@ def _card(item: Any) -> rx.Component:
             width='100%',
         ),
         key=item['research_task_id'],
-        width='100%',
-        background=TOKENS.surface_card,
-        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        border_radius=RADII.card,
-        box_shadow=ELEVATION.card,
-        padding=SPACE.gap_lg,
         custom_attrs={'data-research-task': item['research_task_id']},
+        **surface_style(SURFACE_PANEL),
     )
     return component
 
@@ -427,10 +424,15 @@ def _result_dialog() -> rx.Component:
     return cast('rx.Component', component)
 
 
+def _poll_trigger() -> rx.Component:
+    """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` на видимой вкладке."""
+    return _visible_poll_trigger(ResearchTasksState.poll_research, poll_id='research', interval_ms=10_000)
+
+
 def research_content() -> rx.Component:
     """Раздел «Исследования»: форма, список владельца и результат."""
     component: Any = rx.vstack(
-        rx.moment(interval=10_000, on_change=ResearchTasksState.poll_research, display='none'),
+        _poll_trigger(),
         page_title(t('research.page_title')),
         page_lead(t('research.page_lead')),
         rx.hstack(

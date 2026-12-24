@@ -47,9 +47,9 @@ from tests.support.storage.mcp_mcp_audit_store import (
 from tests.support.storage.mcp_user_mcp_store import (
     InMemoryUserMCPRepository,
 )
-from tests.support.storage.memory_store import (
-    InMemoryMemoryJobRepository,
-    InMemoryMemoryRepository,
+from tests.support.storage.memory_workspace_store import (
+    InMemoryMemoryContent,
+    InMemoryMemoryWorkspaceRepository,
 )
 from tests.support.storage.notifications_store import (
     InMemoryNotificationRepository,
@@ -81,8 +81,8 @@ __all__ = [
     'InMemoryConversationShareRepository',
     'InMemoryGoalRepository',
     'InMemoryMCPAuditRepository',
-    'InMemoryMemoryJobRepository',
-    'InMemoryMemoryRepository',
+    'InMemoryMemoryContent',
+    'InMemoryMemoryWorkspaceRepository',
     'InMemoryMessageFeedbackRepository',
     'InMemoryNotificationRepository',
     'InMemoryObjectStore',

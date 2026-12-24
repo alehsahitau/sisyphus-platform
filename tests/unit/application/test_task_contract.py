@@ -127,8 +127,8 @@ async def test_heartbeat_rejects_foreign_attempt() -> None:
     assert await queue.heartbeat(foreign) is False
 
 
-async def test_memory_paused_task_is_not_listed_and_attempts_are_unchanged() -> None:
-    """Пауза записи — фильтр до claim, а не неудачная попытка."""
+async def test_paused_task_is_not_listed_and_attempts_are_unchanged() -> None:
+    """Пауза — фильтр до claim, а не неудачная попытка."""
     queue = _FakeQueue([_task('job-1', owner='usr-paused')], paused_owner='usr-paused')
 
     assert await queue.list_claimable(now=_NOW, limit=10) == []
@@ -145,7 +145,7 @@ async def test_outcome_sink_is_the_only_terminal_writer() -> None:
     sink = _FakeSink()
     lease = TaskLease(
         task_id='job-1',
-        task_type=TaskType.MEMORY_EXTRACTION,
+        task_type=TaskType.MEMORY_CURATION,
         attempt=1,
         expires_at=_NOW,
         cas_token=('updated-at', 'lease-until'),
@@ -179,4 +179,4 @@ async def test_handler_declares_type_and_uses_sink() -> None:
 def test_task_types_are_stable_strings() -> None:
     """Типы задач — стабильный контракт для БД, логов и метрик."""
     assert TaskType.AGENT_RUN.value == 'agent_run'
-    assert TaskType.MEMORY_EXTRACTION.value == 'memory_extraction'
+    assert TaskType.MEMORY_CURATION.value == 'memory_curation'

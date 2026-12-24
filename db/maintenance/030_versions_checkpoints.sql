@@ -217,7 +217,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '10min';
 
-                SELECT maintenance.purge_old_checkpoints(INTERVAL '6 months', 2000);
+                SELECT maintenance.purge_old_checkpoints();
             $cron$
         );
 
@@ -229,7 +229,7 @@ BEGIN
                 SET lock_timeout = '2s';
                 SET statement_timeout = '5min';
 
-                SELECT maintenance.purge_orphan_checkpoint_rows(5000);
+                SELECT maintenance.purge_orphan_checkpoint_rows();
             $cron$
         );
 

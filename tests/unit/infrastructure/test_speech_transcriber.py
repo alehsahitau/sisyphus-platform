@@ -2,18 +2,36 @@
 
 from __future__ import annotations
 
+import io
 import threading
+import wave
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from src.application.errors import SpeechRejectedError, SpeechUnavailableError
-from src.infrastructure.config.speech import SpeechConfig
-from src.infrastructure.speech.transcriber import WhisperTranscriber
+from src.infrastructure.config.speech import (
+    AUDIO_MIME_SUFFIXES,
+    DEFAULT_RECORDING_MIME,
+    PREFERRED_RECORDING_MIME,
+    SpeechConfig,
+)
+from src.infrastructure.speech.transcriber import WhisperTranscriber, _probe_duration
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+
+def _wav_bytes(seconds: float, *, rate: int = 8000) -> bytes:
+    """Собрать WAV с известной длительностью без реального аудиоконтента."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, 'wb') as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(rate)
+        writer.writeframes(b'\x00\x00' * int(rate * seconds))
+    return buffer.getvalue()
 
 
 class _FakeModel:
@@ -44,6 +62,22 @@ def test_supported_formats_map_to_container_suffixes() -> None:
 
     assert transcriber.suffix_for('audio/webm;codecs=opus') == 'webm'
     assert transcriber.suffix_for('audio/ogg') == 'ogg'
+
+
+@pytest.mark.parametrize(('content_type', 'suffix'), sorted(AUDIO_MIME_SUFFIXES.items()))
+def test_every_declared_audio_mime_maps_to_its_container_suffix(content_type: str, suffix: str) -> None:
+    """Весь реестр `AUDIO_MIME_SUFFIXES` обслуживается без отдельной карты в транскрайбере."""
+    transcriber = WhisperTranscriber(SpeechConfig())
+
+    assert transcriber.suffix_for(content_type) == suffix
+    assert transcriber.suffix_for(f'{content_type};codecs=opus') == suffix
+
+
+def test_default_and_preferred_recording_mime_are_supported() -> None:
+    """MIME из разметки композера входят в единый реестр SpeechConfig."""
+    assert DEFAULT_RECORDING_MIME in AUDIO_MIME_SUFFIXES
+    assert PREFERRED_RECORDING_MIME.split(';', 1)[0] in AUDIO_MIME_SUFFIXES
+    assert WhisperTranscriber(SpeechConfig()).suffix_for(PREFERRED_RECORDING_MIME) == 'webm'
 
 
 def test_unknown_format_is_rejected() -> None:
@@ -102,6 +136,26 @@ def test_silence_is_reported_as_empty_transcript(monkeypatch: pytest.MonkeyPatch
         transcriber.transcribe(b'audio', content_type='audio/webm')
 
     assert error.value.code == 'empty_transcript'
+
+
+def test_probe_duration_reads_container_metadata_without_decoding() -> None:
+    """PyAV отдаёт известную длительность WAV до вызова модели."""
+    assert _probe_duration(_wav_bytes(1.5), limit_seconds=10.0) == pytest.approx(1.5, abs=0.1)
+
+
+def test_known_duration_over_limit_is_rejected_before_model_and_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Известная длительность выше лимита отсекает запись до загрузки модели и декодера."""
+    transcriber = WhisperTranscriber(SpeechConfig(max_audio_seconds=1.0))
+
+    def _deny_load() -> Any:
+        raise AssertionError('модель и decode_audio не должны вызываться')
+
+    monkeypatch.setattr(transcriber, '_load', _deny_load)
+
+    with pytest.raises(SpeechRejectedError) as error:
+        transcriber.transcribe(_wav_bytes(2.0), content_type='audio/wav')
+
+    assert error.value.code == 'too_long'
 
 
 def test_too_long_recording_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

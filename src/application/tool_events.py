@@ -193,6 +193,7 @@ TOOL_ERROR_CODE_ALIASES: dict[str, str] = {
     'authorization_required': 'auth_required',
     'busy': 'version_conflict',
     'denied': 'access_denied',
+    'disabled': 'source_unavailable',
     'expired': 'version_conflict',
     'failed': 'internal',
     'forbidden': 'access_denied',
@@ -223,8 +224,7 @@ TOOL_AFFECTS: dict[str, str] = {
     'search_memory': 'memory',
     # Инструменты с побочными эффектами: неизвестный исход такого вызова
     # означает не «часть данных», а незавершённую запись.
-    'propose_memory': 'memory',
-    'propose_procedure': 'memory',
+    'propose_memory_note': 'memory',
     'propose_support_issue': 'support_issue',
     'execute': 'shell_execution',
 }

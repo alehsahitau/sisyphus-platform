@@ -409,25 +409,23 @@ case "$ACTION" in
         cmd_status
         ;;
     cleanup)
-        echo "==> Running retention cycle (history + run journal + sessions + memory)..."
-        run_cleanup_call purge_terminal_run_events "maintenance.purge_terminal_run_events(INTERVAL '30 days', 5000)"
-        run_cleanup_call purge_run_messages "maintenance.purge_run_messages(INTERVAL '1 day', 5000)"
-        run_cleanup_call purge_inactive_conversations "maintenance.purge_inactive_conversations(INTERVAL '6 months', 500)"
-        run_cleanup_call purge_soft_deleted_conversations "maintenance.purge_soft_deleted_conversations(INTERVAL '7 days', 500)"
-        run_cleanup_call purge_expired_sessions "maintenance.purge_expired_sessions(INTERVAL '1 day', 5000)"
-        run_cleanup_call purge_expired_password_reset_tokens "maintenance.purge_expired_password_reset_tokens(INTERVAL '1 day', 5000)"
-        run_cleanup_call purge_expired_memories "maintenance.purge_expired_memories(INTERVAL '30 days', INTERVAL '180 days', 5000)"
+        echo "==> Running retention cycle (history + run journal + sessions + runs)..."
+        run_cleanup_call purge_terminal_run_events "maintenance.purge_terminal_run_events()"
+        run_cleanup_call purge_run_messages "maintenance.purge_run_messages()"
+        run_cleanup_call purge_inactive_conversations "maintenance.purge_inactive_conversations()"
+        run_cleanup_call purge_soft_deleted_conversations "maintenance.purge_soft_deleted_conversations()"
+        run_cleanup_call purge_expired_sessions "maintenance.purge_expired_sessions()"
+        run_cleanup_call purge_expired_password_reset_tokens "maintenance.purge_expired_password_reset_tokens()"
         # Единственный источник интервала checkpoint — pg_cron в
         # maintenance/030_versions_checkpoints.sql (6 months); ручной прогон
         # повторяет расписание и не удаляет данные раньше него.
-        run_cleanup_call purge_old_checkpoints "maintenance.purge_old_checkpoints(INTERVAL '6 months', 2000)"
-        run_cleanup_call purge_orphan_checkpoint_rows "maintenance.purge_orphan_checkpoint_rows(5000)"
-        run_cleanup_call purge_terminal_runs "maintenance.purge_terminal_runs(INTERVAL '180 days', 500)"
-        run_cleanup_call purge_mcp_call_events "maintenance.purge_mcp_call_events(INTERVAL '90 days', 5000)"
-        run_cleanup_call purge_memory_events "maintenance.purge_memory_events(INTERVAL '180 days', 5000)"
-        run_cleanup_call purge_deleted_conversations "maintenance.purge_deleted_conversations(INTERVAL '30 days', 5000)"
-        run_cleanup_call purge_revoked_api_tokens "maintenance.purge_revoked_api_tokens(INTERVAL '30 days', 5000)"
-        run_cleanup_call purge_expired_notifications "maintenance.purge_expired_notifications(INTERVAL '30 days', 5000)"
+        run_cleanup_call purge_old_checkpoints "maintenance.purge_old_checkpoints()"
+        run_cleanup_call purge_orphan_checkpoint_rows "maintenance.purge_orphan_checkpoint_rows()"
+        run_cleanup_call purge_terminal_runs "maintenance.purge_terminal_runs()"
+        run_cleanup_call purge_mcp_call_events "maintenance.purge_mcp_call_events()"
+        run_cleanup_call purge_deleted_conversations "maintenance.purge_deleted_conversations()"
+        run_cleanup_call purge_revoked_api_tokens "maintenance.purge_revoked_api_tokens()"
+        run_cleanup_call purge_expired_notifications "maintenance.purge_expired_notifications()"
         ;;
     retention-lag)
         cmd_retention_lag

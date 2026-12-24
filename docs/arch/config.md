@@ -7,14 +7,15 @@
 | `HttpConfig` | `src/infrastructure/http/settings.py` | — | `HTTP_` |
 | `LoggingConfig` | `src/infrastructure/logging/settings.py` | нет — дефолты класса | `LOG_` |
 | `MaskingConfig` | `src/infrastructure/masking/settings.py` | нет — дефолты и правила `masking/rules.py` | `MASK_` |
-| `PhoenixTracingConfig` | `src/agent_core/agent_tracing/settings.py` | `config/tracing.toml` + `tracing.prod.toml` | `PHOENIX_` |
+| `PhoenixTracingConfig` | `src/agent_core/agent_tracing/settings.py` | `config/tracing.toml` + `tracing.local.toml` + `tracing.prod.toml` | `PHOENIX_` |
 | `AgentRuntimeConfig` | `src/agent_core/agents/settings.py` | `config/agents.toml` | `AGENT_` |
 | `HarnessConfig` | `src/agent_core/harness/settings.py` | `config/harness.toml` | `HARNESS_` |
 | `LLMConfig` | `src/agent_core/models/settings.py` | `config/llm.toml` (`[pricing]` — тарифы, `[models.*]` — аргументы генерации, `[capabilities.*]` — reasoning) | `LLM_` |
 | `PersistenceConfig` | `src/agent_core/persistence/settings.py` | `config/persistence.prod.toml` (базы нет — дефолты класса) | `PERSISTENCE_` |
-| `MemoryConfig` | `src/infrastructure/config/memory.py` | нет — дефолты класса | `MEMORY_` |
+| `FileMemoryConfig` | `src/infrastructure/config/file_memory.py` | нет — дефолты класса (`enabled=false`) | `FILE_MEMORY_` |
 | `NotificationsConfig` | `src/infrastructure/config/notifications.py` | нет — дефолты класса | `NOTIFICATIONS_` |
 | `ScreeningConfig` | `src/infrastructure/config/screening.py` | нет — дефолты класса (выключен) | `SCREENING_` |
+| `DecisionModelsConfig` | `src/infrastructure/config/decision_models.py` | нет — дефолты класса (выключен) | `DECISION_MODELS_` |
 | `FeatureConfig` | `src/infrastructure/config/features.py` | `config/features.toml` (поддержка включена) | `FEATURES_` |
 | `MCPConfig` | `src/agent_core/mcp/settings.py` | нет — дефолты класса, примеры серверов в [src_agent_core_mcp](./src_agent_core_mcp.md) | `MCP_` |
 | `SearchConfig` | `src/infrastructure/search/settings.py` | нет — дефолты класса | `SEARCH_` |
@@ -27,10 +28,21 @@
 | `I18nConfig` | `src/infrastructure/config/i18n.py` | `config/i18n/{ru,en}.toml` (данные поставки) | нет (тексты не зависят от стенда) |
 | `ReflexSettings` | `src/infrastructure/config/reflex.py` | нет — дефолты класса | `SISYPHUS_REFLEX_` |
 | `ApiSettings` | `src/infrastructure/config/api.py` | нет — только env и дефолты (лимит `/api/v1`) | `SISYPHUS_API_` |
+| `RuntimeEnvConfig` | `src/infrastructure/config/runtime_env.py` | нет — только env и дефолты (bootstrap, cookie, recheck токена, PDF-шрифт, версия) | `SISYPHUS_` |
+
+`RuntimeEnvConfig` — `BaseAppConfig` с `config_files = ()`: это граница запуска,
+а не поведение подсистемы. Поля читают прежние имена (`SISYPHUS_BOOTSTRAP_*`,
+`SISYPHUS_SESSION_COOKIE_SECURE`, `SISYPHUS_API_TOKEN_RECHECK_SECONDS`,
+`SISYPHUS_PDF_FONT_PATH`, `SISYPHUS_VERSION`) и расшифровывают `enc:`-секреты
+(например, bootstrap-пароль); дефолты окна токена и bootstrap не дублируются в
+коде и preflight.
 
 `RunExecutionConfig` — `frozen dataclass` на `os.getenv`, а не `BaseAppConfig`:
 он не участвует в TOML-каталоге и в общем приоритете источников, поэтому в
 `tests/contract/test_config_files.py` его нет среди классов `_CLASSES`.
+Контракт каталога проверяет каждый лист TOML отдельно (`_LEAF_DEFAULT_EXCEPTIONS`
+для явных исключений), а не файл целиком: частичный дубль дефолта так же
+замораживает значение.
 
 `ApiSettings` — `BaseAppConfig`, но `config_files = ()`: файла `config/api.toml`
 нет намеренно, потому что все значения — дефолты класса, а файл из одних дефолтов
@@ -40,9 +52,9 @@
 `SISYPHUS_API_RATE_LIMIT__WINDOW_SECONDS`,
 `SISYPHUS_API_RATE_LIMIT__MAX_TRACKED_USERS` (старт `1200/60` — не продуктовый
 контракт, а покрытие polling CLI). Окно перепроверки Bearer-токена задаёт
-`SISYPHUS_API_TOKEN_RECHECK_SECONDS` (дефолт `5`): в нём проверка считается
-подтверждённой без обращения к БД, поэтому это же окно — гарантия задержки
-отзыва.
+`SISYPHUS_API_TOKEN_RECHECK_SECONDS` (`RuntimeEnvConfig`, дефолт совпадает с
+`SESSION_RECHECK_SECONDS` = `5`): в нём проверка считается подтверждённой без
+обращения к БД, поэтому это же окно — гарантия задержки отзыва.
 
 Палитра — набор схем: `config/ui.toml` держит `default_palette = "coral"` и
 `[palettes.<имя>.tokens]`. Активная схема отдаёт роли через `UiConfig.tokens`,
@@ -81,6 +93,26 @@
 (`SCREENING_TASKS__REVIEWER_GATE__ENABLED=true`); назначение, режимы и фазы —
 [screening](./screening.md).
 
+`DecisionModelsConfig` — выключенный по умолчанию слой decision models
+(`TypeSafeClassifier`, `OpenAIClassifier`, `GoogleGenAIClassifier`) для
+маршрутизации моделей и auto-mode allowlist. Файла `config/decision_models.toml`
+нет намеренно: все значения — дефолты класса и приходят из `DECISION_MODELS_*`.
+Мастер-флаг `DECISION_MODELS_ENABLED`; `router_enabled`/`auto_mode_enabled`
+требуют его; локальный Jev из llama.cpp подключается через `backend=typesafe` и
+loopback `base_url`, внешний endpoint — только HTTPS с ключом. Маршруты задаются
+вложенной секцией (`DECISION_MODELS_ROUTES__FAST__PROVIDER=ollama`); при
+некорректной конфигурации слой выключается с `WARNING`, не роняя старт.
+
+`FileMemoryConfig` — файловая память, пользовательские скиллы и куратор
+(`FILE_MEMORY_*`). Файла `config/file_memory.toml` нет намеренно: значения —
+дефолты класса и окружение стенда. Мастер-флаг `FILE_MEMORY_ENABLED=false`;
+эффективные `curator_active`/`user_skills_active`/`product_memory_active` ложны
+при выключенном мастере, а декларации `curator_enabled`/`user_skills_enabled`/
+`product_memory_enabled` ошибкой не считаются. Лимиты ревизий/файла/ядра/inbox
+и интервалы куратора положительны (`Field` + `check_invariants`); назначение и
+контракты — [src_application_memory](./src_application_memory.md) и
+[src_infrastructure_storage](./src_infrastructure_storage.md).
+
 Отсутствующий файл — не ошибка: значения берутся из дефолта класса, env или
 dotenv-файлов стенда (`environment/`). Файл нужен, когда значение надо
 зафиксировать в поставке или менять без правки кода. Полный список файлов и сами дубли контролирует
@@ -89,17 +121,20 @@ dotenv-файлов стенда (`environment/`). Файл нужен, когд
 ## Профильные оверлеи
 
 Оверлей существует, только если он меняет политику, а не повторяет дефолт
-класса. Сейчас их два:
+класса. Сейчас их три:
 
 | Файл | Что меняет | Почему не дефолт |
 |---|---|---|
 | `config/persistence.prod.toml` | `auto_setup = false` | локально схему удобно поднимать самим, в production её меняет release-job |
+| `config/tracing.local.toml` | `capture_content = true`, `mask_spans = false` | только локальная отладка: спаны Phoenix содержат промпты, ответы и PII; test/prod остаются с безопасным базовым профилем `capture_content=false`, `mask_spans=true` |
 | `config/tracing.prod.toml` | `required = true` | локально коллектор может быть выключен, в production его недоступность — отказ старта |
 
-In-memory fallback запрещён везде: `allow_in_memory_fallback=false` —
-«успешный» ответ в памяти теряется при рестарте, а тестовые процессы собирают
-in-memory bundle напрямую. Каталог и дубли контролирует contract-тест: добавил
-файл — либо он отличается от дефолта, либо объясни причину исключения.
+In-memory fallback удалён из рантайма и конфигурации: отдельного флага больше
+нет, недоступная БД в bootstrap всегда даёт `PersistenceUnavailableError`.
+`create_in_memory_persistence()` остаётся явным тестовым helper'ом; «успешный»
+ответ в памяти теряется при рестарте и не является продуктовым путём. Каталог и
+дубли контролирует contract-тест: добавил файл — либо он отличается от дефолта,
+либо объясни причину исключения.
 
 ## Правила работы с конфигурацией
 
@@ -118,20 +153,21 @@ in-memory bundle напрямую. Каталог и дубли контроли
 
 | Конфиг | Проверяемые инварианты |
 |---|---|
-| `HttpConfig` | `max_keepalive_connections <= max_connections`; `retry_statuses` только в `400..599`; в `prod` обязательны `verify_ssl=True` и `client.verify_ssl=True` |
+| `HttpConfig` | `max_keepalive_connections <= max_connections`; `retry_statuses` только в `400..599`; `allowed_mime_types` не пуст; в `prod` обязателен `verify_ssl=True` |
 | `LoggingConfig` | Непустой `name`, валидные имена уровней; в `prod` запрещены `mask=False` и `format='text'` (только JSON с маскированием) |
 | `MaskingConfig` | `card_min_digits <= card_max_digits`; заглушки строго формата `<[A-Z_]{2,}>` (для идемпотентности `PLACEHOLDER_RULE`); в `prod` запрещены `key_aware=False` и непустой `disabled_tags` |
-| `PhoenixTracingConfig` | Валидный `http(s)` URL; `autostart=True` разрешён только для `local_hosts`; в `prod` запрещены `autostart=True`, `batch=False` и внешний коллектор по `http://`; `ca_certificate` задаёт CA для TLS-прокси |
+| `PhoenixTracingConfig` | Валидный `http(s)` URL; `autostart=True` разрешён только для `local_hosts`; в `prod` запрещены `autostart=True`, `batch=False`, `mask_spans=False`, `capture_content=True` и внешний коллектор по `http://`; CA для TLS-прокси разрешается единым resolver (`PHOENIX_CA_CERTIFICATE` → `OTEL_EXPORTER_OTLP_CERTIFICATE`, конфликт/нечитаемость — ошибка); базовый профиль безопасен (`capture_content=false`, `mask_spans=true`), local-debug — `config/tracing.local.toml` |
 | `AgentRuntimeConfig` | `subagent_recursion_limit <= recursion_limit`, если оба заданы (иначе бюджет шагов вычисляется по графу); `capabilities.summarization_keep < capabilities.summarization_trigger`; бюджеты `max_total_tokens`/`max_wall_clock_sec`/`max_cost_usd` > 0 |
 | `HarnessConfig` | Для секции с `family="qwen3"` (в любой секции провайдера) обязательны `tool_call_format="hermes"` и `forbid_react_stopwords=True`; секция `ollama` допускает любое семейство; для `mistral` — `strict_json_schema=True`; для `codestral` — `supports_tool_calling=False`; `family` остальных секций совпадает с её именем |
 | `LLMConfig` | `default_provider` присутствует среди известных профилей; нет конфликта имён `custom` со встроенными; ключи `[models.*]` и `[capabilities.*]` ссылаются на известный провайдер; аргументы поддержаны его видом; `omit` не выходит за managed-набор; `params` не перекрывает типизированные аргументы и SDK-алиасы; `capabilities.default` входит в `levels`; в `prod` активный внешний `ApiProviderProfile` обязан иметь `api_key` |
-| `MemoryConfig` | `pinned_enabled` требует `read_enabled`; `semantic_candidates_enabled`/`episodic_enabled`/`procedural_enabled`/`llm_extractor_enabled` требуют `write_enabled`; все флаги по умолчанию `false` |
+| `FileMemoryConfig` | Лимиты и интервалы куратора/истории/inbox положительны (`Field` + `check_invariants`); `enabled=false` — мастер-флаг, при этом `curator_enabled`/skills/product-флаги остаются декларациями и не ошибка |
 | `StorageConfig` | в `prod` обязательны `backend='s3'` и `allow_db_fallback=False`; `backend='s3'` требует endpoint, access key и secret key |
 | `UiConfig` | Нативные props темы — только допустимые значения Radix; геометрия/радиусы/размеры шрифта — `CssLength` (число с единицей); трекинг — `LetterSpacing` (`em`-число); тени — `CssShadow` (слои фиксированной формы, без произвольного CSS); `typography.line_height` в `0.8..3`; токены — `"<палитра>.<оттенок 1..12>"`, неизвестное имя токена отклоняется, частичный набор дополняется умолчаниями |
 | `I18nConfig` | Ровно локали `SUPPORTED_LOCALES`; ключи и `{placeholders}` совпадают между RU/EN; `errors.*` покрывает все коды `ApplicationError`; пустые и необрезанные значения запрещены; оба TOML-файла обязательны, env и профильные оверлеи отключены |
 | `ReflexSettings` | `follow_timeout_seconds > stall_seconds`; `0.05 <= poll_interval_active_seconds <= poll_interval_seconds` (проверяются оба конца: слишком частый опрос и «ускоряющий» интервал, который на деле медленнее базового); `history.page_size` в `1..500` |
 | `MCPConfig` | имена серверов уникальны; `default_deny=false` запрещён; `user_connectors_enabled` не зависит от админского `enabled` |
 | `ScreeningConfig` | `mode='enforce'` в v1 отвергается; включённая задача требует `enabled=true`; `content_mode='text'` требует `backend='typesafe'`; `typesafe` требует `base_url` со схемой `https` вне loopback-хоста |
+| `DecisionModelsConfig` | `router_enabled`/`auto_mode_enabled` требуют `enabled=true`; роутер без `routes` или с маршрутом без `provider`/`model` отвергается; `base_url` только `http(s)`, HTTP — лишь для loopback; `typesafe` подставляет `jev-latest` и требует ключ вне loopback; `openai`/`google` требуют модель и ключ |
 
 ## `general_purpose_subagent`: два переключателя
 
@@ -162,9 +198,13 @@ capability выключена; при `HARNESS_ENABLED=false` профиль п�
 Приоритет (высокий → низкий): переменные процесса → `.env.local` (кроме
 профиля `prod`) → `.env.<APP_ENV>` → `.env`. Набор файлов собирает
 `resolve_env_files` (`src/infrastructure/config/env.py`), и его же использует
-`BaseAppConfig`, поэтому процессы не расходятся в том, что читают. Пути
-якорятся к корню репозитория, а не к текущему каталогу: `APP_CONFIG_DIR`
-переключает только каталог TOML.
+`BaseAppConfig`, поэтому процессы не расходятся в том, что читают. Файлы
+читаются напрямую через `python-dotenv` (`dotenv_values`), объявленный прямой
+зависимостью проекта. Пути якорятся к корню репозитория, а не к текущему
+каталогу: TOML по умолчанию тоже читается от корня
+(`BaseAppConfig.resolve_base_dir()`), а `APP_CONFIG_DIR` или явный `base_dir`
+класса переключают каталог TOML. Запуск worker'а/скрипта из другого cwd не
+теряет `config/*.toml` и профильные оверлеи.
 
 `APP_ENV` (`local|test|prod`) — единственный флаг профиля, и он задаётся только
 процессом: shell, compose `environment`, Docker `ARG`/`ENV`, CI. Значение
@@ -200,7 +240,11 @@ UI, версия сборки) и секреты. TOML — поведение и
   секреты другого профиля и падал на чужом ключе. Прямые читатели алиасов
   (`EXA_API_KEY`) расшифровывают значение сами.
 - **Отказ.** Зашифрованное значение без `APPLICATION_KEY` или с чужим ключом —
-  ошибка старта с именем переменной; шифротекст не уходит провайдеру как ключ.
+  ошибка старта с именем переменной/поля; шифротекст не уходит провайдеру как
+  ключ. `resolve_env_value(name)` в `env.py` читает process env → dotenv-файлы
+  стенда и расшифровывает `enc:` в обеих ветках (включая `enc:` в переменной
+  процесса) с тем же именем переменной в ошибке; им пользуются запасной
+  `DATABASE_URL`, `SISYPHUS_WORKER_LOCK_DSN` и ops-скрипты.
 - **Инструмент.** `APPLICATION_KEY=... uv run python scripts/ops/secrets.py
   {status|encrypt|decrypt} [файлы]`: `status` показывает имена и состояние без
   значений и возвращает 1, если есть открытые секреты; `encrypt`/`decrypt`
@@ -225,16 +269,16 @@ UI, версия сборки) и секреты. TOML — поведение и
 | `SISYPHUS_WORKER_LOCK_DSN` | прямой DSN для session advisory lock (мимо PgBouncer) |
 | `POSTGRES_PASSWORD` | пароль dev-контейнера; читает compose-интерполяция, не приложение |
 | `SISYPHUS_TEST_DATABASE_URL` | выделенная БД для integration-тестов, которые пишут данные |
-| `CHECKPOINT_METRICS_DATABASE_URL`, `DURABILITY_DATABASE_URL`, `PREFLIGHT_DATABASE_URL` | read-only DSN замеров checkpoint, durability и HA/PITR preflight |
+| `CHECKPOINT_METRICS_DATABASE_URL`, `SCHEMA_PERF_DATABASE_URL`, `DURABILITY_DATABASE_URL`, `PREFLIGHT_DATABASE_URL` | read-only DSN замеров checkpoint, latency планов (`EXPLAIN ANALYZE`), durability и HA/PITR preflight |
 | `PHASE4_DATABASE_URL`, `GRAPH_LOAD_DATABASE_URL`, `UPGRADE_SMOKE_DATABASE_URL`, `BACKFILL_DATABASE_URL` | одноразовые БД триггеров фазы 4, нагрузочного графа, проверки апгрейда схемы и backfill исходных файлов в S3 |
 | `REPLAY_DELETIONS_DATABASE_URL`, `RESTORE_DRILL_SOURCE_DATABASE_URL`, `RESTORE_DRILL_TARGET_DATABASE_URL`, `SISYPHUS_PG_CLIENT_CONTAINER` | replay реестра удалений и restore drill: source/target — разные БД, клиент `pg_dump` той же мажорной версии |
 | `SISYPHUS_DELETION_LEDGER_DIR`, `SISYPHUS_SKIP_DELETION_REPLAY` | append-only реестр удалений вне окна БД и осознанный пропуск replay после restore |
 | `SISYPHUS_BACKUP_RETENTION_DAYS`, `SISYPHUS_BACKUP_MAX_AGE_HOURS`, `SISYPHUS_ARCHIVE_MAX_AGE_SECONDS`, `DURABILITY_MAX_LAG_SECONDS`, `MAX_DEAD_TUPLES`, `DURABILITY_REQUIRE_REPLICA` | сроки хранения копий/архива и пороги durability-проб |
-| `PERSISTENCE_SCHEMA_NAME`, `PERSISTENCE_AUTO_SETUP`, `PERSISTENCE_ALLOW_IN_MEMORY_FALLBACK`, `PERSISTENCE_POOL__PREPARED_STATEMENTS` | схема LangGraph, запрет самостоятельного DDL и отключение prepared statements для PgBouncer |
+| `PERSISTENCE_AUTO_SETUP`, `PERSISTENCE_POOL__PREPARED_STATEMENTS` | запрет самостоятельного DDL в production и отключение prepared statements для PgBouncer; схема LangGraph зафиксирована (`langgraph`) и не настраивается |
 | `SISYPHUS_RUN_EXECUTION_MODE` | `worker` — единственный режим исполнения; `inprocess` — деградация без PostgreSQL, ход отклоняется |
 | `SISYPHUS_WORKER_MAX_CONCURRENT_RUNS`, `SISYPHUS_MAX_ACTIVE_RUNS_PER_USER`, `SISYPHUS_WORKER_ALLOW_MULTIPLE` | слоты на процесс (в compose — 10), лимит `running` на пользователя, несколько run-worker'ов на одной БД |
 | `SISYPHUS_WORKER_POLL_SECONDS`, `SISYPHUS_WORKER_LEASE_SECONDS`, `SISYPHUS_WORKER_CLAIM_BATCH`, `SISYPHUS_WORKER_DELTA_FLUSH_MS`, `SISYPHUS_WORKER_DRAIN_SECONDS`, `SISYPHUS_WORKER_ID` | ритм опроса, lease и heartbeat, размер claim-пачки, потолок паузы между записями батчированных дельт (мс, `0` — только порог символов), дожитие по SIGTERM, имя владельца запуска |
-| `SISYPHUS_APPROVAL_TTL_HOURS`, `SISYPHUS_UNIFIED_TASK_WORKER` | срок жизни HITL-proposal и режим единого run+memory worker'а |
+| `SISYPHUS_APPROVAL_TTL_HOURS`, `SISYPHUS_UNIFIED_TASK_WORKER` | срок жизни HITL-proposal и режим единого run + куратор памяти worker'а |
 | `LLM_SERVER_PROVIDER__ENABLED`, `LLM_SERVER_PROVIDER__LABEL`, `LLM_SERVER_PROVIDER__BASE_URL`, `LLM_SERVER_PROVIDER__MODEL`, `LLM_SERVER_PROVIDER__API_KEY`, `LLM_SERVER_PROVIDER__HEADERS`, `LLM_SERVER_PROVIDER__USER_AGENT` | серверный OpenAI-совместимый провайдер: каталог `GET {base_url}/models` наполняет выбор модели в UI; заголовки и `User-Agent` — для шлюзов, требующих id сессии; ключ только в окружении |
 | `LLM_DEFAULT_PROVIDER`, `LLM_OLLAMA__MODEL`, `LLM_OLLAMA__BASE_URL`, `LLM_OLLAMA__NUM_CTX`, `LLM_OLLAMA__KEEP_ALIVE`, `LLM_OLLAMA__NUM_PREDICT`, `LLM_OLLAMA__REASONING`, `LLM_MISTRAL__MODEL`, `LLM_MISTRAL__API_KEY`, `LLM_CUSTOM` | выбранный провайдер, ключ внешнего провайдера, JSON кастомных провайдеров; локальная модель Ollama (`LLM_OLLAMA__*`) — закомментированный opt-in пример, а не активный дефолт поставки |
 | `LLM_MODELS` | аргументы генерации по моделям одной JSON-переменной (`{"openai:gpt-5.5": {"omit": ["temperature","top_p"]}}`); отдельные поля `[models.*]` задаются только в TOML |
@@ -247,25 +291,25 @@ UI, версия сборки) и секреты. TOML — поведение и
 | `SUPPORT_GITHUB__TOKEN` | PAT с правом Issues: write только на репозиторий поддержки; только env/secrets, не TOML и не логи |
 | `SEARCH_ENABLED`, `SEARCH_DDG_ENABLED`, `SEARCH_DDG_FALLBACK_BACKEND`, `SEARCH_DDG_WIKIPEDIA_REGION`, `SEARCH_EXA_ENABLED`, `SEARCH_EXA_API_KEY` | политика веб-поиска, резервный движок ddgs, язык Википедии и ключ Exa (допустим алиас `EXA_API_KEY`) |
 | `SPEECH_ENABLED`, `SPEECH_MODEL`, `SPEECH_DEVICE`, `SPEECH_COMPUTE_TYPE`, `SPEECH_CPU_THREADS`, `SPEECH_NUM_WORKERS`, `SPEECH_BEAM_SIZE`, `SPEECH_VAD_FILTER`, `SPEECH_LANGUAGE`, `SPEECH_MAX_AUDIO_BYTES`, `SPEECH_MAX_AUDIO_SECONDS` | локальное распознавание речи: модель Whisper и точность CTranslate2, потоки CPU, ширина луча, отсечение тишины, язык записи и пределы аудио |
-| `PHOENIX_ENABLED`, `PHOENIX_REQUIRED`, `PHOENIX_AUTOSTART`, `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED` | выключатель трейсинга, отказ вместо деградации, in-process коллектор для локального стенда; opt-in отправка оценок ответов HUMAN-аннотациями по `trace_id` запуска (по умолчанию `false`, требует `PHOENIX_ENABLED=true`) |
-| `PHOENIX_COLLECTOR_ENDPOINT`, `PHOENIX_PROJECT_NAME`, `PHOENIX_SERVICE_NAME` | адрес коллектора, проект и `service.name` спанов (`sisyphus-worker`/`sisyphus-memory-worker`; UI спаны не отправляет) |
+| `PHOENIX_ENABLED`, `PHOENIX_REQUIRED`, `PHOENIX_AUTOSTART`, `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED` | выключатель трейсинга, отказ вместо деградации, in-process коллектор для локального стенда; opt-in отправка оценок ответов HUMAN-аннотациями по `trace_id` запуска (по умолчанию `false`, требует `PHOENIX_ENABLED=true`). В prod-like UI перекрывает `PHOENIX_REQUIRED=false` (fail-open, старт без коллектора), worker'ы остаются `required=true` |
+| `PHOENIX_COLLECTOR_ENDPOINT`, `PHOENIX_PROJECT_NAME`, `PHOENIX_PROJECT`, `PHOENIX_SERVICE_NAME`, `PHOENIX_GRPC_PORT` | HTTP/REST-база коллектора и отдельный gRPC-порт для protocol=`grpc` (стандартная переменная Phoenix/OTel; переопределяет `default_grpc_port`), проект и `service.name` спанов (`sisyphus-worker`/`sisyphus-memory-worker`/`sisyphus-ui`). Канонический `PHOENIX_PROJECT` имеет приоритет над алиасом `PHOENIX_PROJECT_NAME`, при конфликте — `WARNING`; UI отправляет accept-спан и связывает worker через `traceparent` |
 | `PHOENIX_BATCH`, `PHOENIX_BATCH_SCHEDULE_DELAY_MS`, `PHOENIX_PERIODIC_FLUSH_INTERVAL_MS` | пакетный экспорт, период фонового батча и принудительный flush по таймеру |
-| `PHOENIX_API_KEY`, `PHOENIX_CA_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CERTIFICATE` | ключ self-hosted инстанса и CA TLS-прокси (health-check и экспортёр) |
+| `PHOENIX_API_KEY`, `PHOENIX_CA_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CERTIFICATE` | ключ self-hosted инстанса и единый CA TLS-прокси (health-check, экспортёр и preflight): `PHOENIX_CA_CERTIFICATE` приоритетнее; конфликт разных путей и нечитаемый/отсутствующий файл — ошибка |
 | `PHOENIX_SQL_DATABASE_URL`, `PHOENIX_ENABLE_AUTH` | хранилище коллектора (отдельная БД/SQLite) и auth; читает compose, не приложение |
 | `SISYPHUS_VERSION` | версия сборки в `service.version` спанов и в поле `env`-логов процесса (build-arg, дефолт `dev`) |
 | `SISYPHUS_SESSION_COOKIE_SECURE` | `Secure`/`__Host-` cookie; в prod только `1`, `0` — plain-HTTP стенд |
 | `REFLEX_SECRET_KEY` | подпись сессионных cookie Reflex 0.12: один случайный ключ ≥32 байт на все backend-реплики; без него рестарт сбрасывает state вкладок, а реплики отвергают сессии друг друга; реальное значение — только env/секрет-стор, в git заглушка |
-| `SISYPHUS_BOOTSTRAP_USERNAME`, `SISYPHUS_BOOTSTRAP_PASSWORD`, `SISYPHUS_BOOTSTRAP_USER_ID`, `SISYPHUS_BOOTSTRAP_ROLE`, `SISYPHUS_BOOTSTRAP_ALLOW_ADMIN` | bootstrap-пользователь для локального стенда; в prod запрещён preflight'ом |
+| `SISYPHUS_BOOTSTRAP_USERNAME`, `SISYPHUS_BOOTSTRAP_PASSWORD`, `SISYPHUS_BOOTSTRAP_USER_ID`, `SISYPHUS_BOOTSTRAP_ROLE`, `SISYPHUS_BOOTSTRAP_ALLOW_ADMIN` | bootstrap-пользователь для локального стенда (`RuntimeEnvConfig`, дефолты `usr_admin`/`admin`); пароль расшифровывается из `enc:`; в prod запрещён preflight'ом |
 | `SISYPHUS_REGISTRATION_ENABLED`, `SISYPHUS_REGISTRATION_ALLOW_PUBLIC` | публичная регистрация: в prod только оба флага вместе |
-| `SISYPHUS_BACKEND_HOST`, `SISYPHUS_BACKEND_PORT`, `SISYPHUS_CORS_ALLOWED_ORIGINS` | периметр UI: loopback по умолчанию, порт `8913`, явный allowlist origin'ов |
-| `SISYPHUS_UI_BRAND__PUBLIC_BASE_URL` | публичный адрес стенда для canonical/og |
+| `SISYPHUS_BACKEND_HOST`, `SISYPHUS_CORS_ALLOWED_ORIGINS` | периметр UI: loopback по умолчанию, порт `8913` зафиксирован единой константой (`DEFAULT_BACKEND_PORT`, env-override нет), явный allowlist origin'ов |
+| `SISYPHUS_UI_BRAND__PUBLIC_BASE_URL`, `SISYPHUS_PDF_FONT_PATH` | публичный адрес стенда для canonical/og и TTF с кириллицей для PDF |
 | `SISYPHUS_UI_THEME__ACCENT_COLOR`, `SISYPHUS_UI_PALETTES__CORAL__TOKENS__TEXT_PRIMARY`, `SISYPHUS_UI_PALETTES__CORAL__TOKENS__ACCENT_BRAND`, `SISYPHUS_UI_LAYOUT__CHAT_MAX_WIDTH`, `SISYPHUS_UI_TYPOGRAPHY__LINE_HEIGHT` | отладочные override темы, токенов, геометрии и типографики; поставка — `config/ui.toml`. Токен адресуется только через имя палитры: плоский `SISYPHUS_UI_TOKENS__*` не читается |
 | `SISYPHUS_REFLEX_FOLLOWER__POLL_INTERVAL_SECONDS`, `SISYPHUS_REFLEX_FOLLOWER__POLL_INTERVAL_ACTIVE_SECONDS`, `SISYPHUS_REFLEX_WATCHER__POLL_INTERVAL_SECONDS`, `SISYPHUS_REFLEX_WATCHER__RECONNECT_MAX_INTERVAL_SECONDS`, `SISYPHUS_REFLEX_HISTORY__PAGE_SIZE`, `SISYPHUS_REFLEX_ACTIVITY__EXPANDED_BY_DEFAULT`, `SISYPHUS_REFLEX_SHARING__ENABLED` | override follower/watcher/history/activity/sharing; базовый ритм опроса и ускоренный, пока пишется ответ (`0.4`/`0.12` с, второй не больше первого); watcher читает state-endpoint раз в секунду с потолком backoff `5` с (потолок не ниже базы); дефолты — в `ReflexSettings` |
-| `MEMORY_READ_ENABLED`, `MEMORY_WRITE_ENABLED`, `MEMORY_PINNED_ENABLED`, `MEMORY_EPISODIC_ENABLED`, `MEMORY_SEMANTIC_CANDIDATES_ENABLED`, `MEMORY_PROCEDURAL_ENABLED`, `MEMORY_LLM_EXTRACTOR_ENABLED` | флаги памяти для локальной проверки; дефолты `false`. `pinned` требует `read`, остальные — `write`; `episodic` пишет без подтверждения, `llm_extractor` при недоступной модели деградирует на детерминированный baseline |
-| `MEMORY_WORKER_POLL_SECONDS`, `MEMORY_WORKER_RECONCILE_SECONDS`, `MEMORY_WORKER_EXPIRE_SECONDS`, `MEMORY_WORKER_PROCESS_BATCH`, `MEMORY_WORKER_RECONCILE_LIMIT` | цикл memory-worker'а: опрос очереди (2 с), reconcile потерянных jobs (60 с), TTL памяти (300 с), размер batch обработки (10) и лимит reconcile (20); значения по умолчанию сохраняют прежнее поведение |
+| `FILE_MEMORY_ENABLED`, `FILE_MEMORY_CURATOR_ENABLED`, `FILE_MEMORY_CURATOR_SCHEDULE_DAYS`, `FILE_MEMORY_CURATOR_SCAN_SECONDS`, `FILE_MEMORY_CURATOR_LEASE_SECONDS`, `FILE_MEMORY_CURATOR_BATCH_RUNS`, `FILE_MEMORY_CURATOR_MAX_INPUT_CHARS`, `FILE_MEMORY_REVISION_HISTORY_LIMIT`, `FILE_MEMORY_REVISION_RETENTION_DAYS`, `FILE_MEMORY_MAX_MEMORY_FILE_BYTES`, `FILE_MEMORY_CORE_MAX_CHARS`, `FILE_MEMORY_INBOX_MAX_ITEMS`, `FILE_MEMORY_USER_SKILLS_ENABLED`, `FILE_MEMORY_PRODUCT_MEMORY_ENABLED` | файловая память S3 (`FileMemoryConfig`): мастер-флаг выключен по умолчанию и отключает всю подсистему честно; лимиты ревизий/файлов/ядра/inbox, расписание и батч куратора, пользовательские скиллы и продуктовая память; отдельного `config/file_memory.toml` нет — дефолты класса |
 | `MCP_ENABLED`, `MCP_USER_CONNECTORS_ENABLED`, `MCP_TOOL_SEARCH_ENABLED`, `MCP_TOOL_SEARCH_NATIVE_ENABLED` | выключатель MCP и пользовательских коннекторов (оба `false`); мастер-выключатель поиска по MCP-инструментам (`true` при наличии MCP); opt-in provider-native поиска (по умолчанию `false`; только сертифицированный прямой OpenAI/Anthropic и без `fallback_providers`, иначе bind-ветка) |
 | `NOTIFICATIONS_ENABLED` | колокольчик уведомлений: без флага нет ни иконки, ни записи событий |
 | `SCREENING_ENABLED`, `SCREENING_MODE`, `SCREENING_BACKEND`, `SCREENING_BASE_URL`, `SCREENING_API_KEY`, `SCREENING_TIMEOUT_MS`, `SCREENING_MAX_CALLS_PER_RUN`, `SCREENING_SAMPLE_RATE`, `SCREENING_CONTENT_MODE`, `SCREENING_TASKS__REVIEWER_GATE__ENABLED` | pre-filter вызовов инструментов: мастер-флаг, режим (в v1 только `shadow`), бэкенд и адрес typesafe-endpoint, таймаут и пределы оценок на запуск, egress структурой/текстом, включение задачи по инструменту; поставка выключена |
+| `DECISION_MODELS_ENABLED`, `DECISION_MODELS_BACKEND`, `DECISION_MODELS_MODEL`, `DECISION_MODELS_BASE_URL`, `DECISION_MODELS_API_KEY`, `DECISION_MODELS_TIMEOUT_MS`, `DECISION_MODELS_MAX_CALLS_PER_RUN`, `DECISION_MODELS_ROUTER_ENABLED`, `DECISION_MODELS_AUTO_MODE_ENABLED`, `DECISION_MODELS_ROUTES__FAST__PROVIDER`, `DECISION_MODELS_ROUTES__FAST__MODEL`, `DECISION_MODELS_ROUTES__FAST__CRITERIA` | decision models: мастер-флаг (по умолчанию `false`), backend `typesafe`/`openai`/`google`, модель/endpoint/ключ, таймаут и бюджет вызовов на запуск, включение router/auto mode и маршруты выбора моделей (пример `FAST`; секции `<ID>` адресуются так же); поставка выключена, ключ — только env |
 | `SANDBOX_ENABLED`, `SANDBOX_PROVIDER`, `SANDBOX_IMAGE`, `SANDBOX_FALLBACK_TO_VFS`, `SANDBOX_MEMORY_LIMIT`, `SANDBOX_CPU_LIMIT`, `SANDBOX_PIDS_LIMIT`, `SANDBOX_COMMAND_TIMEOUT_SEC`, `SANDBOX_E2B_API_KEY`, `SANDBOX_E2B_TEMPLATE`, `SANDBOX_E2B_TIMEOUT_SEC`, `SANDBOX_DOCKER_BIN` | опциональный материализованный sandbox-workspace: включение (только local/test), провайдер `docker`/`e2b`, образ, откат на VFS, лимиты контейнера, E2B-ключ (секрет) и шаблон, путь к Docker CLI; `SANDBOX_ENABLED` в production запрещён |
 | `SISYPHUS_WSL_DISTRO` | WSL-дистрибутив для release БД с Windows-хоста |
 
@@ -273,22 +317,24 @@ UI, версия сборки) и секреты. TOML — поведение и
 `PERSISTENCE_POOL__PREPARED_STATEMENTS=false` — отключает server-side prepared
 statements для PgBouncer без их поддержки. `PHOENIX_CA_CERTIFICATE` относится к
 `PhoenixTracingConfig`; в TOML он не хранится, потому что путь задаёт окружение.
+Стандартная `OTEL_EXPORTER_OTLP_CERTIFICATE` — запасной источник того же CA:
+единый resolver выбирает `PHOENIX_CA_CERTIFICATE` при наличии, отвергает
+конфликт разных путей и нечитаемый/отсутствующий файл.
 
-## Объектное хранилище (`STORAGE_`)
+## Хранилище исходных файлов (`STORAGE_`)
 
 Режим и подключение читает `src/infrastructure/config/storage.py`; файла
-`config/storage.toml` нет, значения приходят из окружения стенда. Продуктовой
-загрузки документов в базе нет: `S3ObjectStore` — опциональный адаптер-задел
-под тяжёлые вложения (`ObjectStorePort` в domain), подключаемый при `s3`.
-Подробности — [src_infrastructure_storage](./src_infrastructure_storage.md).
+`config/storage.toml` нет, значения приходят из окружения стенда. Что хранится
+в бакете, как считается TTL и кто удаляет объект —
+[src_infrastructure_storage](./src_infrastructure_storage.md).
 
 | Переменные | Смысл |
 |---|---|
-| `STORAGE_BACKEND` | `postgres` (по умолчанию; объектный адаптер выключен) или `s3`; в `prod` инвариант требует `s3` |
-| `STORAGE_TTL_DAYS` | TTL объектов бакета (по умолчанию 3 дня, синхронно с lifecycle) |
-| `STORAGE_ALLOW_DB_FALLBACK` | Запасной флаг для dev; в `prod` запрещён инвариантом (отдельного БД-адаптера объектов нет) |
-| `STORAGE_S3__ENDPOINT_URL`, `STORAGE_S3__BUCKET`, `STORAGE_S3__ACCESS_KEY`, `STORAGE_S3__SECRET_KEY`, `STORAGE_S3__REGION`, `STORAGE_S3__ADDRESSING_STYLE`, `STORAGE_S3__CA_PATH` | Подключение к S3-совместимому хранилищу (SeaweedFS): endpoint, бакет, креды, регион, `path`-style адресация и CA для TLS; секреты — только окружение или `enc:` |
-| `SISYPHUS_S3_ACCESS_KEY`, `SISYPHUS_S3_SECRET_KEY` | Креды контейнера SeaweedFS для compose, а не настройки приложения: сервис читает `STORAGE_S3__*` |
+| `STORAGE_BACKEND` | `postgres` (dev по умолчанию) или `s3`; в `prod` обязателен `s3` |
+| `STORAGE_TTL_DAYS` | Заявленный срок исходных байтов (3 дня) в `StorageConfig.ttl_days`; lifecycle бакета его не задаёт, автоматический sweeper пока не реализован (долг в `docs/plans/plan.md`) |
+| `STORAGE_ALLOW_DB_FALLBACK` | Разрешить запись байтов в PostgreSQL, когда S3 недоступен; только dev — в `prod` запрещён инвариантом |
+| `STORAGE_S3__ENDPOINT_URL`, `STORAGE_S3__BUCKET`, `STORAGE_S3__ACCESS_KEY`, `STORAGE_S3__SECRET_KEY`, `STORAGE_S3__REGION`, `STORAGE_S3__ADDRESSING_STYLE`, `STORAGE_S3__CA_PATH` | Подключение к S3-совместимому хранилищу (SeaweedFS): endpoint, бакет, креды, регион, `path`-style адресация и CA для TLS; единый источник для приложения, compose и ops `storage_init`/`storage_probe`; секреты — только окружение или `enc:` |
+| `SISYPHUS_S3_ACCESS_KEY`, `SISYPHUS_S3_SECRET_KEY` | Legacy-алиас dev-кредов SeaweedFS: compose читает `STORAGE_S3__*`, dev_stack переносит legacy в приложение, preflight проверяет оба имени |
 
 ## Предохранители, которые живут в конфиге
 
@@ -296,7 +342,9 @@ statements для PgBouncer без их поддержки. `PHOENIX_CA_CERTIFIC
   до обращения к провайдеру: длинный запрос отклоняется с `invalid_command` и не
   тратит квоту разговора, поэтому цена и риск утечки PII не растут вместе с
   текстом. Схема инструмента `search_public_web` держит только верхнюю границу
-  поля (2000), единый предел задаёт конфиг.
+  поля (2000), единый предел задаёт конфиг. HTTP-таймауты, попытки, backoff,
+  джиттер, TLS, пул и статусы поиск берёт из `HttpConfig` (`HTTP_*`), а не из
+  собственных копий.
 - `HarnessConfig` содержит только поведенческие правила: флаги middleware,
   `excluded_tools`/`excluded_middleware` и тексты промпт-суффиксов. Значения,
   которые не читались (`parallel_tool_calls`, `max_sequential_tool_calls`,
@@ -325,9 +373,9 @@ statements для PgBouncer без их поддержки. `PHOENIX_CA_CERTIFIC
   `support_widget_width`, `support_widget_height`). Эти поля не переопределяют вёрстку конкретного
   экрана: их читают `LAYOUT`, `TYPE` и `COMPONENTS` из
   `src/ui_reflex/design/layout.py`.
-- `config/reflex.toml` не нужен: `ReflexSettings` держит те же значения в
-  дефолтах (`follower`, `history`, `activity`, `sharing`). Файл создаётся, только
-  если политику нужно зафиксировать в поставке или оверлее. Поля `rx.Config`
+- `ReflexSettings.config_files = ()`: отдельный TOML для UI-адаптера не читается;
+  значения держатся в дефолтах класса (`follower`, `watcher`, `history`,
+  `activity`, `sharing`) и переопределяются env. Поля `rx.Config`
   (порты, CORS, state manager, plugins) сюда не переезжают: у них другая граница
   применения и отдельная effective-валидация.
 - `src/infrastructure/config/retention.py` — метаданные сроков хранения для

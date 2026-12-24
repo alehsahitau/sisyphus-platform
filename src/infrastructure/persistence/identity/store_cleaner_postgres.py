@@ -13,13 +13,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from src.agent_core.persistence.schema import LANGGRAPH_CLEANUP_SCHEMAS
+
 if TYPE_CHECKING:
     from psycopg_pool import AsyncConnectionPool
 
 __all__ = ['PostgresStoreCleaner']
 
-#: Схемы, в которых LangGraph создаёт `store` (основная и резервная).
-_STORE_SCHEMAS = ('langgraph', 'public')
+#: Схемы очистки Store: каноническая `langgraph` и legacy-копия `public`.
+_STORE_SCHEMAS: tuple[str, ...] = LANGGRAPH_CLEANUP_SCHEMAS
 
 
 class PostgresStoreCleaner:

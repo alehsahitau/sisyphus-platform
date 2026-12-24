@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import re
 from typing import ClassVar
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 
 from src.infrastructure.config.app_config import BaseAppConfig, ConfigSection
 
@@ -28,6 +29,21 @@ class GithubSection(ConfigSection):
     api_url: str = 'https://api.github.com'
     timeout_sec: float = Field(default=10.0, gt=0)
     token: SecretStr = SecretStr('')
+
+    @field_validator('api_url')
+    @classmethod
+    def _require_https_api_url(cls, value: str) -> str:
+        """Не отправлять PAT на открытый HTTP: API обязан быть HTTPS."""
+        normalized = value.strip().rstrip('/')
+        parsed = urlsplit(normalized)
+        if (
+            parsed.scheme.lower() != 'https'
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError('SUPPORT_GITHUB__API_URL обязан быть https://-адресом без логина')
+        return normalized
 
 
 class SupportConfig(BaseAppConfig):

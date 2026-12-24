@@ -5,9 +5,10 @@
 (`sh`, `psql`, `pg_dump`). Продуктовый код живёт в `src/`, здесь — обвязка.
 
 **Правило:** новый скрипт кладётся в группу, а не в корень `scripts/`. В корне
-остаются только `__init__.py`, общий санитайзер `_errors.py` и bootstrap
-`_bootstrap.py`. Группа отвечает на вопрос «кто владелец и какой контур», а не
-«на чём написано»: `.sh` и `.sql` живут рядом с `.py` той же группы.
+остаются только `__init__.py`, общий санитайзер `_errors.py`, bootstrap
+`_bootstrap.py` и общий модуль статистики/имён checkpoint-хранилища `_stats.py`.
+Группа отвечает на вопрос «кто владелец и какой контур», а не «на чём написано»:
+`.sh` и `.sql` живут рядом с `.py` той же группы.
 
 ## Группы
 
@@ -21,17 +22,19 @@
 | `db/` | `db_backup.sh` | `pg_dump` custom-format + `sha256` | `Makefile db-backup`, `restore_drill.py` |
 | `db/` | `db_backup_prune.sh` | Retention копий по `SISYPHUS_BACKUP_RETENTION_DAYS` | `Makefile db-backup-prune`, `db_backup.sh` |
 | `db/` | `db_restore.sh` | `pg_restore` + обязательный replay удалений; без парного `<dump>.sha256` отказывает (opt-in `SISYPHUS_ALLOW_UNVERIFIED_RESTORE=1`) | `Makefile db-restore`, `restore_drill.py` |
-| `db/` | `replay_deletions.py` | Повтор удалений из внешнего `deletions.jsonl` после restore/PITR | `db_restore.sh`, `restore_drill.py` |
+| `db/` | `replay_deletions.py` | Повтор удалений из внешнего `deletions.jsonl` после restore/PITR; dotenv стенда читается до DSN, пул — общий `postgres_pool` | `db_restore.sh`, `restore_drill.py` |
 | `db/` | `restore_drill.py` | Drill: seed A/B → backup → restore → release → replay → проверки | `Makefile db-restore-drill`, CI (`restore-drill`) |
 | `ops/` | `secrets.py` | Шифрование секретов env-файлов (`enc:`): статус, encrypt, decrypt; значения не печатаются | оператор, CI (`status`) |
 | `ops/` | `checkpoint_metrics.py` | Read-only замер checkpoint LangGraph: строки, байты, p50/p95 | `Makefile db-checkpoint-metrics` |
+| `ops/` | `schema_perf.py` | Read-only `EXPLAIN (ANALYZE, BUFFERS)` latency планов readiness/checkpoint/store/retention: p50/p95, `synthetic: true`, порог `--max-p95-ms`; DSN только `SCHEMA_PERF_DATABASE_URL`/`--dsn` | оператор, приёмка latency (make-цели нет) |
 | `ops/` | `model_capabilities.py` | Read-only скаутинг reasoning: `/models`, `/api/show`, `model.profile`, ручные `[capabilities.*]` | `Makefile model-capabilities` |
 | `ops/check_test_dsn.py` | проверка `SISYPHUS_TEST_DATABASE_URL` перед DB-gate | `make check-db` |
 | `ops/` | `durability_probe.py` | Read-only durability: репликация, архив, бэкап, сессии, autovacuum | `Makefile db-health`, `production_preflight.py` |
 | `ops/` | `phase4_triggers.py` | Триггеры фазы 4 (ADR-DB-001) и приём внешних метрик | `Makefile phase4-triggers`, `phase4_load_probe.py` |
 | `ops/` | `production_preflight.py` | Preflight HA/PITR: env + `pg_settings` + durability, `ready`/`blocked` | runbook `docs/arch/deployment.md` (make-цели нет) |
-| `ops/` | `storage_init.py` | Идемпотентно создать бакет и lifecycle (TTL) S3-хранилища; `--check` без записи | `compose.prod-like.yml` (one-shot `storage-init`), оператор |
+| `ops/` | `storage_init.py` | Идемпотентно создать общий S3-бакет и проверить отсутствие опасного `Expiration`-lifecycle над `users/`/`product/`; `--check` без записи; опасное правило — ненулевой код и без молчаливой правки lifecycle | `compose.prod-like.yml` (one-shot `storage-init`), оператор |
 | `ops/` | `storage_probe.py` | Put/get/delete не-PII пробника: доступность и права S3 | оператор, приёмка стенда |
+| `ops/` | `product_memory_sync.py` | Идемпотентно синхронизировать продуктовую Markdown-память (`src/agent_core/memory/library/`: `PRODUCT.md` и `MEMORY_AND_EVIDENCE.md`) в S3-префикс `product/`; `--check` без записи | оператор, релизный стенд |
 | `load/` | `graph_load.py` | Нагрузка реального графа с fake-LLM, замер checkpoint | runbook `docs/arch/deployment.md` |
 | `load/` | `phase4_load_probe.py` | Probe polling QPS и ожидания пула | runbook `docs/arch/deployment.md` |
 | `load/` | `load_executor.py` | Fake-executor load-стенда: lease/claim/finalize остаются продуктовыми | `compose.loadtest.yml` |
@@ -55,15 +58,18 @@
 `load/graph_load.py`, `load/phase4_load_probe.py`,
 `ops/checkpoint_metrics.py`,
 `ops/durability_probe.py`, `ops/phase4_triggers.py`,
-`ops/production_preflight.py`, `ops/storage_init.py`; `ops/storage_probe.py`
-использует `safe_message` из `ops/storage_init.py`.
+`ops/production_preflight.py`, `ops/schema_perf.py`, `ops/storage_init.py`; `ops/storage_probe.py`
+и `ops/product_memory_sync.py` используют `safe_message` из `ops/storage_init.py`.
 
 `_bootstrap.py` в корне проверяет `pyproject.toml` и отдаёт `REPO_ROOT`; каждый
 скрипт добавляет корень в `sys.path` до импорта `scripts.*`/`src.*`, чтобы
-прямой запуск работал без `pytest`-`pythonpath`. `quality/_common.py` держит
+прямой запуск работал без `pytest`-`pythonpath`. `_stats.py` держит общий
+nearest-rank `percentile`, `latency_summary_ms` и словарь
+`CHECKPOINT_TABLE_COLUMNS` для load/ops-замеров. `quality/_common.py` держит
 общие для quality-скриптов `COMMON_EXCLUDED_DIRS`, `Finding`,
-`EXCLUDED_PREFIXES`, `is_excluded_project` и `LAYER_MATRIX` (parity-тест
-сверяет матрицу с контрактной матрицей clean architecture).
+`EXCLUDED_PREFIXES`, `LOG_METHODS`/`LOG_OWNERS`, `is_excluded_project` и
+`LAYER_MATRIX` (parity-тест сверяет матрицу с контрактной матрицей clean
+architecture).
 
 `quality/project_structure.py` читает только `*.py` под `--root` (по умолчанию
 `src/`) и не импортирует код проекта. Отчёт по умолчанию идёт в stdout:

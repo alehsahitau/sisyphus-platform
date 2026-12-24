@@ -4,15 +4,38 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import pytest
+
 from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
 from src.agent_core.agent_tracing.tracing import _register_provider
+from src.infrastructure.config.app_config import clear_config_cache
+from src.infrastructure.config.runtime_env import RuntimeEnvConfig
 
 if TYPE_CHECKING:
-    import pytest
+    from collections.abc import Iterator
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime_config(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Версия сборки читается из RuntimeEnvConfig без кэша и личного env-файла."""
+    monkeypatch.setattr(RuntimeEnvConfig, 'env_files', ())
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 class _FakeProvider:
-    """Минимальная замена tracer provider: `_register_provider` её не читает."""
+    """Минимальная замена tracer provider с одним процессором для masking-обёртки."""
+
+    def __init__(self) -> None:
+        from types import SimpleNamespace  # noqa: PLC0415 - тестовый двойник внутреннего атрибута OTel
+
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: PLC0415 - реальный процессор нужен attach-обёртке
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: PLC0415 - тестовый экспортёр
+            InMemorySpanExporter,
+        )
+
+        self._active_span_processor = SimpleNamespace(_span_processors=(SimpleSpanProcessor(InMemorySpanExporter()),))
 
 
 def test_register_provider_sets_stand_resource_attributes(monkeypatch: pytest.MonkeyPatch) -> None:

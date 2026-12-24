@@ -23,10 +23,10 @@ from src.agent_core.models import ChatModelError
 from src.agent_core.models.settings import ModelPricingSection
 from src.agent_core.registry import AgentRegistry
 from src.application.events import EventKind, RunStatus, RuntimeEvent
-from src.application.memory.dto import MemoryContext
 from src.application.shared.dto import RunRequest
 from src.application.shared.ports import ResumeRequest
 from src.infrastructure.agent_runtime import RegistryRunExecutor
+from src.infrastructure.agent_runtime.file_memory_context import FileMemoryContext
 from src.infrastructure.agent_runtime.projection import _ProjectionAccumulator, _pump_graph_stream
 from src.infrastructure.logging import clear_log_context
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
@@ -173,8 +173,13 @@ async def test_memory_context_is_injected_before_user_request() -> None:
     """Pinned-проекция добавляется отдельным untrusted-блоком перед запросом."""
     handle = _FakeHandle([('values', {'messages': [AIMessage(content='Готово')]})])
 
-    async def _memory(_user_id: str) -> MemoryContext:
-        return MemoryContext(memory_revision=7, confirmed={'communication.language': 'ru'})
+    async def _memory(_user_id: str) -> FileMemoryContext:
+        return FileMemoryContext(
+            memory_revision=7,
+            memory_epoch=1,
+            degradation_status='ok',
+            text='communication.language: ru',
+        )
 
     events = await _collect(_executor(handle, memory_context_provider=_memory))
 
@@ -189,7 +194,7 @@ async def test_memory_failure_does_not_cancel_run() -> None:
     """Сбой сборки памяти не отменяет ход."""
     handle = _FakeHandle([('values', {'messages': [AIMessage(content='Готово')]})])
 
-    async def _broken(_user_id: str) -> MemoryContext:
+    async def _broken(_user_id: str) -> FileMemoryContext:
         raise RuntimeError('memory down')
 
     events = await _collect(_executor(handle, memory_context_provider=_broken))
@@ -245,9 +250,14 @@ async def test_resume_rebuilds_memory_context() -> None:
     handle = _FakeResumeHandle()
     calls: list[str] = []
 
-    async def _memory(user_id: str) -> MemoryContext:
+    async def _memory(user_id: str) -> FileMemoryContext:
         calls.append(user_id)
-        return MemoryContext(memory_revision=4, confirmed={'communication.language': 'ru'})
+        return FileMemoryContext(
+            memory_revision=4,
+            memory_epoch=0,
+            degradation_status='ok',
+            text='communication.language: ru',
+        )
 
     events = await _collect_resume(_executor(handle, memory_context_provider=_memory))
 
@@ -272,8 +282,14 @@ async def test_resume_revokes_memory_block_when_read_paused() -> None:
     handle = _FakeResumeHandle()
     calls: list[str] = []
 
-    async def _paused(user_id: str) -> None:
+    async def _paused(user_id: str) -> FileMemoryContext:
         calls.append(user_id)
+        return FileMemoryContext(
+            memory_revision=4,
+            memory_epoch=0,
+            degradation_status='read_paused',
+            text='',
+        )
 
     events = await _collect_resume(_executor(handle, memory_context_provider=_paused))
 
@@ -1172,7 +1188,7 @@ async def test_stream_maps_tool_error_to_catalog_code() -> None:
 
 async def test_stream_maps_not_found_to_empty_outcome() -> None:
     """`not_found` — пустой результат, а не сбой выполнения."""
-    call = {'name': 'find_candidate_evidence', 'args': {}, 'id': 'call-3'}
+    call = {'name': 'lookup_evidence', 'args': {}, 'id': 'call-3'}
     handle = _FakeHandle(
         [
             (
@@ -1183,7 +1199,7 @@ async def test_stream_maps_not_found_to_empty_outcome() -> None:
                         ToolMessage(
                             content=_envelope(status='unavailable', error_code='not_found'),
                             tool_call_id='call-3',
-                            name='find_candidate_evidence',
+                            name='lookup_evidence',
                         ),
                     ]
                 },

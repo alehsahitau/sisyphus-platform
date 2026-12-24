@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
     from src.application.conversations.dto import (
         ConversationDeletionOutcome,
+        ConversationForkRecord,
         ConversationRecord,
         ConversationShareRecord,
         ConversationState,
@@ -64,6 +65,37 @@ class ConversationRepositoryPort(Protocol):
 
     async def get(self, conversation_id: str) -> ConversationRecord | None:
         """Вернуть разговор по идентификатору либо `None`."""
+        ...
+
+    async def get_fork(self, conversation_id: str) -> ConversationForkRecord | None:
+        """Вернуть запись ветки разговора либо `None`."""
+        ...
+
+    async def get_fork_by_idempotency(
+        self,
+        *,
+        source_conversation_id: str,
+        idempotency_key: str,
+    ) -> ConversationForkRecord | None:
+        """Найти ветку по ключу повтора в рамках исходного разговора."""
+        ...
+
+    async def lock_fork_idempotency(
+        self,
+        *,
+        source_conversation_id: str,
+        idempotency_key: str,
+    ) -> None:
+        """Сериализовать конкурентное ветвление с одним ключом в текущей транзакции."""
+        ...
+
+    async def create_fork(self, fork: ConversationForkRecord, *, now: datetime) -> ConversationForkRecord:
+        """Записать ветку разговора и вернуть сохранённую запись.
+
+        Raises:
+            IdempotencyConflictError: Та же пара
+                `(source_conversation_id, idempotency_key)` уже записана.
+        """
         ...
 
     async def list_for_user(self, *, user_id: str, limit: int) -> tuple[ConversationRecord, ...]:
@@ -100,6 +132,14 @@ class ConversationRepositoryPort(Protocol):
         limit: int,
     ) -> tuple[MessageRecord, ...]:
         """Вернуть последние сообщения с `seq <= max_seq` в порядке `seq`."""
+        ...
+
+    async def list_messages_up_to(self, conversation_id: str, *, max_seq: int) -> tuple[MessageRecord, ...]:
+        """Вернуть все сообщения разговора с `seq <= max_seq` в порядке `seq`.
+
+        Нужен снимку ветки: контекст обязан включать весь срез до границы, а не
+        последнюю страницу размера `limit`.
+        """
         ...
 
     async def list_messages_before(

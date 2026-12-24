@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, cast
 
@@ -16,6 +17,8 @@ import yaml
 _ROOT = Path(__file__).resolve().parents[2]
 _COMPOSE = _ROOT / 'docker-compose.yml'
 _PROD_LIKE = _ROOT / 'compose.prod-like.yml'
+_DOCKERFILE = _ROOT / 'Dockerfile'
+_DEPLOYMENT_DOC = _ROOT / 'docs' / 'arch' / 'deployment.md'
 _PHOENIX_TLS_CONF = _ROOT / 'deploy/nginx/phoenix-tls.conf'
 
 #: (сервис, host_ip, published, target)
@@ -107,22 +110,24 @@ def test_prod_like_phoenix_requires_auth_and_tls_proxy() -> None:
     assert not any('network_mode' in service for service in services.values())
 
 
-def test_prod_like_ui_does_not_depend_on_phoenix() -> None:
-    """UI не пишет спаны: не получает PHOENIX_* и стартует без коллектора."""
+def test_prod_like_ui_initializes_fail_open_tracing_without_collector_dependency() -> None:
+    """UI получает endpoint/key/CA/проект и service name, но не ждёт healthy phoenix-tls."""
     services = _services(_PROD_LIKE)
     env = cast('dict[str, Any]', services['ui']['environment'])
 
-    for key in (
-        'PHOENIX_ENABLED',
-        'PHOENIX_REQUIRED',
-        'PHOENIX_COLLECTOR_ENDPOINT',
-        'PHOENIX_PROJECT_NAME',
-        'PHOENIX_API_KEY',
-        'PHOENIX_CA_CERTIFICATE',
-        'OTEL_EXPORTER_OTLP_CERTIFICATE',
-    ):
-        assert env.get(key) is None
+    assert env['PHOENIX_ENABLED'] == 'true'
+    assert env['PHOENIX_COLLECTOR_ENDPOINT'] == 'https://phoenix-tls:6006'
+    assert env['PHOENIX_PROJECT_NAME'] == 'sisyphus-prodlike'
+    assert env['PHOENIX_API_KEY']
+    assert env['PHOENIX_CA_CERTIFICATE'] == '/certs/server.crt'
+    assert env['OTEL_EXPORTER_OTLP_CERTIFICATE'] == '/certs/server.crt'
+    assert env['PHOENIX_SERVICE_NAME'] == 'sisyphus-ui'
+    assert env['PHOENIX_REQUIRED'] == 'false'
+    for key in ('PHOENIX_ENABLED', 'PHOENIX_PROJECT_NAME', 'PHOENIX_API_KEY', 'PHOENIX_CA_CERTIFICATE'):
+        assert env.get(key) is not None
 
+    volumes = cast('list[Any]', services['ui']['volumes'])
+    assert any(str(item).startswith('certs:/certs') for item in volumes)
     depends = cast('dict[str, dict[str, str]]', services['ui']['depends_on'])
     assert 'phoenix-tls' not in depends
 
@@ -152,3 +157,76 @@ def test_prod_like_enforces_required_phoenix_and_secure_cookie() -> None:
 
     tls_depends = cast('dict[str, dict[str, str]]', services['phoenix-tls']['depends_on'])
     assert tls_depends['phoenix']['condition'] == 'service_healthy'
+
+
+def test_prod_like_uses_single_s3_credential_source_for_app_and_s3() -> None:
+    """App и SeaweedFS читают одни и те же STORAGE_S3__* (dev-дефолты стенда)."""
+    services = _services(_PROD_LIKE)
+    s3_env = cast('dict[str, str]', services['s3']['environment'])
+    expected_access = '${STORAGE_S3__ACCESS_KEY:-sisyphus}'
+    expected_secret = '${STORAGE_S3__SECRET_KEY:-sisyphus_storage_pass}'  # noqa: S105 - dev-заглушка
+
+    for name in (*_PROD_LIKE_APP_SERVICES, 'storage-init'):
+        env = cast('dict[str, str]', services[name]['environment'])
+        assert env['STORAGE_S3__ACCESS_KEY'] == expected_access
+        assert env['STORAGE_S3__SECRET_KEY'] == expected_secret
+
+    assert s3_env['AWS_ACCESS_KEY_ID'] == expected_access
+    assert s3_env['AWS_SECRET_ACCESS_KEY'] == expected_secret
+
+
+def test_local_compose_uses_same_storage_s3_credential_source() -> None:
+    """Локальный compose также интерполирует единое имя STORAGE_S3__*."""
+    s3_env = cast('dict[str, str]', _services()['s3']['environment'])
+
+    assert s3_env['AWS_ACCESS_KEY_ID'] == '${STORAGE_S3__ACCESS_KEY:-sisyphus}'
+    assert s3_env['AWS_SECRET_ACCESS_KEY'] == '${STORAGE_S3__SECRET_KEY:-sisyphus_storage_pass}'  # noqa: S105 - dev-заглушка
+
+
+def test_dockerfile_copies_uv_binaries_from_donor_root() -> None:
+    """Закреплённый образ uv хранит бинарники в `/uv` и `/uvx`, а не в `/usr/local/bin`."""
+    text = _DOCKERFILE.read_text(encoding='utf-8')
+
+    match = re.search(
+        r'^COPY --from=ghcr\.io/astral-sh/uv@sha256:[0-9a-f]{64} /uv /uvx /usr/local/bin/$',
+        text,
+        re.MULTILINE,
+    )
+
+    assert match is not None
+
+
+def test_deployment_docs_prod_like_command_passes_env_file() -> None:
+    """Ручная команда prod-like синхронна с Makefile: получает `--env-file`."""
+    text = _DEPLOYMENT_DOC.read_text(encoding='utf-8')
+
+    assert 'docker compose --env-file environment/.env.prod -f compose.prod-like.yml up -d --build' in text
+
+
+def test_make_build_packages_all_prod_like_application_images() -> None:
+    """`make build` собирает все прикладные образы prod-like контура из текущего дерева."""
+    # Arrange
+    makefile = (_ROOT / 'Makefile').read_text(encoding='utf-8')
+    services = _services(_PROD_LIKE)
+    built = {name: service for name, service in services.items() if 'build' in service}
+    expected_targets = {'migrate', 'ui', 'worker', 'memory-worker'}
+    expected_images = {
+        'sisyphus-migrate:prodlike',
+        'sisyphus-ui:prodlike',
+        'sisyphus-worker:prodlike',
+        'sisyphus-memory-worker:prodlike',
+    }
+
+    # Act
+    targets = {service['build']['target'] for service in built.values()}
+    images = {service['image'] for service in built.values()}
+    build_recipe = makefile.split('\nbuild: env-prod\n', 1)[1].split('\n\n', 1)[0]
+    phony = next(line for line in makefile.splitlines() if line.startswith('.PHONY:'))
+
+    # Assert
+    assert targets == expected_targets
+    assert images == expected_images
+    assert '$(STAND_COMPOSE) build' in build_recipe
+    assert 'build' in phony.split()
+    assert 'stand-build: build' in makefile
+    assert 'make.exe build' in _DEPLOYMENT_DOC.read_text(encoding='utf-8')

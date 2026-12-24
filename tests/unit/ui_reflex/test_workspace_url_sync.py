@@ -54,25 +54,56 @@ def _chat() -> ChatState:
     return ChatState(_reflex_internal_init=True, init_substates=False)
 
 
+def _backend_route(path: str) -> str:
+    """Шаблон маршрута, который Reflex 0.12.1 кладёт в `route_id` и `pathname`."""
+    if path.startswith('/chat/'):
+        return '/chat/[conversation_id]'
+    if path.startswith('/review/'):
+        return '/review/[proposal_id]'
+    if path.startswith('/share/'):
+        return '/share/[token]'
+    return path if is_known_route(path) else '/[[...splat]]'
+
+
 def _router(path: str, params: dict[str, str] | None = None) -> RouterData:
-    """RouterData с конкретным путём и параметрами динамического маршрута."""
-    return RouterData.from_router_data({'pathname': path, 'query': dict(params or {})})
+    """RouterData как его присылает backend: шаблон в `pathname`, URL в `asPath`."""
+    return RouterData.from_router_data({'pathname': _backend_route(path), 'asPath': path, 'query': dict(params or {})})
+
+
+def _redirect_args(event: Any) -> tuple[str | None, bool | None]:
+    """Путь и `replace` SPA-редиректа; `(None, None)` для обычного события."""
+    fn = getattr(getattr(event, 'handler', None), 'fn', None)
+    if not getattr(fn, '__qualname__', '').endswith('_redirect'):
+        return None, None
+    path: str | None = None
+    replace: bool | None = None
+    for name, literal in getattr(event, 'args', ()):
+        key = str(getattr(name, '_js_expr', ''))
+        value = getattr(literal, '_var_value', None)
+        if key == 'path' and isinstance(value, str):
+            path = value
+        elif key == 'replace' and isinstance(value, bool):
+            replace = value
+    return path, replace
 
 
 def _redirect_path(event: Any) -> str | None:
     """Путь SPA-редиректа (`rx.redirect`) или `None` для обычного события."""
-    fn = getattr(getattr(event, 'handler', None), 'fn', None)
-    if not getattr(fn, '__qualname__', '').endswith('_redirect'):
-        return None
-    for _, literal in getattr(event, 'args', ()):  # пары (`Var`, значение)
-        value = getattr(literal, '_var_value', None)
-        if isinstance(value, str):
-            return value
-    return None
+    return _redirect_args(event)[0]
+
+
+def _redirect_replace(event: Any) -> bool | None:
+    """Флаг `replace` SPA-редиректа или `None` для обычного события."""
+    return _redirect_args(event)[1]
 
 
 def _redirect_paths(events: list[Any]) -> list[str]:
     return [path for path in (_redirect_path(event) for event in events) if path]
+
+
+def _redirect_event(events: list[Any], path: str) -> Any:
+    """Найти событие-редирект по пути среди кадров состояния."""
+    return next(event for event in events if _redirect_path(event) == path)
 
 
 async def _async_value(value: Any) -> Any:
@@ -224,6 +255,52 @@ async def test_same_section_route_load_consumes_redirect_notice(monkeypatch: pyt
     assert state.notice_kind == 'info'
 
 
+async def test_open_section_keeps_url_when_browser_path_matches_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Совпавший браузерный путь не порождает лишний redirect из-за шаблона route_id."""
+    state = _workspace()
+    state.section = 'today'
+    state.router = _router('/today')
+
+    async def _principal(_self: Any) -> str:
+        return _USER
+
+    async def _noop(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(WorkspaceState, '_principal', _principal)
+    monkeypatch.setattr(WorkspaceState, '_load_section', _noop)
+    monkeypatch.setattr(WorkspaceState, '_load_notifications_state', _noop)
+    monkeypatch.setattr('src.ui_reflex.workspace.state.get_app_container', SimpleNamespace)
+
+    assert await state.open_section('today') is None
+
+
+async def test_open_section_redirects_from_deep_link_to_section_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Из `/review/<id>` пункт раздела ведёт на `/review` обычной push-навигацией."""
+    state = _workspace()
+    state.router = _router('/review/p1', {'proposal_id': 'p1'})
+
+    async def _principal(_self: Any) -> str:
+        return _USER
+
+    async def _noop(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(WorkspaceState, '_principal', _principal)
+    monkeypatch.setattr(WorkspaceState, '_load_section', _noop)
+    monkeypatch.setattr(WorkspaceState, '_load_notifications_state', _noop)
+    monkeypatch.setattr('src.ui_reflex.workspace.state.get_app_container', SimpleNamespace)
+
+    event = await state.open_section('review')
+
+    assert _redirect_path(event) == '/review'
+    assert _redirect_replace(event) is False
+
+
 async def test_open_section_clears_redirect_notice_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ручное переключение раздела гасит notice и его одноразовый флаг."""
     # Arrange
@@ -369,6 +446,7 @@ async def test_send_redirects_to_accepted_conversation(monkeypatch: pytest.Monke
     events = [event async for event in state.send({'prompt': 'привет'})]
 
     assert _redirect_paths(events) == ['/chat/c1']
+    assert _redirect_replace(_redirect_event(events, '/chat/c1')) is True
     assert state.active_conversation == 'c1'
 
 
@@ -448,6 +526,7 @@ async def test_open_conversation_force_pins_address(monkeypatch: pytest.MonkeyPa
     events = [event async for event in state.open_conversation_force('c1')]
 
     assert _redirect_paths(events) == ['/chat/c1']
+    assert _redirect_replace(_redirect_event(events, '/chat/c1')) is False
 
 
 async def test_open_conversation_force_keeps_address_when_already_there(
@@ -474,6 +553,8 @@ async def test_open_conversation_force_keeps_address_when_already_there(
 
     events = [event async for event in state.open_conversation_force('c1')]
 
+    # Регрессия U1: backend присылает `pathname=/chat/[conversation_id]`,
+    # браузерный адрес лежит в `asPath`, поэтому лишнего редиректа быть не должно.
     assert _redirect_paths(events) == []
 
 
@@ -505,6 +586,7 @@ async def test_chat_decide_returns_to_conversation(monkeypatch: pytest.MonkeyPat
     events = [event async for event in state.decide('p1', 'approve')]
 
     assert _redirect_paths(events) == ['/chat/c1']
+    assert _redirect_replace(_redirect_event(events, '/chat/c1')) is True
 
 
 # --- HITL из «Сегодня» -------------------------------------------------------

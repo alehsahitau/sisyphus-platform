@@ -16,7 +16,7 @@ from starlette.routing import Route
 
 from src.infrastructure.config.api import ApiSettings
 from src.ui_reflex.api.auth import ApiCookieAuthMiddleware
-from src.ui_reflex.api.middleware import ApiBodyLimitMiddleware, ApiResponseMiddleware
+from src.ui_reflex.api.middleware import ApiResponseMiddleware, api_body_limit_policy
 from src.ui_reflex.api.rate_limit import ApiRateLimitMiddleware, InMemoryApiRateLimiter
 from src.ui_reflex.api.reads import (
     get_capabilities,
@@ -32,6 +32,7 @@ from src.ui_reflex.api.reads import (
 )
 from src.ui_reflex.api.tokens_routes import token_routes
 from src.ui_reflex.api.writes import write_routes
+from src.ui_reflex.runtime.body_limit import BodyLimitMiddleware
 
 __all__ = ['READ_ROUTES', 'WRITE_ROUTES', 'api_app', 'build_api_app', 'get_api_app', 'reset_api_app']
 
@@ -68,7 +69,7 @@ def build_api_app(settings: ApiSettings | None = None) -> Starlette:
         max_tracked_users=rate.max_tracked_users,
     )
     app = Starlette(routes=[*READ_ROUTES, *WRITE_ROUTES])
-    app.add_middleware(ApiBodyLimitMiddleware)
+    app.add_middleware(BodyLimitMiddleware, policies=(api_body_limit_policy(),))
     app.add_middleware(
         ApiRateLimitMiddleware,
         limiter=limiter,

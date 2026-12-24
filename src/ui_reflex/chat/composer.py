@@ -5,13 +5,13 @@
 иначе модуль начнёт зависеть от ленты, истории и HITL ради одного поля ввода.
 Состояние приходит параметром `state`; по умолчанию — основной чат. Отправка
 всегда идёт через `send` привязанного состояния, поэтому диалог поддержки не
-смешивается с основным разговором.
+смешивается с другим разговором.
 
-Модель и глубина остаются в поповере `Параметры`: в поле ввода нет второй
-строки настроек, поэтому на узком экране композер не растёт. Выбранные значения
-показывает триггер — на широком экране текстом, ниже `md` остаётся иконка.
-`data-model-select` и `data-reasoning-select` живут на элементах выбора, как и
-раньше.
+Модель и глубина остаются в поповере настроек ответа: в поле ввода нет второй
+строки настроек, поэтому на узком экране композер не растёт. Триггер показывает
+короткую подпись модели и локализованный уровень глубины на широком экране,
+ниже `md` остаётся иконка. `data-model-select` и `data-reasoning-select` живут
+на элементах выбора, как и раньше.
 """
 
 from __future__ import annotations
@@ -21,10 +21,10 @@ from typing import Any
 import reflex as rx
 
 from src.ui_reflex.chat.composer_actions import composer_action, mic_status
-from src.ui_reflex.chat.models import REASONING_ORDER
 from src.ui_reflex.chat.state import ChatState
+from src.ui_reflex.design.brand_icons import brand_icon
 from src.ui_reflex.design.focus import focus_outline
-from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
+from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYERS, LAYOUT, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
 
@@ -65,9 +65,8 @@ def _mode_chip(
 ) -> rx.Component:
     """Компактный чип режима внутри композера.
 
-    Видимой подписи нет: чип читается по значению, а доступное имя и подсказку
-    дают `aria-label` и `title`, поэтому выбор модели не превращается в
-    отдельную панель над полем.
+    Видимой подписи нет: чип читается по значению, а доступное имя включает и
+    назначение, и выбранный уровень; `title` дублирует подсказку.
     """
     component: rx.Component = rx.select(
         options,
@@ -85,37 +84,168 @@ def _mode_chip(
     return component
 
 
+def _model_option_row(item: Any) -> rx.Component:
+    """Строка low-level селектора модели: бренд, подпись и hover-возможности.
+
+    Радикс-селект принимает только `list[str]` в high-level API, поэтому строка
+    собрана вручную. Видимая мета остаётся и на узком экране/таче, а полная
+    подсказка живёт в тултипе и `title`; бренд-иконка декоративна, имя модели
+    рядом всегда текстовое.
+    """
+    label_block = rx.vstack(
+        rx.text(
+            item['label'],
+            font_size=TYPE.body_sm,
+            color=TOKENS.text_primary,
+            truncate=True,
+            white_space='nowrap',
+            width='100%',
+        ),
+        rx.cond(
+            item['meta'] != '',
+            rx.text(
+                item['meta'],
+                font_size=TYPE.micro,
+                color=TOKENS.text_muted,
+                white_space='normal',
+                overflow_wrap='anywhere',
+                width='100%',
+            ),
+            rx.fragment(),
+        ),
+        spacing='0',
+        align_items='start',
+        flex='1',
+        min_width='0',
+    )
+    content = rx.hstack(
+        brand_icon(item['brand'], size=ICONS.sm),
+        label_block,
+        spacing='2',
+        align='center',
+        width='100%',
+        min_width='0',
+    )
+    # `model_capabilities_text` всегда возвращает непустую строку (даже при
+    # неизвестных возможностях — «Возможности модели не указаны»).
+    tooltip_content = item['capabilities']
+    hoverable = rx.tooltip(content, content=tooltip_content, side='right', delay_duration=200)
+    component: rx.Component = rx.select.item(
+        hoverable,
+        value=item['value'],
+        custom_attrs={
+            'data-model-option': item['id'],
+            'data-model-brand': item['brand'],
+            'data-model-capabilities': tooltip_content,
+            'title': tooltip_content,
+        },
+    )
+    return component
+
+
+def _capabilities_id(state: Any) -> str:
+    """Уникальный id скрытого описания возможностей для поверхности state."""
+    surface = str(getattr(state, '__name__', 'composer') or 'composer').lower()
+    return f'model-capabilities-{surface}'
+
+
+def _model_select(*, state: Any = ChatState) -> rx.Component:
+    """Low-level выбор модели: брендовая иконка в триггере и строках списка.
+
+    High-level `rx.select` умеет только текстовые строки, поэтому бренд и
+    метаданные возможностей требуют `rx.select.root/trigger/content/item`.
+    `data-model-select` остаётся на триггере, `title` — полная подпись модели,
+    доступное имя включает выбранную модель, описание связано через
+    `aria-describedby` со скрытым текстом возможностей.
+    """
+    capabilities_id = _capabilities_id(state)
+    trigger = rx.select.trigger(
+        rx.hstack(
+            brand_icon(state.selected_model_brand, size=ICONS.sm),
+            rx.text(
+                rx.cond(
+                    state.selected_model_compact_label != '',
+                    state.selected_model_compact_label,
+                    t('chat.model'),
+                ),
+                font_size=TYPE.body_sm,
+                color=TOKENS.text_primary,
+                truncate=True,
+                white_space='nowrap',
+                min_width='0',
+                flex='1',
+                text_align='left',
+            ),
+            spacing='2',
+            align='center',
+            width='100%',
+            min_width='0',
+        ),
+        placeholder=t('chat.model'),
+        variant='soft',
+        color_scheme='gray',
+        radius='full',
+        width='100%',
+        flex_shrink='0',
+        custom_attrs={
+            'data-model-select': 'true',
+            'data-selected-model': state.selected_model,
+            'aria-label': state.model_select_aria_label,
+            'title': state.selected_model_label,
+            'aria-describedby': capabilities_id,
+        },
+    )
+    content = rx.select.content(
+        rx.select.group(
+            rx.select.label(t('chat.model')),
+            rx.foreach(state.model_option_views, _model_option_row),
+        ),
+        position='popper',
+        side='bottom',
+        align='start',
+        side_offset=4,
+        max_height='22rem',
+        overflow_y='auto',
+        background=TOKENS.surface_card,
+        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        border_radius=RADII.card,
+        box_shadow=ELEVATION.card,
+        z_index=LAYERS.popover,
+    )
+    component: rx.Component = rx.select.root(
+        trigger,
+        content,
+        value=state.selected_model_label,
+        on_change=state.select_model_label,
+        disabled=state.is_busy,
+        size='1',
+    )
+    return component
+
+
 def _mode_menu(*, show_label: bool = False, state: Any = ChatState) -> rx.Component:
     """Параметры ответа: модель и глубина — в поповере, а не в строке ввода.
 
-    `show_label` включает видимую подпись «Параметры» и живые значения выбора
-    для композера-карточки; в шапке панели чата остаётся иконка с `aria-label`,
-    чтобы строка состояния не конкурировала с действиями раздела.
+    `show_label` включает короткую живую подпись выбора для композера-карточки;
+    в шапке панели чата и в узком виджете поддержки остаётся иконка с
+    `aria-label`, чтобы строка состояния не конкурировала с действиями.
     """
     trigger: list[Any] = [rx.icon('sliders-horizontal', size=ICONS.md)]
     if show_label:
-        trigger.append(
-            rx.text(
-                t('chat.composer.settings'),
-                font_size='inherit',
-                display=rx.breakpoints(initial='none', md='inline'),
-            )
-        )
-        # Живая подпись выбора видна без поповера; ниже `md` и в виджете
-        # поддержки остаётся иконка — там ширины хватает только на неё.
+        # Модель и глубина видны без поповера; ниже `md` и в виджете поддержки
+        # остаётся иконка — там ширины хватает только на неё.
         trigger.append(
             rx.cond(
-                state.selected_model_label != '',
+                state.selected_model_compact_label != '',
                 rx.text(
-                    state.selected_model_label + ' · ' + state.selected_reasoning,
+                    state.selected_model_compact_label + ' · ' + state.selected_reasoning_label,
                     font_size='inherit',
                     color=TOKENS.text_muted,
+                    truncate=True,
+                    white_space='nowrap',
                     max_width='10rem',
                     min_width='0',
-                    overflow='hidden',
-                    text_overflow='ellipsis',
-                    white_space='nowrap',
-                    display=rx.breakpoints(initial='none', md='inline-block'),
+                    display=rx.breakpoints(initial='none', md='inline'),
                 ),
                 rx.fragment(),
             )
@@ -131,38 +261,45 @@ def _mode_menu(*, show_label: bool = False, state: Any = ChatState) -> rx.Compon
                 size='1',
                 min_height=SIZES.touch_compact,
                 gap=SPACE.gap_xs,
-                aria_label=f'{t("chat.model")} · {t("chat.reasoning")}',
+                title=state.selected_model_label,
+                aria_label=t('chat.composer.settings'),
                 custom_attrs={'data-composer-settings': 'true'},
             ),
         ),
         rx.popover.content(
             rx.vstack(
                 rx.text(t('chat.model'), font_size=TYPE.meta, color=TOKENS.text_muted),
-                _mode_chip(
-                    state.model_labels,
-                    value=state.selected_model_label,
-                    on_change=state.select_model_label,
-                    label=t('chat.model'),
-                    data_attr='data-model-select',
-                    width='100%',
-                    state=state,
+                _model_select(state=state),
+                rx.text(
+                    state.selected_model_capabilities,
+                    id=_capabilities_id(state),
+                    display='none',
                 ),
                 rx.text(t('chat.reasoning'), font_size=TYPE.meta, color=TOKENS.text_muted),
                 _mode_chip(
-                    list(REASONING_ORDER),
-                    value=state.selected_reasoning,
-                    on_change=state.set_selected_reasoning,
-                    label=t('chat.reasoning'),
+                    state.reasoning_labels,
+                    value=state.selected_reasoning_label,
+                    on_change=state.select_reasoning_label,
+                    label=state.reasoning_select_aria_label,
                     data_attr='data-reasoning-select',
                     width='100%',
                     state=state,
+                ),
+                rx.text(
+                    t('chat.hotkeys'),
+                    font_size=TYPE.micro,
+                    color=TOKENS.text_muted,
+                    white_space='normal',
+                    width='100%',
                 ),
                 spacing='2',
                 width='100%',
             ),
             side='bottom',
             align='end',
-            width=LAYOUT.nav_width,
+            width=COMPONENTS.popover_width,
+            max_width='calc(100vw - 32px)',
+            z_index=LAYERS.popover,
             padding=SPACE.gap_md,
             background=TOKENS.surface_card,
             border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
@@ -278,6 +415,7 @@ def _context_panel(*, state: Any) -> rx.Component:
         align='start',
         width=COMPONENTS.popover_width,
         max_height=_CONTEXT_PANEL_MAX_HEIGHT,
+        z_index=LAYERS.popover,
         overflow_y='auto',
         padding=SPACE.gap_sm,
         background=TOKENS.surface_card,
@@ -389,72 +527,76 @@ def _context_attachment_chip(*, state: Any = ChatState) -> rx.Component:
     return component
 
 
-def _send_button(*, label_key: str, action: str) -> rx.Component:
-    """Кнопка отправки: форма отправляет ход или ставит сообщение в очередь."""
+def _send_button(*, state: Any = ChatState) -> rx.Component:
+    """Главная кнопка отправки: ход, очередь или недоступное действие без текста.
+
+    Во время запуска та же кнопка ставит сообщение в durable-очередь и
+    подсказывается ключом «В очередь». Без текста и в `accepted` она остаётся
+    в DOM выключенной, чтобы форма и e2e видели один и тот же слот действия.
+    """
+    label = rx.cond(state.can_queue, t('chat.queue'), t('chat.send'))
     component: rx.Component = rx.tooltip(
         rx.button(
             rx.icon('arrow-up', size=ICONS.lg),
             type='submit',
-            aria_label=t(label_key),
-            custom_attrs={'data-action': action},
-            background=TOKENS.accent_solid,
-            color=TOKENS.on_accent,
+            disabled=~state.can_submit_draft,
+            aria_label=label,
+            custom_attrs={'data-action': 'send'},
+            background=rx.cond(state.can_submit_draft, TOKENS.accent_solid, TOKENS.surface_muted_bg),
+            color=rx.cond(state.can_submit_draft, TOKENS.on_accent, TOKENS.text_muted),
             border_radius=RADII.control,
             min_width=SIZES.touch_min,
             min_height=SIZES.touch_min,
             padding='0',
             flex_shrink='0',
-            _hover={'background': TOKENS.accent_solid_hover},
+            _hover=rx.cond(
+                state.can_submit_draft,
+                {'background': TOKENS.accent_solid_hover},
+                {'background': TOKENS.surface_muted_bg},
+            ),
+            _disabled={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_muted},
         ),
-        content=t(label_key),
+        content=label,
         side='top',
     )
     return component
 
 
 def _submit_slot(*, state: Any = ChatState) -> rx.Component:
-    """Отправка в покое; во время запуска — стоп и «в очередь».
+    """Одна главная кнопка справа: отправка или остановка запуска.
 
-    Пока агент работает, форма остаётся доступной: Enter или стрелка ставят
-    сообщение в durable-очередь, а квадрат останавливает запуск. В «подготовке»
-    сервер очередь ещё не принимает, поэтому рядом со «Стоп» действия нет.
-    Квадрат 44×44 — норма доступности.
+    Роль кнопки решает состояние: при запуске с пустым черновиком и в
+    `accepted` показывается графитовый «Стоп», с непустым черновиком в
+    `running` — отправка в очередь. На паузе HITL «Стоп» скрыт: решение
+    важнее отмены, а сервер очередь принимает. В покое и терминальных
+    статусах кнопка отправляет новый ход.
     """
-    component: rx.Component = rx.cond(
-        state.can_cancel,
-        rx.hstack(
-            rx.tooltip(
-                rx.button(
-                    rx.icon('square', size=ICONS.sm, fill='currentColor'),
-                    type='button',
-                    on_click=state.cancel_run,
-                    variant='soft',
-                    color_scheme='gray',
-                    background=TOKENS.surface_muted_bg,
-                    color=TOKENS.text_primary,
-                    border=f'{BORDERS.hairline} solid {TOKENS.border_control}',
-                    _hover={'background': TOKENS.surface_sunken},
-                    aria_label=t('chat.stop'),
-                    custom_attrs={'data-action': 'cancel-run'},
-                    border_radius=RADII.control,
-                    min_width=SIZES.touch_min,
-                    min_height=SIZES.touch_min,
-                    padding='0',
-                    flex_shrink='0',
-                ),
-                content=t('chat.stop'),
-                side='top',
-            ),
-            rx.cond(
-                state.can_queue,
-                _send_button(label_key='chat.queue', action='queue'),
-                rx.fragment(),
-            ),
-            spacing='1',
-            align='center',
+    stop: rx.Component = rx.tooltip(
+        rx.button(
+            rx.icon('square', size=ICONS.sm, fill='currentColor'),
+            type='button',
+            on_click=state.cancel_run,
+            variant='soft',
+            color_scheme='gray',
+            background=TOKENS.text_primary,
+            color=TOKENS.surface_card,
+            border=f'{BORDERS.hairline} solid {TOKENS.border_control}',
+            _hover={'background': TOKENS.text_secondary},
+            aria_label=t('chat.stop'),
+            custom_attrs={'data-action': 'cancel-run'},
+            border_radius=RADII.control,
+            min_width=SIZES.touch_min,
+            min_height=SIZES.touch_min,
+            padding='0',
             flex_shrink='0',
         ),
-        _send_button(label_key='chat.send', action='send'),
+        content=t('chat.stop'),
+        side='top',
+    )
+    component: rx.Component = rx.cond(
+        state.shows_stop_control,
+        stop,
+        _send_button(state=state),
     )
     return component
 
@@ -582,7 +724,7 @@ def _outbox(*, state: Any = ChatState) -> rx.Component:
 
 
 def composer_card(*, dock: bool, state: Any = ChatState, compact: bool = False) -> rx.Component:
-    """Композер-карточка: поле, чипы и действия отправки/очереди.
+    """Композер-карточка: поле, чипы и единственная кнопка отправки или остановки.
 
     `dock=True` — нижний док ленты чата: он не участвует в скролле транскрипта
     и держит безопасные отступы выреза экрана. На «Сегодня» композер стоит в
@@ -597,6 +739,12 @@ def composer_card(*, dock: bool, state: Any = ChatState, compact: bool = False) 
         'box_shadow': ELEVATION.raised,
         'padding': SPACE.gap_md,
         'width': '100%',
+        # Видимый фокус карточки при фокусе внутри: поле ввода своего контура
+        # не рисует, поэтому граница и кольцо принадлежат оболочке композера.
+        '_focus_within': {
+            'border_color': TOKENS.focus_ring,
+            'box_shadow': f'0 0 0 {BORDERS.focus} {TOKENS.focus_ring}, {ELEVATION.raised}',
+        },
     }
     if dock:
         frame_style.update(

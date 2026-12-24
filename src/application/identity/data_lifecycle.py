@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from src.application.errors import DeletionLedgerError, DeletionUnavailableError, ForbiddenError
+from src.domain.user_storage import legacy_user_object_prefix, user_object_prefix
 
 if TYPE_CHECKING:
     from typing import Protocol
@@ -53,8 +54,8 @@ class DeleteAccountUseCase:
             runtime_cache: Кэш графов; после удаления он не должен хранить
                 пользователя с доступом к внешним инструментам.
             credentials: Сессионные ключи MCP, привязанные к аккаунту.
-            objects: Внешнее хранилище тяжёлых байтов; после удаления строк
-                объекты аккаунта удаляются по префиксу (сбой не отменяет удаление).
+            objects: Внешнее объектное хранилище; после удаления строк объекты
+                аккаунта удаляются по префиксу (сбой не отменяет удаление).
             workspaces: Материализованные sandbox-workspace-ы; удаляются
                 best-effort после основных данных.
         """
@@ -149,20 +150,25 @@ class DeleteAccountUseCase:
             _log.info('sandbox-workspace удалённого аккаунта очищены', extra={'user_id': user_id, 'count': removed})
 
     async def _clear_objects(self, user_id: str) -> None:
-        """Удалить объекты аккаунта во внешнем хранилище (best-effort).
+        """Удалить S3-объекты аккаунта по `users/<id>/` и legacy `documents/<id>/` (best-effort).
 
         Строки уже удалены, поэтому сбой объектного хранилища не отменяет
-        сценарий: остаток ограничен TTL и не восстанавливает доступ.
+        сценарий: остаток охватывает memory/skills/inbox/input/staging и не
+        восстанавливает доступ. Ошибка логируется и повторяется очисткой.
         """
         if self._objects is None:
             return
-        try:
-            removed = await self._objects.delete_prefix(prefix=f'documents/{user_id}/')
-        except Exception as exc:  # noqa: BLE001 - данные аккаунта уже удалены
-            _log.error(
-                'объекты удалённого аккаунта не очищены',
-                extra={'user_id': user_id, 'error_type': type(exc).__name__},
-            )
-            return
-        if removed:
-            _log.info('объекты удалённого аккаунта очищены', extra={'user_id': user_id, 'count': removed})
+        total_removed = 0
+        for prefix in (user_object_prefix(user_id), legacy_user_object_prefix(user_id)):
+            try:
+                removed = await self._objects.delete_prefix(prefix=prefix)
+            except Exception as exc:  # noqa: BLE001 - данные аккаунта уже удалены
+                _log.error(
+                    'объекты удалённого аккаунта не очищены',
+                    extra={'user_id': user_id, 'error_type': type(exc).__name__},
+                    exc_info=True,
+                )
+                continue
+            total_removed += removed
+        if total_removed:
+            _log.info('объекты удалённого аккаунта очищены', extra={'user_id': user_id, 'count': total_removed})

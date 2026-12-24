@@ -14,11 +14,12 @@ executor.py        # RegistryRunExecutor: stream/resume, HITL, бюджеты, �
 projection.py      # _ProjectionAccumulator, _DelegationStreamSink, _pump_graph_stream
 stream_helpers.py  # разбор чанка/interrupt, перенос ошибок, OTel-атрибуты, отказ batch
 budget.py          # тариф модели и сведение исхода инструмента/делегации
+usage.py           # UsageLedger: run-scoped бакеты provider/model, дедупликация, price hook
 status.py          # RuntimeStatusAdapter
 ```
 
-Зависимости односторонние: `executor → projection → {stream_helpers, budget}`;
-`stream_helpers` и `budget` не зависят от остальных модулей пакета.
+Зависимости односторонние: `executor → projection → {stream_helpers, budget, usage}`;
+`stream_helpers`, `budget` и `usage` не зависят от остальных модулей пакета.
 
 `RegistryRunExecutor` реализует `RunExecutorPort`:
 
@@ -110,12 +111,33 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
 - `usage_metadata` (`input_tokens`/`output_tokens`/`total_tokens`) суммируется
   без двойного счёта и попадает в терминальное событие (`usage`) и в
   `app.run_metrics`; строка лога `использование токенов запуска` — `DEBUG`:
-  это метрика, а не ключевое бизнес-событие.
+  это метрика, а не ключевое бизнес-событие. Run-scoped `UsageLedger`
+  (`usage.py`) связывает проекцию родителя и субагентов через ContextVar
+  (`bind_usage_ledger`/`reset_usage_ledger` из `agent_core.agents.subagents`,
+  сброс в `finally`); дедупликация идёт по стабильному `message.id` или хэшу
+  usage, поэтому `messages`/`values` и финальное состояние считаются один раз.
+  Usage субагентов входит в общий `usage` (включая `total_tokens`), а его
+  provider/model уточняется по `response_metadata` best-effort (fallback-модель
+  при наличии метаданных). Бакеты `(provider, model)` и `price_hook`
+  подготовлены для будущего расчёта стоимости; текущий `cost_usd` считается
+  только по root-токенам родителя, стоимость субагентов с иным provider/model
+  остаётся WIP и не подменяется тарифом родителя.
+- Durability checkpoint: `handle.astream` получает режим из
+  `AgentHandle.checkpoint_durability`; `resume()` — прямой
+  `handle.graph.astream`, поэтому передаёт `durability=checkpoint_durability_of(handle)`
+  и кладёт `checkpoint_durability` в metadata конфига и span. Нормальный конец
+  потока дожидается `AsyncBackgroundExecutor`-барьера фоновых записей до
+  терминального события; чанк HITL-interrupt откладывается до закрытия потока,
+  и только затем отдаётся `awaiting_decision`. Ошибка записи checkpoint из
+  барьера переводит запуск в `failed`, а не `completed`/`awaiting_decision`.
+  При жёсткой остановке по бюджету закрытие потока остаётся частью
+  `degraded`-пути и не выдаёт `completed`.
 - Бюджеты `max_total_tokens`/`max_wall_clock_sec`/`max_cost_usd` проверяются на
-  каждом чанке: превышение **останавливает стрим**, сохраняет уже полученный
-  текст и даёт `degraded(token_budget|time_budget|cost_budget)`. Стоимость
-  считается по тарифу `config/llm.toml`; без тарифа `max_cost_usd` не
-  применяется. Пост-стримовая проверка остаётся
+  каждом чанке и при добавлении usage субагента; превышение **останавливает
+  стрим**, сохраняет уже полученный текст и даёт
+  `degraded(token_budget|time_budget|cost_budget)`. Стоимость считается по тарифу
+  `config/llm.toml`; без тарифа `max_cost_usd` не применяется. Пост-стримовая
+  проверка остаётся
   страховкой, если бюджеты не сработали в цикле. Resume после остановки пока не
   реализован: run терминальный.
 - `BudgetFinalizeMiddleware` до жёсткого лимита снимает инструменты и просит
@@ -124,7 +146,12 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
   перетирается бюджетом); первый заблокированный вызов `LoopGuardMiddleware`
   восстанавливаем и деградацию не ставит, второй в том же scope даёт
   `stuck_loop`.
-- Перед каждым ходом `memory_context_provider` собирает pinned-проекцию памяти; блок `<memory_context trust_level="untrusted_data">` вставляется до `user_request`. Сбой памяти не отменяет ход.
+- Перед каждым ходом `memory_context_provider` собирает `FileMemoryContext` из
+  ядра `MEMORY.md` активной ревизии (`memory_revision`, `memory_epoch`,
+  `degradation_status`, `truncated`); непустой `ok`-контекст вставляется блоком
+  `<memory_context trust_level="untrusted_data">` до `user_request`. На
+  HITL-resume контекст пересобирается: пустой/`read_paused`/`disabled`/`unavailable`
+  отзывает старый блок системным сообщением. Сбой памяти не отменяет ход.
 - Перед стримом executor сбрасывает `degraded` и состояние `LoopGuardMiddleware`
   (`reset_loop_guard`): сигналы привязаны к asyncio-задаче запуска и не должны
   протекать между run'ами.
@@ -190,3 +217,10 @@ composition root на каждый вызов, без кэширования: п
 `tests/unit/test_run_executor.py` — дельты/финал, interrupt, usage/cost,
 бюджеты, goal-predicate, изоляция `user_request`, отсутствие tool output в
 `message.delta`/`final_text`.
+`tests/unit/infrastructure/test_usage_ledger.py` — бакеты provider/model, price
+hook, дедупликация usage и немедленная `token_budget`.
+`tests/unit/test_subagent_usage_accounting.py` — сумма usage субагента в
+терминальном usage и `RunMetrics`, деградация бюджета и root-стоимость.
+`tests/unit/agent_core/test_checkpoint_durability.py` — конфиг и проброс
+durability во все точки графа, барьер закрытия потока и ошибка записи
+checkpoint.

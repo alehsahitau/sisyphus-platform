@@ -75,9 +75,9 @@ def test_tool_failures_count_only_error_outcomes() -> None:
     accumulator.events_for(
         'values', _tool_message('c1', 'web_search', {'status': 'error', 'error_code': 'unavailable'})
     )
-    accumulator.events_for('values', _call('c2', 'find_candidate_evidence'))
+    accumulator.events_for('values', _call('c2', 'lookup_evidence'))
     accumulator.events_for(
-        'values', _tool_message('c2', 'find_candidate_evidence', {'status': 'error', 'error_code': 'not_found'})
+        'values', _tool_message('c2', 'lookup_evidence', {'status': 'error', 'error_code': 'not_found'})
     )
     accumulator.events_for('values', _call('c3', 'search_memory'))
     accumulator.events_for('values', _tool_message('c3', 'search_memory', {'status': 'ok'}))

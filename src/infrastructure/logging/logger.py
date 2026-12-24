@@ -1,8 +1,8 @@
 """Логирование приложения.
 
-Модуль настраивает единый логгер, читая параметры из `LoggingConfig`
-(`config/logging.toml` + env `LOG_*`). Уровень и формат по умолчанию зависят от
-профиля запуска (`APP_ENV`):
+Модуль настраивает единый логгер, читая параметры из `LoggingConfig` (env
+`LOG_*`, профиль запуска и дефолты класса; файла `config/logging.toml` нет).
+Уровень и формат по умолчанию зависят от профиля запуска (`APP_ENV`):
 
     * `local`  -> DEBUG, человекочитаемый текст;
     * остальные профили -> INFO, JSON-строки для сборщиков логов.
@@ -50,7 +50,9 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from src.infrastructure.config.app_config import detect_profile
+from src.infrastructure.logging.correlation import CORRELATION_KEYS, mask_mapping_preserving_correlation
 from src.infrastructure.logging.settings import LoggingConfig
+from src.infrastructure.logging.trace_ids import otel_trace_ids
 from src.infrastructure.masking.masker import mask_data, mask_text
 
 if TYPE_CHECKING:
@@ -164,47 +166,6 @@ def log_context(**fields: Any) -> Generator[None]:
         _LOG_CONTEXT.set(previous)
 
 
-def _extract_valid_span_ids(span: Any) -> dict[str, str]:
-    """Вернуть `trace_id` и `span_id` из объекта спана, если его контекст валиден."""
-    span_ctx = span.get_span_context() if span is not None else None
-    if span_ctx is not None and getattr(span_ctx, 'is_valid', False):
-        return {
-            'trace_id': f'{span_ctx.trace_id:032x}',
-            'span_id': f'{span_ctx.span_id:016x}',
-        }
-    return {}
-
-
-def _otel_trace_ids() -> dict[str, str]:
-    """Извлечь `trace_id` и `span_id` активного спана OpenTelemetry или LangChain/OpenInference.
-
-    Поскольку `OpenInferenceTracer` в `openinference-instrumentation-langchain` намеренно
-    не вызывает `context_api.attach()` для спанов обратных вызовов LangChain, при отсутствии
-    активного спана в контексте OTel функция дополнительно опрашивает
-    `openinference.instrumentation.langchain.get_current_span()`.
-
-    Returns:
-        Словарь с `trace_id` (32 hex) и `span_id` (16 hex) либо пустой словарь.
-    """
-    try:
-        from opentelemetry import trace as trace_api  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
-
-        ids = _extract_valid_span_ids(trace_api.get_current_span())
-        if ids:
-            return ids
-    except Exception:  # noqa: BLE001, S110 - ошибка чтения OTel не должна ломать логирование
-        pass
-
-    try:
-        from openinference.instrumentation.langchain import (  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
-            get_current_span as get_lc_span,
-        )
-
-        return _extract_valid_span_ids(get_lc_span())
-    except Exception:  # noqa: BLE001 - отсутствие пакета или контекста LangChain безопасно
-        return {}
-
-
 #: Признак того, что сбой маскирования уже показан в `sys.__stderr__`.
 _MASKING_FAILURE_REPORTED = False
 
@@ -265,9 +226,7 @@ class MaskingFilter(logging.Filter):
 
     #: Набор correlation-ключей трассировки/сессии, чьи имена не являются секретами,
     #: но чьи строковые значения всё равно проверяются контент-правилами `mask_text`.
-    _CORRELATION_KEYS: ClassVar[frozenset[str]] = frozenset(
-        {'session_id', 'thread_id', 'user_id', 'run_id', 'conversation_id', 'worker_id', 'agent'}
-    )
+    _CORRELATION_KEYS: ClassVar[frozenset[str]] = CORRELATION_KEYS
 
     def filter(self, record: logging.LogRecord) -> bool:
         """Замаскировать полезную нагрузку записи (`msg`, `args`, `extra` и `exc_info`).
@@ -310,13 +269,9 @@ class MaskingFilter(logging.Filter):
         extra_keys = [key for key in record.__dict__ if key not in self._STD_ATTRS]
         if not extra_keys:
             return
-        extra_map = {key: record.__dict__[key] for key in extra_keys if key not in self._CORRELATION_KEYS}
-        masked_map = mask_data(extra_map)
-        if isinstance(masked_map, dict):
-            record.__dict__.update(masked_map)
-        for corr_key in self._CORRELATION_KEYS:
-            if corr_key in record.__dict__ and isinstance(record.__dict__[corr_key], str):
-                record.__dict__[corr_key] = mask_text(record.__dict__[corr_key])
+        extra_map = {key: record.__dict__[key] for key in extra_keys}
+        masked_map = mask_mapping_preserving_correlation(extra_map)
+        record.__dict__.update(masked_map)
 
     @staticmethod
     def _mask_exception(record: logging.LogRecord) -> None:
@@ -371,7 +326,7 @@ class ProfileFilter(logging.Filter):
                 if key not in record.__dict__:
                     record.__dict__[key] = value
 
-        for key, value in _otel_trace_ids().items():
+        for key, value in otel_trace_ids().items():
             if key not in record.__dict__:
                 record.__dict__[key] = value
 

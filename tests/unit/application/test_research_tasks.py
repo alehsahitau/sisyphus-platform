@@ -534,33 +534,20 @@ class _EmptyResumer:
             yield RuntimeEvent(EventKind.RUN_TERMINAL, {})
 
 
-class _RecordingMemoryJobs:
-    """Фейк постановки memory jobs."""
-
-    def __init__(self) -> None:
-        self.enqueued: list[dict[str, Any]] = []
-
-    async def enqueue_from_run(self, **kwargs: Any) -> bool:
-        self.enqueued.append(kwargs)
-        return True
-
-
-async def test_worker_finalizes_task_and_skips_memory_jobs_for_research() -> None:
-    """Финал research-запуска обновляет карточку, но не ставит memory job."""
+async def test_worker_finalizes_research_task() -> None:
+    """Финал research-запуска обновляет карточку задачи."""
     stack = _stack()
     view = await stack.start.execute(user_id='user-a', title=_TITLE, question=_QUESTION)
     stored = await stack.tasks.get(view.research_task_id)
     assert stored is not None
     claimed = await stack.coordinator.claim(stored.run_id, worker_id='worker-a')
     assert claimed is not None
-    memory_jobs = _RecordingMemoryJobs()
     worker = RunWorker(
         runs=stack.coordinator,
         executor=_CompletedExecutor(),
         resumer=_EmptyResumer(),
         worker_id='worker-a',
         history=stack.history,
-        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _RecordingMemoryJobs
         terminal_hooks=(stack.progress,),
     )
 
@@ -569,7 +556,6 @@ async def test_worker_finalizes_task_and_skips_memory_jobs_for_research() -> Non
     task = await stack.tasks.get(view.research_task_id)
     assert task is not None
     assert task.status is ResearchTaskStatus.COMPLETED
-    assert memory_jobs.enqueued == []
     run = await stack.runs.get(stored.run_id)
     assert run is not None
     assert run.status is RunStatus.COMPLETED

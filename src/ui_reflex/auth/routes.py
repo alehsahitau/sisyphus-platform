@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import anyio
 from starlette.applications import Starlette
@@ -38,27 +39,34 @@ from src.application.errors import (
     WeakPasswordError,
 )
 from src.application.identity.password_reset import safe_next_path
+from src.application.runs.policy import WORKER_LOCK_KEY
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger, log_context
 from src.ui_reflex.api.router import get_api_app
 from src.ui_reflex.auth.bearer import ApiTokenAuthMiddleware
-from src.ui_reflex.auth.body_limit import AuthBodyLimitMiddleware
+from src.ui_reflex.auth.body_limit import MAX_AUTH_BODY_BYTES, auth_body_limit_policy
 from src.ui_reflex.auth.http import (
     CSRF_HEADER,
     SESSION_COOKIE,
     SESSION_COOKIE_INSECURE,
     SESSION_MAX_AGE,
     cookie_secure,
+    csrf_protected,
     error_response,
     json_body,
+    localized_error_response,
     read_session_cookie,
     retry_after_seconds,
-    same_origin,
     session_cookie_name,
+)
+from src.ui_reflex.runtime.body_limit import (
+    BodyLimitMiddleware,
+    PayloadTooLargeError,
+    read_request_body_limited,
 )
 from src.ui_reflex.runtime.framework_config import allowed_origins
 from src.ui_reflex.runtime.static_cache import StaticCacheMiddleware
-from src.ui_reflex.runtime.upload_guard import UploadSizeLimitMiddleware
+from src.ui_reflex.runtime.upload_guard import upload_body_limit_policy
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -88,9 +96,6 @@ _LAST_SCHEMA_MISMATCH: tuple[str | None, str | None] | None = None
 
 #: Последняя причина отказа worker-проверки: probe логирует переход, а не каждый тик.
 _LAST_WORKER_REASON: str | None = None
-
-#: Ключ advisory lock run-worker'а в `pg_locks` (пара `(classid, objid)`).
-_WORKER_ADVISORY_LOCK: tuple[int, int] = (72401, 21)
 
 #: Readiness worker-а: ожидание в очереди, просроченные lease и наличие advisory lock.
 _WORKER_HEALTH_SQL = """
@@ -167,11 +172,9 @@ def _drop_cookie(response: JSONResponse) -> None:
         response.delete_cookie(name, path='/', httponly=True, secure=cookie_secure(), samesite='lax')
 
 
+@csrf_protected
 async def _authenticate_credentials(request: Request) -> Response:
     """Проверить пароль и выдать HttpOnly-cookie с opaque-сессией."""
-    if not same_origin(request):
-        _log.warning('auth: вход отклонён CSRF-барьером')
-        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     body = await json_body(request)
     username = str(body.get('username') or '').strip()
     password = str(body.get('password') or '')
@@ -187,7 +190,7 @@ async def _authenticate_credentials(request: Request) -> Response:
         _log.warning('auth: вход не выполнен', extra={'error_type': type(exc).__name__})
         return error_response(503, 'auth_unavailable', 'Сервис авторизации недоступен. Проверьте PostgreSQL и `.env`.')
     if session is None:
-        return error_response(401, 'invalid_credentials', 'Неверный логин или пароль.')
+        return localized_error_response(request.scope, 401, 'invalid_credentials')
     response = JSONResponse({'ok': True, 'expires_at': _isoformat(session.expires_at)})
     _issue_cookie(response, session.token)
     with _auth_log_context(session.user.user_id):
@@ -195,11 +198,9 @@ async def _authenticate_credentials(request: Request) -> Response:
     return response
 
 
+@csrf_protected
 async def _register(request: Request) -> Response:  # noqa: PLR0911 - граница HTTP: свой ответ на каждый класс отказа
     """Создать аккаунт и сразу выдать HttpOnly-сессию."""
-    if not same_origin(request):
-        _log.warning('auth: регистрация отклонена CSRF-барьером')
-        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     body = await json_body(request)
     username = str(body.get('username') or '').strip()
     password = str(body.get('password') or '')
@@ -234,29 +235,95 @@ async def _register(request: Request) -> Response:  # noqa: PLR0911 - грани
     return response
 
 
+def _normalized_origin(origin: str) -> tuple[str, str, int] | None:
+    """Разобрать разрешённый origin в `(scheme, host, port)` с дефолтным портом."""
+    parts = urlsplit(origin.strip())
+    host = (parts.hostname or '').rstrip('.').casefold()
+    if parts.scheme not in {'http', 'https'} or not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if parts.scheme == 'https' else 80
+    return (parts.scheme, host, port)
+
+
+def _matching_allowed_origin(
+    allowed: frozenset[str],
+    *,
+    scheme: str,
+    host: str,
+    port: int | None,
+) -> str | None:
+    """Найти единственный разрешённый origin по схеме и хосту запроса.
+
+    Порт из `Host` сверяется явно; если reverse proxy его срезал (`Host $host`),
+    порт восстанавливается из allowlist только при однозначном совпадении.
+    Несколько разрешённых портов на тот же хост — отказ, а не догадка.
+    """
+    matches: list[str] = []
+    for origin in sorted(allowed):
+        parsed = _normalized_origin(origin)
+        if parsed is None:
+            continue
+        allowed_scheme, allowed_host, allowed_port = parsed
+        if allowed_scheme != scheme or allowed_host != host:
+            continue
+        if port is not None and allowed_port != port:
+            continue
+        matches.append(origin)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _forwarded_allowed_origin(request: Request, allowed: frozenset[str], host: str) -> str | None:
+    """Восстановить origin за reverse proxy, срезающим порт в `Host`."""
+    forwarded_proto = (request.headers.get('x-forwarded-proto') or '').split(',', 1)[0].strip().lower()
+    forwarded_scheme = forwarded_proto if forwarded_proto in {'http', 'https'} else ''
+    try:
+        explicit_port = request.url.port
+    except ValueError:
+        return None
+    if not forwarded_scheme and explicit_port is None:
+        # Без сигнала доверенного прокси порт не угадываем: точный origin уже проверен.
+        return None
+    scheme = forwarded_scheme or request.url.scheme
+    return _matching_allowed_origin(allowed, scheme=scheme, host=host, port=explicit_port)
+
+
 def _canonical_reset_base_url(request: Request) -> str | None:
-    """Канонический origin для reset-ссылки, не зависящий от заголовка Host.
+    """Канонический origin для reset-ссылки, не зависящий от подменённого `Host`.
 
     Приоритет — настроенный `UiConfig.brand.public_base_url`. Без него
-    принимается только origin запроса, входящий в effective CORS/CSRF
-    allowlist: подмена `Host` иначе увела бы ссылку восстановления на чужой
-    домен.
+    принимаются только origin'ы из effective `allowed_origins()`: точный origin
+    запроса, затем проверенный браузерный `Origin` с тем же хостом. За reverse
+    proxy, который срезает порт в `Host`, схема берётся из `X-Forwarded-Proto`,
+    а порт — из единственного разрешённого origin с тем же хостом; чужой `Host`
+    или неоднозначный allowlist дают `None`.
     """
     from src.infrastructure.config.ui import UiConfig  # noqa: PLC0415 - конфиг читается на границе запроса
 
     public = UiConfig.load().brand.public_base_url.strip()
     if public:
         return public
+    allowed = allowed_origins()
     url = request.url
-    candidate = f'{url.scheme}://{url.netloc}'
-    return candidate if candidate in allowed_origins() else None
+    host = (url.hostname or '').rstrip('.').casefold()
+    if not host:
+        return None
+    direct = f'{url.scheme}://{url.netloc}'
+    if direct in allowed:
+        return direct
+    origin = (request.headers.get('origin') or '').strip()
+    if origin in allowed and (urlsplit(origin).hostname or '').rstrip('.').casefold() == host:
+        return origin
+    return _forwarded_allowed_origin(request, allowed, host)
 
 
-async def _request_password_reset(request: Request) -> Response:  # noqa: PLR0911 - граница HTTP: свой ответ на каждый отказ
+@csrf_protected
+async def _request_password_reset(request: Request) -> Response:
     """Запросить ссылку восстановления с единым ответом для любого аккаунта."""
-    if not same_origin(request):
-        _log.warning('auth: запрос восстановления отклонён CSRF-барьером')
-        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     base_url = _canonical_reset_base_url(request)
     if base_url is None:
         _log.warning('auth: запрос восстановления отклонён: origin вне allowlist')
@@ -287,11 +354,9 @@ async def _request_password_reset(request: Request) -> Response:  # noqa: PLR091
     return JSONResponse(payload)
 
 
+@csrf_protected
 async def _reset_password(request: Request) -> Response:
     """Сменить пароль по одноразовому токену и снять cookie текущей сессии."""
-    if not same_origin(request):
-        _log.warning('auth: сброс пароля отклонён CSRF-барьером')
-        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     body = await json_body(request)
     token = str(body.get('token') or '').strip()
     password = str(body.get('password') or '')
@@ -313,11 +378,9 @@ async def _reset_password(request: Request) -> Response:
     return response
 
 
+@csrf_protected
 async def _logout(request: Request) -> Response:
     """Отозвать сессию на сервере и удалить cookie."""
-    if not same_origin(request):
-        _log.warning('auth: выход отклонён CSRF-барьером')
-        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     token = read_session_cookie(request.headers.get('cookie') or '')
     user_id = ''
     if token:
@@ -466,8 +529,8 @@ async def _probe_worker_health(handle: Any) -> _WorkerHealth:
                 now,
                 now,
                 now,
-                _WORKER_ADVISORY_LOCK[0],
-                _WORKER_ADVISORY_LOCK[1],
+                WORKER_LOCK_KEY[0],
+                WORKER_LOCK_KEY[1],
             ),
         )
         row = await cur.fetchone()
@@ -593,44 +656,34 @@ async def _readyz(_request: Request) -> JSONResponse:
 
 
 async def _read_audio_body(request: Request, limit: int) -> bytes:
-    """Прочитать тело записи, не доверяя `Content-Length`.
-
-    Стрим обрывается на пределе: иначе клиент без заголовка длины заставил бы
-    сервер принять сколько угодно байт до проверки размера.
-    """
-    declared = request.headers.get('content-length')
-    if declared and declared.isdigit() and int(declared) > limit:
-        raise SpeechRejectedError('too_large', 'Запись слишком большая.')
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in request.stream():
-        total += len(chunk)
-        if total > limit:
-            raise SpeechRejectedError('too_large', 'Запись слишком большая.')
-        chunks.append(chunk)
-    return b''.join(chunks)
+    """Прочитать тело записи через общий потоковый лимит."""
+    return await read_request_body_limited(
+        request,
+        max_bytes=limit,
+        log=_log,
+        invalid_length_event='речь: Content-Length не число',
+    )
 
 
-async def _transcribe(request: Request) -> Response:  # noqa: PLR0911 - граница HTTP: свой ответ на каждый класс отказа
+@csrf_protected
+async def _transcribe(request: Request) -> Response:  # noqa: PLR0911 - у каждого класса отказа свой HTTP-статус
     """Распознать голосовую запись владельца сессии и вернуть текст.
 
     Роут только читает запись и ничего не пишет: аудио живёт в памяти одного
     запроса, текст попадает в поле ввода и уходит агенту лишь после отправки.
     Инференс блокирует поток, поэтому выполняется в рабочем потоке.
     """
-    if not same_origin(request):
-        _log.warning('речь: запрос отклонён CSRF-барьером')
-        return error_response(403, 'csrf_rejected', 'Запрос отклонён.')
     container = get_app_container()
     token = read_session_cookie(request.headers.get('cookie') or '')
     try:
         principal = await container.auth_service.resolve(token) if token else None
     except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
         _log.warning('речь: сессия не проверена', extra={'error_type': type(exc).__name__})
-        return error_response(503, 'auth_unavailable', 'Сервис авторизации недоступен. Попробуйте позже.')
+        return localized_error_response(request.scope, 503, 'auth_unavailable')
     if principal is None:
         _log.warning('речь: запрос без действующей сессии')
-        return error_response(401, 'unauthenticated', 'Войдите, чтобы использовать голосовой ввод.')
+        return localized_error_response(request.scope, 401, 'unauthenticated')
+    locale = str(getattr(principal, 'locale', '') or '')
     with _auth_log_context(principal.user_id):
         transcriber = container.transcription_service
         limit = transcriber.max_audio_bytes
@@ -639,19 +692,54 @@ async def _transcribe(request: Request) -> Response:  # noqa: PLR0911 - гран
             text = await anyio.to_thread.run_sync(
                 functools.partial(transcriber.transcribe, audio, content_type=request.headers.get('content-type') or '')
             )
+        except PayloadTooLargeError as exc:
+            _log.warning(
+                'речь: запись превысила лимит',
+                extra={
+                    'code': 'too_large',
+                    'http_status': 413,
+                    'stage': exc.stage,
+                    'size_bytes': exc.size,
+                    'content_type': request.headers.get('content-type', ''),
+                },
+            )
+            return localized_error_response(
+                request.scope,
+                413,
+                'too_large',
+                connection_close=True,
+                principal_locale=locale,
+            )
         except SpeechUnavailableError:
             _log.warning('речь: распознавание недоступно')
-            return error_response(503, 'speech_unavailable', 'Распознавание речи недоступно.')
+            return localized_error_response(
+                request.scope,
+                503,
+                'speech_unavailable',
+                principal_locale=locale,
+            )
         except SpeechRejectedError as exc:
-            status = {'unsupported_audio': 415, 'too_large': 413, 'too_long': 413}.get(exc.code, exc.http_status)
+            # Статус отказа задаёт контракт исключения (IO-блок заполняет
+            # instance `http_status` по коду записи), локальной карты нет.
+            status = int(getattr(exc, 'http_status', 422))
             _log.warning(
                 'речь: запись отклонена',
                 extra={'code': exc.code, 'content_type': request.headers.get('content-type', '')},
             )
-            return error_response(status, exc.code, exc.message)
+            return localized_error_response(
+                request.scope,
+                status,
+                exc.code,
+                principal_locale=locale,
+            )
         except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
             _log.error('речь: распознавание не выполнено', extra={'error_type': type(exc).__name__}, exc_info=True)
-            return error_response(503, 'speech_unavailable', 'Распознавание речи недоступно.')
+            return localized_error_response(
+                request.scope,
+                503,
+                'speech_unavailable',
+                principal_locale=locale,
+            )
     response = JSONResponse({'ok': True, 'text': text})
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -682,11 +770,15 @@ def build_auth_app(*, api_app: Starlette | None = None) -> Starlette:
             Route('/readyz', _readyz, methods=['GET']),
         ],
     )
-    # JSON-тела `/auth/*` ограничиваются отдельным middleware: они маленькие, и
-    # потоковый лимит не должен зависеть от `_json_body`/обработчиков.
-    app.add_middleware(AuthBodyLimitMiddleware)
-    # Лимит тела действует на смонтированный Reflex-backend, включая `/_upload`.
-    app.add_middleware(UploadSizeLimitMiddleware)
+    # Единая таблица лимитов: JSON `/auth/*` читается заранее, `/_upload`
+    # ограничивается транзитом до парсинга multipart.
+    app.add_middleware(
+        BodyLimitMiddleware,
+        policies=(
+            auth_body_limit_policy(max_bytes=MAX_AUTH_BODY_BYTES),
+            upload_body_limit_policy(),
+        ),
+    )
     # Политика кэша внешняя по отношению к лимиту: отказ 413 тоже должен уйти
     # `no-store`, иначе прокси закрепит негативный ответ загрузки.
     app.add_middleware(StaticCacheMiddleware)

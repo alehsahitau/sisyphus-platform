@@ -24,10 +24,7 @@ from src.ui_reflex.workspace.components.mcp import (
     _mcp_server_card,
     _mcp_tool_row,
 )
-from src.ui_reflex.workspace.components.memory import (
-    _memory_card,
-    _memory_content,
-)
+from src.ui_reflex.workspace.components.memory import _memory_content
 from src.ui_reflex.workspace.components.research import research_content
 from src.ui_reflex.workspace.components.review import _review_content
 from src.ui_reflex.workspace.components.settings import (
@@ -73,7 +70,6 @@ __all__ = [
     '_mcp_content',
     '_mcp_server_card',
     '_mcp_tool_row',
-    '_memory_card',
     '_memory_content',
     '_nav_item',
     '_notice',

@@ -16,6 +16,7 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from src.application.errors import ApplicationError, ForbiddenError, InvalidCommandError, SourceUnavailableError
+from src.application.search.limits import MAX_SEARCH_DOMAINS, MAX_SEARCH_QUERY_CHARS, Freshness
 from src.bootstrap.tools.tool_envelope import fail_envelope as _fail, ok_envelope as _ok
 from src.domain.net_policy import MAX_URL_CHARS
 from src.infrastructure.logging import get_logger
@@ -103,10 +104,14 @@ def build_fetch_document_tool(*, web: PublicWebPort) -> StructuredTool:
 class SearchArgs(BaseModel):
     """Аргументы `search_public_web`."""
 
-    # 2000 — верхняя граница поля конфига; реальный предел (`max_query_chars`,
+    # Верхняя граница поля конфига; реальный предел (`max_query_chars`,
     # по умолчанию 300) проверяет сервис, потому что инструмент не единственный вход.
-    query: str = Field(min_length=2, max_length=2000, description='Поисковый запрос без персональных данных.')
-    freshness: Literal['any', 'week', 'month', 'year'] = Field(
+    query: str = Field(
+        min_length=2,
+        max_length=MAX_SEARCH_QUERY_CHARS,
+        description='Поисковый запрос без персональных данных.',
+    )
+    freshness: Freshness = Field(
         default='any',
         description='Окно свежести: any, week, month, year.',
     )
@@ -116,7 +121,7 @@ class SearchArgs(BaseModel):
     )
     include_domains: list[str] = Field(
         default_factory=list,
-        max_length=5,
+        max_length=MAX_SEARCH_DOMAINS,
         description='До пяти доменов, если нужен только конкретный источник.',
     )
 
@@ -146,7 +151,7 @@ def build_search_tool(
     async def search_public_web(  # noqa: PLR0911 - каждый отказ маппится в отдельный envelope
         config: RunnableConfig,
         query: str,
-        freshness: Literal['any', 'week', 'month', 'year'] = 'any',
+        freshness: Freshness = 'any',
         include_domains: list[str] | None = None,
         search_type: Literal['web', 'wikipedia'] = 'web',
     ) -> dict[str, Any]:
@@ -156,7 +161,9 @@ def build_search_tool(
             return _fail('unauthenticated', 'Не удалось определить пользователя.')
         if not conversation_id:
             return _fail('invalid_argument', 'Поиск доступен только внутри разговора.')
-        domains = tuple(str(item).strip().lower() for item in (include_domains or []) if str(item).strip())[:5]
+        domains = tuple(str(item).strip().lower() for item in (include_domains or []) if str(item).strip())[
+            :MAX_SEARCH_DOMAINS
+        ]
         try:
             response = await service.search(
                 conversation_id=conversation_id,

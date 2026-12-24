@@ -1,9 +1,10 @@
-"""Политика UI-адаптера Reflex (`config/reflex.toml`, префикс `SISYPHUS_REFLEX_`).
+"""Политика UI-адаптера Reflex (`SISYPHUS_REFLEX_`, дефолты класса).
 
 Модуль описывает только поведение адаптера — частоту чтения durable-журнала и
 размер истории разговоров. Поля `rx.Config` (сеть, CORS, state manager,
 plugins) остаются на границе `rxconfig.py`: смешивать runtime-настройки
-framework и прикладную политику в одном файле нельзя.
+framework и прикладную политику в одном файле нельзя. TOML-файла нет
+(`config_files = ()`): стенд переопределяет значения через env.
 
 Reflex здесь не импортируется: значения — обычные данные.
 """
@@ -149,7 +150,7 @@ class ReflexSettings(BaseAppConfig):
     """Настройки UI-адаптера, не являющиеся полями `rx.Config`."""
 
     model_config = BaseAppConfig.build_config(env_prefix='SISYPHUS_REFLEX_')
-    config_files: ClassVar[tuple[str, ...]] = ('config/reflex.toml',)
+    config_files: ClassVar[tuple[str, ...]] = ()
 
     schema_version: Literal[1] = 1
     follower: FollowerSection = Field(default_factory=FollowerSection)

@@ -12,11 +12,12 @@ prompts/
 ├── registry.py    # PromptTemplateSpec, PromptRegistry,
 │                  # isolate_untrusted_block, isolate_user_request,
 │                  # compose_runtime_user_prompt, prompt_trace_context,
-│                  # default_prompt_registry
+│                  # load_configured_subagent_prompts, default_prompt_registry
 └── system/        # md-шаблоны системных промптов (источник текста)
     ├── assistant.md
     ├── support_assistant.md
     ├── research_assistant.md
+    ├── memory_curator.md
     └── subagents/workers/{code_worker,data_analyst,doc_analyst,integration_worker}.md
 ```
 
@@ -48,21 +49,27 @@ md-файла с поднятием `version` в frontmatter.
 содержат плейсхолдеров). `PromptRegistry` регистрирует и выдаёт шаблон по
 имени и опциональной версии. `default_prompt_registry()` регистрирует
 продуктовые агенты под именами `platform.<stem>` (`assistant`,
-`support_assistant`, `research_assistant`): тело и версия берутся из
-`system/<stem>.md`, собственной копии текста реестр не хранит.
+`support_assistant`, `research_assistant`, `memory_curator`): тело и версия
+берутся из `system/<stem>.md`, собственной копии текста реестр не хранит.
 
 ## Промпты субагентов
 
-Дефолт субагента — `SubAgentSpec.system_prompt`. Sandbox-воркеры
-(`registry/workers.py`) держат шаблоны в `system/subagents/workers/<stem>.md`;
-остальные субагенты задают промпт в декларации спеки (при появлении шаблон
-живёт в `system/subagents/<parent>/<stem>.md`). Переопределение задаётся в
-`[subagent_prompts]` (`config/agents.toml`) по ключу `<agent>/<subagent>` и
-регистрируется в тот же `PromptRegistry` (`register_subagent_prompt` /
-`subagent_prompt`). `register_default_specs` загружает конфигурацию и
-отвергает неизвестный ключ: опечатка или запись на несуществующего субагента —
-ошибка сборки, а не тихий фолбэк. Проверка покрывает `DEFAULT_PRODUCT_SPECS`
-(пары `<agent>/<subagent>`). Без записи поведение не меняется.
+Дефолт субагента — `SubAgentSpec.system_prompt`, загруженный из
+`system/subagents/<parent>/<stem>.md` спекой. Sandbox-воркеры
+(`registry/workers.py`) держат шаблоны в `system/subagents/workers/<stem>.md`.
+Переопределение задаётся в `[subagent_prompts]` (`config/agents.toml`) по ключу
+`<agent>/<subagent>` и регистрируется в тот же `PromptRegistry`
+(`register_subagent_prompt` / `subagent_prompt_spec` /
+`replace_subagent_prompts`). `load_configured_subagent_prompts` атомарно
+заменяет снимок override'ов (сначала валидирует все записи): ключ, удалённый
+из конфигурации при reload, исчезает, а ошибка не оставляет реестр
+полусобранным. `register_default_specs` загружает конфигурацию и отвергает
+неизвестный ключ (`DEFAULT_PRODUCT_SPECS`, пары `<agent>/<subagent>`):
+опечатка или запись на несуществующего субагента — ошибка сборки, а не тихий
+фолбэк. Переопределение попадает в `resolved_prompt_template` эффективной
+спеки, поэтому `prompt_template`, `_base_metadata` и live-спан получают
+реальные `prompt.name = <agent>/<subagent>` и `prompt.version` (`1.0.0` для
+конфигурационного текста), а не `unversioned`.
 
 Git остаётся первичным источником истины (код-ревью и тесты); Phoenix может
 использоваться как реестр версий в рантайме. Отсутствие коллектора не должно
@@ -74,11 +81,12 @@ Git остаётся первичным источником истины (ко�
   `<user_request trust_level="user_request">`.
 - `isolate_untrusted_block(label, text)` — в
   `<{label} trust_level="untrusted_data">` с экранированием закрывающего тега.
-- `compose_runtime_user_prompt(user_message)` — live-путь `RegistryRunExecutor`:
-  канал инструкций человека отделён от данных.
-- `compose_runtime_user_prompt(user_message, memory_context=...)` — live-путь
-  `RegistryRunExecutor`: канал инструкций человека отделён от данных
-  (контекст памяти идёт изолированным блоком).
+- `compose_runtime_user_prompt(user_message, *, memory_context=None)` — live-путь
+  `RegistryRunExecutor`: канал инструкций человека отделён от данных. При
+  активной файловой памяти туда же передаётся `memory_context` (ядро `MEMORY.md`
+  из `FileMemoryContext`) отдельным блоком
+  `<memory_context trust_level="untrusted_data">`; продуктовая память идёт в
+  system prompt статическим `<product_memory trust_level="reference_data">`.
 
 Системный промпт никогда не является единственным барьером: критические
 операции (запись в память, выбор агента, доступ к чужим данным) валидируются

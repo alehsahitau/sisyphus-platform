@@ -50,35 +50,23 @@ from src.application.mcp.dto import (
     UserMCPServersQuery,
 )
 from src.application.mcp.service import UserMCPPolicy, UserMCPService
-from src.application.memory.dto import (
-    ConfirmMemoryCommand,
-    DeleteMemoryCommand,
-    ForgetAllMemoryCommand,
-    ListMemoriesQuery,
-    ProposeMemoryCommand,
-    RejectMemoryCommand,
-    ReviseMemoryCommand,
-    SearchMemoryQuery,
-    SetMemoryControlsCommand,
-    SetPinnedCommand,
-)
-from src.application.memory.jobs import MemoryJobService
-from src.application.memory.service import MemoryPolicy, MemoryService
+from src.application.memory_workspace.inbox import MemoryInboxService
+from src.application.memory_workspace.policy import FileMemoryPolicy
+from src.application.memory_workspace.service import MemoryWorkspaceService
 from src.application.notifications.queries import CountUnreadNotificationsQuery, ListNotificationsQuery
 from src.application.notifications.service import NotificationPolicy, NotificationService
 from src.application.search.dto import SearchResult
 from src.application.search.service import SearchPolicy, WebSearchService
+from src.application.user_skills import UserSkillFields, UserSkillsService
 from src.domain.goal import GoalArtifactType
 from src.domain.mcp import DiscoveredMCPTool
-from src.domain.memory import AssertionMode, MemoryOrigin, MemoryStatus, ScopeType
 from src.domain.notification import NotificationKind
 from src.infrastructure.persistence import (
     PostgresAccountData,
     PostgresConversationRepository,
     PostgresConversationShareRepository,
     PostgresGoalRepository,
-    PostgresMemoryJobRepository,
-    PostgresMemoryRepository,
+    PostgresMemoryWorkspaceRepository,
     PostgresMessageFeedbackRepository,
     PostgresNotificationRepository,
     PostgresUserLLMProviderRepository,
@@ -87,6 +75,32 @@ from src.infrastructure.persistence import (
 )
 
 _NOW = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+
+
+class _MemoryContent:
+    """In-memory content plane для control plane ACL-проверок памяти."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, str] = {}
+
+    async def read_content(self, key: str) -> str | None:
+        return self.objects.get(key)
+
+    async def write_content(self, key: str, text: str) -> None:
+        self.objects[key] = text
+
+    async def delete(self, key: str) -> bool:
+        return self.objects.pop(key, None) is not None
+
+    async def delete_prefix(self, prefix: str) -> int:
+        keys = [key for key in self.objects if key.startswith(prefix)]
+        for key in keys:
+            del self.objects[key]
+        return len(keys)
+
+    async def list_keys(self, prefix: str) -> list[str]:
+        return sorted(key for key in self.objects if key.startswith(prefix))
+
 
 #: Пользовательские таблицы и способ отобрать строки только текущего namespace.
 #: Все запросы строятся по этой константе; внешние пользователи не затрагиваются.
@@ -112,11 +126,15 @@ _SNAPSHOT_TABLES: tuple[tuple[str, str], ...] = (
     ('goals', 't.user_id = ANY(%s)'),
     ('goal_runs', 't.goal_id IN (SELECT g.goal_id FROM app.goals g WHERE g.user_id = ANY(%s))'),
     ('notifications', 't.user_id = ANY(%s)'),
-    ('memories', 't.user_id = ANY(%s)'),
-    ('memory_user_state', 't.user_id = ANY(%s)'),
-    ('memory_events', 't.user_id = ANY(%s)'),
-    ('memory_jobs', 't.user_id = ANY(%s)'),
-    ('memory_suppressions', 't.user_id = ANY(%s)'),
+    (
+        'conversation_forks',
+        't.conversation_id IN (SELECT c.conversation_id FROM app.conversations c WHERE c.user_id = ANY(%s))',
+    ),
+    ('memory_workspace_state', 't.user_id = ANY(%s)'),
+    ('memory_workspace_revisions', 't.user_id = ANY(%s)'),
+    ('memory_inbox', 't.user_id = ANY(%s)'),
+    ('memory_workspace_events', 't.user_id = ANY(%s)'),
+    ('memory_curation_jobs', 't.user_id = ANY(%s)'),
     ('mcp_servers', 't.user_id = ANY(%s)'),
     ('mcp_server_tools', 't.server_id IN (SELECT s.server_id FROM app.mcp_servers s WHERE s.user_id = ANY(%s))'),
     ('mcp_call_events', 't.user_id = ANY(%s)'),
@@ -437,13 +455,13 @@ class SimpleRuns:
         return None
 
 
-def test_acl_memory_records_and_jobs_on_postgres(
+def test_acl_memory_workspace_inbox_and_skills_on_postgres(
     run_namespace: Any,
     pg_pool_factory: Any,
     cleanup_registry: Any,
     selector_run: Any,
 ) -> None:
-    """B не подтверждает/не меняет чужие записи памяти; job A остаётся нетронутой."""
+    """A владеет файлами памяти, inbox и скиллами; B и аноним их не читают и не меняют."""
     ns = run_namespace
     a_user = ns.user('memory-a')
     b_user = ns.user('memory-b')
@@ -453,129 +471,59 @@ def test_acl_memory_records_and_jobs_on_postgres(
         try:
             await _create_users(pool, a_user, b_user)
             _register_cleanup(cleanup_registry, a_user, b_user)
-            repository = PostgresMemoryRepository(pool=pool)
-            jobs_repo = PostgresMemoryJobRepository(pool=pool)
-            service = MemoryService(
+            content = _MemoryContent()
+            repository = PostgresMemoryWorkspaceRepository(pool=pool)
+            policy = FileMemoryPolicy(enabled=True)
+            workspace = MemoryWorkspaceService(
                 repository=repository,
-                jobs=jobs_repo,
-                policy=MemoryPolicy(
-                    read_enabled=True,
-                    write_enabled=True,
-                    pinned_enabled=True,
-                    episodic_enabled=True,
-                    semantic_candidates_enabled=True,
-                    procedural_enabled=True,
-                ),
+                content=content,
+                policy=policy,
                 clock=lambda: _NOW,
             )
-            candidate_a = await service.propose(
-                ProposeMemoryCommand(
-                    user_id=a_user,
-                    slot_key='task.output_format',
-                    value='markdown',
-                    origin_type=MemoryOrigin.USER_MESSAGE,
-                    assertion_mode=AssertionMode.EXPLICIT,
-                    scope_type=ScopeType.GLOBAL,
-                    source_segment_id=ns.name('seg-a'),
-                )
-            )
-            active_a = await service.confirm(ConfirmMemoryCommand(user_id=a_user, memory_id=candidate_a.memory_id))
-            candidate_a2 = await service.propose(
-                ProposeMemoryCommand(
-                    user_id=a_user,
-                    slot_key='communication.language',
-                    value='ru',
-                    origin_type=MemoryOrigin.USER_MESSAGE,
-                    assertion_mode=AssertionMode.EXPLICIT,
-                    scope_type=ScopeType.GLOBAL,
-                    source_segment_id=ns.name('seg-a2'),
-                )
-            )
-            await service.set_pinned(SetPinnedCommand(user_id=a_user, memory_id=active_a.memory_id, pinned=True))
-            candidate_b = await service.propose(
-                ProposeMemoryCommand(
-                    user_id=b_user,
-                    slot_key='task.output_format',
-                    value='office',
-                    origin_type=MemoryOrigin.USER_MESSAGE,
-                    assertion_mode=AssertionMode.EXPLICIT,
-                    scope_type=ScopeType.GLOBAL,
-                    source_segment_id=ns.name('seg-b'),
-                )
-            )
-            active_b = await service.confirm(ConfirmMemoryCommand(user_id=b_user, memory_id=candidate_b.memory_id))
-            items_a, _, status_a = await service.search(SearchMemoryQuery(user_id=a_user, query='markdown'))
-            assert status_a == 'ok'
-            assert [item.memory_id for item in items_a] == [active_a.memory_id]
-            assert candidate_a2.status is MemoryStatus.CANDIDATE
-            assert active_b.user_id == b_user
-            job_service = MemoryJobService(
-                jobs=jobs_repo,
-                memory=service,
-                history=cast('Any', None),
-                extractor=cast('Any', None),
-                clock=lambda: _NOW,
-            )
-            assert await job_service.enqueue_from_run(user_id=a_user, run_id=ns.run('memory-a')) is True
-            assert await job_service.enqueue_from_run(user_id=b_user, run_id=ns.run('memory-b')) is True
-            items_b, _, _ = await service.search(SearchMemoryQuery(user_id=b_user, query='markdown'))
-            assert all(item.memory_id != active_a.memory_id for item in items_b)
-            assert all(item.content != active_a.content for item in items_b)
-            listed_b = await service.list_memories(ListMemoriesQuery(user_id=b_user))
-            assert all(item.memory_id != active_a.memory_id for item in listed_b)
+            inbox = MemoryInboxService(repository=repository, content=content, policy=policy, clock=lambda: _NOW)
+            skills = UserSkillsService(content, policy)
 
-            before = await _snapshot(pool, user_ids=[a_user, b_user])
+            saved = await workspace.save_file(a_user, path='MEMORY.md', content='# A', expected_revision=None)
+            assert saved.files == {'MEMORY.md': '# A'}
+            note = await inbox.add_note(a_user, 'заметка A')
+            fields = UserSkillFields(
+                name='План интервью',
+                description='Готовит вопросы к интервью.',
+                when_to_use='Перед интервью',
+                when_not_to_use='Нет данных',
+                steps=('Собрать факты',),
+                boundaries='Не менять заметки',
+                verification='Сверить с фактами',
+            )
+            skill = await skills.save_skill(a_user, fields=fields)
 
+            state_b = await workspace.get_state(b_user)
+            assert state_b.active_revision is None
+            assert (await workspace.get_snapshot(b_user)).files == {}
+            assert await inbox.list_items(b_user) == []
+            assert await skills.list_skills(b_user) == []
             with pytest.raises(NotFoundError):
-                await service.confirm(ConfirmMemoryCommand(user_id=b_user, memory_id=candidate_a2.memory_id))
+                await inbox.discard(b_user, note.inbox_id)
             with pytest.raises(NotFoundError):
-                await service.revise(
-                    ReviseMemoryCommand(
-                        user_id=b_user,
-                        memory_id=active_a.memory_id,
-                        expected_revision=active_a.revision,
-                        content='hacked',
-                    )
-                )
-            with pytest.raises(NotFoundError):
-                await service.reject(RejectMemoryCommand(user_id=b_user, memory_id=candidate_a2.memory_id))
-            with pytest.raises(NotFoundError):
-                await service.set_pinned(SetPinnedCommand(user_id=b_user, memory_id=active_a.memory_id, pinned=False))
-            with pytest.raises(NotFoundError):
-                await service.delete(DeleteMemoryCommand(user_id=b_user, memory_id=active_a.memory_id))
+                await skills.delete_skill(b_user, skill.skill_id)
+
+            await workspace.forget_all(b_user)
+            assert (await workspace.get_snapshot(a_user)).files == {'MEMORY.md': '# A'}
+            assert [item.inbox_id for item in await inbox.list_items(a_user)] == [note.inbox_id]
+            assert [item.skill_id for item in await skills.list_skills(a_user)] == [skill.skill_id]
 
             with pytest.raises(InvalidCommandError):
-                await service.propose(
-                    ProposeMemoryCommand(
-                        user_id='',
-                        slot_key='task.output_format',
-                        value='markdown',
-                        origin_type=MemoryOrigin.USER_MESSAGE,
-                        assertion_mode=AssertionMode.EXPLICIT,
-                        scope_type=ScopeType.GLOBAL,
-                        source_segment_id=ns.name('seg-anon'),
-                    )
-                )
+                await workspace.get_state('')
             with pytest.raises(InvalidCommandError):
-                await service.confirm(ConfirmMemoryCommand(user_id='', memory_id=active_a.memory_id))
+                await workspace.save_file('', path='MEMORY.md', content='x', expected_revision=None)
             with pytest.raises(InvalidCommandError):
-                await service.delete(DeleteMemoryCommand(user_id='', memory_id=active_a.memory_id))
+                await inbox.add_note('', 'note')
             with pytest.raises(InvalidCommandError):
-                await service.forget_all(ForgetAllMemoryCommand(user_id=''))
+                await inbox.list_items('')
             with pytest.raises(InvalidCommandError):
-                await service.set_controls(SetMemoryControlsCommand(user_id='', read_paused=True, write_paused=True))
+                await skills.save_skill('', fields=fields)
             with pytest.raises(InvalidCommandError):
-                await service.search(SearchMemoryQuery(user_id='', query='markdown'))
-            with pytest.raises(InvalidCommandError):
-                await service.list_memories(ListMemoriesQuery(user_id=''))
-            with pytest.raises(InvalidCommandError):
-                await service.build_context(user_id='')
-
-            assert await _snapshot(pool, user_ids=[a_user, b_user]) == before
-            # B может забыть собственную память, но sentinel A и job A не меняются.
-            a_before = await _snapshot(pool, user_ids=[a_user])
-            await service.forget_all(ForgetAllMemoryCommand(user_id=b_user))
-            assert await _snapshot(pool, user_ids=[a_user]) == a_before
+                await skills.list_skills('')
         finally:
             await pool.close()
 

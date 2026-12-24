@@ -2,8 +2,28 @@
 
 from __future__ import annotations
 
+import os
+from typing import TYPE_CHECKING
+
+import pytest
 from scripts._errors import sanitize_error
+from scripts.ops import production_preflight
 from scripts.ops.production_preflight import evaluate_env, evaluate_replication, evaluate_settings
+
+from src.infrastructure.config.env import load_env_files
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+
+@pytest.fixture(autouse=True)
+def _restore_process_env() -> Iterator[None]:
+    """Dotenv-загрузчик пишет в `os.environ`: вернуть окружение после теста."""
+    snapshot = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(snapshot)
 
 
 def _valid_env() -> dict[str, str]:
@@ -13,6 +33,11 @@ def _valid_env() -> dict[str, str]:
         'SISYPHUS_SESSION_COOKIE_SECURE': '1',
         'REFLEX_SECRET_KEY': '0123456789abcdef' * 4,
         'APPLICATION_KEY': 'prod-master-passphrase',
+        'PERSISTENCE_AUTO_SETUP': 'false',
+        'STORAGE_BACKEND': 's3',
+        'STORAGE_ALLOW_DB_FALLBACK': 'false',
+        'STORAGE_S3__ENDPOINT_URL': 'http://s3:8333',
+        'STORAGE_S3__BUCKET': 'sisyphus-files',
         'STORAGE_S3__ACCESS_KEY': 'prod-s3-access',
         'STORAGE_S3__SECRET_KEY': 'prod-s3-secret',
         'SISYPHUS_S3_ACCESS_KEY': 'prod-s3-access',
@@ -137,7 +162,7 @@ def test_session_cookie_must_be_explicitly_secure() -> None:
 
 
 def test_phoenix_cannot_be_optional_in_prod() -> None:
-    """Явный required=false при включённом Phoenix отключает ветку отказа."""
+    """Явный required=false при включённом Phoenix отключает ветку отказа worker'а."""
     env = {
         **_valid_env(),
         'PHOENIX_ENABLED': 'true',
@@ -148,6 +173,31 @@ def test_phoenix_cannot_be_optional_in_prod() -> None:
 
     statuses = {item['check']: item['status'] for item in evaluate_env(env)}
     assert statuses['phoenix_required'] == 'blocked'
+
+
+def test_phoenix_ui_service_can_be_optional_in_prod(tmp_path: Path) -> None:
+    """UI-процесс (`sisyphus-ui`) может иметь required=false: трейсинг fail-open."""
+    cert = tmp_path / 'ca.pem'
+    cert.write_text('cert', encoding='utf-8')
+    env = {
+        **_valid_env(),
+        'PHOENIX_ENABLED': 'true',
+        'PHOENIX_API_KEY': 'key',
+        'PHOENIX_CA_CERTIFICATE': str(cert),
+        'PHOENIX_REQUIRED': 'false',
+        'PHOENIX_SERVICE_NAME': 'sisyphus-ui',
+    }
+
+    statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+    assert statuses['phoenix_required'] == 'ok'
+    assert statuses['phoenix_ca'] == 'ok'
+
+
+def test_invalid_phoenix_flag_is_reported_as_config_error() -> None:
+    """Невалидный булев флаг Phoenix блокирует релиз понятной ошибкой конфига."""
+    statuses = {item['check']: item['status'] for item in evaluate_env({**_valid_env(), 'PHOENIX_ENABLED': 'maybe'})}
+
+    assert statuses['phoenix_config'] == 'blocked'
 
 
 def test_sanitize_error_hides_dsn_and_password() -> None:
@@ -251,3 +301,46 @@ def test_registration_default_is_closed_in_prod() -> None:
     statuses = {item['check']: item['status'] for item in evaluate_env(_valid_env())}
 
     assert statuses['registration_public'] == 'ok'
+
+
+@pytest.mark.parametrize(
+    ('override', 'check'),
+    [
+        ({'PERSISTENCE_AUTO_SETUP': 'true'}, 'persistence_config'),
+        ({'STORAGE_BACKEND': 'postgres'}, 'storage_config'),
+        ({'STORAGE_ALLOW_DB_FALLBACK': 'true'}, 'storage_config'),
+        ({'STORAGE_S3__ENDPOINT_URL': ''}, 'storage_config'),
+    ],
+)
+def test_production_config_invariants_are_checked_by_base_config(
+    override: dict[str, str],
+    check: str,
+) -> None:
+    """PERSISTENCE/STORAGE prod-нарушения блокируются pydantic-инвариантами конфигов."""
+    statuses = {item['check']: item['status'] for item in evaluate_env({**_valid_env(), **override})}
+
+    assert statuses[check] == 'blocked'
+
+
+def test_explicit_env_file_overrides_auto_but_process_env_wins(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Приоритет preflight: переменные процесса > явный `--env-file` > auto-файлы."""
+    auto = tmp_path / 'auto.env'
+    auto.write_text('SISYPHUS_TEST_LAYER=auto\nSISYPHUS_AUTO_ONLY=1\n', encoding='utf-8')
+    explicit = tmp_path / 'explicit.env'
+    explicit.write_text(
+        'SISYPHUS_TEST_LAYER=explicit\nSISYPHUS_PROCESS_WINS=from-file\n',
+        encoding='utf-8',
+    )
+    for name in ('SISYPHUS_TEST_LAYER', 'SISYPHUS_AUTO_ONLY', 'SISYPHUS_PROCESS_WINS'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('SISYPHUS_PROCESS_WINS', 'from-process')
+
+    paths = production_preflight.env_file_paths((auto,), explicit)
+    load_env_files(paths)
+
+    assert os.environ['SISYPHUS_TEST_LAYER'] == 'explicit'
+    assert os.environ['SISYPHUS_AUTO_ONLY'] == '1'
+    assert os.environ['SISYPHUS_PROCESS_WINS'] == 'from-process'

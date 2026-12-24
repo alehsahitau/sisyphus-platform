@@ -8,8 +8,10 @@ import reflex as rx
 
 # Композер живёт в отдельном модуле: `_submit_slot` остаётся реэкспортом для
 # прежней точки импорта тестов, обратной зависимости от ленты нет.
+from src.ui_reflex.chat.branch import branch_card
 from src.ui_reflex.chat.components_activity import (
     _activity_announcer,
+    _live_run_row,
     _steps_group,
     _steps_group_style,
     _terminal_status_row,
@@ -63,6 +65,9 @@ def _timeline_item(item: Any, *, state: Any = ChatState) -> rx.Component:
         if kind == 'steps':
             body: rx.Component = _steps_group(item, state=state)
             key: Any = item.get('run_id')
+        elif kind == 'live':
+            body = _live_run_row(item)
+            key = f'live:{item.get("run_id", "")}'
         elif kind == 'receipt':
             body = _approval_receipt(item)
             key = item.get('receipt_id', '')
@@ -77,12 +82,16 @@ def _timeline_item(item: Any, *, state: Any = ChatState) -> rx.Component:
             item['kind'] == 'steps',
             _steps_group(item, state=state),
             rx.cond(
-                item['kind'] == 'receipt',
-                _approval_receipt(item),
+                item['kind'] == 'live',
+                _live_run_row(item),
                 rx.cond(
-                    item['kind'] == 'status',
-                    _terminal_status_row(item, state=state),
-                    _message_bubble(item, state=state),
+                    item['kind'] == 'receipt',
+                    _approval_receipt(item),
+                    rx.cond(
+                        item['kind'] == 'status',
+                        _terminal_status_row(item, state=state),
+                        _message_bubble(item, state=state),
+                    ),
                 ),
             ),
         )
@@ -90,9 +99,13 @@ def _timeline_item(item: Any, *, state: Any = ChatState) -> rx.Component:
             item['kind'] == 'steps',
             item['run_id'],
             rx.cond(
-                item['kind'] == 'receipt',
-                item['receipt_id'],
-                rx.cond(item['kind'] == 'status', item['index'] + ':status', item['index']),
+                item['kind'] == 'live',
+                'live:' + item['run_id'],
+                rx.cond(
+                    item['kind'] == 'receipt',
+                    item['receipt_id'],
+                    rx.cond(item['kind'] == 'status', item['index'] + ':status', item['index']),
+                ),
             ),
         )
     component: rx.Component = rx.box(body, key=key, width='100%')
@@ -236,7 +249,7 @@ def _panel_header() -> rx.Component:
         title=topic_text,
     )
     component: rx.Component = rx.hstack(
-        _status_badge(),
+        rx.cond(ChatState.status != 'idle', _status_badge(), rx.fragment()),
         _connection_badge(),
         rx.cond(~ChatState.is_welcome, topic, rx.fragment()),
         # Предупреждение о выборе модели остаётся видимым: прятать его в
@@ -307,11 +320,10 @@ def _panel_header() -> rx.Component:
 
 
 def _welcome_area(*, support: bool = False) -> rx.Component:
-    """Стартовый экран пустого разговора (без ленты и её скролла).
+    """Стартовый экран виджета поддержки (без ленты и её скролла).
 
-    Блок прижат к композеру, а не центрируется в остатке высоты: разрыв между
-    подсказками и полем ввода остаётся ритмическим (сетка), а не превращается
-    в 150 px пустого поля.
+    Виджет живёт в отдельной плавающей панели фиксированной высоты, поэтому
+    приветствие прижато к композеру снизу и не спорит с ним за центр.
     """
     component: rx.Component = rx.center(
         welcome_block(support=support),
@@ -323,6 +335,52 @@ def _welcome_area(*, support: bool = False) -> rx.Component:
         # Композер стал ниже, поэтому разрыв задаёт отступ, а не остаток высоты.
         padding_bottom=SPACE.gap_md,
         custom_attrs={'data-mode': 'welcome'},
+    )
+    return component
+
+
+def _welcome_stage() -> rx.Component:
+    """Пустой основной чат: приветствие, агент, подсказки и композер одним блоком.
+
+    В отличие от виджета поддержки, основной пустой чат держит композер в том
+    же оптически центрированном столбце, что и заголовок со стартовыми
+    карточками. После первого хода композер переезжает в нижний док, а лента
+    занимает всю высоту панели. Внешний скролл нужен только на низких окнах и
+    телефонах: при нехватке высоты `margin: auto` схлопывается, и верх блока
+    остаётся достижимым.
+    """
+    component: rx.Component = rx.box(
+        rx.vstack(
+            rx.cond(ChatState.has_branch_card, branch_card(state=ChatState)),
+            welcome_block(),
+            composer_card(dock=True),
+            spacing='5',
+            align_items='center',
+            width='100%',
+            max_width=LAYOUT.welcome_max_width,
+            style={'marginTop': 'auto', 'marginBottom': 'auto'},
+            padding_y=SPACE.gap_lg,
+        ),
+        flex='1',
+        min_height='0',
+        width='100%',
+        overflow_y='auto',
+        display='flex',
+        flex_direction='column',
+        custom_attrs={'data-mode': 'welcome', 'data-welcome-stage': 'true'},
+    )
+    return component
+
+
+def _working_stage() -> rx.Component:
+    """Рабочий чат: лента, кнопка «Вниз», HITL-док и закреплённый композер."""
+    component: rx.Component = rx.fragment(
+        _transcript(),
+        # Кнопка должна стоять после ленты в DOM: CSS-сосед выбирает её по
+        # `data-unpinned` на узле транскрипта.
+        _scroll_to_bottom_button(),
+        rx.cond(ChatState.has_approvals, _approvals_dock()),
+        composer_card(dock=True),
     )
     return component
 
@@ -345,6 +403,7 @@ def _transcript(state: Any = ChatState) -> rx.Component:
     component: rx.Component = rx.auto_scroll(
         rx.vstack(
             _steps_group_style(),
+            rx.cond(state.has_branch_card, branch_card(state=state)),
             rx.foreach(state.timeline, lambda item: _timeline_item(item, state=state)),
             rx.cond(
                 (~state.has_messages) & (~state.has_activity),
@@ -433,7 +492,7 @@ def _chat_panel() -> rx.Component:
     component: rx.Component = rx.flex(
         _panel_header(),
         rx.cond(
-            ChatState.notice != '',
+            ChatState.notice_visible,
             # Тон задаёт режим объявления: ошибка — сразу, статус — вежливо.
             _panel_notice(ChatState),
         ),
@@ -507,19 +566,7 @@ def _chat_panel() -> rx.Component:
                 width='100%',
             ),
         ),
-        rx.cond(ChatState.is_welcome, _welcome_area(), _transcript()),
-        # Кнопка должна стоять после ленты в DOM: CSS-сосед выбирает её по
-        # `data-unpinned` на узле транскрипта.
-        _scroll_to_bottom_button(),
-        rx.cond(ChatState.has_approvals, _approvals_dock()),
-        composer_card(dock=True),
-        rx.text(
-            t('chat.hotkeys'),
-            font_size=TYPE.micro,
-            color=TOKENS.text_subtle,
-            # На телефоне подсказка клавиш занимала две строки и не имела смысла.
-            display=rx.breakpoints(initial='none', sm='block'),
-        ),
+        rx.cond(ChatState.is_welcome, _welcome_stage(), _working_stage()),
         direction='column',
         align='stretch',
         spacing='3',
@@ -532,7 +579,7 @@ def _chat_panel() -> rx.Component:
         margin='0 auto',
         # Кнопка «Вниз» позиционируется абсолютно относительно панели.
         position='relative',
-        custom_attrs={'data-chat-panel': 'true'},
+        custom_attrs={'data-chat-panel': 'true', 'data-chat-surface': 'main'},
     )
     return component
 
@@ -555,9 +602,9 @@ def chat_view() -> rx.Component:
 
     Панель — единственный владелец вертикального скролла раздела: транскрипт
     растягивается, композер закреплён в доке. Высота приходит от app-shell.
-    Третья колонка — инспектор от `lg`; ниже он скрыт и открывается шторкой
-    из шапки панели. Колонка ленты сжимается (`min_width='0'`), поэтому на
-    1280 она занимает ~688 px, а не выталкивает панель за экран.
+    Статичный инспектор от `xl` (1536 px) пристыкован к правому краю окна, а
+    колонка ленты центрируется в свободной левой части; ниже порога инспектор
+    открывается шторкой из шапки панели.
     """
     component: rx.Component = rx.flex(
         _chat_panel(),
@@ -569,7 +616,5 @@ def chat_view() -> rx.Component:
         min_height='0',
         align='stretch',
         spacing='0',
-        max_width=LAYOUT.workspace_max_width,
-        margin='0 auto',
     )
     return component

@@ -21,18 +21,21 @@ class NotificationKind(StrEnum):
     """Закрытый набор значимых событий, о которых сообщается пользователю."""
 
     GOAL_READY = 'goal.ready'
+    MEMORY_UPDATED = 'memory.updated'
 
 
 class NotificationArtifactType(StrEnum):
     """Тип артефакта, к которому ведёт уведомление."""
 
     GOAL = 'goal'
+    MEMORY_REVISION = 'memory_revision'
 
 
 #: Какой артефакт порождает каждый вид уведомления. Сервер не принимает пару
 #: «вид + произвольный артефакт»: иначе карточка вела бы не туда.
 _ARTIFACT_BY_KIND: dict[NotificationKind, NotificationArtifactType] = {
     NotificationKind.GOAL_READY: NotificationArtifactType.GOAL,
+    NotificationKind.MEMORY_UPDATED: NotificationArtifactType.MEMORY_REVISION,
 }
 
 

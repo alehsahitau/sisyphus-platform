@@ -1,13 +1,16 @@
 """Период батча и дожатие буфера спанов Phoenix.
 
-Проверяется то, что можно доказать без живого коллектора: проброс периода в
-`BatchSpanProcessor` через `OTEL_BSP_SCHEDULE_DELAY`, неблокирующий
-`flush_tracing()` и отсутствие падения при ошибке экспорта.
+Проверяется то, что можно доказать без живого коллектора: период батча
+передаётся в `BatchSpanProcessor` через scoped `OTEL_BSP_SCHEDULE_DELAY` и
+восстанавливается после `register()`, неблокирующий `flush_tracing()`,
+отсутствие падения при ошибке экспорта, а также shutdown/force-rebuild
+провайдера и восстановление уровней логгеров экспортёра.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from typing import Any
@@ -18,11 +21,12 @@ from src.agent_core.agent_tracing import PhoenixTracingConfig, tracing as tracin
 from src.agent_core.agent_tracing.tracing import (
     SCHEDULE_DELAY_ENV,
     TracingHandle,
-    _apply_schedule_delay,
     _register_provider,
     _start_periodic_flush,
     _stop_periodic_flush,
     flush_tracing,
+    setup_tracing,
+    shutdown_tracing,
 )
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
@@ -44,6 +48,7 @@ class _FakeProvider:
         """Запомнить задержку и ошибку flush."""
         self.calls = 0
         self.timeouts: list[int | None] = []
+        self.shutdown_calls = 0
         self._delay = delay
         self._error = error
 
@@ -58,7 +63,8 @@ class _FakeProvider:
         return True
 
     def shutdown(self) -> None:
-        """Провайдер без собственных ресурсов."""
+        """Запомнить вызов shutdown."""
+        self.shutdown_calls += 1
 
 
 def _handle(provider: Any, *, config: PhoenixTracingConfig | None = None) -> TracingHandle:
@@ -100,28 +106,24 @@ def test_batch_schedule_delay_rejects_too_small_values() -> None:
         PhoenixTracingConfig(batch_schedule_delay_ms=50)
 
 
-def test_schedule_delay_reaches_batch_processor(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Переменная OTel действительно управляет периодом SDK-процессора.
-
-    Приватное поле процессора — единственный способ увидеть период: публичного
-    доступа к `schedule_delay_millis` у `BatchSpanProcessor` нет.
-    """
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor  # noqa: PLC0415 - тяжёлый импорт OTel
+def test_pinned_phoenix_batch_processor_accepts_schedule_delay() -> None:
+    """Pinned `phoenix.otel.BatchSpanProcessor` принимает `schedule_delay_millis` явно."""
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: PLC0415 - тяжёлый импорт OTel
         InMemorySpanExporter,
     )
+    from phoenix.otel import BatchSpanProcessor  # noqa: PLC0415 - проверка pinned API
 
-    _apply_schedule_delay(PhoenixTracingConfig(batch_schedule_delay_ms=12000))
-
-    processor = BatchSpanProcessor(InMemorySpanExporter())
+    processor = BatchSpanProcessor(span_exporter=InMemorySpanExporter(), schedule_delay_millis=12000)
     try:
         assert processor._batch_processor._schedule_delay_millis == 12000
     finally:
         processor.shutdown()
 
 
-def test_register_provider_sets_schedule_delay_before_register(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Период попадает в env до `register()`: процессор создаётся внутри него."""
+def test_register_provider_sets_schedule_delay_during_register_and_restores_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Период виден `register()` через env и не остаётся в окружении после него."""
     seen: dict[str, Any] = {}
 
     def _fake_register(**kwargs: Any) -> Any:
@@ -135,15 +137,167 @@ def test_register_provider_sets_schedule_delay_before_register(monkeypatch: pyte
 
     assert seen['env'] == '9000'
     assert seen['kwargs']['batch'] is True
+    assert seen['kwargs']['set_global_tracer_provider'] is False
+    assert seen['kwargs']['auto_instrument'] is False
+    assert SCHEDULE_DELAY_ENV not in os.environ
 
 
-def test_explicit_env_schedule_delay_wins(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Явная внешняя переменная не перетирается конфигом (как у CA-сертификата)."""
+def test_explicit_env_schedule_delay_wins_and_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Явная внешняя переменная не перетирается конфигом и остаётся прежней."""
     monkeypatch.setenv(SCHEDULE_DELAY_ENV, '7000')
+    seen: dict[str, Any] = {}
 
-    _apply_schedule_delay(PhoenixTracingConfig(batch_schedule_delay_ms=12000))
+    def _fake_register(**kwargs: Any) -> Any:
+        del kwargs
+        seen['env'] = os.environ.get(SCHEDULE_DELAY_ENV)
+        return _FakeProvider()
 
+    monkeypatch.setattr('phoenix.otel.register', _fake_register)
+
+    _register_provider(PhoenixTracingConfig(batch=True, batch_schedule_delay_ms=12000, mask_spans=False))
+
+    assert seen['env'] == '7000'
     assert os.environ[SCHEDULE_DELAY_ENV] == '7000'
+
+
+@pytest.fixture
+def _reset_tracing_state(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Изолировать модульное состояние трейсинга и уровни логгеров между тестами."""
+    monkeypatch.setattr(tracing_module, '_HANDLE', None)
+    yield
+    monkeypatch.setattr(tracing_module, '_HANDLE', None)
+
+
+@pytest.mark.usefixtures('_reset_tracing_state')
+async def test_two_sequential_setups_restore_env_and_use_own_delays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Повторный setup с другим delay не наследует env предыдущего запуска."""
+    seen_delays: list[str | None] = []
+
+    def _fake_register(**kwargs: Any) -> Any:
+        del kwargs
+        seen_delays.append(os.environ.get(SCHEDULE_DELAY_ENV))
+        return _FakeProvider()
+
+    monkeypatch.setattr('phoenix.otel.register', _fake_register)
+    monkeypatch.setattr(tracing_module, '_instrument', lambda config, provider, *, sink=None: ())
+    first = PhoenixTracingConfig(
+        enabled=True,
+        probe=False,
+        batch=True,
+        batch_schedule_delay_ms=9000,
+        mask_spans=False,
+        capture_content=False,
+        quiet_exporter_logs=False,
+    )
+    second = first.model_copy(update={'batch_schedule_delay_ms': 12000})
+
+    await setup_tracing(first, force=True)
+    assert SCHEDULE_DELAY_ENV not in os.environ
+    await shutdown_tracing()
+    assert SCHEDULE_DELAY_ENV not in os.environ
+    await setup_tracing(second)
+    assert SCHEDULE_DELAY_ENV not in os.environ
+
+    assert seen_delays == ['9000', '12000']
+    await shutdown_tracing()
+
+
+@pytest.mark.usefixtures('_reset_tracing_state')
+async def test_quiet_exporter_logs_restore_previous_levels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Приглушение логгера экспортёра снимается при shutdown и force-пересборке."""
+    monkeypatch.setattr('phoenix.otel.register', lambda **kwargs: _FakeProvider())
+    monkeypatch.setattr(tracing_module, '_instrument', lambda config, provider, *, sink=None: ())
+    logger_name = 'test.tracing.quiet_exporter'
+    logger = logging.getLogger(logger_name)
+    previous = logger.level
+    logger.setLevel(logging.WARNING)
+    config = PhoenixTracingConfig(
+        enabled=True,
+        probe=False,
+        batch=True,
+        mask_spans=False,
+        capture_content=False,
+        quiet_exporter_logs=True,
+        exporter_loggers=(logger_name,),
+        exporter_log_level='ERROR',
+    )
+
+    try:
+        await setup_tracing(config, force=True)
+        assert logger.level == logging.ERROR
+
+        rebuilt = config.model_copy(update={'exporter_log_level': 'CRITICAL'})
+        await setup_tracing(rebuilt, force=True)
+        assert logger.level == logging.CRITICAL
+
+        await shutdown_tracing()
+        assert logger.level == logging.WARNING
+    finally:
+        await shutdown_tracing()
+        logger.setLevel(previous)
+
+
+@pytest.mark.usefixtures('_reset_tracing_state')
+async def test_force_setup_shuts_down_old_provider_and_reinstruments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`force=True` закрывает старый provider, снимает и заново ставит инструментацию."""
+    providers = [_FakeProvider(), _FakeProvider()]
+    seen: list[dict[str, Any]] = []
+
+    def _fake_register(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return providers[len(seen) - 1]
+
+    class _FakeInstrumentor:
+        def __init__(self) -> None:
+            self._instrumented = False
+            self.instrument_calls: list[dict[str, Any]] = []
+            self.uninstrument_calls = 0
+
+        @property
+        def is_instrumented_by_opentelemetry(self) -> bool:
+            return self._instrumented
+
+        def instrument(self, **kwargs: Any) -> None:
+            self._instrumented = True
+            self.instrument_calls.append(kwargs)
+
+        def uninstrument(self) -> None:
+            self._instrumented = False
+            self.uninstrument_calls += 1
+
+    instrumentor = _FakeInstrumentor()
+    monkeypatch.setattr('phoenix.otel.register', _fake_register)
+    monkeypatch.setattr(tracing_module, '_langchain_instrumentor', lambda: instrumentor)
+    monkeypatch.setattr(tracing_module, '_openinference_entry_point_instrumentors', lambda: ())
+    config = PhoenixTracingConfig(
+        enabled=True,
+        probe=False,
+        batch=True,
+        mask_spans=False,
+        capture_content=False,
+        quiet_exporter_logs=False,
+        instrument_langchain=True,
+    )
+
+    await setup_tracing(config, force=True)
+    assert len(seen) == 1
+    assert seen[0]['set_global_tracer_provider'] is False
+    assert len(instrumentor.instrument_calls) == 1
+    await setup_tracing(config, force=True)
+    assert len(seen) == 2
+    assert providers[0].shutdown_calls >= 1
+    assert instrumentor.uninstrument_calls == 1
+    assert len(instrumentor.instrument_calls) == 2
+    assert instrumentor.instrument_calls[1]['tracer_provider'] is providers[1]
+    await shutdown_tracing()
+    assert providers[1].shutdown_calls >= 1
+    assert instrumentor.uninstrument_calls == 2
 
 
 async def test_flush_tracing_calls_force_flush_once(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2,7 +2,7 @@
 name: structured-plan
 description: "Разложение задачи на проверяемые шаги через write_todos: один шаг — один результат, критерий проверки до работы, честный итог с ограничениями. Используй, когда задача требует более двух действий или нескольких источников."
 metadata:
-  include_tools: fetch_public_document propose_memory propose_procedure search_memory search_public_web
+  include_tools: fetch_public_document propose_memory_note search_memory search_public_web
 ---
 
 # Структурированный план задачи
@@ -40,9 +40,8 @@ metadata:
 - `search_memory` — сначала проверить сохранённые предпочтения и ограничения.
 - `search_public_web` — найти внешние источники и сниппеты.
 - `fetch_public_document` — прочитать выбранную публичную страницу целиком.
-- `propose_memory` — предложить запомнить предпочтение или ограничение; кандидат
-  применяется только после подтверждения пользователем.
-- `propose_procedure` — предложить правило процесса; тоже только кандидатом.
+- `propose_memory_note` — предложить заметку в inbox памяти; она не становится
+  фактом памяти до решения пользователя.
 
 ## Итог
 

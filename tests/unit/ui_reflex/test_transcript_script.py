@@ -67,7 +67,8 @@ def test_reply_action_survives_missing_transcript() -> None:
     pin = _function('pinAndGlide')
 
     assert 'if (!transcript) return;' in glide
-    assert pin.index('sync()') < pin.index('glideToBottom()')
+    assert 'if (!transcript) return;' in pin
+    assert pin.index('sync()') < pin.index('glideToBottom(transcript)')
 
 
 def test_script_pins_on_own_input_and_send() -> None:
@@ -155,11 +156,23 @@ def test_script_toggles_unpinned_attribute_for_the_bottom_button() -> None:
     css = (_ROOT / 'assets' / 'motion.css').read_text(encoding='utf-8')
 
     assert "setAttribute('data-unpinned', 'true')" in _function('setUnpinned')
-    assert 'setUnpinned(!pinned)' in scroll
+    assert 'setUnpinned(transcript, !pinned)' in scroll
     assert 'data-transcript-action="bottom"' in clicks
     bottom_branch = clicks[clicks.index('data-transcript-action="bottom"') :]
-    assert 'pinAndGlide()' in bottom_branch
+    assert 'pinAndGlide(bottom)' in bottom_branch
     assert '[data-transcript][data-unpinned="true"] ~ [data-transcript-action="bottom"]' in css
+
+
+def test_script_tracks_all_surfaces_and_scopes_explicit_actions() -> None:
+    """Основной чат и виджет поддержки имеют отдельные ленты и скролл-состояние."""
+    sync = _function('sync')
+
+    assert 'querySelectorAll(TRANSCRIPT)' in sync
+    assert 'transcriptStates' in _SCRIPT
+    assert 'transcriptFor(target)' in _function('pinAndGlide')
+    assert "'[data-chat-surface]'" in _SCRIPT
+    assert 'surface.querySelector(TRANSCRIPT)' in _function('transcriptFor')
+    assert 'transcripts.some(' in _function('insideTranscript')
 
 
 def test_script_has_no_interval_and_plans_frames_only_for_streaming() -> None:

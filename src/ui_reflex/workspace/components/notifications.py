@@ -17,7 +17,7 @@ from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
-from src.ui_reflex.workspace.components.helpers import _skeleton
+from src.ui_reflex.workspace.components.helpers import _skeleton, _visible_poll_trigger
 from src.ui_reflex.workspace.notifications_state import NotificationsState
 
 __all__ = ['notifications_popover']
@@ -273,19 +273,12 @@ def _panel() -> rx.Component:
 
 def _poll_trigger() -> rx.Component:
     """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` только на видимой вкладке."""
-    component: rx.Component = rx.el.button(
-        type='button',
-        on_click=NotificationsState.poll_notifications,
-        style={'display': 'none'},
-        custom_attrs={
-            'data-visible-poll': 'notifications',
-            'data-poll-interval': '60000',
-            'data-notifications-poll': 'true',
-            'tabindex': '-1',
-            'aria-hidden': 'true',
-        },
+    return _visible_poll_trigger(
+        NotificationsState.poll_notifications,
+        poll_id='notifications',
+        interval_ms=60_000,
+        extra_attrs={'data-notifications-poll': 'true'},
     )
-    return component
 
 
 def notifications_popover() -> rx.Component:

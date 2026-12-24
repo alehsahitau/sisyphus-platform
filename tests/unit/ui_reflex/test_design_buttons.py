@@ -91,7 +91,7 @@ def test_icon_button_reports_expanded_region() -> None:
             )
         )
     )
-    plain = ' '.join(_props(icon_button('pin', label_key='workspace.memory.pin', tooltip=False)))
+    plain = ' '.join(_props(icon_button('pin', label_key='common.delete', tooltip=False)))
 
     # Assert: без `aria-expanded` скринридер не знает, раскрыта ли область.
     assert '"aria-controls":"run-1"' in expanding
@@ -102,9 +102,9 @@ def test_icon_button_reports_expanded_region() -> None:
 
 def test_icon_button_sizes_and_glyph() -> None:
     """`sm` — плотный пресс-таргет, `md` — обычный; глиф задаётся child."""
-    small = ' '.join(_props(icon_button('pin', label_key='workspace.memory.pin', size='sm', tooltip=False)))
-    medium = ' '.join(_props(icon_button('pin', label_key='workspace.memory.pin', tooltip=False)))
-    rendered: dict[str, Any] = icon_button('pin', label_key='workspace.memory.pin', tooltip=False).render()
+    small = ' '.join(_props(icon_button('pin', label_key='common.delete', size='sm', tooltip=False)))
+    medium = ' '.join(_props(icon_button('pin', label_key='common.delete', tooltip=False)))
+    rendered: dict[str, Any] = icon_button('pin', label_key='common.delete', tooltip=False).render()
 
     # Значения закреплены в тесте конфига: здесь сверяется, что кнопка их читает.
     assert f'["minWidth"] : "{SIZES.touch_compact}"' in small
@@ -116,8 +116,8 @@ def test_icon_button_sizes_and_glyph() -> None:
 
 def test_icon_button_variants_use_tokens() -> None:
     """Варианты разрешаются в `var(--sis-*)`, литеральных цветов нет."""
-    ghost = ' '.join(_props(icon_button('pin', label_key='workspace.memory.pin', variant='ghost', tooltip=False)))
-    solid = ' '.join(_props(icon_button('pin', label_key='workspace.memory.pin', variant='solid', tooltip=False)))
+    ghost = ' '.join(_props(icon_button('pin', label_key='common.delete', variant='ghost', tooltip=False)))
+    solid = ' '.join(_props(icon_button('pin', label_key='common.delete', variant='solid', tooltip=False)))
     danger = ' '.join(_props(icon_button('trash_2', label_key='common.delete', variant='danger', tooltip=False)))
 
     assert f'["color"] : "{TOKENS.text_primary}"' in ghost
@@ -128,11 +128,11 @@ def test_icon_button_variants_use_tokens() -> None:
 
 def test_icon_button_tooltip_toggle() -> None:
     """Тултип включён по умолчанию и выключается явно; `aria-label` остаётся."""
-    with_tooltip: dict[str, Any] = icon_button('pin', label_key='workspace.memory.pin').render()
-    without_tooltip: dict[str, Any] = icon_button('pin', label_key='workspace.memory.pin', tooltip=False).render()
+    with_tooltip: dict[str, Any] = icon_button('pin', label_key='common.delete').render()
+    without_tooltip: dict[str, Any] = icon_button('pin', label_key='common.delete', tooltip=False).render()
 
     assert with_tooltip['name'] == 'RadixThemesTooltip'
-    assert '["workspace.memory.pin"]' in with_tooltip['props'][0]
+    assert '["common.delete"]' in with_tooltip['props'][0]
     assert without_tooltip['name'] == 'RadixThemesIconButton'
 
 

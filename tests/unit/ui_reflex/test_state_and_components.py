@@ -22,6 +22,12 @@ import pytest
 import reflex as rx
 from reflex.istate.data import PageData, RouterData
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
+from tests.unit.ui_reflex.memory_support import (
+    FakeCurationRequestUseCase,
+    FakeCurationStatusQuery,
+    FakeMemoryFacade,
+    make_container,
+)
 
 from src.application.approvals.dto import ApprovalResult, Decision, Proposal
 from src.application.conversations.dto import (
@@ -67,16 +73,24 @@ from src.ui_reflex.chat.components import (
     _timeline_item,
     chat_view,
 )
-from src.ui_reflex.chat.composer import composer_card
+from src.ui_reflex.chat.composer import _mode_menu, composer_card
 from src.ui_reflex.chat.conversation import FOLLOW_POLICY, merge_history_rows
 from src.ui_reflex.chat.follow import _ChatFollowPort
-from src.ui_reflex.chat.models import REASONING_LEVELS, REASONING_ORDER
+from src.ui_reflex.chat.models import (
+    REASONING_LEVELS,
+    REASONING_ORDER,
+    compact_model_label,
+    reasoning_label,
+    reasoning_labels,
+    reasoning_value_from_label,
+)
 from src.ui_reflex.chat.state import STARTER_PROMPT_KEYS, ChatState, _last_completed_run_id
 from src.ui_reflex.chat.tool_preview import tool_preview_sections
 from src.ui_reflex.chat.watch import _ConversationWatchPort
 from src.ui_reflex.chat.watcher import ConversationWatcher, WatchOutcome, WatchStep
-from src.ui_reflex.chat.welcome import WELCOME_STARTERS, WELCOME_TITLE, welcome_block
-from src.ui_reflex.design.layout import COMPONENTS, TYPE
+from src.ui_reflex.chat.welcome import WELCOME_STARTERS, WELCOME_TITLE, _agent_pill, welcome_block
+from src.ui_reflex.design.layout import BORDERS, COMPONENTS, TYPE
+from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import CATALOGS, resolve
 from src.ui_reflex.projection import ChatView
 from src.ui_reflex.workspace.components import (
@@ -333,17 +347,10 @@ def _container() -> Any:
                     persistence_backend='postgres',
                     storage_backend='postgres',
                     proposals_backend='postgres',
-                    memory_read_enabled=True,
-                    memory_write_enabled=False,
-                    memory_procedural_enabled=False,
                     mcp_enabled=True,
                     notifications_enabled=False,
                 )
             )
-        ),
-        memory_service=SimpleNamespace(
-            list_memories=lambda **_: _async_value([]),
-            policy=SimpleNamespace(read_enabled=True, write_enabled=False, procedural_enabled=False),
         ),
         persistence_handle=SimpleNamespace(backend=SimpleNamespace(value='postgres')),
         proposals=SimpleNamespace(backend='postgres'),
@@ -1019,10 +1026,19 @@ def test_chat_panel_owns_scroll_and_keeps_dom_contract() -> None:
     # Высота ленты больше не фиксирована, а дублирующий заголовок убран.
     assert 'messages_height' not in chat_source
     assert "rx.heading('Ассистент'" not in chat_source
+    from src.ui_reflex.chat.components import (  # noqa: PLC0415 - проверка реэкспорта
+        _submit_slot as components_submit_slot,
+    )
+
     # Контракт e2e, Alt+M и параметры ответа сохранены общим композером.
     assert 'enter_key_submit=True' in composer_source
     assert "['low', 'medium', 'high']" not in chat_source
-    assert 'list(REASONING_ORDER)' in composer_source
+    assert 'state.reasoning_labels' in composer_source
+    assert 'state.select_reasoning_label' in composer_source
+    assert 'state.selected_reasoning_label' in composer_source
+    assert '_queue_button' not in composer_source
+    assert "'queue'" not in composer_source
+    assert components_submit_slot is _submit_slot
 
 
 def test_shell_and_chat_have_single_scroll_owner() -> None:
@@ -1069,10 +1085,11 @@ def test_shell_and_chat_have_single_scroll_owner() -> None:
 
 
 def test_reasoning_levels_match_server_allow_list() -> None:
-    """Селектор предлагает ровно то, что принимает серверный ACL запуска."""
+    """Селектор принимает серверный allowlist; реальные уровни приходят из capability модели."""
     assert set(REASONING_LEVELS) == set(ALLOWED_REASONING_EFFORTS)
-    assert set(REASONING_ORDER) == set(REASONING_LEVELS)
-    assert 'medium' not in REASONING_LEVELS
+    assert {'auto', 'low', 'high'}.issubset(REASONING_LEVELS)
+    assert {'none', 'minimal', 'medium', 'xhigh', 'max'}.issubset(REASONING_LEVELS)
+    assert set(REASONING_ORDER).issubset(REASONING_LEVELS)
 
 
 def test_review_is_hidden_and_utility_has_docs() -> None:
@@ -1178,16 +1195,19 @@ def test_nav_aria_current_absent_for_inactive_item() -> None:
 
 
 def test_settings_navigation_has_single_entry_and_explicit_hotkeys() -> None:
-    """«Настройки» не дублируются в сайдбаре, а секция клавиш собрана из константы."""
+    """«Настройки» не дублируются в сайдбаре, а секция клавиш собрана из реестра."""
     root = Path(__file__).resolve().parents[3]
     settings_source = _settings_components_source(root)
+    shortcuts_source = (root / 'src' / 'ui_reflex' / 'workspace' / 'shortcuts.py').read_text(encoding='utf-8')
 
     assert [key for key, _ in SHORTCUT_SECTIONS] == ['1', '3', '4', '6', '7', '8']
-    assert 'SHORTCUT_SECTIONS' in settings_source
+    assert {section for _, section in SHORTCUT_SECTIONS} <= set(SECTIONS)
+    # Экран читает общий реестр действий, а не перечисляет кейкапы литералами.
+    assert 'shortcut_rows' in settings_source
+    assert 'Alt+' in shortcuts_source
     # Подпись «цифры могут не совпадать с порядком меню» живёт в каталоге:
     # экран не пересказывает правило литералом.
     assert 'settings.shortcuts_description' in settings_source
-    assert 'Alt+' in settings_source
 
 
 def test_retention_text_comes_from_catalog_labels() -> None:
@@ -1215,7 +1235,8 @@ def test_composer_is_multiline_with_shift_enter_newline() -> None:
     assert 'rx.text_area(' in composer_source
     assert 'enter_key_submit=True' in composer_source
     assert "name='prompt'" in composer_source
-    assert "t('chat.hotkeys')" in chat_source
+    assert "t('chat.hotkeys')" in composer_source
+    assert "t('chat.hotkeys')" not in chat_source
 
 
 def test_composer_field_grows_with_text_instead_of_manual_resize() -> None:
@@ -1395,10 +1416,12 @@ def test_composer_dock_is_mobile_safe_full_width() -> None:
     assert '["width"] : "100%"' in dock
     for inset in ('safe-area-inset-bottom', 'safe-area-inset-left', 'safe-area-inset-right'):
         assert inset in dock, inset
-    assert {'send', 'queue', 'cancel-run'} <= actions
-    # Три действия в двух ветках: стоп и «в очередь» при запуске, отправка в покое.
-    assert submit.count('["minWidth"] : "44px"') == 3
-    assert submit.count('["minHeight"] : "44px"') == 3
+    assert {'send', 'cancel-run'} <= actions
+    assert 'queue' not in actions
+    # Две взаимоисключающие ветки одной кнопки: отправка и стоп, обе 44 px.
+    assert submit.count('["minWidth"] : "44px"') == 2
+    assert submit.count('["minHeight"] : "44px"') == 2
+    assert '"data-action":"queue"' not in submit
 
 
 def test_history_sidebar_hidden_below_md_with_any_state() -> None:
@@ -1438,9 +1461,9 @@ def test_composer_has_one_action_slot_and_footer_settings() -> None:
     actions = {
         (node.custom_attrs or {}).get('data-action') for node in nodes if (node.custom_attrs or {}).get('data-action')
     }
-    # Ветки взаимоисключающие: отправка в покое, стоп и «в очередь» при запуске;
-    # `send-now` принадлежит карточке очереди и появляется только с сообщениями.
-    assert actions == {'send', 'queue', 'cancel-run', 'send-now'}
+    # Ветки взаимоисключающие: отправка/стоп одной кнопки; «в очередь» больше
+    # не отдельное действие, а `send-now` принадлежит карточке очереди.
+    assert actions == {'send', 'cancel-run', 'send-now'}
 
 
 def test_model_and_reasoning_live_in_composer_footer() -> None:
@@ -1453,6 +1476,15 @@ def test_model_and_reasoning_live_in_composer_footer() -> None:
     assert _find_component(composer, 'data-composer-menu') is not None
     header_nodes = list(_iter_components(_panel_header()))
     assert not any('data-composer-settings' in (node.custom_attrs or {}) for node in header_nodes)
+
+
+def test_composer_popovers_sit_above_composer_card() -> None:
+    """Поповеры параметров и контекста — на слое popover, выше карточки композера."""
+    markup = _markup(composer_card(dock=True))
+
+    # Оба меню открываются вверх поверх поля ввода; без явного слоя поле и
+    # плейсхолдер рисовались поверх подсказки горячих клавиш.
+    assert markup.count('["zIndex"] : 100') >= 2
 
 
 def test_panel_header_uses_icons_and_has_no_cancel() -> None:
@@ -1643,7 +1675,7 @@ def test_approval_card_links_to_review_screen() -> None:
 
 def test_approval_receipt_row_marks_decision_tone() -> None:
     """Журнальная квитанция — компактная строка с тоном исхода решения."""
-    row = _approval_receipt({'label': '✓ Подтверждено: 1', 'tone': 'approved', 'receipt_id': 'r1:p1'})
+    row = _approval_receipt({'label': 'Решение: подтверждено (1)', 'tone': 'approved', 'receipt_id': 'r1:p1'})
 
     assert (row.custom_attrs or {}).get('data-approval-receipt') == 'r1:p1'
 
@@ -1895,17 +1927,14 @@ async def test_chat_principal_and_conversation_loading(monkeypatch: pytest.Monke
 
 
 async def test_workspace_runtime_and_principal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Workspace показывает backend-режимы, флаги памяти и проверенный principal."""
+    """Workspace показывает backend-режимы и проверенный principal."""
     state = _workspace()
-    memory = SimpleNamespace()
     notifications = SimpleNamespace()
 
     async def _ensure_valid() -> str:
         return _USER
 
     async def _get_state(self: Any, cls: Any) -> Any:
-        if cls is MemoryState:
-            return memory
         if cls is NotificationsState:
             return notifications
         return SimpleNamespace(ensure_valid=_ensure_valid)
@@ -1914,7 +1943,6 @@ async def test_workspace_runtime_and_principal(monkeypatch: pytest.MonkeyPatch) 
     await state._sync_runtime(_container())
     assert state.execution_mode == 'worker'
     assert state.persistence_backend == 'postgres'
-    assert memory.memory_read_enabled is True
 
 
 async def test_workspace_navigation_opens_live_sections(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2350,9 +2378,12 @@ async def test_chat_open_conversation_loads_page(monkeypatch: pytest.MonkeyPatch
 
 
 async def test_memory_state_actions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Memory-действия UI вызывают сервис и дают понятный notice."""
+    """Обработчики памяти вызывают фасад и куратора, обновляя JSON-состояние."""
     state = MemoryState(_reflex_internal_init=True, init_substates=False)
-    memory_id = '00000000-0000-0000-0000-000000000001'
+    facade = FakeMemoryFacade()
+    request_use_case = FakeCurationRequestUseCase(outcome='queued', status='pending')
+    status_query = FakeCurationStatusQuery(status='running')
+    container = make_container(facade=facade, request_use_case=request_use_case, status_query=status_query)
 
     class _Principal:
         locale = 'ru'
@@ -2363,53 +2394,39 @@ async def test_memory_state_actions(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _get_state(_self: Any, _cls: Any) -> Any:
         return _Principal()
 
-    async def _noop(*_: Any, **__: Any) -> None:
-        return None
-
-    async def _service(*_: Any, **__: Any) -> None:
-        return None
-
-    memory_service = SimpleNamespace(
-        list_memories=_async_result([]),
-        confirm=_service,
-        reject=_service,
-        set_pinned=_service,
-        delete=_service,
-        forget_all=_service,
-        propose_procedure=_service,
-        revise=_service,
-    )
-    container = _container()
-    container.memory_service = memory_service
     monkeypatch.setattr(MemoryState, 'get_state', _get_state)
-    monkeypatch.setattr(MemoryState, '_load', _noop)
     monkeypatch.setattr('src.ui_reflex.workspace.memory_state.get_app_container', lambda: container)
+    state.memory_loaded = True
+    state.memory_enabled = True
+    state.memory_curator_enabled = True
+    state.memory_active_revision = 2
 
-    await state.toggle_memory_history()
-    assert state.memory_show_history is True
+    async for _ in state.open_memory_tab('history'):
+        pass
+    assert state.memory_tab == 'history'
+    assert state.memory_history_loaded is True
+    assert [item['revision_id'] for item in state.memory_history] == ['2', '1']
 
-    await state.confirm_memory(memory_id, '1')
-    assert state.memory_notice == 'Запись подтверждена.'
+    await state.set_memory_read_paused(True)
+    assert state.memory_read_paused is True
+    assert state.memory_notice == 'Настройки сохранены.'
 
-    await state.reject_memory(memory_id)
-    assert state.memory_notice == 'Кандидат отклонён.'
+    await state.select_memory_revision('2')
+    assert state.memory_selected_revision == 2
+    assert state.memory_diff_can_restore is False
+    assert state.memory_diff
 
-    await state.toggle_memory_pin(memory_id, '1')
-    await state.delete_memory(memory_id)
-    assert state.memory_notice == 'Запись удалена.'
+    async for _ in state.request_memory_curation():
+        pass
+    assert request_use_case.calls == [_USER]
+    assert state.memory_curation_status == 'pending'
+    assert state.memory_curation_polling is True
+    assert 'очередь' in state.memory_notice
 
-    await state.forget_all_memory({'confirm': 'УДАЛИТЬ'})
+    async for _ in state.forget_all_memory():
+        pass
+    assert 'forget_all' in [name for name, _ in facade.calls]
     assert state.memory_notice == 'Память очищена.'
-
-    await state.create_procedure({})
-    assert state.memory_notice == 'Введите текст правила.'
-    await state.create_procedure({'content': 'Правило'})
-    assert 'кандидат' in state.memory_notice
-
-    await state.revise_memory({})
-    assert state.memory_notice == 'Введите новое значение.'
-    await state.revise_memory({'memory_id': memory_id, 'value': 'Новое', 'revision': '1'})
-    assert state.memory_notice == 'Запись исправлена.'
 
 
 def test_app_registers_workspace_routes() -> None:
@@ -2539,15 +2556,17 @@ async def test_chat_open_conversation_with_snapshot(monkeypatch: pytest.MonkeyPa
     assert events
 
 
-def test_composer_has_queue_action_and_outbox() -> None:
-    """Во время запуска доступны стоп и «в очередь», а очередь видна над полем."""
-    from src.ui_reflex.chat.composer import composer_card  # noqa: PLC0415 - локальный импорт для читаемости
-
+def test_composer_has_single_submit_action_and_outbox() -> None:
+    """Во время запуска главная кнопка единственная, а очередь видна над полем."""
     submit = _markup(_submit_slot())
     card = _markup(composer_card(dock=True))
 
-    assert '"data-action":"queue"' in submit
+    assert '"data-action":"send"' in submit
     assert '"data-action":"cancel-run"' in submit
+    assert '"data-action":"queue"' not in submit
+    assert 'shows_stop_control' in submit
+    assert 'can_submit_draft' in submit
+    assert 'chat.queue' in submit
     assert '"data-outbox":"true"' in card
     # Доставка одна на всю очередь: несколько кнопок обещали бы адресную отправку.
     assert card.count('"data-action":"send-now"') == 1
@@ -2986,12 +3005,16 @@ def test_outbox_send_now_is_gated_by_can_steer() -> None:
     assert 'can_steer' in outbox
 
 
-def test_submit_slot_gates_queue_by_can_queue() -> None:
-    """Кнопка «В очередь» появляется только там, где сервер её принимает."""
+def test_submit_slot_is_single_button_with_queue_hint() -> None:
+    """Главная кнопка одна; подсказка «В очередь» включается только под can_queue."""
     submit = _markup(_submit_slot())
 
-    assert submit.count('"data-action":"queue"') == 1
+    assert submit.count('"data-action":"send"') == 1
+    assert submit.count('"data-action":"cancel-run"') == 1
+    assert '"data-action":"queue"' not in submit
+    assert 'shows_stop_control' in submit
     assert 'can_queue' in submit
+    assert 'chat.queue' in submit
 
 
 async def test_chat_cancel_without_run_explains(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4469,3 +4492,255 @@ async def test_watch_attach_mutates_state_under_lock() -> None:
     assert outcome == 'replay'
     assert state.status == RunStatus.ACCEPTED.value
     assert state._run_id == 'r2'
+
+
+def test_compact_model_label_shortens_provider_and_capitalizes_tokens() -> None:
+    """Короткая подпись модели отбрасывает провайдера и выравнивает бренды."""
+    assert compact_model_label('OpenCode Go · deepseek-v4.1-flash') == 'DeepSeek V4.1 Flash'
+    assert compact_model_label('Local · glm-5.3') == 'GLM 5.3'
+    assert compact_model_label('OpenAI · gpt-4o-mini') == 'GPT 4o Mini'
+    assert compact_model_label('') == ''
+    assert compact_model_label('OpenCode Go · ') == 'OpenCode Go ·'
+    assert compact_model_label('claude-3.5-sonnet') == 'Claude 3.5 Sonnet'
+
+
+def test_selected_model_compact_label_uses_selected_model() -> None:
+    """Computed var берёт компактную подпись выбранной модели из каталога."""
+    state = _chat()
+    state.model_options = [
+        {'id': 'opencode:deepseek-v4.1-flash', 'label': 'OpenCode Go · deepseek-v4.1-flash'},
+        {'id': 'ollama:qwen3', 'label': 'Ollama · qwen3'},
+    ]
+
+    state.selected_model = 'opencode:deepseek-v4.1-flash'
+    assert state.selected_model_compact_label == 'DeepSeek V4.1 Flash'
+
+    state.selected_model = 'ollama:qwen3'
+    assert state.selected_model_compact_label == 'Qwen3'
+
+    state.selected_model = ''
+    assert state.selected_model_compact_label == ''
+
+
+def test_welcome_agent_pill_localizes_names_without_abbreviations() -> None:
+    """Пилюля агента показывает локализованное имя, а не серверный `(HITL)`."""
+    pill = _agent_pill(
+        {
+            'agent_id': 'assistant',
+            'label': 'Assistant (HITL)',
+            'starter_label': 'Ассистент',
+        }
+    )
+    rendered = _markup(pill)
+
+    assert 'agent_labels.assistant' in rendered
+    assert '"data-agent-pill":"assistant"' in rendered
+    assert CATALOGS['ru']['agent_labels.assistant'] == 'Ассистент'
+    assert CATALOGS['ru']['agent_labels.research_assistant'] == 'Исследование'
+    assert CATALOGS['ru']['agent_labels.support_assistant'] == 'Поддержка'
+    assert CATALOGS['ru']['agent_labels.support'] == 'Поддержка'
+    assert CATALOGS['en']['agent_labels.assistant'] == 'Assistant'
+    for locale in ('ru', 'en'):
+        for key in (
+            'agent_labels.assistant',
+            'agent_labels.research_assistant',
+            'agent_labels.support_assistant',
+            'agent_labels.support',
+        ):
+            assert '(HITL)' not in CATALOGS[locale][key]
+            assert '(HOTL)' not in CATALOGS[locale][key]
+
+
+@pytest.mark.parametrize(
+    ('status', 'run_id', 'draft', 'shows_stop', 'can_submit'),
+    [
+        ('idle', '', '', False, False),
+        ('idle', '', '   ', False, False),
+        ('idle', '', 'привет', False, True),
+        (RunStatus.RUNNING.value, '', '', False, False),
+        (RunStatus.RUNNING.value, 'r1', '', True, False),
+        (RunStatus.RUNNING.value, 'r1', '  \n\t ', True, False),
+        (RunStatus.RUNNING.value, 'r1', 'уточнение', False, True),
+        (RunStatus.AWAITING_DECISION.value, 'r1', '', False, False),
+        (RunStatus.AWAITING_DECISION.value, 'r1', '  ', False, False),
+        (RunStatus.AWAITING_DECISION.value, 'r1', 'после решения', False, True),
+        (RunStatus.ACCEPTED.value, 'r1', '', True, False),
+        (RunStatus.ACCEPTED.value, 'r1', 'в подготовке', True, False),
+        (RunStatus.COMPLETED.value, 'r1', '', False, False),
+        (RunStatus.COMPLETED.value, 'r1', 'новый ход', False, True),
+        (RunStatus.DEGRADED.value, 'r1', 'новый ход', False, True),
+        (RunStatus.CANCELLED.value, 'r1', 'новый ход', False, True),
+        (RunStatus.FAILED.value, 'r1', '   ', False, False),
+        (RunStatus.INTERRUPTED.value, 'r1', 'ещё попытка', False, True),
+    ],
+)
+def test_submit_control_matrix(
+    status: str,
+    run_id: str,
+    draft: str,
+    shows_stop: bool,
+    can_submit: bool,
+) -> None:
+    """Главная кнопка: Stop в running без текста и в accepted, иначе Send по черновику."""
+    # Arrange
+    state = _chat()
+    state.status = status
+    state._run_id = run_id
+    state.draft = draft
+
+    # Act / Assert
+    assert state.has_draft is bool(draft.strip())
+    assert state.shows_stop_control is shows_stop
+    assert state.can_submit_draft is can_submit
+
+
+def test_submit_slot_has_single_primary_button_and_disabled_send() -> None:
+    """Слот действия — одна кнопка: send и stop взаимоисключающие, без queue."""
+    # Arrange
+    slot = _submit_slot()
+    markup = _markup(slot)
+    nodes = list(_iter_components(slot))
+    send = next(node for node in nodes if (node.custom_attrs or {}).get('data-action') == 'send')
+    stop = next(node for node in nodes if (node.custom_attrs or {}).get('data-action') == 'cancel-run')
+    send_props = [str(prop) for prop in send.render().get('props', [])]
+    stop_props = [str(prop) for prop in stop.render().get('props', [])]
+
+    # Assert: одна ветка cond, две взаимоисключающие роли, без отдельной очереди.
+    assert 'shows_stop_control' in markup
+    assert '"data-action":"send"' in markup
+    assert '"data-action":"cancel-run"' in markup
+    assert '"data-action":"queue"' not in markup
+    assert markup.count('["minWidth"] : "44px"') == 2
+    assert markup.count('["minHeight"] : "44px"') == 2
+    assert markup.count('RadixThemesTooltip') == 2
+    assert any(prop.startswith('disabled:') and 'can_submit_draft' in prop for prop in send_props)
+    assert not any(prop.startswith('disabled:') for prop in stop_props)
+    assert 'type:"submit"' in send_props
+    assert 'type:"button"' in stop_props
+    assert any('aria-label' in prop and 'chat.queue' in prop and 'chat.send' in prop for prop in send_props)
+    assert any('onClick' in prop and 'cancel_run' in prop for prop in stop_props)
+    send_css = next(prop for prop in send_props if prop.startswith('css:'))
+    for token in (TOKENS.accent_solid, TOKENS.accent_solid_hover, TOKENS.on_accent, TOKENS.surface_muted_bg):
+        assert token in send_css, token
+    assert 'can_submit_draft' in send_css
+    assert [getattr(child, 'tag', type(child).__name__) for child in (send.children or [])] == ['ArrowUp']
+    assert [getattr(child, 'tag', type(child).__name__) for child in (stop.children or [])] == ['Square']
+
+
+def test_stop_control_is_graphite_and_uses_catalog_key() -> None:
+    """Stop — нейтральная графитовая кнопка без красного, с тултипом и 44 px."""
+    # Arrange
+    submit_source = inspect.getsource(_submit_slot)
+    slot = _submit_slot()
+    markup = _markup(slot)
+    stop = next(node for node in _iter_components(slot) if (node.custom_attrs or {}).get('data-action') == 'cancel-run')
+    stop_props = [str(prop) for prop in stop.render().get('props', [])]
+    stop_css = next(prop for prop in stop_props if prop.startswith('css:'))
+
+    # Assert
+    assert "color_scheme='red'" not in submit_source
+    assert 'TOKENS.text_primary' in submit_source
+    assert 'TOKENS.surface_card' in submit_source
+    assert 'TOKENS.text_secondary' in submit_source
+    assert 'TOKENS.border_control' in submit_source
+    assert TOKENS.text_primary in stop_css
+    assert TOKENS.surface_card in stop_css
+    assert TOKENS.text_secondary in stop_css
+    assert '["minWidth"] : "44px"' in stop_css
+    assert '["minHeight"] : "44px"' in stop_css
+    assert 'color:"gray"' in stop_props
+    assert 'chat.stop' in markup
+    assert 'RadixThemesTooltip' in markup
+
+
+def test_reasoning_labels_are_localized_and_keep_raw_values() -> None:
+    """RU/EN подписи глубины обратимо отображаются в raw-значения по умолчанию."""
+    # Arrange / Act
+    labels_ru = reasoning_labels('ru')
+    labels_en = reasoning_labels('en')
+
+    # Assert
+    assert labels_ru == ['Авто', 'Низкая', 'Высокая']
+    assert labels_en == ['Auto', 'Low', 'High']
+    for locale in ('ru', 'en'):
+        assert [reasoning_label(value, locale) for value in REASONING_ORDER] == reasoning_labels(locale)
+        for value in REASONING_ORDER:
+            label = reasoning_label(value, locale)
+            assert reasoning_value_from_label(label, locale) == value
+            assert reasoning_value_from_label(value, locale) == value
+    assert reasoning_label('unknown', 'ru') == 'Авто'
+    assert reasoning_value_from_label('неизвестно', 'ru') == 'auto'
+
+
+def test_reasoning_selection_by_label_keeps_raw_turn_modes() -> None:
+    """Выбор локализованной подписи хранит raw auto/low/high и уходит в modes."""
+    # Arrange
+    state = _chat()
+    state.locale = 'ru'
+
+    # Act
+    state.select_reasoning_label('Высокая')
+
+    # Assert
+    assert state.selected_reasoning == 'high'
+    assert state.selected_reasoning_label == 'Высокая'
+    assert state.reasoning_labels == ['Авто', 'Низкая', 'Высокая']
+    assert state._turn_modes()['reasoning'] == 'high'
+
+    # Act: смена языка меняет только подпись, не сохранённое raw-значение.
+    state.locale = 'en'
+    state.select_reasoning_label('Low')
+
+    # Assert
+    assert state.reasoning_labels == ['Auto', 'Low', 'High']
+    assert state.selected_reasoning == 'low'
+    assert state._turn_modes()['reasoning'] == 'low'
+
+    # Act: raw-событие и неизвестная подпись сохраняют серверный контракт.
+    state.set_selected_reasoning('high')
+    assert state.selected_reasoning == 'high'
+    state.select_reasoning_label('мусор')
+    assert state.selected_reasoning == 'auto'
+    assert state._turn_modes()['reasoning'] == 'auto'
+
+
+def test_mode_menu_trigger_shows_localized_reasoning_without_settings_text() -> None:
+    """Триггер параметров: иконка и «модель · глубина», ключ остаётся в aria-label."""
+    # Arrange
+    menu = _mode_menu(show_label=True)
+    trigger = _find_component(menu, 'data-composer-settings')
+    trigger_props = [str(prop) for prop in trigger.render().get('props', [])]
+    texts = [node for node in _iter_components(trigger) if type(node).__name__ == 'Text']
+    labelled = _markup(menu)
+
+    # Assert: видимой подписи «Параметры» нет, но aria-label использует её ключ.
+    assert len(texts) == 1
+    text_markup = json.dumps(texts[0].render(), ensure_ascii=False)
+    assert 'chat.composer.settings' not in text_markup
+    assert 'selected_model_compact_label' in text_markup
+    assert 'selected_reasoning_label' in text_markup
+    assert 'selected_reasoning_rx_state_' not in text_markup
+    assert any('aria-label' in prop and 'chat.composer.settings' in prop for prop in trigger_props)
+    assert any('title' in prop and 'selected_model_label' in prop for prop in trigger_props)
+    assert 'chat.composer.settings' in labelled
+    assert 'Параметры' not in labelled
+
+    # Assert: поповер предлагает локализованные подписи, а хранит raw через событие.
+    assert 'reasoning_labels_rx_state_' in labelled
+    assert 'selected_reasoning_label_rx_state_' in labelled
+    assert 'select_reasoning_label' in labelled
+    assert 'set_selected_reasoning' not in labelled
+
+    # Assert: компактный триггер без show_label оставляет только иконку.
+    compact_trigger = _find_component(_mode_menu(show_label=False), 'data-composer-settings')
+    assert [node for node in _iter_components(compact_trigger) if type(node).__name__ == 'Text'] == []
+
+
+def test_composer_card_has_focus_within_ring_and_preserves_shadow() -> None:
+    """Фокус внутри подсвечивает карточку композера, сохраняя её тень."""
+    markup = _markup(composer_card(dock=True))
+
+    assert '&:focus-within' in markup
+    assert TOKENS.focus_ring in markup
+    assert f'0 0 0 {BORDERS.focus} {TOKENS.focus_ring}' in markup
+    assert 'var(--sis-shadow-raised)' in markup

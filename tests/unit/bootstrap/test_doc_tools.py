@@ -10,7 +10,17 @@ import zipfile
 from types import SimpleNamespace
 from typing import Any
 
-from src.bootstrap.tools.doc_tools import _DOC_RUNNER_SCRIPT, build_doc_analyst_tools
+import pytest
+
+from src.bootstrap.tools.doc_tools import (
+    _DOC_RUNNER_SCRIPT,
+    _MAX_INFLATED_BYTES,
+    _MAX_PDF_CHARS,
+    _MAX_PDF_PAGES,
+    _MAX_PDF_STREAMS,
+    _build_doc_runner_script,
+    build_doc_analyst_tools,
+)
 
 _MARKER = '__SISYPHUS_DOC_RESULT__'
 
@@ -90,11 +100,38 @@ async def test_doc_tools_map_vfs_fallback_to_unavailable() -> None:
     assert result['error_code'] == 'unavailable'
 
 
-def _run_runner(tmp_path: Any, op: str, args: dict[str, Any]) -> dict[str, Any]:
+async def test_doc_tools_mask_runner_error_message_before_envelope() -> None:
+    """Сообщение ошибки runner-а маскируется на хосте: email и ключ не уходят модели."""
+    backend = _FakeDocBackend(
+        {
+            'ok': False,
+            'data': {},
+            'error_code': 'internal',
+            'message': 'RuntimeError: failed ivan@example.com sk-1234567890abcdef1234567890abcdef',
+        }
+    )
+    tools = _tools(backend)
+
+    result = await tools['extract_document_text'].ainvoke({'path': '/workspace/data.pdf'})
+
+    assert result['status'] == 'error'
+    assert 'ivan@example.com' not in str(result)
+    assert 'sk-1234567890abcdef' not in str(result)
+    assert '<EMAIL>' in result['message']
+    assert '<API_KEY>' in result['message']
+
+
+def _run_runner(
+    tmp_path: Any,
+    op: str,
+    args: dict[str, Any],
+    *,
+    script: str = _DOC_RUNNER_SCRIPT,
+) -> dict[str, Any]:
     payload = {'op': op, 'args': args, 'workspace': str(tmp_path / 'workspace')}
     encoded = base64.b64encode(json.dumps(payload).encode('utf-8')).decode('ascii')
     completed = subprocess.run(  # noqa: S603 - фиксированный runner-скрипт в тесте
-        [sys.executable, '-c', _DOC_RUNNER_SCRIPT, encoded],
+        [sys.executable, '-c', script, encoded],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -151,3 +188,145 @@ def test_doc_runner_extracts_docx_html_and_rejects_escape(tmp_path: Any) -> None
     assert 'evil()' not in html['data']['text']
     assert escaped['ok'] is False
     assert escaped['error_code'] == 'invalid_argument'
+
+
+def test_doc_runner_not_found_message_does_not_echo_user_path(tmp_path: Any) -> None:
+    """Runner не возвращает сырой путь с PII/секретом в тексте ошибки."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+
+    result = _run_runner(tmp_path, 'extract', {'path': 'ivan@example.com-sk-1234567890abcdef.pdf'})
+
+    assert result['ok'] is False
+    assert result['error_code'] == 'not_found'
+    assert 'ivan@example.com' not in str(result)
+    assert 'sk-1234567890abcdef' not in str(result)
+
+
+def _small_limit_script() -> str:
+    """Скрипт с уменьшенными пределами: тест проверяет логику без 20-МБ бомб."""
+    return _build_doc_runner_script(
+        max_inflated_bytes=1024,
+        max_pdf_streams=2,
+        max_pdf_pages=2,
+        max_pdf_chars=1000,
+    )
+
+
+def test_doc_runner_rejects_docx_zip_bomb_before_unbounded_read(tmp_path: Any) -> None:
+    """DOCX с распакованным `word/document.xml` больше лимита отклоняется."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    with zipfile.ZipFile(workspace / 'bomb.docx', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('word/document.xml', '<w:document>' + ('A' * 4096) + '</w:document>')
+
+    result = _run_runner(tmp_path, 'extract', {'path': 'bomb.docx'}, script=_small_limit_script())
+
+    assert result['ok'] is False
+    assert result['error_code'] == 'invalid_argument'
+    assert 'лимит' in result['message'] or 'распак' in result['message']
+
+
+def test_doc_runner_rejects_pptx_zip_bomb_total_budget(tmp_path: Any) -> None:
+    """PPTX тратит общий распакованный бюджет на все выбранные слайды."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    with zipfile.ZipFile(workspace / 'bomb.pptx', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        for index in (1, 2):
+            archive.writestr(
+                f'ppt/slides/slide{index}.xml',
+                f'<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:t>{"B" * 700}</a:t></p:sld>',
+            )
+
+    result = _run_runner(tmp_path, 'extract', {'path': 'bomb.pptx'}, script=_small_limit_script())
+
+    assert result['ok'] is False
+    assert result['error_code'] == 'invalid_argument'
+    assert 'лимит' in result['message'] or 'распак' in result['message']
+
+
+def test_doc_runner_rejects_pdf_stream_bomb_before_pypdf(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PDF с числом потоков выше предела не доходит до pypdf."""
+    import sys  # noqa: PLC0415 - подмена модуля для проверки ленивости
+    import types  # noqa: PLC0415 - подмена модуля для проверки ленивости
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    content = b'%PDF-1.4\n' + b''.join(b'stream\n(text)\nendstream\n' for _ in range(4))
+    (workspace / 'bomb.pdf').write_bytes(content)
+
+    class _Reader:
+        def __init__(self, _path: str) -> None:
+            raise AssertionError('PdfReader не должен вызываться до проверки потоков')
+
+    fake = types.ModuleType('pypdf')
+    fake.PdfReader = _Reader  # ty: ignore[missing-attribute]
+    monkeypatch.setitem(sys.modules, 'pypdf', fake)
+    namespace: dict[str, Any] = {'__name__': 'doc_runner_test'}
+    exec(compile(_small_limit_script(), '<doc-runner>', 'exec'), namespace)  # noqa: S102 - фиксированный скрипт проекта
+
+    with pytest.raises(namespace['ToolError']) as exc_info:
+        namespace['_pdf_blocks'](workspace / 'bomb.pdf', 1, 2)
+
+    assert exc_info.value.code == 'invalid_argument'
+    assert 'потоков' in exc_info.value.message
+
+
+def test_doc_runner_pdf_extracts_only_selected_pages_lazily(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`extract_text` вызывается только у выбранных страниц, а не у всего PDF."""
+    import sys  # noqa: PLC0415 - подмена модуля для проверки ленивости
+    import types  # noqa: PLC0415 - подмена модуля для проверки ленивости
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (workspace / 'book.pdf').write_bytes(b'%PDF-1.4\n')
+
+    class _Page:
+        def __init__(self, number: int) -> None:
+            self.number = number
+            self.extracted = False
+
+        def extract_text(self) -> str:
+            self.extracted = True
+            return f'page-{self.number}'
+
+    pages = [_Page(number) for number in range(1, 6)]
+
+    class _Reader:
+        def __init__(self, _path: str) -> None:
+            self.pages = pages
+
+    fake = types.ModuleType('pypdf')
+    fake.PdfReader = _Reader  # ty: ignore[missing-attribute]
+    monkeypatch.setitem(sys.modules, 'pypdf', fake)
+    namespace: dict[str, Any] = {'__name__': 'doc_runner_test'}
+    exec(compile(_small_limit_script(), '<doc-runner>', 'exec'), namespace)  # noqa: S102 - фиксированный скрипт проекта
+
+    blocks, meta = namespace['_pdf_blocks'](workspace / 'book.pdf', 2, 2)
+
+    assert [locator for locator, _ in blocks] == ['page 2']
+    assert [page.extracted for page in pages] == [False, True, False, False, False]
+    assert meta['page_count'] == 5
+
+
+def test_doc_runner_embeds_extraction_limits() -> None:
+    """Автономный скрипт вшивает пределы doc_tools, а не локальные числа."""
+    assert f'MAX_INFLATED_BYTES = {_MAX_INFLATED_BYTES}' in _DOC_RUNNER_SCRIPT
+    assert f'MAX_PDF_STREAMS = {_MAX_PDF_STREAMS}' in _DOC_RUNNER_SCRIPT
+    assert f'MAX_PDF_PAGES = {_MAX_PDF_PAGES}' in _DOC_RUNNER_SCRIPT
+    assert f'MAX_PDF_CHARS = {_MAX_PDF_CHARS}' in _DOC_RUNNER_SCRIPT
+
+
+def test_doc_runner_internal_error_omits_exception_text(tmp_path: Any) -> None:
+    """Неожиданное исключение runner-а не уносит сырой текст с секретом в envelope."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (workspace / 'notes.md').write_text('text', encoding='utf-8')
+
+    result = _run_runner(tmp_path, 'extract', {'path': 'notes.md', 'max_chars': 'sk-1234567890abcdef'})
+
+    assert result['ok'] is False
+    assert result['error_code'] == 'internal'
+    assert 'sk-1234567890abcdef' not in str(result)
+    assert 'invalid literal' not in str(result)
+    assert result['message'].startswith('ValueError:')

@@ -16,7 +16,6 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
-from uuid import uuid4
 
 import asyncpg
 import pytest
@@ -29,22 +28,12 @@ from src.application.conversations.dto import (
 from src.application.errors import (
     ForbiddenError,
     IdempotencyConflictError,
-    MemoryEpochChangedError,
     NotFoundError,
     VersionConflictError,
 )
 from src.application.events import EventKind, RunStatus
 from src.application.runs.dto import RunEventRecord, RunLease, RunRecord
 from src.domain.mcp import MCPToolRisk, UserMCPServer, UserMCPServerStatus, UserMCPTool
-from src.domain.memory import (
-    AssertionMode,
-    ConfirmationState,
-    MemoryKind,
-    MemoryOrigin,
-    MemoryRecord,
-    MemoryStatus,
-    ScopeType,
-)
 from tests.support.storage import PARITY_BACKENDS, ParityBackend, parity_storage
 
 if TYPE_CHECKING:
@@ -55,7 +44,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 _NOW = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
-_SLOT = 'communication.language'
 
 
 def _db_fixtures(backend: str, request: pytest.FixtureRequest) -> tuple[Any, Any]:
@@ -147,40 +135,6 @@ def _message(
         run_id=run_id,
         role=role,
         content=content,
-        created_at=created_at,
-    )
-
-
-def _memory_record(
-    *,
-    user_id: str,
-    content: str,
-    segment: str,
-    created_at: datetime,
-    expires_at: datetime,
-    value: str = 'remote',
-) -> MemoryRecord:
-    """Собрать semantic-кандидата слота с обязательным `expires_at`."""
-    return MemoryRecord(
-        memory_id=uuid4(),
-        logical_id=uuid4(),
-        revision=1,
-        user_id=user_id,
-        kind=MemoryKind.SEMANTIC,
-        slot_key=_SLOT,
-        value=value,
-        content=content,
-        scope_type=ScopeType.GLOBAL,
-        origin_type=MemoryOrigin.USER_MESSAGE,
-        assertion_mode=AssertionMode.EXPLICIT,
-        confirmation_state=ConfirmationState.UNREVIEWED,
-        status=MemoryStatus.CANDIDATE,
-        policy_version='memory-v1',
-        memory_epoch=0,
-        observed_at=created_at,
-        expires_at=expires_at,
-        source_segment_id=segment,
-        extractor_version='det-v1',
         created_at=created_at,
     )
 
@@ -605,174 +559,6 @@ def test_conversation_history_parity(  # noqa: PLR0915 - линейный parity
                 'DELETE FROM app.conversations WHERE user_id LIKE $1',
                 'DELETE FROM app.deleted_conversations WHERE user_id LIKE $1',
             )
-        async with parity_storage(backend, pool_factory=pool_factory) as storage:
-            await _scenario(storage)
-
-    selector_run(_run())
-
-
-@pytest.mark.parametrize('backend', PARITY_BACKENDS, ids=PARITY_BACKENDS)
-def test_memory_repository_parity(  # noqa: PLR0915 - линейный parity-сценарий порта
-    backend: ParityBackend,
-    run_namespace: Any,
-    selector_run: Callable[[Any], Any],
-    request: pytest.FixtureRequest,
-) -> None:
-    """Идемпотентность сегмента, замещение слота, optimistic locking и epoch."""
-    pool_factory, registry = _db_fixtures(backend, request)
-    connect = request.getfixturevalue('asyncpg_connect') if backend == 'postgres' else None
-    ns = run_namespace
-
-    async def _scenario(storage: StorageBundle) -> None:
-        memory = storage.memory
-        user_a = ns.user('mem-a')
-        user_b = ns.user('mem-b')
-
-        # Arrange: кандидат слота и повтор того же сегмента.
-        candidate = _memory_record(
-            user_id=user_a,
-            content=f'{_SLOT}: remote',
-            segment=ns.name('mem-seg-1'),
-            created_at=_NOW,
-            expires_at=_NOW + timedelta(days=30),
-        )
-        stored = await memory.propose(candidate)
-        assert stored.memory_id == candidate.memory_id
-        assert stored.status is MemoryStatus.CANDIDATE
-
-        duplicate = await memory.propose(replace(candidate, memory_id=uuid4(), content='повтор сегмента'))
-        assert duplicate.memory_id == candidate.memory_id
-        # Тот же `memory_id` без сегмента — не идемпотентный повтор, а конфликт.
-        with pytest.raises(VersionConflictError):
-            await memory.propose(replace(candidate, source_segment_id=None, content='другой текст'))
-        assert len(await memory.list_records(user_id=user_a, include_history=True)) == 1
-        assert await memory.get(user_id=user_b, memory_id=candidate.memory_id) is None
-        assert (
-            await memory.current_for_slot(
-                user_id=user_a,
-                slot_key=_SLOT,
-                scope_type=ScopeType.GLOBAL,
-                scope_id=None,
-                now=_NOW,
-            )
-            is None
-        )
-
-        # Act: подтверждение делает кандидата текущим значением слота.
-        active = await memory.activate(
-            user_id=user_a,
-            memory_id=candidate.memory_id,
-            expected_revision=1,
-            now=_NOW,
-        )
-        assert active.status is MemoryStatus.ACTIVE
-        assert active.confirmation_state is ConfirmationState.CONFIRMED
-        assert active.valid_from == _NOW
-
-        # Arrange: второе значение того же слота вытесняет первое.
-        second = _memory_record(
-            user_id=user_a,
-            content=f'{_SLOT}: hybrid',
-            value='hybrid',
-            segment=ns.name('mem-seg-2'),
-            created_at=_NOW + timedelta(minutes=1),
-            expires_at=_NOW + timedelta(days=30),
-        )
-        await memory.propose(second)
-        replaced = await memory.activate(
-            user_id=user_a,
-            memory_id=second.memory_id,
-            expected_revision=1,
-            now=_NOW + timedelta(minutes=1),
-        )
-        assert replaced.status is MemoryStatus.ACTIVE
-        assert replaced.supersedes_id == candidate.memory_id
-
-        current = await memory.current_for_slot(
-            user_id=user_a,
-            slot_key=_SLOT,
-            scope_type=ScopeType.GLOBAL,
-            scope_id=None,
-            now=_NOW + timedelta(minutes=1),
-        )
-        assert current is not None
-        assert current.memory_id == second.memory_id
-        history = await memory.list_records(user_id=user_a, include_history=True)
-        assert [item.memory_id for item in history] == [second.memory_id, candidate.memory_id]
-        visible = await memory.list_records(user_id=user_a, include_history=False)
-        assert [item.memory_id for item in visible] == [second.memory_id]
-
-        # Assert: повторное подтверждение и чужая запись не проходят.
-        with pytest.raises(VersionConflictError):
-            await memory.activate(
-                user_id=user_a,
-                memory_id=second.memory_id,
-                expected_revision=1,
-                now=_NOW + timedelta(minutes=2),
-            )
-        with pytest.raises(NotFoundError):
-            await memory.activate(
-                user_id=user_b,
-                memory_id=second.memory_id,
-                expected_revision=1,
-                now=_NOW + timedelta(minutes=2),
-            )
-
-        third = _memory_record(
-            user_id=user_a,
-            content=f'{_SLOT}: office',
-            value='office',
-            segment=ns.name('mem-seg-3'),
-            created_at=_NOW + timedelta(minutes=2),
-            expires_at=_NOW + timedelta(days=30),
-        )
-        await memory.propose(third)
-        with pytest.raises(VersionConflictError):
-            await memory.activate(
-                user_id=user_a,
-                memory_id=third.memory_id,
-                expected_revision=7,
-                now=_NOW + timedelta(minutes=2),
-            )
-
-        # Act: Forget All стирает содержимое и увеличивает поколение.
-        state_before = await memory.state(user_id=user_a)
-        assert state_before.memory_epoch == 0
-        await memory.forget_all(user_id=user_a, now=_NOW + timedelta(minutes=5))
-        state_after = await memory.state(user_id=user_a)
-        assert state_after.memory_epoch == state_before.memory_epoch + 1
-        assert state_after.memory_revision == state_before.memory_revision + 1
-
-        # Assert: записи недоступны, а запись со старой эпохой отбрасывается.
-        assert await memory.list_records(user_id=user_a, include_history=True) == []
-        assert await memory.get(user_id=user_a, memory_id=second.memory_id) is None
-        assert (
-            await memory.search(
-                user_id=user_a,
-                query='hybrid',
-                time_intent='current',
-                limit=10,
-                now=_NOW + timedelta(minutes=5),
-            )
-            == []
-        )
-        with pytest.raises(MemoryEpochChangedError):
-            await memory.propose(
-                _memory_record(
-                    user_id=user_a,
-                    content=f'{_SLOT}: office',
-                    value='office',
-                    segment=ns.name('mem-seg-4'),
-                    created_at=_NOW + timedelta(minutes=6),
-                    expires_at=_NOW + timedelta(days=30),
-                ),
-                expected_epoch=state_before.memory_epoch,
-            )
-
-    async def _run() -> None:
-        if registry is not None:
-            _register_cleanup(registry, ns, 'DELETE FROM app.users WHERE user_id LIKE $1')
-            await _ensure_users(connect, ns.user('mem-a'), ns.user('mem-b'))
         async with parity_storage(backend, pool_factory=pool_factory) as storage:
             await _scenario(storage)
 

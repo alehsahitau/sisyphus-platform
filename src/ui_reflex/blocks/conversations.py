@@ -19,6 +19,7 @@ from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.layout import BORDERS, ICONS, MOTION, RADII, SPACE, TYPE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
+from src.ui_reflex.workspace.navigation import conversation_route
 
 __all__ = ['conversation_row', 'delete_button']
 
@@ -82,7 +83,7 @@ def _sidebar_link(item: Any, *, locale_var: Any, on_open: Any, active: Any) -> r
             width='100%',
             wrap='nowrap',
         ),
-        href=f'/chat/{item["conversation_id"]}',
+        href=conversation_route(item['conversation_id']),
         on_click=on_open,
         underline='none',
         custom_attrs={
@@ -117,7 +118,7 @@ def _history_link(item: Any, *, locale_var: Any) -> rx.Component:
             align='center',
             width='100%',
         ),
-        href=f'/chat/{item["conversation_id"]}',
+        href=conversation_route(item['conversation_id']),
         flex='1',
         min_width='0',
         padding_y=SPACE.gap_sm,

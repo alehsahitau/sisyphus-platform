@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 import reflex as rx
@@ -77,9 +78,12 @@ def test_research_content_has_labeled_form_and_events() -> None:
     )
     for event in ('set_title', 'set_question', 'start_research', 'refresh_research'):
         assert event in markup, event
-    # Опрос идёт по таймеру только из раздела.
+    # Опрос идёт скрытым видимым триггером, а не `rx.moment` на скрытой вкладке.
     assert 'poll_research' in markup
-    assert 'interval:10000' in markup or 'interval: 10000' in markup
+    assert '"data-visible-poll":"research"' in markup
+    assert '"data-poll-interval":"10000"' in markup
+    source = Path(research_content.__code__.co_filename).read_text(encoding='utf-8')
+    assert 'rx.moment(' not in source
 
 
 def test_research_card_is_keyed_by_stable_id() -> None:

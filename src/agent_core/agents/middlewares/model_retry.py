@@ -1,14 +1,13 @@
 """Определение и фабрика `ModelRetryMiddleware` для повторных вызовов LLM.
 
 Модуль предоставляет явную фабричную функцию `create_model_retry_middleware()`
-поверх `langchain.agents.middleware.ModelRetryMiddleware`. Особенно важен для
-локального `ChatOllama`, где ретраи на уровне конструктора модели отсутствуют.
+поверх `langchain.agents.middleware.ModelRetryMiddleware`. Цикл ретраев,
+backoff, `retry_on` и `GraphBubbleUp` делегируются базовому классу pinned
+LangChain; локальный слой добавляет только наблюдаемость и маскирование PII.
 """
 
 from __future__ import annotations
 
-import asyncio
-import time
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import ModelRetryMiddleware as _BaseModelRetryMiddleware
@@ -20,10 +19,10 @@ from src.agent_core.agents.middlewares._labels import model_label
 from src.agent_core.agents.middlewares._retry_compat import (
     OnFailure,
     RetryOn,
-    calculate_delay,
     default_retry_on,
     should_retry_exception,
 )
+from src.agent_core.agents.settings import CAPABILITY_DEFAULTS
 from src.infrastructure.logging import RETRY_DETAIL_LIMIT, get_logger, masked_error_detail
 from src.infrastructure.masking import mask_text
 
@@ -69,82 +68,67 @@ class ModelRetryMiddleware(_BaseModelRetryMiddleware):
             ai_msg = AIMessage(content=mask_text(str(raw_msg.content)))
         return ModelResponse(result=[ai_msg])
 
-    def _compute_and_log_delay(self, attempt: int, model_label: str, exc: Exception) -> float:
-        """Вычислить задержку экспоненциального бэкоффа и залогировать `WARNING`."""
-        delay = calculate_delay(
-            attempt,
-            backoff_factor=self.backoff_factor,
-            initial_delay=self.initial_delay,
-            max_delay=self.max_delay,
-            jitter=self.jitter,
-        )
+    def _log_retry(self, attempt: int, label: str, exc: Exception) -> None:
+        """Залогировать предстоящий повтор, когда базовый цикл его действительно выполнит."""
+        if attempt > self.max_retries or not should_retry_exception(exc, self.retry_on):
+            return
         _log.warning(
             'повтор вызова модели после транзиентного сбоя (retry)',
             extra={
-                'model': model_label,
-                'retry_attempt': attempt + 1,
+                'model': label,
+                'retry_attempt': attempt,
                 'max_retries': self.max_retries,
-                'delay_sec': round(delay, 3),
                 'error_type': type(exc).__name__,
                 'detail': masked_error_detail(exc, limit=RETRY_DETAIL_LIMIT),
             },
         )
-        return delay
 
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
     ) -> ModelResponse[Any] | AIMessage:
-        """Перехватить синхронный вызов модели и повторить при транзиентном сбое."""
+        """Перехватить синхронный вызов модели и залогировать повтор при транзиентном сбое."""
         label = model_label(request.model)
-        for attempt in range(self.max_retries + 1):
+        attempts = [0]
+
+        def _observed(attempt_request: ModelRequest[Any]) -> ModelResponse[Any]:
+            attempts[0] += 1
             try:
-                return handler(request)
+                return handler(attempt_request)
             except GraphBubbleUp:
                 raise
             except Exception as exc:
-                attempts_made = attempt + 1
-                if not should_retry_exception(exc, self.retry_on):
-                    raise
-                if attempt < self.max_retries:
-                    delay = self._compute_and_log_delay(attempt, label, exc)
-                    if delay > 0:
-                        time.sleep(delay)
-                else:
-                    return self._handle_failure(exc, attempts_made)
-        msg = 'Unexpected: retry loop completed without returning'
-        raise RuntimeError(msg)
+                self._log_retry(attempts[0], label, exc)
+                raise
+
+        return super().wrap_model_call(request, _observed)
 
     async def awrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any] | AIMessage:
-        """Перехватить асинхронный вызов модели и повторить при транзиентном сбое."""
+        """Перехватить асинхронный вызов модели и залогировать повтор при транзиентном сбое."""
         label = model_label(request.model)
-        for attempt in range(self.max_retries + 1):
+        attempts = [0]
+
+        async def _observed(attempt_request: ModelRequest[Any]) -> ModelResponse[Any]:
+            attempts[0] += 1
             try:
-                return await handler(request)
+                return await handler(attempt_request)
             except GraphBubbleUp:
                 raise
             except Exception as exc:
-                attempts_made = attempt + 1
-                if not should_retry_exception(exc, self.retry_on):
-                    raise
-                if attempt < self.max_retries:
-                    delay = self._compute_and_log_delay(attempt, label, exc)
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                else:
-                    return self._handle_failure(exc, attempts_made)
-        msg = 'Unexpected: retry loop completed without returning'
-        raise RuntimeError(msg)
+                self._log_retry(attempts[0], label, exc)
+                raise
+
+        return await super().awrap_model_call(request, _observed)
 
 
 def create_model_retry_middleware(
     *,
-    max_retries: int = 2,
+    max_retries: int = CAPABILITY_DEFAULTS.model_retries,
     retry_on: RetryOn = default_retry_on,
     on_failure: OnFailure = 'error',
     backoff_factor: float = 2.0,

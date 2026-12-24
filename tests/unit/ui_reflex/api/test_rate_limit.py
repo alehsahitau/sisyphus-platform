@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
@@ -9,7 +10,7 @@ from tests.unit.ui_reflex.api.conftest import auth_service
 
 from src.application.shared.dto import AuthenticatedSessionDTO
 from src.domain.value_objects import OnboardingStatus
-from src.infrastructure.config.api import ApiRateLimitSection, ApiSettings
+from src.infrastructure.config.api import DEFAULT_MAX_TRACKED_USERS, ApiRateLimitSection, ApiSettings
 from src.ui_reflex.api.rate_limit import InMemoryApiRateLimiter
 
 _TOKEN_1 = 'sid-token-' + 'a' * 32
@@ -42,8 +43,17 @@ class _Clock:
         return self.now
 
 
-def _settings(*, requests: int = 2, enabled: bool = True) -> ApiSettings:
-    return ApiSettings.load(rate_limit=ApiRateLimitSection(enabled=enabled, requests=requests, window_seconds=60.0))
+def _settings(
+    *, requests: int = 2, enabled: bool = True, max_tracked_users: int = DEFAULT_MAX_TRACKED_USERS
+) -> ApiSettings:
+    return ApiSettings.load(
+        rate_limit=ApiRateLimitSection(
+            enabled=enabled,
+            requests=requests,
+            window_seconds=60.0,
+            max_tracked_users=max_tracked_users,
+        )
+    )
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -121,6 +131,70 @@ def test_limiter_is_bounded() -> None:
         limiter.check(f'u-{index}')
 
     assert limiter.tracked_users <= 2
+
+
+def test_active_windows_are_not_evicted_by_third_user() -> None:
+    """Переполненные активные окна двух пользователей сохраняются, третий получает отказ."""
+    clock = _Clock()
+    limiter = InMemoryApiRateLimiter(requests=1, window_seconds=60.0, clock=clock, max_tracked_users=2)
+
+    # Arrange: оба пользователя исчерпали лимит в активных окнах.
+    assert limiter.check('u-1') is None
+    assert limiter.check('u-2') is None
+    assert limiter.check('u-1') is not None
+    assert limiter.check('u-2') is not None
+
+    # Act: третий не может вытеснить активные записи.
+    third = limiter.check('u-3')
+
+    # Assert: fail-closed и лимиты первых сохранены.
+    assert third is not None
+    assert limiter.tracked_users == 2
+    assert limiter.check('u-1') is not None
+    assert limiter.check('u-2') is not None
+
+
+def test_expired_windows_are_pruned_for_new_user() -> None:
+    """После истечения окон место освобождается, и новый пользователь получает окно."""
+    clock = _Clock()
+    limiter = InMemoryApiRateLimiter(requests=1, window_seconds=60.0, clock=clock, max_tracked_users=2)
+
+    assert limiter.check('u-1') is None
+    assert limiter.check('u-2') is None
+    assert limiter.check('u-3') is not None
+
+    clock.now = 61.0
+    assert limiter.check('u-3') is None
+    assert limiter.tracked_users == 1
+
+
+def test_default_tracked_users_matches_config() -> None:
+    """Дефолт лимитера и секции конфигурации — одна константа."""
+    assert ApiRateLimitSection().max_tracked_users == DEFAULT_MAX_TRACKED_USERS
+    signature = inspect.signature(InMemoryApiRateLimiter)
+    assert signature.parameters['max_tracked_users'].default == DEFAULT_MAX_TRACKED_USERS
+
+
+async def test_active_capacity_overflow_returns_429_with_log(make_client) -> None:
+    """Переполнение активных окон даёт новому пользователю 429 с WARNING-логом."""
+    buf, _ = _capture_json_logs()
+    settings = _settings(requests=1, max_tracked_users=1)
+    async with make_client(
+        SimpleNamespace(auth_service=SimpleNamespace(resolve=_PerTokenAuth().resolve)),
+        settings=settings,
+    ) as client:
+        first = await client.get('/me', headers=_headers(_TOKEN_1))
+        third = await client.get('/me', headers=_headers(_TOKEN_2))
+        first_again = await client.get('/me', headers=_headers(_TOKEN_1))
+
+    assert first.status_code == 200
+    assert third.status_code == 429
+    assert third.json()['code'] == 'too_many_attempts'
+    assert first_again.status_code == 429
+    records = [item for item in _parse_json_lines(buf) if item['message'] == 'api: лимит запросов']
+    assert records
+    assert records[-1]['level'] == 'WARNING'
+    assert records[-1]['code'] == 'too_many_attempts'
 
 
 async def test_exceeding_budget_logs_warning_with_code(make_client) -> None:

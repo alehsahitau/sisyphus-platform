@@ -9,8 +9,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-import os
 import posixpath
 import shlex
 import threading
@@ -36,6 +36,21 @@ if TYPE_CHECKING:
 _log = get_logger(__name__)
 
 __all__ = ['E2BSandboxBackend', 'E2BWorkspaceProvider']
+
+
+def _accepts_keyword(func: Any, name: str) -> bool:
+    """Проверить, принимает ли метод SDK именованный аргумент (или `**kwargs`)."""
+    try:
+        parameters = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError) as exc:
+        _log.debug('e2b: сигнатура метода недоступна', extra={'error_type': type(exc).__name__})
+        return False
+    return any(parameter.name == name or parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters)
+
+
+def _supports_lifecycle(create: Any) -> bool:
+    """Проверить, принимает ли `create(...)` аргумент `lifecycle` по сигнатуре."""
+    return _accepts_keyword(create, 'lifecycle')
 
 
 class E2BSandboxBackend(BaseSandbox):
@@ -149,7 +164,11 @@ class E2BWorkspaceProvider:
         return 'e2b'
 
     def _sdk(self) -> Any:
-        """Лениво импортировать E2B SDK или использовать тестовую фабрику."""
+        """Лениво импортировать E2B SDK или использовать тестовую фабрику.
+
+        Ключ передаётся явно в методы SDK: глобальный `E2B_API_KEY` процесса не
+        меняется, чтобы не смешивать ключи разных провайдеров/тестов.
+        """
         if self._sdk_factory is not None:
             return self._sdk_factory()
         try:
@@ -158,8 +177,6 @@ class E2BWorkspaceProvider:
             raise SandboxUnavailableError(
                 'E2B SDK не установлен; установите пакет e2b или выберите SANDBOX_PROVIDER=docker'
             ) from exc
-        if self._api_key:
-            os.environ.setdefault('E2B_API_KEY', self._api_key)
         return Sandbox
 
     def probe(self) -> None:
@@ -196,30 +213,9 @@ class E2BWorkspaceProvider:
             sdk = self._sdk()
             state = self._read_state()
             existing = state.get(key.conversation_hash, {}).get('sandbox_id')
-            sandbox = None
-            if existing:
-                try:
-                    sandbox = sdk.connect(existing, timeout=self._timeout_sec)
-                except Exception:  # noqa: BLE001 - истёкшая/удалённая песочница пересоздаётся
-                    sandbox = None
+            sandbox = None if not existing else self._connect(sdk, existing)
             if sandbox is None:
-                kwargs: dict[str, Any] = {
-                    'timeout': self._timeout_sec,
-                    'lifecycle': {'on_timeout': 'pause', 'auto_resume': True},
-                }
-                if self._template:
-                    kwargs['template'] = self._template
-                try:
-                    sandbox = sdk.create(**kwargs)
-                except TypeError:
-                    # Старые SDK без lifecycle: песочница пересоздаётся после kill.
-                    kwargs.pop('lifecycle', None)
-                    try:
-                        sandbox = sdk.create(**kwargs)
-                    except Exception as exc:
-                        raise SandboxUnavailableError(f'E2B sandbox create failed: {type(exc).__name__}') from exc
-                except Exception as exc:
-                    raise SandboxUnavailableError(f'E2B sandbox create failed: {type(exc).__name__}') from exc
+                sandbox = self._create(sdk)
                 state[key.conversation_hash] = {
                     'sandbox_id': str(sandbox.sandbox_id),
                     'user_hash': key.user_hash,
@@ -238,6 +234,34 @@ class E2BWorkspaceProvider:
             self._sessions[key.conversation_hash] = backend
             _log.info('sandbox-workspace готов', extra={'provider': 'e2b', 'conversation_hash': key.conversation_hash})
             return backend
+
+    def _connect(self, sdk: Any, sandbox_id: str) -> Any | None:
+        """Переподключиться к сохранённой песочнице либо вернуть `None`."""
+        kwargs: dict[str, Any] = {'timeout': self._timeout_sec}
+        if _accepts_keyword(sdk.connect, 'api_key'):
+            kwargs['api_key'] = self._api_key
+        try:
+            return sdk.connect(sandbox_id, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - истёкшая/удалённая песочница пересоздаётся
+            _log.debug(
+                'e2b: переподключение не удалось, песочница пересоздаётся',
+                extra={'provider': 'e2b', 'error_type': type(exc).__name__},
+            )
+            return None
+
+    def _create(self, sdk: Any) -> Any:
+        """Создать песочницу с ключом явно и `lifecycle`, если сигнатура SDK его знает."""
+        kwargs: dict[str, Any] = {'timeout': self._timeout_sec}
+        if self._template:
+            kwargs['template'] = self._template
+        if _supports_lifecycle(sdk.create):
+            kwargs['lifecycle'] = {'on_timeout': 'pause', 'auto_resume': True}
+        if _accepts_keyword(sdk.create, 'api_key'):
+            kwargs['api_key'] = self._api_key
+        try:
+            return sdk.create(**kwargs)
+        except Exception as exc:
+            raise SandboxUnavailableError(f'E2B sandbox create failed: {type(exc).__name__}') from exc
 
     def remove(self, key: WorkspaceKey) -> bool:
         """Удалить песочницу разговора и запись о ней."""
@@ -284,7 +308,8 @@ class E2BWorkspaceProvider:
             return
         try:
             sdk = self._sdk()
-            sdk.kill(sandbox_id)
+            kill_kwargs = {'api_key': self._api_key} if _accepts_keyword(sdk.kill, 'api_key') else {}
+            sdk.kill(sandbox_id, **kill_kwargs)
         except Exception as exc:  # noqa: BLE001 - cleanup идемпотентен
             _log.warning(
                 'не удалось удалить E2B песочницу', extra={'provider': 'e2b', 'error_type': type(exc).__name__}

@@ -64,3 +64,5 @@ opencode.jsonc
 # Скиллы coding-агентов — поставка репозитория (см. `.skills/README.md`);
 # кандидаты и evals — рабочий слой, не поставка.
 .skill-lab/
+# Локальные снимки UI-аудита (`tests/e2e/_capture_ui.py`).
+.ui_tests/

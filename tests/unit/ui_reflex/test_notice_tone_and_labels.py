@@ -291,12 +291,49 @@ def test_mode_menu_is_neutral_and_shows_live_values() -> None:
     labelled = _rendered(_mode_menu(show_label=True, state=ChatState))
     compact = _rendered(_mode_menu(show_label=False, state=ChatState))
 
-    # Assert
+    # Assert: компактная подпись модели — в триггере, полный label — в `title`.
     assert 'color:"gray"' in labelled
-    assert 'selected_model_label_rx_state_+"' in labelled
-    assert 'selected_model_label_rx_state_+"' not in compact
-    # Живая подпись не переносится: многоточие задаётся явными CSS-полями.
-    assert '["whiteSpace"] : "nowrap"' in labelled
-    assert '["textOverflow"] : "ellipsis"' in labelled
-    assert '["overflow"] : "hidden"' in labelled
-    assert '["display"] : "inline-block"' in labelled
+    assert 'selected_model_compact_label_rx_state_+' in labelled
+    assert 'selected_model_compact_label_rx_state_+' not in compact
+    assert 'selected_model_label_rx_state_' in labelled
+    assert 'chat.hotkeys' in labelled
+
+
+async def test_full_batch_decision_clears_top_notice_for_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Полный batch не дублирует квитанцию верхним баннером и не красит отказ в успех."""
+    # Arrange
+    state = _chat()
+    state._conversation_id = 'c1'
+    state._thread_id = 'c1'
+    state.active_conversation = 'c1'
+    state.approvals = [{'proposal_id': 'p1'}]
+    result = SimpleNamespace(
+        status_message='chat.approval.receipt_tool_rejected',
+        resume_decisions=({'type': 'reject'},),
+        proposal=SimpleNamespace(run_id='r1', conversation_id='c1'),
+    )
+
+    async def _apply(*_: Any, **__: Any) -> Any:
+        return result
+
+    async def _resume(*_: Any, **__: Any) -> bool:
+        return True
+
+    async def _principal(_self: Any) -> str:
+        return _USER
+
+    monkeypatch.setattr('src.ui_reflex.chat.hitl.apply_decision', _apply)
+    monkeypatch.setattr('src.ui_reflex.chat.hitl.resume_after_decision', _resume)
+    monkeypatch.setattr(ChatState, '_principal', _principal)
+    monkeypatch.setattr(ChatState, '_post_turn_redirect', lambda self, conversation_id: None)
+    monkeypatch.setattr('src.ui_reflex.chat.state.get_app_container', SimpleNamespace)
+    monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', SimpleNamespace)
+
+    # Act
+    async for _ in state.decide('p1', 'reject'):
+        pass
+
+    # Assert
+    assert state.approvals == []
+    assert state.notice == ''
+    assert state.notice_kind == 'info'

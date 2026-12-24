@@ -37,7 +37,7 @@ class _Args(BaseModel):
 
 def _source_tool(
     *,
-    name: str = 'propose_memory',
+    name: str = 'propose_memory_note',
     seen: list[dict[str, Any]] | None = None,
     fail: Exception | None = None,
 ) -> StructuredTool:
@@ -83,7 +83,7 @@ def test_canonical_tool_names_have_no_mcp_prefix(name: str) -> None:
 
     [wrapper] = gateway.tools_for(name)
 
-    assert wrapper.name == tool.name == 'propose_memory'
+    assert wrapper.name == tool.name == 'propose_memory_note'
     assert not wrapper.name.startswith('mcp__')
 
 
@@ -92,7 +92,7 @@ def test_duplicate_registration_is_build_error() -> None:
     gateway = InternalMCPGateway()
     gateway.register_tool(_source_tool())
 
-    with pytest.raises(InternalMCPDuplicateToolError, match='propose_memory'):
+    with pytest.raises(InternalMCPDuplicateToolError, match='propose_memory_note'):
         gateway.register_tool(_source_tool())
 
 
@@ -102,7 +102,7 @@ def test_scope_is_immutable_and_unknown_tool_rejected() -> None:
     gateway = _gateway_with_scope(tool)
 
     with pytest.raises(InternalMCPPolicyError, match='уже зарегистрирован'):
-        gateway.register_scope('assistant', ['propose_memory'])
+        gateway.register_scope('assistant', ['propose_memory_note'])
     with pytest.raises(InternalMCPUnknownToolError, match='ghost'):
         gateway.register_scope('other-agent', ['ghost'])
 
@@ -186,17 +186,17 @@ async def test_source_exception_propagates() -> None:
 
 async def test_dispatch_denies_tool_outside_scope_with_warning(caplog: pytest.LogCaptureFixture) -> None:
     """Scope проверяется на каждом вызове: чужой инструмент отклоняется и логируется."""
-    assistant_tool = _source_tool(name='propose_memory')
+    assistant_tool = _source_tool(name='propose_memory_note')
     support = _source_tool(name='search_product_docs')
     gateway = InternalMCPGateway()
     gateway.register_tools((assistant_tool, support))
     gateway.register_scope('support_assistant', ['search_product_docs'])
     caplog.set_level('WARNING')
 
-    with pytest.raises(InternalMCPAccessDeniedError, match='propose_memory'):
+    with pytest.raises(InternalMCPAccessDeniedError, match='propose_memory_note'):
         await gateway.dispatch(
             agent='support_assistant',
-            tool_name='propose_memory',
+            tool_name='propose_memory_note',
             arguments={'section': 'summary'},
             config={'configurable': {}},
         )
@@ -204,7 +204,7 @@ async def test_dispatch_denies_tool_outside_scope_with_warning(caplog: pytest.Lo
     records = [record for record in caplog.records if record.levelname == 'WARNING']
     assert records
     assert getattr(records[-1], 'agent', None) == 'support_assistant'
-    assert getattr(records[-1], 'tool', None) == 'propose_memory'
+    assert getattr(records[-1], 'tool', None) == 'propose_memory_note'
 
 
 async def test_dispatch_unknown_agent_denies_without_touching_tools() -> None:
@@ -228,7 +228,7 @@ async def test_aclose_is_idempotent_and_blocks_new_calls() -> None:
     with pytest.raises(InternalMCPClosedError):
         await gateway.dispatch(
             agent='assistant',
-            tool_name='propose_memory',
+            tool_name='propose_memory_note',
             arguments={},
             config=None,
         )
@@ -237,12 +237,12 @@ async def test_aclose_is_idempotent_and_blocks_new_calls() -> None:
 async def test_support_scope_denies_assistant_tool_without_executing_source() -> None:
     """Scope поддержки — строго справка/диагностика; инструмент общего агента отклонён."""
     seen: list[dict[str, Any]] = []
-    assistant_tool = _source_tool(name='propose_memory', seen=seen)
+    assistant_tool = _source_tool(name='propose_memory_note', seen=seen)
     docs = _source_tool(name='search_product_docs')
     diagnostics = _source_tool(name='get_run_diagnostics')
     gateway = InternalMCPGateway()
     gateway.register_tools((assistant_tool,))
-    gateway.register_scope('assistant', ['propose_memory'])
+    gateway.register_scope('assistant', ['propose_memory_note'])
     support_tools = (docs, diagnostics)
 
     scope = register_support_tools(gateway, support_tools)
@@ -251,7 +251,7 @@ async def test_support_scope_denies_assistant_tool_without_executing_source() ->
     with pytest.raises(InternalMCPAccessDeniedError):
         await gateway.dispatch(
             agent='support_assistant',
-            tool_name='propose_memory',
+            tool_name='propose_memory_note',
             arguments={'section': 'summary'},
             config={'configurable': {'user_id': 'usr_support'}},
         )
@@ -261,16 +261,16 @@ async def test_support_scope_denies_assistant_tool_without_executing_source() ->
 async def test_research_scope_denies_write_tool_without_executing_source() -> None:
     """Scope исследовательского агента read-only: write-инструмент отклонён шлюзом."""
     seen: list[dict[str, Any]] = []
-    read_tool = _source_tool(name='search_memory')
-    write_tool = _source_tool(name='propose_memory', seen=seen)
+    read_tool = _source_tool(name='search_public_web')
+    write_tool = _source_tool(name='propose_memory_note', seen=seen)
     gateway = InternalMCPGateway()
     gateway.register_tools((read_tool, write_tool))
-    gateway.register_scope('research_assistant', ['search_memory'])
+    gateway.register_scope('research_assistant', ['search_public_web'])
 
     with pytest.raises(InternalMCPAccessDeniedError):
         await gateway.dispatch(
             agent='research_assistant',
-            tool_name='propose_memory',
+            tool_name='propose_memory_note',
             arguments={'section': 'summary'},
             config={'configurable': {'user_id': 'usr_research'}},
         )

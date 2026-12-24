@@ -1,248 +1,686 @@
-"""Состояние раздела «Память»: список, фильтры, паузы и решения владельца.
+"""Состояние раздела «Память»: файлы, история, предложения, скиллы и куратор.
 
-Read-модель строится в `sections/memory.py`; навигация, кадр загрузки и
-флаги подсистемы приходят из `WorkspaceState` через `get_state`. Фильтр —
-производная от уже загруженного списка, поэтому смена вкладки не ходит в БД.
+Read-модель строится в `sections/memory.py`; здесь только JSON-примитивы и
+явные обработчики. UI не исполняет граф: «Актуализировать память» ставит
+durable-задачу через use case, а статус читается запросом до терминала.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import AsyncIterator  # noqa: TC003 - Reflex резолвит аннотации в рантайме
+from typing import Any
 
 import reflex as rx
 
 from src.application.identity.user_locale import DEFAULT_LOCALE
 from src.bootstrap import get_app_container
 from src.ui_reflex.i18n import resolve
-from src.ui_reflex.workspace.derivations import (
-    filter_memories,
-    normalize_memory_filter,
-    partition_memories,
-)
+from src.ui_reflex.workspace.derivations import normalize_memory_tab
 from src.ui_reflex.workspace.sections import memory as memory_section
 from src.ui_reflex.workspace.support import ensure_principal
 
-if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
 __all__ = ['MemoryState']
+
+_CURATION_STATUS_KEYS: dict[str, str] = {
+    'pending': 'workspace.memory.curation_status_pending',
+    'running': 'workspace.memory.curation_status_running',
+    'completed': 'workspace.memory.curation_status_completed',
+    'no_changes': 'workspace.memory.curation_status_no_changes',
+    'discarded': 'workspace.memory.curation_status_discarded',
+    'failed': 'workspace.memory.curation_status_failed',
+}
+
+_CURATION_STATUS_TONES: dict[str, str] = {
+    'pending': 'warning',
+    'running': 'warning',
+    'completed': 'success',
+    'no_changes': 'neutral',
+    'discarded': 'neutral',
+    'failed': 'danger',
+}
 
 
 class MemoryState(rx.State):
-    """Память владельца: только JSON-примитивы для карточек."""
+    """Память владельца: файлы, история ревизий, inbox, скиллы и паузы."""
 
     #: Язык интерфейса из подтверждённой сессии — зеркало для read-моделей.
     locale: str = DEFAULT_LOCALE
-    memories: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
-    #: Показывать прошлые ревизии: они приходят отдельным запросом.
-    memory_show_history: bool = False
+    memory_loaded: bool = False
+    memory_load_error: bool = False
+    memory_enabled: bool = False
+    memory_curator_enabled: bool = False
+    memory_user_skills_enabled: bool = False
+    memory_tab: str = 'files'
     memory_notice: str = ''
-    #: Тон локального сообщения: успех и отказ не должны быть одного цвета.
     memory_notice_kind: str = 'info'
-    memory_read_enabled: bool = False
-    memory_write_enabled: bool = False
-    memory_procedural_enabled: bool = False
+    memory_active_revision: int = 0
     memory_read_paused: bool = False
-    memory_write_paused: bool = False
-    #: Выбранный фильтр списка памяти; сам список не перезапрашивается.
-    memory_filter: str = 'all'
+    memory_update_paused: bool = False
+    memory_last_curated_at: str = ''
+    memory_last_curated_at_iso: str = ''
+    memory_max_file_bytes: int = 0
+    memory_core_max_chars: int = 0
+    memory_history_limit: int = 0
+    memory_history_retention_days: int = 0
+    memory_files: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    memory_selected_path: str = ''
+    memory_editor_path: str = ''
+    memory_editor_content: str = ''
+    memory_editor_initial: str = ''
+    memory_editor_is_new: bool = False
+    memory_file_revision: int = 0
+    memory_editor_size_bytes: int = 0
+    memory_file_conflict: bool = False
+    memory_saving: bool = False
+    memory_deleting_path: str = ''
+    memory_forgetting: bool = False
+    memory_history: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    memory_history_loaded: bool = False
+    memory_history_loading: bool = False
+    memory_selected_revision: int = 0
+    memory_diff: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    memory_diff_loading: bool = False
+    memory_diff_can_restore: bool = False
+    memory_restoring: bool = False
+    memory_inbox: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    memory_inbox_count: int = 0
+    memory_inbox_loaded: bool = False
+    memory_inbox_loading: bool = False
+    memory_inbox_busy_id: str = ''
+    memory_skills: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    memory_skills_loaded: bool = False
+    memory_skills_loading: bool = False
+    memory_skill_editing: bool = False
+    memory_skill_original_id: str = ''
+    memory_skill_revision: str = ''
+    memory_skill_saving: bool = False
+    memory_skill_deleting: str = ''
+    memory_skill_name: str = ''
+    memory_skill_description: str = ''
+    memory_skill_when_to_use: str = ''
+    memory_skill_when_not_to_use: str = ''
+    memory_skill_steps: str = ''
+    memory_skill_boundaries: str = ''
+    memory_skill_verification: str = ''
+    memory_curation_job_id: str = ''
+    memory_curation_status: str = ''
+    memory_curation_error_code: str = ''
+    memory_curation_requesting: bool = False
+    memory_curation_polling: bool = False
+    memory_curation_polls: int = 0
+    memory_curation_poll_errors: int = 0
 
     @rx.var
-    def has_memories(self) -> bool:
-        """Есть ли записи памяти для показа."""
-        return bool(self.memories)
+    def has_memory_files(self) -> bool:
+        """Есть ли файлы в активной ревизии."""
+        return bool(self.memory_files)
 
     @rx.var
-    def has_memory_candidates(self) -> bool:
-        """Есть ли кандидаты на подтверждение."""
-        return any(item['is_candidate'] == '1' for item in self.memories)
+    def has_memory_history(self) -> bool:
+        """Есть ли ревизии для истории."""
+        return bool(self.memory_history)
 
     @rx.var
-    def memory_history_label(self) -> str:
-        """Подпись переключателя истории памяти."""
-        key = 'workspace.memory.history_hide' if self.memory_show_history else 'workspace.memory.history_show'
+    def has_memory_diff(self) -> bool:
+        """Есть ли строки diff выбранной ревизии."""
+        return bool(self.memory_diff)
+
+    @rx.var
+    def has_memory_inbox(self) -> bool:
+        """Есть ли pending-предложения inbox."""
+        return bool(self.memory_inbox)
+
+    @rx.var
+    def has_memory_skills(self) -> bool:
+        """Есть ли пользовательские скиллы."""
+        return bool(self.memory_skills)
+
+    @rx.var
+    def memory_can_save(self) -> bool:
+        """Можно ли сохранить файл: есть путь, изменения и нет конфликта."""
+        if not self.memory_enabled or self.memory_saving or self.memory_file_conflict:
+            return False
+        if self.memory_editor_is_new:
+            return bool(self.memory_editor_path.strip())
+        return self.memory_editor_content != self.memory_editor_initial
+
+    @rx.var
+    def memory_save_disabled(self) -> bool:
+        """Кнопка сохранения файла недоступна."""
+        return not self.memory_can_save
+
+    @rx.var
+    def memory_restore_disabled(self) -> bool:
+        """Откат недоступен для активной/невыбранной ревизии или во время запроса."""
+        return not (
+            self.memory_enabled
+            and self.memory_selected_revision > 0
+            and self.memory_diff_can_restore
+            and not self.memory_restoring
+        )
+
+    @rx.var
+    def memory_curate_disabled(self) -> bool:
+        """Запрос актуализации недоступен: выключен куратор, пауза или задача идёт."""
+        return not (
+            self.memory_enabled
+            and self.memory_curator_enabled
+            and not self.memory_update_paused
+            and not self.memory_curation_requesting
+            and self.memory_curation_status not in ('pending', 'running')
+        )
+
+    @rx.var
+    def memory_update_switch_disabled(self) -> bool:
+        """Тумблер актуализации недоступен при выключенном кураторе."""
+        return not self.memory_curator_enabled
+
+    @rx.var
+    def memory_skill_save_disabled(self) -> bool:
+        """Сохранение скилла недоступно, пока форма закрыта или идёт запрос."""
+        return not self.memory_skill_editing or self.memory_skill_saving
+
+    @rx.var
+    def memory_curation_fast_poll(self) -> bool:
+        """Первые опросы статуса идут чаще, затем интервал растёт."""
+        return self.memory_curation_polls < memory_section.CURATION_FAST_POLLS
+
+    @rx.var
+    def memory_selected_revision_key(self) -> str:
+        """Строковый ключ выбранной ревизии для строк списка и события отката."""
+        return str(self.memory_selected_revision) if self.memory_selected_revision > 0 else ''
+
+    @rx.var
+    def memory_active_revision_label(self) -> str:
+        """Подпись активной ревизии или честное «ревизий ещё нет»."""
+        if self.memory_active_revision > 0:
+            return f'v{self.memory_active_revision}'
+        return resolve('workspace.memory.active_revision_none', self.locale)
+
+    @rx.var
+    def memory_editor_meta_label(self) -> str:
+        """Метаданные редактора: ревизия, текущий размер и лимит файла."""
+        if self.memory_editor_is_new:
+            return resolve(
+                'workspace.memory.editor_meta_new',
+                self.locale,
+                size=self.memory_editor_size_bytes,
+                limit=self.memory_max_file_bytes,
+            )
+        return resolve(
+            'workspace.memory.editor_meta_existing',
+            self.locale,
+            revision=self.memory_file_revision,
+            size=self.memory_editor_size_bytes,
+            limit=self.memory_max_file_bytes,
+        )
+
+    @rx.var
+    def memory_limits_hint(self) -> str:
+        """Видимые лимиты файлов, ядра и хранения истории."""
+        return resolve(
+            'workspace.memory.limits_hint',
+            self.locale,
+            file_limit=self.memory_max_file_bytes,
+            core_limit=self.memory_core_max_chars,
+            history_limit=self.memory_history_limit,
+            retention_days=self.memory_history_retention_days,
+        )
+
+    @rx.var
+    def memory_diff_title(self) -> str:
+        """Заголовок diff выбранной ревизии."""
+        if self.memory_selected_revision <= 0:
+            return ''
+        return resolve(
+            'workspace.memory.diff_title',
+            self.locale,
+            revision=f'v{self.memory_selected_revision}',
+        )
+
+    @rx.var
+    def memory_skill_form_title(self) -> str:
+        """Заголовок формы скилла: создание или редактирование."""
+        key = (
+            'workspace.memory.skill_form_edit_title'
+            if self.memory_skill_original_id
+            else 'workspace.memory.skill_form_new_title'
+        )
         return resolve(key, self.locale)
 
-    @rx.var(backend=True)
-    def filtered_memories(self) -> list[dict[str, str]]:
-        """Записи выбранного фильтра: производная от `memories`, источник не меняется.
-
-        `accepted` исключает историю намеренно: это текущие подтверждённые
-        предпочтения, а прошлые ревизии видны в `all` и в переключателе истории.
-        """
-        return filter_memories(self.memories, self.memory_filter)
-
-    @rx.var(backend=True)
-    def filtered_candidates(self) -> list[dict[str, str]]:
-        """Кандидаты внутри выбранного фильтра — блок «На подтверждение»."""
-        candidates, _ = partition_memories(self.memories, self.memory_filter)
-        return candidates
-
-    @rx.var(backend=True)
-    def filtered_confirmed(self) -> list[dict[str, str]]:
-        """Подтверждённые записи (в `all` — вместе с историей) под кандидатами."""
-        _, confirmed = partition_memories(self.memories, self.memory_filter)
-        return confirmed
+    @rx.var
+    def memory_read_status_label(self) -> str:
+        """Текстовый статус чтения памяти рядом с тумблером."""
+        key = (
+            'workspace.memory.read_status_paused' if self.memory_read_paused else 'workspace.memory.read_status_active'
+        )
+        return resolve(key, self.locale)
 
     @rx.var
-    def has_filtered_memories(self) -> bool:
-        """Есть ли что показать в выбранном фильтре.
-
-        Отдельный флаг, а не `rx.cond(list)`: пустой список в JS истинен, и
-        пустое состояние не показалось бы.
-        """
-        return bool(self.filtered_memories)
+    def memory_read_status_tone(self) -> str:
+        """Тон статуса чтения: пауза — предупреждение, работа — успех."""
+        return 'warning' if self.memory_read_paused else 'success'
 
     @rx.var
-    def has_filtered_candidates(self) -> bool:
-        """Есть ли кандидаты после фильтрации."""
-        return bool(self.filtered_candidates)
+    def memory_update_status_label(self) -> str:
+        """Текстовый статус куратора рядом с тумблером актуализации."""
+        if not self.memory_curator_enabled:
+            return resolve('workspace.memory.curation_disabled', self.locale)
+        key = (
+            'workspace.memory.update_status_paused'
+            if self.memory_update_paused
+            else 'workspace.memory.update_status_active'
+        )
+        return resolve(key, self.locale)
 
     @rx.var
-    def has_filtered_confirmed(self) -> bool:
-        """Есть ли подтверждённые записи после фильтрации."""
-        return bool(self.filtered_confirmed)
+    def memory_update_status_tone(self) -> str:
+        """Тон статуса актуализации без опоры только на цвет."""
+        if not self.memory_curator_enabled:
+            return 'neutral'
+        return 'warning' if self.memory_update_paused else 'success'
+
+    @rx.var
+    def memory_curation_status_label(self) -> str:
+        """Локализованная подпись статуса задачи куратора."""
+        key = _CURATION_STATUS_KEYS.get(self.memory_curation_status)
+        return resolve(key, self.locale) if key else ''
+
+    @rx.var
+    def memory_curation_status_tone(self) -> str:
+        """Тон бейджа статуса задачи куратора."""
+        return _CURATION_STATUS_TONES.get(self.memory_curation_status, 'neutral')
 
     async def load_section_data(self, container: Any, *, user_id: str, keep_notice: bool = False) -> None:
         """Plain-метод для оркестратора `_load_section('memory')`."""
-        await memory_section.load_memories(self, container, user_id=user_id, keep_notice=keep_notice)
+        await memory_section.load_memory_section(self, container, user_id=user_id, keep_notice=keep_notice)
 
-    def reset_content(self) -> None:
+    async def apply_route_query(self, container: Any, *, user_id: str, tab: str, revision: str) -> None:
+        """Применить query-параметры перехода (вкладка и ревизия из уведомления)."""
+        await memory_section.apply_route_query(self, container, user_id=user_id, tab=tab, revision=revision)
+
+    def reset_content(self) -> None:  # noqa: PLR0915 - полный сброс JSON-полей состояния
         """Убрать память и её состояние при смене/утрате principal."""
         self.locale = DEFAULT_LOCALE
-        self.memories = []
-        self.memory_show_history = False
+        self.memory_loaded = False
+        self.memory_load_error = False
+        self.memory_enabled = False
+        self.memory_curator_enabled = False
+        self.memory_user_skills_enabled = False
+        self.memory_tab = 'files'
         self.memory_notice = ''
         self.memory_notice_kind = 'info'
-        self.memory_read_enabled = False
-        self.memory_write_enabled = False
-        self.memory_procedural_enabled = False
+        self.memory_active_revision = 0
         self.memory_read_paused = False
-        self.memory_write_paused = False
-        self.memory_filter = 'all'
+        self.memory_update_paused = False
+        self.memory_last_curated_at = ''
+        self.memory_last_curated_at_iso = ''
+        self.memory_max_file_bytes = 0
+        self.memory_core_max_chars = 0
+        self.memory_history_limit = 0
+        self.memory_history_retention_days = 0
+        self.memory_files = []
+        self.memory_selected_path = ''
+        self.memory_editor_path = ''
+        self.memory_editor_content = ''
+        self.memory_editor_initial = ''
+        self.memory_editor_is_new = False
+        self.memory_file_revision = 0
+        self.memory_editor_size_bytes = 0
+        self.memory_file_conflict = False
+        self.memory_saving = False
+        self.memory_deleting_path = ''
+        self.memory_forgetting = False
+        self.memory_history = []
+        self.memory_history_loaded = False
+        self.memory_history_loading = False
+        self.memory_selected_revision = 0
+        self.memory_diff = []
+        self.memory_diff_loading = False
+        self.memory_diff_can_restore = False
+        self.memory_restoring = False
+        self.memory_inbox = []
+        self.memory_inbox_count = 0
+        self.memory_inbox_loaded = False
+        self.memory_inbox_loading = False
+        self.memory_inbox_busy_id = ''
+        self.memory_skills = []
+        self.memory_skills_loaded = False
+        self.memory_skills_loading = False
+        self.memory_skill_editing = False
+        self.memory_skill_original_id = ''
+        self.memory_skill_revision = ''
+        self.memory_skill_saving = False
+        self.memory_skill_deleting = ''
+        self.memory_skill_name = ''
+        self.memory_skill_description = ''
+        self.memory_skill_when_to_use = ''
+        self.memory_skill_when_not_to_use = ''
+        self.memory_skill_steps = ''
+        self.memory_skill_boundaries = ''
+        self.memory_skill_verification = ''
+        self.memory_curation_job_id = ''
+        self.memory_curation_status = ''
+        self.memory_curation_error_code = ''
+        self.memory_curation_requesting = False
+        self.memory_curation_polling = False
+        self.memory_curation_polls = 0
+        self.memory_curation_poll_errors = 0
 
     def clear_notice(self) -> None:
-        """Уход из раздела не показывает прошлое сообщение как состояние."""
+        """Уход из раздела не показывает прошлое сообщение и останавливает опрос."""
         self.memory_notice = ''
         self.memory_notice_kind = 'info'
+        self.memory_curation_polling = False
 
     @rx.event
-    async def toggle_memory_read_paused(self) -> None:
-        """Запретить/разрешить использование памяти в контексте и поиске."""
-        await self._set_controls(read_paused=not self.memory_read_paused)
+    async def load_memory(self) -> None:
+        """Перечитать раздел памяти после ошибки загрузки."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        container = get_app_container()
+        self.memory_notice = ''
+        self.memory_notice_kind = 'info'
+        await memory_section.load_memory_section(self, container, user_id=user_id)
+        await memory_section.ensure_tab_loaded(self, container, user_id=user_id, tab=self.memory_tab)
 
     @rx.event
-    async def toggle_memory_write_paused(self) -> None:
-        """Запретить/разрешить запись новой памяти."""
-        await self._set_controls(write_paused=not self.memory_write_paused)
+    async def open_memory_tab(self, value: str | list[str]) -> AsyncIterator[None]:
+        """Переключить вкладку памяти и лениво догрузить её данные."""
+        tab = normalize_memory_tab(value)
+        if tab is None:
+            return
+        if tab != self.memory_tab:
+            self.memory_tab = tab
+            yield
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        await memory_section.ensure_tab_loaded(self, get_app_container(), user_id=user_id, tab=tab)
+
+    @rx.event
+    def set_memory_editor_path(self, value: str) -> None:
+        """Обновить путь нового файла памяти в редакторе."""
+        self.memory_editor_path = str(value or '')
+
+    @rx.event
+    def set_memory_editor_content(self, value: str) -> None:
+        """Обновить содержимое файла памяти и его размер в байтах."""
+        content = str(value or '')
+        self.memory_editor_content = content
+        self.memory_editor_size_bytes = len(content.encode('utf-8'))
+
+    @rx.event
+    def start_new_memory_file(self) -> None:
+        """Открыть редактор нового файла памяти."""
+        memory_section.start_new_file(self)
+
+    @rx.event
+    def cancel_memory_file_edit(self) -> None:
+        """Закрыть черновик нового файла памяти."""
+        memory_section.close_file_editor(self)
+
+    @rx.event
+    async def open_memory_file(self, path: str) -> None:
+        """Открыть выбранный файл активной ревизии."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        await memory_section.open_file(self, get_app_container(), user_id=user_id, path=path)
+
+    @rx.event
+    async def save_memory_file(self) -> AsyncIterator[None]:
+        """Сохранить файл новой ревизией; конфликт просит обновить файл."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_saving or self.memory_file_conflict:
+            return
+        self.memory_saving = True
+        try:
+            yield
+            await memory_section.save_file(self, get_app_container(), user_id=user_id)
+        finally:
+            self.memory_saving = False
+
+    @rx.event
+    async def refresh_memory_file(self) -> None:
+        """Явно перечитать файл после конфликта версий."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        await memory_section.refresh_file(self, get_app_container(), user_id=user_id)
+
+    @rx.event
+    async def delete_memory_file(self, path: str) -> AsyncIterator[None]:
+        """Удалить файл памяти после подтверждения диалогом."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_deleting_path:
+            return
+        target = str(path or '').strip()
+        self.memory_deleting_path = target
+        try:
+            yield
+            await memory_section.delete_file(self, get_app_container(), user_id=user_id, path=target)
+        finally:
+            self.memory_deleting_path = ''
+
+    @rx.event
+    async def select_memory_revision(self, revision_id: str) -> None:
+        """Выбрать ревизию и показать её diff относительно родителя."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        await memory_section.select_revision(
+            self,
+            get_app_container(),
+            user_id=user_id,
+            revision_id=revision_id,
+        )
+
+    @rx.event
+    async def restore_memory_revision(self, revision_id: str) -> AsyncIterator[None]:
+        """Откатить память к выбранной ревизии новой ревизией."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_restoring:
+            return
+        self.memory_restoring = True
+        try:
+            yield
+            await memory_section.restore_revision(
+                self,
+                get_app_container(),
+                user_id=user_id,
+                revision_id=revision_id,
+            )
+        finally:
+            self.memory_restoring = False
+
+    @rx.event
+    async def discard_memory_inbox_item(self, inbox_id: str) -> AsyncIterator[None]:
+        """Удалить предложение inbox без второго подтверждения."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_inbox_busy_id:
+            return
+        target = str(inbox_id or '').strip()
+        self.memory_inbox_busy_id = target
+        try:
+            yield
+            await memory_section.discard_inbox_item(
+                self,
+                get_app_container(),
+                user_id=user_id,
+                inbox_id=target,
+            )
+        finally:
+            self.memory_inbox_busy_id = ''
+
+    @rx.event
+    def edit_memory_skill(self, skill_id: str) -> None:
+        """Открыть форму редактирования скилла из списка."""
+        memory_section.open_skill_form(self, skill_id)
+
+    @rx.event
+    def open_new_memory_skill(self) -> None:
+        """Открыть пустую форму нового скилла."""
+        memory_section.start_new_skill(self)
+
+    @rx.event
+    def cancel_memory_skill_form(self) -> None:
+        """Закрыть форму скилла без сохранения."""
+        memory_section.close_skill_form(self)
+
+    @rx.event
+    def set_memory_skill_name(self, value: str) -> None:
+        """Обновить поле «Название» формы скилла."""
+        self.memory_skill_name = str(value or '')
+
+    @rx.event
+    def set_memory_skill_description(self, value: str) -> None:
+        """Обновить поле «Что делает» формы скилла."""
+        self.memory_skill_description = str(value or '')
+
+    @rx.event
+    def set_memory_skill_when_to_use(self, value: str) -> None:
+        """Обновить поле «Когда применять» формы скилла."""
+        self.memory_skill_when_to_use = str(value or '')
+
+    @rx.event
+    def set_memory_skill_when_not_to_use(self, value: str) -> None:
+        """Обновить поле «Когда не применять» формы скилла."""
+        self.memory_skill_when_not_to_use = str(value or '')
+
+    @rx.event
+    def set_memory_skill_steps(self, value: str) -> None:
+        """Обновить поле «Шаги» формы скилла."""
+        self.memory_skill_steps = str(value or '')
+
+    @rx.event
+    def set_memory_skill_boundaries(self, value: str) -> None:
+        """Обновить поле «Границы» формы скилла."""
+        self.memory_skill_boundaries = str(value or '')
+
+    @rx.event
+    def set_memory_skill_verification(self, value: str) -> None:
+        """Обновить поле «Проверка» формы скилла."""
+        self.memory_skill_verification = str(value or '')
+
+    @rx.event
+    async def save_memory_skill(self) -> AsyncIterator[None]:
+        """Сохранить скилл и обновить список."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_skill_saving:
+            return
+        self.memory_skill_saving = True
+        try:
+            yield
+            await memory_section.save_skill(self, get_app_container(), user_id=user_id)
+        finally:
+            self.memory_skill_saving = False
+
+    @rx.event
+    async def delete_memory_skill(self, skill_id: str, revision: str) -> AsyncIterator[None]:
+        """Удалить скилл после подтверждения диалогом."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_skill_deleting:
+            return
+        target = str(skill_id or '').strip()
+        self.memory_skill_deleting = target
+        try:
+            yield
+            await memory_section.delete_skill(
+                self,
+                get_app_container(),
+                user_id=user_id,
+                skill_id=target,
+                revision=revision,
+            )
+        finally:
+            self.memory_skill_deleting = ''
 
     @rx.event
     async def set_memory_read_paused(self, value: bool) -> None:
-        """Выставить паузу чтения из `rx.switch`.
-
-        Тумблер показывает `checked=~memory_read_paused`, поэтому присылает новое
-        состояние «чтение включено»: пауза — обратное значение. Иначе клик по
-        включённому тумблеру снова записывал бы «не на паузе».
-        """
-        await self._set_controls(read_paused=not bool(value))
-
-    @rx.event
-    async def set_memory_write_paused(self, value: bool) -> None:
-        """Выставить паузу записи из `rx.switch` (см. `set_memory_read_paused`)."""
-        await self._set_controls(write_paused=not bool(value))
-
-    @rx.event
-    def set_memory_filter(self, value: str | list[str]) -> None:
-        """Переключить фильтр списка памяти.
-
-        `rx.tabs` присылает строку, `rx.segmented_control` — `str | list[str]`,
-        поэтому список нормализуется до одного значения. Неизвестный вариант
-        игнорируется: данные уже загружены, и молчаливая смена фильтра на
-        «все» выглядела бы как потеря выбора.
-        """
-        candidate = normalize_memory_filter(value)
-        if candidate is not None:
-            self.memory_filter = candidate
-
-    @rx.event
-    async def toggle_memory_history(self) -> None:
-        """Показать/скрыть исторические записи."""
-        self.memory_show_history = not self.memory_show_history
-        user_id = await ensure_principal(self)
-        if user_id is not None:
-            await self._load(get_app_container(), user_id=user_id)
-
-    @rx.event
-    async def confirm_memory(self, memory_id: str, revision: str) -> None:
-        """Подтвердить кандидата памяти."""
-        await self._apply(
-            memory_section.confirm,
-            memory_id=memory_id,
-            revision=revision,
-        )
-
-    @rx.event
-    async def reject_memory(self, memory_id: str) -> None:
-        """Отклонить кандидата памяти."""
-        await self._apply(memory_section.reject, memory_id=memory_id)
-
-    @rx.event
-    async def toggle_memory_pin(self, memory_id: str, pinned: str) -> None:
-        """Закрепить/открепить подтверждённую запись."""
-        await self._apply(memory_section.toggle_pin, memory_id=memory_id, pinned=pinned)
-
-    @rx.event
-    async def delete_memory(self, memory_id: str) -> None:
-        """Удалить запись памяти (мягко, с зачисткой содержимого)."""
-        await self._apply(memory_section.delete, memory_id=memory_id)
-
-    @rx.event
-    async def forget_all_memory(self, form_data: dict[str, str] | None = None) -> None:
-        """Полностью забыть память пользователя после явного подтверждения."""
-        await self._apply(memory_section.forget_all, form_data=form_data)
-
-    @rx.event
-    async def create_procedure(self, form_data: dict[str, str] | None = None) -> None:
-        """Создать procedural-правило (кандидат до подтверждения)."""
-        await self._apply(memory_section.create_procedure, form_data=form_data)
-
-    @rx.event
-    async def revise_memory(self, form_data: dict[str, str] | None = None) -> None:
-        """Исправить значение записи и подтвердить новую ревизию."""
-        await self._apply(memory_section.revise, form_data=form_data)
-
-    async def _set_controls(self, *, read_paused: bool | None = None, write_paused: bool | None = None) -> None:
-        """Сохранить пользовательские переключатели памяти."""
+        """Сохранить паузу чтения памяти из `rx.switch` (новое состояние)."""
         user_id = await ensure_principal(self)
         if user_id is None:
             return
-        container = get_app_container()
         await memory_section.set_controls(
             self,
-            container,
+            get_app_container(),
             user_id=user_id,
-            read_paused=read_paused,
-            write_paused=write_paused,
-            reload=self._reload(container, user_id),
+            read_paused=bool(value),
         )
 
-    async def _apply(self, operation: Callable[..., Awaitable[None]], **kwargs: Any) -> None:
-        """Выполнить действие над записью и перечитать список с его сообщением."""
+    @rx.event
+    async def set_memory_update_paused(self, value: bool) -> None:
+        """Сохранить паузу актуализации памяти из `rx.switch` (новое состояние)."""
         user_id = await ensure_principal(self)
         if user_id is None:
             return
-        container = get_app_container()
-        await operation(
+        await memory_section.set_controls(
             self,
-            container,
+            get_app_container(),
             user_id=user_id,
-            reload=self._reload(container, user_id),
-            **kwargs,
+            update_paused=bool(value),
         )
 
-    def _reload(self, container: Any, user_id: str) -> Callable[[], Awaitable[None]]:
-        """Перечитать раздел, сохранив сообщение о только что выполненном действии."""
-        return lambda: self._load(container, user_id=user_id, keep_notice=True)
+    @rx.event
+    async def request_memory_curation(self) -> AsyncIterator[None]:
+        """Поставить задачу актуализации памяти в durable-очередь."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_curation_requesting:
+            return
+        container = get_app_container()
+        self.memory_curation_requesting = True
+        try:
+            yield
+            await memory_section.request_curation(self, container, user_id=user_id)
+        finally:
+            self.memory_curation_requesting = False
 
-    async def _load(self, container: Any, *, user_id: str, keep_notice: bool = False) -> None:
-        await memory_section.load_memories(self, container, user_id=user_id, keep_notice=keep_notice)
+    @rx.event
+    async def poll_memory_curation(self) -> None:
+        """Опросить статус активной задачи куратора только на открытом разделе."""
+        from src.ui_reflex.workspace.state import WorkspaceState  # noqa: PLC0415 - разрыв цикла импортов
+
+        try:
+            workspace: Any = await self.get_state(WorkspaceState)
+        except Exception:  # noqa: BLE001 - вне event-контекста опрос не нужен
+            return
+        if str(getattr(workspace, 'section', '') or '') != 'memory':
+            self.memory_curation_polling = False
+            return
+        if not self.memory_curation_polling:
+            return
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        await memory_section.poll_curation(self, get_app_container(), user_id=user_id)
+
+    @rx.event
+    async def forget_all_memory(self) -> AsyncIterator[None]:
+        """Очистить всю память после подтверждения диалогом."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_forgetting:
+            return
+        self.memory_forgetting = True
+        try:
+            yield
+            await memory_section.forget_all(self, get_app_container(), user_id=user_id)
+        finally:
+            self.memory_forgetting = False

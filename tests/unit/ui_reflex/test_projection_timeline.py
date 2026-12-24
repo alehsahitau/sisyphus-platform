@@ -8,16 +8,18 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from src.application.events import EventKind, RunStatus
 from src.ui_reflex.projection import ChatView, activity_group_from_events
 
 
-def _start(call_id: str = 'c1', tool: str = 'demo_tool') -> dict[str, object]:
+def _start(call_id: str = 'c1', tool: str = 'search_memory') -> dict[str, object]:
     """Payload начала вызова инструмента."""
     return {'call_id': call_id, 'tool': tool, 'scope': 'root', 'attempt': 1, 'affects': 'memory'}
 
 
-def _result(call_id: str = 'c1', tool: str = 'demo_tool', *, duration_ms: int = 400) -> dict[str, object]:
+def _result(call_id: str = 'c1', tool: str = 'search_memory', *, duration_ms: int = 400) -> dict[str, object]:
     """Payload успешного завершения вызова."""
     return {
         'call_id': call_id,
@@ -83,12 +85,14 @@ def test_steps_stay_last_until_the_answer_starts() -> None:
 
 
 def test_answer_without_tools_has_no_steps_item() -> None:
-    """Ответ без проверок не получает пустую группу шагов."""
+    """Ответ без проверок не получает группу шагов, но сохраняет живую сводку."""
     view = ChatView()
     view.start_turn('привет', run_id='run-1')
     _answer(view, 'Привет!', seq=0)
 
-    assert [item['kind'] for item in view.timeline] == ['message', 'message']
+    kinds = [item['kind'] for item in view.timeline]
+    assert kinds == ['message', 'live', 'message']
+    assert 'steps' not in kinds
     assert view.has_activity is False
 
 
@@ -101,8 +105,8 @@ def test_two_runs_keep_each_group_next_to_its_answer() -> None:
     _answer(view, 'Ответ на первый.', seq=2)
 
     view.start_turn('второй', run_id='run-2')
-    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c2', 'search_memory'))
-    view.apply(seq=1, kind=EventKind.TOOL_RESULT, payload=_result('c2', 'search_memory'))
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c2', 'fetch_public_document'))
+    view.apply(seq=1, kind=EventKind.TOOL_RESULT, payload=_result('c2', 'fetch_public_document'))
     _answer(view, 'Ответ на второй.', seq=2)
 
     timeline = view.timeline
@@ -117,10 +121,10 @@ def test_two_runs_keep_each_group_next_to_its_answer() -> None:
 
 
 def test_cancelled_answer_keeps_its_steps_group() -> None:
-    """Отмена очищает активный запуск, но группа остаётся при своём ответе."""
+    """Отмена очищает активный запуск, но группа и исход остаются при своём ответе."""
     view = ChatView()
     view.start_turn('долго', run_id='run-1')
-    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'demo_tool'))
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'fetch_public_document'))
     _answer(view, 'Начало ответа.', seq=1)
     view.apply(seq=2, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.CANCELLED.value})
     # `ChatState.cancel_run` обнуляет активный запуск, строки действий остаются.
@@ -128,9 +132,134 @@ def test_cancelled_answer_keeps_its_steps_group() -> None:
 
     timeline = view.timeline
 
-    assert [item['kind'] for item in timeline] == ['message', 'steps', 'message']
+    assert [item['kind'] for item in timeline] == ['message', 'steps', 'message', 'status']
     assert timeline[1]['run_id'] == 'run-1'
     assert timeline[1]['severity'] == 'unknown'
+    status = timeline[-1]
+    assert status['run_id'] == 'run-1'
+    assert status['status'] == RunStatus.CANCELLED.value
+    assert status['label'] == 'Запуск отменён'
+    assert status['index'] == '1'
+
+
+def test_cancelled_partial_answer_gets_single_status_after_answer() -> None:
+    """Отмена с частичным ответом ставит один status после ответа ассистента."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('долго', run_id='run-1')
+
+    # Act
+    view.apply(seq=0, kind=EventKind.MESSAGE_DELTA, payload={'text': 'Начало ответа.'})
+    view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.CANCELLED.value})
+
+    # Assert
+    timeline = view.timeline
+    assert [item['kind'] for item in timeline] == ['message', 'message', 'status']
+    statuses = [item for item in timeline if item['kind'] == 'status']
+    assert len(statuses) == 1
+    status = statuses[0]
+    assert status['run_id'] == 'run-1'
+    assert status['status'] == 'cancelled'
+    assert status['label'] == 'Запуск отменён'
+    assert status['detail'] == ''
+    assert status['index'] == '1'
+    assert timeline.index(status) == 2
+
+
+def test_failed_partial_answer_gets_single_status_after_answer() -> None:
+    """Ошибка с частичным ответом ставит один status после ответа ассистента."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('упал', run_id='run-1')
+
+    # Act
+    view.apply(seq=0, kind=EventKind.MESSAGE_DELTA, payload={'text': 'Частичный ответ.'})
+    view.apply(
+        seq=1,
+        kind=EventKind.RUN_TERMINAL,
+        payload={'status': RunStatus.FAILED.value, 'error': {'code': 'provider_unavailable'}},
+    )
+
+    # Assert
+    timeline = view.timeline
+    assert [item['kind'] for item in timeline] == ['message', 'message', 'status']
+    statuses = [item for item in timeline if item['kind'] == 'status']
+    assert len(statuses) == 1
+    status = statuses[0]
+    assert status['run_id'] == 'run-1'
+    assert status['status'] == 'failed'
+    assert status['label'] == 'Запуск завершился ошибкой'
+    assert status['detail']
+    assert status['index'] == '1'
+
+
+@pytest.mark.parametrize('status', ['cancelled', 'failed', 'interrupted'])
+def test_outcome_without_answer_stays_after_user_once(status: str) -> None:
+    """Без ответа ассистента исход остаётся сразу после реплики пользователя."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('без ответа', run_id='run-1')
+
+    # Act
+    view.apply(seq=0, kind=EventKind.RUN_TERMINAL, payload={'status': status})
+
+    # Assert
+    timeline = view.timeline
+    assert [item['kind'] for item in timeline] == ['message', 'status']
+    statuses = [item for item in timeline if item['kind'] == 'status']
+    assert len(statuses) == 1
+    assert statuses[0]['index'] == '0'
+    assert statuses[0]['status'] == status
+
+
+def test_partial_answer_outcome_survives_next_turn_attached_to_its_run() -> None:
+    """После нового хода исход прошлого хода остаётся после его ответа."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('первый', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.MESSAGE_DELTA, payload={'text': 'Частичный ответ.'})
+    view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.CANCELLED.value})
+
+    # Act
+    view.start_turn('второй', run_id='run-2')
+
+    # Assert
+    kinds = [item['kind'] for item in view.timeline]
+    assert kinds == ['message', 'message', 'status', 'message', 'live']
+    status = view.timeline[2]
+    assert status['run_id'] == 'run-1'
+    assert status['index'] == '1'
+
+
+def test_history_past_turn_with_answer_builds_status_after_last_answer() -> None:
+    """История прошлого хода показывает исход после последнего непустого ответа."""
+    view = ChatView(
+        locale='ru',
+        messages=[
+            {
+                'role': 'user',
+                'text': 'первый вопрос',
+                'caveat': '',
+                'run_id': 'run-1',
+                'rating': '0',
+                'terminal_status': 'failed',
+                'terminal_detail': 'Провайдер недоступен',
+            },
+            {'role': 'assistant', 'text': 'часть 1', 'caveat': '', 'run_id': 'run-1', 'rating': '0'},
+            {'role': 'assistant', 'text': 'часть 2', 'caveat': '', 'run_id': 'run-1', 'rating': '0'},
+            {'role': 'user', 'text': 'второй вопрос', 'caveat': '', 'run_id': 'run-2', 'rating': '0'},
+            {'role': 'assistant', 'text': 'полный ответ', 'caveat': '', 'run_id': 'run-2', 'rating': '0'},
+        ],
+    )
+
+    timeline = view.timeline
+    assert [item['kind'] for item in timeline] == ['message', 'message', 'message', 'status', 'message', 'message']
+    statuses = [item for item in timeline if item['kind'] == 'status']
+    assert len(statuses) == 1
+    assert statuses[0]['run_id'] == 'run-1'
+    assert statuses[0]['status'] == 'failed'
+    assert statuses[0]['detail'] == 'Провайдер недоступен'
+    assert statuses[0]['index'] == '2'
 
 
 def test_history_without_activity_shows_only_messages() -> None:
@@ -182,7 +311,7 @@ def test_active_answer_is_marked_as_streaming() -> None:
     _answer(view, 'Привет', seq=0)
 
     # Assert
-    answer = next(item for item in view.timeline if item['role'] == 'assistant')
+    answer = next(item for item in view.timeline if item.get('role') == 'assistant')
     assert answer['streaming'] == '1'
 
 
@@ -276,3 +405,162 @@ def test_steering_resets_partial_answer_before_continuation() -> None:
 
     # Assert
     assert [message['text'] for message in view.messages if message['role'] == 'assistant'] == ['новый ответ']
+
+
+def test_message_items_carry_outcome_from_user_message_of_same_run() -> None:
+    """Терминальный исход из реплики пользователя помечает ответ того же run_id."""
+    view = ChatView(
+        messages=[
+            {
+                'role': 'user',
+                'text': 'вопрос',
+                'caveat': '',
+                'run_id': 'run-1',
+                'rating': '0',
+                'terminal_status': 'failed',
+            },
+            {'role': 'assistant', 'text': 'частичный', 'caveat': '', 'run_id': 'run-1', 'rating': '0'},
+            {'role': 'user', 'text': 'второй', 'caveat': '', 'run_id': 'run-2', 'rating': '0'},
+            {'role': 'assistant', 'text': 'ответ', 'caveat': '', 'run_id': 'run-2', 'rating': '0'},
+        ]
+    )
+
+    messages = [item for item in view.timeline if item['kind'] == 'message']
+
+    assert [item['outcome'] for item in messages] == ['failed', 'failed', '', '']
+
+
+def test_running_without_activity_shows_single_live_after_user_message() -> None:
+    """Пока шагов нет, живая сводка стоит под репликой пользователя."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('подожди', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.RUN_STATUS, payload={'status': RunStatus.RUNNING.value})
+    assert view.activity_summary == ''
+
+    # Act
+    timeline = view.timeline
+
+    # Assert
+    assert [item['kind'] for item in timeline] == ['message', 'live']
+    assert timeline[1] == {
+        'kind': 'live',
+        'run_id': 'run-1',
+        'summary': 'Обрабатываю запрос…',
+        'summary_short': 'Обрабатываю…',
+        'severity': 'running',
+    }
+
+
+def test_live_precedes_streaming_answer_and_survives_deltas() -> None:
+    """Стримящийся ответ идёт после live, а новые дельты не дублируют сводку."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('ответь', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.RUN_STATUS, payload={'status': RunStatus.RUNNING.value})
+
+    # Act: первая дельта создаёт потоковый пузырь ответа.
+    _answer(view, 'Нач', seq=1)
+    first = view.timeline
+
+    # Assert
+    assert [item['kind'] for item in first] == ['message', 'live', 'message']
+    assert first[1]['run_id'] == 'run-1'
+    assert first[1]['summary'] == 'Обрабатываю запрос…'
+    assert first[2]['streaming'] == '1'
+
+    # Act: вторая дельта дописывает текст, не добавляя второй live.
+    _answer(view, 'ало', seq=2)
+    second = view.timeline
+
+    # Assert
+    assert [item['kind'] for item in second] == ['message', 'live', 'message']
+    assert len([item for item in second if item['kind'] == 'live']) == 1
+    assert second[2]['text'] == 'Начало'
+
+
+def test_accepted_without_activity_shows_accepted_live_summary() -> None:
+    """Запуск в очереди показывает сводку подготовки."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('в очереди', run_id='run-1')
+
+    # Act
+    timeline = view.timeline
+
+    # Assert
+    assert [item['kind'] for item in timeline] == ['message', 'live']
+    live = timeline[1]
+    assert live['run_id'] == 'run-1'
+    assert live['summary'] == 'Готовлю запуск…'
+    assert live['summary_short'] == 'Подготовка…'
+    assert live['severity'] == 'running'
+
+
+def test_running_with_tool_start_shows_steps_not_live() -> None:
+    """Как только появились шаги, группа сама показывает активность без live."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('поищи', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.RUN_STATUS, payload={'status': RunStatus.RUNNING.value})
+
+    # Act
+    view.apply(seq=1, kind=EventKind.TOOL_START, payload=_start())
+
+    # Assert
+    timeline = view.timeline
+    assert [item['kind'] for item in timeline] == ['message', 'steps']
+    assert all(item['kind'] != 'live' for item in timeline)
+    assert timeline[1]['run_id'] == 'run-1'
+    assert timeline[1]['active'] == '1'
+
+
+@pytest.mark.parametrize(
+    'status',
+    [
+        RunStatus.AWAITING_DECISION.value,
+        RunStatus.CANCELLED.value,
+        RunStatus.COMPLETED.value,
+    ],
+)
+def test_stopped_status_without_activity_has_no_live(status: str) -> None:
+    """Пауза и терминальные исходы без шагов не показывают живую сводку."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('стоп', run_id='run-1')
+
+    # Act
+    view.apply(seq=0, kind=EventKind.RUN_TERMINAL, payload={'status': status})
+
+    # Assert
+    assert all(item['kind'] != 'live' for item in view.timeline)
+
+
+def test_live_is_not_added_without_run_id() -> None:
+    """Без идентификатора активного запуска живая сводка не строится."""
+    view = ChatView(
+        status=RunStatus.RUNNING.value,
+        messages=[{'role': 'user', 'text': 'вопрос', 'caveat': '', 'run_id': 'run-1', 'rating': '0'}],
+    )
+
+    assert [item['kind'] for item in view.timeline] == ['message']
+
+
+@pytest.mark.parametrize('status', [RunStatus.FAILED.value, RunStatus.CANCELLED.value])
+def test_terminal_outcome_replaces_live_with_status(status: str) -> None:
+    """Терминальный исход убирает live и оставляет строку статуса."""
+    # Arrange
+    view = ChatView(locale='ru')
+    view.start_turn('ответь', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.RUN_STATUS, payload={'status': RunStatus.RUNNING.value})
+    _answer(view, 'Начало.', seq=1)
+    assert [item['kind'] for item in view.timeline] == ['message', 'live', 'message']
+
+    # Act
+    view.apply(seq=2, kind=EventKind.RUN_TERMINAL, payload={'status': status})
+
+    # Assert
+    timeline = view.timeline
+    assert [item['kind'] for item in timeline] == ['message', 'message', 'status']
+    assert timeline[-1]['run_id'] == 'run-1'
+    assert timeline[-1]['status'] == status

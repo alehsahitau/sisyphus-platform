@@ -368,7 +368,7 @@ class _RunQueueMixin:
             steer_requested=bool(row['steer_requested']),
         )
 
-    async def transition(
+    async def transition(  # noqa: PLR0913 - контракт перехода включает trace-корреляцию
         self,
         *,
         run_id: str,
@@ -379,6 +379,7 @@ class _RunQueueMixin:
         error_message: str | None = None,
         attempt: int | None = None,
         trace_id: str | None = None,
+        trace_parent: str | None = None,
     ) -> RunRecord | None:
         """Сменить статус запуска (владелец lease и попытки; терминал снимает «сейчас»)."""
         finished = status.value in _TERMINAL_STATUSES
@@ -395,7 +396,8 @@ class _RunQueueMixin:
                    lease_expires_at = CASE WHEN %s THEN NULL ELSE lease_expires_at END,
                    steer_requested_at = CASE WHEN %s THEN NULL ELSE steer_requested_at END,
                    resume_payload = CASE WHEN %s THEN NULL ELSE resume_payload END,
-                   trace_id = COALESCE(%s, trace_id)
+                   trace_id = COALESCE(%s, trace_id),
+                   trace_parent = COALESCE(%s, trace_parent)
              WHERE run_id = %s
                AND status <> ALL(%s::text[])
                AND (%s::text IS NULL OR leased_by = %s)
@@ -414,6 +416,7 @@ class _RunQueueMixin:
             release_lease,
             clear_payload,
             trace_id,
+            trace_parent,
             run_id,
             list(_TERMINAL_STATUSES),
             worker_id,

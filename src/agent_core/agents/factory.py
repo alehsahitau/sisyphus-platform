@@ -16,18 +16,26 @@ from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, cast
 
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage
 from langgraph.errors import GraphBubbleUp, GraphRecursionError
 
 from src.agent_core.agent_tracing import setup_tracing, trace_context
 from src.agent_core.agents.builders import MiddlewareDependencies, build_main_middlewares, middleware_names
+from src.agent_core.agents.middlewares.context_budget import resolve_context_window
 from src.agent_core.agents.middlewares.critical_rubric import CriticalRubricMiddleware
 from src.agent_core.agents.middlewares.degraded import mark_degraded
 from src.agent_core.agents.middlewares.tool_error import (
     default_async_tool_error_handler,
     default_tool_error_handler,
 )
-from src.agent_core.agents.settings import FALLBACK_RECURSION_LIMIT, AgentRuntimeConfig, step_budget
+from src.agent_core.agents.settings import (
+    DEFAULT_CHECKPOINT_DURABILITY,
+    FALLBACK_RECURSION_LIMIT,
+    AgentRuntimeConfig,
+    CheckpointDurability,
+    checkpoint_durability_of,
+    step_budget,
+)
 from src.agent_core.agents.subagents import (
     SubAgentRuntime,
     build_deep_subagents,
@@ -39,7 +47,10 @@ from src.agent_core.harness import (
     resolve_harness_section,
     resolve_think_settings,
 )
+from src.agent_core.harness.middleware import StreamingReasoningFilter, sanitize_stream_message
+from src.agent_core.harness.reasoning import MODEL_REASONING_CAPABILITY_KEY, serialize_reasoning_capability
 from src.agent_core.models import get_chat_model
+from src.agent_core.models.identity import get_model_identifier
 from src.agent_core.models.tool_search import native_tool_search_provider
 from src.agent_core.prompts import (
     PromptTemplateSpec,
@@ -61,11 +72,15 @@ if TYPE_CHECKING:
 
     from src.agent_core.agents.settings import AgentSpec
     from src.agent_core.harness.settings import ProviderHarnessSection
+    from src.agent_core.models.capabilities import ReasoningCapability
 
 _log = get_logger(__name__)
 
 #: Тип входа: строка, готовые сообщения либо полный state графа.
 type AgentInput = str | Sequence[BaseMessage] | dict[str, Any] | None
+
+#: Длина пары `(mode, payload)` в мультирежимном стриме LangGraph.
+_MODE_CHUNK_LEN = 2
 
 
 @dataclass(slots=True)
@@ -86,6 +101,7 @@ class AgentHandle:
         recursion_limit: Предел шагов графа по умолчанию: вычисляется фабрикой
             из состава графа и middleware-бюджетов, а не берётся из константы.
         stream_mode: Режим стрима LangGraph по умолчанию.
+        checkpoint_durability: Политика записи checkpoint для всех вызовов графа.
         base_metadata: Метаданные, добавляемые к каждому запуску.
         base_tags: Теги, добавляемые к каждому запуску.
     """
@@ -102,12 +118,15 @@ class AgentHandle:
     tracing_enabled: bool = False
     recursion_limit: int = FALLBACK_RECURSION_LIMIT
     stream_mode: StreamMode = 'values'
+    checkpoint_durability: CheckpointDurability = DEFAULT_CHECKPOINT_DURABILITY
     base_metadata: dict[str, Any] = field(default_factory=dict)
     base_tags: tuple[str, ...] = ()
     prompt_template: PromptTemplateSpec | None = field(default=None, repr=False)
     max_total_tokens: int | None = None
     max_wall_clock_sec: float | None = None
     max_cost_usd: float | None = None
+    context_window: int | None = None
+    reasoning_capability: ReasoningCapability | None = field(default=None, repr=False)
 
     def _prompt_trace_scope(self) -> Any:
         """Вернуть контекст метаданных промпта для текущего спана агента."""
@@ -131,6 +150,7 @@ class AgentHandle:
         reasoning: str | None = None,
     ) -> dict[str, Any]:
         """Выполнить запуск глубокого агента и вернуть итоговое состояние."""
+        durability = checkpoint_durability_of(self)
         run_config, attributes = self._prepare(
             session_id=session_id,
             user_id=user_id,
@@ -151,12 +171,17 @@ class AgentHandle:
                     'agent_id': self.name,
                     'provider': self.provider,
                     'model': self.model_name,
+                    'checkpoint_durability': durability,
                     'session_id': attributes['session_id'],
                     'user_id': user_id,
                 },
             )
             try:
-                state = await self.graph.ainvoke(_to_state(agent_input), config=run_config)
+                state = await self.graph.ainvoke(
+                    _to_state(agent_input),
+                    config=run_config,
+                    durability=durability,
+                )
                 out: dict[str, Any] = state if isinstance(state, dict) else {}
             except GraphBubbleUp:
                 elapsed = round((perf_counter() - started) * 1000, 2)
@@ -201,6 +226,7 @@ class AgentHandle:
                     'agent_id': self.name,
                     'provider': self.provider,
                     'model': self.model_name,
+                    'checkpoint_durability': durability,
                     'duration_ms': elapsed,
                 },
             )
@@ -230,6 +256,7 @@ class AgentHandle:
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
         """Стримить обновления графа глубокого агента."""
+        durability = checkpoint_durability_of(self)
         run_config, attributes = self._prepare(**kwargs)
         effective_mode = stream_mode or self.stream_mode
         with trace_context(**attributes), self._prompt_trace_scope():
@@ -241,19 +268,28 @@ class AgentHandle:
                     'agent_id': self.name,
                     'provider': self.provider,
                     'model': self.model_name,
+                    'checkpoint_durability': durability,
                     'stream_mode': str(effective_mode),
                     'session_id': attributes['session_id'],
                 },
             )
+            reasoning_filter = StreamingReasoningFilter()
+            graph_stream: Any = None
             try:
-                async for chunk in self.graph.astream(
+                graph_stream = self.graph.astream(
                     _to_state(agent_input),
                     config=run_config,
                     stream_mode=effective_mode,
                     subgraphs=subgraphs,
-                ):
+                    durability=durability,
+                )
+                async for chunk in graph_stream:
                     chunks_count += 1
-                    yield chunk
+                    yield _sanitize_stream_chunk(chunk, reasoning_filter)
+                residual = _flush_reasoning_filter(reasoning_filter, effective_mode)
+                if residual is not None:
+                    chunks_count += 1
+                    yield residual
             except GraphBubbleUp:
                 elapsed = round((perf_counter() - started) * 1000, 2)
                 _log.info(
@@ -285,6 +321,7 @@ class AgentHandle:
                         'agent_id': self.name,
                         'provider': self.provider,
                         'model': self.model_name,
+                        'checkpoint_durability': durability,
                         'chunks': chunks_count,
                         'duration_ms': elapsed,
                         'error_type': type(exc).__name__,
@@ -292,6 +329,9 @@ class AgentHandle:
                     exc_info=True,
                 )
                 raise
+            finally:
+                if graph_stream is not None:
+                    await _close_graph_stream(graph_stream)
             elapsed = round((perf_counter() - started) * 1000, 2)
             _log.info(
                 'потоковое выполнение агента завершено',
@@ -299,12 +339,13 @@ class AgentHandle:
                     'agent_id': self.name,
                     'provider': self.provider,
                     'model': self.model_name,
+                    'checkpoint_durability': durability,
                     'chunks': chunks_count,
                     'duration_ms': elapsed,
                 },
             )
 
-    def _prepare(  # noqa: PLR0913 - контекст запуска передаётся явно
+    def _prepare(  # noqa: PLR0913, C901 - контекст запуска и configurable передаются явно
         self,
         *,
         session_id: str = '',
@@ -353,9 +394,13 @@ class AgentHandle:
         if reasoning:
             # Читает `ReasoningEffortMiddleware`; `auto` означает «как в профиле».
             configurable['reasoning'] = reasoning
+        capability_payload = serialize_reasoning_capability(self.reasoning_capability, model=self.model_name)
+        if capability_payload is not None:
+            configurable[MODEL_REASONING_CAPABILITY_KEY] = capability_payload
         if configurable:
             run_config['configurable'] = configurable
         _apply_config_override(run_config, config, base_metadata=self.base_metadata)
+        _settle_reasoning_capability(run_config, capability_payload)
 
         attributes = {
             'session_id': resolved_session,
@@ -364,6 +409,15 @@ class AgentHandle:
             'tags': run_tags,
         }
         return cast('RunnableConfig', run_config), attributes
+
+
+def _settle_reasoning_capability(run_config: dict[str, Any], payload: dict[str, Any] | None) -> None:
+    """Закрепить серверную capability в configurable после наложения внешнего config."""
+    if payload is None:
+        return
+    configurable = run_config.get('configurable')
+    if isinstance(configurable, dict):
+        configurable[MODEL_REASONING_CAPABILITY_KEY] = payload
 
 
 def _apply_config_override(
@@ -476,7 +530,7 @@ def create_deep_agent_graph(params: DeepAgentGraphParams) -> CompiledStateGraph[
     )
 
 
-async def build_agent(
+async def build_agent(  # noqa: PLR0913 - публичная точка входа с опциями сборки
     spec: AgentSpec,
     *,
     config: AgentRuntimeConfig | None = None,
@@ -486,6 +540,8 @@ async def build_agent(
     checkpointer: Any = None,
     store: Any = None,
     tracing: bool | None = None,
+    context_window: int | None = None,
+    reasoning_capability: ReasoningCapability | None = None,
 ) -> AgentHandle:
     """Собрать глубокого агента по спеке на базе `deepagents.create_deep_agent`.
 
@@ -503,6 +559,8 @@ async def build_agent(
         checkpointer: Checkpointer LangGraph.
         store: Хранилище LangGraph.
         tracing: Настраивать трейсинг Phoenix.
+        context_window: Явное окно входа модели (max input tokens).
+        reasoning_capability: Серверно разрешённая reasoning-capability модели.
 
     Returns:
         Экземпляр `AgentHandle`.
@@ -516,6 +574,8 @@ async def build_agent(
         checkpointer=checkpointer,
         store=store,
         tracing=tracing,
+        context_window=context_window,
+        reasoning_capability=reasoning_capability,
         depth=0,
     )
 
@@ -530,6 +590,8 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
     checkpointer: Any = None,
     store: Any = None,
     tracing: bool | None = None,
+    context_window: int | None = None,
+    reasoning_capability: ReasoningCapability | None = None,
     depth: int = 0,
 ) -> AgentHandle:
     """Внутренняя сборка агента с явным уровнем глубины `depth`."""
@@ -544,7 +606,16 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
 
     provider = spec.provider or runtime.default_provider
     chat_model = model or get_chat_model(provider, **spec.model_params)
-    model_name = str(getattr(chat_model, 'model', getattr(chat_model, 'model_name', 'unknown')))
+    model_name = get_model_identifier(chat_model) or 'unknown'
+    explicit_context_window = (
+        context_window if context_window is not None else (deps.context_window if deps is not None else None)
+    )
+    explicit_reasoning_capability = (
+        reasoning_capability
+        if reasoning_capability is not None
+        else (deps.reasoning_capability if deps is not None else None)
+    )
+    effective_context_window = resolve_context_window(chat_model, explicit_context_window)
 
     harness_profile = ensure_model_harness_registered(chat_model, provider_name=provider)
     harness_sec = resolve_harness_section(provider, model_name)
@@ -564,12 +635,18 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
             provider=provider,
             deps=deps,
         )
+        effective_deps = replace(
+            effective_deps,
+            context_window=explicit_context_window,
+            reasoning_capability=explicit_reasoning_capability,
+        )
         resolved_middlewares = build_main_middlewares(
             spec.capabilities,
             deps=effective_deps,
             think_settings=think_settings,
             backend=backend,
             model=chat_model,
+            context_window=explicit_context_window,
         )
 
     critical_rubric = spec.capabilities.critical_rubric
@@ -642,12 +719,15 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
         tracing_enabled=tracing_enabled,
         recursion_limit=recursion_limit,
         stream_mode=runtime.stream_default,
+        checkpoint_durability=runtime.checkpoint_durability,
         base_metadata=_base_metadata(spec, runtime, chat_model, harness_sec=harness_sec, depth=depth),
         base_tags=(spec.name, *spec.tags),
         prompt_template=_prompt_template_for_spec(spec),
         max_total_tokens=spec.capabilities.max_total_tokens,
         max_wall_clock_sec=spec.capabilities.max_wall_clock_sec,
         max_cost_usd=spec.capabilities.max_cost_usd,
+        context_window=effective_context_window,
+        reasoning_capability=explicit_reasoning_capability,
     )
 
     _log.debug(
@@ -657,6 +737,7 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
             'provider': handle.provider,
             'model': handle.model_name,
             'family': handle.model_family,
+            'checkpoint_durability': handle.checkpoint_durability,
             'middleware': list(handle.middleware),
             'subagents': list(handle.subagents),
             'count': len(spec.tools) + len(subagent_tools),
@@ -727,6 +808,13 @@ async def _assemble_subagents(
         return [], [], ()
 
     mode = capabilities.subagent_mode
+    if mode != 'native':
+        for subagent in capabilities.subagents:
+            if subagent.mode == 'fork':
+                raise ValueError(
+                    f"SubAgentSpec {subagent.name!r} с mode='fork' требует subagent_mode='native': "
+                    f'режим {mode!r} не передаёт историю родителя'
+                )
     subagent_tools: list[Any] = []
     deep_subagents: list[Any] = []
 
@@ -771,7 +859,15 @@ def _resolve_summarization_model(
 
 
 def _prompt_template_for_spec(spec: AgentSpec) -> PromptTemplateSpec:
-    """Сопоставить системный промпт агента с версией md-шаблона для трейсинга."""
+    """Сопоставить системный промпт агента с версией md-шаблона или runtime-override."""
+    override = getattr(spec, 'resolved_prompt_template', None)
+    if isinstance(override, PromptTemplateSpec):
+        return PromptTemplateSpec(
+            name=override.name,
+            version=override.version,
+            description=override.description,
+            template=spec.system_prompt,
+        )
     resolved = resolve_system_template(spec.system_prompt)
     if resolved is not None:
         return PromptTemplateSpec(
@@ -797,22 +893,76 @@ def _base_metadata(
         'agent_depth': depth,
         'engine': 'deepagents',
         'provider': spec.provider or runtime.default_provider or 'default',
-        'model': getattr(chat_model, 'model', getattr(chat_model, 'model_name', 'unknown')),
+        'model': get_model_identifier(chat_model) or 'unknown',
         'model_family': harness_sec.family.value,
         'tool_call_format': harness_sec.tool_call_format.value,
         'reasoning_mode': harness_sec.reasoning_mode.value,
         **spec.metadata,
+        # Политика durability принадлежит рантайму, а не пользовательской metadata.
+        'checkpoint_durability': runtime.checkpoint_durability,
         # Гейт deferred-инструментов пропускает вызов только при активной
         # сертифицированной native-ветке поиска; метадата читается на tool-call.
         'native_tool_search': native_tool_search_provider(chat_model) is not None,
     }
     if runtime.capture_prompt_in_metadata:
         metadata['system_prompt_chars'] = len(spec.system_prompt)
+    override = getattr(spec, 'resolved_prompt_template', None)
+    if isinstance(override, PromptTemplateSpec):
+        metadata['prompt_name'] = override.name
+        metadata['prompt_version'] = override.version
+        return metadata
     template = resolve_system_template(spec.system_prompt)
     if template is not None:
         metadata['prompt_name'] = template.name
         metadata['prompt_version'] = template.version
     return metadata
+
+
+def _sanitize_stream_payload(payload: Any, reasoning_filter: StreamingReasoningFilter) -> Any:
+    """Очистить payload режима `messages` (пара `(message, metadata)` или сообщение)."""
+    if isinstance(payload, tuple) and payload:
+        message = payload[0]
+        sanitized = reasoning_filter.sanitize_message(message)
+        if sanitized is message:
+            return payload
+        return (sanitized, *payload[1:])
+    return reasoning_filter.sanitize_message(payload)
+
+
+def _sanitize_stream_chunk(chunk: Any, reasoning_filter: StreamingReasoningFilter) -> Any:
+    """Применить sanitization reasoning/`think` к чанку стрима на границе `AgentHandle`.
+
+    Затрагивает только режим `messages`: `values`/`updates` несут уже
+    постобработанные `ReasoningProtocolMiddleware` сообщения/состояние.
+    """
+    if isinstance(chunk, Mapping) and 'type' in chunk and 'data' in chunk:
+        if str(chunk.get('type')) != 'messages':
+            return chunk
+        sanitized = _sanitize_stream_payload(chunk.get('data'), reasoning_filter)
+        return chunk if sanitized is chunk.get('data') else {**chunk, 'data': sanitized}
+    if isinstance(chunk, tuple) and len(chunk) == _MODE_CHUNK_LEN and isinstance(chunk[0], str):
+        if chunk[0] != 'messages':
+            return chunk
+        sanitized = _sanitize_stream_payload(chunk[1], reasoning_filter)
+        return chunk if sanitized is chunk[1] else (chunk[0], sanitized)
+    return _sanitize_stream_payload(chunk, reasoning_filter)
+
+
+def _flush_reasoning_filter(
+    reasoning_filter: StreamingReasoningFilter,
+    effective_mode: StreamMode | Sequence[StreamMode],
+) -> Any | None:
+    """Отдать незавершённый хвост `<think>`-потока отдельным чанком `messages`."""
+    visible, reasoning = reasoning_filter.flush()
+    if not visible and not reasoning:
+        return None
+    additional = {'reasoning_content': reasoning} if reasoning else {}
+    message = sanitize_stream_message(AIMessageChunk(content=visible, additional_kwargs=additional))
+    if isinstance(effective_mode, str):
+        return (message, {}) if effective_mode == 'messages' else None
+    if 'messages' in tuple(effective_mode):
+        return ('messages', (message, {}))
+    return None
 
 
 def _to_state(agent_input: AgentInput) -> dict[str, Any] | None:
@@ -824,3 +974,10 @@ def _to_state(agent_input: AgentInput) -> dict[str, Any] | None:
     if isinstance(agent_input, dict):
         return agent_input
     return {'messages': list(agent_input)}
+
+
+async def _close_graph_stream(stream: Any) -> None:
+    """Закрыть поток графа, чтобы барьер фоновых checkpoint-записей выполнился."""
+    aclose = getattr(stream, 'aclose', None)
+    if callable(aclose):
+        await aclose()

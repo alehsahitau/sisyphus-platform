@@ -60,11 +60,11 @@ class TableDeletion:
 
 #: Полный реестр таблиц схемы `app`. Порядок `DELETE`-записей — порядок удаления.
 DELETION_PATHS: tuple[TableDeletion, ...] = (
-    TableDeletion('memory_jobs', DeletionPath.DELETE),
-    TableDeletion('memory_suppressions', DeletionPath.DELETE),
-    TableDeletion('memory_events', DeletionPath.DELETE),
-    TableDeletion('memories', DeletionPath.DELETE),
-    TableDeletion('memory_user_state', DeletionPath.DELETE),
+    TableDeletion('memory_curation_jobs', DeletionPath.DELETE),
+    TableDeletion('memory_inbox', DeletionPath.DELETE),
+    TableDeletion('memory_workspace_events', DeletionPath.DELETE),
+    TableDeletion('memory_workspace_revisions', DeletionPath.DELETE),
+    TableDeletion('memory_workspace_state', DeletionPath.DELETE),
     TableDeletion('mcp_call_events', DeletionPath.DELETE),
     TableDeletion('mcp_servers', DeletionPath.DELETE),
     TableDeletion('user_llm_providers', DeletionPath.DELETE),
@@ -98,6 +98,13 @@ DELETION_PATHS: tuple[TableDeletion, ...] = (
     ),
     TableDeletion(
         'message_feedback',
+        DeletionPath.CASCADE,
+        column='conversation_id',
+        parent='conversations',
+        parent_key='conversation_id',
+    ),
+    TableDeletion(
+        'conversation_forks',
         DeletionPath.CASCADE,
         column='conversation_id',
         parent='conversations',

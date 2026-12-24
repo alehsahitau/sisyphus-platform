@@ -10,12 +10,13 @@ from src.ui_reflex.auth.components import auth_page
 from src.ui_reflex.auth.state import PrincipalState
 from src.ui_reflex.chat.components import chat_view, support_launcher, support_widget
 from src.ui_reflex.design.headings import page_title
-from src.ui_reflex.design.layout import LAYERS, LAYOUT, RADII, SIZES, SPACE
+from src.ui_reflex.design.layout import LAYERS, LAYOUT, RADII, SPACE
+from src.ui_reflex.design.surfaces import skeleton_rows
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.i18n.state import I18nState
 from src.ui_reflex.workspace.components.goals import goals_content
-from src.ui_reflex.workspace.components.helpers import _SKELETON_WIDTHS, _empty_state, _notice
+from src.ui_reflex.workspace.components.helpers import _empty_state, _notice
 from src.ui_reflex.workspace.components.history import _history_content
 from src.ui_reflex.workspace.components.mcp import _mcp_content
 from src.ui_reflex.workspace.components.memory import _memory_content
@@ -108,12 +109,11 @@ def _authenticated_shell() -> rx.Component:
                         rx.el.main(
                             _content(),
                             width='100%',
-                            # Чат — рабочая поверхность с инспектором: 720 ленты
-                            # плюс 320 панели шире читательской колонки. Прочие
-                            # экраны расширяют свои кластеры вместе с макетом.
+                            # Чат: лента центрируется в свободной части, инспектор
+                            # пристыкован к правому краю; прочие экраны — колонка.
                             max_width=rx.cond(
                                 WorkspaceState.section == 'chat',
-                                LAYOUT.workspace_max_width,
+                                'none',
                                 rx.cond(
                                     # Проверка держит вторую колонку (область
                                     # изменения), поэтому читательской ширины мало.
@@ -133,7 +133,7 @@ def _authenticated_shell() -> rx.Component:
                         min_height='0',
                         min_width='0',
                         width='100%',
-                        max_width=LAYOUT.workspace_max_width,
+                        max_width=rx.cond(WorkspaceState.section == 'chat', 'none', LAYOUT.workspace_max_width),
                         margin='0 auto',
                         display='flex',
                         flex_direction='column',
@@ -193,13 +193,10 @@ def _boot_page() -> rx.Component:
     схемой поставки.
     """
     component: rx.Component = rx.box(
-        rx.vstack(
-            *[
-                rx.skeleton(height=SIZES.row, width=_SKELETON_WIDTHS[index % len(_SKELETON_WIDTHS)])
-                for index in range(3)
-            ],
-            spacing='2',
-            width='100%',
+        skeleton_rows(
+            3,
+            attrs={'data-skeleton': 'true'},
+            announce=False,
             max_width=LAYOUT.content_width,
         ),
         width='100%',

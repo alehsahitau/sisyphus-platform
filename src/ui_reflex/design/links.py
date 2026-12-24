@@ -15,7 +15,7 @@ from typing import Any, Literal
 import reflex as rx
 
 from src.ui_reflex.design.focus import focus_outline
-from src.ui_reflex.design.layout import ICONS, RADII, SIZES, SPACE, TYPE
+from src.ui_reflex.design.layout import CONTROL_LINE_HEIGHT, ICONS, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 
@@ -117,7 +117,7 @@ def link_button(  # noqa: PLR0913 - строитель ссылки: вариа�
         border_radius=RADII.control,
         font_size=font_size,
         font_weight='medium',
-        line_height='1',
+        line_height=CONTROL_LINE_HEIGHT,
         white_space='nowrap',
         text_decoration='none',
         _focus_visible=focus_outline(),

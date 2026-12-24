@@ -12,9 +12,9 @@ from src.ui_reflex.i18n import CATALOGS
 _DISABLED_KEYS = (
     'workspace.mcp.disabled_note',
     'workspace.mcp.notice_disabled',
-    'workspace.memory.notice_disabled',
-    'workspace.memory.procedural_disabled',
-    'workspace.memory.write_disabled_note',
+    'workspace.memory.disabled_hint',
+    'workspace.memory.skills_disabled_hint',
+    'workspace.memory.curation_disabled',
 )
 
 

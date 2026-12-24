@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from scripts.load.graph_load import _fresh_messages, _percentile, _summary, _ToolSupportingFakeModel, phase4_metrics
+from scripts.ops.checkpoint_metrics import percentile as checkpoint_percentile
 
 
 def test_fresh_messages_have_unique_objects() -> None:
@@ -26,11 +27,13 @@ def test_fake_model_binds_tools_without_network() -> None:
 
 
 def test_percentile_summary() -> None:
-    """p50/p95 считаются по ближайшему рангу."""
+    """p50/p95 считаются по nearest-rank, как в checkpoint_metrics."""
     values = [0.001, 0.002, 0.003, 0.010]
 
+    assert _percentile(values, 0.5) == 0.002
     assert _percentile(values, 0.95) == 0.010
-    assert _summary(values)['p50_ms'] == 3.0
+    assert _percentile(values, 0.5) == checkpoint_percentile(values, 0.5)
+    assert _summary(values)['p50_ms'] == 2.0
 
 
 def test_phase4_metrics_exposes_compatible_keys() -> None:

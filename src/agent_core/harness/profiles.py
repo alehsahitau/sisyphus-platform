@@ -21,7 +21,6 @@
 from __future__ import annotations
 
 import re
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from deepagents import (
@@ -37,6 +36,7 @@ from src.agent_core.harness.middleware import (
     ToolSchemaSanitizerMiddleware,
 )
 from src.agent_core.harness.reasoning import ReasoningEffortMiddleware
+from src.agent_core.harness.registry_bridge import HarnessRegistryBridge, load_harness_registry_bridge
 from src.agent_core.harness.settings import (
     HarnessConfig,
     ModelFamily,
@@ -46,6 +46,8 @@ from src.agent_core.harness.settings import (
     harness_config,
 )
 from src.agent_core.harness.think import ThinkMiddleware, ThinkSettings
+from src.agent_core.harness.tool_names import EXECUTE_TOOL_NAME
+from src.agent_core.models.identity import get_model_identifier, get_model_provider
 from src.agent_core.models.settings import LLMConfig
 from src.infrastructure.logging import get_logger
 
@@ -100,39 +102,6 @@ _PASSBACK_FAMILIES: frozenset[ModelFamily] = frozenset(
         ModelFamily.GLM_53,
     }
 )
-
-
-def _model_params(model: BaseChatModel) -> dict[str, Any]:
-    """Вернуть `ls_*`-параметры модели через публичный контракт LangChain."""
-    getter = getattr(model, '_get_ls_params', None)
-    if callable(getter):
-        try:
-            params = getter()
-        except TypeError:
-            params = None
-        if isinstance(params, dict):
-            return params
-    return {}
-
-
-def _model_identifier(model: BaseChatModel) -> str | None:
-    """Определить идентификатор модели для ключа harness-профиля."""
-    params = _model_params(model)
-    for key in ('ls_model_name', 'model_name', 'model'):
-        value = params.get(key)
-        if isinstance(value, str) and value:
-            return value
-    for attr in ('model_name', 'model'):
-        value = getattr(model, attr, None)
-        if isinstance(value, str) and value:
-            return value
-    return type(model).__name__
-
-
-def _model_provider(model: BaseChatModel) -> str | None:
-    """Определить провайдера модели для ключа harness-профиля."""
-    value = _model_params(model).get('ls_provider')
-    return value if isinstance(value, str) and value else None
 
 
 def infer_model_family(provider: str | None, model_name: str | None = None) -> ModelFamily:
@@ -366,6 +335,28 @@ def build_harness_middleware_factory(
     return _factory
 
 
+def _excluded_tools_for(
+    cfg: HarnessConfig,
+    provider: str | None,
+    model_name: str | None,
+) -> frozenset[str]:
+    """Единое вычисление `HarnessProfile.excluded_tools` для всех веток сборки.
+
+    Единственный источник решения об `execute` — флаг sandbox (`_SHELL_EXECUTE_ALLOWED`)
+    поверх секции провайдера и `exclude_execute_by_default`.
+    """
+    if cfg.enabled:
+        section = resolve_harness_section(provider, model_name, config=cfg)
+        excluded = set(section.excluded_tools)
+        if cfg.exclude_execute_by_default:
+            excluded.add(EXECUTE_TOOL_NAME)
+    else:
+        excluded = {EXECUTE_TOOL_NAME} if cfg.exclude_execute_by_default else set()
+    if _SHELL_EXECUTE_ALLOWED:
+        excluded.discard(EXECUTE_TOOL_NAME)
+    return frozenset(excluded)
+
+
 def build_harness_profile_config(
     provider: str | None,
     model_name: str | None = None,
@@ -384,17 +375,13 @@ def build_harness_profile_config(
     """
     cfg = config or harness_config()
     section = resolve_harness_section(provider, model_name, config=cfg)
-    excluded = set(section.excluded_tools)
-    if cfg.exclude_execute_by_default:
-        excluded.add('execute')
-    if _SHELL_EXECUTE_ALLOWED:
-        excluded.discard('execute')
+    excluded = _excluded_tools_for(cfg, provider, model_name)
 
     return HarnessProfileConfig(
         base_system_prompt=section.base_system_prompt,
         system_prompt_suffix=section.system_prompt_suffix or None,
         tool_description_overrides=dict(section.tool_description_overrides),
-        excluded_tools=frozenset(excluded),
+        excluded_tools=excluded,
         excluded_middleware=frozenset(section.excluded_middleware),
         general_purpose_subagent=GeneralPurposeSubagentProfile(
             enabled=section.enable_general_purpose_subagent,
@@ -420,11 +407,8 @@ def build_harness_profile(
     """
     cfg = config or harness_config()
     if not cfg.enabled:
-        excluded = frozenset({'execute'}) if cfg.exclude_execute_by_default else frozenset()
-        if _SHELL_EXECUTE_ALLOWED:
-            excluded = frozenset()
         return HarnessProfile(
-            excluded_tools=excluded,
+            excluded_tools=_excluded_tools_for(cfg, provider, model_name),
             general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
         )
 
@@ -467,47 +451,26 @@ def _config_fingerprint(cfg: HarnessConfig, provider: str | None, model_name: st
 
 
 def _harness_registry() -> dict[str, HarnessProfile] | None:
-    """Вернуть внутренний реестр профилей `deepagents`, загрузив встроенные.
+    """Вернуть внутренний реестр профилей `deepagents` через изолированный мост.
 
-    Публичного API снятия профиля нет, поэтому замена опирается на внутренний
-    реестр. Встроенные профили загружаются до снимка базы: иначе первая
-    регистрация запомнит `None` и повторная потеряет базовые значения.
+    Оставлено для обратной совместимости тестовых патчей; производственная
+    логика использует `_harness_registry_bridge()`.
     """
-    try:
-        from deepagents.profiles.harness.harness_profiles import (  # noqa: PLC0415 - публичного API нет
-            _HARNESS_PROFILES,
-            _ensure_harness_profiles_loaded,
-        )
-    except (ImportError, AttributeError) as exc:  # pragma: no cover - защита от смены внутреннего API deepagents
-        _log.warning(
-            'реестр harness deepagents недоступен, перерегистрация профиля требует рестарта',
-            extra={'error_type': type(exc).__name__},
-        )
+    bridge = load_harness_registry_bridge()
+    return bridge.registry if bridge is not None else None
+
+
+def _harness_registry_bridge() -> HarnessRegistryBridge | None:
+    """Вернуть интерфейс моста; учитывает патч `_harness_registry` в тестах."""
+    registry = _harness_registry()
+    if registry is None:
         return None
-    _ensure_harness_profiles_loaded()
-    return _HARNESS_PROFILES
+    return HarnessRegistryBridge(registry)
 
 
-def _replace_excluded_sets(key: str, profile: HarnessProfile) -> None:
-    """Заменить `excluded_tools`/`excluded_middleware` после merge.
-
-    `deepagents` объединяет множества при повторной регистрации, поэтому снятие
-    исключения иначе не применяется без рестарта. Остальные поля остаются
-    результатом merge.
-    """
-    stored_registry = _harness_registry()
-    if stored_registry is None:
-        return
-    stored = stored_registry.get(key)
-    if stored is None:
-        return
-    updated = stored
-    if stored.excluded_tools != profile.excluded_tools:
-        updated = replace(updated, excluded_tools=profile.excluded_tools)
-    if stored.excluded_middleware != profile.excluded_middleware:
-        updated = replace(updated, excluded_middleware=profile.excluded_middleware)
-    if updated is not stored:
-        stored_registry[key] = updated
+def _replace_excluded_sets(bridge: HarnessRegistryBridge, key: str, profile: HarnessProfile) -> bool:
+    """Заменить `excluded_tools`/`excluded_middleware` после merge через мост."""
+    return bridge.replace_excluded_sets(key, profile)
 
 
 def _register_profile(key: str, profile: HarnessProfile, *, fingerprint: str) -> None:
@@ -518,24 +481,35 @@ def _register_profile(key: str, profile: HarnessProfile, *, fingerprint: str) ->
     `deepagents` объединяет `extra_middleware` по типу, и без отката middleware
     прошлой конфигурации остались бы в стеке. `excluded_tools`/`excluded_middleware`
     после merge принудительно приводятся к новому набору.
+
+    Если pinned-мост недоступен, fingerprint инвалидируется (не записывается),
+    логируется ошибка и публичная регистрация выполняется best-effort: нельзя
+    молча считать снятие исключений применённым.
     """
     if _REGISTERED_PROFILES.get(key) == fingerprint:
         return
-    registry = _harness_registry()
-    if registry is None:
+    bridge = _harness_registry_bridge()
+    if bridge is None:
+        _REGISTERED_PROFILES.pop(key, None)
+        _log.error(
+            'pinned-мост реестра harness deepagents недоступен: снятие исключений не подтверждено',
+            extra={'profile_key': key, 'error_type': 'HarnessRegistryUnavailable'},
+        )
         register_harness_profile(key, profile)
-        _REGISTERED_PROFILES[key] = fingerprint
         return
     if key in _BASE_PROFILES:
         base = _BASE_PROFILES[key]
-        if base is None:
-            registry.pop(key, None)
-        else:
-            registry[key] = base
+        bridge.restore(key, base)
     else:
-        _BASE_PROFILES[key] = registry.get(key)
+        _BASE_PROFILES[key] = bridge.get(key)
     register_harness_profile(key, profile)
-    _replace_excluded_sets(key, profile)
+    if not _replace_excluded_sets(bridge, key, profile):
+        _REGISTERED_PROFILES.pop(key, None)
+        _log.error(
+            'профиль harness не найден в реестре deepagents после регистрации: fingerprint не обновлён',
+            extra={'profile_key': key, 'error_type': 'HarnessRegistryUnavailable'},
+        )
+        return
     _REGISTERED_PROFILES[key] = fingerprint
 
 
@@ -643,8 +617,8 @@ def ensure_model_harness_registered(
     cfg = config or harness_config()
     ensure_harness_profiles_registered(config=cfg)
 
-    ls_provider = _model_provider(model)
-    model_id = _model_identifier(model)
+    ls_provider = get_model_provider(model)
+    model_id = get_model_identifier(model)
     effective_provider = provider_name or ls_provider or 'openai_compatible'
 
     profile = build_harness_profile(effective_provider, model_id, config=cfg)

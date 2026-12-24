@@ -8,16 +8,13 @@ from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src.infrastructure.config.app_config import TRUTHY_VALUES
-from src.infrastructure.config.memory import MemoryConfig
+from src.infrastructure.config.env import resolve_env_value
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
-    from typing import Any
-
-    from src.bootstrap.container import AppContainer
 
 UNIFIED_TASK_WORKER_ENV = 'SISYPHUS_UNIFIED_TASK_WORKER'
 
@@ -41,7 +38,7 @@ async def _no_lock() -> AsyncGenerator[bool]:
 
 def _lock_dsn(runtime: Any) -> str:
     """DSN прямого соединения для advisory lock (PgBouncer transaction mode не подходит)."""
-    explicit = os.getenv('SISYPHUS_WORKER_LOCK_DSN', '').strip()
+    explicit = resolve_env_value('SISYPHUS_WORKER_LOCK_DSN').strip()
     if explicit:
         return explicit
     config = getattr(runtime, 'config', None)
@@ -49,9 +46,3 @@ def _lock_dsn(runtime: Any) -> str:
         return str(config.psycopg_conninfo())
     # Тестовый runtime без config: lock в тестах подменяется.
     return 'postgresql://localhost/postgres'
-
-
-def _memory_config(container: AppContainer) -> MemoryConfig:
-    """Настройки памяти из контейнера; fallback — загрузка из env/файла."""
-    config = getattr(container, 'memory_config', None)
-    return config if isinstance(config, MemoryConfig) else MemoryConfig.load()

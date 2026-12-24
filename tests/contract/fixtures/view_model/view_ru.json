@@ -11,6 +11,7 @@
     "created_at": "2026-12-12T09:00:00+00:00",
     "updated_at": "2026-12-12T09:00:00+00:00"
   },
+  "fork": null,
   "run_status": {
     "run_id": "r-1",
     "status": "awaiting_decision",
@@ -81,8 +82,8 @@
       "kind": "activity",
       "key": "activity:r-1",
       "run_id": "r-1",
-      "summary": "Нужно подтверждение внешнего инструмента",
-      "summary_short": "Нужно подтверждение инструмента",
+      "summary": "Нужно подтверждение нескольких действий",
+      "summary_short": "Нужно подтверждение",
       "severity": "wait",
       "hidden_count": 0,
       "rows": [

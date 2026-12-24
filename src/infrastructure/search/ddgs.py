@@ -1,28 +1,44 @@
 """Поиск через ddgs (DuckDuckGo и совместимые движки) без ключа.
 
 `ddgs` — синхронный скрейпер: нативного async API нет, поэтому вызов уходит в
-поток и ограничивается общим таймаутом. Повторяются только транзиентные сбои
-(таймаут, rate-limit, транспорт); пустая выдача — валидный результат.
+выделенный ограниченный пул потоков и ограничивается общим таймаутом. Поток
+нельзя отменить из `asyncio`, но собственный таймаут `DDGS` завершает
+блокирующий вызов, а ограниченный пул не даёт зависшим поискам занять общий
+executor приложения. Повторяются только типизированные транзиентные сбои
+(`ddgs.exceptions`: таймаут/rate-limit, плюс транспорт); пустая выдача — не
+ошибка, а валидный результат.
 
 DuckDuckGo на части сетей отвечает бот-челленджем, а `ddgs` превращает это в
-`No results found.` — неотличимо от честного пустого ответа. Поэтому пустая
-выдача основного движка не считается ответом: запрос повторяется на резервном
-движке. Пусто у всех движков — честный пустой результат.
+`DDGSException('No results found.')` — неотличимо от честного пустого ответа по
+сообщению библиотеки. Поэтому пустая выдача основного движка не считается
+ответом: запрос повторяется на резервном движке. Пусто у всех движков — честный
+пустой результат.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
+import math
 import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
 from src.application.errors import SourceUnavailableError
 from src.application.search.dto import SearchResult
+from src.application.search.limits import MAX_SEARCH_DOMAINS, Freshness
 from src.domain.net_policy import MAX_URL_CHARS
 from src.infrastructure.logging import get_logger
 from src.infrastructure.search.limits import MAX_RESULT_SNIPPET_CHARS, MAX_RESULT_TITLE_CHARS
+
+if TYPE_CHECKING:
+    from src.infrastructure.http.settings import HttpConfig
 
 __all__ = ['DdgsSearchProvider']
 
@@ -31,8 +47,31 @@ _log = get_logger(__name__)
 #: Окна свежести ddgs: d/w/m/y.
 _FRESHNESS_LIMIT: dict[str, str] = {'week': 'w', 'month': 'm', 'year': 'y'}
 
-#: Имена исключений ddgs, при которых повтор оправдан.
-_RETRYABLE_ERROR_NAMES: frozenset[str] = frozenset({'RatelimitException', 'TimeoutException', 'DDGSException'})
+#: Точное сообщение ddgs 9.16.1 для пустой выдачи без ошибки движка.
+_NO_RESULTS_MESSAGE = 'No results found.'
+
+#: Сколько потоков ddgs допускается одновременно: больше — риск starvation и
+#: лишнего CPU при зависшем скрейпере; лишние вызовы ждут своей очереди.
+_SEARCH_WORKERS = 4
+
+#: Пул создаётся лениво один раз на процесс и переиспользуется вызовами.
+_executor_lock = threading.Lock()
+_executor: ThreadPoolExecutor | None = None
+
+
+def _search_executor() -> ThreadPoolExecutor:
+    """Вернуть общий ограниченный пул для синхронных вызовов ddgs."""
+    global _executor  # noqa: PLW0603 - один пул на процесс
+    with _executor_lock:
+        if _executor is None:
+            _executor = ThreadPoolExecutor(max_workers=_SEARCH_WORKERS, thread_name_prefix='sisyphus-ddg')
+        return _executor
+
+
+async def _run_search_sync(**kwargs: Any) -> list[dict[str, Any]]:
+    """Выполнить `_search_sync` в ограниченном пуле; отмена лишь бросает future."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_search_executor(), functools.partial(_search_sync, **kwargs))
 
 
 class DdgsSearchProvider:
@@ -44,13 +83,10 @@ class DdgsSearchProvider:
 
     name = 'ddg'
 
-    def __init__(  # noqa: PLR0913 - плоский набор настроек движка из конфига
+    def __init__(  # плоский набор настроек движка из конфига
         self,
         *,
-        timeout_sec: float,
-        attempts: int,
-        backoff_factor: float,
-        jitter_factor: float,
+        http_config: HttpConfig,
         region: str,
         safesearch: str,
         backend: str,
@@ -60,10 +96,8 @@ class DdgsSearchProvider:
         """Собрать провайдер.
 
         Args:
-            timeout_sec: Общий таймаут одного поиска.
-            attempts: Общее число попыток, включая первую.
-            backoff_factor: База экспоненциальной задержки.
-            jitter_factor: Доля случайного разброса задержки.
+            http_config: Общая HTTP-политика: таймаут, число попыток, backoff и
+                джиттер; локальных копий этих значений у провайдера нет.
             region: Регион поиска (`wt-wt` — без региона).
             safesearch: Уровень безопасного поиска.
             backend: Движок ddgs.
@@ -73,10 +107,7 @@ class DdgsSearchProvider:
                 берёт из него языковой поддомен, поэтому `wt-wt` даёт
                 несуществующий хост.
         """
-        self._timeout = timeout_sec
-        self._attempts = attempts
-        self._backoff = backoff_factor
-        self._jitter = jitter_factor
+        self._http_config = http_config
         self._region = region
         self._safesearch = safesearch
         self._backend = backend
@@ -92,7 +123,7 @@ class DdgsSearchProvider:
         query: str,
         *,
         max_results: int,
-        freshness: str = 'any',
+        freshness: Freshness = 'any',
         include_domains: tuple[str, ...] = (),
         engine: str = '',
     ) -> tuple[SearchResult, ...]:
@@ -154,7 +185,7 @@ class DdgsSearchProvider:
         query: str,
         *,
         max_results: int,
-        freshness: str,
+        freshness: Freshness,
         include_domains: tuple[str, ...],
         started: datetime,
     ) -> tuple[SearchResult, ...]:
@@ -166,20 +197,21 @@ class DdgsSearchProvider:
         Raises:
             SourceUnavailableError: Все попытки исчерпаны или отказ терминальный.
         """
+        attempts = max(1, self._http_config.attempts)
+        timeout = self._http_config.timeout
         last_error: BaseException | None = None
-        for attempt in range(1, self._attempts + 1):
+        for attempt in range(1, attempts + 1):
             try:
-                async with asyncio.timeout(self._timeout):
-                    raw = await asyncio.to_thread(
-                        _search_sync,
+                async with asyncio.timeout(timeout):
+                    raw = await _run_search_sync(
                         query=query,
                         max_results=max_results,
                         region=self._wikipedia_region if backend == 'wikipedia' else self._region,
                         safesearch=self._safesearch,
                         backend=backend,
-                        timelimit=_FRESHNESS_LIMIT.get(freshness.strip().lower()),
+                        timelimit=_FRESHNESS_LIMIT.get(freshness),
                         include_domains=include_domains,
-                        timeout=min(30, max(1, int(self._timeout))),
+                        timeout=min(30, max(1, math.ceil(timeout))),
                     )
                 results = _parse_results(raw, include_domains=include_domains)
                 _log.info(
@@ -195,10 +227,8 @@ class DdgsSearchProvider:
                     },
                 )
                 return results
-            except (TimeoutError, OSError) as exc:
-                last_error = exc
             except Exception as exc:  # noqa: BLE001 - граница внешней библиотеки
-                if _is_empty_result(exc):
+                if _is_empty_results_error(exc):
                     _log.info(
                         'ddg: движок ничего не вернул',
                         extra={
@@ -210,10 +240,16 @@ class DdgsSearchProvider:
                     )
                     return ()
                 last_error = exc
-                if not _retryable(exc):
+                if not _is_retryable(exc):
                     break
-            if attempt < self._attempts:
-                await asyncio.sleep(_delay(self._backoff, self._jitter, attempt))
+            if attempt < attempts:
+                await asyncio.sleep(
+                    _delay(
+                        self._http_config.backoff_factor,
+                        self._http_config.jitter_factor,
+                        attempt,
+                    )
+                )
         _log.warning(
             'ddg: движок не ответил',
             extra={
@@ -258,27 +294,48 @@ def _search_sync(
     }
     if timelimit:
         kwargs['timelimit'] = timelimit
-    scoped_query = _site_filter(include_domains) + query if include_domains else query
+    domains = _normalize_domains(include_domains)
+    scoped_query = _site_filter(domains) + query if domains else query
     with DDGS(timeout=timeout) as client:
         return list(client.text(scoped_query, **kwargs))
 
 
+def _normalize_domains(domains: tuple[str, ...]) -> tuple[str, ...]:
+    """Оставить непустые домены в нижнем регистре и в пределах лимита."""
+    normalized: list[str] = []
+    for domain in domains:
+        host = str(domain).strip().strip('.').lower()
+        if host:
+            normalized.append(host)
+        if len(normalized) >= MAX_SEARCH_DOMAINS:
+            break
+    return tuple(normalized)
+
+
 def _site_filter(domains: tuple[str, ...]) -> str:
     """Собрать префикс запроса с ограничением доменов."""
-    return ' OR '.join(f'site:{domain}' for domain in domains[:5]) + ' '
+    return ' OR '.join(f'site:{domain}' for domain in domains) + ' '
+
+
+def _host_matches(host: str, domains: tuple[str, ...]) -> bool:
+    """Совпадает ли хост с доменом или его поддоменом, без подстроковых обходов."""
+    if not host:
+        return False
+    return any(host == domain or host.endswith(f'.{domain}') for domain in domains)
 
 
 def _parse_results(raw: list[dict[str, Any]], *, include_domains: tuple[str, ...]) -> tuple[SearchResult, ...]:
     """Привести ответ ddgs к нейтральным результатам."""
     results: list[SearchResult] = []
-    allowed = tuple(domain.lower() for domain in include_domains)
+    allowed = _normalize_domains(include_domains)
     for item in raw:
         if not isinstance(item, dict):
             continue
         url = str(item.get('href') or item.get('url') or '').strip()
         if not url:
             continue
-        if allowed and not any(domain in url.lower() for domain in allowed):
+        host = (urlsplit(url).hostname or '').rstrip('.').lower()
+        if allowed and not _host_matches(host, allowed):
             continue
         title = str(item.get('title') or '').strip() or url
         snippet = str(item.get('body') or item.get('snippet') or '').strip()[:MAX_RESULT_SNIPPET_CHARS]
@@ -293,16 +350,31 @@ def _parse_results(raw: list[dict[str, Any]], *, include_domains: tuple[str, ...
     return tuple(results)
 
 
-def _retryable(exc: BaseException) -> bool:
-    """Повторять ли ошибку ddgs."""
-    if isinstance(exc, (TimeoutError, OSError)):
-        return True
-    return type(exc).__name__ in _RETRYABLE_ERROR_NAMES
+def _is_empty_results_error(exc: BaseException) -> bool:
+    """Отличить пустую выдачу ddgs 9.16.1 от ошибки движка по контракту библиотеки.
+
+    Библиотека бросает `DDGSException('No results found.')` как сигнал «ни один
+    движок не дал результатов»; ошибки движков приходят обёрнутыми исключением в
+    `args` (или подклассом `TimeoutException`/`RatelimitException`).
+    """
+    return type(exc) is DDGSException and exc.args == (_NO_RESULTS_MESSAGE,)
 
 
-def _is_empty_result(exc: BaseException) -> bool:
-    """Отличить «ничего не найдено» от реального сбоя."""
-    return 'no results found' in str(exc).strip().lower()
+def _is_retryable(exc: BaseException) -> bool:
+    """Повторять только транзиентные типы и обёрнутые в `DDGSException` причины."""
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, OSError, TimeoutException, RatelimitException)):
+            return True
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
+    return False
 
 
 def _delay(backoff: float, jitter: float, attempt: int) -> float:

@@ -17,48 +17,54 @@
   const FIELD = '[data-chat-input]';
   const STATUS = '[data-mic-status]';
   const CSRF_HEADER = 'x-sisyphus-csrf';
-  // Предел записи приходит из `speech.max_audio_seconds`: дольше сервер
-  // отклонит запись, и пользователь потеряет уже сказанное. Значение по
-  // умолчанию нужно только при отсутствии атрибута.
-  const DEFAULT_MAX_SECONDS = 120;
+  // Предел записи приходит из `speech.max_audio_seconds` через
+  // `data-mic-max-seconds`: без атрибута локальный таймер не ставится, сервер
+  // всё равно проверит длительность. Подписи отказов и MIME тоже в разметке.
   const STATUS_CLEAR_MS = 4000;
-  // Код отказа `/api/transcribe` → атрибут подписи из разметки (`data-mic-*`).
-  const FAILURE_LABEL_ATTRS = {
-    'speech_unavailable': 'data-mic-unavailable',
-    'unsupported_audio': 'data-mic-unsupported',
-    'too_large': 'data-mic-too-large',
-    'too_long': 'data-mic-too-long',
-    'empty_audio': 'data-mic-empty-audio',
-    'empty_transcript': 'data-mic-empty-transcript',
-    'unauthenticated': 'data-mic-auth-required',
-    'csrf_rejected': 'data-mic-csrf',
-  };
 
   let recorder = null;
   let chunks = [];
   let stream = null;
   let timer = 0;
-  let clearTimer = 0;
   let starting = false;
   let startToken = 0;
 
-  const button = () => document.querySelector(BUTTON);
+  // Состояние записи общее на страницу, но поле и строка статуса принадлежат
+  // композитору нажатой кнопки: у основного чата и виджета поддержки они свои.
+  const statusTimers = new WeakMap();
 
   function label(node, name) {
     return (node && node.getAttribute(name)) || '';
   }
 
-  function setStatus(text) {
-    const node = document.querySelector(STATUS);
-    if (!node) return;
-    window.clearTimeout(clearTimer);
-    node.textContent = text || '';
-    node.style.display = text ? 'inline' : 'none';
+  function composerOf(node) {
+    return node && typeof node.closest === 'function' ? node.closest('[data-composer-card]') : null;
+  }
+
+  function fieldOf(node) {
+    const composer = composerOf(node);
+    return composer ? composer.querySelector(FIELD) : document.querySelector(FIELD);
+  }
+
+  function statusOf(node) {
+    const composer = composerOf(node);
+    return composer ? composer.querySelector(STATUS) : document.querySelector(STATUS);
+  }
+
+  function setStatus(text, node) {
+    const status = statusOf(node);
+    if (!status) return;
+    window.clearTimeout(statusTimers.get(status));
+    status.textContent = text || '';
+    status.style.display = text ? 'inline' : 'none';
     if (text) {
-      clearTimer = window.setTimeout(() => {
-        node.textContent = '';
-        node.style.display = 'none';
-      }, STATUS_CLEAR_MS);
+      statusTimers.set(
+        status,
+        window.setTimeout(() => {
+          status.textContent = '';
+          status.style.display = 'none';
+        }, STATUS_CLEAR_MS),
+      );
     }
   }
 
@@ -93,8 +99,8 @@
     field.value = value;
   }
 
-  function insertText(text) {
-    const field = document.querySelector(FIELD);
+  function insertText(text, node) {
+    const field = fieldOf(node);
     if (!field) return;
     const start = field.selectionStart ?? field.value.length;
     const before = field.value.slice(0, start);
@@ -110,11 +116,14 @@
   }
 
   async function upload(blob, node) {
-    setStatus(label(node, 'data-mic-transcribing'));
+    setStatus(label(node, 'data-mic-transcribing'), node);
     try {
+      const contentType = blob.type || node.getAttribute('data-mic-fallback-mime') || '';
+      const headers = {[CSRF_HEADER]: '1'};
+      if (contentType) headers['Content-Type'] = contentType;
       const response = await fetch('/api/transcribe', {
         method: 'POST',
-        headers: {[CSRF_HEADER]: '1', 'Content-Type': blob.type || 'audio/webm'},
+        headers,
         body: blob,
         credentials: 'same-origin',
       });
@@ -125,14 +134,14 @@
         payload = {};
       }
       if (!response.ok || !payload.ok) {
-        const attr = FAILURE_LABEL_ATTRS[payload.code] || 'data-mic-failed';
-        setStatus(label(node, attr));
+        const attr = node.getAttribute(`data-mic-error-${String(payload.code || '')}`) || 'data-mic-failed';
+        setStatus(label(node, attr), node);
         return;
       }
-      insertText(String(payload.text || '').trim());
-      setStatus('');
+      insertText(String(payload.text || '').trim(), node);
+      setStatus('', node);
     } catch (error) {
-      setStatus(label(node, 'data-mic-failed'));
+      setStatus(label(node, 'data-mic-failed'), node);
     }
   }
 
@@ -144,7 +153,7 @@
   function startRecording(node) {
     if (starting) return;
     if (!navigator.mediaDevices || typeof window.MediaRecorder === 'undefined') {
-      setStatus(label(node, 'data-mic-unavailable'));
+      setStatus(label(node, 'data-mic-unavailable'), node);
       return;
     }
     starting = true;
@@ -158,9 +167,8 @@
         }
         stream = media;
         try {
-          const type = window.MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-            ? 'audio/webm;codecs=opus'
-            : '';
+          const preferred = node.getAttribute('data-mic-mime-type') || '';
+          const type = preferred && window.MediaRecorder.isTypeSupported(preferred) ? preferred : '';
           const activeRecorder = new window.MediaRecorder(media, type ? {mimeType: type} : undefined);
           recorder = activeRecorder;
           chunks = [];
@@ -168,8 +176,8 @@
             if (event.data && event.data.size > 0) chunks.push(event.data);
           });
           activeRecorder.addEventListener('stop', () => {
-            const mimeType = activeRecorder.mimeType || 'audio/webm';
-            const blob = new Blob(chunks, {type: mimeType});
+            const mimeType = activeRecorder.mimeType || node.getAttribute('data-mic-fallback-mime') || '';
+            const blob = mimeType ? new Blob(chunks, {type: mimeType}) : new Blob(chunks);
             chunks = [];
             paintRecording(false, node);
             release();
@@ -179,21 +187,23 @@
         } catch (error) {
           release();
           recorder = null;
-          setStatus(label(node, 'data-mic-unavailable'));
+          setStatus(label(node, 'data-mic-unavailable'), node);
           return;
         } finally {
           starting = false;
         }
         paintRecording(true, node);
-        setStatus(label(node, 'data-mic-recording'));
+        setStatus(label(node, 'data-mic-recording'), node);
         const limit = Number.parseInt(node.getAttribute('data-mic-max-seconds') || '', 10);
-        timer = window.setTimeout(stopRecording, (Number.isFinite(limit) ? limit : DEFAULT_MAX_SECONDS) * 1000);
+        if (Number.isFinite(limit) && limit > 0) {
+          timer = window.setTimeout(stopRecording, limit * 1000);
+        }
       })
       .catch((error) => {
         starting = false;
         release();
         const denied = error && (error.name === 'NotAllowedError' || error.name === 'SecurityError');
-        setStatus(label(node, denied ? 'data-mic-denied' : 'data-mic-unavailable'));
+        setStatus(label(node, denied ? 'data-mic-denied' : 'data-mic-unavailable'), node);
       });
   }
 

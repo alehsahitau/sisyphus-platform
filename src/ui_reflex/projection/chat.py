@@ -29,7 +29,9 @@ from src.ui_reflex.i18n.errors import error_hint, translate_error
 from src.ui_reflex.projection.chat_activity import _ChatActivityMixin
 from src.ui_reflex.projection.chat_common import (
     _ACTIVITY_EVENTS,
+    _LIVE_STATUSES,
     _OUTCOME_STATUSES,
+    _TIMELINE_LIVE,
     _TIMELINE_STEPS,
     ACTIVITY_LIMIT,
     MAX_CARD_TEXT,
@@ -39,11 +41,14 @@ from src.ui_reflex.projection.chat_common import (
     _t,
 )
 from src.ui_reflex.projection.chat_format import (
+    _activity_summary,
     _approval_scope,
+    _assistant_anchors,
+    _last_answer_indexes,
     _message_item,
+    _outcome_layout,
     _receipt_item,
     _terminal_notice,
-    _terminal_status_item,
     _waiting_notice,
 )
 from src.ui_reflex.projection.types import SubagentCardView
@@ -148,17 +153,8 @@ class ChatView(_ChatActivityMixin):
         теряют след при отправке следующего сообщения. Группа без ответа
         (текущий ход) замыкает ленту.
         """
-        anchors: dict[str, int] = {}
-        answered_runs: set[str] = set()
-        for index, message in enumerate(self.messages):
-            if message.get('role') != 'assistant':
-                continue
-            run_id = str(message.get('run_id') or '')
-            # Первое совпадение — то же правило, что и у линейного поиска, но
-            # индекс строится один раз на всю ленту, а не для каждой группы.
-            anchors.setdefault(run_id, index)
-            if str(message.get('text') or '').strip():
-                answered_runs.add(run_id)
+        anchors = _assistant_anchors(self.messages)
+        answer_indexes = _last_answer_indexes(self.messages)
         end = len(self.messages)
         slots: dict[int, list[dict[str, str]]] = {}
         for group in self._group_headers():
@@ -171,10 +167,15 @@ class ChatView(_ChatActivityMixin):
             for group in self._archived_groups
             if group.get('reasoning')
         }
+        outcomes, status_by_index = _outcome_layout(self.messages, answer_indexes, self.locale)
+        live = self._live_item()
+        live_at = anchors.get(self.run_id, end) if live is not None else -1
         items: list[dict[str, str]] = []
         for index, message in enumerate(self.messages):
             items.extend(slots.pop(index, []))
             items.extend(receipts.pop(index, []))
+            if live is not None and index == live_at:
+                items.append(live)
             reasoning = str(message.get('reasoning') or '')
             collapsed = str(message.get('reasoning_collapsed') or '1') == '1'
             if not reasoning and message.get('role') == 'assistant':
@@ -182,6 +183,7 @@ class ChatView(_ChatActivityMixin):
                 if fallback:
                     reasoning = fallback
                     collapsed = True
+            run_key = str(message.get('run_id') or '')
             items.append(
                 _message_item(
                     index,
@@ -189,18 +191,16 @@ class ChatView(_ChatActivityMixin):
                     streaming=self._streams(message),
                     reasoning=reasoning,
                     reasoning_collapsed=collapsed,
+                    outcome=outcomes.get(run_key, ''),
                 )
             )
-            status_item = _terminal_status_item(
-                index,
-                message,
-                self.locale,
-                has_answer=str(message.get('run_id') or '') in answered_runs,
-            )
+            status_item = status_by_index.get(index)
             if status_item is not None:
                 items.append(status_item)
         items.extend(slots.pop(end, []))
         items.extend(receipts.pop(end, []))
+        if live is not None and live_at == end:
+            items.append(live)
         return items
 
     def record_terminal_outcome(self, status: str, detail: str = '', *, run_id: str = '') -> None:
@@ -262,6 +262,30 @@ class ChatView(_ChatActivityMixin):
             'hidden_label': self._hidden_label(),
             'active': '1',
             'rows': [dict(row) for row in self.activity],
+        }
+
+    def _live_item(self) -> dict[str, str] | None:
+        """Живая сводка активного запуска, пока у него ещё нет видимых шагов."""
+        if self.status not in _LIVE_STATUSES or not self.run_id or self.activity:
+            return None
+        summary, short, severity = _activity_summary(
+            self._activity_rows,
+            status=self.status,
+            waiting=False,
+            scope=_approval_scope(self.approvals),
+            locale=self.locale,
+        )
+        if not summary:
+            base = 'chat.activity.processing' if self.status == RunStatus.RUNNING.value else 'chat.activity.accepted'
+            summary = _t(base, self.locale)
+            short = _t(f'{base}_short', self.locale)
+            severity = 'running'
+        return {
+            'kind': _TIMELINE_LIVE,
+            'run_id': self.run_id,
+            'summary': summary,
+            'summary_short': short,
+            'severity': severity,
         }
 
     def _hidden_label(self) -> str:

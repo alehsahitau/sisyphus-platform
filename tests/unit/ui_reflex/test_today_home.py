@@ -113,10 +113,11 @@ def test_composer_footer_holds_context_and_parameters() -> None:
     for marker in ('data-composer-context', 'data-composer-settings', 'data-model-select', 'data-reasoning-select'):
         assert marker in markup, marker
     assert '"data-action":"send"' in markup
+    assert '"data-action":"queue"' not in markup
     assert 'chat.composer.context' in markup
     assert 'chat.composer.settings' in markup
-    # Три действия: отправка в покое, стоп и «в очередь» при запуске.
-    assert _markup(_submit_slot()).count('["minWidth"] : "44px"') == 3
+    # Две взаимоисключающие ветки одной кнопки: отправка и стоп, обе 44 px.
+    assert _markup(_submit_slot()).count('["minWidth"] : "44px"') == 2
 
 
 def test_new_sections_exist_in_both_catalogs() -> None:

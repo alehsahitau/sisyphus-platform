@@ -13,9 +13,27 @@ from pathlib import Path
 
 import pytest
 
-from src.ui_reflex.runtime.framework_config import parse_origin, parse_origins, validate_effective_origins
+from src.ui_reflex.runtime import framework_config
+from src.ui_reflex.runtime.framework_config import (
+    DEFAULT_BACKEND_PORT,
+    DEFAULT_CORS_ORIGINS,
+    parse_origin,
+    parse_origins,
+    validate_effective_origins,
+)
 
 _ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_default_cors_origins_only_local_backend_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Дефолт не включает dev-фронтенд :3000: только loopback на порту backend."""
+    monkeypatch.setattr(framework_config, '_EFFECTIVE_ORIGINS', None)
+    monkeypatch.delenv('SISYPHUS_CORS_ALLOWED_ORIGINS', raising=False)
+
+    expected = frozenset({f'http://localhost:{DEFAULT_BACKEND_PORT}', f'http://127.0.0.1:{DEFAULT_BACKEND_PORT}'})
+
+    assert ':3000' not in DEFAULT_CORS_ORIGINS
+    assert framework_config.allowed_origins() == expected
 
 
 @pytest.mark.parametrize(
@@ -47,6 +65,7 @@ def test_parse_origin_rejects_unsafe_values(value: str) -> None:
         ('https://app.example.com', 'https://app.example.com'),
         ('https://app.example.com/', 'https://app.example.com'),
         ('  http://127.0.0.1:8913  ', 'http://127.0.0.1:8913'),
+        ('http://localhost:8913', 'http://localhost:8913'),
         ('http://localhost:3000', 'http://localhost:3000'),
     ],
 )
@@ -82,10 +101,20 @@ def test_validate_effective_origins_rejects_unsafe_effective_value(value: object
 
 
 def _import_config(env_overrides: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Импортировать `rxconfig` в отдельном процессе с заданным окружением."""
-    env = {**os.environ, **env_overrides}
-    return subprocess.run(
-        [sys.executable, '-c', 'import rxconfig'],
+    """Импортировать `rxconfig` в отдельном процессе без личного dotenv."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {'SISYPHUS_BACKEND_HOST', 'SISYPHUS_CORS_ALLOWED_ORIGINS', 'REFLEX_CORS_ALLOWED_ORIGINS'}
+    }
+    env.update(env_overrides)
+    code = (
+        'from src.infrastructure.config import env as env_module\n'
+        'env_module.load_env_file = lambda: ()\n'
+        'import rxconfig\n'
+    )
+    return subprocess.run(  # noqa: S603 - команда собрана локально в тесте
+        [sys.executable, '-c', code],
         cwd=str(_ROOT),
         env=env,
         capture_output=True,

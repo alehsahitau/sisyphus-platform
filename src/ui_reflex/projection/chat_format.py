@@ -6,10 +6,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 from src.application.events import RunStatus, RunTerminalPayload
-from src.application.i18n import DEFAULT_LOCALE
+from src.application.i18n import DEFAULT_LOCALE, LOCALES
 from src.application.tool_events import (
     answer_caveat as _caveat_text,
     normalize_error_code as _normalize_error_code,
@@ -44,6 +44,9 @@ from src.ui_reflex.projection.chat_common import (
     _t,
 )
 
+#: Английская локаль — вторая в реестре; только она пишет дробь точкой.
+_EN_LOCALE = LOCALES[1]
+
 
 def _receipt_tone(approved: int, rejected: int) -> str:
     """Тон строки-квитанции: подтверждение, отказ или смешанный batch."""
@@ -60,6 +63,10 @@ def _receipt_item(receipt: Mapping[str, str], locale: str) -> dict[str, str]:
     rejected = _safe_int(receipt.get('rejected'))
     if approved and rejected:
         label = _t('chat.approval.journal_receipt_mixed', locale, approved=approved, rejected=rejected)
+    elif approved == 1:
+        label = _t('chat.approval.journal_receipt_approved_one', locale)
+    elif rejected == 1:
+        label = _t('chat.approval.journal_receipt_rejected_one', locale)
     elif approved:
         label = _t('chat.approval.journal_receipt_approved', locale, count=approved)
     else:
@@ -89,7 +96,7 @@ def _terminal_status_item(
     *,
     has_answer: bool = False,
 ) -> dict[str, str] | None:
-    """Компактная строка исхода под репликой пользователя без ответа."""
+    """Компактная строка исхода: после реплики пользователя или после ответа."""
     status = str(message.get('terminal_status') or '')
     if message.get('role') != 'user' or status not in _OUTCOME_STATUSES or has_answer:
         return None
@@ -105,6 +112,56 @@ def _terminal_status_item(
     }
 
 
+def _assistant_anchors(messages: Iterable[Mapping[str, str]]) -> dict[str, int]:
+    """Индекс первого сообщения ассистента по `run_id` для якорей групп шагов."""
+    anchors: dict[str, int] = {}
+    for index, message in enumerate(messages):
+        if message.get('role') != 'assistant':
+            continue
+        anchors.setdefault(str(message.get('run_id') or ''), index)
+    return anchors
+
+
+def _last_answer_indexes(messages: Iterable[Mapping[str, str]]) -> dict[str, int]:
+    """Индекс последнего непустого ответа ассистента по `run_id`."""
+    indexes: dict[str, int] = {}
+    for index, message in enumerate(messages):
+        if message.get('role') != 'assistant':
+            continue
+        run_id = str(message.get('run_id') or '')
+        if run_id and str(message.get('text') or '').strip():
+            indexes[run_id] = index
+    return indexes
+
+
+def _outcome_layout(
+    messages: Iterable[Mapping[str, str]],
+    answer_indexes: Mapping[str, int],
+    locale: str,
+) -> tuple[dict[str, str], dict[int, dict[str, str]]]:
+    """Исходы по `run_id` и единственная строка статуса на нужной позиции ленты.
+
+    Статус без ответа стоит после реплики пользователя; если ответ ассистента
+    уже есть — после последнего непустого ответа этого запуска.
+    """
+    outcomes: dict[str, str] = {}
+    statuses: dict[int, dict[str, str]] = {}
+    for index, message in enumerate(messages):
+        if message.get('role') != 'user':
+            continue
+        run_id = str(message.get('run_id') or '')
+        status = str(message.get('terminal_status') or '')
+        if not run_id or status not in _OUTCOME_STATUSES:
+            continue
+        outcomes[run_id] = status
+        answer_index = answer_indexes.get(run_id)
+        status_index = index if answer_index is None else answer_index
+        item = _terminal_status_item(status_index, message, locale)
+        if item is not None:
+            statuses[status_index] = item
+    return outcomes, statuses
+
+
 def _message_item(
     index: int,
     message: Mapping[str, str],
@@ -112,12 +169,15 @@ def _message_item(
     streaming: bool = False,
     reasoning: str = '',
     reasoning_collapsed: bool = True,
+    outcome: str = '',
 ) -> dict[str, str]:
     """Элемент ленты для сообщения: поля пузыря переносятся без потерь.
 
     `streaming` — признак текущего потока: `'1'` только у ответа, который ещё
     дописывается. Компонент переводит его в `data-streaming` пузыря.
     `reasoning` — рассуждения хода, `reasoning_collapsed` — раскрыт ли блок.
+    `outcome` — терминальный исход запуска из реплики пользователя того же
+    `run_id`: несостоявшийся ответ не показывает оценки и повтор.
     """
     return {
         'kind': _TIMELINE_MESSAGE,
@@ -130,6 +190,7 @@ def _message_item(
         'streaming': '1' if streaming else '',
         'reasoning': reasoning,
         'reasoning_collapsed': '1' if reasoning_collapsed else '0',
+        'outcome': outcome,
     }
 
 
@@ -225,7 +286,7 @@ def _format_duration(ms: int, locale: str = DEFAULT_LOCALE) -> str:
     if ms < _FAST_MS:
         return _t('chat.activity.duration_fast', locale)
     if ms < _TEN_SECONDS_MS:
-        value = f'{ms / 1000:.1f}'.replace('.', ',') if locale != 'en' else f'{ms / 1000:.1f}'
+        value = f'{ms / 1000:.1f}'.replace('.', ',') if locale != _EN_LOCALE else f'{ms / 1000:.1f}'
         return _t('chat.activity.duration', locale, value=value)
     return _t('chat.activity.duration', locale, value=str(round(ms / 1000)))
 
@@ -250,20 +311,44 @@ def _visible_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     return [dict(rows[index]) for index in sorted(chosen)]
 
 
-def _approval_scope(approvals: list[dict[str, str]]) -> bool:
-    """Есть ли среди ожидающих карточек внешние действия.
-
-    Внешним действием считаются вызов MCP-инструмента и обращение в
-    поддержку: оба вида подтверждаются как разрешение side effect.
-    """
-    return any(item.get('kind') in {'mcp_tool', 'support_issue'} for item in approvals)
+#: Категории ожидания: вид карточки не смешивается с другим видом решения.
+_APPROVAL_TOOL = 'tool'
+_APPROVAL_SUPPORT = 'support'
 
 
-def _waiting_notice(has_tool: bool, locale: str = DEFAULT_LOCALE) -> str:
+def _approval_category(kind: str) -> str:
+    """Категория вида proposal по подтверждаемому действию."""
+    if kind == 'support_issue':
+        return _APPROVAL_SUPPORT
+    if kind == 'mcp_tool':
+        return _APPROVAL_TOOL
+    return ''
+
+
+def _approval_scope(approvals: list[dict[str, str]]) -> frozenset[str]:
+    """Разделить ожидающие карточки по категориям подтверждения."""
+    return frozenset(category for item in approvals if (category := _approval_category(str(item.get('kind') or ''))))
+
+
+_WAITING_SCOPE_KEYS: dict[frozenset[str], str] = {
+    frozenset({_APPROVAL_TOOL}): 'tool',
+    frozenset({_APPROVAL_SUPPORT}): 'support',
+}
+
+
+def _waiting_scope_key(scope: frozenset[str]) -> str:
+    """Ключ паузы: одиночные виды названы явно, смешанный набор — обобщённо."""
+    if not scope:
+        return ''
+    return _WAITING_SCOPE_KEYS.get(scope, 'multiple')
+
+
+def _waiting_notice(scope: frozenset[str], locale: str = DEFAULT_LOCALE) -> str:
     """Текст паузы: пользователь должен понимать, что именно подтверждает."""
-    if has_tool:
-        return _t('chat.waiting.notice.tool', locale)
-    return _t('chat.status_awaiting_decision', locale)
+    key = _waiting_scope_key(scope)
+    if not key:
+        return _t('chat.status_awaiting_decision', locale)
+    return _t(f'chat.waiting.notice.{key}', locale)
 
 
 def _terminal_notice(
@@ -291,24 +376,25 @@ def _terminal_notice(
     return '', 'info'
 
 
-def _waiting_summary(has_tool: bool, locale: str = DEFAULT_LOCALE) -> tuple[str, str]:
+def _waiting_summary(scope: frozenset[str], locale: str = DEFAULT_LOCALE) -> tuple[str, str]:
     """Короткая и полная сводка блока действий на паузе."""
-    if has_tool:
-        return _t('chat.waiting.summary.tool', locale), _t('chat.waiting.summary.tool_short', locale)
-    return _t('chat.activity.row_status.wait', locale), _t('chat.status_awaiting_decision', locale)
+    key = _waiting_scope_key(scope)
+    if not key:
+        return _t('chat.activity.row_status.wait', locale), _t('chat.status_awaiting_decision', locale)
+    return _t(f'chat.waiting.summary.{key}', locale), _t(f'chat.waiting.summary.{key}_short', locale)
 
 
-def _activity_summary(  # noqa: C901, PLR0911 - линейный разбор статусов запуска
+def _activity_summary(  # noqa: C901, PLR0911, PLR0912 - линейный разбор статусов запуска
     rows: list[dict[str, str]],
     *,
     status: str,
     waiting: bool,
-    has_tool: bool = False,
+    scope: frozenset[str] = frozenset(),
     locale: str = DEFAULT_LOCALE,
 ) -> tuple[str, str, str]:
     """Собрать сводку, короткую сводку и тональность блока действий."""
     if waiting:
-        summary, short = _waiting_summary(has_tool, locale)
+        summary, short = _waiting_summary(scope, locale)
         return summary, short, 'wait'
     if status == RunStatus.CANCELLED.value:
         cancelled = sum(1 for row in rows if row['status'] == _ROW_CANCELLED)
@@ -329,20 +415,31 @@ def _activity_summary(  # noqa: C901, PLR0911 - линейный разбор с
     if status == RunStatus.DEGRADED.value:
         return _t('chat.activity.degraded', locale), _t('chat.activity.degraded_short', locale), 'warn'
     if not rows:
-        return '', '', 'idle'
-
-    active = [row for row in rows if row['status'] == _ROW_RUNNING]
-    if active:
-        if len(active) > 1:
+        if status == RunStatus.RUNNING.value:
             return (
-                plural(len(active), 'chat.activity.active_many', locale),
-                plural(len(active), 'chat.activity.active_many_short', locale),
+                _t('chat.activity.processing', locale),
+                _t('chat.activity.processing_short', locale),
                 'running',
             )
-        last = active[-1]['label']
+        if status == RunStatus.ACCEPTED.value:
+            return (
+                _t('chat.activity.accepted', locale),
+                _t('chat.activity.accepted_short', locale),
+                'running',
+            )
+        return '', '', 'idle'
+
+    active_indices = [index for index, row in enumerate(rows) if row['status'] == _ROW_RUNNING]
+    if active_indices:
+        step_label = _t('chat.activity.step', locale, number=active_indices[-1] + 1)
+        if len(active_indices) > 1:
+            summary = plural(len(active_indices), 'chat.activity.active_many', locale)
+            short = plural(len(active_indices), 'chat.activity.active_many_short', locale)
+            return f'{summary} · {step_label}', f'{short} · {step_label}', 'running'
+        last = rows[active_indices[-1]]['label']
         total = _total_duration(rows, locale)
         suffix = f' · {total}' if total else ''
-        return f'{last}{suffix}', _announce_text(last), 'running'
+        return f'{last}{suffix} · {step_label}', f'{_announce_text(last)} · {step_label}', 'running'
 
     failed = [row for row in rows if row['status'] == _ROW_ERROR]
     total = _total_duration(rows, locale)

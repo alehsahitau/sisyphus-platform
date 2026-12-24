@@ -92,9 +92,6 @@ _LIGHT_PAIRS = [
     (TokenName.DANGER_TEXT, TokenName.DANGER_BG, _TEXT),
     (TokenName.DIFF_ADDED_TEXT, TokenName.DIFF_ADDED_BG, _TEXT),
     (TokenName.DIFF_REMOVED_TEXT, TokenName.DIFF_REMOVED_BG, _TEXT),
-    (TokenName.KPI_UP_TEXT, TokenName.KPI_UP_BG, _TEXT),
-    (TokenName.KPI_DOWN_TEXT, TokenName.KPI_DOWN_BG, _TEXT),
-    (TokenName.HIGHLIGHT_TEXT, TokenName.HIGHLIGHT_BG, _TEXT),
     (TokenName.BORDER_CONTROL, TokenName.SURFACE_CARD, _UI),
     (TokenName.BORDER_CONTROL, TokenName.SURFACE_MUTED_BG, _UI),
     (TokenName.BORDER_CONTROL, TokenName.SURFACE_RAISED, _UI),
@@ -157,9 +154,6 @@ _DARK_PAIRS = [
     (TokenName.DANGER_TEXT, TokenName.DANGER_BG, _TEXT),
     (TokenName.DIFF_ADDED_TEXT, TokenName.DIFF_ADDED_BG, _TEXT),
     (TokenName.DIFF_REMOVED_TEXT, TokenName.DIFF_REMOVED_BG, _TEXT),
-    (TokenName.KPI_UP_TEXT, TokenName.KPI_UP_BG, _TEXT),
-    (TokenName.KPI_DOWN_TEXT, TokenName.KPI_DOWN_BG, _TEXT),
-    (TokenName.HIGHLIGHT_TEXT, TokenName.HIGHLIGHT_BG, _TEXT),
     (TokenName.BORDER_CONTROL, TokenName.SURFACE_CARD, _UI),
     (TokenName.BORDER_CONTROL, TokenName.SURFACE_RAISED, _UI),
     (TokenName.FOCUS_RING, TokenName.SURFACE_CARD, _UI),
@@ -285,7 +279,7 @@ def test_accent_glyph_on_tinted_surface_meets_graphic_threshold(ui: UiConfig) ->
 
 def test_semantic_fills_are_not_text_colors(ui: UiConfig) -> None:
     """Зелёная и красная заливки не годятся для текста и не различаются в сером."""
-    for fill in (TokenName.KPI_UP_BG, TokenName.KPI_DOWN_BG):
+    for fill in (TokenName.SUCCESS_BG, TokenName.DANGER_BG):
         assert _contrast(_value(ui, fill), _value(ui, TokenName.SURFACE_CARD)) < _UI
         assert _contrast(_dark_value(ui, fill), _dark_value(ui, TokenName.SURFACE_CARD)) < _UI
 

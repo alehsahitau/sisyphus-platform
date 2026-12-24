@@ -22,7 +22,11 @@ _USER = 'usr_navigation'
 
 
 def _router(path: str, params: dict[str, str] | None = None) -> RouterData:
-    return RouterData.from_router_data({'pathname': path, 'query': dict(params or {})})
+    """RouterData как у backend: шаблон в `pathname`, URL в `asPath`."""
+    pattern = path
+    if path.startswith('/chat/') and '[' not in path:
+        pattern = '/chat/[conversation_id]'
+    return RouterData.from_router_data({'pathname': pattern, 'asPath': path, 'query': dict(params or {})})
 
 
 async def _noop_loader(_self: Any, _container: Any, *, user_id: str) -> None:

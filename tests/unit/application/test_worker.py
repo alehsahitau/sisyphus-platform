@@ -292,18 +292,6 @@ class _DeletingExecutor:
             yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'b'})
 
 
-class _RecordingMemoryJobs:
-    """Фейк постановки memory jobs."""
-
-    def __init__(self) -> None:
-        """Начать с пустой очереди."""
-        self.enqueued: list[dict[str, Any]] = []
-
-    async def enqueue_from_run(self, **kwargs: Any) -> None:
-        """Зафиксировать постановку job."""
-        self.enqueued.append(kwargs)
-
-
 async def test_worker_finalizes_deleted_account_without_executor() -> None:
     """Claim запуска удалённого аккаунта завершается `cancelled` без вызова графа."""
     coordinator, _runs, events, _clock = _coordinator()
@@ -353,37 +341,6 @@ async def test_worker_heartbeat_stops_active_run_when_account_deleted() -> None:
     assert stored.error_code == 'account_deleted'
     terminal = (await events.list_after(run_id=record.run_id))[-1]
     assert terminal.payload['status'] == RunStatus.CANCELLED.value
-
-
-async def test_worker_skips_memory_jobs_after_deletion() -> None:
-    """Memory job не создаётся, если аккаунт удалён к моменту финала."""
-    coordinator, _runs, _events, _clock = _coordinator()
-    tombstones = _Tombstones()
-    memory_jobs = _RecordingMemoryJobs()
-
-    class _DeletingBeforeTerminal(_Executor):
-        async def stream(self, request: Any) -> AsyncIterator[RuntimeEvent]:
-            self.requests.append(request)
-            tombstones.deleted.add(_USER)
-            yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': 'Готово'})
-            yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
-
-    record = await _accepted(coordinator)
-    worker = RunWorker(
-        runs=coordinator,
-        executor=_DeletingBeforeTerminal([]),
-        resumer=_Resumer([]),
-        worker_id='worker-a',
-        tombstones=tombstones,
-        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _RecordingMemoryJobs
-    )
-
-    assert await worker.tick() == 1
-
-    stored = await coordinator.get(record.run_id)
-    assert stored is not None
-    assert stored.status is RunStatus.COMPLETED
-    assert memory_jobs.enqueued == []
 
 
 async def test_history_failure_downgrades_completed_run() -> None:
@@ -671,7 +628,7 @@ async def test_resume_emits_approval_resolved_with_decisions() -> None:
     # Act: worker захватывает resume и продолжает граф.
     await worker.tick()
 
-    # Assert: квитанция одна, без комментария и текстов данных, с решением по каждому id.
+    # Assert: квитанция одна, без комментария и текстов CV, с решением по каждому id.
     journal = await coordinator.events_after(record.run_id)
     receipts = [event for event in journal if event.kind is EventKind.APPROVAL_RESOLVED]
     assert len(receipts) == 1
@@ -1390,18 +1347,6 @@ class _HistoryFailingAtomicFinalizer:
         return await self._inner.finalize(**kwargs)
 
 
-class _MemoryJobs:
-    """Фейковые memory jobs: считает постановки после финала."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    async def enqueue_from_run(self, **kwargs: Any) -> bool:
-        del kwargs
-        self.calls += 1
-        return True
-
-
 class _FailingExecutor:
     """Исполнитель, падающий после частичного ответа."""
 
@@ -1412,17 +1357,15 @@ class _FailingExecutor:
         raise RuntimeError('executor failed')
 
 
-async def test_failed_run_does_not_enqueue_memory_jobs() -> None:
-    """`failed`-run терминален и не ставит memory job (side effect только после `completed`)."""
+async def test_failed_run_records_terminal_status() -> None:
+    """`failed`-run терминален и фиксирует терминальное событие."""
     coordinator, _runs, events, _clock = _coordinator()
     record = await _accepted(coordinator)
-    memory_jobs = _MemoryJobs()
     worker = RunWorker(
         runs=coordinator,
         executor=_FailingExecutor(),
         resumer=_Resumer([]),
         worker_id='worker-a',
-        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobs
     )
 
     assert await worker.tick() == 1
@@ -1433,7 +1376,6 @@ async def test_failed_run_does_not_enqueue_memory_jobs() -> None:
     terminal = (await events.list_after(run_id=record.run_id))[-1]
     assert terminal.kind is EventKind.RUN_TERMINAL
     assert terminal.payload['status'] == RunStatus.FAILED.value
-    assert memory_jobs.calls == 0
 
 
 async def test_atomic_history_failure_falls_back_to_degraded() -> None:
@@ -1442,14 +1384,12 @@ async def test_atomic_history_failure_falls_back_to_degraded() -> None:
     finalizer = _HistoryFailingAtomicFinalizer(InMemoryRunFinalizer(runs=runs, events=events))
     coordinator._finalizer = finalizer
     record = await _accepted(coordinator)
-    memory_jobs = _MemoryJobs()
     worker = RunWorker(
         runs=coordinator,
         executor=_Executor(_completed_events('Готово')),
         resumer=_Resumer([]),
         worker_id='worker-a',
         delta_flush_chars=1,
-        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobs
     )
 
     assert await worker.tick() == 1
@@ -1468,7 +1408,31 @@ async def test_atomic_history_failure_falls_back_to_degraded() -> None:
     assert metrics.status is RunStatus.DEGRADED
     assert metrics.degraded_reason == 'history_write_failed'
     assert finalizer.calls == 3
-    assert memory_jobs.calls == 0
+
+
+async def test_atomic_history_failure_logs_effective_degraded_terminal() -> None:
+    """Финальный INFO-лог содержит фактически зафиксированный degraded-исход, а не completed."""
+    coordinator, runs, _events, _clock = _coordinator()
+    finalizer = _HistoryFailingAtomicFinalizer(InMemoryRunFinalizer(runs=runs, events=_events))
+    coordinator._finalizer = finalizer
+    await _accepted(coordinator)
+    buf, _ = _capture_json_logs()
+    worker = RunWorker(
+        runs=coordinator,
+        executor=_Executor(_completed_events('Готово')),
+        resumer=_Resumer([]),
+        worker_id='worker-a',
+        delta_flush_chars=1,
+    )
+
+    assert await worker.tick() == 1
+
+    records = _parse_json_lines(buf)
+    finished = [record for record in records if record.get('message') == 'запуск завершён']
+    assert len(finished) == 1
+    assert finished[0]['level'] == 'INFO'
+    assert finished[0]['status'] == RunStatus.DEGRADED.value
+    assert finished[0]['degraded_reason'] == 'history_write_failed'
 
 
 async def test_input_is_dropped_even_when_finalize_fails() -> None:
@@ -1564,14 +1528,12 @@ async def test_full_db_outage_on_first_finalize_logs_lost_final_reply(
     finalizer = _ImmediateOutageAtomicFinalizer()
     coordinator._finalizer = finalizer
     record = await _accepted(coordinator)
-    memory_jobs = _MemoryJobs()
     worker = RunWorker(
         runs=coordinator,
         executor=_Executor(_completed_events('Готово')),
         resumer=_Resumer([]),
         worker_id='worker-a',
         delta_flush_chars=1,
-        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobs
     )
 
     with caplog.at_level(logging.ERROR):
@@ -1584,7 +1546,6 @@ async def test_full_db_outage_on_first_finalize_logs_lost_final_reply(
     terminals = [item for item in await events.list_after(run_id=record.run_id) if item.kind is EventKind.RUN_TERMINAL]
     assert terminals == []
     assert finalizer.calls == 1
-    assert memory_jobs.calls == 0
     lost = [item for item in caplog.records if item.getMessage() == 'финальный ответ не сохранён']
     assert len(lost) == 1
     assert lost[0].levelno == logging.ERROR
@@ -1842,42 +1803,6 @@ async def test_worker_clears_secrets_even_when_loading_fails() -> None:
     await worker.tick()
 
     assert await coordinator.secrets_for(record.run_id) == {}
-
-
-async def test_run_worker_does_not_process_memory_jobs_inline() -> None:
-    """Память не блокирует очередь runs: worker только публикует job."""
-
-    class _MemoryJobs:
-        def __init__(self) -> None:
-            self.enqueued: list[str] = []
-
-        async def enqueue_from_run(self, *, user_id: str, run_id: str, run_created_at: Any = None) -> bool:
-            del user_id, run_created_at
-            self.enqueued.append(run_id)
-            return True
-
-        async def reconcile(self, *, limit: int = 20) -> int:
-            del limit
-            return 0
-
-        async def process_pending(self, *, limit: int = 10) -> int:
-            del limit
-            raise AssertionError('run-worker не должен обрабатывать memory jobs inline')
-
-    coordinator, _runs, _events, _clock = _coordinator()
-    record = await _accepted(coordinator)
-    memory_jobs = _MemoryJobs()
-    worker = RunWorker(
-        runs=coordinator,
-        executor=_Executor(_completed_events()),
-        resumer=_Resumer([]),
-        worker_id='worker-a',
-        memory_jobs=memory_jobs,  # ty: ignore[invalid-argument-type]  # тестовый двойник _MemoryJobs
-    )
-
-    await worker.tick()
-
-    assert memory_jobs.enqueued == [record.run_id]
 
 
 class _FailingRecordCoordinator(RunCoordinator):

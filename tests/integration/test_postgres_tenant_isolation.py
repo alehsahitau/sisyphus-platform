@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from psycopg_pool import AsyncConnectionPool
@@ -34,7 +34,7 @@ from src.application.conversations.sharing import (
     RevokeConversationSharesUseCase,
     token_hash,
 )
-from src.application.errors import ForbiddenError, NotFoundError
+from src.application.errors import ForbiddenError, InvalidCommandError, NotFoundError
 from src.application.identity.data_lifecycle import DeleteAccountUseCase
 from src.application.mcp.dto import (
     SetMCPEgressCommand,
@@ -42,13 +42,9 @@ from src.application.mcp.dto import (
     UserMCPServersQuery,
 )
 from src.application.mcp.service import UserMCPPolicy, UserMCPService
-from src.application.memory.dto import (
-    ConfirmMemoryCommand,
-    DeleteMemoryCommand,
-    ListMemoriesQuery,
-    SearchMemoryQuery,
-)
-from src.application.memory.service import MemoryPolicy, MemoryService
+from src.application.memory_workspace.inbox import MemoryInboxService
+from src.application.memory_workspace.policy import FileMemoryPolicy
+from src.application.memory_workspace.service import MemoryWorkspaceService
 from src.application.runs.queries import (
     GetActiveRunQuery,
     GetRunResumePlanQuery,
@@ -60,7 +56,7 @@ from src.infrastructure.persistence import (
     PostgresAccountData,
     PostgresConversationRepository,
     PostgresConversationShareRepository,
-    PostgresMemoryRepository,
+    PostgresMemoryWorkspaceRepository,
     PostgresProposalDecisionUnitOfWork,
     PostgresProposalRepository,
     PostgresRunEventStore,
@@ -72,6 +68,31 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 _NOW = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
+
+
+class _MemoryContent:
+    """In-memory content plane для control plane интеграционных проверок памяти."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, str] = {}
+
+    async def read_content(self, key: str) -> str | None:
+        return self.objects.get(key)
+
+    async def write_content(self, key: str, text: str) -> None:
+        self.objects[key] = text
+
+    async def delete(self, key: str) -> bool:
+        return self.objects.pop(key, None) is not None
+
+    async def delete_prefix(self, prefix: str) -> int:
+        keys = [key for key in self.objects if key.startswith(prefix)]
+        for key in keys:
+            del self.objects[key]
+        return len(keys)
+
+    async def list_keys(self, prefix: str) -> list[str]:
+        return sorted(key for key in self.objects if key.startswith(prefix))
 
 
 class _NoopDeletionLedger:
@@ -98,7 +119,6 @@ def _tenant_ids(ns: Any, tag: str) -> dict[str, str]:
         'thread': ns.conversation(tag),
         'run': ns.run(tag),
         'proposal': ns.name(f'proposal-{tag}'),
-        'memory': str(uuid4()),
         'server': ns.name(f'server-{tag}'),
         'share': ns.name(f'share-{tag}'),
         'token': ns.name(f'token-{tag}'),
@@ -144,18 +164,7 @@ async def _seed_tenant(cur: Any, ids: dict[str, str], *, run_status: str) -> Non
             f'hash-{ids["proposal"]}',
         ),
     )
-    await cur.execute(
-        'INSERT INTO app.memories '
-        '(memory_id, logical_id, revision, user_id, kind, slot_key, value, content, scope_type, '
-        'origin_type, assertion_mode, confirmation_state, status, observed_at, policy_version, memory_epoch) '
-        "VALUES (%s, %s, 1, %s, 'semantic', 'task.output_format', '\"remote\"'::jsonb, %s, "
-        "'global', 'user_ui', 'explicit', 'confirmed', 'active', NOW(), 'seed', 0)",
-        (ids['memory'], ids['memory'], ids['user'], f'sentinel-{ids["tag"]}'),
-    )
-    await cur.execute(
-        'INSERT INTO app.memory_user_state (user_id, memory_revision, memory_epoch) VALUES (%s, 1, 0)',
-        (ids['user'],),
-    )
+    await _seed_memory_workspace(cur, ids)
     await cur.execute(
         'INSERT INTO app.mcp_servers (server_id, user_id, name, url) VALUES (%s, %s, %s, %s)',
         (ids['server'], ids['user'], f'seed-{ids["tag"]}', 'https://mcp.example.com/mcp'),
@@ -171,6 +180,26 @@ async def _seed_tenant(cur: Any, ids: dict[str, str], *, run_status: str) -> Non
         'VALUES (%s, %s, %s, %s, '
         '(SELECT COALESCE(MAX(seq), 0) FROM app.messages WHERE conversation_id = %s))',
         (ids['share'], ids['conversation'], ids['user'], token_hash(token), ids['conversation']),
+    )
+
+
+async def _seed_memory_workspace(cur: Any, ids: dict[str, str]) -> None:
+    """Засеять control plane файловой памяти и inbox одной строкой на таблицу."""
+    inbox_id = uuid4()
+    await cur.execute(
+        'INSERT INTO app.memory_workspace_revisions (user_id, author, manifest) '
+        "VALUES (%s, 'user', '{}'::jsonb) RETURNING revision_id",
+        (ids['user'],),
+    )
+    row = await cur.fetchone()
+    revision_id = int(row['revision_id'] if isinstance(row, dict) else row[0])
+    await cur.execute(
+        'INSERT INTO app.memory_workspace_state (user_id, active_revision, memory_epoch) VALUES (%s, %s, 0)',
+        (ids['user'], revision_id),
+    )
+    await cur.execute(
+        "INSERT INTO app.memory_inbox (inbox_id, user_id, object_key, status) VALUES (%s, %s, %s, 'pending')",
+        (inbox_id, ids['user'], f'users/{ids["user"]}/inbox/{inbox_id}.md'),
     )
 
 
@@ -219,7 +248,6 @@ def test_tenant_isolation_matrix_on_postgres(  # noqa: PLR0915 - линейна�
             runs = PostgresRunRepository(pool=pool)
             events = PostgresRunEventStore(pool=pool)
             proposals = PostgresProposalRepository(pool=pool)
-            memory = PostgresMemoryRepository(pool=pool)
             mcp = PostgresUserMCPRepository(pool=pool)
             shares = PostgresConversationShareRepository(pool=pool)
 
@@ -273,26 +301,65 @@ def test_tenant_isolation_matrix_on_postgres(  # noqa: PLR0915 - линейна�
             assert stored_proposal.status is ProposalStatus.PENDING
             assert await proposals.get_decision(a['proposal']) is None
 
-            # Memory: чужая запись не подтверждается и не удаляется.
-            service = MemoryService(
-                repository=memory,
-                policy=MemoryPolicy(read_enabled=True, write_enabled=True),
+            # Memory: control plane и inbox владельца; B не читает и не меняет A.
+            memory_repo = PostgresMemoryWorkspaceRepository(pool=pool)
+            async with pool.connection() as conn, conn.cursor() as cur:
+                rows_by_tag: dict[str, tuple[int, Any]] = {}
+                for tenant in (a, b):
+                    await cur.execute(
+                        'SELECT active_revision FROM app.memory_workspace_state WHERE user_id = %s',
+                        (tenant['user'],),
+                    )
+                    row = await cur.fetchone()
+                    revision_id = int(row['active_revision'] if isinstance(row, dict) else row[0])
+                    await cur.execute(
+                        'SELECT inbox_id FROM app.memory_inbox WHERE user_id = %s',
+                        (tenant['user'],),
+                    )
+                    inbox_row = await cur.fetchone()
+                    inbox_id = inbox_row['inbox_id'] if isinstance(inbox_row, dict) else inbox_row[0]
+                    rows_by_tag[tenant['tag']] = (revision_id, inbox_id)
+            a_revision_id, a_inbox_id = rows_by_tag['a']
+            b_revision_id, b_inbox_id = rows_by_tag['b']
+            content = _MemoryContent()
+            policy = FileMemoryPolicy(enabled=True)
+            workspace = MemoryWorkspaceService(
+                repository=memory_repo,
+                content=content,
+                policy=policy,
                 clock=lambda: _NOW,
             )
-            a_memory_id = UUID(a['memory'])
-            view, _, _ = await service.search(SearchMemoryQuery(user_id=b['user'], query='remote'))
-            assert all(item.memory_id != a_memory_id for item in view)
-            assert all(item.content != 'sentinel-a' for item in view)
-            b_memories = await service.list_memories(ListMemoriesQuery(user_id=b['user']))
-            assert all(item.memory_id != a_memory_id for item in b_memories)
+            inbox = MemoryInboxService(
+                repository=memory_repo,
+                content=content,
+                policy=policy,
+                clock=lambda: _NOW,
+            )
+            a_state_before = await memory_repo.get_state(user_id=a['user'])
+            a_revision_before = await memory_repo.get_revision(user_id=a['user'], revision_id=a_revision_id)
+            a_inbox_before = await memory_repo.get_inbox_item(user_id=a['user'], inbox_id=a_inbox_id)
+            assert a_state_before is not None
+            assert a_revision_before is not None
+            assert a_inbox_before is not None
+            assert await memory_repo.get_revision(user_id=b['user'], revision_id=a_revision_id) is None
+            assert await workspace.get_revision_info(b['user'], a_revision_id) is None
+            b_revisions = await memory_repo.list_revisions(user_id=b['user'], limit=10)
+            assert [item.revision_id for item in b_revisions] == [b_revision_id]
+            b_snapshot = await workspace.get_snapshot(b['user'])
+            assert b_snapshot.revision == b_revision_id
+            assert b_snapshot.files == {}
+            b_inbox = await inbox.list_items(b['user'])
+            assert [item.inbox_id for item in b_inbox] == [b_inbox_id]
             with pytest.raises(NotFoundError):
-                await service.confirm(ConfirmMemoryCommand(user_id=b['user'], memory_id=a_memory_id))
-            with pytest.raises(NotFoundError):
-                await service.delete(DeleteMemoryCommand(user_id=b['user'], memory_id=a_memory_id))
-            stored_memory = await memory.get(user_id=a['user'], memory_id=a_memory_id)
-            assert stored_memory is not None
-            assert stored_memory.content == 'sentinel-a'
-            assert stored_memory.status.value == 'active'
+                await inbox.discard(user_id=b['user'], inbox_id=a_inbox_id)
+            assert await inbox.mark_processed(user_id=b['user'], ids=[a_inbox_id], job_id=None) == 0
+            with pytest.raises(InvalidCommandError):
+                await workspace.save_file('', path='MEMORY.md', content='anon', expected_revision=None)
+            with pytest.raises(InvalidCommandError):
+                await inbox.add_note('', 'anon')
+            assert await memory_repo.get_state(user_id=a['user']) == a_state_before
+            assert await memory_repo.get_revision(user_id=a['user'], revision_id=a_revision_id) == a_revision_before
+            assert await memory_repo.get_inbox_item(user_id=a['user'], inbox_id=a_inbox_id) == a_inbox_before
 
             # MCP: чужой сервер не выбирается, не включается и не экспонируется.
             mcp_service = UserMCPService(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 from src.application.llm.dto import (
+    DEFAULT_LLM_COMPATIBILITY,
     AddUserLLMProviderCommand,
     DeleteUserLLMProviderCommand,
     SetUserLLMProviderEnabledCommand,
@@ -168,7 +169,7 @@ async def add_provider(
                 user_id=user_id,
                 label=str(data.get('label') or ''),
                 base_url=str(data.get('base_url') or ''),
-                compatibility=str(data.get('compatibility') or 'openai_chat'),
+                compatibility=str(data.get('compatibility') or DEFAULT_LLM_COMPATIBILITY),
                 default_model=str(data.get('default_model') or ''),
                 models=tuple(part.strip() for part in str(data.get('models') or '').replace('\n', ',').split(',')),
                 allow_private=str(data.get('allow_private') or '') in {'1', 'on', 'true'},

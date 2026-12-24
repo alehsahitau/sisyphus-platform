@@ -29,9 +29,28 @@ COMPUTE_TYPES: frozenset[str] = frozenset({'int8', 'int8_float32', 'float32', 'f
 #: Предел длины кода языка: `en-US` — самый длинный поддерживаемый формат.
 MAX_LANGUAGE_CODE_LEN: int = 5
 
+#: MIME-типы записи браузера → расширение контейнера для PyAV.
+AUDIO_MIME_SUFFIXES: dict[str, str] = {
+    'audio/webm': 'webm',
+    'audio/ogg': 'ogg',
+    'audio/mp4': 'mp4',
+    'audio/mpeg': 'mp3',
+    'audio/wav': 'wav',
+    'audio/x-wav': 'wav',
+}
+
+#: Предпочитаемый формат MediaRecorder; браузер выбирает его при поддержке.
+PREFERRED_RECORDING_MIME = 'audio/webm;codecs=opus'
+
+#: Запасной MIME, если MediaRecorder не сообщил тип blob.
+DEFAULT_RECORDING_MIME = 'audio/webm'
+
 
 class SpeechConfig(BaseAppConfig):
-    """Параметры локального распознавания речи.
+    """Параметры локального распознавания речи (`SPEECH_*` и дефолты класса).
+
+    TOML-файла нет (`config_files = ()`): стенд правит значения через env, а
+    поставка использует дефолты класса.
 
     Attributes:
         enabled: Включает маршрут распознавания; выключенный отвечает 503.
@@ -50,7 +69,7 @@ class SpeechConfig(BaseAppConfig):
     """
 
     model_config = BaseAppConfig.build_config(env_prefix='SPEECH_')
-    config_files: ClassVar[tuple[str, ...]] = ('config/speech.toml',)
+    config_files: ClassVar[tuple[str, ...]] = ()
 
     enabled: bool = True
     model: str = 'small'

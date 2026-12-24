@@ -19,7 +19,6 @@ __all__ = [
     'allowed_origins',
     'parse_origin',
     'parse_origins',
-    'parse_port',
     'set_allowed_origins',
     'validate_effective_origins',
 ]
@@ -27,14 +26,11 @@ __all__ = [
 #: Разрешённые схемы origin'а. WebSocket проксируется по `http(s)`.
 _ALLOWED_SCHEMES = frozenset({'http', 'https'})
 
-#: CORS/CSRF allowlist по умолчанию: только локальная машина.
-DEFAULT_CORS_ORIGINS = 'http://localhost:8913,http://127.0.0.1:8913,http://localhost:3000,http://127.0.0.1:3000'
-
 #: Порт backend по умолчанию; совпадает с `EXPOSE`/`HEALTHCHECK` образа и документацией.
 DEFAULT_BACKEND_PORT = 8913
 
-#: Верхняя граница TCP-порта.
-_MAX_TCP_PORT = 65535
+#: CORS/CSRF allowlist по умолчанию: только локальная машина на одном порту.
+DEFAULT_CORS_ORIGINS = f'http://localhost:{DEFAULT_BACKEND_PORT},http://127.0.0.1:{DEFAULT_BACKEND_PORT}'
 
 #: Effective-allowlist, зафиксированный `rxconfig.py` после проверки `REFLEX_*`.
 _EFFECTIVE_ORIGINS: tuple[str, ...] | None = None
@@ -99,41 +95,11 @@ def parse_origin(raw: str, *, source: str) -> str:
     return f'{parts.scheme}://{parts.netloc}'
 
 
-def parse_port(raw: str, *, source: str) -> int:
-    """Разобрать TCP-порт backend из env.
-
-    Порт — часть адреса стенда, а не поведения подсистемы: значение приходит из
-    окружения, `rx.Config` получает уже проверенное число. Ошибка в значении
-    должна падать на старте, а не превращаться в молчаливый дефолт — иначе UI
-    окажется не там, где его ищут healthcheck и reverse proxy.
-
-    Args:
-        raw: Значение из env; пустая строка означает «взять дефолт».
-        source: Имя источника для текста ошибки.
-
-    Returns:
-        Порт `1..65535` либо `DEFAULT_BACKEND_PORT` для пустого значения.
-
-    Raises:
-        ValueError: Значение не число или вне диапазона.
-    """
-    value = raw.strip()
-    if not value:
-        return DEFAULT_BACKEND_PORT
-    try:
-        port = int(value, 10)
-    except ValueError as exc:
-        raise ValueError(f'{source}: ожидался номер порта, получено {raw!r}') from exc
-    if not 1 <= port <= _MAX_TCP_PORT:
-        raise ValueError(f'{source}: порт вне диапазона 1..{_MAX_TCP_PORT}: {port}')
-    return port
-
-
 def parse_origins(raw: str, *, source: str) -> list[str]:
     """Разобрать список origin'ов через запятую без пустых значений и дублей.
 
     Args:
-        raw: Строка вида `https://a.example,http://localhost:3000`.
+        raw: Строка вида `https://a.example,http://localhost:8913`.
         source: Имя источника для текста ошибки.
 
     Returns:

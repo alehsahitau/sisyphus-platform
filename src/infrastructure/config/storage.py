@@ -32,6 +32,8 @@ class StorageS3Config(ConfigSection):
         ca_path: Путь к CA для TLS-эндпоинта; `None` — системные корни.
     """
 
+    env_name_prefix: ClassVar[str] = 'STORAGE_S3__'
+
     endpoint_url: str = ''
     bucket: str = 'sisyphus-files'
     access_key: SecretStr = SecretStr('')
@@ -46,7 +48,7 @@ class StorageConfig(BaseAppConfig):
 
     Attributes:
         backend: `postgres` — объектный адаптер выключен; `s3` — S3ObjectStore.
-        ttl_days: Срок жизни объектов бакета; синхронизируется с lifecycle.
+        ttl_days: Заявленный срок хранения исходных байтов пользователя; bucket lifecycle его не задаёт.
         allow_db_fallback: Запасной dev-флаг; в production запрещён.
         s3: Параметры подключения к объектному хранилищу.
     """

@@ -1,0 +1,63 @@
+"""Пользовательские Agent Skills: форма, серверная сборка `SKILL.md` и CRUD в S3."""
+
+from src.application.user_skills.dto import (
+    UserSkillFields,
+    UserSkillSummary,
+    UserSkillView,
+    normalize_steps,
+)
+from src.application.user_skills.render import (
+    MAX_SKILL_BOUNDARIES_CHARS,
+    MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_SKILL_DESCRIPTION_LINE_CHARS,
+    MAX_SKILL_MARKDOWN_CHARS,
+    MAX_SKILL_NAME_CHARS,
+    MAX_SKILL_SLUG_CHARS,
+    MAX_SKILL_STEP_CHARS,
+    MAX_SKILL_STEPS,
+    MAX_SKILL_VERIFICATION_CHARS,
+    MAX_SKILL_WHEN_CHARS,
+    USER_SKILL_SLUG_PATTERN,
+    compose_skill_description,
+    is_valid_user_skill_slug,
+    normalize_user_skill_fields,
+    parse_skill_markdown,
+    render_skill_markdown,
+    slugify_user_skill_name,
+    validate_user_skill_slug,
+)
+from src.application.user_skills.service import (
+    DEFAULT_MAX_SKILLS_PER_USER,
+    UserSkillsService,
+    user_skill_object_key,
+    user_skill_prefix,
+)
+
+__all__ = [
+    'DEFAULT_MAX_SKILLS_PER_USER',
+    'MAX_SKILL_BOUNDARIES_CHARS',
+    'MAX_SKILL_DESCRIPTION_CHARS',
+    'MAX_SKILL_DESCRIPTION_LINE_CHARS',
+    'MAX_SKILL_MARKDOWN_CHARS',
+    'MAX_SKILL_NAME_CHARS',
+    'MAX_SKILL_SLUG_CHARS',
+    'MAX_SKILL_STEPS',
+    'MAX_SKILL_STEP_CHARS',
+    'MAX_SKILL_VERIFICATION_CHARS',
+    'MAX_SKILL_WHEN_CHARS',
+    'USER_SKILL_SLUG_PATTERN',
+    'UserSkillFields',
+    'UserSkillSummary',
+    'UserSkillView',
+    'UserSkillsService',
+    'compose_skill_description',
+    'is_valid_user_skill_slug',
+    'normalize_steps',
+    'normalize_user_skill_fields',
+    'parse_skill_markdown',
+    'render_skill_markdown',
+    'slugify_user_skill_name',
+    'user_skill_object_key',
+    'user_skill_prefix',
+    'validate_user_skill_slug',
+]

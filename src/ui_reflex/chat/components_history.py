@@ -23,13 +23,16 @@ def _conversation_item(item: Any) -> rx.Component:
     Ссылка остаётся владельцем `data-conversation`, удаление — отдельной
     кнопкой, чтобы случайное нажатие не открывало разговор.
     """
-    component: rx.Component = conversation_row(
-        item,
-        locale_var=ChatState.locale,
-        on_delete=ChatState.delete_conversation(item['conversation_id']),
-        variant='sidebar',
-        on_open=ChatState.close_history,
-        active=ChatState.active_conversation == item['conversation_id'],
+    component: rx.Component = rx.fragment(
+        conversation_row(
+            item,
+            locale_var=ChatState.locale,
+            on_delete=ChatState.delete_conversation(item['conversation_id']),
+            variant='sidebar',
+            on_open=ChatState.close_history,
+            active=ChatState.active_conversation == item['conversation_id'],
+        ),
+        key=item['conversation_id'],
     )
     return component
 
