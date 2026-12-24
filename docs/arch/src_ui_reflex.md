@@ -1773,7 +1773,8 @@ Vite 8.3.8 и postcss 8.5.35; Radix Themes (3.3.0) и React (19.3.1) остаю�
 
 Прямые версии `package.json` задаёт шаблон Reflex, поэтому `overrides` добавляются
 только для security-фиксов: `ws` 8.23.0 (advisory исправлены; framework-owned
-override сохранён) и `katex` 0.18.11. `react-router`/`@react-router/*` overrides
+override сохранён), `katex` 0.18.11 и `parse5` 8.1.1 (CVE-2026-133245; для
+`hast-util-from-html`). `react-router`/`@react-router/*` overrides
 удалены — шаблон 8.5.5 уже содержит исправления. `minimatch` разрешается
 естественно в 10.2.6 (`@react-router/fs-routes` пиннит `^10.2.5`; фиксы вышли
 только в 11.x и ломают route config «Route config in routes.js is invalid»).

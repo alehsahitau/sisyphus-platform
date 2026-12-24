@@ -186,6 +186,7 @@ def test_packages_cover_devtools_project_locks() -> None:
 def test_accepted_risk_matches_alias() -> None:
     """Принятый риск не всплывает снова, если OSV вернул CVE как primary id."""
     assert osv.is_ignored({'id': 'CVE-2026-118764', 'aliases': ['GHSA-g3hv-75wg-m249']})
+    assert osv.is_ignored({'id': 'GHSA-rr9w-vmjp-9cg9', 'aliases': []})
     assert not osv.is_ignored({'id': 'GHSA-other', 'aliases': []})
 
 

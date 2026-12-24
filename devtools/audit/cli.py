@@ -118,11 +118,16 @@ def _run_deps(*, all_groups: bool) -> Result:
             )
         exports.append(export)
 
-    # Принятый риск orjson 3.13.0 (транзитивный, langgraph-checkpoint):
-    # фикса вверх по потоку нет (публикация адвайзори 2026-12-10);
-    # обоснование и дата пересмотра — в `devtools/audit/osv.py`.
+    # Принятые риски orjson 3.13.0 и pillow 13.0.0 (dev-зависимость):
+    # фикса вверх по потоку нет; обоснование и дата пересмотра — в `devtools/audit/osv.py`.
     ignore_args: list[str] = []
-    for advisory in ('PYSEC-2026-4403', 'PYSEC-2026-4404', 'PYSEC-2026-4405', 'PYSEC-2026-4406'):
+    for advisory in (
+        'PYSEC-2026-4403',
+        'PYSEC-2026-4404',
+        'PYSEC-2026-4405',
+        'PYSEC-2026-4406',
+        'CVE-2026-137940',
+    ):
         ignore_args += ['--ignore-vuln', advisory]
 
     results = [

@@ -118,6 +118,11 @@
   `assistant`/`support_assistant`/`research_assistant`; продуктовые экраны и
   маршруты отсутствуют, visual-эталоны `chat-welcome-*` пересняты на
   платформенном UI.
+- Аудит: `parse5` обновлён до 8.1.1 через override `reflex.lock` (CVE-2026-133245);
+  `pillow 13.0.0` (dev-зависимость визуальных тестов) принят как риск
+  CVE-2026-137940/GHSA-rr9w-vmjp-9cg9: фикса нет, ImageMath-вектор требует
+  недоверенного TIFF, тесты сравнивают только собственные PNG (запись в
+  `devtools/audit/osv.py` и pip-audit ignore).
 - Документация: обновлены `AGENTS.md`, `README.md`, `docs/README.md`,
   `docs/arch/**`, `docs/user/**`, `docs/plans/plan.md`; добавлен
   `docs/arch/src_agent_core_memory.md`; заявленный TTL 3 дня для
