@@ -39,6 +39,16 @@ forbidden_lexicon = [
   "cv_quality_reviewer",
   "inline_field_width",
   "template_field_width",
+  "candidate_profile",
+  "resume_export",
+  "resume_bytes",
+  "resume_document",
+  "resume_import",
+  "find_candidate_evidence",
+  "check_cv_interview_consistency",
+  "career_preferences",
+  "experience_episode",
+  "vacancy_snapshot",
 ]
 
 [plan]
@@ -148,6 +158,318 @@ reason = "документация удалённого домена источ�
 pattern = "docs/arch/src_application_career_workspace.md"
 reason = "документация удалённого домена источника"
 
+[[exclusions]]
+pattern = "src/application/career_outcomes/**"
+reason = "прикладной домен источника, отсутствующий на платформе"
+
+[[exclusions]]
+pattern = "src/application/experience/**"
+reason = "прикладной домен источника, отсутствующий на платформе"
+
+[[exclusions]]
+pattern = "src/domain/career_outcomes.py"
+reason = "домен источника, отсутствующий на платформе"
+
+[[exclusions]]
+pattern = "src/domain/experience.py"
+reason = "домен источника, отсутствующий на платформе"
+
+[[exclusions]]
+pattern = "src/domain/entities/resume_variant.py"
+reason = "сущность удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/infrastructure/persistence/outcomes/**"
+reason = "persistence удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/bootstrap/tools/experience_tools.py"
+reason = "инструменты удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/maintenance/070_career_outcomes_retention.sql"
+reason = "retention удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/280_career_profile/**"
+reason = "миграции удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/290_career_outcomes/**"
+reason = "миграции удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/agent_core/memory/library/DOMAIN_CAREER.md"
+reason = "продуктовый домен источника; платформа держит нейтральную библиотеку"
+
+[[exclusions]]
+pattern = "src/ui_reflex/blocks/variants.py"
+reason = "UI удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/outcomes_state.py"
+reason = "UI удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/resume_state.py"
+reason = "UI удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/profile_state.py"
+reason = "UI удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/outcomes.py"
+reason = "UI удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/sections/outcomes.py"
+reason = "UI удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/arch/src_application_career_outcomes.md"
+reason = "документация удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/arch/src_application_experience.md"
+reason = "документация удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/arch/src_application_profile.md"
+reason = "документация удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/arch/src_application_resume_variants.md"
+reason = "документация удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/arch/src_domain_experience.md"
+reason = "документация удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/plans/ux_spec_p0_p1_p2.md"
+reason = "историческая продуктовая UX-спека источника"
+
+[[exclusions]]
+pattern = "docs/research/ui_comparison_2026_12_19.md"
+reason = "историческое исследование UI источника"
+
+[[exclusions]]
+pattern = "docs/user/03-profile.md"
+reason = "справка удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/user/04-resume.md"
+reason = "справка удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/user/06-vacancies.md"
+reason = "справка удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/user/14-outcomes.md"
+reason = "справка удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_career_*.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_resume_import_preview.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_variant_tools.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_resume_bytes_retention.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_resume_variants.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/domain/test_resume_variant_html.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/domain/test_scoring_selection_prompts.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/infrastructure/test_object_backed_resume_storage.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/infrastructure/test_document_export*.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/infrastructure/test_export_styles.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_outcomes_components.py"
+reason = "UI-тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_profile_import.py"
+reason = "UI-тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_resume_constants_contract.py"
+reason = "UI-тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_resume_docgrid.py"
+reason = "UI-тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_resume_html_ui.py"
+reason = "UI-тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_career_*.py"
+reason = "интеграционные тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_resume_object_keys.py"
+reason = "интеграционные тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_evidence_version.py"
+reason = "интеграционные тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/support/storage/cv_repositories.py"
+reason = "тестовый адаптер удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/support/storage/experience_experience_store.py"
+reason = "тестовый адаптер удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/support/storage/outcomes_store.py"
+reason = "тестовый адаптер удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/domain/vacancy.py"
+reason = "домен источника, отсутствующий на платформе"
+
+[[exclusions]]
+pattern = "src/bootstrap/cv/**"
+reason = "инструменты и фабрики удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/bootstrap/tools/requirements_tools.py"
+reason = "инструменты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/career_eval/**"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/domain/test_resume_*.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/domain/_resume_helpers.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/infrastructure/test_resume_extractor.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_vacancies.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_experience.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_cv_sections.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_cv_verification.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_resume_exports.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_variant_operation_atomicity.py"
+reason = "тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_cv_*.py"
+reason = "интеграционные тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_resume_*.py"
+reason = "интеграционные тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_vacancy_*.py"
+reason = "интеграционные тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_experience_*.py"
+reason = "интеграционные тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_variant_operation_*.py"
+reason = "интеграционные тесты удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/support/storage/cv_resume_export_store.py"
+reason = "тестовый адаптер удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/support/storage/vacancies_vacancy_store.py"
+reason = "тестовый адаптер удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/fixtures/career/**"
+reason = "фикстуры удалённого домена источника"
+
+[[exclusions]]
+pattern = "docs/research/career_workspace.md"
+reason = "документация удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/030_cv/**"
+reason = "миграции удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/070_resume/**"
+reason = "миграции удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/100_vacancy/**"
+reason = "миграции удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/120_experience/**"
+reason = "миграции удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/130_requirements/**"
+reason = "миграции удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/212_resume_html/**"
+reason = "миграции удалённого домена источника"
+
+[[exclusions]]
+pattern = "db/migrations/220_object_storage/**"
+reason = "миграции удалённого домена источника"
+
 [[renames]]
 source = "sisyphus-assistant"
 target = "assistant"
@@ -213,6 +535,26 @@ note = "сохранять платформенные UI-контракты (3 �
 pattern = "scripts/db/restore_drill.py"
 note = "порядок restore → release → replay → verify и regression-тест"
 
+[[adaptations]]
+pattern = "src/agent_core/memory/library/**"
+note = "платформенная продуктовая память: PRODUCT.md и MEMORY_AND_EVIDENCE.md без карьерного домена"
+
+[[adaptations]]
+pattern = "src/agent_core/memory/catalog.py"
+note = "состав библиотеки платформы без DOMAIN_CAREER; валидатор и синк согласованы"
+
+[[adaptations]]
+pattern = "src/bootstrap/container.py"
+note = "wire платформенных сервисов без career/outcomes/resume; memory workspace/skills/decision models по флагам"
+
+[[adaptations]]
+pattern = "db/catalog.toml"
+note = "исключить продуктовые таблицы; memory v1 удалить, memory workspace/fork/trace parent добавить"
+
+[[adaptations]]
+pattern = "db/maintenance/**"
+note = "исключить продуктовые retention-зоны/вызовы, сохранить платформенные зоны"
+
 [[clusters]]
 key = "F"
 title = "Toolchain / quality / CI / scripts / devtools"
@@ -221,6 +563,8 @@ patterns = [
   "uv.lock",
   "ruff.toml",
   "Makefile",
+  "rxconfig.py",
+  "environment/**",
   ".github/**",
   "Dockerfile",
   "docker-compose.yml",
@@ -232,6 +576,7 @@ patterns = [
   "typings/**",
   "ty-baseline.json",
   "scripts/_bootstrap.py",
+  "scripts/_stats.py",
   "scripts/quality/**",
   "scripts/README.md",
   "scripts/dev/**",
@@ -243,6 +588,9 @@ patterns = [
   "tests/conftest.py",
   "tests/unit/test_module_size.py",
   "tests/unit/test_scripts_*.py",
+  "tests/unit/test_schema_perf.py",
+  "tests/unit/test_compose_perimeter.py",
+  "tests/unit/test_rxconfig.py",
   "tests/unit/test_observability_lint.py",
   "tests/unit/test_check_*.py",
   "tests/unit/test_checkpoint_metrics.py",
@@ -372,9 +720,14 @@ notes = [
 [[clusters]]
 key = "R"
 title = "Runtime / application / infrastructure / domain / shared tests"
-patterns = []
+patterns = [
+  "src/agent_core/harness/**",
+  "src/agent_core/persistence/**",
+  "src/agent_core/memory/**",
+]
 notes = [
   "всё, что не отнесено к F/D/A/U/T/X: application, infrastructure, domain, shared tests",
+  "agent_core/harness и agent_core/persistence — R-core; agent_core/memory — R-memory (см. briefs)",
   "сохранять платформенные контракты слоёв, порты и контрактные тесты",
 ]
 
