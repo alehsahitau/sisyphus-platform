@@ -496,6 +496,50 @@ async def test_workspace_on_load_route_opens_first_doc(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
+async def test_workspace_on_load_route_keeps_docs_toc_after_repeat_click(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Повторный клик по «Документация» оставляет оглавление, не открывая первый документ."""
+
+    class _DocsStub:
+        locale = 'ru'
+        docs = [{'path': 'README.md', 'label': 'Справка', 'group': '', 'summary': ''}]  # noqa: RUF012 - фейк раздела
+        docs_selected = ''
+
+        def clear_document(self) -> None:
+            self.docs_selected = ''
+
+        async def load_documents(self) -> None:
+            return None
+
+        async def open_doc(self, path: str) -> None:
+            self.docs_selected = path
+
+    docs = _DocsStub()
+    state = WorkspaceState(_reflex_internal_init=True, init_substates=False)
+    state.section = 'docs'
+    state.router = _router('/docs')
+
+    async def _load_impl(_self: Any) -> None:
+        return None
+
+    async def _clear(_self: Any, _previous: str) -> None:
+        return None
+
+    async def _get_state(_self: Any, cls: Any) -> Any:
+        if cls is DocsState:
+            return docs
+        raise LookupError('нет соседнего состояния в этом тесте')
+
+    monkeypatch.setattr(WorkspaceState, '_on_load_impl', _load_impl)
+    monkeypatch.setattr(WorkspaceState, '_clear_departed_section_notice', _clear)
+    monkeypatch.setattr(WorkspaceState, 'get_state', _get_state)
+
+    events = [event async for event in state.on_load_route()]
+
+    assert all(event is None for event in events)
+    assert docs.docs_selected == ''
+
+
+@pytest.mark.asyncio
 async def test_reload_attaches_terminal_outcome_to_user_message() -> None:
     """После reload причина ошибки привязывается к реплике своего запуска."""
     state = ChatState(_reflex_internal_init=True, init_substates=False)

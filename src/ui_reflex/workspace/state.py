@@ -105,7 +105,9 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
             runs.review_conflict = ''
         async for _ in self._primary_load():
             yield
-        if self.section == 'docs':
+        # Повторный клик по «Документация» уже на этом разделе обрабатывает
+        # toggle_docs (возврат к оглавлению); не открываем первый документ заново.
+        if self.section == 'docs' and previous != 'docs':
             docs = await self._docs_state()
             if docs is not None:
                 docs.clear_document()
