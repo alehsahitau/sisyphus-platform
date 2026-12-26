@@ -9,12 +9,14 @@ from pathlib import Path
 import pytest
 from scripts.db.restore_drill import (
     _CRITICAL_TABLES,
+    _REQUIRED_SOURCE_TABLES,
     ROOT,
     DrillConfigError,
     DrillFailureError,
     _build_report,
     _database_name,
     _dataset,
+    _ensure_source_ready,
     _parse_args,
     _require_distinct_databases,
     _run,
@@ -31,6 +33,50 @@ _TARGET = 'postgresql://user:secret@db:5432/sisyphus_restore'
 def test_critical_tables_include_user_secrets_vault() -> None:
     """Restore drill проверяет наличие таблицы Secret Vault в восстановленной БД."""
     assert 'app.user_secrets' in _CRITICAL_TABLES
+
+
+def test_source_ready_accepts_n_minus_one_without_new_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Source N-1 без таблиц последних миграций готов к dump; они появятся после release."""
+    checked: list[str] = []
+
+    class _FakeCursor:
+        value: object = None
+
+        def __enter__(self) -> _FakeCursor:
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> None:
+            if 'app.schema_migrations' in sql and not params:
+                self.value = True
+                return
+            table = str(params[0]) if params else ''
+            checked.append(table)
+            self.value = True if table in _REQUIRED_SOURCE_TABLES else None
+
+        def fetchone(self) -> tuple[object]:
+            return (self.value,)
+
+    class _FakeConnection:
+        read_only = False
+
+        def __enter__(self) -> _FakeConnection:
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+    monkeypatch.setattr('scripts.db.restore_drill.psycopg.connect', lambda dsn: _FakeConnection())
+
+    _ensure_source_ready(_SOURCE)
+
+    assert set(checked) == set(_REQUIRED_SOURCE_TABLES)
+    assert 'app.fork_groups' not in checked
 
 
 def test_dataset_marks_one_victim_and_keeps_rest() -> None:

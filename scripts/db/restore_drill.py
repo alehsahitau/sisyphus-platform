@@ -55,6 +55,17 @@ _SOURCE_ENV = 'RESTORE_DRILL_SOURCE_DATABASE_URL'
 _TARGET_ENV = 'RESTORE_DRILL_TARGET_DATABASE_URL'
 _DEFAULT_WSL_DISTRO = 'Ubuntu'
 _SCRIPT_TIMEOUT_SECONDS = 1800
+#: Базовые таблицы source любой версии (включая N-1): без них нельзя снять dump
+#: и засеять A/B; таблицы последних миграций появляются только после release в target.
+_REQUIRED_SOURCE_TABLES = (
+    'app.users',
+    'app.conversations',
+    'app.runs',
+    'app.messages',
+    'app.run_events',
+)
+
+#: Таблицы, которые обязаны существовать в восстановленной БД после release.
 _CRITICAL_TABLES = (
     'app.users',
     'app.conversations',
@@ -170,14 +181,18 @@ def _scalar(cur: psycopg.Cursor[Any]) -> Any:
 
 
 def _ensure_source_ready(dsn: str) -> None:
-    """Source должен быть released: ledger и обязательные таблицы на месте."""
+    """Source должен быть released: ledger и базовые таблицы на месте.
+
+    Таблицы последних миграций в source N-1 ещё отсутствуют и проверяются
+    после release в target (`_CRITICAL_TABLES` в `_verify`).
+    """
     with psycopg.connect(dsn) as conn:
         conn.read_only = True
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass('app.schema_migrations') IS NOT NULL")
             if not _scalar(cur):
                 raise DrillConfigError('source не released: нет app.schema_migrations')
-            for table in _CRITICAL_TABLES:
+            for table in _REQUIRED_SOURCE_TABLES:
                 cur.execute('SELECT to_regclass(%s)', (table,))
                 if _scalar(cur) is None:
                     raise DrillConfigError(f'source не готов: нет {table}')
@@ -426,7 +441,7 @@ def _verify(target: str, *, prefix: str, rows: int) -> list[dict[str, object]]:
     with psycopg.connect(target) as conn:
         conn.read_only = True
         with conn.cursor() as cur:
-            for table in REQUIRED_SCHEMA_TABLES:
+            for table in dict.fromkeys((*REQUIRED_SCHEMA_TABLES, *_CRITICAL_TABLES)):
                 cur.execute('SELECT to_regclass(%s)', (table,))
                 checks.append(
                     {
