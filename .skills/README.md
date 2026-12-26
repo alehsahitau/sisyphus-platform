@@ -46,6 +46,9 @@ routing или execution.
   `platform-hitl`, `platform-security-boundaries` — backend workflow;
 - `platform-code-review` — независимое ревью backend-изменений (leaf пакета
   `audit`);
+- `sync-sisyphus` — повторяемый процесс синка Sisyphus → sisyphus-platform:
+  анализ, ревью плана, параллельные worker'ы и ревьюеры, гейты, приёмка,
+  зеркало/push/CI и запись состояния (leaf пакета `sync`);
 - `prompt-and-skill-architect` — промпты, tool-описания, контракты саб-агентов
   и Agent Skills продуктовых агентов (условный leaf пакета `runtime`);
 - `reflex-*`, `deep-agents-*`, `audit-project` — предметные skills и

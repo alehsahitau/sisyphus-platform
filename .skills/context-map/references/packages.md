@@ -88,6 +88,17 @@ UI-бага или независимое ревью изменений.
 Devtools skills (`investigate-run`, `debug-reflex`, `verify-change`) доступны
 только при подключённом `devtools/agent/skills`.
 
+### `sync` — синхронизация с Sisyphus
+
+Когда: перенос среза изменений из read-only источника Sisyphus в платформу,
+повторный синк или разбор застрявшего этапа синхронизации.
+
+- `sync-sisyphus`
+
+Инструменты этапа — `python -m devtools.sync` (`make sync-*`), правила и
+состояние — `devtools/sync/sync_rules.toml` и `devtools/sync/sync_state.toml`,
+устройство пакета — `docs/arch/devtools_sync.md`.
+
 ### Вне пакетов
 
 Это не leaf-скиллы области, а обязательный вход:

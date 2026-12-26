@@ -126,6 +126,25 @@ unit/contract-тесты, контракты toolchain/devtools/БД/агент�
 `--run` пропускает `final`-проверку и проверки с внешними требованиями; флаги
 `--include-final` и `--run-requires` включают их явно.
 
+## Playbook синка
+
+Организационный поток вокруг инструментов зафиксирован в проектном skill
+`.skills/sync-sisyphus/SKILL.md` (пакет `sync` в
+`.skills/context-map/references/packages.md`). Он покрывает полный цикл:
+фиксация отсечки и проверка поздних UI-коммитов → `plan` и правка
+`sync_rules.toml` → ревью анализа `beam-contributor#max` до `accept` →
+`snapshot` и ownership-карта на все non-excluded пути → параллельные worker'ы
+`deepseek-v4.1-flash#max` с непересекающимися зонами и per-slice ревью
+`beam-contributor#max` → интеграция и полные гейты (unit/contract, свежая
+test DB и `--require-db`, `reflex compile`/E2E/visual baselines, audit,
+`domain_trace`, `db-check`, `module_size`) → финальная приёмка
+`hy4-flash#high` → логические коммиты, `mirror`, CI 10/10, `record` полных
+SHA и state-коммит → очистка временных артефактов и тестовых БД.
+
+Правила ownership и ревью-гейтов не заменяют `AGENTS.md` и контракт-тесты:
+skill — процедура, а не расширение полномочий; актуальные исключения,
+лексикон, адаптации и модели живут в `sync_rules.toml`.
+
 ## Make-цели и окружение
 
 `make sync-status|plan|snapshot|briefs|verify|record|mirror|db-check|gates`

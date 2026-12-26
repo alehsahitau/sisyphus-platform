@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "root": ".skills",
-  "generated_at": "2026-12-18",
+  "generated_at": "2026-12-26",
   "policy": "published with the repository; bump version on behavior change",
   "skills": {
     "agent-runtime-engineering": {
@@ -150,6 +150,13 @@
       "sha256": "69b9f3d85e900512b102d98eca8abb6cc4f39e44a8486e4de58136552451b9b8",
       "bytes": 2733,
       "lines": 52
+    },
+    "sync-sisyphus": {
+      "path": "sync-sisyphus/SKILL.md",
+      "version": "1.0.0",
+      "sha256": "f7b0cb144263bf0f9702c5ee6d6c61d46161e0e73acc7d72a49a86d9860c3a67",
+      "bytes": 13861,
+      "lines": 178
     }
   }
 }
