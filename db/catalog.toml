@@ -108,6 +108,18 @@ retention = '180 days'
 deletion = 'cascade'
 source = 'system_of_record'
 
+# --- автономия ----------------------------------------------------------
+# Режим автономии выбирает пользователь; таблица адресуется владельцем.
+
+[[tables]]
+name = 'app.user_autonomy_settings'
+owner = 'autonomy'
+tier = 'T1'
+pii = 'personal'
+retention = 'account'
+deletion = 'cascade'
+source = 'system_of_record'
+
 # --- запуски ------------------------------------------------------------
 
 [[tables]]
@@ -154,6 +166,38 @@ pii = 'sensitive'
 retention = '30 days'
 deletion = 'cascade'
 source = 'transport'
+
+# SmartSteerTriage: pending-текст до решения владельца очищается CAS-переходом.
+[[tables]]
+name = 'app.steer_branch_proposals'
+owner = 'runs'
+tier = 'T2'
+pii = 'sensitive'
+retention = 'account'
+deletion = 'cascade'
+source = 'derived'
+
+# --- spec fork -----------------------------------------------------------
+# Группы ветвления: durable исход ForkAdvisor и reverse-арбитража; ветки — только
+# ссылки на разговоры/запуски без копии контента.
+
+[[tables]]
+name = 'app.fork_groups'
+owner = 'fork'
+tier = 'T1'
+pii = 'sensitive'
+retention = 'account'
+deletion = 'cascade'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.fork_group_branches'
+owner = 'fork'
+tier = 'T2'
+pii = 'personal'
+retention = 'account'
+deletion = 'cascade'
+source = 'derived'
 
 # --- история разговоров -------------------------------------------------
 
@@ -259,6 +303,35 @@ retention = 'account'
 deletion = 'explicit'
 source = 'derived'
 
+# Куратор пользовательских скиллов: в PostgreSQL control plane без контента,
+# поля предложений и снимки SKILL.md живут в S3 под users/<id>/.
+[[tables]]
+name = 'app.skill_curator_state'
+owner = 'memory'
+tier = 'T2'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'derived'
+
+[[tables]]
+name = 'app.skill_curation_jobs'
+owner = 'memory'
+tier = 'T2'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'derived'
+
+[[tables]]
+name = 'app.skill_proposals'
+owner = 'memory'
+tier = 'T2'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'derived'
+
 # --- пользовательский MCP ----------------------------------------------
 
 [[tables]]
@@ -304,6 +377,18 @@ name = 'app.user_llm_providers'
 owner = 'llm'
 tier = 'T1'
 pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+# --- Secret Vault -------------------------------------------------------
+
+# Значение секрета хранится только как AES-256-GCM конверт; KEK — вне БД.
+[[tables]]
+name = 'app.user_secrets'
+owner = 'secrets'
+tier = 'T1'
+pii = 'sensitive'
 retention = 'account'
 deletion = 'explicit'
 source = 'system_of_record'
@@ -354,6 +439,26 @@ pii = 'personal'
 retention = '30 days'
 deletion = 'explicit'
 source = 'transport'
+
+# --- пользовательские триггеры ------------------------------------------
+
+[[tables]]
+name = 'app.user_triggers'
+owner = 'triggers'
+tier = 'T1'
+pii = 'personal'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+[[tables]]
+name = 'app.trigger_runs'
+owner = 'triggers'
+tier = 'T2'
+pii = 'personal'
+retention = '180 days'
+deletion = 'explicit'
+source = 'derived'
 
 # --- LangGraph: исполняемое состояние и Store --------------------------
 # Производны: checkpoint из истории разговора, Store из профиля; sweep — по thread-id.

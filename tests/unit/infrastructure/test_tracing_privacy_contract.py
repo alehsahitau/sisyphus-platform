@@ -142,17 +142,19 @@ def test_auto_instrument_with_langchain_enabled_instruments_once_and_all_with_co
     assert 'fake_other' in names
 
 
-def test_register_provider_owns_provider_and_never_uses_phoenix_auto_instrument(
+def test_register_provider_owns_provider_and_never_sets_global(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`register` не получает auto_instrument и не назначает глобальный provider."""
-    seen: dict[str, Any] = {}
+    """Ядро создаёт провайдер с проектным TraceConfig и не назначает глобальный."""
+    from openinference.instrumentation import TracerProvider as OpenInferenceTracerProvider  # noqa: PLC0415 - проверка типа провайдера
+    from opentelemetry import trace as trace_api  # noqa: PLC0415 - проверка глобального провайдера
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: PLC0415 - тестовый экспортёр
 
-    def _fake_register(**kwargs: Any) -> Any:
-        seen.update(kwargs)
-        return _FakeProvider()
-
-    monkeypatch.setattr('phoenix.otel.register', _fake_register)
+    global_before = trace_api.get_tracer_provider()
+    monkeypatch.setattr(
+        'src.infrastructure.observability.phoenix_backend.build_otlp_exporter',
+        lambda descriptor, session=None: InMemorySpanExporter(),
+    )
     config = PhoenixTracingConfig(
         auto_instrument=True,
         instrument_langchain=False,
@@ -161,10 +163,13 @@ def test_register_provider_owns_provider_and_never_uses_phoenix_auto_instrument(
     )
 
     provider = _register_provider(config)
-
-    assert isinstance(provider, _FakeProvider)
-    assert seen['auto_instrument'] is False
-    assert seen['set_global_tracer_provider'] is False
-    trace_config = seen['config']
-    assert trace_config.hide_inputs is True
-    assert trace_config.hide_outputs is True
+    try:
+        assert isinstance(provider, OpenInferenceTracerProvider)
+        assert trace_api.get_tracer_provider() is global_before
+        trace_config = provider._oi_trace_config
+        assert trace_config.hide_inputs is True
+        assert trace_config.hide_outputs is True
+        assert trace_config.hide_input_messages is True
+        assert trace_config.hide_output_messages is True
+    finally:
+        provider.shutdown()

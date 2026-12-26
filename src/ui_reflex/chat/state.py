@@ -37,6 +37,7 @@ from src.ui_reflex.chat import (
     agents as chat_agents,
     branch as chat_branch,
     feedback as chat_feedback,
+    fork_groups as chat_fork_groups,
     models as chat_models,
 )
 from src.ui_reflex.chat.activity_state import ActivityUiState
@@ -730,6 +731,7 @@ class ChatState(ConversationCore, rx.State):
         self._watch_message_seq = page.messages[-1].seq if page.messages else 0
         self._notify('', 'info')
         await self._load_share_links()
+        await chat_fork_groups.load_fork_groups(self, container, user_id=user_id)
         run_state = await self._read_run_state(container, user_id=user_id)
         active_run_id = run_state.active.run.run_id if run_state is not None and run_state.active is not None else ''
         step_group, receipts = await self._hydrate_last_turn(

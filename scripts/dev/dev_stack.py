@@ -1,4 +1,4 @@
-"""Локальный стек одной командой: Postgres → Phoenix → worker → UI.
+"""Локальный стек одной командой: Postgres → Phoenix (если выбран) → worker → UI.
 
 Зачем отдельный скрипт, а не набор целей: `make` в этом окружении работает через
 `cmd.exe` и не умеет держать несколько долгоживущих процессов с корректной
@@ -31,13 +31,15 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts._bootstrap import REPO_ROOT as ROOT
-from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
 from src.infrastructure.config.app_config import clear_config_cache
+from src.infrastructure.observability import resolve_observability_config_from_mapping
 from src.infrastructure.sandbox.settings import SandboxConfig
 from src.ui_reflex.runtime.framework_config import DEFAULT_BACKEND_PORT
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+
+    from src.infrastructure.config.observability import ObservabilityConfig, PhoenixTracingConfig
 
 __all__ = [
     'UI_URL',
@@ -48,6 +50,7 @@ __all__ = [
     'database_identity',
     'db_setup_command',
     'memory_worker_command',
+    'observability_config',
     'phoenix_config',
     'ui_command',
     'worker_already_running',
@@ -69,14 +72,24 @@ UI_URL = f'http://{_PROBE_HOST}:{DEFAULT_BACKEND_PORT}/'
 DEFAULT_S3_ENDPOINT = 'http://127.0.0.1:8333'
 
 
-def phoenix_config(env: Mapping[str, str] | None = None) -> PhoenixTracingConfig:
-    """Собрать конфиг Phoenix по окружению стенда.
+def observability_config(env: Mapping[str, str] | None = None) -> ObservabilityConfig:
+    """Собрать нейтральный конфиг наблюдаемости по окружению стенда.
 
-    Health-check и печатаемый адрес UI берутся из `PhoenixTracingConfig`
+    Явные `OBSERVABILITY_*` сильнее legacy `PHOENIX_*`; пока нейтральных
+    ключей нет, старый Phoenix-конфиг транслируется в Phoenix-секцию, чтобы
+    существующий стенд продолжал работать без миграции env.
+    """
+    return resolve_observability_config_from_mapping(os.environ if env is None else env)
+
+
+def phoenix_config(env: Mapping[str, str] | None = None) -> PhoenixTracingConfig:
+    """Вернуть совместимый Phoenix-конфиг из выбранной neutral-секции.
+
+    Health-check и печатаемый адрес UI берутся из neutral-конфига
     (`health_url`/`base_url`), а не из зашитого `127.0.0.1:6006`: стенд с
     нестандартным endpoint/портом проверяется по фактическому адресу.
     """
-    return PhoenixTracingConfig.from_env_mapping(os.environ if env is None else env)
+    return observability_config(env).phoenix_compat()
 
 
 #: Dev-креды стенда: совпадают с compose-дефолтами SeaweedFS.
@@ -703,7 +716,7 @@ def _launch(
     _launch_ui(timeout=timeout, background=background, with_s3=with_s3)
 
     if with_phoenix:
-        phoenix = phoenix_config()
+        phoenix = observability_config().phoenix
         _wait_for(lambda: _http_ready(phoenix.health_url), timeout=timeout, what='Phoenix')
         print(f'Phoenix: {phoenix.base_url}', flush=True)
 
@@ -818,11 +831,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
-        phoenix = phoenix_config(env)
+        observability = observability_config(env)
     except ValueError as exc:
-        print(f'[ERROR] конфигурация Phoenix некорректна: {type(exc).__name__}', file=sys.stderr)
+        print(f'[ERROR] конфигурация наблюдаемости некорректна: {type(exc).__name__}', file=sys.stderr)
         return 2
-    with_phoenix = not args.no_phoenix and phoenix.enabled
+    with_phoenix = not args.no_phoenix and observability.enabled and observability.backend == 'phoenix'
     with_s3 = not args.no_s3
     try:
         plan = build_plan(

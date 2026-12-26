@@ -299,6 +299,26 @@ class ConversationSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionSearchHit:
+    """Краткая карточка разговора, найденного по названию.
+
+    Содержимое сообщений в результат не входит: поиск идёт только по
+    заголовку, а `title` остаётся недоверенными данными для модели.
+
+    Attributes:
+        conversation_id: Найденный разговор владельца.
+        title: Заголовок разговора.
+        updated_at: Время последнего обновления (сортировка выдачи).
+        conversation_kind: Вид разговора (`chat` или `research`).
+    """
+
+    conversation_id: str
+    title: str
+    updated_at: datetime | None = None
+    conversation_kind: str = CONVERSATION_KIND_CHAT
+
+
+@dataclass(frozen=True, slots=True)
 class MessagePage:
     """Страница истории с курсором в прошлое.
 
@@ -392,5 +412,6 @@ __all__ = [
     'MessageRecord',
     'MessageRole',
     'RunRef',
+    'SessionSearchHit',
     'SharedConversationPage',
 ]

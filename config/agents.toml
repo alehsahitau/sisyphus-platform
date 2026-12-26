@@ -43,6 +43,7 @@ retryable_tools = [
   "search_public_web",
   "search_product_docs",
   "get_run_diagnostics",
+  "session_search",
 ]
 # Остальные поля `[capabilities]` (лимиты, ретраи, ФС-режим, общий `general_purpose_subagent`,
 # `subagent_capabilities` 15/10 и тексты делегирования) берутся из дефолтов `AgentRuntimeConfig`.

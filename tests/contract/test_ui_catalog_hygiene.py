@@ -42,12 +42,15 @@ _DYNAMIC_PREFIXES: tuple[str, ...] = (
 #: Базовые ключи числовых форм: суффиксы `one`/`few`/`many` подставляет `plural`.
 _DYNAMIC_PLURAL_BASES: tuple[str, ...] = (
     'chat.activity.attempts',
+    'chat.fork_group.branches',
     'chat.activity.active_many',
     'chat.activity.active_many_short',
     'chat.activity.done_many',
     'chat.activity.done_many_short',
     'chat.activity.retry_suffix',
     'notifications.unread',
+    'workspace.memory.skill_proposal_sources',
+    'workspace.memory.skill_schedule_failures',
 )
 
 #: Явное исключение для ролей токенов: пустой список — каждая роль нужна UI.

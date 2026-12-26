@@ -20,6 +20,7 @@ from src.agent_core.registry import (
     DEFAULT_PRODUCT_SPECS,
     MEMORY_CURATOR_ID,
     RESEARCH_ASSISTANT_ID,
+    SKILL_CURATOR_ID,
     SUPPORT_ASSISTANT_ID,
     AgentRegistry,
     register_default_specs,
@@ -102,8 +103,14 @@ def test_default_specs_have_single_product_choice() -> None:
     registry = register_default_specs(AgentRegistry())
 
     assert registry.default_agent == ASSISTANT_ID
-    assert set(registry.names()) == {ASSISTANT_ID, RESEARCH_ASSISTANT_ID, MEMORY_CURATOR_ID}
+    assert set(registry.names()) == {
+        ASSISTANT_ID,
+        RESEARCH_ASSISTANT_ID,
+        MEMORY_CURATOR_ID,
+        SKILL_CURATOR_ID,
+    }
     assert MEMORY_CURATOR_ID not in {spec.name for spec in DEFAULT_PRODUCT_SPECS}
+    assert SKILL_CURATOR_ID not in {spec.name for spec in DEFAULT_PRODUCT_SPECS}
 
 
 def test_assistant_spec_capabilities_keep_platform_contract() -> None:
@@ -136,10 +143,11 @@ def test_bundle_covers_platform_tools_with_unique_names() -> None:
         'search_public_web',
         'search_memory',
         'propose_memory_note',
+        'session_search',
     }
     assert set(BUNDLES[RESEARCH_ASSISTANT_ID]) <= set(names)
     assert set(BUNDLES[RESEARCH_ASSISTANT_ID]).isdisjoint({'search_memory', 'propose_memory_note'})
-    assert set(BUNDLES[SUPPORT_ASSISTANT_ID]).isdisjoint({'search_memory', 'propose_memory_note'})
+    assert set(BUNDLES[SUPPORT_ASSISTANT_ID]).isdisjoint({'search_memory', 'propose_memory_note', 'session_search'})
 
 
 async def test_catalog_exposes_platform_agents() -> None:

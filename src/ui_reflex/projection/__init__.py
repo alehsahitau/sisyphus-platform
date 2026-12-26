@@ -22,6 +22,12 @@ from src.ui_reflex.projection.chat import (
     terminal_notice,
     terminal_restore_notice,
 )
+from src.ui_reflex.projection.skill_curator import (
+    skill_proposal_detail_view,
+    skill_proposal_diff_rows,
+    skill_proposal_row,
+    skill_schedule_row,
+)
 from src.ui_reflex.projection.status import RUN_STATUS_KEYS, RUN_STATUS_TONES, run_status_label
 from src.ui_reflex.projection.types import SubagentCardView
 from src.ui_reflex.projection.workspace import (
@@ -66,6 +72,10 @@ __all__ = [
     'run_status_label',
     'run_view',
     'share_link_view',
+    'skill_proposal_detail_view',
+    'skill_proposal_diff_rows',
+    'skill_proposal_row',
+    'skill_schedule_row',
     'terminal_notice',
     'terminal_restore_notice',
 ]

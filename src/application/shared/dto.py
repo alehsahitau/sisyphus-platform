@@ -9,13 +9,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from src.domain.entities.models import DEFAULT_LOCALE
 
 if TYPE_CHECKING:
+    from src.application.secrets.dto import RunSecretRef
     from src.domain.value_objects import OnboardingStatus
 
 
@@ -62,6 +63,10 @@ class SelectionResult:
         model: Выбранная модель; пусто — модель профиля по умолчанию.
         reasoning_effort: Уровень рассуждений (`'auto'`, `'high'`, `'low'`).
         source: Источник выбора (`SelectionSource`).
+        requested_model: Что запросил пользователь: `'auto'` для auto/best,
+            иначе разрешённый идентификатор модели.
+        requested_reasoning: Нормализованный запрос reasoning (`'auto'` или явный
+            уровень); не смешивается с resolved-значением после gearshift.
     """
 
     agent_id: str
@@ -69,6 +74,8 @@ class SelectionResult:
     model: str = ''
     reasoning_effort: str = 'auto'
     source: SelectionSource = SelectionSource.DEFAULT
+    requested_model: str = ''
+    requested_reasoning: str = ''
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,10 +93,11 @@ class SubmitTurnCommand:
         session_agent_id: Ранее выбранный агент из сессии UI (подсказка, не авторитет).
         chat_profile: Имя профиля чата, если UI его использует.
         idempotency_key: Ключ повтора команды (пустой — повтор не поддерживается).
-        run_secrets: Кратковременные ключи MCP из сессии браузера (`server_id -> token`).
-            Не логируются, не входят в события и удаляются worker'ом после claim.
         goal_id: Цель, в рамках которой выпускается запуск; пусто — обычный ход.
         execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
+
+    Секреты в команду не входят: серверный приём сам снимает непрозрачные
+    `secret_refs` владельца из Secret Vault.
     """
 
     user_id: str
@@ -102,7 +110,6 @@ class SubmitTurnCommand:
     session_agent_id: str | None = None
     chat_profile: str | None = None
     idempotency_key: str = ''
-    run_secrets: dict[str, str] | None = None
     goal_id: str = ''
     execution_class: str = 'interactive'
 
@@ -125,9 +132,10 @@ class StartForkedTurnCommand:
         session_agent_id: Ранее выбранный агент из сессии UI (подсказка).
         chat_profile: Имя профиля чата, если UI его использует.
         idempotency_key: Ключ повтора ветвления (пустой — повтор не поддерживается).
-        run_secrets: Кратковременные ключи MCP из сессии браузера; не логируются.
         execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
         phrase: Сопроводительная фраза UI; входит в идентичность команды.
+
+    Секреты в команду не входят: приём сам снимает `secret_refs` владельца.
     """
 
     user_id: str
@@ -140,7 +148,6 @@ class StartForkedTurnCommand:
     session_agent_id: str | None = None
     chat_profile: str | None = None
     idempotency_key: str = ''
-    run_secrets: dict[str, str] | None = None
     execution_class: str = 'interactive'
     phrase: str = ''
 
@@ -161,10 +168,14 @@ class RunRequest:
         reasoning: Уровень reasoning из клиентского пикера.
         goal_id: Цель, в рамках которой исполняется запуск; пусто — обычный ход.
         execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
-        provider_api_key: Ключ пользовательского провайдера на время запуска.
-            Не хранится в БД, не попадает в `repr`, логи и события.
+        secret_refs: Непрозрачные ссылки Secret Vault, снятые при приёме запуска;
+            значения ключей сюда не входят и разрешаются на egress-границе.
         resume_from_checkpoint: Продолжить граф из последнего checkpoint без
             нового пользовательского хода; `prompt` при этом пуст.
+        requested_model: Запрошенная пользователем модель (`'auto'` для auto/best).
+        requested_reasoning: Запрошенный пользователем reasoning (`'auto'` или явный).
+        gearshift_gear: Активная передача CognitiveGearshift на старте
+            (`''` — машина передач не активна для запуска).
     """
 
     agent_id: str
@@ -178,8 +189,11 @@ class RunRequest:
     reasoning: str = ''
     goal_id: str = ''
     execution_class: str = 'interactive'
-    provider_api_key: str = field(default='', repr=False)
+    secret_refs: tuple[RunSecretRef, ...] = ()
     resume_from_checkpoint: bool = False
+    requested_model: str = ''
+    requested_reasoning: str = ''
+    gearshift_gear: str = ''
 
 
 @dataclass(frozen=True, slots=True)

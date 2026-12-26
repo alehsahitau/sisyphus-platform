@@ -317,10 +317,8 @@ class MemoryCurationService:
         try:
             input_data = await self._collect_input(job, state, current)
         except CurationValidationError as exc:
-            _log.error(
-                'куратор: вход не прошёл проверку',
-                extra={'user_id': job.user_id, 'job_id': str(job.job_id), 'code': exc.code},
-            )
+            message, extra = self._validation_log(job, exc, message='куратор: вход не прошёл проверку')
+            _log.error(message, extra=extra)
             await self._fail_job(job, attempt, exc.code, current)
             return
         except Exception as exc:  # noqa: BLE001 - сбой чтения окна: watermark/inbox не двигаем
@@ -369,10 +367,8 @@ class MemoryCurationService:
                 core_max_chars=self._policy.core_max_chars,
             )
         except CurationValidationError as exc:
-            _log.error(
-                'куратор: решение не прошло проверку',
-                extra={'user_id': job.user_id, 'job_id': str(job.job_id), 'code': exc.code},
-            )
+            message, extra = self._validation_log(job, exc, message='куратор: решение не прошло проверку')
+            _log.error(message, extra=extra)
             await self._fail_job(job, attempt, exc.code, current)
             return
         if decision.action == 'no_changes' or updated_files is None:
@@ -798,6 +794,32 @@ class MemoryCurationService:
             await self._workspace.cleanup_history_best_effort(job.user_id, now=now)
             return
         self._log_non_completed(job, result)
+
+    def _validation_log(
+        self,
+        job: MemoryCurationJob,
+        exc: CurationValidationError,
+        *,
+        message: str,
+    ) -> tuple[str, dict[str, object]]:
+        """Собрать сообщение и поля лога отказа валидации без содержимого памяти."""
+        extra: dict[str, object] = {
+            'user_id': job.user_id,
+            'job_id': str(job.job_id),
+            'code': exc.code,
+            'error_type': type(exc).__name__,
+        }
+        if exc.code.startswith('injection_'):
+            extra.update(
+                {
+                    'event': 'memory_injection_blocked',
+                    'rule_ids': list(exc.rule_ids),
+                    'score': exc.score,
+                    'verdict': exc.verdict,
+                }
+            )
+            return 'куратор: подозрительный ввод отклонён', extra
+        return message, extra
 
     def _log_non_completed(self, job: MemoryCurationJob, result: MemoryCurationCommitResult) -> None:
         """Записать ожидаемый исход без активации и без уведомления."""

@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 
 def _sanitize_trace_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Замаскировать словарь `metadata` для спанов Phoenix, сохранив идентификаторы корреляции."""
+    """Замаскировать словарь `metadata` для спанов, сохранив идентификаторы корреляции."""
     if not metadata:
         return None
     return mask_mapping_preserving_correlation(metadata)
@@ -137,7 +137,7 @@ def trace_context(
     блока, чтобы спаны внутри были его дочерними.
 
     Args:
-        session_id: Идентификатор диалога; в Phoenix группирует трейсы в сессию.
+        session_id: Идентификатор диалога; группирует трейсы в сессию.
         user_id: Идентификатор пользователя.
         metadata: Произвольные поля (thread_id, версия промпта, tenant и т.п.).
         tags: Метки для фильтрации трейсов в UI.
@@ -217,13 +217,13 @@ def _run_tracer() -> Any | None:
     except Exception:  # noqa: BLE001 - сбой провайдера не должен ронять запуск
         return None
     try:
+        if type(raw).__name__ == 'OITracer':
+            return raw
         from openinference.instrumentation import OITracer  # noqa: PLC0415 - ленивый импорт опциональной зависимости
 
-        from src.agent_core.agent_tracing.settings import PhoenixTracingConfig  # noqa: PLC0415 - разрыв цикла
         from src.agent_core.agent_tracing.tracing import _trace_config  # noqa: PLC0415 - разрыв цикла
 
-        config = handle.config or PhoenixTracingConfig()
-        return OITracer(raw, config=_trace_config(config))
+        return OITracer(raw, config=_trace_config(handle.config))
     except Exception:  # noqa: BLE001 - без OpenInference остаётся сырой OTel-трассировщик
         return raw
 

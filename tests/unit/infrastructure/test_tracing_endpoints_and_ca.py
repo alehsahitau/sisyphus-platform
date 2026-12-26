@@ -109,17 +109,21 @@ async def test_grpc_probe_checks_effective_export_endpoint(monkeypatch: pytest.M
 
 
 async def test_register_provider_receives_effective_grpc_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`_register_provider` передаёт экспортёру тот же gRPC endpoint, что проверяет probe."""
+    """`_register_provider` передаёт exporter'у тот же gRPC endpoint, что проверяет probe."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: PLC0415 - тестовый экспортёр
+
     seen: dict[str, Any] = {}
 
-    class _FakeProvider:
-        pass
+    def _fake_builder(descriptor: Any, session: Any = None) -> Any:
+        del session
+        seen['endpoint'] = descriptor.endpoint
+        seen['protocol'] = descriptor.protocol
+        return InMemorySpanExporter()
 
-    def _fake_register(**kwargs: Any) -> Any:
-        seen.update(kwargs)
-        return _FakeProvider()
-
-    monkeypatch.setattr('phoenix.otel.register', _fake_register)
+    monkeypatch.setattr(
+        'src.infrastructure.observability.phoenix_backend.build_otlp_exporter',
+        _fake_builder,
+    )
     config = PhoenixTracingConfig(
         collector_endpoint='http://collector.local:6006',
         protocol='grpc',
@@ -127,10 +131,12 @@ async def test_register_provider_receives_effective_grpc_endpoint(monkeypatch: p
         mask_spans=False,
     )
 
-    _register_provider(config)
-
-    assert seen['endpoint'] == 'http://collector.local:14317'
-    assert seen['protocol'] == 'grpc'
+    provider = _register_provider(config)
+    try:
+        assert seen['endpoint'] == 'http://collector.local:14317'
+        assert seen['protocol'] == 'grpc'
+    finally:
+        provider.shutdown()
 
 
 def test_ca_resolver_accepts_only_otel_variable(tmp_path: Path) -> None:
@@ -221,29 +227,33 @@ async def test_probe_http_uses_otel_ca_from_resolver(
     assert seen_cafile == [cert]
 
 
-def test_register_provider_syncs_ca_env_only_during_register_and_restores_it(
+def test_register_provider_passes_ca_to_exporter_without_touching_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Экспортёр видит разрешённый CA, но после register() env процесса не меняется."""
+    """Разрешённый CA попадает в exporter явно, а env процесса не меняется."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: PLC0415 - тестовый экспортёр
+
     cert = _cert_file(tmp_path)
     seen: dict[str, Any] = {}
 
-    class _FakeProvider:
-        pass
+    def _fake_builder(descriptor: Any, session: Any = None) -> Any:
+        del session
+        seen['certificate_path'] = descriptor.certificate_path
+        return InMemorySpanExporter()
 
-    def _fake_register(**kwargs: Any) -> Any:
-        del kwargs
-        seen['otel_ca'] = tracing_module.os.environ.get('OTEL_EXPORTER_OTLP_CERTIFICATE')
-        return _FakeProvider()
-
-    monkeypatch.setattr('phoenix.otel.register', _fake_register)
+    monkeypatch.setattr(
+        'src.infrastructure.observability.phoenix_backend.build_otlp_exporter',
+        _fake_builder,
+    )
     config = PhoenixTracingConfig(ca_certificate=cert, mask_spans=False)
 
-    _register_provider(config)
-
-    assert seen['otel_ca'] == cert
-    assert 'OTEL_EXPORTER_OTLP_CERTIFICATE' not in tracing_module.os.environ
+    provider = _register_provider(config)
+    try:
+        assert seen['certificate_path'] == cert
+        assert 'OTEL_EXPORTER_OTLP_CERTIFICATE' not in tracing_module.os.environ
+    finally:
+        provider.shutdown()
 
 
 def test_register_provider_rejects_conflicting_ca_sources(

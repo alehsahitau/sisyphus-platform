@@ -120,6 +120,31 @@ Capability берётся без сети: manual `[capabilities.*]` или `mod
 оставляют запрос без изменений и пишут один `WARNING`. Флаг
 `HARNESS_APPLY_RUN_REASONING` (дефолт `true`) выключает middleware целиком.
 
+## Prompt caching
+
+`ProviderHarnessSection` (каждая секция провайдера/семейства) задаёт политику
+prompt caching; дефолты класса, поэтому `config/harness.toml` их не дублирует:
+
+| Поле | Дефолт | Смысл |
+|---|---|---|
+| `prompt_cache_mode` | `auto` | `auto`/`off`/`anthropic_ephemeral`/`openai_cache_key` |
+| `prompt_cache_ttl` | `5m` | TTL ephemeral-кэша Anthropic: `5m` или `1h` |
+| `prompt_cache_min_tokens` | `1024` | Минимальный приблизительный размер стабильного префикса |
+| `prompt_cache_user_prefix_enabled` | `false` | Opt-in cache-breakpoint на пользовательской истории |
+
+`auto` выбирает `anthropic_ephemeral` для Anthropic/Claude-семейства и
+`openai_cache_key` для OpenAI/OpenAI-совместимых моделей; остальные провайдеры
+получают no-op. `src/bootstrap/factories/prompt_caching.py` собирает
+`PromptCacheMiddleware` с резолвером настроек по фактической модели
+(`resolve_harness_section` из `profiles.py`), а composition root кладёт его в
+`MiddlewareDependencies.extra_middleware`. Поведение и границы кэширования
+описаны в [src_agent_core_agents](./src_agent_core_agents.md#prompt-caching).
+Сжатие контекста остаётся cache-aware: суммаризатор пишет стабильные
+`[ANCHOR_INDEX]`/блоки сводки, lean-хвост ограничивает дословную часть, а
+pre-compaction `memoryFlush`/`prepare_ahead` не меняют system/tools-префикс и
+checkpoint (детали —
+[src_agent_core_agents](./src_agent_core_agents.md#cache-aware-compaction-anchorindex-и-tail_mode)).
+
 ## Fallback и приватность
 
 `ModelFallbackMiddleware` — единственный механизм деградации между
@@ -127,7 +152,10 @@ Capability берётся без сети: manual `[capabilities.*]` или `mod
 `Local → Cloud`: fallback с локального `ollama` на облачный API разрешён только
 при `allow_external_fallback=True`; `validate_fallback_privacy` проверяет пару
 primary/fallback. У субагента свои `primary_provider` и `fallback_providers`
-(см. [agents](./src_agent_core_agents.md)).
+(см. [agents](./src_agent_core_agents.md)). Санитизация cache-полей при
+переключении модели остаётся в базовом `ModelFallbackMiddleware` pinned
+LangChain 1.7; `PromptCacheMiddleware` применяет стратегию к фактической модели
+попытки.
 
 ## Тесты
 
@@ -135,5 +163,9 @@ primary/fallback. У субагента свои `primary_provider` и `fallback
 `test_harness_middleware.py`, `test_reasoning_middleware.py`: регистрация
 профилей, инварианты, sanitizer, reasoning, think-бюджет, privacy-check,
 per-run reasoning и его safety-ограничения.
+`tests/unit/agent_core/test_prompt_caching_middleware.py`,
+`tests/unit/bootstrap/test_prompt_caching_wiring.py`: режимы и семейства
+prompt caching, TTL/порог, system/tools, ключ OpenAI, fail-open и сборка из
+harness-секций.
 `tests/unit/agent_core/test_registry_binding.py`, `tests/unit/test_user_agents.py`:
 `clear_cache()` сдвигает поколение и пересобирает per-user граф после reload.

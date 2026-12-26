@@ -5,20 +5,24 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from src.domain.llm_provider import LLMCompatibility
+from src.domain.llm_provider import LLMCompatibility, UserLLMProvider
+from src.domain.llm_resolution import ModelPurpose, ProviderConnection, ProviderSource
 from src.domain.model_brand import infer_model_brand
 
 if TYPE_CHECKING:
     from datetime import datetime
 
 __all__ = [
+    'AUTO_MODEL_ID',
     'DEFAULT_LLM_COMPATIBILITY',
     'LLM_COMPATIBILITY_OPTIONS',
     'AddUserLLMProviderCommand',
+    'AppProviderView',
     'DeleteUserLLMProviderCommand',
     'ModelCapability',
     'ModelDescriptor',
     'ModelOptionView',
+    'ResolvedModel',
     'SetUserLLMProviderEnabledCommand',
     'UserLLMProviderView',
 ]
@@ -27,6 +31,9 @@ __all__ = [
 #: доменный `LLMCompatibility`.
 LLM_COMPATIBILITY_OPTIONS: tuple[str, ...] = tuple(item.value for item in LLMCompatibility)
 DEFAULT_LLM_COMPATIBILITY = LLMCompatibility.OPENAI_CHAT.value
+
+#: Идентификатор синтетической опции auto-режима CognitiveGearshift в селекторе.
+AUTO_MODEL_ID = 'auto'
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +174,70 @@ class ServerProviderView:
 
 
 @dataclass(frozen=True, slots=True)
+class AppProviderView:
+    """App-провайдер установки, доступный пользователю для чата (без URL и ключей).
+
+    Attributes:
+        provider_id: Идентификатор соединения установки.
+        label: Отображаемое имя.
+        default_model: Модель по умолчанию у соединения.
+        models: Разрешённые модели с учётом allowlist соединения.
+    """
+
+    provider_id: str
+    label: str
+    default_model: str
+    models: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedModel:
+    """Разрешённая цель модели: соединение, модель и владелец без секретов.
+
+    Attributes:
+        provider_id: Идентификатор app- или пользовательского соединения.
+        model: Итоговый идентификатор модели (после default/allowlist).
+        source: Источник соединения (`app`/`user`).
+        protocol: Протокол чат-клиента.
+        base_url: Endpoint соединения.
+        connection: Нейтральное описание соединения без значения ключа.
+        purpose: Назначение разрешения (`chat`/`internal`).
+        user_id: Владелец для пользовательского соединения; вне логов.
+        user_provider: Доменная запись владельца для сборки клиента; вне repr.
+    """
+
+    provider_id: str
+    model: str
+    source: ProviderSource
+    protocol: LLMCompatibility
+    base_url: str
+    connection: ProviderConnection
+    purpose: ModelPurpose = ModelPurpose.CHAT
+    user_id: str = field(default='', repr=False)
+    user_provider: UserLLMProvider | None = field(default=None, repr=False)
+
+    @property
+    def requires_api_key(self) -> bool:
+        """Требует ли соединение ключ доступа."""
+        return self.connection.requires_api_key
+
+    @property
+    def no_auth(self) -> bool:
+        """Явно ли соединение без аутентификации."""
+        return self.connection.no_auth
+
+    @property
+    def allow_private(self) -> bool:
+        """Разрешена ли приватная сеть пользовательского endpoint."""
+        return self.connection.allow_private
+
+    @property
+    def credential_ref(self) -> str:
+        """Несекретная ссылка на источник ключа."""
+        return self.connection.credential_ref
+
+
+@dataclass(frozen=True, slots=True)
 class SetUserLLMProviderEnabledCommand:
     """Включить или выключить провайдера в селекторе."""
 
@@ -197,6 +268,8 @@ class UserLLMProviderView:
         allow_private: Разрешена ли приватная сеть.
         enabled: Включён ли провайдер.
         requires_api_key: Нужен ли ключ в сессии.
+        key_configured: Сохранён ли активный ключ в Secret Vault.
+        key_hint: Короткая маска сохранённого ключа (`***` для коротких).
         created_at: Время создания.
     """
 
@@ -209,4 +282,6 @@ class UserLLMProviderView:
     allow_private: bool = False
     enabled: bool = True
     requires_api_key: bool = True
+    key_configured: bool = False
+    key_hint: str = ''
     created_at: datetime | None = None

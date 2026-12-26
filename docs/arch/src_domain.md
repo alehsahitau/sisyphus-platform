@@ -13,6 +13,16 @@ src/domain/
 ├── notification.py # Notification: ссылка на событие без текста и PII
 ├── llm_provider.py # пользовательский LLM-провайдер: endpoint, протокол, SSRF-политика
 ├── mcp.py          # UserMCPServer/UserMCPTool, риск и SSRF-валидация
+├── secrets_vault.py # Secret Vault: области, валидация привязки/хостов, ошибки
+├── secret_bindings.py # привязки provider.<id>/mcp.<id> (двоеточие запрещено AAD)
+├── secret_egress.py # SecretEgressViolationError, проверка хоста против allowed_hosts
+├── autonomy.py     # AutonomyMode/Priority/Outcome: режимы и исходы авто-резолва
+├── gearshift.py    # ступени low/standard/high, Score, сдвиги и breaker
+├── steer_triage.py # вердикты triage активного запуска и pending-предложения ветки
+├── speculative_fork.py # совет ветвления, стратегии и reverse-арбитраж
+├── schedule.py     # парсер cron/interval и расчёт следующего срабатывания
+├── trigger.py      # UserTrigger/TriggerRun/TriggerPayload и их виды
+├── skill_proposal.py # SkillProposal: предложение куратора скиллов и статусы
 ├── net_policy.py   # запрещённые хосты и суффиксы для внешнего I/O
 ├── memory_workspace.py # пути памяти, manifest, MemoryAuthor/InboxStatus/CurationJobStatus
 ├── user_storage.py # ключи S3: users/<id>/{memory,inbox,skills,input,staging}/ и legacy documents/

@@ -31,6 +31,7 @@ from src.application.user_skills.render import (
     slugify_user_skill_name,
     validate_user_skill_slug,
 )
+from src.domain.security import Verdict, scan_text
 from src.domain.user_storage import user_skills_prefix
 
 if TYPE_CHECKING:
@@ -91,6 +92,31 @@ def _slug_from_key(key: str, prefix: str) -> str | None:
         return None
     slug = parts[0]
     return slug if is_valid_user_skill_slug(slug) else None
+
+
+def _reject_skill_injection(markdown: str, *, user_id: str, skill_id: str) -> None:
+    """Отклонить собираемый `SKILL.md` с инъекцией до записи, не логируя текст."""
+    result = scan_text(markdown)
+    if result.verdict is Verdict.ALLOW:
+        return
+    context = {
+        'user_id': user_id,
+        'skill_id': skill_id,
+        'rule_ids': list(result.rule_ids),
+        'score': result.score,
+        'error_type': 'InvalidCommandError',
+    }
+    if result.verdict is Verdict.BLOCK:
+        _log.error(
+            'текст скилла отклонён: инъекция',
+            extra={'event': 'memory_injection_blocked', **context},
+        )
+        raise InvalidCommandError('Текст скилла отклонён: обнаружено подозрительное содержимое.')
+    _log.warning(
+        'текст скилла помечен как подозрительный',
+        extra={'event': 'injection_quarantined', **context},
+    )
+    raise InvalidCommandError('Текст скилла отклонён: содержимое требует проверки.')
 
 
 class UserSkillsService:
@@ -320,8 +346,9 @@ class UserSkillsService:
         *,
         created: bool,
     ) -> UserSkillView:
-        """Собрать `SKILL.md`, записать объект и вернуть представление с ревизией."""
+        """Собрать `SKILL.md`, проверить сканером и записать объект с ревизией."""
         markdown = render_skill_markdown(fields, skill_id)
+        _reject_skill_injection(markdown, user_id=user_id, skill_id=skill_id)
         key = user_skill_object_key(user_id, skill_id)
         try:
             await self._content.write_content(key, markdown)

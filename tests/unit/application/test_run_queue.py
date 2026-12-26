@@ -242,6 +242,24 @@ async def test_repeat_with_full_queue_returns_existing_message() -> None:
     assert await queue.count_pending(run.run_id) == MAX_QUEUED_MESSAGES
 
 
+async def test_find_by_idempotency_returns_message_and_rejects_redacted() -> None:
+    """Поиск по ключу возвращает сообщение, а после redaction — отказ."""
+    # Arrange
+    coordinator, queue, use_case, _history = _stack()
+    run = await _running(coordinator)
+    command = EnqueueRunMessageCommand(user_id=_USER, run_id=run.run_id, content='уточнение', idempotency_key='same')
+    stored = await use_case.execute(command)
+
+    # Act / Assert
+    found = await queue.find_by_idempotency(run.run_id, 'same')
+    assert found is not None
+    assert found.message_id == stored.message_id
+    assert await queue.find_by_idempotency(run.run_id, 'missing') is None
+    await queue.cancel_pending(run.run_id, now=_NOW)
+    with pytest.raises(InvalidCommandError, match='уже обработано'):
+        await queue.find_by_idempotency(run.run_id, 'same')
+
+
 async def test_repeat_key_after_redaction_is_rejected() -> None:
     """После обнуления текста повтор ключа не выдаёт `[redacted]` за исходный ввод."""
     # Arrange

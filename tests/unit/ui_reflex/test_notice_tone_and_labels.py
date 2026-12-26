@@ -131,7 +131,6 @@ async def test_resume_failure_sets_error_tone(monkeypatch: pytest.MonkeyPatch) -
         proposal=proposal,
         decisions=({'proposal_id': 'p1', 'decision': 'approve'},),
         reply='Ответ',
-        run_secrets=None,
     )
 
     # Assert

@@ -13,6 +13,8 @@
     * `ModelFallbackMiddleware` (`create_model_fallback_middleware`)
     * `SummarizationMiddleware` (`create_summarization_middleware`)
     * `ContextEditingMiddleware` (`create_context_editing_middleware`)
+    * `AnchorIndexExtractor` (`anchor_index.py`): детерминированные якоря сжатия
+    * `MemoryFlushPort` (`memory_flush.py`): порт pre-compaction заметки в inbox
     * `CriticalRubricMiddleware` (`create_critical_rubric_middleware`)
     * `HumanInTheLoopMiddleware` (`create_human_in_the_loop_middleware`)
     * `ModelCallLimitMiddleware` (`create_model_call_limit_middleware`)
@@ -25,6 +27,12 @@
     * `ToolScreeningMiddleware` (тонкий адаптер screening-проверки вызова)
 """
 
+from src.agent_core.agents.middlewares.anchor_index import (
+    Anchor,
+    AnchorIndex,
+    AnchorIndexExtractor,
+    extract_anchor_index,
+)
 from src.agent_core.agents.middlewares.attempts import (
     AttemptRecord,
     AttemptRecorder,
@@ -47,6 +55,10 @@ from src.agent_core.agents.middlewares.critical_rubric import (
     CriticalRubricMiddleware,
     create_critical_rubric_middleware,
 )
+from src.agent_core.agents.middlewares.gearshift import (
+    GearshiftMiddleware,
+    GearshiftPolicy,
+)
 from src.agent_core.agents.middlewares.human_in_the_loop import (
     HumanInTheLoopMiddleware,
     InterruptMode,
@@ -56,6 +68,11 @@ from src.agent_core.agents.middlewares.loop_guard import (
     DEFAULT_LOOP_THRESHOLD,
     LoopGuardMiddleware,
     reset_loop_guard,
+)
+from src.agent_core.agents.middlewares.memory_flush import (
+    MemoryFlushPort,
+    MemoryFlushRequest,
+    build_memory_flush_note,
 )
 from src.agent_core.agents.middlewares.model_call_limit import (
     ModelCallLimitMiddleware,
@@ -83,9 +100,16 @@ from src.agent_core.agents.middlewares.subagents import (
     create_subagent_middleware,
 )
 from src.agent_core.agents.middlewares.summarization import (
+    ANCHOR_INDEX_HEADER,
+    DEFAULT_COMPACTION_SUMMARY_PROMPT,
+    RECOVERY_HINT_HEADER,
+    RECOVERY_HINT_TEXT,
+    SESSION_SUMMARY_HEADER,
+    ContextEditSummarizationMiddleware,
     SummarizationMiddleware,
     SummarizationWindowSpec,
     create_summarization_middleware,
+    format_compaction_summary,
 )
 from src.agent_core.agents.middlewares.todo_list import (
     TodoListMiddleware,
@@ -126,22 +150,35 @@ from src.agent_core.agents.middlewares.tool_screening import (
 
 __all__ = [
     'ALL_FILESYSTEM_TOOLS',
+    'ANCHOR_INDEX_HEADER',
     'BUDGET_WARNING_INSTRUCTION',
+    'DEFAULT_COMPACTION_SUMMARY_PROMPT',
     'DEFAULT_LOOP_THRESHOLD',
     'FINALIZE_INSTRUCTION',
     'LOCAL_PROVIDERS',
+    'RECOVERY_HINT_HEADER',
+    'RECOVERY_HINT_TEXT',
+    'SESSION_SUMMARY_HEADER',
     'WRITE_FILESYSTEM_TOOLS',
     'AgentToolPolicyMiddleware',
+    'Anchor',
+    'AnchorIndex',
+    'AnchorIndexExtractor',
     'AttemptRecord',
     'AttemptRecorder',
     'BudgetFinalizeMiddleware',
     'ClearToolUsesEdit',
+    'ContextEditSummarizationMiddleware',
     'ContextEditingMiddleware',
     'CriticalRubricMiddleware',
     'FallbackPrivacyError',
+    'GearshiftMiddleware',
+    'GearshiftPolicy',
     'HumanInTheLoopMiddleware',
     'InterruptMode',
     'LoopGuardMiddleware',
+    'MemoryFlushPort',
+    'MemoryFlushRequest',
     'ModelCallLimitMiddleware',
     'ModelFallbackMiddleware',
     'ModelLimitExitBehavior',
@@ -178,6 +215,8 @@ __all__ = [
     'current_recorder',
     'default_async_tool_error_handler',
     'default_tool_error_handler',
+    'extract_anchor_index',
+    'format_compaction_summary',
     'format_safe_tool_error',
     'reset_loop_guard',
     'reset_recorder',

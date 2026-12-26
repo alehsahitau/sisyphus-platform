@@ -5,9 +5,10 @@
 превращается в `degraded(history_write_failed)`: ответ остаётся в журнале
 событий, но не выдаётся как восстановимый после reload.
 
-После терминального статуса миксин гасит pending proposals и удаляет
-кратковременные ключи MCP, чтобы side effects не пережили запуск, а также
-просит слой трейсинга отправить спаны запуска (хук не блокирует финал).
+После терминального статуса миксин гасит pending proposals, чтобы side effects
+не пережили запуск, а также просит слой трейсинга отправить спаны запуска (хук
+не блокирует финал). Секреты в `app.run_inputs` не хранятся: там только ссылки
+Secret Vault, а строка входа удаляется терминальной транзакцией.
 """
 
 from __future__ import annotations
@@ -45,17 +46,19 @@ from src.application.runs.policy import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from typing import Any
 
     from src.application.approvals.ports import ProposalRepositoryPort
+    from src.application.autonomy.hitl import AutonomyHitlService
     from src.application.conversations.history import ConversationHistoryService
     from src.application.identity.ports import DeletionTombstonePort
-    from src.application.mcp.ports import MCPRunCredentialPort
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RunMessageQueuePort
     from src.application.runs.terminal_hooks import CompositeRunTerminalHook
+    from src.application.speculative_fork.adjudicator_service import ForkAdjudicatorService
+    from src.application.speculative_fork.advisor import ForkAdvisorService
 
 _log = logging.getLogger(__name__)
 
@@ -77,12 +80,14 @@ class WorkerFinalizeMixin:
     worker_id: str
     _history: ConversationHistoryService | None
     _proposals: ProposalRepositoryPort | None
-    _mcp_credentials: MCPRunCredentialPort | None
     _terminal_hooks: CompositeRunTerminalHook
     _tombstones: DeletionTombstonePort | None
     _flush_tracing: Callable[[], object] | None
     _run_messages: RunMessageQueuePort | None
     _trace_id_provider: Callable[[], str | None]
+    _autonomy: AutonomyHitlService | None
+    _fork_advisor: ForkAdvisorService | None
+    _fork_adjudicator: ForkAdjudicatorService | None
 
     async def _flush_traces(self, record: RunRecord) -> None:
         """Отправить трейсы завершённого запуска, не задерживая финал.
@@ -521,16 +526,9 @@ class WorkerFinalizeMixin:
                     'не удалось погасить proposals завершённого запуска',
                     extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
                 )
-        if terminal_status and self._mcp_credentials is not None:
-            # Credential живёт ровно столько, сколько нужен запуску: пауза HITL
-            # его сохраняет, терминальный статус — удаляет.
-            try:
-                await self._mcp_credentials.clear_run(user_id=record.user_id, run_id=record.run_id)
-            except Exception as exc:  # noqa: BLE001 - очистка не должна ломать завершение
-                _log.warning(
-                    'не удалось очистить ключи MCP завершённого запуска',
-                    extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
-                )
+        if finalized and finalized_status is RunStatus.AWAITING_DECISION:
+            # Пауза зафиксирована атомарно; авто-резолв идёт после неё и не меняет статус.
+            await self._resolve_autonomy_after_pause(record)
         if terminal_status:
             if not self._terminal_hooks.empty:
                 try:
@@ -561,6 +559,64 @@ class WorkerFinalizeMixin:
                     'degraded_reason': effective_terminal.get('degraded_reason'),
                     'error_code': effective_error.get('code') if isinstance(effective_error, dict) else None,
                 },
+            )
+            if finalized:
+                await self._run_fork_hooks(
+                    record,
+                    status=finalized_status,
+                    terminal=effective_terminal,
+                )
+
+    async def _run_fork_hooks(
+        self,
+        record: RunRecord,
+        *,
+        status: RunStatus,
+        terminal: Mapping[str, Any],
+    ) -> None:
+        """Вызвать ForkAdvisor/ForkAdjudicator после зафиксированного терминала.
+
+        Сбой хука пишется `WARNING` и не меняет статус, историю и уже
+        зафиксированный результат запуска.
+        """
+        advisor = getattr(self, '_fork_advisor', None)
+        if advisor is not None and status is RunStatus.COMPLETED and record.execution_class == 'interactive':
+            final_text = str(terminal.get('final_text') or '').strip()
+            if final_text:
+                try:
+                    await advisor.consider_completed_run(
+                        replace(record, status=status),
+                        final_text=final_text,
+                    )
+                except Exception as exc:  # noqa: BLE001 - советник не меняет финал запуска
+                    _log.warning(
+                        'fork advisor: хук после финала не выполнен',
+                        extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
+                    )
+        adjudicator = getattr(self, '_fork_adjudicator', None)
+        if adjudicator is not None and record.execution_class == 'speculative_fork':
+            try:
+                await adjudicator.on_branch_terminal(replace(record, status=status))
+            except Exception as exc:  # noqa: BLE001 - арбитр не меняет финал ветки
+                _log.warning(
+                    'fork adjudicator: хук после финала не выполнен',
+                    extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
+                )
+
+    async def _resolve_autonomy_after_pause(self, record: RunRecord) -> None:
+        """Передать зафиксированную паузу `awaiting_decision` сервису автономии.
+
+        Сбой авто-резолва не меняет зафиксированный статус и не роняет worker:
+        карточка остаётся пользователю, а причина пишется `WARNING`.
+        """
+        if self._autonomy is None:
+            return
+        try:
+            await self._autonomy.resolve_after_pause(replace(record, status=RunStatus.AWAITING_DECISION))
+        except Exception as exc:  # noqa: BLE001 - автономия не должна ломать финал паузы
+            _log.warning(
+                'автономия: авто-резолв после паузы не выполнен',
+                extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
             )
 
     async def _finish_failed(self, record: RunRecord, factory: EventFactory, code: str, message: str) -> None:

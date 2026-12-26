@@ -13,6 +13,7 @@ from src.infrastructure.config.app_config import (
     detect_profile,
 )
 from src.infrastructure.config.file_memory import FileMemoryConfig
+from src.infrastructure.config.listen_notify import ListenNotifyConfig
 from src.infrastructure.config.notifications import NotificationsConfig
 from src.infrastructure.config.runs import EXECUTION_MODE_ENV, RunExecutionConfig
 from src.infrastructure.config.runtime_env import RuntimeEnvConfig
@@ -30,6 +31,7 @@ __all__ = [
     'ConfigSection',
     'Environment',
     'FileMemoryConfig',
+    'ListenNotifyConfig',
     'NotificationsConfig',
     'RunExecutionConfig',
     'RuntimeEnvConfig',

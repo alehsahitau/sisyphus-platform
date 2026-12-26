@@ -12,13 +12,16 @@ LangChain импортируются лениво: приложению не н�
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 
 from src.agent_core.models.args import managed_values
 from src.agent_core.models.errors import ProviderConfigError, ProviderNotInstalledError, UnknownProviderError
+from src.agent_core.models.protocols import ChatProtocol, build_protocol_chat_model
 from src.agent_core.models.settings import (
     ApiProviderProfile,
     CustomProviderProfile,
@@ -115,29 +118,67 @@ def _require_profile[T: ProviderProfile](profile: ProviderProfile, expected: typ
     return profile
 
 
-def _resolve_api_key(profile: ApiProviderProfile) -> SecretStr:
-    """Получить ключ доступа из профиля либо из окружения.
+def _resolve_api_key(profile: ApiProviderProfile, *, allow_no_auth: bool = False) -> SecretStr:
+    """Получить ключ доступа из профиля, явной ссылки или окружения.
 
     Args:
         profile: Профиль внешнего API-провайдера.
+        allow_no_auth: Допустимо ли соединение без ключа (явно `no_auth` или
+            loopback-адрес локальной модели).
 
     Returns:
-        Ключ доступа.
+        Ключ доступа; для допустимого no-auth соединения — placeholder, который
+        не сохраняется в конфиге и не раскрывается в логах.
 
     Raises:
-        ProviderConfigError: Если ключ не задан ни в конфиге, ни в окружении.
+        ProviderConfigError: Если ключ не задан и соединение требует auth.
     """
+    key = _optional_api_key(profile, allow_no_auth=allow_no_auth)
+    return key if key is not None else SecretStr(cast('Any', _NO_AUTH_PLACEHOLDER))
+
+
+def _optional_api_key(profile: ApiProviderProfile, *, allow_no_auth: bool = False) -> SecretStr | None:
+    """Вернуть ключ профиля либо `None` для допустимого no-auth соединения."""
     if profile.api_key is not None:
-        return profile.api_key
+        raw = profile.api_key.get_secret_value().strip()
+        if raw:
+            return profile.api_key
+
+    credential_ref = profile.credential_ref.strip()
+    if credential_ref:
+        raw = os.getenv(credential_ref)
+        if raw and raw.strip():
+            return SecretStr(raw.strip())
 
     env_var = api_key_env_var(profile.provider_kind)
     raw = os.getenv(env_var) if env_var else None
-    if not raw:
-        raise ProviderConfigError(
-            f'Не задан api_key для провайдера {profile.provider_kind.value!r}: '
-            f'укажите его в конфиге или в переменной окружения {env_var}'
-        )
-    return SecretStr(raw)
+    if raw and raw.strip():
+        return SecretStr(raw.strip())
+    if allow_no_auth and (profile.no_auth or _is_loopback_base_url(profile.base_url)):
+        return None
+    source = credential_ref or env_var or 'credential_ref'
+    raise ProviderConfigError(
+        f'Не задан api_key для провайдера {profile.provider_kind.value!r}: '
+        f'укажите его в конфиге или в переменной окружения {source}'
+    )
+
+
+def _is_loopback_base_url(base_url: str | None) -> bool:
+    """Проверить, указывает ли endpoint профиля на loopback."""
+    if not base_url or not base_url.strip():
+        return False
+    host = (urlsplit(base_url.strip()).hostname or '').strip('[]').lower()
+    if host in {'localhost', '127.0.0.1', '::1'}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        _log.debug('хост не является IP-адресом', extra={'code': 'llm_host_not_ip'})
+        return False
+
+
+#: Placeholder для SDK, требующего формально непустой ключ no-auth соединения.
+_NO_AUTH_PLACEHOLDER = 'not-needed'
 
 
 def build_ollama(profile: ProviderProfile) -> BaseChatModel:
@@ -157,17 +198,10 @@ def build_ollama(profile: ProviderProfile) -> BaseChatModel:
         ProviderNotInstalledError: Если не установлен `langchain-ollama`.
     """
     local = _require_profile(profile, LocalProviderProfile)
-    try:
-        from langchain_ollama import ChatOllama  # noqa: PLC0415 - ленивый импорт интеграции
-    except ImportError as exc:
-        raise ProviderNotInstalledError('langchain-ollama', ProviderKind.OLLAMA.value) from exc
-
     managed = managed_values(local)
     reasoning = None if 'reasoning_effort' in local.omit else managed.get('reasoning_effort', local.reasoning)
-    kwargs = _drop_none(
+    extra = _drop_none(
         {
-            'model': local.model,
-            'base_url': local.base_url,
             'temperature': managed.get('temperature'),
             'top_p': managed.get('top_p'),
             'top_k': managed.get('top_k'),
@@ -178,10 +212,17 @@ def build_ollama(profile: ProviderProfile) -> BaseChatModel:
             'keep_alive': local.keep_alive,
             'reasoning': reasoning,
             'rate_limiter': resolve_rate_limiter(local),
-            'client_kwargs': {'timeout': local.timeout},
+            'validate_model_on_init': local.validate_model_on_init,
         }
     )
-    model = ChatOllama(validate_model_on_init=local.validate_model_on_init, **kwargs, **local.params)
+    model = build_protocol_chat_model(
+        ChatProtocol.OLLAMA,
+        model=local.model,
+        base_url=local.base_url,
+        timeout=local.timeout,
+        extra=extra,
+        params=local.params,
+    )
     if local.num_ctx is not None:
         # Профиль окна нужен суммаризации и context editing до кэширования модели.
         model.profile = {'max_input_tokens': int(local.num_ctx)}
@@ -242,9 +283,9 @@ def build_openai(profile: ProviderProfile) -> BaseChatModel:
         ProviderNotInstalledError: Если не установлен `langchain-openai`.
     """
     api = _require_profile(profile, ApiProviderProfile)
-    chat_openai = _import_chat_openai(ProviderKind.OPENAI)
     managed = managed_values(api)
-    kwargs = _drop_none(
+    api_key = _optional_api_key(api, allow_no_auth=True)
+    extra = _drop_none(
         {
             'temperature': managed.get('temperature'),
             'top_p': managed.get('top_p'),
@@ -254,20 +295,19 @@ def build_openai(profile: ProviderProfile) -> BaseChatModel:
             'max_tokens': managed.get('max_tokens'),
             'reasoning_effort': managed.get('reasoning_effort'),
             'verbosity': managed.get('verbosity'),
-            'base_url': api.base_url,
             'rate_limiter': resolve_rate_limiter(api),
         }
     )
-    return cast(
-        'BaseChatModel',
-        chat_openai(
-            model=api.model,
-            api_key=_resolve_api_key(api),
-            timeout=api.timeout,
-            max_retries=api.max_retries,
-            **kwargs,
-            **api.params,
-        ),
+    return build_protocol_chat_model(
+        ChatProtocol.OPENAI_CHAT,
+        model=api.model,
+        base_url=api.base_url or '',
+        api_key=api_key,
+        timeout=api.timeout,
+        max_retries=api.max_retries,
+        extra=extra,
+        params=api.params,
+        no_auth=api_key is None,
     )
 
 
@@ -331,9 +371,9 @@ def build_openai_compatible(profile: ProviderProfile) -> BaseChatModel:
         ProviderNotInstalledError: Если не установлен `langchain-openai`.
     """
     custom = _require_profile(profile, CustomProviderProfile)
-    chat_openai = _import_chat_openai(ProviderKind.OPENAI_COMPATIBLE)
     managed = managed_values(custom)
-    kwargs = _drop_none(
+    api_key = _optional_api_key(custom, allow_no_auth=True)
+    extra = _drop_none(
         {
             'temperature': managed.get('temperature'),
             'top_p': managed.get('top_p'),
@@ -346,20 +386,18 @@ def build_openai_compatible(profile: ProviderProfile) -> BaseChatModel:
             'rate_limiter': resolve_rate_limiter(custom),
         }
     )
-    if custom.default_headers:
-        kwargs['default_headers'] = dict(custom.default_headers)
-
-    return cast(
-        'BaseChatModel',
-        chat_openai(
-            model=custom.model,
-            api_key=_resolve_api_key(custom),
-            base_url=custom.base_url,
-            timeout=custom.timeout,
-            max_retries=custom.max_retries,
-            **kwargs,
-            **custom.params,
-        ),
+    headers = dict(custom.default_headers) if custom.default_headers else None
+    return build_protocol_chat_model(
+        ChatProtocol.OPENAI_CHAT,
+        model=custom.model,
+        base_url=custom.base_url,
+        api_key=api_key,
+        timeout=custom.timeout,
+        max_retries=custom.max_retries,
+        headers=headers,
+        extra=extra,
+        params=custom.params,
+        no_auth=api_key is None,
     )
 
 

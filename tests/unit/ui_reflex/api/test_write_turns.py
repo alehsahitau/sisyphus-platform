@@ -194,7 +194,7 @@ async def test_turn_uses_principal_not_body_user_id(make_client, auth_headers) -
     assert command.thread_id == CONVERSATION
     assert command.idempotency_key == 'k-1'
     assert command.modes == {'model': 'mistral:mistral-small', 'reasoning': 'high'}
-    assert command.run_secrets is None
+    assert not hasattr(command, 'run_secrets')
 
 
 async def test_turn_response_includes_required_credentials(make_client, auth_headers) -> None:
@@ -256,7 +256,7 @@ async def test_turn_does_not_recreate_tombstoned_conversation(make_client, auth_
 
 @pytest.mark.parametrize(
     'field_name',
-    ['user_id', 'thread_id', 'run_secrets', 'secrets', 'idempotency_key'],
+    ['user_id', 'thread_id', 'secrets', 'idempotency_key'],
 )
 async def test_turn_never_accepts_service_fields(make_client, auth_headers, field_name: str) -> None:
     """Владелец, контекст, секреты и ключ в теле запрещены всегда."""

@@ -23,7 +23,6 @@ from src.application.screening.service import ScreeningService
 from src.bootstrap.agents.user_agents import UserAgentProvider
 from src.bootstrap.factories import screening as screening_factory
 from src.infrastructure.config.screening import ScreeningConfig, ScreeningTaskSection
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
 from src.infrastructure.screening.fake import FakeScreeningModel
 from src.infrastructure.screening.gateway import ScreeningTaskDefinition, ToolScreeningGateway
 from src.infrastructure.screening.observer import ScreeningObserver
@@ -390,7 +389,7 @@ async def test_per_user_graph_inherits_screening_binding() -> None:
         return UserAgentProvider(
             registry=registry,
             service=cast('Any', _EmptyService()),
-            credentials=InMemoryMCPCredentialStore(),
+            secrets=None,
             builtin_providers=frozenset({'ollama'}),
             model_builder=lambda *_: ToolSupportingFakeModel(messages=iter([AIMessage(content='ok')])),
         )

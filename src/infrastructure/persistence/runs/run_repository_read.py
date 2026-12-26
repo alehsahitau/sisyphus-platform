@@ -5,9 +5,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from psycopg.types.json import Jsonb
-
 from src.application.events import RunStatus
+from src.infrastructure.persistence.runs.run_input_refs import refs_from_json, refs_to_json
 from src.infrastructure.persistence.runs.run_store_postgres import (
     _ACTIVE_STATUSES,
     _COLUMNS,
@@ -17,12 +16,13 @@ from src.infrastructure.persistence.runs.run_store_postgres import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from datetime import datetime
 
     from psycopg_pool import AsyncConnectionPool
 
     from src.application.runs.dto import RunEventRecord, RunRecord, RunSnapshot
+    from src.application.secrets.dto import RunSecretRef
 
 
 class _RunReadMixin:
@@ -157,7 +157,7 @@ class _RunReadMixin:
                 f"""
                 SELECT {_COLUMNS} FROM app.runs
                  WHERE user_id = %s
-                   AND execution_class <> 'research'
+                   AND execution_class NOT IN ('research', 'speculative_fork')
                  ORDER BY created_at DESC
                  LIMIT %s
                 """,
@@ -208,14 +208,13 @@ class _RunReadMixin:
         run_id: str,
         prompt: str,
         now: datetime,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
     ) -> bool:
-        """Сохранить входной ход и кратковременные секреты (prompt первого хода неизменяем).
+        """Сохранить входной ход и непрозрачные ссылки Secret Vault.
 
         Повторная доставка команды не перезаписывает prompt: worker мог захватить
-        запуск и исполнять его. Секреты дозаполняются, только пока запуск ещё
-        `accepted` и в строке их нет, чтобы поздняя доставка не воскрешала
-        уже очищенные ключи.
+        запуск и исполнять его. Ссылки дозаполняются, только пока запуск ещё
+        `accepted` и в строке их нет; значений секретов в строке нет никогда.
 
         Returns:
             `True`, если вход вставлен; `False`, если он уже существовал.
@@ -223,25 +222,24 @@ class _RunReadMixin:
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
                 """
-                INSERT INTO app.run_inputs (run_id, prompt, created_at, secrets)
+                INSERT INTO app.run_inputs (run_id, prompt, created_at, secret_refs)
                 VALUES (%s, %s, %s, %s)
                 ON CONFLICT (run_id) DO NOTHING
                 RETURNING run_id
                 """,
-                (run_id, prompt, now, Jsonb(dict(secrets)) if secrets else None),
+                (run_id, prompt, now, refs_to_json(secret_refs)),
             )
             if await cur.fetchone() is not None:
                 return True
-            if not secrets:
+            if not secret_refs:
                 return False
-            # Блокировка строки запуска сериализует дозапись секретов с claim:
-            # после захвата worker сам очищает ключи.
+            # Блокировка строки запуска сериализует дозапись снимка ссылок с claim.
             await cur.execute('SELECT status FROM app.runs WHERE run_id = %s FOR UPDATE', (run_id,))
             run = await cur.fetchone()
             if run is not None and run['status'] == RunStatus.ACCEPTED.value:
                 await cur.execute(
-                    'UPDATE app.run_inputs SET secrets = %s WHERE run_id = %s AND secrets IS NULL',
-                    (Jsonb(dict(secrets)), run_id),
+                    'UPDATE app.run_inputs SET secret_refs = %s WHERE run_id = %s AND secret_refs IS NULL',
+                    (refs_to_json(secret_refs), run_id),
                 )
             return False
 
@@ -252,27 +250,14 @@ class _RunReadMixin:
             row = await cur.fetchone()
         return str(row['prompt']) if row is not None else None
 
-    async def get_input_secrets(self, run_id: str) -> dict[str, str]:
-        """Вернуть кратковременные секреты запуска (до очистки worker'ом)."""
+    async def get_input_secret_refs(self, run_id: str) -> tuple[RunSecretRef, ...]:
+        """Вернуть непрозрачные ссылки Secret Vault запуска без значений."""
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute('SELECT secrets FROM app.run_inputs WHERE run_id = %s', (run_id,))
+            await cur.execute('SELECT secret_refs FROM app.run_inputs WHERE run_id = %s', (run_id,))
             row = await cur.fetchone()
-        if row is None or not row['secrets']:
-            return {}
-        return {str(key): str(value) for key, value in dict(row['secrets']).items()}
-
-    async def set_input_secrets(self, run_id: str, secrets: Mapping[str, str]) -> None:
-        """Дозаполнить секреты запуска перед resume."""
-        async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
-                'UPDATE app.run_inputs SET secrets = %s WHERE run_id = %s',
-                (Jsonb(dict(secrets)), run_id),
-            )
-
-    async def drop_input_secrets(self, run_id: str) -> None:
-        """Очистить секреты запуска, сохранив сам ход."""
-        async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute('UPDATE app.run_inputs SET secrets = NULL WHERE run_id = %s', (run_id,))
+        if row is None:
+            return ()
+        return refs_from_json(row['secret_refs'])
 
     async def delete_input(self, run_id: str) -> None:
         """Удалить входной ход запуска."""

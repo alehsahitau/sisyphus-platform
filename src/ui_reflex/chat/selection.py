@@ -94,7 +94,7 @@ class ModelSelectionMixin(rx.State, mixin=True):
     @rx.var
     def model_labels(self) -> list[str]:
         """Подписи моделей для селектора (Radix принимает только строки)."""
-        return chat_models.model_labels(self.model_options)
+        return chat_models.model_labels(self.model_options, self.locale)
 
     @rx.var
     def model_option_views(self) -> list[dict[str, str]]:
@@ -104,12 +104,12 @@ class ModelSelectionMixin(rx.State, mixin=True):
     @rx.var
     def selected_model_label(self) -> str:
         """Подпись выбранной модели для контролируемого селектора."""
-        return chat_models.selected_model_label(self.model_options, self.selected_model)
+        return chat_models.selected_model_label(self.model_options, self.selected_model, self.locale)
 
     @rx.var
     def selected_model_compact_label(self) -> str:
         """Короткая однострочная подпись выбранной модели для триггера параметров."""
-        return chat_models.compact_selected_model_label(self.model_options, self.selected_model)
+        return chat_models.compact_selected_model_label(self.model_options, self.selected_model, self.locale)
 
     @rx.var
     def selected_model_brand(self) -> str:
@@ -125,7 +125,7 @@ class ModelSelectionMixin(rx.State, mixin=True):
     def model_select_aria_label(self) -> str:
         """Доступное имя селектора модели: назначение и выбранная модель."""
         base = resolve('chat.model', self.locale)
-        label = chat_models.selected_model_label(self.model_options, self.selected_model).strip()
+        label = chat_models.selected_model_label(self.model_options, self.selected_model, self.locale).strip()
         return f'{base}: {label}' if label else base
 
     @rx.var
@@ -179,7 +179,7 @@ class ModelSelectionMixin(rx.State, mixin=True):
     @rx.event
     def select_model_label(self, label: str) -> None:
         """Выбрать модель по подписи из Radix-селектора."""
-        chat_models.select_model_by_label(self, label)
+        chat_models.select_model_by_label(self, label, locale=self.locale)
 
     @rx.event
     def set_selected_reasoning(self, value: str) -> None:

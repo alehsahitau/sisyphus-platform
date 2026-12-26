@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from src.application.memory_workspace.dto import CoreMemoryStatus
+from src.domain.security import Verdict, sanitize_untrusted_text, scan_text
 
 if TYPE_CHECKING:
     from src.application.memory_workspace.service import MemoryWorkspaceService
@@ -108,6 +109,28 @@ async def _read_context(service: MemoryWorkspaceService, user_id: str) -> FileMe
             text='',
             truncated=core.truncated,
         )
+    scan = scan_text(core.text)
+    if scan.verdict is not Verdict.ALLOW:
+        _log.error(
+            'ядро файловой памяти отклонено сканером',
+            extra={
+                'event': 'memory_injection_blocked',
+                'user_id': user_id,
+                'revision_id': core.active_revision,
+                'verdict': scan.verdict.value,
+                'rule_ids': list(scan.rule_ids),
+                'score': scan.score,
+                'error_type': 'InjectionBlocked',
+            },
+        )
+        return FileMemoryContext(
+            memory_revision=core.active_revision,
+            memory_epoch=None,
+            degradation_status=CoreMemoryStatus.UNAVAILABLE.value,
+            text='',
+            truncated=core.truncated,
+        )
+    text = sanitize_untrusted_text(core.text)
     epoch: int | None = None
     try:
         state = await service.get_state(user_id)
@@ -121,6 +144,6 @@ async def _read_context(service: MemoryWorkspaceService, user_id: str) -> FileMe
         memory_revision=core.active_revision,
         memory_epoch=epoch,
         degradation_status=status,
-        text=core.text,
+        text=text,
         truncated=core.truncated,
     )

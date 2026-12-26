@@ -17,8 +17,12 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from src.application.errors import InvalidCommandError, NotFoundError
+from src.application.llm.capabilities import DEFAULT_REASONING_EFFORT, REASONING_EFFORT_ORDER
+from src.application.llm.catalog import ProviderCatalog
 from src.application.llm.dto import (
+    AUTO_MODEL_ID,
     AddUserLLMProviderCommand,
+    AppProviderView,
     DeleteUserLLMProviderCommand,
     ModelCapability,
     ModelOptionView,
@@ -27,10 +31,16 @@ from src.application.llm.dto import (
     UserLLMProviderView,
 )
 from src.domain.llm_provider import (
+    LLMCompatibility,
     UserLLMProvider,
     normalize_compatibility,
+    validate_provider_id,
     validate_user_base_url,
 )
+from src.domain.llm_resolution import ModelPurpose, ProviderConnection, ProviderSource
+from src.domain.secret_bindings import llm_provider_binding_key
+from src.domain.secret_egress import secret_host_for_url
+from src.domain.secrets_vault import SecretScope, SecretVaultError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -41,6 +51,8 @@ if TYPE_CHECKING:
         UserLLMProviderRepositoryPort,
     )
     from src.application.llm.server_catalog import ServerProviderCatalog
+    from src.application.secrets.dto import UserSecretMetadata
+    from src.application.secrets.service import UserSecretsService
 
 __all__ = ['UserLLMProviderPolicy', 'UserLLMProviderService']
 
@@ -48,6 +60,9 @@ _log = logging.getLogger(__name__)
 
 #: Максимальная длина названия провайдера.
 _MAX_LABEL_CHARS = 60
+
+#: Идентификатор серверного провайдера стенда в селекторе (read-model).
+_SERVER_PROVIDER_ID = 'server'
 
 #: Максимальное число моделей в ручном списке.
 _MAX_MODELS = 50
@@ -86,6 +101,9 @@ class UserLLMProviderService:
         invalidate: Callable[[str], None] | None = None,
         server_catalog: ServerProviderCatalog | None = None,
         capability_resolver: ModelCapabilityResolverPort | None = None,
+        secrets: UserSecretsService | None = None,
+        auto_model_enabled: bool = False,
+        catalog: ProviderCatalog | None = None,
     ) -> None:
         """Собрать сервис.
 
@@ -100,6 +118,14 @@ class UserLLMProviderService:
             server_catalog: Серверный провайдер по умолчанию и его модели.
             capability_resolver: Резолвер метаданных модели для обогащения каталога
                 (offline, без сетевых запросов на каждый вызов).
+            secrets: Secret Vault service для ключей провайдеров; при `None`
+                ключи не сохраняются и не разрешаются.
+            auto_model_enabled: Добавлять ли синтетическую опцию auto-режима
+                CognitiveGearshift; это свойство режима, а не пользовательских
+                провайдеров.
+            catalog: Единый runtime-каталог app- и пользовательских соединений;
+                при `None` строится совместимый каталог из `builtin_models` и
+                `server_catalog` (старые тесты/встраивания).
         """
         self._repository = repository
         self._policy = policy or UserLLMProviderPolicy()
@@ -110,6 +136,70 @@ class UserLLMProviderService:
         self._invalidate = invalidate
         self._server_catalog = server_catalog
         self._capability_resolver = capability_resolver
+        self._secrets = secrets
+        self._auto_model_enabled = auto_model_enabled
+        self._catalog = catalog or self._build_legacy_catalog(
+            builtin_models=self._builtin_models,
+            server_catalog=server_catalog,
+        )
+
+    @property
+    def provider_catalog(self) -> ProviderCatalog:
+        """Вернуть единый каталог соединений, используемый сервисом и резолвером."""
+        return self._catalog
+
+    def _build_legacy_catalog(
+        self,
+        *,
+        builtin_models: Mapping[str, str],
+        server_catalog: ServerProviderCatalog | None,
+    ) -> ProviderCatalog:
+        """Построить каталог из старых аргументов конструктора."""
+        server_id = (
+            server_catalog.provider_id.strip().lower()
+            if server_catalog is not None and server_catalog.enabled
+            else _SERVER_PROVIDER_ID
+        )
+        connections: list[ProviderConnection] = []
+        for name, model in builtin_models.items():
+            provider_id = name.strip().lower()
+            if server_catalog is not None and server_catalog.enabled and provider_id == server_id:
+                continue
+            protocol = LLMCompatibility.OLLAMA if provider_id == 'ollama' else LLMCompatibility.OPENAI_CHAT
+            selected = model.strip()
+            connections.append(
+                ProviderConnection(
+                    provider_id=provider_id,
+                    source=ProviderSource.APP,
+                    label=provider_id,
+                    base_url='',
+                    protocol=protocol,
+                    default_model=selected,
+                    models=(selected,) if selected else (),
+                    requires_api_key=protocol is not LLMCompatibility.OLLAMA,
+                    no_auth=protocol is LLMCompatibility.OLLAMA,
+                )
+            )
+        if server_catalog is not None and server_catalog.enabled:
+            connections.append(
+                ProviderConnection(
+                    provider_id=server_id,
+                    source=ProviderSource.APP,
+                    label=server_catalog.label,
+                    base_url=server_catalog.base_url,
+                    protocol=LLMCompatibility.OPENAI_CHAT,
+                    default_model=server_catalog.default_model,
+                    models=server_catalog.cached(),
+                    requires_api_key=bool(server_catalog.api_key),
+                    credential_ref='LLM_SERVER_PROVIDER__API_KEY',
+                )
+            )
+        return ProviderCatalog(
+            app_connections=tuple(connections),
+            user_repository=self._repository,
+            user_providers_enabled=self._policy.enabled,
+            server_catalog=server_catalog,
+        )
 
     @property
     def policy(self) -> UserLLMProviderPolicy:
@@ -117,69 +207,157 @@ class UserLLMProviderService:
         return self._policy
 
     async def list_providers(self, *, user_id: str) -> list[UserLLMProviderView]:
-        """Вернуть провайдеров пользователя в порядке обновления."""
+        """Вернуть провайдеров пользователя с метаданными ключей Vault (без значений)."""
         actor = _require_user(user_id)
         providers = await self._repository.list_for_user(user_id=actor)
-        return [_view(item) for item in providers]
+        metadata = await self._secret_metadata_by_binding(actor)
+        return [
+            _view(
+                item,
+                secret=metadata.get(llm_provider_binding_key(item.provider_id)),
+            )
+            for item in providers
+        ]
+
+    async def _secret_metadata_by_binding(self, user_id: str) -> dict[str, UserSecretMetadata]:
+        """Прочитать метаданные ключей провайдеров одним owner-scoped запросом."""
+        if self._secrets is None:
+            return {}
+        try:
+            secrets = await self._secrets.list_secrets(user_id, include_revoked=False)
+        except Exception as exc:  # noqa: BLE001 - каталог не должен падать из-за Vault
+            _log.warning(
+                'каталог: метаданные ключей провайдеров недоступны',
+                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+            )
+            return {}
+        return {item.binding_key: item for item in secrets if item.scope is SecretScope.LLM_PROVIDER}
 
     async def catalog(self, *, user_id: str) -> list[ModelOptionView]:
         """Собрать модели для селектора: встроенные, пользовательские и провайдера стенда.
 
         Выключенная политика убирает пользовательские модели целиком: иначе
         сохранённый провайдер оставался бы выбираемым при запрете функции.
-        Метаданные обогащаются без сетевых запросов: для серверных моделей
-        берётся кэш `/models`, для остальных — offline-резолвер (manual/profile).
+        Синтетическая опция `auto` добавляется при включённом CognitiveGearshift
+        независимо от политики: это свойство серверного режима, а не
+        пользовательского каталога. Метаданные обогащаются без сетевых запросов:
+        для серверных моделей берётся кэш `/models`, для остальных — offline-резолвер
+        (manual/profile).
         """
         actor = _require_user(user_id)
-        options = list(
+        connections = await self._catalog.list_connections(
+            user_id=actor,
+            purpose=ModelPurpose.CHAT,
+        )
+        server_id = (
+            self._server_catalog.provider_id.strip().lower()
+            if self._server_catalog is not None and self._server_catalog.enabled
+            else _SERVER_PROVIDER_ID
+        )
+        app_builtin = [
+            item for item in connections if item.source is ProviderSource.APP and item.provider_id != server_id
+        ]
+        user_connections = [item for item in connections if item.source is ProviderSource.USER and self._policy.enabled]
+        server_connections = [
+            item for item in connections if item.source is ProviderSource.APP and item.provider_id == server_id
+        ]
+        app_models: list[tuple[ProviderConnection, str]] = []
+        seen_app_options: set[str] = set()
+        for connection in app_builtin:
+            for model in await self._catalog.models_for(connection):
+                option_id = f'{connection.provider_id}:{model}'
+                if option_id in seen_app_options:
+                    continue
+                seen_app_options.add(option_id)
+                app_models.append((connection, model))
+        # Capability для app-моделей может ходить в сеть с TTL-кэшем: собираем
+        # все пары конкурентно, а результат укладываем в порядке каталога.
+        options: list[ModelOptionView] = list(
             await asyncio.gather(
                 *(
-                    self._builtin_catalog_option(provider=name, model=model, label=f'{name} · {model}')
-                    for name, model in self._builtin_models.items()
+                    self._builtin_catalog_option(
+                        provider=connection.provider_id,
+                        model=model,
+                        label=f'{connection.label} · {model}',
+                    )
+                    for connection, model in app_models
                 )
             )
         )
-        if not self._policy.enabled:
-            return options
         preferred_taken = False
-        for provider in await self._repository.list_for_user(user_id=actor):
-            if not provider.enabled:
-                continue
-            for model in provider.model_choices():
+        for connection in user_connections:
+            for model in await self._catalog.models_for(connection):
                 # Основная модель провайдера — подсказка для селектора чата:
                 # явный выбор пользователя в чате её всё равно перекрывает.
-                preferred = not preferred_taken and model == provider.default_model
+                preferred = not preferred_taken and model == connection.default_model
                 preferred_taken = preferred_taken or preferred
                 options.append(
                     self._catalog_option(
-                        provider=provider.provider_id,
+                        provider=connection.provider_id,
                         model=model,
-                        label=f'{provider.label} · {model}',
+                        label=f'{connection.label} · {model}',
                         preferred=preferred,
                     )
                 )
-        if self._server_catalog is not None and self._server_catalog.enabled:
-            server = self._server_catalog
+        for connection in server_connections:
             taken = {item.id for item in options}
-            for model in await server.models():
-                if f'{server.provider_id}:{model}' in taken:
+            for model in await self._catalog.models_for(connection):
+                if f'{connection.provider_id}:{model}' in taken:
                     continue
                 # Модель провайдера стенда доступна всем: id собирается из имени
                 # профиля и модели, иначе чат не соберёт её в рантайме.
-                preferred = not preferred_taken and model == server.default_model
+                preferred = not preferred_taken and model == connection.default_model
                 preferred_taken = preferred_taken or preferred
-                descriptor = server.descriptor(model)
-                live = descriptor.capability if descriptor is not None else None
+                live = self._server_live_capability(provider=connection.provider_id, model=model)
                 options.append(
                     self._catalog_option(
-                        provider=server.provider_id,
+                        provider=connection.provider_id,
                         model=model,
-                        label=f'{server.label} · {model}',
+                        label=f'{connection.label} · {model}',
                         preferred=preferred,
                         live=live,
                     )
                 )
+        if self._auto_model_enabled and not any(item.id == AUTO_MODEL_ID for item in options):
+            options.insert(0, _auto_catalog_option())
         return options
+
+    async def available_app_providers(self, *, user_id: str) -> list[AppProviderView]:
+        """Вернуть app-провайдеров установки, доступных пользователю для чата.
+
+        Видимость совпадает с `purpose=chat`: выключенные соединения и
+        `user_selectable=false` не попадают, модели ограничены allowlist
+        соединения. Пользовательский репозиторий не читается: это read-model
+        только app-соединений. Серверный провайдер стенда показывается
+        отдельной карточкой настроек и сюда не входит. URL, ключи и ссылки на
+        источники ключей в DTO отсутствуют.
+        """
+        _require_user(user_id)
+        server_id = (
+            self._server_catalog.provider_id.strip().lower()
+            if self._server_catalog is not None and self._server_catalog.enabled
+            else _SERVER_PROVIDER_ID
+        )
+        providers: list[AppProviderView] = []
+        for connection in self._catalog.app_connections():
+            if connection.source is not ProviderSource.APP:
+                continue
+            if not connection.enabled or not connection.user_selectable:
+                continue
+            if connection.provider_id == server_id:
+                continue
+            models = tuple(await self._catalog.models_for(connection))
+            if not models:
+                continue
+            providers.append(
+                AppProviderView(
+                    provider_id=connection.provider_id,
+                    label=connection.label or connection.provider_id,
+                    default_model=connection.default_model,
+                    models=models,
+                )
+            )
+        return providers
 
     async def _builtin_catalog_option(
         self,
@@ -290,11 +468,14 @@ class UserLLMProviderService:
             return live or ModelCapability()
 
     def _effective_model(self, *, provider: str, model: str) -> str:
-        """Вернуть выбранную модель либо модель профиля по умолчанию."""
+        """Вернуть выбранную модель либо модель соединения по умолчанию."""
         selected = model.strip()
         if selected:
             return selected
         norm_provider = provider.strip().lower()
+        connection = self._catalog.app_connection(norm_provider)
+        if connection is not None and connection.default_model.strip():
+            return connection.default_model.strip()
         if (
             self._server_catalog is not None
             and self._server_catalog.enabled
@@ -306,16 +487,20 @@ class UserLLMProviderService:
     def server_provider(self) -> ServerProviderView | None:
         """Вернуть серверного провайдера стенда и кэш его моделей.
 
-        Сетевого запроса нет: настройки открываются на том, что уже загружено.
+        Поля берутся из того же runtime-каталога, что и выбор модели; сетевого
+        запроса нет — настройки открываются на уже загруженных данных.
         """
         catalog = self._server_catalog
         if catalog is None or not catalog.enabled:
             return None
+        connection = self._catalog.server_connection()
+        if connection is None:
+            return None
         return ServerProviderView(
-            provider_id=catalog.provider_id,
-            label=catalog.label,
-            base_url=catalog.base_url,
-            default_model=catalog.default_model,
+            provider_id=connection.provider_id,
+            label=connection.label,
+            base_url=connection.base_url,
+            default_model=connection.default_model,
             models=catalog.cached(),
         )
 
@@ -330,16 +515,111 @@ class UserLLMProviderService:
             return ()
         return await (catalog.refresh() if refresh else catalog.models())
 
-    async def probe(self, *, user_id: str, provider_id: str, api_key: str) -> tuple[bool | None, str]:
-        """Проверить ключ провайдера, не раскрывая его наружу.
+    async def save_key(self, *, user_id: str, provider_id: str, api_key: str) -> None:
+        """Сохранить ключ провайдера в Secret Vault (write-only, без возврата значения).
 
         Raises:
             NotFoundError: Провайдер не принадлежит пользователю.
+            InvalidCommandError: Пустой ключ, Vault недоступен или KEK не настроен.
+        """
+        actor = _require_user(user_id)
+        provider = await self._require_owned(actor, provider_id)
+        value = api_key.strip() if isinstance(api_key, str) else ''
+        if not value:
+            raise InvalidCommandError('Ключ провайдера не может быть пустым.')
+        if self._secrets is None:
+            raise InvalidCommandError('Secret Vault недоступен в этой конфигурации.')
+        try:
+            host = secret_host_for_url(provider.base_url)
+            await self._secrets.save_secret(
+                actor,
+                scope=SecretScope.LLM_PROVIDER,
+                binding_key=llm_provider_binding_key(provider.provider_id),
+                value=value,
+                allowed_hosts=(host,),
+            )
+        except SecretVaultError as exc:
+            _log.warning(
+                'ключ провайдера не сохранён',
+                extra={
+                    'user_id': actor,
+                    'provider_id': provider.provider_id,
+                    'error_type': type(exc).__name__,
+                },
+            )
+            raise InvalidCommandError('Не удалось сохранить ключ провайдера.') from exc
+        self._invalidate_user(actor)
+
+    async def clear_key(self, *, user_id: str, provider_id: str) -> bool:
+        """Отозвать сохранённый ключ провайдера в Secret Vault.
+
+        Raises:
+            NotFoundError: Провайдер не принадлежит пользователю.
+            InvalidCommandError: Secret Vault недоступен.
+        """
+        actor = _require_user(user_id)
+        provider = await self._require_owned(actor, provider_id)
+        if self._secrets is None:
+            raise InvalidCommandError('Secret Vault недоступен в этой конфигурации.')
+        try:
+            revoked = await self._secrets.revoke_by_binding(
+                actor,
+                scope=SecretScope.LLM_PROVIDER,
+                binding_key=llm_provider_binding_key(provider.provider_id),
+            )
+        except SecretVaultError as exc:
+            _log.warning(
+                'ключ провайдера не отозван',
+                extra={
+                    'user_id': actor,
+                    'provider_id': provider.provider_id,
+                    'error_type': type(exc).__name__,
+                },
+            )
+            raise InvalidCommandError('Не удалось удалить ключ провайдера.') from exc
+        if revoked:
+            self._invalidate_user(actor)
+        return revoked
+
+    async def probe(self, *, user_id: str, provider_id: str) -> tuple[bool | None, str]:
+        """Проверить сохранённый ключ провайдера; значение не покидает Vault.
+
+        Ключ разрешается server-side по привязке владельца и egress-хосту
+        `base_url`; при отсутствии/отзыве ключа сетевой probe не выполняется.
+
+        Raises:
+            NotFoundError: Провайдер не принадлежит пользователю.
+            SecretEgressViolationError: Хост `base_url` не разрешён для секрета.
         """
         actor = _require_user(user_id)
         provider = await self._require_owned(actor, provider_id)
         if self._probe is None:
             return None, 'Проверка ключа недоступна в этой конфигурации.'
+        api_key = ''
+        if provider.compatibility.requires_api_key:
+            if self._secrets is None:
+                return False, 'missing_key'
+            try:
+                resolved = await self._secrets.resolve_for_binding(
+                    actor,
+                    scope=SecretScope.LLM_PROVIDER,
+                    binding_key=llm_provider_binding_key(provider.provider_id),
+                    target_url=provider.base_url,
+                )
+            except (SecretVaultError, ValueError) as exc:
+                error_type = type(exc).__name__
+                if error_type == 'SecretEgressViolationError':
+                    raise
+                _log.warning(
+                    'probe: ключ провайдера недоступен',
+                    extra={
+                        'user_id': actor,
+                        'provider_id': provider.provider_id,
+                        'error_type': error_type,
+                    },
+                )
+                return False, 'missing_key'
+            api_key = resolved.reveal()
         return await self._probe.probe(provider, api_key=api_key)
 
     async def add(self, command: AddUserLLMProviderCommand) -> UserLLMProviderView:
@@ -364,9 +644,15 @@ class UserLLMProviderService:
         existing = await self._repository.list_for_user(user_id=actor)
         if len(existing) >= self._policy.max_providers_per_user:
             raise InvalidCommandError(f'Достигнут лимит провайдеров: {self._policy.max_providers_per_user}.')
+        try:
+            provider_id = validate_provider_id(str(self._id_factory()))
+        except ValueError as exc:
+            raise InvalidCommandError(str(exc)) from exc
+        if self._catalog.is_reserved(provider_id):
+            raise InvalidCommandError('Идентификатор провайдера зарезервирован за соединением установки.')
         now = self._clock()
         provider = UserLLMProvider(
-            provider_id=str(self._id_factory()),
+            provider_id=provider_id,
             user_id=actor,
             label=label,
             base_url=base_url,
@@ -426,6 +712,24 @@ class UserLLMProviderService:
         deleted = await self._repository.delete(user_id=actor, provider_id=command.provider_id)
         if not deleted:
             raise NotFoundError('Провайдер не найден.')
+        if self._secrets is not None:
+            try:
+                await self._secrets.revoke_by_binding(
+                    actor,
+                    scope=SecretScope.LLM_PROVIDER,
+                    binding_key=llm_provider_binding_key(command.provider_id),
+                )
+            except Exception as exc:  # noqa: BLE001 - провайдер уже удалён, секрет чистим best-effort
+                _log.error(
+                    'секрет удалённого LLM-провайдера не отозван',
+                    extra={
+                        'user_id': actor,
+                        'provider_id': command.provider_id,
+                        'error_type': type(exc).__name__,
+                        'code': 'provider_secret_revoke_failed',
+                    },
+                    exc_info=True,
+                )
         _log.info(
             'пользовательский LLM-провайдер удалён',
             extra={'provider_id': command.provider_id, 'user_id': actor},
@@ -455,6 +759,25 @@ class UserLLMProviderService:
             raise InvalidCommandError('Пользовательские LLM-провайдеры выключены.')
 
 
+def _auto_catalog_option() -> ModelOptionView:
+    """Собрать синтетическую опцию auto-режима без ложных возможностей модели."""
+    return ModelOptionView(
+        id=AUTO_MODEL_ID,
+        label=AUTO_MODEL_ID,
+        preferred=False,
+        brand='',
+        context_window=None,
+        vision=None,
+        tools=None,
+        reasoning_supported=True,
+        reasoning_levels=tuple(level for level in REASONING_EFFORT_ORDER if level != DEFAULT_REASONING_EFFORT),
+        reasoning_default=DEFAULT_REASONING_EFFORT,
+        reasoning_toggle=False,
+        reasoning_budget=None,
+        reasoning_source='',
+    )
+
+
 def _normalize_models(default_model: str, models: tuple[str, ...]) -> tuple[str, ...]:
     """Нормализовать список моделей и поставить модель по умолчанию первой."""
     values = [default_model.strip(), *(item.strip() for item in models)]
@@ -466,8 +789,9 @@ def _normalize_models(default_model: str, models: tuple[str, ...]) -> tuple[str,
     return tuple(cleaned[:_MAX_MODELS])
 
 
-def _view(provider: UserLLMProvider) -> UserLLMProviderView:
-    """Собрать безопасное представление."""
+def _view(provider: UserLLMProvider, *, secret: UserSecretMetadata | None = None) -> UserLLMProviderView:
+    """Собрать безопасное представление с маской ключа из Vault."""
+    configured = secret is not None and secret.revoked_at is None
     return UserLLMProviderView(
         provider_id=provider.provider_id,
         label=provider.label,
@@ -478,6 +802,8 @@ def _view(provider: UserLLMProvider) -> UserLLMProviderView:
         allow_private=provider.allow_private,
         enabled=provider.enabled,
         requires_api_key=provider.requires_api_key,
+        key_configured=configured,
+        key_hint=secret.display_hint if configured and secret is not None else '',
         created_at=provider.created_at,
     )
 

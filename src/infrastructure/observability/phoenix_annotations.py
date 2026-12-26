@@ -22,9 +22,9 @@ import httpx
 from src.infrastructure.http.http_factory import create_single_shot_async_client
 
 if TYPE_CHECKING:
-    from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
     from src.application.conversations.ports import FeedbackAnnotationPort, RunTraceLookupPort
     from src.application.runs.ports import RunRepositoryPort
+    from src.infrastructure.config.observability import PhoenixTracingConfig
 
 _log = logging.getLogger(__name__)
 
@@ -158,14 +158,19 @@ class RepositoryRunTraceLookup:
 
 
 def build_feedback_annotation_adapters(
-    config: PhoenixTracingConfig,
+    config: Any,
     *,
     runs: RunRepositoryPort,
 ) -> tuple[FeedbackAnnotationPort, RunTraceLookupPort] | None:
     """Собрать пару annotator+lookup только при включённом трейсинге и opt-in флаге."""
-    if not (config.enabled and config.feedback_annotations_enabled):
+    effective = config
+    if hasattr(config, 'phoenix_compat') and not hasattr(config, 'collector_endpoint'):
+        if getattr(config, 'backend', 'phoenix') != 'phoenix':
+            return None
+        effective = config.phoenix_compat()
+    if not (effective.enabled and effective.feedback_annotations_enabled):
         return None
-    return PhoenixFeedbackAnnotator(config=config), RepositoryRunTraceLookup(runs=runs)
+    return PhoenixFeedbackAnnotator(config=effective), RepositoryRunTraceLookup(runs=runs)
 
 
 __all__ = [

@@ -44,6 +44,79 @@ DEGRADED_REASONS: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class GearshiftRequest:
+    """Запрос начального резолва CognitiveGearshift для приёма запуска.
+
+    Attributes:
+        run_id: Запуск, к бюджету которого относится вызов классификатора.
+        prompt: Только пользовательский текст; история, CV и секреты не входят.
+        baseline_provider: Провайдер baseline-выбора до решения передач.
+        baseline_model: Модель baseline-выбора до решения передач.
+        baseline_reasoning: Уровень reasoning до решения передач.
+        requested_model: Запрос пользователя по модели (`'auto'` для auto/best).
+        requested_reasoning: Запрос пользователя по reasoning (`'auto'` или явный).
+        requested_model_auto: Явный флаг auto-режима модели; при `None` выводится
+            из `requested_model`.
+        requested_reasoning_auto: Явный флаг auto-режима reasoning; при `None`
+            выводится из `requested_reasoning`.
+    """
+
+    run_id: str
+    prompt: str = ''
+    baseline_provider: str = ''
+    baseline_model: str = ''
+    baseline_reasoning: str = ''
+    requested_model: str = ''
+    requested_reasoning: str = ''
+    requested_model_auto: bool | None = None
+    requested_reasoning_auto: bool | None = None
+
+    def __post_init__(self) -> None:
+        """Канонизировать auto-флаги и запрошенные значения для порта."""
+        model_auto = self.requested_model_auto
+        if model_auto is None:
+            model_auto = self.requested_model.strip().lower() in {'auto', 'best'}
+        reasoning_auto = self.requested_reasoning_auto
+        if reasoning_auto is None:
+            reasoning_auto = self.requested_reasoning.strip().lower() == 'auto'
+        object.__setattr__(self, 'requested_model_auto', bool(model_auto))
+        object.__setattr__(self, 'requested_reasoning_auto', bool(reasoning_auto))
+        if not self.requested_model and model_auto:
+            object.__setattr__(self, 'requested_model', 'auto')
+        if not self.requested_reasoning and reasoning_auto:
+            object.__setattr__(self, 'requested_reasoning', 'auto')
+
+
+@dataclass(frozen=True, slots=True)
+class GearshiftResolution:
+    """Результат резолва CognitiveGearshift: resolved-модель/effort и передача.
+
+    Attributes:
+        gear: Выбранная передача (`''`, если машина передач не активна).
+        provider: Resolved-провайдер после выбора маршрута передачи.
+        model: Resolved-модель после выбора маршрута передачи.
+        reasoning: Resolved-уровень reasoning (effort передачи или baseline).
+        fallback: `True`, если сработал fail-open откат на baseline.
+        reason: Машинная причина решения (`resolved`, `disabled`, отказ статуса).
+        score: Оценка сложности `Score` в `[0, 2]` при успехе.
+        backend: Имя backend классификатора при вызове.
+        duration_ms: Длительность резолва/классификатора, миллисекунды.
+        error_type: Тип сбоя без текста промпта.
+    """
+
+    gear: str = ''
+    provider: str = ''
+    model: str = ''
+    reasoning: str = ''
+    fallback: bool = False
+    reason: str = ''
+    score: float | None = None
+    backend: str = ''
+    duration_ms: float = 0.0
+    error_type: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunRecord:
     """Долговременное состояние запуска (`app.runs`).
 
@@ -54,8 +127,14 @@ class RunRecord:
         user_id: Владелец запуска.
         agent_id: Разрешённый сервером агент.
         provider: Выбранный профиль провайдера (пусто — провайдер по умолчанию).
-        model: Выбранная модель (пусто — модель профиля по умолчанию).
-        reasoning: Уровень reasoning из клиентского пикера.
+        model: Разрешённая эффективная модель (не `'auto'`); пусто — профиль по умолчанию.
+        reasoning: Разрешённый эффективный уровень reasoning (не пользовательский
+            `'auto'`-пикер; значение `'auto'` означает профиль по умолчанию).
+        requested_model: Что выбрал пользователь: `'auto'` для auto/best либо
+            разрешённая явная модель.
+        requested_reasoning: Что выбрал пользователь: `'auto'` либо явный уровень.
+        gearshift_gear: Передача CognitiveGearshift на старте (`low`/`standard`/`high`
+            либо пусто — машина передач не активна: флаг выключен, не auto или fallback).
         goal_id: Цель, в рамках которой выпущен запуск; пусто — обычный ход.
         execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
         required_credentials: Несекретные имена ключей, которые клиент должен
@@ -77,8 +156,8 @@ class RunRecord:
         updated_at: Время последнего изменения записи.
         started_at: Время фактического старта исполнения.
         finished_at: Время терминального статуса.
-        trace_id: 32-hex trace id активного OTel-спана запуска для внешних
-            аннотаций Phoenix; `None`, если трейса нет. В публичный API не входит.
+        trace_id: 32-hex trace id активного OTel-спана запуска для внешней
+            аннотации оценки; `None`, если трейса нет. В публичный API не входит.
         trace_parent: W3C traceparent accept-спана (`00-<32hex>-<16hex>-<2hex>`)
             для связи worker-спанов с трейсом UI; `None`, если трейсинга не было.
         claim_latency_ms: Длительность операции claim текущей попытки в
@@ -114,6 +193,9 @@ class RunRecord:
     finished_at: datetime | None = None
     trace_id: str | None = None
     trace_parent: str | None = None
+    requested_model: str = ''
+    requested_reasoning: str = ''
+    gearshift_gear: str = ''
     claim_latency_ms: int | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -287,6 +369,8 @@ class RunMetrics:
         input_tokens: Входные токены по usage-метаданным.
         output_tokens: Выходные токены.
         total_tokens: Суммарные токены.
+        cache_read_tokens: Входные токены, прочитанные из prompt-кэша.
+        cache_creation_tokens: Входные токены, записанные в prompt-кэш.
         cost_usd: Стоимость по тарифу `config/llm.toml` (`None`, если тарифа нет).
         degraded_reason: Машинная причина деградации (`budget_finalize`, ...).
         queue_wait_ms: Ожидание в очереди от приёма до claim.
@@ -308,6 +392,8 @@ class RunMetrics:
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
     cost_usd: float | None = None
     degraded_reason: str | None = None
     queue_wait_ms: int = 0
@@ -318,6 +404,11 @@ class RunMetrics:
     finalize_ms: int = 0
     checkpoint_ms: int | None = None
     checkpoint_bytes: int | None = None
+
+    @property
+    def cache_hit_ratio(self) -> float:
+        """Вернуть долю кэшированного входа `cache_read_tokens / max(1, input_tokens)`."""
+        return self.cache_read_tokens / max(1, self.input_tokens)
 
     @classmethod
     def from_terminal_payload(  # noqa: PLR0913 - контракт метрик собран из именованных полей
@@ -348,6 +439,8 @@ class RunMetrics:
             input_tokens=_int(usage_map.get('input_tokens')),
             output_tokens=_int(usage_map.get('output_tokens')),
             total_tokens=_int(usage_map.get('total_tokens')),
+            cache_read_tokens=_cache_tokens(usage_map, read=True),
+            cache_creation_tokens=_cache_tokens(usage_map, read=False),
             cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
             degraded_reason=_optional_str(payload.get('degraded_reason')),
             queue_wait_ms=max(0, queue_wait_ms),
@@ -406,8 +499,32 @@ def _optional_int(value: object) -> int | None:
     return None
 
 
+def _cache_tokens(usage: dict[str, Any], *, read: bool) -> int:
+    """Извлечь cache-токены из нормализованного usage или вложенных деталей провайдера."""
+    direct_key = 'cache_read_tokens' if read else 'cache_creation_tokens'
+    generic_key = 'cache_read' if read else 'cache_creation'
+    value = _int(usage.get(direct_key))
+    if value:
+        return value
+    value = _int(usage.get(generic_key))
+    if value:
+        return value
+    details = usage.get('input_token_details')
+    if not isinstance(details, dict):
+        return 0
+    for name, raw in details.items():
+        normalized = str(name).lower()
+        if normalized == generic_key or normalized.endswith(f'_{generic_key}'):
+            value += _int(raw)
+    if not read and value == 0:
+        value = _int(details.get('ephemeral_5m_input_tokens')) + _int(details.get('ephemeral_1h_input_tokens'))
+    return value
+
+
 __all__ = [
     'DEGRADED_REASONS',
+    'GearshiftRequest',
+    'GearshiftResolution',
     'ResumePlan',
     'RunEventRecord',
     'RunLease',

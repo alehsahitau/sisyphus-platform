@@ -387,7 +387,7 @@ class PostgresMemoryCurationJobRepository:
                              FROM app.runs AS r
                             WHERE r.user_id = u.user_id
                               AND r.status = 'completed'
-                              AND r.execution_class <> 'research'
+                              AND r.execution_class NOT IN ('research', 'speculative_fork')
                               AND NOT EXISTS (
                                   SELECT 1
                                     FROM app.conversations AS c
@@ -462,7 +462,7 @@ class PostgresMemoryCurationJobRepository:
                   FROM app.runs AS r
                  WHERE r.user_id = %s
                    AND r.status = 'completed'
-                   AND r.execution_class <> 'research'
+                   AND r.execution_class NOT IN ('research', 'speculative_fork')
                    AND r.created_at <= %s
                    AND NOT EXISTS (
                        SELECT 1
@@ -782,7 +782,7 @@ class PostgresMemoryCurationJobRepository:
                   LEFT JOIN app.memory_workspace_state AS s ON s.user_id = r.user_id
                  WHERE r.user_id = %s
                    AND r.status = 'completed'
-                   AND r.execution_class <> 'research'
+                   AND r.execution_class NOT IN ('research', 'speculative_fork')
                    AND NOT EXISTS (
                        SELECT 1
                          FROM app.conversations AS c

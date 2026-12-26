@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
 from src.bootstrap.container import (
     AppContainer,
     bootstrap_app_container,
@@ -19,6 +18,12 @@ from src.bootstrap.container import (
     reset_app_container,
 )
 from src.bootstrap.factories.storage import bootstrap_persistence, build_postgres_storage
+from src.bootstrap.observability import (
+    setup_observability,
+    setup_tracing,
+    shutdown_observability,
+    shutdown_tracing,
+)
 
 if TYPE_CHECKING:
     from src.agent_core.registry import AgentRegistry
@@ -49,6 +54,8 @@ __all__ = [
     'create_bootstrap_container',
     'get_app_container',
     'reset_app_container',
+    'setup_observability',
     'setup_tracing',
+    'shutdown_observability',
     'shutdown_tracing',
 ]

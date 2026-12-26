@@ -31,10 +31,18 @@ def test_defaults_match_contract_and_disable_master_flag() -> None:
     assert config.inbox_max_items == 50
     assert config.user_skills_enabled is True
     assert config.product_memory_enabled is True
+    assert config.skill_curator_enabled is False
+    assert config.skill_curator_schedule_days == 30
+    assert config.skill_curator_scan_seconds == 3600.0
+    assert config.skill_curator_lease_seconds == 1800.0
+    assert config.skill_proposal_max_sources == 5
+    assert config.skill_proposal_max_per_job == 5
+    assert config.skill_automode_max_applied_per_job == 1
     assert config.memory_active is False
     assert config.curator_active is False
     assert config.user_skills_active is False
     assert config.product_memory_active is False
+    assert config.skill_curator_active is False
 
 
 def test_no_config_file_for_defaults() -> None:
@@ -71,6 +79,13 @@ def test_disabled_master_flag_is_not_an_error() -> None:
         curator_enabled=True,
         user_skills_enabled=True,
         product_memory_enabled=True,
+        skill_curator_enabled=False,
+        skill_curator_schedule_days=30,
+        skill_curator_scan_seconds=3600.0,
+        skill_curator_lease_seconds=1800.0,
+        skill_proposal_max_sources=5,
+        skill_proposal_max_per_job=5,
+        skill_automode_max_applied_per_job=1,
     )
 
     assert config.curator_active is False
@@ -90,6 +105,12 @@ def test_disabled_master_flag_is_not_an_error() -> None:
         ('max_memory_file_bytes', 0),
         ('core_max_chars', 0),
         ('inbox_max_items', 0),
+        ('skill_curator_schedule_days', 0),
+        ('skill_curator_scan_seconds', 0),
+        ('skill_curator_lease_seconds', 0),
+        ('skill_proposal_max_sources', 0),
+        ('skill_proposal_max_per_job', 0),
+        ('skill_automode_max_applied_per_job', -1),
     ],
 )
 def test_non_positive_limits_are_rejected(field: str, value: int) -> None:
@@ -120,5 +141,12 @@ def test_to_policy_roundtrip() -> None:
         inbox_max_items=50,
         user_skills_enabled=True,
         product_memory_enabled=True,
+        skill_curator_enabled=False,
+        skill_curator_schedule_days=30,
+        skill_curator_scan_seconds=3600.0,
+        skill_curator_lease_seconds=1800.0,
+        skill_proposal_max_sources=5,
+        skill_proposal_max_per_job=5,
+        skill_automode_max_applied_per_job=1,
     )
     assert policy.curator_active is True

@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     from typing import Protocol
 
     from src.application.identity.ports import AccountDataPort, DeletionLedgerPort
-    from src.application.mcp.ports import MCPCredentialStorePort
     from src.application.shared.ports import AgentRuntimeCachePort
     from src.domain.ports.contracts import ObjectStorePort
 
@@ -41,19 +40,18 @@ class DeleteAccountUseCase:
         account_data: AccountDataPort,
         ledger: DeletionLedgerPort,
         runtime_cache: AgentRuntimeCachePort | None = None,
-        credentials: MCPCredentialStorePort | None = None,
         objects: ObjectStorePort | None = None,
         workspaces: WorkspaceCleanupPort | None = None,
     ) -> None:
         """Собрать сценарий.
 
         Args:
-            account_data: Удаление прикладных данных владельца.
+            account_data: Удаление прикладных данных владельца (включая
+                `app.user_secrets` по реестру удаления и каскаду FK).
             ledger: Внешний реестр удалений вне восстанавливаемого окна БД.
                 Запись в него обязательна до удаления данных.
             runtime_cache: Кэш графов; после удаления он не должен хранить
                 пользователя с доступом к внешним инструментам.
-            credentials: Сессионные ключи MCP, привязанные к аккаунту.
             objects: Внешнее объектное хранилище; после удаления строк объекты
                 аккаунта удаляются по префиксу (сбой не отменяет удаление).
             workspaces: Материализованные sandbox-workspace-ы; удаляются
@@ -62,7 +60,6 @@ class DeleteAccountUseCase:
         self._account_data = account_data
         self._ledger = ledger
         self._runtime_cache = runtime_cache
-        self._credentials = credentials
         self._objects = objects
         self._workspaces = workspaces
 
@@ -71,7 +68,7 @@ class DeleteAccountUseCase:
 
         Сначала фиксируется запись во внешнем реестре удалений, затем данные
         удаляются в PostgreSQL. Такой порядок позволяет после restore бэкапа
-        или PITR повторить удаление по реестру. Сбой очистки кэша или ключей
+        или PITR повторить удаление по реестру. Сбой очистки кэша
         не отменяет удаление и не должен выглядеть как неуспех сценария.
 
         Raises:
@@ -117,15 +114,6 @@ class DeleteAccountUseCase:
             except Exception as exc:  # noqa: BLE001 - данные аккаунта уже удалены
                 _log.error(
                     'кэш графов удалённого аккаунта не сброшен',
-                    extra={'user_id': user_id, 'error_type': type(exc).__name__},
-                    exc_info=True,
-                )
-        if self._credentials is not None:
-            try:
-                await self._credentials.clear_user(user_id)
-            except Exception as exc:  # noqa: BLE001 - данные аккаунта уже удалены
-                _log.error(
-                    'сессионные ключи удалённого аккаунта не очищены',
                     extra={'user_id': user_id, 'error_type': type(exc).__name__},
                     exc_info=True,
                 )

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
     from src.application.conversations.dto import FinalReply
     from src.application.runs.dto import RunEventRecord, RunMetrics, RunRecord
+    from src.infrastructure.persistence.pg_notify import PgNotifyPublisher
 
 
 class PostgresRunFinalizer:
@@ -54,9 +55,15 @@ class PostgresRunFinalizer:
     #: Закрывает остаток очереди сообщений той же терминальной транзакцией.
     cancels_pending_messages = True
 
-    def __init__(self, *, pool: AsyncConnectionPool[Any]) -> None:
+    def __init__(
+        self,
+        *,
+        pool: AsyncConnectionPool[Any],
+        notify: PgNotifyPublisher | None = None,
+    ) -> None:
         """Собрать финализатор поверх общего пула."""
         self._pool = pool
+        self._notify = notify
 
     async def finalize(  # noqa: PLR0913 - контракт финала собран из именованных полей
         self,
@@ -98,7 +105,7 @@ class PostgresRunFinalizer:
                 details={'run_id': run_id},
             ) from exc
 
-    async def _finalize_once(  # noqa: PLR0913 - контракт финала собран из именованных полей
+    async def _finalize_once(  # noqa: C901, PLR0913 - контракт финала собран из именованных полей
         self,
         *,
         run_id: str,
@@ -288,4 +295,12 @@ class PostgresRunFinalizer:
                         'Не удалось записать финальный ответ вместе с terminal run.',
                         details={'run_id': run_id},
                     ) from exc
+            if self._notify is not None:
+                await self._notify.emit(
+                    cur,
+                    user_id=str(owner['user_id']),
+                    kind='run.terminal' if finished else 'run.status',
+                    entity_id=run_id,
+                    seq=max(0, actual_seq),
+                )
         return _to_record(row)

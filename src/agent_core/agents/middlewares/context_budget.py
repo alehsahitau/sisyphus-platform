@@ -48,6 +48,28 @@ def resolve_context_window(model: BaseChatModel | None, explicit: int | None = N
     return profile_max_input_tokens(model)
 
 
+#: Бюджет дословного хвоста `tail_mode='lean'` как доля окна модели и его границы.
+LEAN_TAIL_FRACTION = 0.025
+LEAN_TAIL_MIN_TOKENS = 4000
+LEAN_TAIL_MAX_TOKENS = 20000
+#: Разумный fallback, когда окно модели неизвестно.
+LEAN_TAIL_FALLBACK_TOKENS = 8000
+
+
+def lean_tail_token_limit(context_window: int | None) -> int:
+    """Вернуть токенный предел дословного хвоста `lean`.
+
+    При известном окне это `clamp(0.025 * window, 4000, 20000)`; без окна —
+    фиксированный `LEAN_TAIL_FALLBACK_TOKENS`. Отрицательное окно отклоняется.
+    """
+    if context_window is None:
+        return LEAN_TAIL_FALLBACK_TOKENS
+    if context_window <= 0:
+        raise ValueError(f'context_window={context_window} должен быть положительным')
+    scaled = int(context_window * LEAN_TAIL_FRACTION)
+    return max(LEAN_TAIL_MIN_TOKENS, min(LEAN_TAIL_MAX_TOKENS, scaled))
+
+
 def token_thresholds(
     context_window: int,
     *,

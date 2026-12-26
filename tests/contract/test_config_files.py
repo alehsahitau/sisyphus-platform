@@ -34,10 +34,15 @@ from src.infrastructure.config.decision_models import DecisionModelsConfig
 from src.infrastructure.config.features import FeatureConfig, FeatureState
 from src.infrastructure.config.file_memory import FileMemoryConfig
 from src.infrastructure.config.i18n import I18nConfig
+from src.infrastructure.config.injection_scanner import InjectionScannerConfig
+from src.infrastructure.config.listen_notify import ListenNotifyConfig
+from src.infrastructure.config.observability import ObservabilityConfig
 from src.infrastructure.config.reflex import ReflexSettings
 from src.infrastructure.config.runtime_env import RuntimeEnvConfig
 from src.infrastructure.config.screening import ScreeningConfig
+from src.infrastructure.config.secrets_vault import SecretsVaultConfig
 from src.infrastructure.config.speech import SpeechConfig
+from src.infrastructure.config.spend_limits import SpendLimitsConfig
 from src.infrastructure.config.storage import StorageConfig
 from src.infrastructure.config.support import SupportConfig
 from src.infrastructure.config.ui import UiConfig
@@ -84,6 +89,7 @@ _SKIPS_TYPO_CHECK = frozenset({I18nConfig})
 _CLASSES = (
     AgentRuntimeConfig,
     PhoenixTracingConfig,
+    ObservabilityConfig,
     HarnessConfig,
     MCPConfig,
     LLMConfig,
@@ -99,7 +105,11 @@ _CLASSES = (
     SearchConfig,
     DecisionModelsConfig,
     ScreeningConfig,
+    SecretsVaultConfig,
     SpeechConfig,
+    SpendLimitsConfig,
+    InjectionScannerConfig,
+    ListenNotifyConfig,
     StorageConfig,
     I18nConfig,
     SupportConfig,
@@ -129,6 +139,8 @@ _FOREIGN_ENV_PREFIXES = (
     'LLM_',
     'PERSISTENCE_',
     'FILE_MEMORY_',
+    'INJECTION_SCANNER_',
+    'LISTEN_NOTIFY_',
     'FEATURES_',
     'SISYPHUS_UI_',
     'SISYPHUS_REFLEX_',
@@ -139,11 +151,14 @@ _FOREIGN_ENV_PREFIXES = (
     'MASK_',
     'SEARCH_',
     'PHOENIX_',
+    'OBSERVABILITY_',
     'STORAGE_',
     'SCREENING_',
+    'SECRETS_VAULT_',
     'DECISION_MODELS_',
     'SUPPORT_',
     'SANDBOX_',
+    'SPEND_LIMITS_',
     'DATABASE_URL',
     'EXA_API_KEY',
 )
@@ -519,6 +534,10 @@ def test_harness_section_has_no_unread_fields() -> None:
         'base_system_prompt',
         'system_prompt_suffix',
         'tool_description_overrides',
+        'prompt_cache_mode',
+        'prompt_cache_ttl',
+        'prompt_cache_min_tokens',
+        'prompt_cache_user_prefix_enabled',
     }
 
 

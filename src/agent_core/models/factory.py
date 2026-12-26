@@ -52,6 +52,8 @@ from src.infrastructure.http.http_factory import create_async_http_factory
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from langchain_core.language_models import BaseChatModel
 
 _log = get_logger(__name__)
@@ -113,6 +115,64 @@ def get_chat_model(
     """
     resolved_config = config or LLMConfig.load()
     name = (provider or resolved_config.default_provider).strip().lower()
+    return _get_or_build_chat_model(resolved_config, name, cache=cache, overrides=overrides)
+
+
+def get_chat_model_for_target(
+    provider: str,
+    *,
+    config: LLMConfig | None = None,
+    model: str = '',
+    api_key: str | SecretStr | None = None,
+    cache: bool = True,
+    overrides: Mapping[str, Any] | None = None,
+) -> BaseChatModel:
+    """Собрать чат-модель для уже разрешённой цели модели.
+
+    Вызывается после `ModelResolver`: видимость/allowlist/credential проверены
+    резолвером, здесь только подставляются модель и ключ в профиль конфигурации
+    с сохранением каталога аргументов и кэша. Публичный `get_chat_model` остаётся
+    входом для остальных сценариев, но bootstrap-сборка идёт через эту функцию.
+
+    Args:
+        provider: Идентификатор разрешённого app-провайдера.
+        config: Готовый конфиг; при `None` используется `LLMConfig.load()`.
+        model: Итоговый идентификатор модели из резолвера.
+        api_key: Ключ на границе сборки клиента; пустой — профиль/env.
+        cache: Использовать ли кэш собранных экземпляров.
+        overrides: Дополнительные переопределения профиля.
+
+    Returns:
+        Экземпляр `BaseChatModel`.
+
+    Raises:
+        UnknownProviderError: Профиль не найден в конфигурации.
+        ProviderConfigError: Профиль или переопределения некорректны.
+        ProviderNotInstalledError: Не установлена интеграция LangChain.
+    """
+    resolved_config = config or LLMConfig.load()
+    name = provider.strip().lower()
+    merged: dict[str, Any] = dict(overrides or {})
+    if model.strip():
+        merged['model'] = model.strip()
+    if api_key:
+        merged['api_key'] = api_key
+    return _get_or_build_chat_model(
+        resolved_config,
+        name,
+        cache=cache and not bool(api_key),
+        overrides=merged,
+    )
+
+
+def _get_or_build_chat_model(
+    resolved_config: LLMConfig,
+    name: str,
+    *,
+    cache: bool,
+    overrides: Mapping[str, Any],
+) -> BaseChatModel:
+    """Применить переопределения профиля и вернуть модель с учётом кэша."""
     base = resolved_config.profile(name)
     effective_model = str(overrides.get('model') or base.model)
     if not effective_model.strip():
@@ -120,7 +180,7 @@ def get_chat_model(
             f'Не задана модель для провайдера {name!r}: укажите model в config/llm.toml или LLM_{name.upper()}__MODEL'
         )
     entry = resolved_config.model_args(name, effective_model)
-    profile = _resolve_profile(base, entry, overrides)
+    profile = _resolve_profile(base, entry, dict(overrides))
 
     key = (name, _fingerprint(profile))
     if cache and key in _MODELS:

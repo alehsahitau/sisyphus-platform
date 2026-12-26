@@ -426,7 +426,16 @@ def _result_dialog() -> rx.Component:
 
 def _poll_trigger() -> rx.Component:
     """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` на видимой вкладке."""
-    return _visible_poll_trigger(ResearchTasksState.poll_research, poll_id='research', interval_ms=10_000)
+    component: rx.Component = rx.cond(
+        ResearchTasksState.notify_active,
+        _visible_poll_trigger(
+            ResearchTasksState.poll_research,
+            poll_id='research',
+            interval_ms=ResearchTasksState.notify_poll_ms,
+        ),
+        _visible_poll_trigger(ResearchTasksState.poll_research, poll_id='research', interval_ms=10_000),
+    )
+    return component
 
 
 def research_content() -> rx.Component:

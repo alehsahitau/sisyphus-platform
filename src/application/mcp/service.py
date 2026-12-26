@@ -1,10 +1,11 @@
 """Сценарии пользовательских MCP-коннекторов.
 
 Границы:
-    * ключ сервера приходит только в команде и никогда не пишется в БД/логи;
+    * ключ сервера сохраняется в Secret Vault и не пишется в БД-каталог/логи;
+      discovery получает только `SecretValue` после проверки egress-хоста;
     * сервер и инструмент проверяются на владельца (иначе `NotFoundError`);
-    * discovery выполняется до сохранения — пользователь сразу видит, что сервер
-      ответил, а не «добавлено, но не работает»;
+    * discovery выполняется до фиксации сервера, а при отказе только что
+      сохранённый секрет отзывается — «добавлено, но не работает» не остаётся;
     * ревизия/`schema_hash` — основа инвалидации кэша агента и защиты от подмены
       инструмента между подтверждением и вызовом.
 """
@@ -28,6 +29,7 @@ from src.application.mcp.dto import (
     MCPServerView,
     MCPToolView,
     RefreshUserMCPToolsCommand,
+    SaveUserMCPTokenCommand,
     SetMCPEgressCommand,
     SetMCPServerEnabledCommand,
     SetMCPToolEnabledCommand,
@@ -43,11 +45,16 @@ from src.domain.mcp import (
     normalize_server_name,
     validate_server_url,
 )
+from src.domain.secret_bindings import mcp_server_binding_key
+from src.domain.secret_egress import SecretEgressViolationError, secret_host_for_url
+from src.domain.secrets_vault import SecretScope, SecretVaultError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from src.application.mcp.ports import MCPDiscoveryPort, UserMCPRepositoryPort
+    from src.application.secrets.dto import SecretValue, UserSecretMetadata
+    from src.application.secrets.service import UserSecretsService
 
 __all__ = ['UserMCPPolicy', 'UserMCPService']
 
@@ -101,6 +108,7 @@ class UserMCPService:
         id_factory: Callable[[], str] | None = None,
         catalog_cache_ttl_sec: float = _CATALOG_CACHE_TTL_SEC,
         monotonic: Callable[[], float] | None = None,
+        secrets: UserSecretsService | None = None,
     ) -> None:
         """Собрать сервис.
 
@@ -112,6 +120,8 @@ class UserMCPService:
             id_factory: Генератор идентификаторов.
             catalog_cache_ttl_sec: TTL снимка каталога; `0` отключает кэш.
             monotonic: Часы для TTL (тесты).
+            secrets: Secret Vault service для токенов MCP; при `None` токены не
+                сохраняются и не разрешаются.
         """
         self._repository = repository
         self._discovery = discovery
@@ -120,6 +130,7 @@ class UserMCPService:
         self._id_factory = id_factory or (lambda: uuid4().hex)
         self._catalog_cache_ttl_sec = max(0.0, float(catalog_cache_ttl_sec))
         self._monotonic = monotonic or time.monotonic
+        self._secrets = secrets
         self._exposed_cache: dict[str, _ExposedCacheEntry] = {}
 
     @property
@@ -137,14 +148,72 @@ class UserMCPService:
             user_id=query.user_id,
             server_ids=[server.server_id for server in servers],
         )
-        return [_server_view(server, catalogs.get(server.server_id, [])) for server in servers]
+        metadata = await self._secret_metadata_by_binding(query.user_id)
+        return [
+            _server_view(
+                server,
+                catalogs.get(server.server_id, []),
+                secret=metadata.get(mcp_server_binding_key(server.server_id)),
+            )
+            for server in servers
+        ]
+
+    async def _secret_metadata_by_binding(self, user_id: str) -> dict[str, UserSecretMetadata]:
+        """Прочитать метаданные MCP-токенов владельца одним запросом (без значений)."""
+        if self._secrets is None:
+            return {}
+        try:
+            secrets = await self._secrets.list_secrets(user_id, include_revoked=False)
+        except Exception as exc:  # noqa: BLE001 - каталог не должен падать из-за Vault
+            _log.warning(
+                'MCP: метаданные токенов недоступны',
+                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+            )
+            return {}
+        return {item.binding_key: item for item in secrets if item.scope is SecretScope.USER_MCP}
+
+    async def _resolve_server_token(
+        self,
+        *,
+        user_id: str,
+        server: UserMCPServer,
+    ) -> tuple[SecretValue | None, tuple[str, ...]]:
+        """Разрешить активный токен сервера из Vault для egress на его URL.
+
+        Возвращает `(SecretValue, allowed_hosts)`; отсутствие активного секрета
+        — законный случай сервера без токена. Ошибка расшифровки/KEK и
+        нарушение egress хоста поднимаются типизированно до сети.
+        """
+        if self._secrets is None:
+            return None, ()
+        binding = mcp_server_binding_key(server.server_id)
+        metadata = await self._secrets.get_active_metadata(
+            user_id,
+            scope=SecretScope.USER_MCP,
+            binding_key=binding,
+        )
+        if metadata is None:
+            return None, ()
+        value = await self._secrets.resolve_for_binding(
+            user_id,
+            scope=SecretScope.USER_MCP,
+            binding_key=binding,
+            target_url=server.url,
+        )
+        return value, tuple(metadata.allowed_hosts)
 
     async def add_server(self, command: AddUserMCPServerCommand) -> MCPServerView:
-        """Проверить URL, выполнить discovery и сохранить сервер.
+        """Проверить URL, сохранить токен в Vault, выполнить discovery и сохранить сервер.
+
+        Токен из формы сохраняется в Secret Vault до discovery: discovery
+        получает только `SecretValue` и не держит сырое значение в состоянии.
+        Отказ discovery отзывает только что сохранённый секрет, чтобы не
+        оставался активный токен сервера, которого нет.
 
         Raises:
             InvalidCommandError: Флаг выключен, имя/URL некорректны или лимит.
             MCPUnavailableError: Сервер не ответил.
+            SecretEgressViolationError: Хост URL не разрешён для секрета.
         """
         self._require_enabled()
         _require_user(command.user_id)
@@ -159,10 +228,52 @@ class UserMCPService:
         servers = await self._repository.list_servers(user_id=command.user_id)
         if len(servers) >= self._policy.max_servers_per_user:
             raise InvalidCommandError(f'Достигнут лимит серверов: {self._policy.max_servers_per_user}.')
-        discovered = await self._discover(url=url, token=command.token)
+        server_id = str(uuid4())
+        token_text = str(command.token or '').strip()
+        saved_secret_id: str | None = None
+        secret_metadata: UserSecretMetadata | None = None
+        token: SecretValue | None = None
+        allowed_hosts: tuple[str, ...] = ()
+        secrets = self._secrets
+        if token_text:
+            if secrets is None:
+                raise InvalidCommandError('Secret Vault недоступен в этой конфигурации.')
+            try:
+                host = secret_host_for_url(url)
+                secret_metadata = await secrets.save_secret(
+                    command.user_id,
+                    scope=SecretScope.USER_MCP,
+                    binding_key=mcp_server_binding_key(server_id),
+                    value=token_text,
+                    allowed_hosts=(host,),
+                )
+            except (SecretVaultError, ValueError) as exc:
+                _log.warning(
+                    'MCP: токен нового сервера не сохранён',
+                    extra={'user_id': command.user_id, 'error_type': type(exc).__name__},
+                )
+                raise InvalidCommandError('Не удалось сохранить ключ сервера.') from exc
+            saved_secret_id = secret_metadata.secret_id
+            allowed_hosts = tuple(secret_metadata.allowed_hosts)
+        try:
+            if saved_secret_id is not None and secrets is not None:
+                token = await secrets.resolve_for_binding(
+                    command.user_id,
+                    scope=SecretScope.USER_MCP,
+                    binding_key=mcp_server_binding_key(server_id),
+                    target_url=url,
+                )
+            discovered = await self._discover(url=url, token=token, allowed_hosts=allowed_hosts)
+        except Exception:
+            await self._revoke_saved_secret_best_effort(
+                user_id=command.user_id,
+                secret_id=saved_secret_id,
+                server_id=server_id,
+            )
+            raise
         now = self._clock()
         server = UserMCPServer(
-            server_id=str(uuid4()),
+            server_id=server_id,
             user_id=command.user_id,
             name=name,
             url=url,
@@ -172,28 +283,81 @@ class UserMCPService:
             created_at=now,
             updated_at=now,
         )
-        stored = await self._repository.create_server(server)
-        tools = _tools_from_discovery(user_id=command.user_id, server_id=stored.server_id, discovered=discovered)
-        await self._repository.replace_tools(user_id=command.user_id, server_id=stored.server_id, tools=tools)
+        try:
+            stored = await self._repository.create_server(server)
+            tools = _tools_from_discovery(
+                user_id=command.user_id,
+                server_id=stored.server_id,
+                discovered=discovered,
+            )
+            await self._repository.replace_tools(user_id=command.user_id, server_id=stored.server_id, tools=tools)
+        except Exception:
+            await self._revoke_saved_secret_best_effort(
+                user_id=command.user_id,
+                secret_id=saved_secret_id,
+                server_id=server_id,
+            )
+            raise
         self.invalidate(command.user_id)
         _log.info(
             'MCP-сервер добавлен',
             extra={'server_id': stored.server_id, 'count': len(tools), 'user_id': command.user_id},
         )
-        return _server_view(stored, tools)
+        return _server_view(stored, tools, secret=secret_metadata)
+
+    async def _revoke_saved_secret_best_effort(
+        self,
+        *,
+        user_id: str,
+        secret_id: str | None,
+        server_id: str,
+    ) -> None:
+        """Отозвать секрет сервера, если сохранение/создание не завершилось."""
+        if secret_id is None or self._secrets is None:
+            return
+        try:
+            await self._secrets.revoke_secret(user_id, secret_id)
+        except Exception as exc:  # noqa: BLE001 - исходная ошибка важнее очистки
+            _log.warning(
+                'MCP: ключ неотозванного сервера не удалён',
+                extra={
+                    'user_id': user_id,
+                    'server_id': server_id,
+                    'error_type': type(exc).__name__,
+                    'code': 'mcp_secret_rollback_failed',
+                },
+            )
 
     async def refresh_tools(self, command: RefreshUserMCPToolsCommand) -> MCPServerView:
-        """Перечитать каталог; новые инструменты ждут подтверждения.
+        """Перечитать каталог по токену из Vault; новые инструменты ждут подтверждения.
 
         Raises:
             NotFoundError: Сервер не принадлежит пользователю.
-            MCPUnavailableError: Сервер не ответил (статус помечается `error`).
+            MCPUnavailableError: Сервер не ответил или токен недоступен
+                (статус помечается `error`).
+            SecretEgressViolationError: Хост сервера не разрешён для секрета.
         """
         self._require_enabled()
         _require_user(command.user_id)
         server = await self._require_server(user_id=command.user_id, server_id=command.server_id)
         try:
-            discovered = await self._discover(url=server.url, token=command.token)
+            token, allowed_hosts = await self._resolve_server_token(user_id=command.user_id, server=server)
+        except SecretEgressViolationError:
+            raise
+        except (SecretVaultError, ValueError) as exc:
+            _log.warning(
+                'MCP: токен сервера не разрешён',
+                extra={
+                    'user_id': command.user_id,
+                    'server_id': server.server_id,
+                    'error_type': type(exc).__name__,
+                },
+            )
+            await self._mark_error(server, _DISCOVERY_ERROR)
+            self.invalidate(command.user_id)
+            raise MCPUnavailableError(_DISCOVERY_ERROR) from exc
+        try:
+            discovered = await self._discover(url=server.url, token=token, allowed_hosts=allowed_hosts)
         except MCPUnavailableError as exc:
             await self._mark_error(server, exc.message)
             self.invalidate(command.user_id)
@@ -206,7 +370,68 @@ class UserMCPService:
             expected_revision=server.revision,
         )
         stored = await self._repository.list_tools(user_id=command.user_id, server_id=server.server_id)
-        return _server_view(updated, stored)
+        secret = await self._active_secret_metadata(user_id=command.user_id, server_id=server.server_id)
+        return _server_view(updated, stored, secret=secret)
+
+    async def save_token(self, command: SaveUserMCPTokenCommand) -> MCPServerView:
+        """Сохранить новый токен сервера в Vault и перечитать каталог.
+
+        Raises:
+            NotFoundError: Сервер не принадлежит пользователю.
+            InvalidCommandError: Пустой токен или Vault недоступен.
+            MCPUnavailableError: Discovery не получил каталог.
+            SecretEgressViolationError: Хост сервера не разрешён для секрета.
+        """
+        self._require_enabled()
+        _require_user(command.user_id)
+        server = await self._require_server(user_id=command.user_id, server_id=command.server_id)
+        token_text = str(command.token or '').strip()
+        if not token_text:
+            raise InvalidCommandError('Введите ключ сервера.')
+        if self._secrets is None:
+            raise InvalidCommandError('Secret Vault недоступен в этой конфигурации.')
+        try:
+            host = secret_host_for_url(server.url)
+            await self._secrets.save_secret(
+                command.user_id,
+                scope=SecretScope.USER_MCP,
+                binding_key=mcp_server_binding_key(server.server_id),
+                value=token_text,
+                allowed_hosts=(host,),
+            )
+        except (SecretVaultError, ValueError) as exc:
+            _log.warning(
+                'MCP: токен сервера не сохранён',
+                extra={
+                    'user_id': command.user_id,
+                    'server_id': server.server_id,
+                    'error_type': type(exc).__name__,
+                },
+            )
+            raise InvalidCommandError('Не удалось сохранить ключ сервера.') from exc
+        return await self.refresh_tools(RefreshUserMCPToolsCommand(user_id=command.user_id, server_id=server.server_id))
+
+    async def _active_secret_metadata(
+        self,
+        *,
+        user_id: str,
+        server_id: str,
+    ) -> UserSecretMetadata | None:
+        """Метаданные активного токена сервера (без значения)."""
+        if self._secrets is None:
+            return None
+        try:
+            return await self._secrets.get_active_metadata(
+                user_id,
+                scope=SecretScope.USER_MCP,
+                binding_key=mcp_server_binding_key(server_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - метаданные не должны ломать ответ каталога
+            _log.warning(
+                'MCP: метаданные токена сервера недоступны',
+                extra={'user_id': user_id, 'server_id': server_id, 'error_type': type(exc).__name__},
+            )
+            return None
 
     async def set_tool_enabled(self, command: SetMCPToolEnabledCommand) -> MCPServerView:
         """Подтвердить/отозвать инструмент и вернуть обновлённый сервер."""
@@ -269,10 +494,28 @@ class UserMCPService:
         return _server_view(updated, tools)
 
     async def delete_server(self, command: DeleteUserMCPServerCommand) -> None:
-        """Удалить сервер вместе с инструментами (идемпотентно)."""
+        """Удалить сервер вместе с инструментами и отозвать его токен в Vault."""
         self._require_enabled()
         _require_user(command.user_id)
         await self._repository.delete_server(user_id=command.user_id, server_id=command.server_id)
+        if self._secrets is not None:
+            try:
+                await self._secrets.revoke_by_binding(
+                    command.user_id,
+                    scope=SecretScope.USER_MCP,
+                    binding_key=mcp_server_binding_key(command.server_id),
+                )
+            except Exception as exc:  # noqa: BLE001 - сервер уже удалён, токен чистим best-effort
+                _log.error(
+                    'токен удалённого MCP-сервера не отозван',
+                    extra={
+                        'user_id': command.user_id,
+                        'server_id': command.server_id,
+                        'error_type': type(exc).__name__,
+                        'code': 'mcp_secret_revoke_failed',
+                    },
+                    exc_info=True,
+                )
         self.invalidate(command.user_id)
         _log.info(
             'MCP-сервер удалён',
@@ -354,10 +597,26 @@ class UserMCPService:
         )
         return sha256(payload.encode('utf-8')).hexdigest()[:16]
 
-    async def _discover(self, *, url: str, token: str | None) -> list[Any]:
-        """Выполнить discovery, переводя любой сбой в типизированную ошибку."""
+    async def _discover(
+        self,
+        *,
+        url: str,
+        token: SecretValue | None,
+        allowed_hosts: tuple[str, ...] = (),
+    ) -> list[Any]:
+        """Выполнить discovery, переводя сбой в типизированную ошибку.
+
+        Нарушение egress-хоста не маскируется под недоступность сервера: это
+        отказ до сетевого запроса, который обязан остаться типизированным.
+        """
         try:
-            discovered = await self._discovery.list_tools(url=url, token=token)
+            discovered = await self._discovery.list_tools(
+                url=url,
+                token=token,
+                allowed_hosts=allowed_hosts,
+            )
+        except SecretEgressViolationError:
+            raise
         except Exception as exc:
             _log.warning(
                 'discovery пользовательского MCP не удался',
@@ -444,8 +703,14 @@ def _tool_view(tool: UserMCPTool) -> MCPToolView:
     )
 
 
-def _server_view(server: UserMCPServer, tools: list[UserMCPTool]) -> MCPServerView:
-    """Представление сервера для UI."""
+def _server_view(
+    server: UserMCPServer,
+    tools: list[UserMCPTool],
+    *,
+    secret: UserSecretMetadata | None = None,
+) -> MCPServerView:
+    """Представление сервера для UI с маской токена из Vault (без значения)."""
+    configured = secret is not None and secret.revoked_at is None
     return MCPServerView(
         server_id=server.server_id,
         name=server.name,
@@ -455,4 +720,6 @@ def _server_view(server: UserMCPServer, tools: list[UserMCPTool]) -> MCPServerVi
         allow_data_egress=server.allow_data_egress,
         last_error=server.last_error or '',
         tools=tuple(_tool_view(tool) for tool in tools),
+        token_configured=configured,
+        token_hint=secret.display_hint if configured and secret is not None else '',
     )

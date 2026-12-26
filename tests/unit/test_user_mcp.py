@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
@@ -27,6 +28,7 @@ from src.domain.mcp import (
     normalize_server_name,
     validate_server_url,
 )
+from tests.support.secrets import build_test_secrets_service
 from tests.support.storage import CountingUserMCPRepository, InMemoryUserMCPRepository
 
 _NOW = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
@@ -39,9 +41,9 @@ class _Discovery:
     def __init__(self, tools: list[DiscoveredMCPTool] | None = None, *, fail: bool = False) -> None:
         self.tools = tools or []
         self.fail = fail
-        self.calls: list[tuple[str, str | None]] = []
+        self.calls: list[tuple[str, Any]] = []
 
-    async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:
+    async def list_tools(self, *, url: str, token: Any = None, allowed_hosts: object = ()) -> list[DiscoveredMCPTool]:
         self.calls.append((url, token))
         if self.fail:
             raise RuntimeError('boom')
@@ -59,6 +61,7 @@ def _service(
         discovery=discovery,
         policy=UserMCPPolicy(enabled=enabled, max_servers_per_user=2, max_tools_per_server=3),
         clock=lambda: _NOW,
+        secrets=build_test_secrets_service(),
     )
 
 
@@ -116,7 +119,10 @@ async def test_add_server_discovers_tools_as_pending() -> None:
     assert [tool.name for tool in view.tools] == ['list_jobs', 'delete_job', 'custom_action']
     assert all(tool.enabled is False for tool in view.tools)
     assert {tool.risk for tool in view.tools} == {'read', 'destructive', 'write'}
-    assert discovery.calls == [('https://mcp.example.com/mcp', 'secret')]
+    called_url, called_token = discovery.calls[0]
+    assert called_url == 'https://mcp.example.com/mcp'
+    assert called_token is not None
+    assert called_token.reveal() == 'secret'
     assert await service.exposed_tools(_USER) == []
 
 
@@ -180,17 +186,13 @@ async def test_refresh_resets_confirmation_only_on_schema_change() -> None:
         SetMCPToolEnabledCommand(user_id=_USER, server_id=server.server_id, tool_name='list_jobs', enabled=True)
     )
 
-    refreshed = await service.refresh_tools(
-        RefreshUserMCPToolsCommand(user_id=_USER, server_id=server.server_id, token='secret')
-    )
+    refreshed = await service.refresh_tools(RefreshUserMCPToolsCommand(user_id=_USER, server_id=server.server_id))
     assert next(tool for tool in refreshed.tools if tool.name == 'list_jobs').enabled is True
 
     discovery.tools = [
         DiscoveredMCPTool(name='list_jobs', description='', input_schema={'type': 'object', 'properties': {}})
     ]
-    refreshed = await service.refresh_tools(
-        RefreshUserMCPToolsCommand(user_id=_USER, server_id=server.server_id, token='secret')
-    )
+    refreshed = await service.refresh_tools(RefreshUserMCPToolsCommand(user_id=_USER, server_id=server.server_id))
     assert next(tool for tool in refreshed.tools if tool.name == 'list_jobs').enabled is False
     assert await service.exposed_tools(_USER) == []
 

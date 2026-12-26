@@ -152,7 +152,6 @@ async def _requeue(
             actor_user_id=actor_user_id,
             run_id=run_id,
             decisions=result.resume_decisions,
-            run_secrets=None,
         )
     )
     try:

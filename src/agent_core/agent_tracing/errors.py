@@ -1,6 +1,6 @@
 """Ошибки слоя трейсинга.
 
-Слой трейсинга спроектирован fail-open: отсутствие коллектора не должно ломать
+Слой спроектирован fail-open: отсутствие коллектора не должно ломать
 приложение. Исключения поднимаются только там, где деградация недопустима
 (`required=True`) либо конфигурация заведомо нерабочая.
 """
@@ -28,15 +28,17 @@ class TracingNotInstalledError(TracingError):
 
 
 class CollectorUnavailableError(TracingError):
-    """Коллектор Phoenix недоступен, а конфигурация требует его наличия."""
+    """Коллектор недоступен, а конфигурация требует его наличия."""
 
-    def __init__(self, endpoint: str, detail: str) -> None:
+    def __init__(self, endpoint: str, detail: str, *, label: str = '') -> None:
         """Инициализировать ошибку недоступного коллектора.
 
         Args:
             endpoint: Проверявшийся адрес коллектора.
             detail: Причина недоступности.
+            label: Имя backend'а для сообщения; пусто — нейтральное «Коллектор».
         """
-        super().__init__(f'Коллектор Phoenix {endpoint} недоступен: {detail}')
+        prefix = f'Коллектор {label} ' if label else 'Коллектор '
+        super().__init__(f'{prefix}{endpoint} недоступен: {detail}')
         self.endpoint = endpoint
         self.detail = detail

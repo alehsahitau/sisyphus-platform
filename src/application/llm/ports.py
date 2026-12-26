@@ -7,14 +7,29 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from src.application.llm.dto import ModelCapability, ModelDescriptor
     from src.domain.llm_provider import UserLLMProvider
+    from src.domain.llm_resolution import ProviderConnection
 
 __all__ = [
+    'AppLLMCredentialPort',
     'ModelCapabilityResolverPort',
     'ModelCatalogPort',
     'ModelDescriptorCatalogPort',
     'UserLLMProbePort',
     'UserLLMProviderRepositoryPort',
 ]
+
+
+@runtime_checkable
+class AppLLMCredentialPort(Protocol):
+    """Разрешение ключа app-соединения без утечки значения в каталог/логи."""
+
+    def has_credential(self, connection: ProviderConnection) -> bool:
+        """Есть ли у app-соединения непустой ключ доступа."""
+        ...
+
+    def resolve(self, connection: ProviderConnection) -> str | None:
+        """Вернуть ключ только на границе сборки клиента либо `None`."""
+        ...
 
 
 @runtime_checkable

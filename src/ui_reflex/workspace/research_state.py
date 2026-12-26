@@ -15,6 +15,7 @@ import reflex as rx
 from src.application.identity.user_locale import DEFAULT_LOCALE
 from src.bootstrap import get_app_container
 from src.ui_reflex.i18n import resolve
+from src.ui_reflex.runtime import notify_runtime
 from src.ui_reflex.workspace.sections.research import (
     RESEARCH_QUESTION_MAX_CHARS,
     RESEARCH_TITLE_MAX_CHARS,
@@ -51,6 +52,9 @@ class ResearchTasksState(rx.State):
     result_text: str = ''
     result_loading: bool = False
     result_error: str = ''
+    #: Активный LISTEN/NOTIFY: опрос становится редкой сверкой, будит событие.
+    notify_active: bool = False
+    notify_poll_ms: int = 12_000
 
     @rx.var
     def has_research_tasks(self) -> bool:
@@ -69,6 +73,7 @@ class ResearchTasksState(rx.State):
 
     async def load_section_data(self, container: Any, *, user_id: str) -> None:
         """Plain-метод для оркестратора `_load_section('research')`."""
+        notify_runtime.sync_poll_state(self)
         await load_research_section(self, container, user_id=user_id)
 
     @rx.event
@@ -94,6 +99,17 @@ class ResearchTasksState(rx.State):
     @rx.event
     async def poll_research(self) -> None:
         """Обновить карточки по таймеру, только пока открыт раздел «Исследования»."""
+        notify_runtime.sync_poll_state(self)
+        await self._refresh_active_section()
+
+    @rx.event(background=True)
+    async def on_notify_wake(self) -> None:
+        """Перечитать исследования по сигналу LISTEN/NOTIFY на открытом разделе."""
+        notify_runtime.sync_poll_state(self)
+        await self._refresh_active_section()
+
+    async def _refresh_active_section(self) -> None:
+        """Общая часть опроса и пробуждения: чужой раздел и занятость не трогает."""
         from src.ui_reflex.workspace.state import WorkspaceState  # noqa: PLC0415 - разрыв цикла импортов
 
         try:
@@ -269,6 +285,8 @@ class ResearchTasksState(rx.State):
         self.research_question = ''
         self.research_notice = ''
         self.research_notice_kind = 'info'
+        self.notify_active = False
+        self.notify_poll_ms = 12_000
         self._clear_result()
 
     def clear_notice(self) -> None:

@@ -31,11 +31,22 @@ from src.agent_core.mcp.settings import MCPConfig
 from src.agent_core.models.capabilities import ReasoningCapability
 from src.agent_core.models.errors import ProviderConfigError
 from src.application.errors import InvalidCommandError
+from src.application.llm.resolver import ModelResolver
+from src.application.secrets.run_context import resolve_egress_secret
 from src.bootstrap.agents.user_skills import with_user_skills_backend
 from src.bootstrap.tools.mcp_tool_search import with_mcp_tool_search
 from src.bootstrap.tools.skill_tool_disclosure import DeferredToolGateMiddleware, with_deferred_skill_tools
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools, user_server_alias
+from src.domain.llm_resolution import (
+    ModelPurpose,
+    ModelResolutionError,
+    ProviderSource,
+)
+from src.domain.secret_bindings import llm_provider_binding_key
+from src.domain.secret_egress import SecretEgressViolationError
+from src.domain.secrets_vault import SecretScope, SecretVaultError
 from src.infrastructure.logging import get_logger
+from src.infrastructure.security.secret_redaction import register_current_secret
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -45,12 +56,13 @@ if TYPE_CHECKING:
     from src.agent_core.agents.settings import AgentSpec
     from src.agent_core.registry import AgentRegistry
     from src.agent_core.registry.registry import AgentHandle
+    from src.application.llm.dto import ResolvedModel
     from src.application.llm.service import UserLLMProviderService
     from src.application.mcp.dto import ExposedMCPTool
     from src.application.mcp.ports import MCPAuditPort
     from src.application.mcp.service import UserMCPService
+    from src.application.secrets.service import UserSecretsService
     from src.domain.llm_provider import UserLLMProvider
-    from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
 
 __all__ = ['UserAgentProvider']
 
@@ -80,10 +92,11 @@ class UserAgentProvider:
         *,
         registry: AgentRegistry,
         service: UserMCPService,
-        credentials: InMemoryMCPCredentialStore,
+        secrets: UserSecretsService | None = None,
         audit: MCPAuditPort | None = None,
         model_builder: Callable[[str, str, str], BaseChatModel] | None = None,
         user_llm: UserLLMProviderService | None = None,
+        model_resolver: ModelResolver | None = None,
         builtin_providers: frozenset[str] = frozenset(),
         mcp_config: MCPConfig | None = None,
         max_entries: int = _MAX_CACHED_AGENTS,
@@ -97,11 +110,15 @@ class UserAgentProvider:
         Args:
             registry: Реестр базовых спеков процесса.
             service: Каталог пользовательских MCP-серверов.
-            credentials: Сессионные ключи MCP (только память).
+            secrets: Secret Vault service: ключи пользовательских LLM-провайдеров
+                и MCP-серверов разрешаются по owner/egress-границе без передачи
+                значений через UI или run inputs.
             audit: Durable-аудит вызовов MCP (best-effort).
             model_builder: Сборка чат-модели по `(provider, model, api_key)`;
                 по умолчанию используется `LLMConfig` процесса.
             user_llm: Каталог пользовательских LLM-провайдеров.
+            model_resolver: Единый резолвер выбора `(principal, provider, model)`;
+                при `None` и наличии `user_llm` строится поверх его каталога.
             builtin_providers: Имена провайдеров из `LLMConfig`.
             mcp_config: Конфигурация MCP процесса; при `None` загружается
                 `MCPConfig.load()` на сборке графа. Единый владелец
@@ -118,10 +135,11 @@ class UserAgentProvider:
         """
         self._registry = registry
         self._service = service
-        self._credentials = credentials
+        self._secrets = secrets
         self._audit = audit
         self._model_builder = model_builder or _default_model_builder
         self._user_llm = user_llm
+        self._model_resolver = model_resolver or _default_resolver(user_llm=user_llm, secrets=secrets)
         self._builtin_providers = frozenset(builtin_providers)
         self._mcp_config = mcp_config
         self._max_entries = max(1, max_entries)
@@ -139,12 +157,13 @@ class UserAgentProvider:
         *,
         provider: str = '',
         model: str = '',
-        api_key: str = '',
     ) -> AgentHandle:
         """Вернуть граф пользователя: с MCP-инструментами и выбранной моделью.
 
-        Сбой сборки MCP не должен отменять ход: пользователь получает базового
-        агента без внешних инструментов, причина остаётся в логе.
+        Ключ пользовательского провайдера не принимается снаружи: он
+        разрешается из Secret Vault на границе сборки модели. Сбой сборки MCP
+        не должен отменять ход: пользователь получает базового агента без
+        внешних инструментов, причина остаётся в логе.
         """
         exposed: list[ExposedMCPTool] = []
         revision = ''
@@ -159,12 +178,12 @@ class UserAgentProvider:
                     extra={'agent': agent_id, 'error_type': type(exc).__name__},
                 )
                 exposed = []
-        selected = bool(provider or model or api_key)
+        selected = bool(provider or model)
         requires_user_scope = self._needs_user_memory(base_spec, user_id) or self._needs_user_skills(base_spec, user_id)
         if not exposed and not selected and not requires_user_scope:
             return await self._registry.get_handle(agent_id)
         capability = await self._model_capability(base_spec=base_spec, provider=provider, model=model)
-        key_hash = hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:16] if api_key else ''
+        key_hash = await self._secret_fingerprint(user_id=user_id, provider=provider)
         generation = self._registry.binding_generation
         capability_key = _capability_fingerprint(capability)
         key = (agent_id, user_id, provider, model, revision, key_hash, generation, capability_key)
@@ -175,6 +194,8 @@ class UserAgentProvider:
                 agent_id=agent_id,
                 user_id=user_id,
                 provider=provider,
+                model=model,
+                base_spec=base_spec,
                 stage='cache_hit',
             )
             self._entries.move_to_end(key)
@@ -188,23 +209,33 @@ class UserAgentProvider:
                     agent_id=agent_id,
                     user_id=user_id,
                     provider=provider,
+                    model=model,
+                    base_spec=base_spec,
                     stage='cache_hit',
                 )
                 return cached.handle
+            resolved = await self._resolve_target(
+                base_spec=base_spec,
+                user_id=user_id,
+                provider=provider,
+                model=model,
+            )
             handle = await self._build(
                 agent_id=agent_id,
                 user_id=user_id,
                 exposed=exposed,
                 provider=provider,
                 model=model,
-                api_key=api_key,
                 capability=capability,
+                resolved=resolved,
             )
             await self._revalidate(
                 key=key,
                 agent_id=agent_id,
                 user_id=user_id,
                 provider=provider,
+                model=model,
+                base_spec=base_spec,
                 stage='publish',
             )
             # Граф захватывает middleware навсегда: если deps перепривязали во
@@ -223,7 +254,7 @@ class UserAgentProvider:
                     'revision': revision,
                     'provider': provider,
                     'model': model,
-                    'has_user_key': bool(api_key),
+                    'has_user_key': bool(key_hash),
                 },
             )
             return handle
@@ -257,6 +288,62 @@ class UserAgentProvider:
         """Отличить пользовательский провайдер от встроенного профиля процесса."""
         return bool(provider) and provider not in self._builtin_providers
 
+    async def _secret_fingerprint(self, *, user_id: str, provider: str) -> str:
+        """Вернуть отпечаток активного секрета провайдера для ключа кэша графа.
+
+        Хеш значения не хранится: ключ кэша учитывает `secret_id` и
+        `updated_at`, поэтому смена/отзыв ключа даёт промах кэша без того,
+        чтобы держать сам секрет в памяти кэша.
+        """
+        if not self._is_user_provider(provider) or self._secrets is None or not user_id:
+            return ''
+        try:
+            metadata = await self._secrets.get_active_metadata(
+                user_id,
+                scope=SecretScope.LLM_PROVIDER,
+                binding_key=llm_provider_binding_key(provider),
+            )
+        except Exception as exc:  # noqa: BLE001 - метаданные не должны ломать resolve
+            _log.warning(
+                'отпечаток ключа провайдера не прочитан',
+                extra={'user_id': user_id, 'provider': provider, 'error_type': type(exc).__name__},
+            )
+            return ''
+        if metadata is None or metadata.revoked_at is not None:
+            return ''
+        token = f'{metadata.secret_id}:{metadata.updated_at.isoformat()}'
+        return hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]
+
+    async def _resolve_target(
+        self,
+        *,
+        base_spec: AgentSpec,
+        user_id: str,
+        provider: str,
+        model: str,
+    ) -> ResolvedModel | None:
+        """Разрешить выбранную модель через единый `ModelResolver`.
+
+        При отсутствии резолвера (legacy-тесты без каталога) возвращает `None`,
+        сохраняя прежний путь сборки; production всегда идёт через резолвер.
+        """
+        if self._model_resolver is None:
+            return None
+        if not (provider or model):
+            return None
+        effective_provider = provider.strip() or (base_spec.provider or '').strip()
+        if not effective_provider:
+            return None
+        try:
+            return await self._model_resolver.resolve(
+                user_id=user_id,
+                provider=effective_provider,
+                model=model,
+                purpose=ModelPurpose.CHAT,
+            )
+        except ModelResolutionError as exc:
+            raise _resolution_command_error(exc) from exc
+
     async def _revalidate(
         self,
         *,
@@ -264,6 +351,8 @@ class UserAgentProvider:
         agent_id: str,
         user_id: str,
         provider: str,
+        model: str = '',
+        base_spec: AgentSpec | None = None,
         stage: str,
     ) -> None:
         """Перепроверить право исполнения перед выдачей и публикацией графа.
@@ -280,11 +369,38 @@ class UserAgentProvider:
             agent_id: Агент для журнала.
             user_id: Владелец провайдера.
             provider: Выбранный провайдер.
+            model: Выбранная модель.
+            base_spec: Спека агента (для provider по умолчанию).
             stage: `cache_hit` или `publish` для журнала.
 
         Raises:
             InvalidCommandError: Провайдер выключен, удалён, чужой или каталог выключен.
         """
+        if self._model_resolver is not None:
+            effective_provider = provider.strip() or (base_spec.provider if base_spec is not None else '') or ''
+            if not effective_provider and not model:
+                return
+            try:
+                await self._resolve_target(
+                    base_spec=base_spec or self._registry.get_spec(agent_id),
+                    user_id=user_id,
+                    provider=provider,
+                    model=model,
+                )
+            except InvalidCommandError as exc:
+                self._entries.pop(key, None)
+                _log.warning(
+                    'отозванный провайдер не допущен к исполнению',
+                    extra={
+                        'agent': agent_id,
+                        'user_id': user_id,
+                        'provider': provider,
+                        'stage': stage,
+                        'error_type': type(exc).__name__,
+                    },
+                )
+                raise
+            return
         if not self._is_user_provider(provider):
             return
         try:
@@ -385,8 +501,8 @@ class UserAgentProvider:
         exposed: list[ExposedMCPTool],
         provider: str,
         model: str,
-        api_key: str,
         capability: ReasoningCapability | None = None,
+        resolved: ResolvedModel | None = None,
     ) -> AgentHandle:
         """Собрать граф: базовая спека + инструменты пользователя + выбранная модель."""
         base = self._registry.get_spec(agent_id)
@@ -394,7 +510,7 @@ class UserAgentProvider:
         tools = (
             build_user_mcp_tools(
                 exposed=exposed,
-                credentials=self._credentials,
+                secrets=self._secrets,
                 audit=self._audit,
                 grant_check=self._service.tool_allowed,
                 timeout_sec=mcp_config.user_timeout_sec,
@@ -431,10 +547,12 @@ class UserAgentProvider:
             else:
                 updates['backend'] = factory(user_id)
                 backend_updated = True
-        if provider:
-            updates['provider'] = provider
-        if model:
-            updates['model_params'] = {**base.model_params, 'model': model}
+        effective_provider = provider or (resolved.provider_id if resolved is not None else '')
+        effective_model = model or (resolved.model if resolved is not None else '')
+        if effective_provider:
+            updates['provider'] = effective_provider
+        if effective_model:
+            updates['model_params'] = {**base.model_params, 'model': effective_model}
         spec = base.model_copy(update=updates)
         if backend_updated:
             if needs_skills:
@@ -451,7 +569,7 @@ class UserAgentProvider:
             user_id=user_id,
             provider=provider,
             model=model,
-            api_key=api_key,
+            resolved=resolved,
         )
         return await build_agent(
             spec,
@@ -469,15 +587,60 @@ class UserAgentProvider:
         user_id: str,
         provider: str,
         model: str,
-        api_key: str,
+        resolved: ResolvedModel | None = None,
     ) -> BaseChatModel | None:
-        """Собрать модель: встроенный провайдер или пользовательский протокол."""
-        if not (provider or model or api_key):
+        """Собрать модель: встроенный провайдер или пользовательский протокол.
+
+        Ключ пользовательского провайдера разрешается из Secret Vault на этой
+        границе и передаётся в SDK только при создании клиента; в структурах
+        агента и кэше он не сохраняется.
+        """
+        if not (provider or model):
             return None
+        if resolved is not None and self._model_resolver is not None:
+            return await self._chat_model_from_resolution(resolved=resolved)
         if self._is_user_provider(provider):
             entity = await self._usable_user_provider(user_id=user_id, provider=provider)
             from src.infrastructure.llm import build_user_chat_model  # noqa: PLC0415 - разрыв цикла импортов
 
+            api_key = ''
+            if entity.requires_api_key:
+                try:
+                    resolved_secret = await resolve_egress_secret(
+                        user_id=user_id,
+                        scope=SecretScope.LLM_PROVIDER,
+                        binding_key=llm_provider_binding_key(entity.provider_id),
+                        target_url=entity.base_url,
+                        service=self._secrets,
+                    )
+                except SecretEgressViolationError as exc:
+                    _log.warning(
+                        'egress ключа пользовательского провайдера запрещён',
+                        extra={
+                            'user_id': user_id,
+                            'provider': provider,
+                            'error_type': type(exc).__name__,
+                        },
+                    )
+                    raise InvalidCommandError(
+                        'Ключ провайдера не разрешён для указанного адреса.',
+                        details={'provider': provider},
+                    ) from exc
+                except (SecretVaultError, ValueError) as exc:
+                    _log.warning(
+                        'ключ пользовательского провайдера недоступен',
+                        extra={
+                            'user_id': user_id,
+                            'provider': provider,
+                            'error_type': type(exc).__name__,
+                        },
+                    )
+                    raise InvalidCommandError(
+                        'Не удалось собрать модель провайдера. Проверьте ключ и модель в настройках.',
+                        details={'provider': provider},
+                    ) from exc
+                api_key = resolved_secret.reveal()
+                register_current_secret(api_key)
             try:
                 return build_user_chat_model(entity, model=model, api_key=api_key)
             except ProviderConfigError as exc:
@@ -486,11 +649,47 @@ class UserAgentProvider:
                     details={'provider': provider},
                 ) from exc
         try:
-            return self._model_builder(provider, model, api_key)
+            return self._model_builder(provider, model, '')
         except ProviderConfigError as exc:
             raise InvalidCommandError(
                 'Не удалось собрать модель. Проверьте ключ и модель в настройках.',
                 details={'provider': provider},
+            ) from exc
+
+    async def _chat_model_from_resolution(self, *, resolved: ResolvedModel) -> BaseChatModel:
+        """Собрать клиент из разрешённой цели и ключа на границе клиента."""
+        resolver = self._model_resolver
+        if resolver is None:
+            raise RuntimeError('сборка из разрешённой цели вызвана без ModelResolver')
+        try:
+            credential = await resolver.resolve_credential(resolved)
+        except ModelResolutionError as exc:
+            raise _resolution_command_error(exc) from exc
+        api_key = credential.reveal() if credential is not None else ''
+        if resolved.source is ProviderSource.USER:
+            entity = resolved.user_provider
+            if entity is None:
+                raise InvalidCommandError(
+                    'Провайдер не найден.',
+                    details={'provider': resolved.provider_id},
+                )
+            if api_key:
+                register_current_secret(api_key)
+            from src.infrastructure.llm import build_user_chat_model  # noqa: PLC0415 - разрыв цикла импортов
+
+            try:
+                return build_user_chat_model(entity, model=resolved.model, api_key=api_key)
+            except ProviderConfigError as exc:
+                raise InvalidCommandError(
+                    'Не удалось собрать модель провайдера. Проверьте ключ и модель в настройках.',
+                    details={'provider': resolved.provider_id},
+                ) from exc
+        try:
+            return self._model_builder(resolved.provider_id, resolved.model, api_key)
+        except ProviderConfigError as exc:
+            raise InvalidCommandError(
+                'Не удалось собрать модель. Проверьте ключ и модель в настройках.',
+                details={'provider': resolved.provider_id},
             ) from exc
 
 
@@ -533,6 +732,28 @@ def _capability_fingerprint(capability: ReasoningCapability | None) -> str:
         capability.budget,
     )
     return hashlib.sha256(repr(payload).encode('utf-8')).hexdigest()[:16]
+
+
+def _resolution_command_error(exc: ModelResolutionError) -> InvalidCommandError:
+    """Перевести отказ `ModelResolver` в безопасную ошибку команды."""
+    details: dict[str, str] = {'code': exc.code.value}
+    if exc.provider:
+        details['provider'] = exc.provider
+    return InvalidCommandError(str(exc), details=details)
+
+
+def _default_resolver(
+    *,
+    user_llm: UserLLMProviderService | None,
+    secrets: UserSecretsService | None,
+) -> ModelResolver | None:
+    """Собрать резолвер поверх каталога сервиса, если он доступен."""
+    if user_llm is None:
+        return None
+    catalog = getattr(user_llm, 'provider_catalog', None)
+    if catalog is None:
+        return None
+    return ModelResolver(catalog=catalog, secrets=secrets)
 
 
 def _default_model_builder(provider: str, model: str, api_key: str) -> BaseChatModel:

@@ -49,6 +49,11 @@ forbidden_lexicon = [
   "career_preferences",
   "experience_episode",
   "vacancy_snapshot",
+  "profile_autonomy",
+  "profile_skills",
+  "profile-autonomy",
+  "profile-skills",
+  "workspace.profile.",
 ]
 
 [plan]
@@ -133,6 +138,30 @@ reason = "скилл прикладного домена источника"
 [[exclusions]]
 pattern = "src/ui_reflex/workspace/components/profile.py"
 reason = "UI прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/profile_autonomy.py"
+reason = "UI профиля прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/profile_skills.py"
+reason = "UI профиля прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/sections/profile_autonomy.py"
+reason = "UI профиля прикладного домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/sections/profile_skills.py"
+reason = "UI профиля прикладного домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_profile_autonomy_ui.py"
+reason = "UI-тесты профиля прикладного домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_profile_skills_ui.py"
+reason = "UI-тесты профиля прикладного домена источника"
 
 [[exclusions]]
 pattern = "src/ui_reflex/workspace/components/resume.py"
@@ -497,7 +526,47 @@ note = "имя поля контейнера сохранено"
 
 [[adaptations]]
 pattern = "src/agent_core/registry/specs.py"
-note = "сохранять assistant/support_assistant/research_assistant и platform.*"
+note = "сохранять assistant/support_assistant/research_assistant и platform.*; skill_curator/speculative_fork_assistant — system/ephemeral без продуктовых спек"
+
+[[adaptations]]
+pattern = "src/application/autonomy/policy.py"
+note = "P0: support_issue/destructive/unknown; non-P0 allowlist только mcp_tool read/write; без CV/резюме/RESUME_VARIANT"
+
+[[adaptations]]
+pattern = "src/application/approvals/resolve_approval.py"
+note = "execute_autonomy без CV/резюме/ApproveCVDiffUseCase; is_side_effect_proposal платформы (mcp_tool/support_issue)"
+
+[[adaptations]]
+pattern = "src/application/triggers/**"
+note = "только платформенные события (run.completed_batch и др.); без career_outcome.stage_stale, count_stale_processes и app.career_processes"
+
+[[adaptations]]
+pattern = "src/domain/security/injection_scanner.py"
+note = "платформенные примеры инструментов (propose_support_issue, mcp__*); без CV/резюме/вакансий"
+
+[[adaptations]]
+pattern = "src/agent_core/agents/middlewares/anchor_index.py"
+note = "regex сущностей без vacancy_id/cv_version; платформенные идентификаторы"
+
+[[adaptations]]
+pattern = "src/agent_core/prompts/system/skill_curator.md"
+note = "системный ephemeral промпт куратора скиллов под платформенные домены"
+
+[[adaptations]]
+pattern = "src/ui_reflex/workspace/state_helpers.py"
+note = "без загрузчиков profile_skills/profile_autonomy: экран профиля на платформе отсутствует"
+
+[[adaptations]]
+pattern = "src/ui_reflex/projection/skill_curator.py"
+note = "ключи расписания скиллов под workspace.memory.skill_schedule_*; без workspace.profile.*"
+
+[[adaptations]]
+pattern = "src/infrastructure/mcp/credentials.py"
+note = "удалить in-memory store и перевести импорты на Secret Vault/UserSecretsService"
+
+[[adaptations]]
+pattern = "db/migrations/348_user_triggers/**"
+note = "CHECK notifications/artifacts/runs согласовать с платформенным набором; без career_event/watch/resume_variant"
 
 [[adaptations]]
 pattern = "src/bootstrap/factories/assembly.py"

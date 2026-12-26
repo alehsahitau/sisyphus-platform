@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
+from src.agent_core.agent_tracing import capture_content_enabled
 from src.agent_core.prompts.loader import load_system_template
 from src.infrastructure.logging import get_logger
 
@@ -259,7 +259,7 @@ def prompt_trace_context(
         yield
         return
 
-    effective_capture = PhoenixTracingConfig.load().capture_content if capture_content is None else capture_content
+    effective_capture = capture_content_enabled() if capture_content is None else capture_content
     safe_vars: dict[str, Any] = {}
     if variables:
         safe_vars = dict(variables) if effective_capture else dict.fromkeys(variables, '<REDACTED>')
@@ -281,6 +281,7 @@ _PRODUCT_AGENT_PROMPTS = (
     'support_assistant',
     'research_assistant',
     'memory_curator',
+    'skill_curator',
 )
 
 

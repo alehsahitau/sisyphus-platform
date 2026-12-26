@@ -18,6 +18,8 @@ from src.infrastructure.persistence.runs.run_repository_reconcile import _RunRec
 if TYPE_CHECKING:
     from psycopg_pool import AsyncConnectionPool
 
+    from src.infrastructure.persistence.pg_notify import PgNotifyPublisher
+
 __all__ = ['_LIST_CLAIMABLE_SQL', 'PostgresRunRepository']
 
 
@@ -29,6 +31,12 @@ class PostgresRunRepository(
 ):
     """Хранилище запусков в `app.runs`."""
 
-    def __init__(self, *, pool: AsyncConnectionPool[Any]) -> None:
+    def __init__(
+        self,
+        *,
+        pool: AsyncConnectionPool[Any],
+        notify: PgNotifyPublisher | None = None,
+    ) -> None:
         """Собрать репозиторий поверх готового пула."""
         self._pool = pool
+        self._notify = notify

@@ -17,8 +17,10 @@ from src.ui_reflex.chat.components_activity import (
     _terminal_status_row,
 )
 from src.ui_reflex.chat.components_approvals import _approval_receipt, _approvals_dock
-from src.ui_reflex.chat.components_history import _history_drawer
+from src.ui_reflex.chat.components_fork_groups import _fork_groups_dock
+from src.ui_reflex.chat.components_history import _history_drawer, _history_sidebar
 from src.ui_reflex.chat.components_messages import _message_bubble
+from src.ui_reflex.chat.components_steer_triage import _steer_proposals_dock
 from src.ui_reflex.chat.composer import composer_card
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.chat.welcome import welcome_block
@@ -372,14 +374,54 @@ def _welcome_stage() -> rx.Component:
     return component
 
 
+def _composer_docks() -> rx.Component:
+    """Общий контейнер доков над композером: один предел высоты и один скролл."""
+    visible = (
+        ChatState.has_approvals
+        | ChatState.has_steer_proposals
+        | ChatState.has_fork_groups
+        | ChatState.fork_groups_watching
+    )
+    component: rx.Component = rx.cond(
+        visible,
+        rx.vstack(
+            rx.cond(ChatState.has_approvals, _approvals_dock(embedded=True)),
+            rx.cond(ChatState.has_steer_proposals, _steer_proposals_dock(embedded=True)),
+            rx.cond(
+                ChatState.has_fork_groups | ChatState.fork_groups_watching,
+                _fork_groups_dock(embedded=True),
+            ),
+            spacing='3',
+            width='100%',
+            min_width='0',
+            max_width='100%',
+            max_height=COMPONENTS.approvals_max_height,
+            overflow_y='auto',
+            overflow_x='hidden',
+            padding_y=SPACE.gap_sm,
+            custom_attrs={'data-composer-docks': 'true'},
+        ),
+        rx.fragment(),
+    )
+    return component
+
+
 def _working_stage() -> rx.Component:
-    """Рабочий чат: лента, кнопка «Вниз», HITL-док и закреплённый композер."""
+    """Рабочий чат: область ленты с кнопкой «Вниз», доки и композер."""
     component: rx.Component = rx.fragment(
-        _transcript(),
-        # Кнопка должна стоять после ленты в DOM: CSS-сосед выбирает её по
-        # `data-unpinned` на узле транскрипта.
-        _scroll_to_bottom_button(),
-        rx.cond(ChatState.has_approvals, _approvals_dock()),
+        rx.box(
+            _transcript(),
+            # Кнопка должна стоять после ленты в DOM: CSS-сосед выбирает её по
+            # `data-unpinned` на узле транскрипта.
+            _scroll_to_bottom_button(),
+            display='flex',
+            flex_direction='column',
+            flex='1',
+            min_height='0',
+            width='100%',
+            position='relative',
+        ),
+        _composer_docks(),
         composer_card(dock=True),
     )
     return component
@@ -425,7 +467,8 @@ def _transcript(state: Any = ChatState) -> rx.Component:
         min_height='0',
         width='100%',
         padding_top=SPACE.gap_md,
-        padding_bottom=SPACE.gap_sm,
+        # Нижний резерв: последний контент скроллится выше плавающей кнопки «Вниз».
+        padding_bottom=f'calc({SIZES.touch_min} + {SPACE.gap_sm})',
         overflow_x='hidden',
         custom_attrs={'data-transcript': 'true', 'data-mode': 'working'},
     )
@@ -454,8 +497,8 @@ def _scroll_to_bottom_button() -> rx.Component:
 
     Видимость включает CSS по атрибуту `data-unpinned`, который ставит
     `assets/transcript.js` на узел `[data-transcript]`; поэтому per-render
-    состояния нет. Кнопка вне скроллящегося потока — абсолютно над композером,
-    иначе она сама стала бы частью прокручиваемой ленты.
+    состояния нет. Кнопка вне скроллящегося потока — абсолютно в области ленты,
+    у её нижнего края, иначе она сама стала бы частью прокручиваемой ленты.
     """
     component: rx.Component = rx.button(
         rx.icon('arrow-down', size=ICONS.md),
@@ -577,7 +620,8 @@ def _chat_panel() -> rx.Component:
         width='100%',
         max_width=LAYOUT.content_width,
         margin='0 auto',
-        # Кнопка «Вниз» позиционируется абсолютно относительно панели.
+        # Кнопка «Вниз» позиционируется в relative-области ленты, а панель
+        # остаётся containing block для оверлеев и статусных элементов.
         position='relative',
         custom_attrs={'data-chat-panel': 'true', 'data-chat-surface': 'main'},
     )
@@ -598,15 +642,17 @@ def _inspector_panel() -> rx.Component:
 
 
 def chat_view() -> rx.Component:
-    """Раздел «Чат»: рабочая панель ассистента и инспектор контекста.
+    """Раздел «Чат»: колонка истории, рабочая панель ассистента и инспектор.
 
     Панель — единственный владелец вертикального скролла раздела: транскрипт
     растягивается, композер закреплён в доке. Высота приходит от app-shell.
+    Постоянная колонка истории (260 px) появляется от `105em` (1680 px) и только
+    при наличии разговоров; ниже порога история открывается шторкой из шапки.
     Статичный инспектор от `xl` (1536 px) пристыкован к правому краю окна, а
-    колонка ленты центрируется в свободной левой части; ниже порога инспектор
-    открывается шторкой из шапки панели.
+    колонка ленты центрируется в свободной части.
     """
     component: rx.Component = rx.flex(
+        rx.cond(ChatState.has_conversations, _history_sidebar(), rx.fragment()),
         _chat_panel(),
         _inspector_panel(),
         direction='row',

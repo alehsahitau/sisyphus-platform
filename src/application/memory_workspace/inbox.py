@@ -16,6 +16,7 @@ from src.application.errors import (
 )
 from src.application.memory_workspace.policy import require_memory_user
 from src.domain.memory_workspace import InboxStatus
+from src.domain.security import ScanResult, Verdict, sanitize_untrusted_text, scan_text
 from src.domain.user_storage import inbox_object_key, user_inbox_prefix
 
 if TYPE_CHECKING:
@@ -69,19 +70,9 @@ class MemoryInboxService:
         user_id = require_memory_user(user_id)
         if not self._policy.enabled:
             raise InvalidCommandError('Файловая память выключена.')
-        if not isinstance(text, str):
-            raise InvalidCommandError('Заметка памяти должна быть текстом.')
-        normalized = text.strip()
-        if not normalized:
-            raise InvalidCommandError('Заметка памяти пуста.')
-        limit = self._max_note_chars if max_len is None else max_len
-        if limit <= 0:
-            raise InvalidCommandError('Лимит длины заметки должен быть положительным.')
-        if len(normalized) > limit:
-            raise InvalidCommandError('Заметка памяти превышает допустимую длину.')
+        normalized, inbox_id = self._prepare_note(user_id, text, max_len)
         source = source_run_id.strip() if isinstance(source_run_id, str) and source_run_id.strip() else None
         now = self._now()
-        inbox_id = uuid4()
         key = inbox_object_key(user_id, inbox_id)
         try:
             await self._content.write_content(key, normalized)
@@ -227,6 +218,50 @@ class MemoryInboxService:
         """Проверить наличие pending-заметки новее отметки прошлой актуализации."""
         user_id = require_memory_user(user_id)
         return await self._repository.has_pending_since(user_id=user_id, since=since)
+
+    def _prepare_note(self, user_id: str, text: object, max_len: int | None) -> tuple[str, UUID]:
+        """Проверить тип, длину и содержимое заметки сканером до записи в S3."""
+        if not isinstance(text, str):
+            raise InvalidCommandError('Заметка памяти должна быть текстом.')
+        normalized = text.strip()
+        if not normalized:
+            raise InvalidCommandError('Заметка памяти пуста.')
+        limit = self._max_note_chars if max_len is None else max_len
+        if limit <= 0:
+            raise InvalidCommandError('Лимит длины заметки должен быть положительным.')
+        inbox_id = uuid4()
+        scan = scan_text(normalized)
+        if scan.verdict is not Verdict.ALLOW:
+            self._log_rejected_note(user_id=user_id, inbox_id=inbox_id, scan=scan)
+            if scan.verdict is Verdict.BLOCK:
+                raise InvalidCommandError('Заметка памяти отклонена: обнаружено подозрительное содержимое.')
+            raise InvalidCommandError('Заметка памяти отклонена: содержимое требует проверки.')
+        sanitized = sanitize_untrusted_text(normalized).strip()
+        if not sanitized:
+            raise InvalidCommandError('Заметка памяти пуста.')
+        if len(sanitized) > limit:
+            raise InvalidCommandError('Заметка памяти превышает допустимую длину.')
+        return sanitized, inbox_id
+
+    def _log_rejected_note(self, *, user_id: str, inbox_id: UUID, scan: ScanResult) -> None:
+        """Записать отказ по заметке без её текста и персональных данных."""
+        context = {
+            'user_id': user_id,
+            'inbox_id': str(inbox_id),
+            'rule_ids': list(scan.rule_ids),
+            'score': scan.score,
+            'error_type': 'InvalidCommandError',
+        }
+        if scan.verdict is Verdict.BLOCK:
+            _log.error(
+                'заметка inbox отклонена: инъекция',
+                extra={'event': 'memory_injection_blocked', **context},
+            )
+            return
+        _log.warning(
+            'заметка inbox помечена как подозрительная',
+            extra={'event': 'injection_quarantined', **context},
+        )
 
     def _now(self) -> datetime:
         """Текущее время с fallback на UTC при naive-clock."""

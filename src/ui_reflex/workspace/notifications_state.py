@@ -14,6 +14,7 @@ import reflex as rx
 from src.application.identity.user_locale import DEFAULT_LOCALE
 from src.bootstrap import get_app_container
 from src.ui_reflex.i18n import resolve
+from src.ui_reflex.runtime import notify_runtime
 from src.ui_reflex.workspace.sections.notifications import (
     load_notifications,
     mark_all_read,
@@ -41,6 +42,9 @@ class NotificationsState(rx.State):
     notifications_has_more: bool = False
     notifications_cursor_at: str = ''
     notifications_cursor_id: str = ''
+    #: Активный LISTEN/NOTIFY: опрос становится редкой сверкой, будит событие.
+    notify_active: bool = False
+    notify_poll_ms: int = 12_000
 
     @rx.var
     def has_notifications(self) -> bool:
@@ -65,6 +69,7 @@ class NotificationsState(rx.State):
 
     async def load_section_data(self, container: Any, *, user_id: str) -> None:
         """Plain-метод для оркестратора `_on_load_impl`/`refresh`."""
+        notify_runtime.sync_poll_state(self)
         await load_notifications(self, container, user_id=user_id)
 
     @rx.event
@@ -114,8 +119,18 @@ class NotificationsState(rx.State):
     @rx.event
     async def poll_notifications(self) -> None:
         """Обновить счётчик по таймеру, не перечитывая список."""
+        notify_runtime.sync_poll_state(self)
         user_id = await ensure_principal(self)
         if user_id is None:
+            return
+        await refresh_counter(self, get_app_container(), user_id=user_id)
+
+    @rx.event(background=True)
+    async def on_notify_wake(self) -> None:
+        """Обновить счётчик после сигнала LISTEN/NOTIFY без скелетона и списка."""
+        notify_runtime.sync_poll_state(self)
+        user_id = await ensure_principal(self)
+        if user_id is None or not self.notifications_enabled:
             return
         await refresh_counter(self, get_app_container(), user_id=user_id)
 
@@ -141,3 +156,5 @@ class NotificationsState(rx.State):
         self.notifications_has_more = False
         self.notifications_cursor_at = ''
         self.notifications_cursor_id = ''
+        self.notify_active = False
+        self.notify_poll_ms = 12_000

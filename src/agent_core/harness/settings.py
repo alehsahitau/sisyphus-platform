@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import Field
 
@@ -118,6 +118,11 @@ class ProviderHarnessSection(ConfigSection):
         base_system_prompt: Опциональная замена базового системного промпта (`BASE` слот).
         system_prompt_suffix: Дополнение в конец системного промпта (`SUFFIX` слот).
         tool_description_overrides: Переопределения описаний инструментов по их именам.
+        prompt_cache_mode: Режим prompt caching (`auto`/`off`/`anthropic_ephemeral`/`openai_cache_key`).
+        prompt_cache_ttl: TTL ephemeral-кэша Anthropic (`5m`/`1h`).
+        prompt_cache_min_tokens: Минимальный приблизительный размер стабильного префикса для кэша.
+        prompt_cache_user_prefix_enabled: Разрешить cache-breakpoint на стабильной границе
+            пользовательской истории (opt-in; по умолчанию пользовательский контент не кэшируется).
     """
 
     family: ModelFamily = ModelFamily.GENERIC
@@ -137,6 +142,10 @@ class ProviderHarnessSection(ConfigSection):
     base_system_prompt: str | None = None
     system_prompt_suffix: str = ''
     tool_description_overrides: dict[str, str] = Field(default_factory=dict)
+    prompt_cache_mode: Literal['auto', 'off', 'anthropic_ephemeral', 'openai_cache_key'] = 'auto'
+    prompt_cache_ttl: Literal['5m', '1h'] = '5m'
+    prompt_cache_min_tokens: int = Field(default=1024, gt=0)
+    prompt_cache_user_prefix_enabled: bool = False
 
 
 class HarnessConfig(BaseAppConfig):

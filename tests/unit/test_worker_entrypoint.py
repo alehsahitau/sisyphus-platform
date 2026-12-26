@@ -84,7 +84,7 @@ async def _start_with_unavailable_model(
     async def _free(_pool: object) -> Any:
         yield True
 
-    async def _tracing(**_: Any) -> SimpleNamespace:
+    async def _observability(**_: Any) -> SimpleNamespace:
         return SimpleNamespace(enabled=False)
 
     async def _warm(_container: Any) -> None:
@@ -94,8 +94,8 @@ async def _start_with_unavailable_model(
     container = _Container(health)
     container.run_worker = runner
     monkeypatch.setattr(worker_entrypoint, 'single_worker_lock', _free)
-    monkeypatch.setattr(worker_entrypoint, 'setup_tracing', _tracing)
-    monkeypatch.setattr(worker_entrypoint, 'shutdown_tracing', _tracing)
+    monkeypatch.setattr(worker_entrypoint, 'setup_observability', _observability)
+    monkeypatch.setattr(worker_entrypoint, 'shutdown_observability', _observability)
     monkeypatch.setattr(worker_entrypoint, 'install_stop_handlers', lambda *_: None)
     monkeypatch.setattr(worker_entrypoint, 'warm_runtime', _warm)
 
@@ -180,7 +180,7 @@ async def test_worker_allows_multiple_instances_when_flag_enabled(monkeypatch: A
         raise AssertionError('multi-instance не должен брать глобальный lock')
         yield False  # pragma: no cover - недостижимо
 
-    async def _tracing(**_: Any) -> SimpleNamespace:
+    async def _observability(**_: Any) -> SimpleNamespace:
         return SimpleNamespace(enabled=False)
 
     warmed: list[Any] = []
@@ -193,8 +193,8 @@ async def test_worker_allows_multiple_instances_when_flag_enabled(monkeypatch: A
     container.run_worker = runner
     container.run_execution_config = SimpleNamespace(worker_allow_multiple=True)
     monkeypatch.setattr(worker_entrypoint, 'single_worker_lock', _must_not_lock)
-    monkeypatch.setattr(worker_entrypoint, 'setup_tracing', _tracing)
-    monkeypatch.setattr(worker_entrypoint, 'shutdown_tracing', _tracing)
+    monkeypatch.setattr(worker_entrypoint, 'setup_observability', _observability)
+    monkeypatch.setattr(worker_entrypoint, 'shutdown_observability', _observability)
     monkeypatch.setattr(worker_entrypoint, 'install_stop_handlers', lambda *_: None)
     monkeypatch.setattr(worker_entrypoint, 'warm_runtime', _warm)
 

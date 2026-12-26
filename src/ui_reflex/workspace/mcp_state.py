@@ -1,9 +1,7 @@
-"""Состояние раздела «Подключения»: MCP-серверы, инструменты и токены сессии.
+"""Состояние раздела «Подключения»: MCP-серверы, инструменты и метаданные ключей Vault.
 
-Токены живут только в backend-only поле `_mcp_tokens` и передаются worker'у
-точечно на время запуска. Каталог нужен и чату: если экран «Подключения» его
-не читал, `_enabled_secrets_for_run` догружает его, иначе нельзя отличить
-включённый сервер от выключенного.
+Токены в состоянии не хранятся: форма передаёт значение один раз в Secret Vault,
+а UI видит только `token_configured`/`token_hint` из метаданных.
 """
 
 from __future__ import annotations
@@ -39,9 +37,6 @@ class McpState(rx.State):
     mcp_notice: str = ''
     mcp_notice_kind: str = 'info'
     mcp_enabled: bool = False
-    #: Ключи MCP-серверов в памяти процесса сессии. Приватное поле: Reflex не
-    #: синхронизирует его с браузером, поэтому токен не уходит на фронтенд.
-    _mcp_tokens: dict[str, str] = {}  # noqa: RUF012 - class-level state Reflex
     #: Каталог MCP уже прочитан: resume не перечитывает его на каждый вызов.
     _mcp_catalog_loaded: bool = False
 
@@ -60,17 +55,8 @@ class McpState(rx.State):
         await load_mcp(self, container, user_id=user_id, keep_notice=keep_notice)
         self._mcp_catalog_loaded = True
 
-    async def _enabled_secrets_for_run(self, container: Any, *, user_id: str) -> dict[str, str]:
-        """Токены активных серверов с включёнными инструментами.
-
-        Общий контракт для workspace-resume и чата: каталог догружается, если
-        экран его не читал.
-        """
-        await self._ensure_catalog(container, user_id=user_id)
-        return self._enabled_secrets()
-
     def reset_content(self) -> None:
-        """Убрать серверы и токены при смене/утрате principal."""
+        """Убрать серверы при смене/утрате principal."""
         self.locale = DEFAULT_LOCALE
         self.mcp_servers = []
         self.mcp_tools = []
@@ -78,7 +64,6 @@ class McpState(rx.State):
         self.mcp_notice_kind = 'info'
         self.mcp_enabled = False
         self._mcp_catalog_loaded = False
-        self._mcp_tokens = {}
 
     def clear_notice(self) -> None:
         """Уход из раздела не показывает прошлое сообщение как состояние."""
@@ -87,17 +72,17 @@ class McpState(rx.State):
 
     @rx.event
     async def add_mcp_server(self, form_data: dict[str, str] | None = None) -> None:
-        """Добавить сервер: URL, ключ и сразу discovery."""
+        """Добавить сервер: URL, однократный ключ в Vault и сразу discovery."""
         await self._apply(add_server, form_data=form_data)
 
     @rx.event
     async def save_mcp_token(self, form_data: dict[str, str] | None = None) -> None:
-        """Сохранить ключ в памяти сессии и обновить каталог сервера."""
+        """Сохранить ключ в Secret Vault и обновить каталог сервера."""
         await self._apply(save_token, form_data=form_data)
 
     @rx.event
     async def refresh_mcp_tools(self, server_id: str) -> None:
-        """Обновить каталог сервера ключом из сессии."""
+        """Обновить каталог сервера по сохранённому в Vault ключу."""
         await self._apply(refresh_tools, server_id=server_id)
 
     @rx.event
@@ -142,13 +127,6 @@ class McpState(rx.State):
             return
         await load_mcp(self, container, user_id=user_id, keep_notice=True)
         self._mcp_catalog_loaded = True
-
-    def _enabled_secrets(self) -> dict[str, str]:
-        """Токены активных серверов, у которых включён хотя бы один инструмент."""
-        active_servers = {str(row.get('server_id') or '') for row in self.mcp_servers if row.get('status') == 'active'}
-        tool_servers = {str(row.get('server_id') or '') for row in self.mcp_tools if row.get('enabled') == '1'}
-        needed = active_servers & tool_servers
-        return {server_id: token for server_id, token in self._mcp_tokens.items() if token and server_id in needed}
 
     def _reload(self, container: Any, user_id: str) -> Any:
         """Перечитать каталог, сохранив сообщение о только что выполненном действии."""

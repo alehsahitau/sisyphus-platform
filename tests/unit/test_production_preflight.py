@@ -200,6 +200,172 @@ def test_invalid_phoenix_flag_is_reported_as_config_error() -> None:
     assert statuses['phoenix_config'] == 'blocked'
 
 
+def _neutral_env(backend: str, **extra: str) -> dict[str, str]:
+    """Собрать production-env с выбранным нейтральным backend'ом."""
+    return {
+        **_valid_env(),
+        'OBSERVABILITY_BACKEND': backend,
+        'OBSERVABILITY_ENABLED': 'true',
+        **extra,
+    }
+
+
+def test_neutral_phoenix_requires_key_and_ca() -> None:
+    """Neutral Phoenix проверяет ключ/CA и required так же, как legacy."""
+    env = _neutral_env(
+        'phoenix',
+        OBSERVABILITY_PHOENIX__COLLECTOR_ENDPOINT='https://phoenix.example:6006',
+    )
+
+    statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+    assert statuses['phoenix_config'] == 'ok'
+    assert statuses['phoenix_key'] == 'blocked'
+    assert statuses['phoenix_ca'] == 'blocked'
+    assert statuses['phoenix_required'] == 'ok'
+
+
+def test_neutral_phoenix_ui_can_be_optional_in_prod(tmp_path: Path) -> None:
+    """Neutral Phoenix для UI с `required=false` и валидным CA не блокируется."""
+    cert = tmp_path / 'ca.pem'
+    cert.write_text('cert', encoding='utf-8')
+    env = _neutral_env(
+        'phoenix',
+        OBSERVABILITY_PHOENIX__COLLECTOR_ENDPOINT='https://phoenix.example:6006',
+        OBSERVABILITY_PHOENIX__API_KEY='phoenix-key',
+        OBSERVABILITY_PHOENIX__CA_CERTIFICATE=str(cert),
+        OBSERVABILITY_SERVICE_NAME='sisyphus-ui',
+        OBSERVABILITY_REQUIRED='false',
+    )
+
+    statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+    assert statuses['phoenix_config'] == 'ok'
+    assert statuses['phoenix_key'] == 'ok'
+    assert statuses['phoenix_ca'] == 'ok'
+    assert statuses['phoenix_required'] == 'ok'
+
+
+def test_langfuse_neutral_requires_project_secret_and_https() -> None:
+    """Langfuse требует project+secret; внешний http и отсутствие полей блокируются."""
+    base = _neutral_env('langfuse', OBSERVABILITY_LANGFUSE__BASE_URL='https://langfuse.example.test')
+    missing = {item['check']: item['status'] for item in evaluate_env(base)}
+    assert missing['langfuse_config'] == 'ok'
+    assert missing['langfuse_project'] == 'blocked'
+    assert missing['langfuse_secret_key'] == 'blocked'  # noqa: S105 - имя проверки, не пароль
+
+    valid = {
+        **base,
+        'OBSERVABILITY_LANGFUSE__PROJECT_ID': 'project-1',
+        'OBSERVABILITY_LANGFUSE__SECRET_KEY': 'sk-lf-secret',
+    }
+    statuses = {item['check']: item['status'] for item in evaluate_env(valid)}
+    assert not any(status == 'blocked' for status in statuses.values())
+
+    insecure = {**valid, 'OBSERVABILITY_LANGFUSE__BASE_URL': 'http://langfuse.example.test'}
+    insecure_statuses = {item['check']: item['status'] for item in evaluate_env(insecure)}
+    assert insecure_statuses['langfuse_config'] == 'blocked'
+
+
+def test_langfuse_ca_is_validated_only_when_configured(tmp_path: Path) -> None:
+    """При заданном CA Langfuse проверяется его читаемость."""
+    valid = _neutral_env(
+        'langfuse',
+        OBSERVABILITY_LANGFUSE__BASE_URL='https://langfuse.example.test',
+        OBSERVABILITY_LANGFUSE__PROJECT_ID='project-1',
+        OBSERVABILITY_LANGFUSE__SECRET_KEY='sk-lf-secret',  # noqa: S106 - тестовая заглушка
+    )
+    no_ca = {item['check']: item['status'] for item in evaluate_env(valid)}
+    assert no_ca['langfuse_ca'] == 'ok'
+
+    missing_ca = {**valid, 'OBSERVABILITY_LANGFUSE__CA_CERTIFICATE': str(tmp_path / 'missing.pem')}
+    blocked = {item['check']: item['status'] for item in evaluate_env(missing_ca)}
+    assert blocked['langfuse_ca'] == 'blocked'
+
+
+def test_mlflow_neutral_requires_experiment_and_external_key() -> None:
+    """MLflow требует experiment_id; внешний endpoint — ещё и API key."""
+    local_missing = {item['check']: item['status'] for item in evaluate_env(_neutral_env('mlflow'))}
+    assert local_missing['mlflow_config'] == 'ok'
+    assert local_missing['mlflow_experiment_id'] == 'blocked'
+    assert local_missing['mlflow_api_key'] == 'ok'
+
+    external_missing = {
+        item['check']: item['status']
+        for item in evaluate_env(
+            _neutral_env(
+                'mlflow',
+                OBSERVABILITY_MLFLOW__BASE_URL='https://mlflow.example.test',
+                OBSERVABILITY_MLFLOW__EXPERIMENT_ID='42',
+            )
+        )
+    }
+    assert external_missing['mlflow_api_key'] == 'blocked'
+
+    valid = _neutral_env(
+        'mlflow',
+        OBSERVABILITY_MLFLOW__BASE_URL='https://mlflow.example.test',
+        OBSERVABILITY_MLFLOW__EXPERIMENT_ID='42',
+        OBSERVABILITY_MLFLOW__API_KEY='mlflow-key',
+    )
+    statuses = {item['check']: item['status'] for item in evaluate_env(valid)}
+    assert not any(status == 'blocked' for status in statuses.values())
+
+
+def test_opik_neutral_requires_key_project_and_workspace() -> None:
+    """Opik требует API key, project и workspace."""
+    missing = {item['check']: item['status'] for item in evaluate_env(_neutral_env('opik'))}
+    assert missing['opik_config'] == 'ok'
+    assert missing['opik_api_key'] == 'blocked'
+    assert missing['opik_project'] == 'blocked'
+    assert missing['opik_workspace'] == 'blocked'
+
+    valid = _neutral_env(
+        'opik',
+        OBSERVABILITY_OPIK__BASE_URL='https://api.comet.com',
+        OBSERVABILITY_OPIK__API_KEY='opik-key',
+        OBSERVABILITY_OPIK__PROJECT_NAME='project-1',
+        OBSERVABILITY_OPIK__WORKSPACE='workspace-1',
+    )
+    statuses = {item['check']: item['status'] for item in evaluate_env(valid)}
+    assert not any(status == 'blocked' for status in statuses.values())
+
+
+def test_unknown_neutral_backend_is_blocked_without_phoenix_fallback() -> None:
+    """Неизвестный backend блокируется и не проверяется как Phoenix."""
+    env = _neutral_env('unknown', PHOENIX_ENABLED='true')
+
+    checks = evaluate_env(env)
+    statuses = {item['check']: item['status'] for item in checks}
+    assert statuses['observability_backend'] == 'blocked'
+    assert 'phoenix_config' not in statuses
+
+
+def test_disabled_neutral_observability_skips_backend_requirements() -> None:
+    """Выключенный слой не требует ключей и коллектора."""
+    env = {
+        **_valid_env(),
+        'OBSERVABILITY_ENABLED': 'false',
+        'OBSERVABILITY_BACKEND': 'langfuse',
+        'PHOENIX_ENABLED': 'true',
+    }
+
+    statuses = {item['check']: item['status'] for item in evaluate_env(env)}
+    assert statuses['langfuse_config'] == 'ok'
+    assert not any(str(name).startswith('langfuse_') and status == 'blocked' for name, status in statuses.items())
+
+
+def test_neutral_preflight_does_not_echo_secrets() -> None:
+    """Отчёт preflight не повторяет значения секретов backend'ов."""
+    secret = 'sk-lf-super-secret-value'  # noqa: S105 - тестовая заглушка
+    env = _neutral_env(
+        'langfuse',
+        OBSERVABILITY_LANGFUSE__BASE_URL='https://langfuse.example.test',
+        OBSERVABILITY_LANGFUSE__SECRET_KEY=secret,
+    )
+    rendered = str(evaluate_env(env))
+
+    assert secret not in rendered
+
+
 def test_sanitize_error_hides_dsn_and_password() -> None:
     """DSN и пароль не попадают в stderr."""
     dsn = 'postgresql://user:topsecret@db:5432/app'

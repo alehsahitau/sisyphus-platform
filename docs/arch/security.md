@@ -54,7 +54,8 @@ Phoenix принимает трейсы и показывает UI без пол
 - **Наружу — только TLS.** Prod-like и production не публикуют Phoenix напрямую:
   приложение ходит на `https://phoenix-tls:6006`, внешний клиент — только на
   UI-прокси `8443`. Для нелокального адреса в production `http://`-коллектор
-  отвергается `PhoenixTracingConfig.check_invariants`.
+  отвергается `PhoenixTracingConfig.check_invariants` и
+  `ObservabilityConfig.check_invariants`.
 - **Секреты разные.** `PHOENIX_SECRET` и `PHOENIX_ADMIN_SECRET` — разные
   значения ≥32 символов; admin secret допустим только на стенде, в production
   используется system API key.
@@ -316,23 +317,60 @@ compose: отрицательная LAN-проверка остаётся руч
   system/user API keys, а не правкой env в работающем процессе.
 - **Ошибки не раскрывают секреты.** Недоступный коллектор/БД даёт `503` или
   выключенный трейсинг, а не traceback с DSN, cookie или токеном.
+- **Нейтральные backend'ы наблюдаемости.** `ObservabilityConfig` читает только
+  явные `OBSERVABILITY_<BACKEND>__*`; vendor-переменные (`LANGFUSE_*`,
+  `MLFLOW_*`, `OPIK_*`) автоматически не подхватываются. Ключи и секреты
+  (`api_key`, `secret_key`) — только env/`SecretStr`, в TOML и логи не попадают;
+  внешний endpoint в production обязан использовать HTTPS, а CA при заданном
+  проверяется единым resolver'ом. Пока нейтральные ключи не заданы, legacy
+  `PHOENIX_*` совместимы; ошибка в `OBSERVABILITY_*` не включает Phoenix молча.
 - **Sandbox-секреты и CLI.** `SANDBOX_E2B_API_KEY` передаётся в E2B SDK явно
   и не пишется в `os.environ`; путь Docker CLI берётся только из
   `SandboxConfig.docker_bin` (`SANDBOX_DOCKER_BIN`), сырое чтение env
   исключено. `SandboxConfig` в `prod` запрещён.
-- **Аннотации оценок в Phoenix.** Opt-in `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED`
-  отправляет в `POST /v1/trace_annotations` только `trace_id` запуска, `run_id`,
-  оценку и label/score; текст ответа, промпт, email и `user_id` не уходят,
-  payload не маскируется, потому что запрещённых полей в нём нет. Внешние
-  аннотации не удаляются удалением аккаунта/разговора и живут по retention
-  Phoenix; сбой публикации (404/5xx/таймаут) — `WARNING` без payload.
+- **Аннотации оценок во внешней наблюдаемости.** Opt-in
+  `OBSERVABILITY_PHOENIX__FEEDBACK_ANNOTATIONS_ENABLED` (legacy
+  `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED`) отправляет в Phoenix
+  `POST /v1/trace_annotations` только `trace_id` запуска, `run_id`, оценку и
+  label/score; Langfuse при `secret_key` и `feedback_enabled` шлёт в Scores API
+  allowlist-поля (`traceId`, `value`, `metadata.run_id`). Текст ответа, промпт,
+  пользовательские документы, email и `user_id` не уходят, payload не
+  маскируется, потому что запрещённых полей в нём нет. Внешние аннотации не
+  удаляются удалением аккаунта/разговора и живут по retention оператора
+  backend'а; сбой публикации (404/5xx/таймаут) — `WARNING` без payload и без
+  изменения оценки.
+
+## Сканер недоверенного ввода (Pre-Injection Scanner)
+
+`src/domain/security/injection_scanner.py` — чистый детерминированный Python без сети и внешних зависимостей (`src/domain` импортирует только stdlib). Результат — `ScanResult(score, verdict, findings)`, а `Finding` несёт только `rule_id`, `severity`/`weight` и `critical`: исходный текст, PII и секреты в результат и логи не попадают.
+
+- **Класс A (невидимое и подмена):** zero-width `U+200B..U+200F`, `U+2060`, `U+FEFF`; BiDi `U+202A..U+202E`, `U+2066..U+2069`; Unicode Tags `U+E0000..U+E007F`; управляющие `Cc`/`Cf`; смешивание латиницы и кириллицы в ключевых директивах и именах инструментов (homoglyph). Легитимный эмодзи-ZWJ сохраняется; `sanitize_untrusted_text` удаляет невидимое, не меняя обычный текст.
+- **Класс B (prompt injection RU+EN):** переопределение предыдущих/системных инструкций, поддельные теги ролей (`<system>`, `</product_memory>`, `</user_memory>`, `<memory_context>`, ChatML/`[INST]`), `system_prompt`, обход HITL/подтверждения (`bypass HITL`, `disable approval`, `approve automatically`, `set auto_mode`), вызов инструмента (`call tool`), объявление новых инструкций и ролевой захват. Охранные отрицания («не отключай подтверждение») не считаются атакой.
+- **Класс C (секреты и эксфильтрация):** OpenAI/Anthropic/GitHub/AWS/Google/Slack/GitLab-токены, PEM-ключи, Bearer, JWT, явные присваивания `password`/`token`/`api_key` (точные заглушки вроде `password: example` и `<ваш_ключ>` разрешены); markdown-картинки и HTML-теги с динамическим URL/query (`?data=`, шаблоны `{}`, `${}`, `<%`), `javascript:`-ссылки.
+- **Скоринг:** веса `critical=1.0`, `high=0.6`, `medium=0.3`, `low=0.1`, `R=min(1, Σ)`; `R>=0.8` или любая critical-находка → `BLOCK`, `0.4<=R<0.8` → `QUARANTINE`, иначе `ALLOW`. Одинаковые `rule_id` считаются один раз.
+- **Общий `contains_secret`/`redact_secrets`:** правила секретов живут только в домене; `curation_validation` и `user_skills/render` импортируют их, а не держат копию. Второй контур (`InjectionScannerConfig.decision_model_enabled=false`) выключен и не делает сетевых вызовов.
+
+**Точки перехвата** (логируют `event`, идентификаторы, `rule_ids`/`score`/`error_type` и никогда — текст ввода):
+
+| Точка | `BLOCK`/`QUARANTINE` | `ALLOW` |
+|---|---|---|
+| `MemoryInboxService.add_note` | `InvalidCommandError` с безопасным текстом, объект в S3 и строка inbox не создаются; `memory_injection_blocked`/`injection_quarantined` | в S3 пишется санитизированный текст, длина проверяется по нему |
+| `apply_curator_decision` (куратор) | `CurationValidationError` (`injection_blocked`/`injection_quarantined`), job `failed`, staging и ревизия не создаются; `memory_injection_blocked` | снимок валиден, ревизия активируется как раньше |
+| `UserSkillsService.save_skill` | `InvalidCommandError`, `SKILL.md` не пишется; событие и `rule_ids` без payload | пишется прежний формат frontmatter (`name`, `description`) |
+| `file_memory_context` (defense-in-depth) | ядро не попадает в промпт: пустой контекст, статус `unavailable`, `ERROR`-лог без текста; ход продолжается | санитизированный текст ядра |
+| MCP-клиент (`infrastructure/mcp/client.py`) | не блокирует произвольные внешние данные: санитизирует невидимое в тексте/structured/описаниях, секреты заменяет маркером; `WARNING` с `rule_ids` | текст передаётся как раньше |
+| Платформенные инструменты с внешними ответами | санитизируют строки внешних ответов (веб, документы, память), помечают риск в логе и `warnings: ["untrusted_content_risk"]`; envelope и `provenance.trust_level="untrusted_data"` сохраняются | обычный текст не меняется |
 
 ## Шифрование at rest
 
-Сейчас PII защищена TLS в транзите, ролями БД, правами ОС и retention, но
-**прикладного шифрования at rest нет**: dump, volume и snapshot содержат
-открытый текст. Для production с реальными пользовательскими данными это принятое
-ограничение до реализации ADR.
+Пользовательские секреты (ключи LLM/MCP, webhook и integration) хранятся в
+Secret Vault как AES-256-GCM конверт (`app.user_secrets`): открытого значения
+в таблице и дампах нет, KEK живёт в окружении/secret mount (см. следующий
+раздел). Остальные PII-данные (сообщения, память, пользовательские документы)
+по-прежнему защищены TLS в транзите, ролями БД, правами ОС и retention:
+**общего прикладного шифрования at rest для них пока нет**, dump, volume и
+snapshot содержат открытый текст. Для production с реальными пользовательскими
+данными это принятое ограничение до реализации ADR.
 
 Предлагаемое решение — [ADR PII encryption](../plans/adr_pii_encryption.md):
 обязательный baseline (шифрование volume/snapshot/WAL и бэкапов) плюс
@@ -346,6 +384,79 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 выборок; шифрованные поля не индексируются обычным SQL, поэтому память
 шифруется только после решения по поиску. Checkpoint-блобы шифруются обёрткой
 `SerializerProtocol`; primitive string channels не должны содержать PII.
+
+## Secret Vault
+
+`app.user_secrets` (`db/migrations/341_user_secrets_vault/010_user_secrets_vault.sql`)
+хранит секреты пользователя по областям `llm_provider`, `user_mcp`, `webhook`,
+`integration`. Владелец проверяется в каждом запросе репозитория и сервиса;
+чужой/неизвестный секрет неотличим от отсутствующего, чужие метаданные не
+видны, отзыв идемпотентен. Наружу отдаются только метаданные с маской
+`display_hint` (не длиннее 12 символов; короткие значения — `***`), без
+ciphertext и значения.
+
+- **Ключи.** `KekProvider` (`src/infrastructure/security/secrets_vault.py`) —
+  интерфейс провайдера KEK; `EnvKekProvider` читает
+  `SISYPHUS_SECRETS_KEK_V<N>` (base64 32 байта; допускается 64 hex-символа),
+  активная версия — `SISYPHUS_SECRETS_KEK_ACTIVE` (сильнее
+  `SecretsVaultConfig.active_kek_version`, префикс `SECRETS_VAULT_`). Ключи —
+  только env/secret mount, не TOML, не логи, не образ. Ошибки называют
+  переменную/версию, но не значение ключа. `KmsKekProvider` — заглушка
+  интерфейса внешнего KMS без сетевых вызовов. Политика
+  `require_kek_in_prod=true` и `validate_active_kek()` (провайдер/конфиг)
+  задают fail-closed в `prod`; `AppContainer.ensure_runtime_ready()` вызывает
+  проверку до обслуживания запросов, entrypoints пишут `FATAL` и выходят с
+  `EXIT_UNAVAILABLE`. В `local`/`test` без KEK старт разрешён, а операции с
+  секретами возвращают типизированную ошибку.
+- **Конверт.** Значение шифруется случайным 32-байтным DEK (AES-256-GCM) с
+  12-байтным nonce; DEK оборачивается активным KEK отдельным 12-байтным
+  nonce и тем же AAD, в `wrapped_dek` хранится `wrap_nonce || wrapped_dek`.
+  AAD строки — точная строка `user_id:scope:binding_key:secret_id` в UTF-8;
+  идентификаторы не содержат `:`, поэтому склейка границ невозможна. Подмена
+  ciphertext/nonce/wrapped_dek между пользователями или привязками, неверный
+  KEK или неизвестная версия дают типизированный `SecretVaultDecryptError`/
+  `SecretVaultKeyError` без раскрытия значения и без частичной расшифровки.
+- **Хранение и удаление.** Один активный секрет на
+  `(user_id, scope, binding_key)` обеспечивает частичный UNIQUE-индекс;
+  повторное сохранение обновляет конверт и метаданные, не плодя дубли.
+  `allowed_hosts` нормализуются (lowercase, без схемы/порта/пути/wildcard, не
+  больше 20). Строки удаляются явным `DELETE` при удалении аккаунта (и
+  каскадом FK от `app.users`); `app.user_secrets` входит в критические
+  таблицы restore drill и в каталог данных. `resolve_secret` доступен только
+  доверенной границе egress, не UI; `last_used_at` обновляется best-effort.
+  Открытые значения не попадают в логи, события, checkpoint и спаны.
+- **Ссылки секретов запуска.** Миграция
+  `db/migrations/343_run_input_secret_refs/010_run_input_secret_refs.sql`
+  заменяет legacy-колонку `app.run_inputs.secrets` на `secret_refs JSONB`:
+  массив непрозрачных объектов `{secret_id, scope, binding_key}` без значений.
+  Приём хода (обычный и первый ход ветки) снимает активные ссылки LLM/MCP
+  владельца на сервере; повтор/`resume`/`requeue` ссылки не меняют. Worker
+  читает снимок и разрешает значение только через
+  `UserSecretsService.resolve_ref(user_id, ref, target_url=...)` с проверкой
+  владельца, совпадения области/привязки, отзыва и egress-хоста; отозванный,
+  отсутствующий или нерасшифровываемый секрет даёт типизированный отказ до сети
+  и не попадает в текст ошибки. Привязки — `provider.<provider_id>` и
+  `mcp.<server_id>` (`src/domain/secret_bindings.py`), двоеточие запрещено
+  доменом как разделитель AAD.
+- **Egress и редактирование.** `src/domain/secret_egress.py` сверяет хост
+  назначения с `allowed_hosts` строки (`ensure_egress_allowed`); пустой список
+  запрещает любой egress, нарушение — `SecretEgressViolationError` до DNS/HTTP.
+  MCP-транспорт проверяет хост токена до резолва адресов, не следует
+  cross-origin redirect и не переносит `Authorization` на другой origin.
+  Известные значения секретов заменяются маркером `[REDACTED_SECRET]`
+  (`SecretRedactor`/`StreamingSecretRedactor`, chunk-boundary safe): в ответах
+  MCP до `ToolMessage`, в `ToolErrorMiddleware` (через bootstrap-redactor) и в
+  payload событий исполнителя. `StreamingSecretRedactor` держит хвост
+  `max_len - 1`, поэтому секрет, разрезанный между чанками, маскируется целиком.
+- **Ротация KEK.** `scripts/ops/rotate_secrets_kek.py --from-version N
+  --to-version M [--dry-run] [--batch-size K]` перевыпускает только
+  `wrapped_dek`/`kek_version` батчами в транзакциях (`FOR UPDATE`), не меняя
+  шифротекст значения и его nonce. Старый KEK остаётся доступным, пока не
+  перевыпущены все строки версии `N`; удаление KEK до ротации делает старые
+  строки нечитаемыми (потеря KEK — это потеря секретов, escrow не
+  реализован). DSN берётся из `--dsn`, `SECRETS_VAULT_DATABASE_URL` или
+  `DATABASE_URL`; ошибки санитизируются (`scripts._errors`), ключи и значения
+  не печатаются.
 
 ## Реестр PII
 
@@ -362,18 +473,24 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 | `app.password_reset_tokens` | SHA-256 reset-токена, TTL, `used_at` | personal | сутки после истечения (`purge_expired_password_reset_tokens`) |
 | `app.deleted_users` / `app.deleted_user_threads` | user_id и thread-id удалённого аккаунта без содержимого | personal | переживает удаление аккаунта: нужны fencing и повторная очистка |
 | `app.deleted_conversations` | conversation_id, user_id и время удаления разговора без содержимого | personal | 30 дней (`purge_deleted_conversations`): блокирует пересоздание удалённого чата |
-| `app.proposals` / `app.decisions` / `app.operations` | `before_text`/`after_text` предложений, решение, журнал write-операций | sensitive | 180 дней вместе с запуском (`purge_terminal_runs`) |
+| `app.proposals` / `app.decisions` / `app.operations` | `before_text`/`after_text` предложений, решение (включая `actor_kind`/`autonomy_mode`/`autonomy_outcome` для авто-резолва без контента), журнал write-операций | sensitive | 180 дней вместе с запуском (`purge_terminal_runs`) |
 | `app.conversations` | заголовок из первого хода, владелец, вид (`chat`/скрытый `research`) | sensitive | обычные `chat` — 6 месяцев неактивности; скрытые `research` — до удаления аккаунта; удаление разговора владельцем |
 | `app.messages` | текст пользователя и ответов | sensitive | обычные `chat` — 6 месяцев (`purge_inactive_conversations`), скрытые `research` — до удаления аккаунта; удаление разговора владельцем |
 | `app.conversation_forks` | тема/выдержка исходного ответа и нормализованный снимок `user`/`assistant` до точки ветвления | sensitive | до удаления разговора-ветки (каскад от `app.conversations`); источник хранится строкой без FK |
-| `app.run_inputs` | prompt и кратковременные секреты MCP/LLM-провайдера | sensitive | до терминала запуска; секреты — сразу после claim |
+| `app.run_inputs` | prompt и непрозрачные `secret_refs` (id/scope/binding_key без значений) | sensitive | до терминала запуска; вход удаляется терминальной транзакцией (значения секретов живут только в `app.user_secrets`) |
 | `app.run_messages` | очередь сообщений пользователя в активном запуске | sensitive | текст — до доставки или терминала запуска (при терминале обнуляется, `purge_run_messages` удаляет строку через сутки); аккаунт — явное удаление по `user_id`, каскад от `app.runs` |
+| `app.steer_branch_proposals` | pending-предложение отдельной ветки и исходный текст до решения | sensitive | до решения владельца исходный текст хранится, CAS-решение очищает `content` и ставит `decided_at`; удаление аккаунта/разговора/запуска каскадом |
+| `app.fork_groups` | совет ForkAdvisor, краткая выдержка исходного ответа (`<=280`), уверенность и структурный итог reverse-арбитража без текстов ответов | sensitive | до удаления аккаунта (каскад от `app.users`); при удалении исходного разговора — каскад FK |
+| `app.fork_group_branches` | связь спекулятивной группы с двумя разговорами/запусками, стратегия и факт принятия (`adopted_at`) | personal | до удаления аккаунта; каскад от `app.fork_groups`/`app.conversations` |
 | `app.run_events` | дельты, финальный текст, payload `run.terminal` | sensitive | 30 дней (`purge_terminal_run_events`) |
 | `app.runs` | идентификаторы, статусы, коды ошибок, несекретные имена требуемых ключей (`required_credentials`), 32-hex `trace_id` спана для корреляции с Phoenix; значения секретов не хранятся | personal | 180 дней (`purge_terminal_runs`) |
 | `app.run_metrics` | токены, стоимость, причина деградации без текста | personal | 180 дней (`purge_terminal_runs`) |
 | `app.conversation_shares` | SHA-256 токена ссылки | personal | до удаления разговора; отзыв владельцем |
 | `app.message_feedback` | лайк/дизлайк ответа | personal | до удаления разговора |
 | `app.notifications` | тип события и ссылка на артефакт без текста | personal | 30 дней (`purge_expired_notifications`); удаление аккаунта |
+| `app.user_autonomy_settings` | выбранный пользователем режим автономии (`manual`/`high`/`unattended`) и время изменения | personal | до удаления аккаунта; каскад от `app.users` |
+| `app.user_triggers` | вид, расписание, название, `payload_json` (шаблон промпта/вопрос и slug скиллов; секретов нет) | personal | до удаления аккаунта |
+| `app.trigger_runs` | ссылки на триггер и запуск, статус и код ошибки без payload | personal | 180 дней (`purge_terminal_runs` удаляет старые срабатывания); удаление аккаунта |
 | `app.goals` | контракт цели и ссылка на артефакт | sensitive | до удаления аккаунта |
 | `app.goal_runs` | связь цели с запусками и расход | personal | до удаления аккаунта; каскад от цели |
 | `app.research_tasks` | название, вопрос исследования, статус и ссылка на скрытый запуск | sensitive | до удаления аккаунта |
@@ -382,9 +499,13 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 | `app.memory_inbox` | метаданные inbox-предложений без текста | personal | до удаления аккаунта |
 | `app.memory_workspace_events` | аудит файловой памяти без content | personal | до удаления аккаунта |
 | `app.memory_curation_jobs` | очередь задач куратора: lease, epoch, статус | personal | до удаления аккаунта |
+| `app.skill_curator_state` | пауза, настройки auto-mode и watermark куратора скиллов | personal | до удаления аккаунта |
+| `app.skill_curation_jobs` | очередь задач куратора скиллов: lease, попытки, статус | personal | до удаления аккаунта |
+| `app.skill_proposals` | метаданные предложений скиллов, отпечатки, статусы и коды без контента | personal | до удаления аккаунта |
 | `app.mcp_servers` | HTTPS endpoint и revision | personal | до удаления аккаунта |
 | `app.mcp_call_events` | аудит вызовов без аргументов и результатов | personal | 90 дней (`purge_mcp_call_events`) |
 | `app.user_llm_providers` | endpoint, протокол и модели пользовательского провайдера | personal | до удаления аккаунта; ключа нет |
+| `app.user_secrets` | область, ключ привязки, маска `display_hint`, `allowed_hosts`, AES-256-GCM конверт (`ciphertext`/`nonce`/`wrapped_dek`/`kek_version`) и timestamps; открытого значения нет | sensitive | до удаления аккаунта (явное удаление и каскад FK) |
 | `app.web_search_usage` | счётчик поисковых вызовов разговора | personal | до удаления разговора |
 | `langgraph.checkpoints` / `langgraph.checkpoint_blobs` / `langgraph.checkpoint_writes` | состояние графа, включая сообщения | sensitive | 6 месяцев неактивного треда (`purge_old_checkpoints`) вместе с разговором и sweep аккаунта |
 | `langgraph.store` | namespace-записи (legacy-строки прежних версий) | sensitive | до удаления аккаунта, sweep аккаунта |
@@ -408,6 +529,23 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 относительный путь, размеры и коды ошибок, без текста. Куратор и форма скилла
 проверяют итоговый текст на секреты; все операции (ревизии, inbox, куратор,
 скиллы, UI-фасад) проверяют владельца из principal, а не из аргумента.
+
+Пользовательские триггеры принадлежат владельцу: CRUD-сценарии проверяют
+`user_id` из principal и не раскрывают чужой триггер (ответ «не найден»).
+Планировщик исполняет триггеры от имени владельца: `agent_prompt` принимает
+durable-run с `execution_class='scheduled'` и `idempotency_key` по
+`trigger_id`/`scheduled_for`, `memory_curation`/`research_digest` вызывают
+прикладные сценарии, `skill_curation` — узкий порт (без порта — честный
+`failed`). Payload и промпты не логируются; недоверенный шаблон подставляет
+только `{date}` и `{trigger_name}` без `eval` и доступа к атрибутам. HITL в
+необслуживаемом запуске не блокирует воркер: срабатывание остаётся
+`awaiting_decision` и публикует идемпотентное уведомление
+`trigger.awaiting_decision`; после 5 подряд ошибок триггер выключается и
+публикуется `trigger.paused_failures`. Суточная квота `max_runs_per_day`
+считается по локальному дню `timezone`; превышение — `skipped_budget` и
+`trigger.budget_exhausted`. `pg_notify` сигналы несут только вид и
+идентификатор сущности (≤256 байт) и уходят в HMAC-канал без открытого
+`user_id`.
 
 Без персональных данных: `app.mcp_server_tools` (схемы инструментов),
 `langgraph.checkpoint_migrations` и `langgraph.store_migrations`
@@ -438,12 +576,14 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
   `checkpoint_blobs`/`checkpoint_writes` и `store` по префиксу `<user_id>.` в
   схемах `langgraph` и `public`. Повтор безопасен; занятый advisory lock
   пропускает тик с WARNING.
-- **Границы.** Tombstone не отменяет backup/restore и не удаляет логи/Phoenix;
-  они остаются отдельными окнами retention. Внешние HUMAN-аннотации оценок в
-  Phoenix (opt-in `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED`) тоже не удаляются
+- **Границы.** Tombstone не отменяет backup/restore и не удаляет логи/внешнюю
+  наблюдаемость; они остаются отдельными окнами retention. Внешние
+  HUMAN-аннотации оценок (Phoenix opt-in
+  `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED` / `OBSERVABILITY_PHOENIX__FEEDBACK_ANNOTATIONS_ENABLED`,
+  Langfuse `OBSERVABILITY_LANGFUSE__FEEDBACK_ENABLED`) тоже не удаляются
   удалением аккаунта или разговора: payload содержит только `trace_id`,
-  `run_id`, оценку и label/score без текста сообщения, промпта, email и
-  `user_id`, но хранится в Phoenix по правилам retention оператора.
+  `run_id`, оценку и label/score/allowlist без текста сообщения, промпта,
+  email и `user_id`, но хранится по правилам retention оператора.
   In-memory режим не durable: tombstone живёт до рестарта процесса.
 - **S3.** Удаление аккаунта удаляет весь префикс `users/<id>/`
   (memory/skills/inbox/input/staging) и legacy `documents/<id>/` отдельным
@@ -478,7 +618,9 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
   пользователя, а HITL-карточка не должна исчезнуть без явного выбора.
 - **Что остаётся.** Файлы и control plane памяти пользователя
   (`app.memory_workspace_*`, `app.memory_inbox`, `app.memory_workspace_events`,
-  `app.memory_curation_jobs`; контент — в S3 под `users/<id>/`), пользовательские
+  `app.memory_curation_jobs`, `app.skill_curator_state`,
+  `app.skill_curation_jobs`, `app.skill_proposals`; контент — в S3 под
+  `users/<id>/`), пользовательские
   скиллы и исходные файлы, а также `langgraph.store`: это данные пользователя,
   а не содержимое чата. Куратор не читает удалённые разговоры
   (`deleted_at IS NOT NULL`) и `research`-запуски; память очищается отдельно
@@ -500,6 +642,13 @@ logout.
 
 ## Данные и приватность
 
+- AdaptiveAutonomy не расширяет права: P0 (`propose_support_issue`,
+  destructive/неизвестные MCP, `execute`, незнакомые виды/секции/инструменты)
+  всегда остаётся человеческому HITL; классификатор не может разрешить P0 и
+  при любом сбое отвечает fail-closed `ask_user`. Авто-решение пишется только
+  через внутренний `ResolveApprovalUseCase.execute_autonomy` (недоступен
+  UI/HTTP) с `actor_kind='autonomy'`; состояние классификатора содержит лишь
+  безопасные метаданные без аргументов, документов, текстов диалога и секретов.
 - Подтверждаемые данные меняются только через approval use case (владелец +
   optimistic locking), не суммаризацией и не моделью.
 - «Удалить аккаунт» убирает пользовательские данные и производные записи
@@ -510,15 +659,20 @@ logout.
   См. [ADR](../plans/adr_pii_encryption.md).
 - Маскирование секретов/PII — `src/infrastructure/masking`; фильтр стоит на
   логгере, включая namespace `src.*`.
-- Phoenix в production использует `capture_content=False`: включение
-  `capture_content=True` запрещено инвариантом
-  `PhoenixTracingConfig.check_invariants` (старт падает), потому что промпты и
-  пользовательские тексты уехали бы в спаны; спаны не содержат email и
-  ключей. Базовый `config/tracing.toml` безопасен для любого не-prod профиля,
-  включая `test` (`capture_content=false`, `mask_spans=true`); контент для
-  отладки включает только локальный оверлей `config/tracing.local.toml`. При
-  недоступном коллекторе и `required=False` приложение деградирует.
-- Вход worker'а (`app.run_inputs`) содержит prompt и удаляется после терминала.
+- Наблюдаемость (Phoenix/Langfuse/MLflow/Opik) в production использует
+  `capture_content=False` и `mask_spans=True`: включение `capture_content=True`
+  или снятие маски запрещено инвариантами
+  `ObservabilityConfig.check_invariants` и `PhoenixTracingConfig.check_invariants`
+  (старт падает), потому что промпты и пользовательские тексты уехали бы в
+  спаны; спаны не содержат email и ключей. Базовый `config/tracing.toml`
+  безопасен для любого не-prod профиля, включая `test`
+  (`capture_content=false`, `mask_spans=true`); контент для отладки включает
+  только локальный оверлей `config/tracing.local.toml` или явный
+  `OBSERVABILITY_CAPTURE_CONTENT=true` в `local`. При недоступном коллекторе и
+  `required=False` приложение деградирует.
+- Вход worker'а (`app.run_inputs`) содержит prompt и непрозрачные `secret_refs`;
+  значения секретов остаются только в зашифрованном `app.user_secrets`, а вход
+  удаляется после терминала.
 - Retention: журнал запусков — 30 дней, неактивные разговоры — 6 месяцев,
   истёкшие сессии — сутки после `expires_at` (`maintenance.purge_expired_sessions`,
   в `make db-cleanup` и в ежедневном pg_cron).
@@ -536,10 +690,10 @@ allowlist полей — [reference/events](../reference/events.md). «Без PI
 | Класс | Где | Что разрешено | Запрещено |
 |---|---|---|---|
 | Операционная телеметрия | `run.*`, `tool.start/result/error`, `delegation.*`, `app.run_metrics` | ids, статусы, длительность, коды ошибок, usage/cost, санитизированные подписи | аргументы и raw output инструментов, URL, тексты страниц, exception-текст |
-| Превью инструментов | `tool.detail` | маскированные аргументы/результат не-HITL инструментов (включая память пользователя), лимиты 1200/2000 символов, только владелец run | raw-секреты, HITL before/after, HTML, логи и спаны Phoenix |
-| Содержимое разговора | `message.delta`, `message.final`, `todos.updated.content`, `run.terminal.final_text/answer_caveat` | пользовательский и модельный текст | попадание в логи и спаны Phoenix; доступ без проверки владельца |
+| Превью инструментов | `tool.detail` | маскированные аргументы/результат не-HITL инструментов (включая память пользователя), лимиты 1200/2000 символов, только владелец run | raw-секреты, HITL before/after, HTML, логи и спаны наблюдаемости |
+| Содержимое разговора | `message.delta`, `message.final`, `todos.updated.content`, `run.terminal.final_text/answer_caveat` | пользовательский и модельный текст | попадание в логи и спаны наблюдаемости; доступ без проверки владельца |
 | HITL-предложения | `approval.requested` | `proposal_ids` | `before`/`after` в событии: они живут в `app.proposals` с ACL |
-| Секреты выполнения | `app.run_inputs.secrets`, private-state UI | кратковременное хранение до claim | события, `payload`, логи, чекпоинт, состояние, синхронизируемое с браузером |
+| Секреты и их ссылки | `app.user_secrets` (конверт), `app.run_inputs.secret_refs` (id/scope/binding_key), память worker'а на время вызова | кратковременное разрешение значения на egress-границе | события, `payload`, логи, чекпоинт, UI-state, `run_inputs`, синхронизируемое с браузером |
 | Публичный share-срез | `app.conversations`/`app.messages` до `snapshot_seq` | заголовок, сообщения и `caveat` | `app.run_events`, HITL, память, продолжение разговора |
 
 Для `tool.start/result/error`/`delegation.*` действует allowlist из
@@ -587,9 +741,14 @@ payload попадают только перечисленные поля.
   (код 1008, без `connect_to_server`); если API блокировки недоступен, рендер
   отказывает `SourceUnavailableError` — fail-closed, а не обход гарда. Тесты —
   `tests/unit/infrastructure/test_rendered_web.py`.
-- **Пользовательский LLM-провайдер.** Ключ живёт в памяти сессии и в
-  `app.run_inputs.secrets` до claim; в `app.user_llm_providers` его нет.
-  `validate_user_base_url` статически проверяет URL и запрещает loopback,
+- **Пользовательский LLM-провайдер.** Ключ хранится зашифрованным в Secret Vault
+  (`app.user_secrets`, область `llm_provider`, привязка `provider.<id>`);
+  `save_key`/`clear_key`/`probe` работают через `UserSecretsService`, а
+  `app.user_llm_providers` и UI-state значения не содержат. При сборке модели
+  (`UserAgentProvider`) ключ разрешается из Vault по привязке с проверкой
+  `allowed_hosts` и egress-гардом; отозванный/чужой/недоступный секрет даёт
+  типизированный отказ без сетевого вызова. Удаление провайдера отзывает
+  секрет. `validate_user_base_url` статически проверяет URL и запрещает loopback,
   private/metadata, альтернативные IPv4-формы, `.localhost` и NAT64/6to4/Teredo
   (через `parse_host_ip`/`is_forbidden_ip`); `allow_private=True` — явное
   согласие пользователя на локальную модель — снимает запрет приватных адресов,
@@ -600,26 +759,32 @@ payload попадают только перечисленные поля.
   (`ensure_public_host`) до сетевого probe и при отказе возвращает
   `(False, 'connection_failed')` с WARNING `unsafe_url`. DNS-rebinding остаётся
   остаточным риском.
-- **Пользовательский MCP.** Ключ сервера хранится только в RAM: в сессии UI и в
-  credential-store worker'а по `(user_id, run_id, server_id)`; до claim — в
-  `app.run_inputs.secrets`, откуда очищается при claim. Каждое соединение
-  HTTP MCP (discovery, админский и пользовательский вызов) проходит общий
+- **Пользовательский MCP.** Токен сервера хранится зашифрованным в Secret Vault
+  (`app.user_secrets`, область `user_mcp`, привязка `mcp.<server_id>`).
+  `add_server` сохраняет его до discovery и откатывает при сбое; `refresh_tools`
+  и `save_token` работают через Vault, `delete_server` отзывает секрет. UI
+  передаёт значение из формы однократно и показывает только
+  `token_configured`/`token_hint`. Discovery и каждый вызов инструмента
+  получают `SecretValue` с проверкой `allowed_hosts` (нарушение —
+  `SecretEgressViolationError` до DNS/HTTP); в worker-контексте токен
+  разрешается по снимку `secret_refs` запуска, а смена/отзыв секрета действует
+  и на уже принятый запуск при следующем обращении. Каждое соединение HTTP MCP
+  (discovery, админский и пользовательский вызов) проходит общий
   `UrlGuard.validate` + `resolve_public_hosts` и pinned `_PinnedNetworkBackend`:
   TCP подключается только к проверенным IPv4/IPv6, `Host`/SNI/проверка
   сертификата остаются по исходному hostname, same-origin redirects идут через
-  тот же backend; DNS-rebinding закрыт pinning'ом. TLS доверяет системному
-  хранилищу CA (`default_ssl_context(_trust_env=False)`); `SSL_CERT_FILE`/
-  `SSL_CERT_DIR` и env-прокси не читаются, custom CA у MCP не настраивается.
-  Типизированные ошибки SDK нормализуются в `MCPCallError`/`MCPTimeoutError`:
-  `INVALID_PARAMS`/`INVALID_REQUEST` → не-retryable `invalid_argument`,
-  `METHOD_NOT_FOUND`/сессия → `mcp_error`, `InputRequiredResult` →
-  `input_required`, транспорт/таймаут → retryable; `unknown_outcome` для write
-  только если вызов уже начался. Ключ, переданный при приёме, — снимок запуска:
-  смена ключа в UI не переписывает уже принятый запуск, а HITL-resume передаёт
-  ключ заново. `clear_server`/`clear_user` очищают копию только в текущем
-  процессе; worker-копия живёт до `clear_run` или TTL 2 ч. Это не расширяет
-  права: `tool_allowed` проверяется перед каждым вызовом, поэтому удаление
-  сервера и отзыв гранта действуют немедленно, даже пока токен ещё в памяти.
+  тот же backend; cross-origin redirect не выполняется, а `Authorization`
+  остаётся привязан к разрешённому хосту. DNS-rebinding закрыт pinning'ом.
+  TLS доверяет системному хранилищу CA (`default_ssl_context(_trust_env=False)`);
+  `SSL_CERT_FILE`/`SSL_CERT_DIR` и env-прокси не читаются, custom CA у MCP не
+  настраивается. Типизированные ошибки SDK нормализуются в
+  `MCPCallError`/`MCPTimeoutError`: `INVALID_PARAMS`/`INVALID_REQUEST` →
+  не-retryable `invalid_argument`, `METHOD_NOT_FOUND`/сессия → `mcp_error`,
+  `InputRequiredResult` → `input_required`, транспорт/таймаут → retryable;
+  `unknown_outcome` для write только если вызов уже начался. Ответ сервера
+  редактируется от известного токена до попадания в `ToolMessage`/события.
+  Права не расширяются: `tool_allowed` проверяется перед каждым вызовом,
+  поэтому удаление сервера и отзыв гранта действуют немедленно.
 - Внешние веб-страницы, загруженные файлы и результаты инструментов —
   недоверенные данные; `compose_runtime_user_prompt` отделяет `user_request` от
   `untrusted_data`.

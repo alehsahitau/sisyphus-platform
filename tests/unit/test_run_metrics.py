@@ -146,6 +146,58 @@ def test_metrics_tolerate_malformed_latency() -> None:
     assert metrics.checkpoint_bytes is None
 
 
+def test_metrics_parse_prompt_cache_tokens_and_hit_ratio() -> None:
+    """Cache-токены usage переносятся в метрики, доля считается от input_tokens."""
+    metrics = RunMetrics.from_terminal_payload(
+        run_id='run-cache',
+        agent_id='assistant',
+        status=RunStatus.COMPLETED,
+        payload={
+            'usage': {
+                'input_tokens': 200,
+                'output_tokens': 20,
+                'total_tokens': 220,
+                'cache_read_tokens': 150,
+                'cache_creation_tokens': 50,
+            },
+        },
+    )
+
+    assert metrics.cache_read_tokens == 150
+    assert metrics.cache_creation_tokens == 50
+    assert metrics.cache_hit_ratio == 0.75
+
+
+def test_metrics_parse_nested_cache_details_and_tolerate_malformed() -> None:
+    """Вложенные `input_token_details` поддержаны; мусор не ломает разбор."""
+    nested = RunMetrics.from_terminal_payload(
+        run_id='run-nested',
+        agent_id='assistant',
+        status=RunStatus.COMPLETED,
+        payload={
+            'usage': {
+                'input_tokens': 100,
+                'output_tokens': 10,
+                'total_tokens': 110,
+                'input_token_details': {'cache_read': 40, 'cache_creation': 10},
+            },
+        },
+    )
+    empty = RunMetrics.from_terminal_payload(
+        run_id='run-empty',
+        agent_id='assistant',
+        status=RunStatus.COMPLETED,
+        payload={'usage': {'cache_read_tokens': 'bad', 'cache_creation_tokens': -5}},
+    )
+
+    assert nested.cache_read_tokens == 40
+    assert nested.cache_creation_tokens == 10
+    assert nested.cache_hit_ratio == 0.4
+    assert empty.cache_read_tokens == 0
+    assert empty.cache_creation_tokens == 0
+    assert empty.cache_hit_ratio == 0.0
+
+
 async def test_in_memory_finalizer_persists_metrics() -> None:
     """Финализатор сохраняет метрики вместе с терминальным статусом."""
     runs = InMemoryRunRepository()

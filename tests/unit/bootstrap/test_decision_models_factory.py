@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -18,10 +19,13 @@ from src.agent_core.agents.middlewares.decision_models import (
     DecisionModelCallStatus,
     DecisionModelRouterMiddleware,
 )
-from src.bootstrap.factories import decision_models as factory
+from src.agent_core.agents.middlewares.gearshift import GearshiftMiddleware
+from src.application.secrets.dto import SecretValue
+from src.bootstrap.factories import agent_stack as agent_stack_module, decision_models as factory
 from src.infrastructure.config.app_config import BaseAppConfig, clear_config_cache
 from src.infrastructure.config.decision_models import DecisionModelsConfig, DecisionRouteSection
 from src.infrastructure.decision_models import DecisionModelConfigError
+from src.infrastructure.decision_models.gearshift import GearshiftAdvisor
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -351,3 +355,164 @@ class _StubGuard:
     async def classify(self, request: Any, *, run_id: str | None = None) -> DecisionModelCallResult:
         del request, run_id
         return DecisionModelCallResult(status=DecisionModelCallStatus.OK)
+
+
+def test_gearshift_middleware_is_built_with_route_models(caplog: pytest.LogCaptureFixture) -> None:
+    """Включённый gearshift добавляет middleware с моделями маршрутов по ступеням."""
+    caplog.set_level(logging.WARNING, logger=_FACTORY_LOGGER)
+    config = _enabled_config(
+        gearshift_enabled=True,
+        gearshift_route_low='fast',
+        gearshift_route_high='smart',
+        routes={
+            'fast': DecisionRouteSection(provider='ollama', model='tiny'),
+            'smart': DecisionRouteSection(provider='openai', model='big'),
+        },
+    )
+    models: dict[str, Any] = {}
+
+    def _factory(route_id: str, section: DecisionRouteSection) -> Any:
+        del section
+        model = _fake_model()
+        models[route_id] = model
+        return model
+
+    middlewares = factory.build_decision_model_middlewares(
+        config=config,
+        classifier=_StubClassifier(),
+        guard=_StubGuard(),
+        route_model_factory=_factory,
+    )
+
+    assert len(middlewares) == 1
+    middleware = middlewares[0]
+    assert isinstance(middleware, GearshiftMiddleware)
+    assert middleware._models == {'low': models['fast'], 'high': models['smart']}
+
+
+def test_gearshift_route_failure_skips_only_that_gear(caplog: pytest.LogCaptureFixture) -> None:
+    """Ошибка сборки маршрута передачи даёт WARNING и не роняет старт."""
+    caplog.set_level(logging.WARNING, logger=_FACTORY_LOGGER)
+    config = _enabled_config(
+        gearshift_enabled=True,
+        gearshift_route_low='fast',
+        gearshift_route_high='broken',
+        routes={
+            'fast': DecisionRouteSection(provider='ollama', model='tiny'),
+            'broken': DecisionRouteSection(provider='missing', model='x'),
+        },
+    )
+
+    def _factory(route_id: str, section: DecisionRouteSection) -> Any:
+        del section
+        if route_id == 'broken':
+            raise RuntimeError('provider unavailable')
+        return _fake_model()
+
+    middlewares = factory.build_decision_model_middlewares(
+        config=config,
+        classifier=_StubClassifier(),
+        guard=_StubGuard(),
+        route_model_factory=_factory,
+    )
+
+    assert len(middlewares) == 1
+    middleware = middlewares[0]
+    assert isinstance(middleware, GearshiftMiddleware)
+    assert set(middleware._models) == {'low'}
+    skipped = [
+        record for record in caplog.records if record.__dict__.get('code') == 'decision_model_gearshift_route_skipped'
+    ]
+    assert len(skipped) == 1
+    assert skipped[0].__dict__['gear'] == 'high'
+    assert skipped[0].__dict__['route'] == 'broken'
+
+
+def test_gearshift_middleware_builds_without_routes_for_effort_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Без маршрутов middleware всё равно собирается: передачи могут менять effort."""
+    stub = _StubClassifier()
+    monkeypatch.setattr(factory, 'build_decision_classifier', lambda config: stub)
+    config = _enabled_config(gearshift_enabled=True)
+    bundle = factory.build_decision_models(config)
+    assert bundle is not None
+
+    middlewares = bundle.build_middlewares(route_model_factory=lambda *_args: _fake_model())
+
+    assert len(middlewares) == 1
+    assert isinstance(middlewares[0], GearshiftMiddleware)
+    assert middlewares[0]._models == {}
+
+
+def test_build_gearshift_advisor_respects_flags_and_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Резолвер передач создаётся только при включённых флагах и готовом bundle."""
+    stub = _StubClassifier()
+    monkeypatch.setattr(factory, 'build_decision_classifier', lambda config: stub)
+    disabled_bundle = factory.build_decision_models(_enabled_config(gearshift_enabled=False))
+    enabled_bundle = factory.build_decision_models(_enabled_config(gearshift_enabled=True))
+
+    assert factory.build_gearshift_advisor(None) is None
+    assert disabled_bundle is not None
+    assert enabled_bundle is not None
+    assert factory.build_gearshift_advisor(disabled_bundle) is None
+    advisor = factory.build_gearshift_advisor(enabled_bundle)
+    assert isinstance(advisor, GearshiftAdvisor)
+
+
+def test_decision_route_models_resolve_through_model_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Маршрут middleware получает модель через resolver/catalog, а не в обход."""
+    captured_route: dict[str, Any] = {}
+
+    class _Bundle:
+        def build_middlewares(self, **kwargs: Any) -> tuple[Any, ...]:
+            captured_route.update(kwargs)
+            return ()
+
+    class _Registry:
+        def list_specs(self) -> list[Any]:
+            return []
+
+    class _Resolver:
+        def __init__(self) -> None:
+            self.resolved_calls: list[tuple[str, str]] = []
+
+        def resolve_internal(self, *, provider: str, model: str) -> SimpleNamespace:
+            self.resolved_calls.append((provider, model))
+            return SimpleNamespace(provider_id=provider, model=model or 'default-model')
+
+        def resolve_credential_sync(self, resolved: SimpleNamespace) -> SecretValue:
+            del resolved
+            return SecretValue('sk-route-secret')
+
+    built_calls: list[dict[str, Any]] = []
+
+    def _fake_build(**kwargs: Any) -> object:
+        built_calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(agent_stack_module, 'build_app_chat_model', _fake_build)
+    resolver = _Resolver()
+    section = SimpleNamespace(provider='alpha', model='m1')
+    llm_config = SimpleNamespace(default_provider='ollama')
+
+    middlewares = agent_stack_module._decision_middlewares_for_stack(
+        cast('Any', _Bundle()),
+        registry=cast('Any', _Registry()),
+        llm_config=cast('Any', llm_config),
+        resolver=cast('Any', resolver),
+    )
+    route_factory = captured_route['route_model_factory']
+    model = route_factory('fast', section)
+
+    assert middlewares == ()
+    assert model is not None
+    assert resolver.resolved_calls == [('alpha', 'm1')]
+    assert built_calls == [
+        {
+            'provider_id': 'alpha',
+            'model': 'm1',
+            'api_key': 'sk-route-secret',
+            'config': llm_config,
+        }
+    ]

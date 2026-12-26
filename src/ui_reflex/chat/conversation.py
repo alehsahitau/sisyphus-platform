@@ -23,6 +23,7 @@ from src.application.events import RunStatus, is_terminal_run_status
 from src.application.identity.user_locale import DEFAULT_LOCALE, normalize_locale
 from src.application.runs.lifecycle import CancelRunCommand
 from src.application.runs.queue import QUEUEABLE_RUN_STATUSES
+from src.application.runs.steer_triage import ResolveSteerProposalAction
 from src.application.shared.dto import SubmitTurnCommand
 from src.bootstrap import get_app_container
 from src.infrastructure.config.reflex import ReflexSettings
@@ -33,9 +34,11 @@ from src.ui_reflex.chat import (
     branch as chat_branch,
     feedback as chat_feedback,
     follow as chat_follow,
+    fork_groups as chat_fork_groups,
     hitl as chat_hitl,
     models as chat_models,
     outbox as chat_outbox,
+    steer_triage as chat_steer_triage,
     watch as chat_watch,
     watch_state as chat_watch_state,
 )
@@ -75,7 +78,13 @@ WATCH_POLICY = ReflexSettings.load().watcher
 _QUEUEABLE_STATUS_VALUES: frozenset[str] = frozenset(status.value for status in QUEUEABLE_RUN_STATUSES)
 
 
-class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixin=True):
+class ConversationCore(
+    chat_fork_groups.ForkGroupsMixin,
+    ModelSelectionMixin,
+    ComposerContextState,
+    rx.State,
+    mixin=True,
+):
     """Один диалог: проекция ленты, приём хода, HITL, очередь и отмена."""
 
     @classmethod
@@ -96,6 +105,10 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
     #: Рассуждения потокового ответа: отдельно от ленты, полный текст — в проекции.
     streaming_reasoning: str = ''
     approvals: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    #: Pending-предложения отдельной ветки активного запуска (JSON-примитивы).
+    steer_proposals: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    #: Идёт решение по карточке ветки: кнопки блокируются, повторный клик игнорируется.
+    steer_deciding: bool = False
     todos: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     status: str = 'idle'
     #: Язык интерфейса из сессии: нужен датам в шапке и истории разговоров.
@@ -162,6 +175,11 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
     def has_approvals(self) -> bool:
         """Есть ли карточки, ожидающие решения."""
         return bool(self.approvals)
+
+    @rx.var
+    def has_steer_proposals(self) -> bool:
+        """Есть ли предложения открыть отдельную ветку."""
+        return bool(self.steer_proposals)
 
     @rx.var
     def has_todos(self) -> bool:
@@ -278,24 +296,6 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
         async for event in chat_watch_state.retry_turn(self, run_id):
             yield event
 
-    async def _llm_secrets(self) -> dict[str, str] | None:
-        """Ключ выбранного пользовательского провайдера на время запуска."""
-        from src.ui_reflex.workspace.llm_state import LlmSettingsState  # noqa: PLC0415 - разрыв цикла импортов
-
-        try:
-            llm = await self.get_state(LlmSettingsState)
-        except Exception:  # noqa: BLE001 - вне event-контекста (юнит-тесты)
-            return None
-        return await llm._selected_secret()
-
-    async def _run_secrets(self, container: Any, *, user_id: str) -> dict[str, str] | None:
-        """Объединить кратковременные ключи MCP и выбранного LLM-провайдера."""
-        merged: dict[str, str] = {}
-        for part in (await self._mcp_secrets(container, user_id=user_id), await self._llm_secrets()):
-            if part:
-                merged.update(part)
-        return merged or None
-
     @rx.event
     async def send(self, form_data: dict[str, str] | None = None) -> Any:
         """Принять ход durable-запуском и начать чтение журнала."""
@@ -333,6 +333,7 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
 
             self._notify(execution_unavailable_notice(status.fallback_reason, self.locale), 'error')
             return
+        chat_fork_groups.stop_fork_groups_watch(self)
         if self.has_fork_draft:
             # Новый разговор и thread генерирует сервер: клиент передаёт только
             # источник и подсказку, поэтому `_ensure_conversation` не вызывается.
@@ -355,7 +356,6 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
                 idempotency_key=self._pending_turn_key,
                 modes=modes or None,
                 session_agent_id=self.selected_agent_id or None,
-                run_secrets=await self._run_secrets(container, user_id=user_id),
             )
             record = await container.accept_turn_use_case.execute(command)
         except ApplicationError as exc:
@@ -472,7 +472,6 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
             proposal=result.proposal,
             decisions=result.resume_decisions,
             reply=reply,
-            run_secrets=await self._run_secrets(container, user_id=user_id),
             locale=self.locale,
         )
         if not resumed:
@@ -558,13 +557,39 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
         """Попросить worker прервать ход и влить очередь."""
         await chat_outbox.deliver_now(self, get_app_container)
 
+    @rx.event
+    async def accept_steer_branch(self, proposal_id: str) -> Any:
+        """Открыть отдельную ветку по явному решению владельца."""
+        async for event in chat_steer_triage.resolve_proposal(
+            self, proposal_id, action=ResolveSteerProposalAction.ACCEPT_BRANCH
+        ):
+            yield event
+
+    @rx.event
+    async def enqueue_steer_proposal(self, proposal_id: str) -> Any:
+        """Добавить сообщение предложения в текущий запуск."""
+        async for event in chat_steer_triage.resolve_proposal(
+            self, proposal_id, action=ResolveSteerProposalAction.ENQUEUE_NOW
+        ):
+            yield event
+
+    @rx.event
+    async def dismiss_steer_proposal(self, proposal_id: str) -> Any:
+        """Отклонить предложение отдельной ветки."""
+        async for event in chat_steer_triage.resolve_proposal(
+            self, proposal_id, action=ResolveSteerProposalAction.DISMISS
+        ):
+            yield event
+
     async def _load_outbox(self, user_id: str) -> None:
-        """Перечитать очередь запуска (reload, смена вкладки)."""
+        """Перечитать очередь и предложения ветки активного запуска (reload, смена вкладки)."""
         if not self._run_id:
             self.outbox = []
+            self.steer_proposals = []
             return
+        container = get_app_container()
         try:
-            pending = await get_app_container().list_run_queue_query.execute(
+            pending = await container.list_run_queue_query.execute(
                 run_id=self._run_id,
                 actor_user_id=user_id,
             )
@@ -579,8 +604,9 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
                 },
             )
             self.outbox = []
-            return
-        self.outbox = [{'message_id': item.message_id, 'text': item.content} for item in pending]
+        else:
+            self.outbox = [{'message_id': item.message_id, 'text': item.content} for item in pending]
+        await chat_steer_triage.load_steer_proposals(self, container, user_id=user_id)
 
     async def _recover_active_run_id(self, user_id: str) -> str:
         """Найти активный запуск разговора, если state потерял `run_id`.
@@ -614,23 +640,6 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
     async def watch_conversation(self) -> None:
         """Следить за открытым разговором через state-endpoint (пока follower молчит)."""
         await chat_watch.watch_conversation(self, policy=WATCH_POLICY, follower_policy=FOLLOW_POLICY)
-
-    async def _mcp_secrets(self, container: Any, *, user_id: str) -> dict[str, str] | None:
-        """Токены активных MCP-серверов с включёнными инструментами.
-
-        Правило общее с HITL-resume workspace: выключенный сервер и сервер без
-        разрешённых инструментов токен не получает. Импорт локальный, чтобы
-        `workspace` мог импортировать состояния без цикла.
-        """
-        from src.ui_reflex.workspace.mcp_state import McpState  # noqa: PLC0415 - разрыв цикла импортов
-
-        try:
-            mcp: Any = await self.get_state(McpState)
-        except Exception as exc:  # noqa: BLE001 - вне event-контекста (юнит-тесты) ключей нет
-            _log.debug('reflex: MCP-ключи недоступны', extra={'error_type': type(exc).__name__})
-            return None
-        tokens: dict[str, str] | None = await mcp._enabled_secrets_for_run(container, user_id=user_id)
-        return tokens or None
 
     async def _principal(self) -> str | None:
         """Вернуть user_id только для сессии, подтверждённой на сервере."""
@@ -901,6 +910,9 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
         self.streaming_reasoning = ''
         self.outbox = []
         self.approvals = []
+        self.steer_proposals = []
+        self.steer_deciding = False
+        chat_fork_groups.reset_fork_groups(self)
         self.todos = []
         self.activity = []
         self.activity_groups = {}
@@ -923,12 +935,7 @@ class ConversationCore(ModelSelectionMixin, ComposerContextState, rx.State, mixi
         self._conversation_id = ''
         self._thread_id = ''
         self.selected_agent_id = ''
-        self.source_conversation_id = ''
-        self.source_run_id = ''
-        self.source_title = ''
-        self.source_excerpt = ''
-        self.source_count = 0
-        self.has_fork_draft = False
+        chat_branch.clear_fork_draft(self)
         self.branch_title = ''
         self.branch_excerpt = ''
         self.branch_count = 0

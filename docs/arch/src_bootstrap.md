@@ -7,18 +7,19 @@
 
 ```text
 src/bootstrap/
-├── __init__.py       # публичный API: AppContainer, create/get/reset_app_container
+├── __init__.py       # публичный API: AppContainer, create/get/reset_app_container, setup/shutdown_observability
 ├── container.py      # AppContainer: поля, ensure_runtime_ready, процессный синглтон
+├── observability.py  # setup/shutdown_observability: neutral config → tracing policy + backend
 ├── factories/
 │   ├── assembly.py   # линейная сборка create_app_container
 │   ├── auth.py       # build_auth: throttle, сессии, пароли, CLI-токены
 │   ├── engagement.py # build_engagement/build_support: уведомления, цели, агент поддержки
-│   ├── agent_stack.py # build_agent_stack: LLM/MCP-сервисы, middleware deps, регистрация спек
+│   ├── agent_stack.py # build_agent_stack: LLM/MCP-сервисы, Secret Vault wiring, middleware deps, регистрация спек
 │   ├── internal_mcp.py # build_internal_mcp/register_support_tools: встроенный in-process MCP-шлюз
 │   ├── agent_options.py # продуктовый каталог агентов для UI
 │   ├── research.py   # build_research_services/build_research_progress: фоновые исследования
 │   ├── screening.py  # build_screening: определения задач и wiring middleware
-│   ├── decision_models.py # build_decision_models: классификатор, политика, router/auto-mode middleware
+│   ├── decision_models.py # build_decision_models: классификатор, политика, router/auto-mode middleware, build_autonomy_gate
 │   ├── speech.py     # create_transcription_service: прикладной фасад локального STT
 │   ├── sandbox_workers.py # сборка code_worker/data/doc-analyst и with_sandbox_workers
 │   ├── web_access.py # build_public_web и build_web_search_service для web-tools/benchmark
@@ -38,8 +39,9 @@ src/bootstrap/
 │   ├── tool_catalog.py # TOOL_CRITICALITY и side-effect-множество инструментов
 │   ├── file_memory_tools.py # search_memory и propose_memory_note (inbox)
 │   ├── search_tools.py # веб-поиск за одним инструментом
+│   ├── session_search_tool.py # read-only поиск диалогов по названию (session_search)
 │   ├── support_tools.py # read-only справка и диагностика запуска для агента поддержки
-│   ├── user_mcp_tools.py # инструменты пользовательских MCP-серверов
+│   ├── user_mcp_tools.py # инструменты пользовательских MCP: Secret Vault, egress-guard, redaction
 │   ├── browser_tools.py # sandbox-only run_playwright для code_worker
 │   ├── data_tools.py # sandbox-only inspect_dataset/query_dataset/render_chart/export_table
 │   ├── doc_tools.py # sandbox-only extract_document_text/search_document
@@ -52,7 +54,7 @@ src/bootstrap/
 ├── agents/
 │   ├── product_memory.py # блок PRODUCT.md в system prompt и /product-memory/
 │   ├── user_skills.py # список reserved-имён, /skills/user/ и capability user_skills
-│   └── user_agents.py # per-user граф с MCP-инструментами и LRU-кэшем
+│   └── user_agents.py # per-user граф с MCP-инструментами, ключом LLM из Vault и LRU-кэшем
 └── factories/
     └── … # assembly, mcp, persistence, runs, speech, storage
 ```
@@ -74,9 +76,13 @@ src/bootstrap/
    создаётся до `build_agent_stack`, передаётся туда и в `build_support` как
    локальная зависимость: он не поле `AppContainer` и не доступен UI/API как
    прикладная поверхность.
-4. `ensure_runtime_ready()` выполняет MCP-discovery, bootstrap-пользователя,
+4. `ensure_runtime_ready()` выполняет fail-closed проверку KEK Secret Vault
+   (`_validate_secrets_vault`: в `prod` без валидного активного KEK — `FATAL` и
+   `SecretsVaultUnavailableError`, entrypoints выходят с `EXIT_UNAVAILABLE`;
+   `local`/`test` старт разрешён), MCP-discovery, bootstrap-пользователя,
    reconcile/TTL и health-check провайдера. Пул и адаптеры он не создаёт и не
-   переключает.
+   переключает. Контейнер отдаёт UI/entrypoints прикладной
+   `user_secrets_service` (`UserSecretsService`), а не репозиторий/шифр.
 5. Run-стек собирается одной фабрикой `build_run_stack(RunStackDeps)` на
    готовых адаптерах; режим исполнения выводит `resolve_execution_mode`:
    `memory` → `inprocess/test_storage`, PostgreSQL → `worker` или
@@ -97,13 +103,25 @@ src/bootstrap/
    UI-адаптер (`ui_reflex/i18n/catalog`), entrypoints `worker`/`memory_worker`/
    `task_worker` и session-fixture `tests/conftest.py`; файловый I/O в
    application запрещён `tests/contract/test_application_no_file_io.py`.
-6a. `build_decision_models` загружает `DECISION_MODELS_*`; при `enabled=true`
-   создаёт классификатор (`typesafe`/`openai`/`google`), политику с kill switch
-   и бюджетом вызовов, а middleware router/auto-mode передаёт в
-   `MiddlewareDependencies.extra_middleware` (только read-only allowlist, без
-   HITL и side-effect инструментов). Ошибка конфигурации выключает слой с
-   `WARNING` и не останавливает старт; политика доступна в контейнере как
-   `decision_models_runtime`. Подробности — [decision_models](./decision_models.md).
+6a. `build_agent_stack` первым строит `ProviderCatalog` из `LLMConfig` и
+   `ModelResolver` (app-кредиты — `ConfigAppCredentialResolver`, user — Secret
+   Vault) и передаёт их `UserLLMProviderService`, `UserAgentProvider`,
+   `ResolveAgentSelectionUseCase` и `build_decision_models(resolver=...)`;
+   контейнер отдаёт `provider_catalog`/`model_resolver` как прикладные поля.
+   `build_decision_models` загружает `DECISION_MODELS_*`; при `enabled=true`
+   создаёт классификатор (`typesafe`/`openai`/`google`) по разрешённому
+   endpoint (legacy-поля или `provider+model+driver` из каталога), политику с
+   kill switch и бюджетом вызовов, а middleware router/auto-mode передаёт в
+   `MiddlewareDependencies.extra_middleware` (маршруты моделей — через
+   `ModelResolver`, только read-only allowlist, без HITL и side-effect
+   инструментов). Ошибка конфигурации выключает слой с `WARNING` и не
+   останавливает старт; политика доступна в контейнере как
+   `decision_models_runtime`. `build_autonomy_gate(agent_stack.decision_models)`
+   отдаёт `AdaptiveAutonomyGate` только при `enabled` и `autonomy_enabled`;
+   контейнер выставляет `get_autonomy_settings_query`, `set_autonomy_mode_use_case`,
+   `get_user_spend_summary_query` и `autonomy_hitl_service` (worker получает
+   сервис через `RunStackDeps`); ошибка конфигурации оставляет автономию
+   выключенной без падения старта. Подробности — [decision_models](./decision_models.md).
 7. При `FILE_MEMORY_ENABLED=true` composition root собирает
    `memory_workspace_service`, `memory_inbox_service`, `user_skills_service`
    (`bootstrap/agents/user_skills.py`) и `memory_ui_service`; при
@@ -134,6 +152,27 @@ src/bootstrap/
 копирования. Новое поле `MiddlewareDependencies` коммитится отдельно от
 логики фичи: слот и его использование — разные крупные шаги (§7 корневого
 AGENTS.md).
+
+## Наблюдаемость и feedback
+
+Entrypoints (`worker`, `task_worker`, `memory_worker`) и UI поднимают и гасят
+наблюдаемость через `src.bootstrap.observability`: `setup_observability()`
+загружает нейтральный `ObservabilityConfig` (или переводит legacy `PHOENIX_*` в
+Phoenix-секцию, если `OBSERVABILITY_*` не задан), проверяет инварианты и
+передаёт `TracingPolicy` с выбранным backend-адаптером в ядро трейсинга;
+`shutdown_observability()` закрывает handle и backend. `src.bootstrap`
+сохраняет совместимые имена `setup_tracing`/`shutdown_tracing`, которые идут
+через тот же neutral selector. Ошибка конфигурации не включает Phoenix молча;
+`required=false` деградирует выключенным handle, `required=true` поднимает
+типизированную ошибку. `build_agent` слой не запускает.
+
+`assembly.py` не читает `PhoenixTracingConfig` напрямую: он вызывает
+`resolve_observability_config()` и generic-билдер
+`build_feedback_annotation_binding(config, runs=run_stack.run_repository)`,
+который выбирает annotator по capabilities backend'а (Phoenix — существующий
+`PhoenixFeedbackAnnotator`, Langfuse — `LangfuseFeedbackSink`, MLflow/Opik —
+`(None, None)`) и отдаёт `RepositoryRunTraceLookup`. Детали —
+[src_infrastructure_observability](./src_infrastructure_observability.md).
 
 ## Provisioning пользователя
 
@@ -166,9 +205,12 @@ handle не PostgreSQL: in-memory пользователь не пережива
   составной `IdentityUserRepositoryPort` (доменный `UserRepositoryPort` +
   прикладные возможности входа/профиля/регистрации), `auth_service` —
   `SessionAuthPort`, `memory_store` — `DeclarativeMemoryStorePort`,
-  `mcp_credentials` — `MCPCredentialStorePort`, `user_agent_provider` —
+  `user_secrets_service` — `UserSecretsService`, `user_agent_provider` —
   `AgentRuntimeCachePort`; конкретные адаптеры выбирает
-  `create_app_container`.
+  `create_app_container`. `user_secrets_service` собирается из
+  `PostgresUserSecretRepository` и `EnvelopeSecretCipher` (KEK из env);
+  `middleware_deps` получает redactor из `infrastructure.security.secret_redaction`,
+  а `user_mcp_tools`/`user_agents` разрешают секреты только через Vault.
 - `transcription_service` — прикладной `SpeechTranscriptionService` с
   `max_audio_bytes` и `transcribe`; `factories/speech.py` оборачивает
   `WhisperTranscriber` и его `SpeechConfig`, поэтому UI `/api/transcribe` не
@@ -204,7 +246,11 @@ handle не PostgreSQL: in-memory пользователь не пережива
   `support_assistant`. `build_agent_stack` монтирует обёртки в спеки (общему
   агенту — с `defer_loading`) и не даёт внешнему MCP вырезать их:
   `register_mcp_tools` заменяет только внешние admin-MCP инструменты и
-  добавляет их общему агенту.
+  добавляет их общему агенту. `session_search` — read-only инструмент поиска
+  диалогов по названию: собирается в `assembly.py` поверх
+  `SessionSearchService` (`ConversationReadModelPort`), входит в `assistant` и
+  `research_assistant`, но не в `support_assistant`; `user_id` берётся из
+  `RunnableConfig.configurable`, а не из аргументов.
 - Каталог UI `product_agent_options` содержит `assistant` и добавляет
   `support_assistant`, только если тот зарегистрирован (флаг фичи включён);
   переключатель агентов в welcome скрывается при одном варианте.
@@ -221,9 +267,14 @@ handle не PostgreSQL: in-memory пользователь не пережива
 
 `tests/unit/agent_core/`,
 `tests/contract/test_clean_architecture_contracts.py`,
+`tests/unit/bootstrap/test_observability_lifecycle.py`,
+`tests/unit/bootstrap/test_feedback_annotations_wiring.py`,
 `tests/unit/test_worker_entrypoint.py`,
 `tests/unit/test_memory_curation_worker_entrypoints.py`,
 `tests/unit/bootstrap/test_file_memory_wiring.py`,
 `tests/unit/bootstrap/test_user_skills_wiring.py`,
+`tests/unit/bootstrap/test_session_search_tool.py`,
+`tests/unit/bootstrap/test_session_search_wiring.py`,
+`tests/unit/bootstrap/test_secrets_vault_wiring.py`,
 `tests/unit/test_task_worker_entrypoint.py`,
 `tests/unit/test_create_user_entrypoint.py`.

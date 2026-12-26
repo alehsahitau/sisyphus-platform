@@ -13,14 +13,16 @@ from typing import TYPE_CHECKING, Any
 
 from src.application.runs.ports import TurnAcceptContext
 from src.infrastructure.persistence.conversations.history_store_postgres import PostgresConversationRepository
+from src.infrastructure.persistence.speculative_fork.postgres import PostgresForkGroupRepository
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator, Sequence
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
     from src.application.runs.dto import RunRecord
+    from src.application.secrets.dto import RunSecretRef
     from src.infrastructure.persistence.runs.run_repository_postgres import PostgresRunRepository
 
 
@@ -39,6 +41,7 @@ class PostgresTurnAcceptUnitOfWork:
             yield TurnAcceptContext(
                 conversations=PostgresConversationRepository(pool=self._pool, conn=conn),
                 runs=_TransactionBoundRunRepository(runs=self._runs, conn=conn),
+                fork_groups=PostgresForkGroupRepository(pool=self._pool, conn=conn),
             )
 
 
@@ -54,14 +57,14 @@ class _TransactionBoundRunRepository:
         *,
         run: RunRecord,
         prompt: str | None,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
         fingerprint: str | None = None,
     ) -> tuple[RunRecord, bool]:
         """Делегировать приём общему репозиторию с внешним соединением."""
         return await self._runs.accept_with_input(
             run=run,
             prompt=prompt,
-            secrets=secrets,
+            secret_refs=secret_refs,
             fingerprint=fingerprint,
             conn=self._conn,
         )

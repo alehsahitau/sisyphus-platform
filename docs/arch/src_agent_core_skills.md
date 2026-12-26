@@ -8,6 +8,7 @@
 ```text
 skills/
 ├── catalog.py            # AGENT_SKILL_SOURCES: агент → источники /skills/<...>/
+├── curator_contract.py   # SkillCuratorDecision/SkillProposalItem (extra=forbid)
 ├── packaged_backend.py   # PackagedSkillsBackend, build_agent_backend()
 └── library/
     └── assistant/structured-plan/SKILL.md
@@ -77,8 +78,8 @@ bundle агента и упоминание каждого имени в тел�
 
 - Источник `/skills/user/` дописывается `with_user_skills` после продуктовых
   каталогов и повторяет capability `user_skills` по всему дереву `assistant`
-  (включая саб-агентов). `support_assistant`, `research_assistant` и
-  `memory_curator` источник не получают.
+  (включая саб-агентов). `support_assistant`, `research_assistant`,
+  `memory_curator` и `skill_curator` источник не получают.
 - `UserSkillsBackend` (`src/infrastructure/storage/user_skills_backend.py`) —
   read-only backend поверх `UserSkillsService`; он привязан к проверенному
   `user_id` и отдаёт только `/<slug>/SKILL.md`, собранный сервером. Запись,
@@ -131,6 +132,29 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
 эффективность не измерена (paired-триалы — по триггеру владельца,
 `docs/plans/plan.md`).
 
+## Куратор скиллов (`skill_curator`)
+
+Скрытый системный эфемерный агент `skill_curator` предлагает создать новый
+пользовательский скилл или обновить существующий. Спека
+(`registry/specs.py`, входит в `CURATOR_SYSTEM_SPECS`) не имеет tools/ФС/
+skills/memory/subagents/checkpoint (`metadata={'system_only': True,
+'ephemeral': True}`, `allowed_roles=('system',)`, `response_format=
+SkillCuratorDecision`), не входит в `DEFAULT_PRODUCT_SPECS`; ACL обычного
+пользователя её отклоняет, а `get_handle`/`warmup` отказывают — сборка только
+через `get_ephemeral_handle`.
+
+Контракт ответа — `skills/curator_contract.py`: `SkillCuratorDecision`
+(`propose|no_changes`, ≤5 предложений) и `SkillProposalItem` (`create|update`,
+`target_skill_id` только для update, `fields: SkillFieldsModel` — ровно поля
+`UserSkillFields`, `rationale`, `source_conversation_ids`). `extra='forbid'`
+на обоих уровнях запрещает `metadata`, `include_tools`, `permissions`,
+`scripts`, произвольный Markdown и frontmatter. Промпт —
+`prompts/system/skill_curator.md` (`platform.skill_curator`); вход адаптера
+`infrastructure/agent_runtime/skill_curator.py` изолирует `current_skills`,
+`new_conversations` и `product_memory` как `untrusted_data`. Содержимое
+`SKILL.md` по-прежнему собирает сервер из `UserSkillFields`; модель не может
+задать YAML-ключи или раскрыть инструменты.
+
 ## Ограничения
 
 - Загрузка скиллов логируется только внутри deepagents (`logging.debug` для
@@ -164,3 +188,6 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
   `/skills/user/`, изоляция владельца, ошибки путей.
 - `tests/unit/test_user_agents_user_skills.py` — user skills в per-user графе
   и саб-агентах.
+- `tests/unit/agent_core/test_skill_curator_agent.py`,
+  `tests/unit/infrastructure/test_skill_curator_adapter.py` — контракт
+  `extra=forbid`, эфемерная спека/ACL, промпт и изоляция входа.

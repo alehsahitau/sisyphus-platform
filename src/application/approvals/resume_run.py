@@ -31,13 +31,14 @@ class ResumeCommand:
         actor_user_id: Проверенный principal.
         run_id: Запуск в статусе `awaiting_decision`.
         decisions: Payload решений для `Command(resume=...)`.
-        run_secrets: Кратковременные ключи MCP/LLM для продолжения; только память.
+
+    Секреты не передаются: непрозрачные `secret_refs` уже лежат в
+    `app.run_inputs` запуска, а worker повторно разрешает их из Vault.
     """
 
     actor_user_id: str
     run_id: str
     decisions: tuple[dict[str, str], ...]
-    run_secrets: dict[str, str] | None = None
 
 
 class ResumeRunUseCase:
@@ -56,10 +57,10 @@ class ResumeRunUseCase:
         self._runs = runs
 
     async def execute(self, command: ResumeCommand) -> AsyncGenerator[EventEnvelope]:
-        """Зафиксировать решения и секреты, перевести запуск в `accepted`.
+        """Зафиксировать решения HITL и перевести запуск в `accepted`.
 
-        Переход в очередь и кратковременные секреты resume пишутся одной
-        операцией порта: если запуск уже не ждёт решения, ключи не остаются.
+        Ссылки Secret Vault остаются в `app.run_inputs` до терминала; worker
+        снова разрешит их при возобновлении с проверкой владельца и отзыва.
 
         Args:
             command: Команда с решениями.
@@ -80,14 +81,7 @@ class ResumeRunUseCase:
         if record.status is not RunStatus.AWAITING_DECISION:
             raise BusyError('Запуск не ожидает решения.', details={'status': record.status.value})
 
-        if command.run_secrets:
-            await self._runs.requeue(
-                record.run_id,
-                decisions=list(command.decisions),
-                secrets=command.run_secrets,
-            )
-        else:
-            await self._runs.requeue(record.run_id, decisions=list(command.decisions))
+        await self._runs.requeue(record.run_id, decisions=list(command.decisions))
         _log.info(
             'запуск поставлен на продолжение',
             extra={

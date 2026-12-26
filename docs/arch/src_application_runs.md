@@ -48,6 +48,8 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 | `user_id` / `agent_id` | Владелец и разрешённый сервером агент |
 | `status` | `accepted → running → (awaiting_decision*) → completed/degraded/failed/cancelled/interrupted` |
 | `idempotency_key` | Уникален в рамках `conversation_id`: повтор не создаёт второй run |
+| `requested_model` / `requested_reasoning` | Что выбрал пользователь до резолва: `'auto'` для auto/best либо явные значения; не смешиваются с resolved `model`/`reasoning` |
+| `gearshift_gear` | Активная ступень CognitiveGearshift на старте (`low`/`standard`/`high`); пусто — машина передач не активна (флаг выключен, не auto или fallback) |
 | `attempt` | Инкремент при `claim`; вместе с `leased_by` образует fencing-пару |
 | `resume_count` | Сколько checkpoint-resume попыток израсходовано; сбрасывается при `requeue` HITL |
 | `leased_by` / `lease_expires_at` | Кто и до какого момента исполняет |
@@ -87,29 +89,54 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 `mcp:<server_id>` означает «запуск настроен использовать этот сервер», а не
 «сервер точно требует токен»: конфигурация MCP не хранит обязательность.
 
-Пространство имён не пересекается с `run_secrets`: там MCP-ключи лежат как
-`<server_id>` без префикса, поэтому список имён нельзя передавать как секреты.
+Пространство имён не пересекается с `secret_refs`: ссылки запуска — непрозрачные
+пары `(scope, binding_key)` вида `llm_provider/provider.<id>` и
+`user_mcp/mcp.<id>`, а `required_credentials` — лишь имена-подсказки для клиента
+и не дают доступа к секретам.
 
 ## Политика `RunCoordinator`
 
 1. **`accept()`** идемпотентен по `(conversation_id, idempotency_key)`: повтор
    возвращает существующую запись, `AcceptTurnUseCase` не запускает граф и не
-   дублирует ход. Запуск и его вход (`prompt` + кратковременные `secrets`)
+   дублирует ход. Запуск и его вход (`prompt` + непрозрачные `secret_refs`)
    пишутся **одной транзакцией**: worker не увидит claimable-запуск без
    сохранённого хода. Приём хода идёт через `TurnAcceptUnitOfWorkPort`:
    `app.conversations`, ход в `app.messages`, запуск и вход фиксируются вместе,
    поэтому сбой записи истории откатывает приём (`TurnAcceptWriteError`, повтор
-   с тем же ключом безопасен). Повтор не перезаписывает `prompt`; `secrets`
-   дозаполняются, пока запуск ещё `accepted` и ключей нет. Пустой `prompt` —
+   с тем же ключом безопасен). `AcceptTurnUseCase` и `StartForkedTurnUseCase`
+   сами снимают ссылки `refs_for_user` владельца (`llm_provider`/`user_mcp`, без
+   значений); повтор не перезаписывает `prompt` и дозаполняет `secret_refs`
+   только если у `accepted`-запуска их ещё нет. Пустой `prompt` —
    терминальная валидация порта (в PostgreSQL дополнительно CHECK
    `length(prompt) > 0`). Внутри accept-спана (если UI-трейсинг включён)
    снимаются `trace_parent` и `trace_id` и сохраняются вместе с запуском;
    повтор возвращает уже сохранённые значения и не затирает их.
+   **Auto/best и CognitiveGearshift:** `ResolveAgentSelectionUseCase` для
+   `modes.model` в `{'auto','best'}` (trim/case-insensitive) проверяет обычный
+   ACL агента, оставляет resolved-baseline provider (`AgentSpec.provider` или
+   `default_provider`, `qwen3`→`ollama`) и модель `default_models[provider]`, а
+   в `requested_model` пишет `'auto'`; обычный выбор пишет разрешённую модель в
+   `requested_model`, нормализованный reasoning — в `requested_reasoning`
+   (включая `'auto'`). Если запрошен auto-режим модели или effort и
+   composition root передал `GearshiftResolverPort`, `AcceptTurnUseCase`/
+   `StartForkedTurnUseCase` вызывают его с `run_id`, пользовательским prompt,
+   baseline и requested-полями. Успех заменяет `provider`/`model`/`reasoning`
+   resolved-выбором и пишет `gearshift_gear`; `requested_*` остаются
+   пользовательскими. Любое исключение, невалидный ответ или `fallback=true`
+   порта откатывает на baseline, сохраняя `requested_*` и `gearshift_gear=''`
+   (fail-open, WARNING `gearshift_accept_fallback` без текста); `credentials`,
+   `secret_refs` и запись запуска используют resolved provider/model, а
+   `required_credentials` нормализуется. Fingerprint команды и
+   `fork_command_fingerprint` не зависят от resolved-выбора. Явный
+   `requested_reasoning != 'auto'` проверяется по capability resolved-модели до
+   транзакции; auto-effort не валидируется (middleware мягко пропускает
+   неподдерживаемый уровень). Структурные логи приёма/ветки содержат
+   `gearshift_gear`/`gearshift_fallback`/`gearshift_reason` без prompt.
 2. **Fingerprint команды.** При непустом `idempotency_key` вместе с запуском
    сохраняется `app.runs.command_fingerprint` — SHA-256 структурной части
    команды (разговор, `thread_id`, разрешённый агент, текст хода, `command`,
-   `modes`, профиль). `run_secrets` не хэшируются: это кратковременные ключи, а
-   не идентичность команды. Тот же ключ с другим fingerprint отклоняется
+   `modes`, профиль). `secret_refs` в fingerprint не входят: это ссылки на
+   секреты, а не идентичность команды. Тот же ключ с другим fingerprint отклоняется
    `IdempotencyConflictError` (409) без изменения запуска и входа.
 3. **`claim()`** разрешён из `accepted` или при истёкшем lease; живой чужой
    lease → `None`.
@@ -162,18 +189,17 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
    пользователя уже `max_active_runs_per_user` запусков в `running`, его
    следующие запуски остаются в `accepted` и ждут слота; `max_pending` не
    ограничен.
-9. **`save_input()` / `input_for()` / `drop_input()`** — входной ход (PII) в
-   отдельной таблице; удаляется после терминального статуса. Новый запуск
-   получает вход атомарно через `accept_with_input`; `save_input` остаётся для
-   дозаполнения секретов и совместимых путей. Кратковременные ключи MCP
-   (`secrets`) едут тем же входом, worker очищает их сразу после claim
-   (`drop_secrets`); в события, логи и чекпоинт они не попадают.
+9. **`save_input()` / `input_for()` / `drop_input()`** — входной ход (PII) и
+   `secret_refs` в отдельной таблице; удаляются после терминального статуса.
+   Новый запуск получает вход атомарно через `accept_with_input`; `save_input`
+   остаётся для совместимых путей. Ссылки не содержат значений и не попадают в
+   события, логи и чекпоинт; worker читает их при старте/resume и разрешает
+   значения через `UserSecretsService.resolve_ref` только на egress-границе.
 10. **`requeue()`** — `awaiting_decision → accepted` с `resume_payload`;
     сбрасывает `resume_count` и снимает устаревший маркер `checkpoint_resume`,
-    чтобы продолжение снова шло через решения HITL. Переданные `secrets` resume
-    сохраняются в `app.run_inputs` той же транзакцией (in-memory — в том же
-    критическом участке), что и переход: при отказе или проигранной гонке
-    (статус уже не `awaiting_decision`) ключи не остаются в хранилище.
+    чтобы продолжение снова шло через решения HITL. `app.run_inputs` не меняет:
+    снимок `secret_refs` остаётся до терминала, worker повторно разрешает его на
+    resume с проверкой владельца, отзыва и `allowed_hosts`.
 11. **`request_cancel()`** — durable-флаг; исполнитель останавливается
     кооперативно и фиксирует `cancelled`.
 12. **`record()`** — семантические события. `message.delta` по умолчанию не
@@ -271,6 +297,31 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 координаторе, порте и PostgreSQL-репозитории нет.
 Подробности HITL — [src_application_hitl](./src_application_hitl.md).
 
+## AdaptiveAutonomy после паузы HITL
+
+`WorkerFinalizeMixin._finish` после успешной фиксации `awaiting_decision`
+(`finalized=true`) вызывает необязательный `AutonomyHitlService.resolve_after_pause`
+из `application/autonomy/hitl.py`; сбой хука пишется `WARNING` и не меняет
+статус. Сервис не читает ничего и не вызывает классификатор, если гейт не
+собран (фича выключена), режим пользователя `manual` или запуск уже не
+`awaiting_decision`. Для pending-предложений применяется детерминированная
+политика P0 (`application/autonomy/policy.py`): P0 (`propose_support_issue`,
+destructive/неизвестные MCP, `execute`, неизвестные виды) остаётся человеку
+без вызова классификатора; non-P0 (MCP read/write в разрешённом режиме)
+спрашивает `AdaptiveAutonomyGate` и при `silent_execute` записывает решение
+через `ResolveApprovalUseCase.execute_autonomy`. Ошибки записи логируются
+`WARNING` и оставляют карточку пользователю. Если после прохода в запуске не
+осталось pending-предложений и последний batch решён полностью, сервис вызывает
+`RunCoordinator.requeue` с решениями в порядке `action_index` (лог
+`autonomy_requeued`); частичный batch не возобновляется (`autonomy_partial`),
+запуск остаётся `awaiting_decision`. Повторный вызов идемпотентен: решения уже
+записаны, `requeue` допустим только из `awaiting_decision`.
+`cancel_pending`/`expire_pending_by_run` выполняются только для терминального
+статуса, поэтому пауза не теряет proposals до авто-резолва.
+`GetUserSpendSummaryQuery` (`application/spend/queries.py`) отдаёт владельцу
+справочную сводку по `app.run_metrics` за сегодня (UTC) и 30 дней;
+`SpendLimitsConfig` остаётся декларацией без enforcement.
+
 ## Сообщения внутри активного запуска
 
 Пока запуск входит в публичный набор `QUEUEABLE_RUN_STATUSES`
@@ -316,6 +367,76 @@ advisory-lock берётся в порядке `run_id` → `user_id` (как у
 сообщение принято, но не доставлено, а блок «ждут доставки» у завершённого
 запуска не появляется. Reconcile для `interrupted`/`failed(input_missing)`
 закрывает запуск мимо финализатора, поэтому снимает остаток сам.
+
+## SmartSteerTriage: предложение отдельной ветки
+
+`TriageActiveRunMessageUseCase` (`application/runs/steer_triage.py`) заменяет
+прямую постановку сообщения в очередь на входе `POST /runs/{id}/messages` и в
+UI-композере. Сначала проверяются владелец, текст и повтор
+`idempotency_key`: существующее pending-предложение возвращает ту же карточку,
+существующее сообщение очереди — тот же `message_id` без вызова
+классификатора; тот же ключ с другим текстом — `IdempotencyConflictError`.
+Для активного (`running`/`awaiting_decision`) запуска классификатор
+(`SmartSteerTriageClassifier`) получает только запрос запуска и новое
+сообщение. При выключенном флаге/классификаторе, достигнутом лимите pending
+(`DECISION_MODELS_STEER_TRIAGE_MAX_SIDE_BRANCH_PER_RUN`), любом сбое, низкой
+уверенности или невалидном ответе вызывается прежний
+`EnqueueRunMessageUseCase` (`kind='queued'`). `SIDE_BRANCH` только создаёт
+pending-предложение в `app.steer_branch_proposals` (`kind='side_branch_proposed'`)
+— ни очередь, ни история сообщений не меняются, ветка автоматически не
+запускается; сбой записи предложения возвращает сообщение в очередь, чтобы не
+потерять ввод.
+
+`ListSteerProposalsQuery` отдаёт владельцу только pending-карточки активного
+запуска (join `app.runs` по `running`/`awaiting_decision`), с безопасным
+`preview` без полного текста; чужой/неизвестный запуск — единый
+`NotFoundError`. `ResolveSteerProposalUseCase` принимает явное действие
+владельца `accept_branch` / `enqueue_now` / `dismiss` по pending-предложению:
+- `accept_branch` создаёт новый разговор с детерминированным `uuid5` от
+  `proposal_id` и durable-запуск первым ходом (`AcceptTurnUseCase`, агент из
+  исходного запуска, ключ `steer-proposal:<id>`) и не трогает исходный запуск
+  даже во время исполнения; CAS `pending → accepted` записывает
+  `resolved_conversation_id`/`resolved_run_id`;
+- `enqueue_now` требует активный исходный запуск (`proposal_stale` для
+  терминального) и ставит текст в очередь с ключом `steer-proposal:<id>`, затем
+  CAS `pending → enqueued` с `resolved_message_id`;
+- `dismiss` — CAS `pending → dismissed`; повтор `dismiss` идемпотентен.
+Успешный переход очищает `content` и ставит `decided_at`; повтор
+`accept_branch`/`enqueue_now` возвращает сохранённые идентификаторы
+идемпотентно, несовместимое действие — `InvalidCommandError`
+(`steer_proposal_resolved`). Чужое/неизвестное предложение неотличимо
+(`NotFoundError`) и не меняет БД. HTTP-граница отвечает `202` с
+`{ok: true, kind: 'side_branch_proposed', proposal: {proposal_id, preview,
+created_at}}` без `message_id`; обычный путь добавляет `kind: 'queued'`.
+`RunMessageQueuePort.find_by_idempotency` до классификатора возвращает уже
+поставленное сообщение, а после redaction отклоняет повтор
+`InvalidCommandError(message_redacted)`.
+
+## SpeculativeFork: группы ветвления и reverse-арбитраж
+
+`src/application/speculative_fork/` содержит DTO/порты и сценарии фичи:
+`ForkAdvisorService` вызывается worker'ом после успешной фиксации `completed`
+обычного интерактивного хода (не для research/scheduled/
+speculative_fork, failed/degraded/cancelled и коротких ответов) и создаёт
+durable-группу `app.fork_groups` (`proposal` — без запуска run; `speculative` —
+две read-only ветки). `StartSpeculativeForkUseCase` в одной транзакции на ветку
+создаёт `app.conversations`, сообщение пользователя, `app.conversation_forks`
+(контекст до последнего пользовательского запроса), запуск/вход
+(`execution_class='speculative_fork'`, `agent_id='speculative_fork_assistant'`,
+`idempotency_key='fork-group:<group_id>:<idx>'`) и строку
+`app.fork_group_branches`; сбой откатывает ветку целиком, а недобор двух веток
+помечает группу `failed(branch_start_failed)`. `ForkAdjudicatorService`
+вызывается на терминальном статусе запуска ветки, ждёт терминала обеих,
+делает CAS `running -> adjudicating` и выбирает победителя/ничью/ошибку по
+reverse-проверке; ошибка классификатора оставляет группу `failed` без
+победителя. Оба хука внедряются в `RunWorker` опционально (`None` при
+выключенном decision models/fork advisor) и вызываются после фиксации
+терминала в `try/except` с WARNING, не меняя статус и историю. Запросы
+`ListForkGroupsQuery`/`GetForkGroupQuery` и действия
+`ResolveForkProposalUseCase`/`AdoptSpeculativeBranchUseCase` owner-scoped;
+чужой/неизвестный id даёт единый `NotFoundError`. `ListRunsQuery.list_for_user`
+исключает `execution_class='speculative_fork'`, а кураторы памяти/скиллов и
+триггеры — такие completed-запуски из своих выборок.
 
 ## Отмена, Q1 и TTL
 
@@ -363,7 +484,7 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 | SIGTERM во время stream | `stop` закрывает чтение, run не финализируется → reconcile: checkpoint-resume или `interrupted` |
 | Внешняя отмена `process()` | Насос потока отменяется и ожидается; run остаётся `running` |
 | Падение worker'а | Lease истекает → reconcile: одна попытка checkpoint-resume, затем `interrupted`; вход удаляется |
-| Решение HITL после рестарта | Работает без пользовательских ключей: proposal/decision durable, `requeue` → resume. Для runs с user MCP/LLM после рестарта UI нужен повторный ввод ключа (ключи живут только в памяти сессии); автоматические credential grants — открытый пункт [plan](../plans/plan.md) |
+| Решение HITL после рестарта | proposal/decision и снимок `secret_refs` durable; `requeue` → resume без повторного ввода ключа. Worker заново разрешает ссылки из Secret Vault с проверкой владельца/отзыва/`allowed_hosts`; отозванный или недоступный секрет даёт типизированный отказ без сети |
 | Модель недоступна на старте | Worker логирует resolved-профиль, пишет `WARNING` и продолжает работу; ошибка провайдера фиксируется в run как `failed(provider_unavailable)` |
 
 В PostgreSQL история (`app.conversations`/`app.messages`) пишется **той же
@@ -386,19 +507,37 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 `140_runs/010_run_command_fingerprint.sql` +
 `190_runs_resume_count/010_run_resume_count.sql` +
 `260_run_trace_id/010_run_trace_id.sql` +
-`300_run_trace_parent/010_run_trace_parent.sql`:
+`300_run_trace_parent/010_run_trace_parent.sql` +
+`343_run_input_secret_refs/010_run_input_secret_refs.sql` +
+`351_gearshift/010_gearshift.sql` +
+`353_fork_groups/010_fork_groups.sql`:
 
 - `app.runs` — статус/lease/idempotency, `command_fingerprint`, `resume_count`,
   CHECK на статусы, `last_seq >= -1`, nullable `trace_id` (32 hex) и
   `trace_parent` (W3C `00-<32hex>-<16hex>-<2hex>`); оба trace-поля обновляются
   через `COALESCE`, чтобы resume/finalize не затирали сохранённое;
+- `requested_model`/`requested_reasoning` (TEXT NOT NULL DEFAULT `''`, backfill
+  из `model`/`reasoning` существующих строк) и `gearshift_gear` (TEXT NOT NULL
+  DEFAULT `''`, CHECK `''|low|standard|high`, имя
+  `runs_gearshift_gear_check`); `RunRecord` и `RunRequest` несут те же поля, а
+  `ResumeRequest`/executor пробрасывают их в configurable resume;
 - уникальный `(conversation_id, idempotency_key)`; частичный Q1-индекс;
 - `cancel_requested_at`; индекс `(status, lease_expires_at)`;
 - `app.run_events (run_id, seq)` PK + уникальный `event_id`; append и terminal
   finalize берут `app.runs` под `FOR UPDATE` и при занятом `seq` сдвигают событие
   на следующий номер, поэтому отмена и worker не теряют событие;
-- `app.run_inputs (run_id PK → app.runs ON DELETE CASCADE, prompt, secrets)`;
+- `app.run_inputs (run_id PK → app.runs ON DELETE CASCADE, prompt, secret_refs JSONB)`:
+  миграция `343_run_input_secret_refs` заменяет legacy `secrets` на
+  `secret_refs` (массив `{secret_id, scope, binding_key}` без значений, CHECK
+  `jsonb_typeof = 'array'`); сырых секретов в таблице нет;
 - `resume_payload JSONB`;
+- `app.steer_branch_proposals` (`350_smart_steer_triage`): `proposal_id UUID PK`,
+  `user_id`/`conversation_id`/`run_id` с FK-каскадом, `idempotency_key` UNIQUE на
+  `run_id`, `status ∈ {pending, accepted, enqueued, dismissed, expired}`,
+  `content` (до решения; после CAS-решения очищается CHECK'ом),
+  `content_fingerprint`, `resolved_*` и `decided_at`; индексы по
+  `(user_id, conversation_id, status, created_at DESC)`, `(run_id, status)` и
+  частичный pending-индекс;
 - `db/migrations/271_run_status_indexes/010_run_status_indexes.sql` —
   частичные индексы фоновых sweep'ов: `proposals_pending_created_idx`
   (`app.proposals(created_at) WHERE status='pending'`),
@@ -414,7 +553,10 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
   checkpoint-треда завершённых run'ов;
 - `app.run_cost_by_status` — агрегат по `agent/provider/model/status`;
 - `app.run_cost_per_accepted` — весь расход / число `completed`; `degraded`,
-  `failed`, `cancelled`, `interrupted` видны отдельно и не считаются accepted.
+  `failed`, `cancelled`, `interrupted` видны отдельно и не считаются accepted;
+- `353_fork_groups` расширяет CHECK `execution_class` значением
+  `speculative_fork` и создаёт `app.fork_groups`/`app.fork_group_branches` для
+  групп ветвления и двух read-only веток.
 
 Файлы применяются сортировкой путей (`db/migrations/*/*.sql`); раскладку
 проверяют `make db-verify` и `test_db_inventory.py`. Retention журнала —
@@ -459,8 +601,9 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 (`list_pending_for_user`) отдают только объекты проверенного principal'а и
 ограничены страницей `MAX_WORKSPACE_PAGE`. Это read-модели для «Сегодня» и
 «Истории»; журнал событий они не читают. Запуски с `execution_class='research'`
-исключены из `list_for_user`: их карточки живут в отдельном запросе
-исследовательских задач.
+и `execution_class='speculative_fork'` исключены из `list_for_user`: карточки
+research живут в отдельном запросе, а спекулятивные ветки скрыты до
+`adopted_at`.
 
 Терминальные реакции подсистем собраны в `CompositeRunTerminalHook`
 (`runs/terminal_hooks.py`): каждый хук (`GoalProgressService`,
@@ -518,7 +661,7 @@ capability на чтение; он не даёт доступа к запуск�
 | Операция | SQL-механика |
 |---|---|
 | `create` | `INSERT ... ON CONFLICT (conversation_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING` |
-| `accept_with_input` | Одна транзакция: `INSERT ... ON CONFLICT DO NOTHING` запуска и `app.run_inputs` с колонкой `required_credentials` (и `trace_parent`/`trace_id`); при повторе — `SELECT ... FOR UPDATE` по ключу, сверка `command_fingerprint` и возврат зафиксированного статуса. С `conn` выполняется в уже открытой транзакции приёма (вложенный `conn.transaction()` — savepoint), без него открывает и коммитит свою |
+| `accept_with_input` | Одна транзакция: `INSERT ... ON CONFLICT DO NOTHING` запуска и `app.run_inputs (prompt, secret_refs)` (плюс `required_credentials`/`trace_*` в `app.runs`); при повторе — `SELECT ... FOR UPDATE` по ключу, сверка `command_fingerprint` и возврат зафиксированного статуса; `secret_refs` дозаполняются только если ещё `NULL` у `accepted`. С `conn` выполняется в уже открытой транзакции приёма (вложенный `conn.transaction()` — savepoint), без него открывает и коммитит свою |
 | `claim` | Один `UPDATE ... WHERE status <> ALL(terminal) AND (leased_by IS NULL OR leased_by = $worker OR lease_expires_at <= now) RETURNING`; при лимите — `pg_advisory_xact_lock` по `user_id` до счётчика |
 | `heartbeat` | `UPDATE ... WHERE leased_by = $worker AND status = 'running' AND attempt = $attempt RETURNING` |
 | `heartbeat_status` | Один `UPDATE app.runs SET lease_expires_at=..., updated_at=... WHERE run_id=$id AND leased_by=$worker AND status='running' AND ($attempt IS NULL OR attempt=$attempt) RETURNING cancel_requested_at IS NOT NULL, steer_requested_at IS NOT NULL, EXISTS(SELECT 1 FROM app.deleted_users WHERE user_id=r.user_id)` (см. `RunHeartbeatStatus`) |
@@ -527,7 +670,7 @@ capability на чтение; он не даёт доступа к запуск�
 | `touch_last_seq` | `SET last_seq = GREATEST(last_seq, $seq), updated_at = $now` — отдельный метод порта для прямых обновлений; путь `record` курсор не дублирует |
 | `find_latest_by_conversation` | `WHERE conversation_id = $id ORDER BY created_at DESC, run_id DESC LIMIT 1` — последний запуск в любом статусе |
 | `find_last` | `WHERE run_id = $id AND kind = $kind ORDER BY seq DESC LIMIT 1` — причина терминального исхода из журнала |
-| `requeue` | Одна транзакция: `UPDATE ... SET status='accepted', resume_payload=$json ... WHERE status='awaiting_decision' RETURNING`; только при успешном переходе `UPDATE app.run_inputs SET secrets=$json WHERE run_id=$id` |
+| `requeue` | Одна транзакция: `UPDATE ... SET status='accepted', resume_payload=$json ... WHERE status='awaiting_decision' RETURNING`; `app.run_inputs` не меняется — снимок `secret_refs` остаётся до терминала |
 | `append` | Одна транзакция: `SELECT ... FROM app.runs WHERE run_id=$id FOR UPDATE`, проверка `lease`/`attempt`, `INSERT ... ON CONFLICT (event_id) DO NOTHING RETURNING seq` со сдвигом занятого `seq`, затем `UPDATE app.runs SET last_seq=GREATEST(last_seq, $last_seq), updated_at=COALESCE($now, updated_at)` |
 
 Частичный уникальный индекс требует **того же предиката** в `ON CONFLICT`, иначе
@@ -642,7 +785,8 @@ throughput на реальном lease и PostgreSQL.
 - `tests/integration/test_postgres_run_queue.py` — очередь сообщений: лимит,
   доставка, `cancelled` после финала, fencing `clear_steer` и `transition`;
 - `tests/integration/test_postgres_run_requeue_flags.py` — requeue сбрасывает
-  cancel/steer-флаги и пишет секреты resume только при успешном переходе;
+  cancel/steer-флаги, не меняет снимок `secret_refs` и не оставляет побочных
+  записей при проигранной гонке;
 - `tests/integration/test_postgres_run_races.py` — barrier-гонки
   cancel/TTL против claim, HITL-resume после падения и терминал reconcile с
   метрикой;

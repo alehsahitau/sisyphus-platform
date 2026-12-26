@@ -15,6 +15,7 @@ from tests.unit.ui_reflex.api.write_support import (
 from src.application.errors import ForbiddenError, InvalidCommandError, NotFoundError
 from src.application.runs.dto import QueuedRunMessage
 from src.application.runs.queue import EnqueueRunMessageCommand
+from src.application.runs.steer_triage import SteerBranchProposalView, SteerMessageResult
 from src.ui_reflex.api.writes.limits import MAX_QUEUE_MESSAGE_CHARS
 
 _KEY = 'idempotency-key'
@@ -32,11 +33,24 @@ def _queued(*, message_id: str = 'm-q1') -> QueuedRunMessage:
     )
 
 
+def _queued_result(*, message_id: str = 'm-q1') -> SteerMessageResult:
+    """Результат триажа: сообщение ушло в прежнюю очередь."""
+    return SteerMessageResult(kind='queued', queued=_queued(message_id=message_id))
+
+
+def _side_branch_result() -> SteerMessageResult:
+    """Результат триажа: предложение отдельной ветки без автозапуска."""
+    return SteerMessageResult(
+        kind='side_branch_proposed',
+        proposal=SteerBranchProposalView(proposal_id='p-steer', preview='Отдельная тема', created_at=NOW),
+    )
+
+
 def _container(*, enqueue: CommandUseCase | None = None, auth: SessionService | None = None) -> FakeContainer:
-    """Контейнер с постановкой в очередь."""
+    """Контейнер с триажем сообщения активного запуска."""
     return FakeContainer(
         auth_service=auth or SessionService(),
-        enqueue_run_message_use_case=enqueue or CommandUseCase(result=_queued()),
+        triage_run_message_use_case=enqueue or CommandUseCase(result=_queued_result()),
     )
 
 
@@ -48,7 +62,7 @@ def _path(run_id: str = RUN) -> str:
 async def test_enqueue_requires_idempotency_key(make_client, auth_headers) -> None:
     """Без ключа очередь не меняется: 400 `missing_idempotency_key`."""
     # Arrange
-    enqueue = CommandUseCase(result=_queued())
+    enqueue = CommandUseCase(result=_queued_result())
 
     # Act
     async with make_client(_container(enqueue=enqueue)) as client:
@@ -67,7 +81,7 @@ async def test_enqueue_requires_idempotency_key(make_client, auth_headers) -> No
 async def test_enqueue_rejects_empty_and_long_text(make_client, auth_headers, text: str, reason: str) -> None:
     """Пустой и длинный текст отклоняются формой; предел совпадает с прикладным."""
     # Arrange
-    enqueue = CommandUseCase(result=_queued())
+    enqueue = CommandUseCase(result=_queued_result())
 
     # Act
     async with make_client(_container(enqueue=enqueue)) as client:
@@ -86,7 +100,7 @@ async def test_enqueue_rejects_empty_and_long_text(make_client, auth_headers, te
 async def test_enqueue_returns_message_id_and_omits_user_id(make_client, auth_headers) -> None:
     """Ответ содержит id сообщения и разговора, но не владельца."""
     # Arrange
-    enqueue = CommandUseCase(result=_queued())
+    enqueue = CommandUseCase(result=_queued_result())
 
     # Act
     async with make_client(_container(enqueue=enqueue)) as client:
@@ -102,6 +116,7 @@ async def test_enqueue_returns_message_id_and_omits_user_id(make_client, auth_he
     assert body['message_id'] == 'm-q1'
     assert body['conversation_id'] == 'c-1'
     assert body['status'] == 'queued'
+    assert body['kind'] == 'queued'
     assert body['created_at'] == NOW.isoformat()
     assert 'user_id' not in body
     assert enqueue.calls[0] == EnqueueRunMessageCommand(
@@ -188,7 +203,7 @@ async def test_enqueue_unknown_run_is_404(make_client, auth_headers) -> None:
 async def test_enqueue_repeat_returns_same_message(make_client, auth_headers) -> None:
     """Повтор ключа возвращает то же сообщение и передаёт ключ в сценарий."""
     # Arrange
-    enqueue = CommandUseCase(result=_queued(message_id='m-only'))
+    enqueue = CommandUseCase(result=_queued_result(message_id='m-only'))
     headers = {**auth_headers, _KEY: 'k-repeat'}
 
     # Act
@@ -201,10 +216,44 @@ async def test_enqueue_repeat_returns_same_message(make_client, auth_headers) ->
     assert [call.idempotency_key for call in enqueue.calls] == ['k-repeat', 'k-repeat']
 
 
+async def test_enqueue_side_branch_proposal_returns_202_without_message(make_client, auth_headers) -> None:
+    """Предложение отдельной ветки: 202 с безопасным preview и без message_id."""
+    # Arrange
+    triage = CommandUseCase(result=_side_branch_result())
+
+    # Act
+    async with make_client(_container(enqueue=triage)) as client:
+        response = await client.post(
+            _path(),
+            json={'text': 'Отдельная тема'},
+            headers={**auth_headers, _KEY: 'k-branch'},
+        )
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 202
+    assert body['ok'] is True
+    assert body['kind'] == 'side_branch_proposed'
+    assert body['proposal'] == {
+        'proposal_id': 'p-steer',
+        'preview': 'Отдельная тема',
+        'created_at': NOW.isoformat(),
+    }
+    assert 'message_id' not in body
+    assert triage.calls == [
+        EnqueueRunMessageCommand(
+            user_id=OWNER,
+            run_id=RUN,
+            content='Отдельная тема',
+            idempotency_key='k-branch',
+        )
+    ]
+
+
 async def test_enqueue_uses_principal_not_body(make_client, auth_headers) -> None:
     """Владелец сообщения — principal; тело не может его подменить."""
     # Arrange
-    enqueue = CommandUseCase(result=_queued())
+    enqueue = CommandUseCase(result=_queued_result())
 
     # Act
     async with make_client(_container(enqueue=enqueue)) as client:

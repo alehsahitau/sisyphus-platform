@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -40,14 +40,13 @@ class _FakeProvider:
 
 def test_register_provider_sets_stand_resource_attributes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ресурс спанов различает окружение, процесс и версию сборки."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: PLC0415 - тестовый экспортёр
+
     # Arrange
-    seen: dict[str, Any] = {}
-
-    def _fake_register(**kwargs: Any) -> Any:
-        seen.update(kwargs)
-        return _FakeProvider()
-
-    monkeypatch.setattr('phoenix.otel.register', _fake_register)
+    monkeypatch.setattr(
+        'src.infrastructure.observability.phoenix_backend.build_otlp_exporter',
+        lambda descriptor, session=None: InMemorySpanExporter(),
+    )
     monkeypatch.setenv('APP_ENV', 'prod')
     monkeypatch.setenv('SISYPHUS_VERSION', '2026.11.15')
     config = PhoenixTracingConfig(
@@ -58,10 +57,13 @@ def test_register_provider_sets_stand_resource_attributes(monkeypatch: pytest.Mo
     )
 
     # Act
-    _register_provider(config)
+    provider = _register_provider(config)
+    try:
+        attributes = provider.resource.attributes
+    finally:
+        provider.shutdown()
 
     # Assert
-    attributes = seen['resource'].attributes
     assert attributes['deployment.environment'] == 'prod'
     assert attributes['service.name'] == 'sisyphus-worker'
     assert attributes['service.version'] == '2026.11.15'
@@ -69,22 +71,24 @@ def test_register_provider_sets_stand_resource_attributes(monkeypatch: pytest.Mo
 
 def test_register_provider_uses_default_version_and_no_pii(monkeypatch: pytest.MonkeyPatch) -> None:
     """Без build-arg версия — `dev`, а в ресурс не попадают данные пользователя."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: PLC0415 - тестовый экспортёр
+
     # Arrange
-    seen: dict[str, Any] = {}
-
-    def _fake_register(**kwargs: Any) -> Any:
-        seen.update(kwargs)
-        return _FakeProvider()
-
-    monkeypatch.setattr('phoenix.otel.register', _fake_register)
+    monkeypatch.setattr(
+        'src.infrastructure.observability.phoenix_backend.build_otlp_exporter',
+        lambda descriptor, session=None: InMemorySpanExporter(),
+    )
     monkeypatch.delenv('SISYPHUS_VERSION', raising=False)
     monkeypatch.setenv('APP_ENV', 'local')
 
     # Act
-    _register_provider(PhoenixTracingConfig(mask_spans=False))
+    provider = _register_provider(PhoenixTracingConfig(mask_spans=False))
+    try:
+        attributes = provider.resource.attributes
+    finally:
+        provider.shutdown()
 
     # Assert
-    attributes = seen['resource'].attributes
     assert attributes['service.version'] == 'dev'
     assert attributes['deployment.environment'] == 'local'
     assert {'user_id', 'run_id', 'email'}.isdisjoint(attributes)

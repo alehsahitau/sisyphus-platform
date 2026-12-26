@@ -14,7 +14,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pytest
 
@@ -28,13 +28,19 @@ from src.application.llm.dto import (
 )
 from src.application.llm.service import UserLLMProviderPolicy, UserLLMProviderService
 from src.application.mcp.service import UserMCPPolicy
+from src.application.secrets.run_context import set_run_secret_access
 from src.application.shared.dto import SelectionRequest
 from src.bootstrap.agents.user_agents import UserAgentProvider
 from src.bootstrap.factories import assembly as assembly_module
 from src.domain.llm_provider import LLMCompatibility, UserLLMProvider
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+from src.domain.secret_bindings import llm_provider_binding_key
+from src.domain.secrets_vault import SecretScope
 from tests.support.container import build_test_container
+from tests.support.secrets import bind_test_run_secrets, build_test_secrets_service, save_test_secret
 from tests.support.storage import InMemoryUserLLMProviderRepository
+
+if TYPE_CHECKING:
+    from src.application.secrets.service import UserSecretsService
 
 _NOW = datetime(2026, 11, 8, tzinfo=UTC)
 _USER = 'usr_revoke'
@@ -116,14 +122,28 @@ def _llm_service(
     )
 
 
-def _agent_provider(llm: UserLLMProviderService) -> UserAgentProvider:
+def _agent_provider(llm: UserLLMProviderService, secrets: UserSecretsService | None = None) -> UserAgentProvider:
     return UserAgentProvider(
         registry=AgentRegistry([ASSISTANT_SPEC]),
         service=cast('Any', _MCPCatalog()),
-        credentials=InMemoryMCPCredentialStore(),
+        secrets=secrets,
         user_llm=llm,
         builtin_providers=frozenset({'ollama'}),
     )
+
+
+async def _keyed_provider(llm: UserLLMProviderService) -> UserAgentProvider:
+    """Собрать провайдер с сохранённым в тестовом Vault ключом пользователя."""
+    secrets = build_test_secrets_service()
+    await save_test_secret(
+        secrets,
+        _USER,
+        scope=SecretScope.LLM_PROVIDER,
+        binding_key=llm_provider_binding_key(_PROVIDER),
+        value=_KEY,
+        allowed_hosts=('opencode.ai',),
+    )
+    return _agent_provider(llm, secrets)
 
 
 class _PeerCache:
@@ -164,11 +184,11 @@ async def test_cached_graph_does_not_survive_disable_in_other_process(
         _CountingRepository(InMemoryUserLLMProviderRepository()),
         invalidate=peers.invalidate,
     )
-    executor = _agent_provider(llm)
-    peers.provider = _agent_provider(llm)
+    executor = await _keyed_provider(llm)
+    peers.provider = await _keyed_provider(llm)
     await llm.add(_command())
 
-    first = await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+    first = await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
     assert len(built) == 1
 
     await llm.set_enabled(SetUserLLMProviderEnabledCommand(user_id=_USER, provider_id=_PROVIDER, enabled=False))
@@ -176,7 +196,7 @@ async def test_cached_graph_does_not_survive_disable_in_other_process(
     assert executor._entries, 'кэш worker-процесса не получает межпроцессной инвалидации'
 
     with caplog.at_level(logging.WARNING), pytest.raises(InvalidCommandError, match='выключен'):
-        await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+        await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
 
     assert len(built) == 1, 'отказ не должен превращаться в молчаливую пересборку'
     assert any(
@@ -191,14 +211,14 @@ async def test_deleted_provider_does_not_serve_cached_graph(monkeypatch: pytest.
     """Удаление провайдера тоже отзывает уже собранный граф."""
     built = _patch_build(monkeypatch)
     llm = _llm_service(_CountingRepository(InMemoryUserLLMProviderRepository()))
-    executor = _agent_provider(llm)
+    executor = await _keyed_provider(llm)
     await llm.add(_command())
-    await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+    await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
 
     await llm.delete(DeleteUserLLMProviderCommand(user_id=_USER, provider_id=_PROVIDER))
 
     with pytest.raises(InvalidCommandError, match='не найден'):
-        await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+        await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
     assert len(built) == 1
 
 
@@ -220,10 +240,10 @@ async def test_revocation_during_build_is_not_published(monkeypatch: pytest.Monk
     monkeypatch.setattr('src.bootstrap.agents.user_agents.build_agent', _slow_build)
     monkeypatch.setattr('src.infrastructure.llm.build_user_chat_model', _fake_model)
     llm = _llm_service(_CountingRepository(InMemoryUserLLMProviderRepository()))
-    executor = _agent_provider(llm)
+    executor = await _keyed_provider(llm)
     await llm.add(_command())
 
-    pending = asyncio.create_task(executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY))
+    pending = asyncio.create_task(executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL))
     await asyncio.wait_for(started.wait(), timeout=5)
     try:
         await llm.set_enabled(SetUserLLMProviderEnabledCommand(user_id=_USER, provider_id=_PROVIDER, enabled=False))
@@ -246,7 +266,7 @@ async def test_disabled_global_policy_blocks_saved_enabled_provider(
     executor = _agent_provider(_llm_service(repo, policy_enabled=False))
 
     with pytest.raises(InvalidCommandError, match='выключены'):
-        await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+        await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
     assert repo.reads == 0, 'глобальный флаг проверяется до чтения провайдера'
 
 
@@ -278,16 +298,16 @@ async def test_enabled_provider_cache_hit_and_rebuild_stay_usable(
     """Горячий путь не сломан: включённый провайдер отдаётся из кэша и пересобирается."""
     built = _patch_build(monkeypatch)
     llm = _llm_service(_CountingRepository(InMemoryUserLLMProviderRepository()))
-    executor = _agent_provider(llm)
+    executor = await _keyed_provider(llm)
     await llm.add(_command())
 
-    first = await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
-    second = await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+    first = await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
+    second = await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
     assert first is second
     assert len(built) == 1
 
     executor.invalidate(_USER)
-    third = await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+    third = await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
     assert third is not first
     assert len(built) == 2
 
@@ -296,12 +316,12 @@ async def test_cached_provider_is_not_served_to_another_user(monkeypatch: pytest
     """Чужой провайдер не исполним даже при совпадении идентификатора модели."""
     built = _patch_build(monkeypatch)
     llm = _llm_service(_CountingRepository(InMemoryUserLLMProviderRepository()))
-    executor = _agent_provider(llm)
+    executor = await _keyed_provider(llm)
     await llm.add(_command())
-    await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+    await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
 
     with pytest.raises(InvalidCommandError, match='не найден'):
-        await executor.resolve(_AGENT, 'usr_other', provider=_PROVIDER, model=_MODEL, api_key=_KEY)
+        await executor.resolve(_AGENT, 'usr_other', provider=_PROVIDER, model=_MODEL)
     assert len(built) == 1
 
 
@@ -354,3 +374,54 @@ def test_composition_root_passes_user_provider_flag(monkeypatch: pytest.MonkeyPa
 
     with pytest.raises(ValueError, match='Недопустимый профиль'):
         container.selection_use_case.execute(SelectionRequest(modes={'model': f'{_PROVIDER}:{_MODEL}'}))
+
+
+async def test_user_provider_egress_violation_blocks_before_model_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Хост base_url вне allowed_hosts секрета отклоняется до сборки модели."""
+    built = _patch_build(monkeypatch)
+    llm = _llm_service(_CountingRepository(InMemoryUserLLMProviderRepository()))
+    await llm.add(_command())
+    secrets = build_test_secrets_service()
+    await save_test_secret(
+        secrets,
+        _USER,
+        scope=SecretScope.LLM_PROVIDER,
+        binding_key=llm_provider_binding_key(_PROVIDER),
+        value=_KEY,
+        allowed_hosts=('other-provider.example',),
+    )
+    executor = _agent_provider(llm, secrets)
+
+    with pytest.raises(InvalidCommandError, match='не разрешён'):
+        await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
+    assert built == []
+
+
+async def test_user_provider_revoked_ref_fails_typed_without_model_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Отозванный секрет из снимка запуска даёт типизированный отказ до сети."""
+    built = _patch_build(monkeypatch)
+    llm = _llm_service(_CountingRepository(InMemoryUserLLMProviderRepository()))
+    await llm.add(_command())
+    secrets = build_test_secrets_service()
+    metadata, ref = await save_test_secret(
+        secrets,
+        _USER,
+        scope=SecretScope.LLM_PROVIDER,
+        binding_key=llm_provider_binding_key(_PROVIDER),
+        value=_KEY,
+        allowed_hosts=('opencode.ai',),
+    )
+    await secrets.revoke_secret(_USER, metadata.secret_id)
+    executor = _agent_provider(llm, secrets)
+
+    with bind_test_run_secrets(user_id=_USER, service=secrets, refs=[ref]):
+        try:
+            with pytest.raises(InvalidCommandError, match='Не удалось собрать модель'):
+                await executor.resolve(_AGENT, _USER, provider=_PROVIDER, model=_MODEL)
+        finally:
+            set_run_secret_access(None)
+    assert built == []

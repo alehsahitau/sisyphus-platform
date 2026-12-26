@@ -44,6 +44,10 @@ _PROPOSAL_COLUMNS = (
     'origin_subagent, created_at, updated_at, decided_at, evidence'
 )
 
+_DECISION_COLUMNS = (
+    'decision_id, proposal_id, actor_id, decision, comment, created_at, actor_kind, autonomy_mode, autonomy_outcome'
+)
+
 
 def _to_operation(row: dict[str, Any]) -> OperationRecord:
     """Преобразовать строку `app.operations` в DTO."""
@@ -90,7 +94,7 @@ def _to_proposal(row: dict[str, Any]) -> Proposal:
 
 
 def _to_decision(row: Mapping[str, Any]) -> Decision:
-    """Преобразовать строку `app.decisions` в DTO."""
+    """Преобразовать строку `app.decisions` в DTO (старые строки — `actor_kind=user`)."""
     return Decision(
         decision_id=str(row['decision_id']),
         proposal_id=str(row['proposal_id']),
@@ -98,6 +102,9 @@ def _to_decision(row: Mapping[str, Any]) -> Decision:
         decision=cast('DecisionValue', str(row['decision'])),
         comment=str(row['comment'] or ''),
         created_at=row['created_at'],
+        actor_kind=str(row.get('actor_kind') or 'user'),
+        autonomy_mode=row.get('autonomy_mode'),
+        autonomy_outcome=row.get('autonomy_outcome'),
     )
 
 
@@ -550,8 +557,7 @@ class PostgresProposalRepository(_PoolBound):
         """Вернуть записанное решение по предложению."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                'SELECT decision_id, proposal_id, actor_id, decision, comment, created_at '
-                'FROM app.decisions WHERE proposal_id = %s',
+                f'SELECT {_DECISION_COLUMNS} FROM app.decisions WHERE proposal_id = %s',
                 (proposal_id,),
             )
             row = await cur.fetchone()
@@ -566,8 +572,7 @@ class PostgresProposalRepository(_PoolBound):
             return {}
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                'SELECT decision_id, proposal_id, actor_id, decision, comment, created_at '
-                'FROM app.decisions WHERE proposal_id = ANY(%s)',
+                f'SELECT {_DECISION_COLUMNS} FROM app.decisions WHERE proposal_id = ANY(%s)',
                 (ids,),
             )
             rows = await cur.fetchall()
@@ -597,9 +602,9 @@ class PostgresProposalRepository(_PoolBound):
                 row = await cur.fetchone()
                 return _to_proposal(row) if row is not None else None
             await cur.execute(
-                """
-                INSERT INTO app.decisions (decision_id, proposal_id, actor_id, decision, comment, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                f"""
+                INSERT INTO app.decisions ({_DECISION_COLUMNS})
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (proposal_id) DO NOTHING
                 """,
                 (
@@ -609,6 +614,9 @@ class PostgresProposalRepository(_PoolBound):
                     decision.decision,
                     decision.comment,
                     decision.created_at,
+                    decision.actor_kind,
+                    decision.autonomy_mode,
+                    decision.autonomy_outcome,
                 ),
             )
         _log.debug(

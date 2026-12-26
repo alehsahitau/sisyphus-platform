@@ -14,6 +14,7 @@ import reflex as rx
 
 from src.application.identity.user_locale import DEFAULT_LOCALE
 from src.bootstrap import get_app_container
+from src.ui_reflex.runtime import notify_runtime
 from src.ui_reflex.workspace.sections.goals import (
     create_goal as create_goal_section,
     decide_goal as decide_goal_section,
@@ -41,6 +42,9 @@ class GoalsState(rx.State):
     goal_notice_kind: str = 'info'
     #: Идёт действие по конкретной цели: кнопки этой карточки блокируются.
     goal_action_id: str = ''
+    #: Активный LISTEN/NOTIFY: опрос становится редкой сверкой, будит событие.
+    notify_active: bool = False
+    notify_poll_ms: int = 12_000
 
     @rx.var
     def has_goals(self) -> bool:
@@ -54,6 +58,7 @@ class GoalsState(rx.State):
 
     async def load_section_data(self, container: Any, *, user_id: str) -> None:
         """Plain-метод для оркестратора `_load_section('goals')`."""
+        notify_runtime.sync_poll_state(self)
         await load_goals_section(self, container, user_id=user_id)
 
     @rx.event
@@ -67,6 +72,17 @@ class GoalsState(rx.State):
     @rx.event
     async def poll_goals(self) -> None:
         """Обновить карточки целей, пока открыт раздел."""
+        notify_runtime.sync_poll_state(self)
+        await self._refresh_active_section(force=True)
+
+    @rx.event(background=True)
+    async def on_notify_wake(self) -> None:
+        """Перечитать цели по сигналу LISTEN/NOTIFY, только пока открыт раздел."""
+        notify_runtime.sync_poll_state(self)
+        await self._refresh_active_section(force=False)
+
+    async def _refresh_active_section(self, *, force: bool) -> None:
+        """Общая часть опроса и пробуждения: не трогает закрытый раздел."""
         from src.ui_reflex.workspace.state import WorkspaceState  # noqa: PLC0415 - разрыв цикла импортов
 
         try:
@@ -74,6 +90,8 @@ class GoalsState(rx.State):
         except Exception:  # noqa: BLE001 - вне event-контекста опрос не нужен
             return
         if str(getattr(workspace, 'section', '')) != 'goals':
+            return
+        if not force and self.goal_action_id:
             return
         user_id = await ensure_principal(self)
         if user_id is None:
@@ -197,6 +215,8 @@ class GoalsState(rx.State):
         self.goal_notice = ''
         self.goal_notice_kind = 'info'
         self.goal_action_id = ''
+        self.notify_active = False
+        self.notify_poll_ms = 12_000
 
     def clear_notice(self) -> None:
         """Уход из раздела не показывает прошлое сообщение как состояние."""

@@ -5,11 +5,10 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-from scripts.db import restore_drill as rd
 from scripts.db.restore_drill import (
+    _CRITICAL_TABLES,
     ROOT,
     DrillConfigError,
     DrillFailureError,
@@ -18,6 +17,7 @@ from scripts.db.restore_drill import (
     _dataset,
     _parse_args,
     _require_distinct_databases,
+    _run,
     _run_script,
     _sanitize_message,
     _Timings,
@@ -26,6 +26,11 @@ from scripts.db.restore_drill import (
 
 _SOURCE = 'postgresql://user:secret@db:5432/sisyphus_src'
 _TARGET = 'postgresql://user:secret@db:5432/sisyphus_restore'
+
+
+def test_critical_tables_include_user_secrets_vault() -> None:
+    """Restore drill проверяет наличие таблицы Secret Vault в восстановленной БД."""
+    assert 'app.user_secrets' in _CRITICAL_TABLES
 
 
 def test_dataset_marks_one_victim_and_keeps_rest() -> None:
@@ -146,39 +151,96 @@ def test_build_report_includes_database_bytes() -> None:
     assert report['database_bytes'] == {'source': 10, 'target': 9}
 
 
-def test_release_runs_before_replay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Release приводит N-1 схему к head до replay удалений (есть app.research_tasks)."""
-    dump = tmp_path / 'restore-drill.dump'
-    dump.write_bytes(b'dump')
-    order: list[str] = []
+def test_drill_releases_before_replay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Release идёт до replay: дамп N-1 получает таблицы, нужные удалению аккаунта."""
+    calls: list[str] = []
 
-    class _Conn:
+    def fake_backup(_source: str, backup_dir: Path) -> Path:
+        calls.append('backup')
+        path = backup_dir / 'sisyphus_test.dump'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'dump')
+        return path
+
+    def fake_restore(_target: str, _dump: Path, *, ledger_dir: Path) -> None:
+        del ledger_dir
+        calls.append('restore')
+
+    def fake_release(_target: str) -> None:
+        calls.append('release')
+
+    def fake_replay(_target: str, _ledger_dir: Path) -> None:
+        calls.append('replay')
+
+    def fake_verify(_target: str, *, prefix: str, rows: int) -> list[dict[str, object]]:
+        del prefix, rows
+        calls.append('verify')
+        return [{'check': 'ok', 'status': 'ok'}]
+
+    class FakeConnection:
         def close(self) -> None:
-            pass
+            calls.append('close')
 
-    monkeypatch.setattr(rd, 'ROOT', tmp_path)
-    monkeypatch.setenv(rd._SOURCE_ENV, _SOURCE)
-    monkeypatch.setenv(rd._TARGET_ENV, _TARGET)
-    monkeypatch.setattr(rd, '_require_distinct_databases', lambda source, target: None)
-    monkeypatch.setattr(rd, '_ensure_source_ready', lambda source: None)
-    monkeypatch.setattr(rd, '_ensure_target_empty', lambda target: None)
-    monkeypatch.setattr(rd, 'psycopg', SimpleNamespace(connect=lambda source: _Conn()))
-    monkeypatch.setattr(rd, '_seed', lambda conn, prefix, rows: None)
-    monkeypatch.setattr(rd, '_write_deletion_ledger', lambda path, victim: None)
-    monkeypatch.setattr(rd, '_backup', lambda source, backup_dir: dump)
-    monkeypatch.setattr(rd, '_database_size', lambda dsn: 10)
-    monkeypatch.setattr(rd, '_cleanup_source', lambda conn, prefix: None)
-    monkeypatch.setattr(rd, '_restore', lambda target, dump, *, ledger_dir: order.append('restore'))
-    monkeypatch.setattr(rd, '_release', lambda target: order.append('release'))
-    monkeypatch.setattr(rd, '_replay', lambda target, ledger_dir: order.append('replay'))
+    monkeypatch.setenv('RESTORE_DRILL_SOURCE_DATABASE_URL', _SOURCE)
+    monkeypatch.setenv('RESTORE_DRILL_TARGET_DATABASE_URL', _TARGET)
+    monkeypatch.setattr('scripts.db.restore_drill.ROOT', tmp_path)
+    monkeypatch.setattr('scripts.db.restore_drill._require_distinct_databases', lambda source, target: None)
+    monkeypatch.setattr('scripts.db.restore_drill._ensure_source_ready', lambda dsn: None)
+    monkeypatch.setattr('scripts.db.restore_drill._ensure_target_empty', lambda dsn: None)
+    monkeypatch.setattr('scripts.db.restore_drill._seed', lambda conn, prefix, rows: None)
+    monkeypatch.setattr('scripts.db.restore_drill._cleanup_source', lambda conn, prefix: None)
+    monkeypatch.setattr('scripts.db.restore_drill.psycopg.connect', lambda dsn: FakeConnection())
+    monkeypatch.setattr('scripts.db.restore_drill._backup', fake_backup)
+    monkeypatch.setattr('scripts.db.restore_drill._restore', fake_restore)
+    monkeypatch.setattr('scripts.db.restore_drill._release', fake_release)
+    monkeypatch.setattr('scripts.db.restore_drill._replay', fake_replay)
+    monkeypatch.setattr('scripts.db.restore_drill._verify', fake_verify)
+    monkeypatch.setattr('scripts.db.restore_drill._database_size', lambda dsn: 10)
 
-    def _verify(target: str, *, prefix: str, rows: int) -> list[dict[str, object]]:
-        order.append('verify')
-        return []
+    report = _run(_parse_args(['--rows', '1']))
 
-    monkeypatch.setattr(rd, '_verify', _verify)
-    monkeypatch.setattr(rd, '_build_report', lambda **kwargs: {'ok': True})
+    assert calls == ['backup', 'restore', 'release', 'replay', 'verify', 'close']
+    assert report['status'] == 'ok'
 
-    rd._run(rd._parse_args(['--rows', '1']))
 
-    assert order == ['restore', 'release', 'replay', 'verify']
+def test_drill_with_dump_skips_replay_after_release(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Готовый dump без seed проходит release и проверки, не вызывая replay."""
+    calls: list[str] = []
+    dump = tmp_path / 'ready.dump'
+    dump.write_bytes(b'dump')
+
+    def fake_restore(_target: str, _dump: Path, *, ledger_dir: Path) -> None:
+        del ledger_dir
+        calls.append('restore')
+
+    def fake_release(_target: str) -> None:
+        calls.append('release')
+
+    def fake_verify(_target: str, *, prefix: str, rows: int) -> list[dict[str, object]]:
+        del prefix, rows
+        calls.append('verify')
+        return [{'check': 'ok', 'status': 'ok'}]
+
+    def forbidden_backup(_source: str, _backup_dir: Path) -> Path:
+        raise AssertionError('backup не вызывается при --dump')
+
+    def forbidden_replay(_target: str, _ledger_dir: Path) -> None:
+        raise AssertionError('replay не вызывается без --rows')
+
+    monkeypatch.setenv('RESTORE_DRILL_SOURCE_DATABASE_URL', _SOURCE)
+    monkeypatch.setenv('RESTORE_DRILL_TARGET_DATABASE_URL', _TARGET)
+    monkeypatch.setattr('scripts.db.restore_drill.ROOT', tmp_path)
+    monkeypatch.setattr('scripts.db.restore_drill._require_distinct_databases', lambda source, target: None)
+    monkeypatch.setattr('scripts.db.restore_drill._ensure_source_ready', lambda dsn: None)
+    monkeypatch.setattr('scripts.db.restore_drill._ensure_target_empty', lambda dsn: None)
+    monkeypatch.setattr('scripts.db.restore_drill._backup', forbidden_backup)
+    monkeypatch.setattr('scripts.db.restore_drill._restore', fake_restore)
+    monkeypatch.setattr('scripts.db.restore_drill._release', fake_release)
+    monkeypatch.setattr('scripts.db.restore_drill._replay', forbidden_replay)
+    monkeypatch.setattr('scripts.db.restore_drill._verify', fake_verify)
+    monkeypatch.setattr('scripts.db.restore_drill._database_size', lambda dsn: 10)
+
+    report = _run(_parse_args(['--dump', str(dump)]))
+
+    assert calls == ['restore', 'release', 'verify']
+    assert report['rows'] == 0

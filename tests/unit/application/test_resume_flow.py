@@ -16,6 +16,8 @@ from src.application.errors import BusyError, ForbiddenError, NotFoundError
 from src.application.events import EventFactory, EventKind, RunStatus
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.dto import RunEventRecord
+from src.application.secrets.dto import RunSecretRef
+from src.domain.secrets_vault import SecretScope
 
 
 async def _coordinator() -> tuple[RunCoordinator, InMemoryRunRepository, InMemoryRunEventStore]:
@@ -25,7 +27,12 @@ async def _coordinator() -> tuple[RunCoordinator, InMemoryRunRepository, InMemor
     return RunCoordinator(runs=runs, events=events, clock=lambda: datetime(2026, 10, 28, tzinfo=UTC)), runs, events
 
 
-async def _awaiting_run(coordinator: RunCoordinator, *, user_id: str = 'usr_1') -> Any:
+async def _awaiting_run(
+    coordinator: RunCoordinator,
+    *,
+    user_id: str = 'usr_1',
+    secret_refs: tuple[RunSecretRef, ...] = (),
+) -> Any:
     """Создать запуск со входом и перевести его в `awaiting_decision`."""
     record = await coordinator.accept(
         conversation_id='conv-1',
@@ -35,7 +42,7 @@ async def _awaiting_run(coordinator: RunCoordinator, *, user_id: str = 'usr_1') 
         run_id='run-1',
     )
     assert record.run_id
-    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу')
+    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу', secret_refs=secret_refs or None)
     factory = EventFactory(run_id=record.run_id, conversation_id='conv-1')
     await coordinator.record(
         RunEventRecord.from_envelope(factory.emit(EventKind.RUN_ACCEPTED, {'status': RunStatus.ACCEPTED.value}))
@@ -103,10 +110,11 @@ async def test_worker_mode_requeues_run_with_decisions() -> None:
     assert [item.kind for item in stored] == [EventKind.RUN_ACCEPTED]
 
 
-async def test_resume_stores_secrets_with_requeue() -> None:
-    """Секреты resume доступны worker'у до claim после успешного перевода в очередь."""
+async def test_requeue_preserves_secret_refs_snapshot() -> None:
+    """Ссылки Secret Vault остаются во входе запуска после постановки на resume."""
     coordinator, _runs, _events = await _coordinator()
-    record = await _awaiting_run(coordinator)
+    ref = RunSecretRef(secret_id='secret-1', scope=SecretScope.USER_MCP, binding_key='mcp.server')  # noqa: S106
+    record = await _awaiting_run(coordinator, secret_refs=(ref,))
     use_case = ResumeRunUseCase(runs=coordinator)
 
     envelopes = [
@@ -116,7 +124,6 @@ async def test_resume_stores_secrets_with_requeue() -> None:
                 actor_user_id='usr_1',
                 run_id=record.run_id,
                 decisions=({'type': 'approve'},),
-                run_secrets={'mcp:server': 'secret'},
             )
         )
     ]
@@ -125,14 +132,15 @@ async def test_resume_stores_secrets_with_requeue() -> None:
     requeued = await coordinator.get(record.run_id)
     assert requeued is not None
     assert requeued.status is RunStatus.ACCEPTED
-    assert await coordinator.secrets_for(record.run_id) == {'mcp:server': 'secret'}
+    assert await coordinator.secret_refs_for(record.run_id) == (ref,)
 
 
-async def test_lost_requeue_race_does_not_store_secrets() -> None:
-    """Проигранная гонка не оставляет секреты resume и не меняет решения победителя."""
+async def test_lost_requeue_race_does_not_touch_secret_refs() -> None:
+    """Проигранная гонка не меняет решения победителя и снимок ссылок."""
     coordinator, runs, events = await _coordinator()
     racing = _RacingResumeCoordinator(runs=runs, events=events, clock=lambda: datetime(2026, 10, 28, tzinfo=UTC))
-    record = await _awaiting_run(racing)
+    ref = RunSecretRef(secret_id='secret-1', scope=SecretScope.USER_MCP, binding_key='mcp.server')  # noqa: S106
+    record = await _awaiting_run(racing, secret_refs=(ref,))
     use_case = ResumeRunUseCase(runs=racing)
 
     with pytest.raises(NotFoundError):
@@ -141,12 +149,11 @@ async def test_lost_requeue_race_does_not_store_secrets() -> None:
                 actor_user_id='usr_1',
                 run_id=record.run_id,
                 decisions=({'type': 'approve'},),
-                run_secrets={'mcp:server': 'late-secret'},
             )
         ):
             pass
 
-    assert await coordinator.secrets_for(record.run_id) == {}
+    assert await coordinator.secret_refs_for(record.run_id) == (ref,)
     requeued = await coordinator.get(record.run_id)
     assert requeued is not None
     assert requeued.status is RunStatus.ACCEPTED

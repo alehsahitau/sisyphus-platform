@@ -49,6 +49,25 @@ def test_run_span_attributes_read_latency_metrics_from_mapping() -> None:
     assert attributes['run.tool_calls'] == 2
 
 
+def test_run_span_attributes_include_prompt_cache_tokens() -> None:
+    """Cache-токены usage попадают в атрибуты спана запуска."""
+    attributes = _run_span_attributes(
+        {
+            'input_tokens': 100,
+            'output_tokens': 10,
+            'total_tokens': 110,
+            'cache_read_tokens': 60,
+            'cache_creation_tokens': 20,
+        },
+        provider='anthropic',
+        model_name='claude-sonnet-4',
+        degraded_reason=None,
+    )
+
+    assert attributes['run.cache_read_tokens'] == 60
+    assert attributes['run.cache_creation_tokens'] == 20
+
+
 def test_failed_terminal_marks_span_status_failed() -> None:
     """`failed`-терминал пишет и код ошибки, и статус в активный спан."""
     exporter = InMemorySpanExporter()

@@ -23,24 +23,25 @@
    заменяет.
 2. **Только HTTP-транспорт.** `stdio` для пользовательских серверов запрещён:
    пользовательский `command` был бы исполнением произвольного кода.
-3. **Ключ привязан к запуску.** Токен живёт в приватном (backend-only) поле
-   `WorkspaceState` — оно не синхронизируется с браузером — и в памяти процесса
-   worker'а по ключу `(user_id, run_id, server_id)`. `run_id` приходит из
-   `ContextVar`, который выставляет исполнитель; вне запуска инструмент отвечает
-   `authorization_required`. В БД — только кратковременная колонка
-   `app.run_inputs.secrets`, которая очищается сразу после claim. В логи,
-   события и чекпоинт токен не попадает; на терминальном статусе запись
-   удаляется, TTL и bound не дают RAM расти бесконечно.
-   **Ключ, переданный при приёме (`accept`), — снимок запуска.** Смена ключа в
-   UI меняет только private-state сессии и не переписывает секреты уже
-   принятого запуска: worker исполняет снимок. HITL-resume передаёт ключ заново
-   через `ResumeRunUseCase`, поэтому продолжение после паузы использует
-   актуальный ключ, а не снимок первого хода.
-   Ту же колонку использует ключ пользовательского LLM-провайдера с префиксом
-   `llm:<provider_id>`: worker забирает его при claim и передаёт в сборку
-   графа. При HITL-resume UI повторно отправляет ключ, и `ResumeRunUseCase`
-   дозаполняет колонку до requeue, иначе после рестарта worker'а продолжение
-   осталось бы без ключа.
+3. **Ключ в Secret Vault и привязан к снимку запуска.** Токен шифруется в
+   `app.user_secrets` (область `user_mcp`, привязка `mcp.<server_id>`; двоеточие
+   запрещено доменом как разделитель AAD). `add_server` сохраняет токен до
+   discovery и откатывает секрет при сбое; `save_token` и `refresh_tools`
+   работают через Vault, `delete_server` отзывает секрет. UI передаёт значение
+   из формы однократно в сервис и показывает только `token_configured`/
+   `token_hint`; в `rx.State` токена нет. При приёме хода сервер снимает
+   непрозрачные `secret_refs` владельца в `app.run_inputs` (id/scope/binding_key
+   без значения); worker разрешает `SecretValue` по снимку при каждом вызове с
+   проверкой владельца, отзыва и `allowed_hosts`. Нарушение egress даёт
+   `SecretEgressViolationError` до DNS/HTTP; отозванный/недоступный секрет —
+   типизированный отказ без сети. Вне запуска инструмент отвечает
+   `authorization_required`; в логи, события и чекпоинт токен не попадает.
+   **Снимок ссылок** не меняется при смене ключа в UI: новый ключ применяется к
+   следующим запускам, а отзыв действует при следующем разрешении старого
+   снимка. HITL-resume/requeue ссылки сохраняют. Ключ пользовательского
+   LLM-провайдера устроен так же (привязка `provider.<provider_id>`); worker
+   разрешает его на границе сборки модели. Ответ MCP редактируется от значения
+   токена до `ToolMessage`/событий (`SecretRedactor`).
 4. **Инструмент активен только после подтверждения.** Discovery создаёт все
    инструменты в состоянии `enabled=false`; пользователь подтверждает каждый
    отдельно.
@@ -83,17 +84,12 @@
 13. **Чужой сервер невидим.** Все операции проверяют `user_id`; иначе
     `NotFoundError`.
 14. **Изменение каталога синхронизирует рантайм.** `UserMCPChangeService`
-    сбрасывает кэш графов пользователя после успешной мутации, а при удалении
-    сервера очищает его сессионные ключи. UI не выполняет эту последовательность
-    сам: она обязана работать и из CLI/API. Сбой очистки ключей логируется и не
-    отменяет уже выполненное удаление.
-    **Очистка ключей локальна для процесса.** `clear_server`/`clear_user`
-    удаляют копию только в том процессе, где исполняется сценарий; копия в RAM
-    run-worker'а живёт до `clear_run` на терминальном статусе или TTL 2 ч.
-    Отзыв прав от этого не зависит: `tool_allowed` проверяется перед каждым
-    вызовом, поэтому удаление сервера, выключение инструмента и отзыв гранта
-    действуют немедленно, даже если токен ещё лежит в памяти. Durable-маркера
-    отзыва нет — это зафиксированное ограничение, а не отложенная очистка.
+    сбрасывает кэш графов пользователя после успешной мутации; удаление сервера
+    и замена токена отзывают/обновляют секрет в Vault внутри сценария, а не в UI.
+    UI не выполняет эту последовательность сам: она работает и из CLI/API.
+    Отзыв durable (`app.user_secrets.revoked_at`), поэтому следующий вызов в
+    любом процессе получает отказ; `tool_allowed` дополнительно проверяется
+    перед каждым вызовом, и выключение сервера/инструмента действует сразу.
 15. **Поиск по MCP-инструментам единый.** Per-user граф пересобирает один
     middleware поиска (plain bind или гибридный native) по объединённым
     админским и пользовательским инструментам с provenance-маркером
@@ -110,42 +106,46 @@
 | Слой | Где | Что делает |
 |---|---|---|
 | Домен | `src/domain/mcp.py` | `UserMCPServer`, `UserMCPTool`, риск, валидация URL, `schema_hash` |
-| Порты | `src/application/mcp/ports.py` | `UserMCPRepositoryPort`, `UserMCPMutationPort`, `MCPDiscoveryPort`, `MCPRunCredentialPort`, `MCPCredentialStorePort`, `MCPAuditPort` |
-| Сценарии | `src/application/mcp/service.py` | add/refresh/confirm/egress/delete, снимок для запуска, TTL-кэш каталога (5 с, инвалидация), ревизия |
-| Оркестрация | `src/application/mcp/changes.py` | мутация + инвалидация кэша графов + очистка ключей удалённого сервера |
+| Порты | `src/application/mcp/ports.py` | `UserMCPRepositoryPort`, `UserMCPMutationPort`, `MCPDiscoveryPort` (принимает URL, `SecretValue` и `allowed_hosts`), `MCPAuditPort` |
+| Сценарии | `src/application/mcp/service.py` | add/refresh/save_token/confirm/egress/delete, снимок для запуска, TTL-кэш каталога (5 с, инвалидация), ревизия; метаданные ключа и отзыв через `UserSecretsService` |
+| Оркестрация | `src/application/mcp/changes.py` | мутация + инвалидация кэша графов; секрет отзывает/обновляет сам каталог |
 | Хранилище | `src/infrastructure/persistence/mcp/user_mcp_{store,postgres}.py` | каталог, optimistic locking, сохранение подтверждения при неизменной схеме |
-| Discovery | `src/infrastructure/mcp/discovery.py` | один вызов `tools/list` по URL и токену |
-| Ключи | `src/infrastructure/mcp/credentials.py` | TTL-хранилище в памяти процесса |
+| Discovery | `src/infrastructure/mcp/discovery.py` | один вызов `tools/list` по URL и `SecretValue` с egress-проверкой до DNS/HTTP |
+| Ключи | `src/application/secrets/`, `src/domain/secret_{bindings,egress}.py` | Secret Vault (`UserSecretsService`), привязки `mcp.<id>`/`provider.<id>`, egress-guard и редактирование ответа |
 | Аудит | `src/infrastructure/persistence/mcp/mcp_audit_*.py` | метаданные вызовов и reason codes |
 | Инструменты | `src/bootstrap/tools/user_mcp_tools.py` | `StructuredTool`, проверка гранта, ключа и схемы на каждом вызове; TTL-кэш discovery (5 с, ключ включает run/user/revision/url/tool/schema/token digest) |
 | Агенты | `src/bootstrap/agents/user_agents.py` | LRU-кэш графов по `(agent_id, user_id, revision)`, `interrupt_on` и общий tool search |
 | Поиск tools | `src/bootstrap/tools/mcp_tool_search.py` | один plain/hybrid middleware по MCP provenance-маркеру, выключатели `tool_search_enabled` и `tool_search_native_enabled` |
-| UI | `src/ui_reflex/workspace/sections/mcp.py`, `src/ui_reflex/workspace/components/mcp.py`, раздел «Подключения» | форма сервера, ключ сессии, подтверждение инструментов; вызывает `UserMCPChangeService` |
+| UI | `src/ui_reflex/workspace/sections/mcp.py`, `src/ui_reflex/workspace/components/mcp.py`, раздел «Подключения» | форма сервера, однократная передача ключа в сервис, статус `token_configured`/`token_hint`, подтверждение инструментов; вызывает `UserMCPChangeService` |
 
 ## Поток
 
 ```text
-UI (раздел «Подключения»; ключ в private-state, не уходит на фронтенд)
-  → UserMCPService.add_server(name, https-url, token)
-      → validate (https/public)
-      → discovery (list_tools)
+UI (раздел «Подключения»; форма передаёт ключ один раз, в rx.State его нет)
+  → UserMCPChangeService.add_server(name, https-url, token?)
+      → UserMCPService: validate (https/public)
+      → Secret Vault: сохранить токен (mcp.<server_id>) до discovery
+      → discovery (list_tools) с SecretValue и allowed_hosts
       → app.mcp_servers + app.mcp_server_tools(enabled=false)
+      → при сбое discovery: отзыв только что сохранённого секрета
   → пользователь подтверждает инструмент
       → set_tool_enabled → revision += 1
+  → save_token обновляет Vault и перечитывает каталог
 
 Чат
-  → SubmitTurnCommand(run_secrets = ключи из rx.State)
-      → app.run_inputs(prompt, secrets)
-  → worker claim → secrets → credential store (user, run, server) → app.run_inputs.secrets = NULL
-  → executor → UserAgentProvider.resolve(agent_id, user_id)
+  → AcceptTurnUseCase: сервер снимает непрозрачные secret_refs владельца
+      → app.run_inputs(prompt, secret_refs)
+  → worker claim → читает secret_refs → executor привязывает снимок к запуску
+  → UserAgentProvider.resolve(agent_id, user_id)
       → revision token = hash(active servers + enabled tools + schema_hash)
       → кэш графа (LRU 16) → build_agent(spec + mcp tools + interrupt_on + tool search)
   → вызов инструмента
-      → ключ из памяти сессии по run_id из ContextVar
+      → grant-check (сервер активен, инструмент подтверждён)
+      → resolve_egress_secret по secret_refs запуска (владелец, отзыв, allowed_hosts)
       → одноразовый MCP-клиент по HTTPS (создаётся и закрывается внутри вызова)
       → discovery: TTL-кэш 5 с (сброс при сбое/смене схемы/ключа) → иначе tools/list
       → schema_hash == подтверждённый? (проверяется каждый вызов)
-      → call_tool → envelope (untrusted_data)
+      → call_tool → sanitize + redact от токена → envelope (untrusted_data)
   → write/destructive → HITL interrupt → карточка «Внешний инструмент»
       → approve/reject → Command(resume=...) без мутации данных
 ```
@@ -206,14 +206,16 @@ UI показывает аргументы как недоверенные да�
   env-прокси не читаются, отдельной настройки custom CA у MCP нет.
 - TTL-кэш каталога (5 с) означает, что отзыв прав из другого процесса виден не
   позже окна; локальная мутация сбрасывает снимок сразу.
-- Токен проходит через `app.run_inputs` между UI и worker'ом; окно ограничено
-  временем до claim и строкой, которая сразу очищается.
-- Очистка ключей при удалении сервера/аккаунта видит только текущий процесс:
-  worker-копия живёт до терминала запуска или TTL 2 ч. Возможность уже отозвана
-  grant-check'ом на каждом вызове, но сам секрет остаётся в RAM ограниченное
-  время.
-- Ключ, переданный при приёме, — снимок запуска: смена ключа в UI не влияет на
-  уже принятый запуск; новый ключ применяется к следующим запускам и к resume.
+- Токен хранится зашифрованным в `app.user_secrets` до отзыва/удаления; в
+  `app.run_inputs` лежат только непрозрачные `secret_refs`, а значение
+  расшифровывается на время вызова в памяти worker'а и редактируется из
+  ответа/событий. Компрометация БД без KEK не раскрывает секрет; компрометация
+  процесса worker'а во время вызова — остаточное окно.
+- Снимок `secret_refs` фиксируется при приёме: смена ключа в UI не влияет на
+  уже принятый запуск, но отзыв секрета действует при следующем разрешении
+  снимка; новый ключ применяется к следующим запускам.
+- Egress ограничен `allowed_hosts` и pinned-адресом: cross-origin redirect не
+  выполняется, а `Authorization` не переносится на другой хост.
 - Сервер может изменить поведение инструмента, не меняя схему; доверие к
   пользовательскому серверу — выбор пользователя.
 - Квоты на частоту вызовов не реализованы: только таймаут и лимит результата.
@@ -224,9 +226,13 @@ UI показывает аргументы как недоверенные да�
 
 - `tests/unit/test_user_mcp.py` — URL/SSRF, риск, лимиты, подтверждение,
   сброс подтверждения при смене схемы, egress, удаление, чужой сервер.
-- `tests/unit/test_user_mcp_tools.py` — ключ сессии, drift схемы, грант,
-  `unknown_outcome`, аудит, envelope; отзыв гранта при живом токене в RAM и
-  TTL-очистка на фейковых часах.
+- `tests/unit/test_user_mcp_tools.py` — ключ из Secret Vault, drift схемы, грант,
+  `unknown_outcome`, аудит, envelope и редактирование токена в ответе.
+- `tests/unit/application/test_secret_vault_runtime_integration.py` — сохранение
+  токена до discovery, откат при сбое, `save_token`/`refresh_tools` из Vault,
+  отзыв при удалении, egress-отказ до discovery.
+- `tests/unit/infrastructure/test_secret_redaction.py` — маскирование значения
+  токена, chunk-boundary и события.
 - `tests/unit/test_user_mcp_write_failure.py` — нормализованные ошибки SDK:
   не-retryable `invalid_argument`/`mcp_error`/`input_required`, retryable
   транспорт до старта и `unknown_outcome` только для начавшегося write.
@@ -235,15 +241,17 @@ UI показывает аргументы как недоверенные да�
   закрывается, токен не попадает в лог.
 - `tests/unit/infrastructure/test_mcp_pinning.py` — discovery и
   пользовательский tool используют pinned-транспорт с проверенным IP,
-  сессионным токеном и закрытием ресурсов.
+  токеном из Vault, egress-проверкой до DNS и закрытием ресурсов.
 - `tests/unit/application/test_user_mcp_catalog_cache.py` — TTL-снимок каталога
   (5 с), немедленная инвалидация мутацией, fail-closed на истёкшем снимке.
 - `tests/unit/infrastructure/test_run_store_input_immutability.py` — снимок
-  ключа при приёме не переписывается сменой ключа в UI; resume задаёт новый.
+  ссылок при приёме не переписывается сменой ключа в UI; resume сохраняет
+  ссылки.
 - `tests/unit/test_user_agents.py` — HITL только для write/destructive, кэш по
   ревизии, fallback на базовый агент, единый tool search для админских и
   пользовательских MCP, native-флаг и fallback-запрет при per-user сборке.
 - `tests/unit/test_hitl_tool_approval.py` — карточка без мутации, approve/reject.
-- `tests/unit/application/test_worker.py` — перенос ключей и очистка секретов.
+- `tests/unit/application/test_worker.py` — перенос `secret_refs` и отсутствие
+  сырых секретов в событиях.
 - `tests/integration/test_postgres_user_mcp.py` — каталог и секреты на живом
   PostgreSQL.

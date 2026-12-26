@@ -14,6 +14,7 @@ from src.infrastructure.decision_models.circuit import (
 from src.infrastructure.decision_models.classifier import (
     DEFAULT_TYPESAFE_MODEL,
     DecisionModelConfigError,
+    DecisionModelEndpoint,
     build_decision_classifier,
 )
 from src.infrastructure.decision_models.runtime import DecisionModelRuntime, resolve_run_id
@@ -25,6 +26,7 @@ __all__ = [
     'DecisionModelCallResult',
     'DecisionModelCallStatus',
     'DecisionModelConfigError',
+    'DecisionModelEndpoint',
     'DecisionModelGuard',
     'DecisionModelRuntime',
     'DecisionModelRuntimePolicy',

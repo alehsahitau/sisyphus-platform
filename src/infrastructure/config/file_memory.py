@@ -38,6 +38,13 @@ class FileMemoryConfig(BaseAppConfig):
     inbox_max_items: int = Field(default=50, ge=1)
     user_skills_enabled: bool = True
     product_memory_enabled: bool = True
+    skill_curator_enabled: bool = False
+    skill_curator_schedule_days: int = Field(default=30, ge=1)
+    skill_curator_scan_seconds: float = Field(default=3600.0, gt=0)
+    skill_curator_lease_seconds: float = Field(default=1800.0, gt=0)
+    skill_proposal_max_sources: int = Field(default=5, ge=1, le=10)
+    skill_proposal_max_per_job: int = Field(default=5, ge=1, le=5)
+    skill_automode_max_applied_per_job: int = Field(default=1, ge=0, le=5)
 
     def check_invariants(self) -> None:
         """Проверить положительность лимитов; выключенный мастер-флаг не ошибка."""
@@ -51,6 +58,14 @@ class FileMemoryConfig(BaseAppConfig):
             raise ValueError('лимиты истории ревизий должны быть положительными')
         if self.max_memory_file_bytes <= 0 or self.core_max_chars <= 0 or self.inbox_max_items < 1:
             raise ValueError('лимиты памяти и inbox должны быть положительными')
+        if self.skill_curator_schedule_days < 1 or self.skill_curator_scan_seconds <= 0:
+            raise ValueError('расписание куратора скиллов должно быть положительным')
+        if self.skill_curator_lease_seconds <= 0:
+            raise ValueError('lease куратора скиллов должен быть положительным')
+        if self.skill_proposal_max_sources < 1 or self.skill_proposal_max_per_job < 1:
+            raise ValueError('лимиты предложений скиллов должны быть положительными')
+        if self.skill_automode_max_applied_per_job < 0:
+            raise ValueError('skill_automode_max_applied_per_job не может быть отрицательным')
 
     @property
     def memory_active(self) -> bool:
@@ -72,6 +87,11 @@ class FileMemoryConfig(BaseAppConfig):
         """Product-память активна только при включённом мастер-флаге."""
         return self.enabled and self.product_memory_enabled
 
+    @property
+    def skill_curator_active(self) -> bool:
+        """Куратор скиллов активен при мастер-флаге и включённых пользовательских скиллах."""
+        return self.enabled and self.user_skills_enabled and self.skill_curator_enabled
+
     def to_policy(self) -> FileMemoryPolicy:
         """Собрать application-политику из конфига."""
         return FileMemoryPolicy(
@@ -89,4 +109,11 @@ class FileMemoryConfig(BaseAppConfig):
             inbox_max_items=self.inbox_max_items,
             user_skills_enabled=self.user_skills_enabled,
             product_memory_enabled=self.product_memory_enabled,
+            skill_curator_enabled=self.skill_curator_enabled,
+            skill_curator_schedule_days=self.skill_curator_schedule_days,
+            skill_curator_scan_seconds=self.skill_curator_scan_seconds,
+            skill_curator_lease_seconds=self.skill_curator_lease_seconds,
+            skill_proposal_max_sources=self.skill_proposal_max_sources,
+            skill_proposal_max_per_job=self.skill_proposal_max_per_job,
+            skill_automode_max_applied_per_job=self.skill_automode_max_applied_per_job,
         )

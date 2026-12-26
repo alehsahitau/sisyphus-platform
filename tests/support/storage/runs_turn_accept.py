@@ -8,13 +8,14 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from src.application.runs.ports import TurnAcceptContext
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+    from src.application.speculative_fork.ports import ForkGroupRepositoryPort
     from tests.support.storage.conversations_history_store import InMemoryConversationRepository
     from tests.support.storage.runs_run_store import InMemoryRunRepository
 
@@ -28,16 +29,36 @@ class InMemoryTurnAcceptUnitOfWork:
     сериализацию задают advisory-lock по `user_id` и `conversation_id`.
     """
 
-    def __init__(self, *, conversations: InMemoryConversationRepository, runs: InMemoryRunRepository) -> None:
+    def __init__(
+        self,
+        *,
+        conversations: InMemoryConversationRepository,
+        runs: InMemoryRunRepository,
+        fork_groups: ForkGroupRepositoryPort | None = None,
+    ) -> None:
         """Запомнить хранилища, которые должна охватывать транзакция."""
         self._conversations = conversations
         self._runs = runs
+        self._fork_groups = fork_groups
 
     @asynccontextmanager
     async def begin(self) -> AsyncGenerator[TurnAcceptContext]:
         """Открыть транзакцию и отдать транзакционно-связанные порты."""
         async with self._conversations.transaction(), self._runs.transaction():
-            yield TurnAcceptContext(conversations=self._conversations, runs=self._runs)
+            if self._fork_groups is not None and hasattr(self._fork_groups, 'transaction'):
+                fork_transaction = cast('Any', self._fork_groups).transaction
+                async with fork_transaction():
+                    yield TurnAcceptContext(
+                        conversations=self._conversations,
+                        runs=self._runs,
+                        fork_groups=self._fork_groups,
+                    )
+            else:
+                yield TurnAcceptContext(
+                    conversations=self._conversations,
+                    runs=self._runs,
+                    fork_groups=self._fork_groups,
+                )
 
 
 __all__ = ['InMemoryTurnAcceptUnitOfWork']

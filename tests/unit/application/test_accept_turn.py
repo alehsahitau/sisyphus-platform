@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from tests.support.secrets import build_test_secrets_service, save_test_secret
 from tests.support.storage import (
     InMemoryAccountData,
     InMemoryConversationRepository,
@@ -35,7 +36,10 @@ from src.application.identity.selection import ResolveAgentSelectionUseCase
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.ports import TurnAcceptContext
 from src.application.runs.turn import MAX_TURN_PROMPT_CHARS, AcceptTurnUseCase
+from src.application.secrets.dto import RunSecretRef
 from src.application.shared.dto import SubmitTurnCommand
+from src.domain.secret_bindings import llm_provider_binding_key, mcp_server_binding_key
+from src.domain.secrets_vault import SecretScope
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -117,6 +121,7 @@ def _stack(
     tombstones: Any | None = None,
     credentials: Any | None = None,
     uow: Any | None = None,
+    secrets: Any | None = None,
 ) -> _Stack:
     """Собрать сценарий поверх in-memory хранилища."""
     registry = AgentRegistry()
@@ -137,6 +142,7 @@ def _stack(
         history=history,
         conversations=conversation_store,
         credentials=credentials,
+        secrets=secrets,
     )
     return _Stack(
         use_case=use_case,
@@ -489,3 +495,40 @@ async def test_accept_rejects_prompt_over_form_limit() -> None:
     # Assert
     assert caught.value.details == {'reason': 'text_too_long', 'limit': MAX_TURN_PROMPT_CHARS}
     assert not stack.runs._runs
+
+
+async def test_accept_snapshots_only_relevant_secret_refs_without_values() -> None:
+    """Приём сам снимает непрозрачные refs LLM/MCP владельца; чужие области не попадают."""
+    secrets = build_test_secrets_service()
+    _, llm_ref = await save_test_secret(
+        secrets,
+        'usr_1',
+        scope=SecretScope.LLM_PROVIDER,
+        binding_key=llm_provider_binding_key('openai'),
+        value='sk-llm-secret-value',
+        allowed_hosts=('api.openai.com',),
+    )
+    _, mcp_ref = await save_test_secret(
+        secrets,
+        'usr_1',
+        scope=SecretScope.USER_MCP,
+        binding_key=mcp_server_binding_key('srv-1'),
+        value='mcp-secret-value',
+        allowed_hosts=('mcp.example.com',),
+    )
+    await save_test_secret(
+        secrets,
+        'usr_1',
+        scope=SecretScope.WEBHOOK,
+        binding_key='hook.one',
+        value='webhook-secret-value',
+        allowed_hosts=('hooks.example.com',),
+    )
+    stack = _stack(secrets=secrets)
+
+    record = await stack.use_case.execute(_command())
+
+    refs = await stack.coordinator.secret_refs_for(record.run_id)
+    assert refs == tuple(sorted((llm_ref, mcp_ref), key=lambda item: (item.scope.value, item.binding_key)))
+    assert all(isinstance(item, RunSecretRef) and not hasattr(item, 'value') for item in refs)
+    assert 'sk-llm-secret-value' not in repr(refs)

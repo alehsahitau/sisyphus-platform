@@ -7,10 +7,10 @@
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING
 
 from src.domain.memory_workspace import MemoryPathError, is_core_memory_path, normalize_memory_path
+from src.domain.security import Verdict, contains_secret, scan_text
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -21,60 +21,24 @@ __all__ = ['CurationValidationError', 'apply_curator_decision']
 
 _RESERVED_ROOTS = frozenset({'skills', 'product', 'input', 'inbox', 'staging'})
 
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r'\bsk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{16,}\b'),
-    re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b'),
-    re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
-    re.compile(r'\bAIza[0-9A-Za-z_-]{30,}\b'),
-    re.compile(r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----'),
-    re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}'),
-    re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'),
-)
-_SECRET_ASSIGNMENT = re.compile(
-    r'(?i)\b(?:password|passwd|pwd|api[_-]?key|access[_-]?token|secret[_-]?key|token|токен|пароль)'
-    r'\s*[:=]\s*["\']?(?P<value>[^\s"\'<>]{6,})'
-)
-_SECRET_PLACEHOLDERS = frozenset(
-    {
-        'example',
-        'examples',
-        'placeholder',
-        'redacted',
-        'changeme',
-        'change-me',
-        'password',
-        'passwd',
-        'secret',
-        'token',
-        '...',
-        '***',
-        '****',
-        'xxxx',
-        'xxxxx',
-    }
-)
-_SECRET_PLACEHOLDER_PREFIXES = ('<', '$', '{', '[', '%')
-
 
 class CurationValidationError(Exception):
     """Нарушение контракта решения куратора с безопасным машинным кодом."""
 
-    def __init__(self, code: str) -> None:
-        """Сохранить код причины без содержимого файлов."""
+    def __init__(
+        self,
+        code: str,
+        *,
+        rule_ids: tuple[str, ...] = (),
+        score: float = 0.0,
+        verdict: str = '',
+    ) -> None:
+        """Сохранить код причины и обезличенные метаданные без содержимого файлов."""
         super().__init__(code)
         self.code = code
-
-
-def _contains_secret(text: str) -> bool:
-    """Найти типичные токены, приватные ключи и явные присваивания секретов."""
-    if any(pattern.search(text) for pattern in _SECRET_PATTERNS):
-        return True
-    for match in _SECRET_ASSIGNMENT.finditer(text):
-        value = match.group('value').casefold().strip('.,;:!?)]}>')
-        if value.startswith(_SECRET_PLACEHOLDER_PREFIXES) or value in _SECRET_PLACEHOLDERS:
-            continue
-        return True
-    return False
+        self.rule_ids = rule_ids
+        self.score = score
+        self.verdict = verdict
 
 
 def _reserved_root(path: str) -> bool:
@@ -105,9 +69,23 @@ def _validated_content(path: str, content: object, *, max_memory_file_bytes: int
         raise CurationValidationError('file_too_large')
     if is_core_memory_path(path) and len(content) > core_max_chars:
         raise CurationValidationError('core_too_large')
-    if _contains_secret(content):
+    if contains_secret(content):
         raise CurationValidationError('secret_detected')
     return content
+
+
+def _validated_injection(content: str) -> None:
+    """Отклонить итоговый файл с инъекцией; исходный текст в ошибку не попадает."""
+    result = scan_text(content)
+    if result.verdict is Verdict.ALLOW:
+        return
+    code = 'injection_blocked' if result.verdict is Verdict.BLOCK else 'injection_quarantined'
+    raise CurationValidationError(
+        code,
+        rule_ids=result.rule_ids,
+        score=result.score,
+        verdict=result.verdict.value,
+    )
 
 
 def _validate_final_files(
@@ -130,6 +108,7 @@ def _validate_final_files(
             max_memory_file_bytes=max_memory_file_bytes,
             core_max_chars=core_max_chars,
         )
+        _validated_injection(content)
 
 
 def apply_curator_decision(

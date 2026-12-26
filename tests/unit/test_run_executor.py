@@ -169,6 +169,57 @@ async def test_stream_resumes_from_checkpoint_without_new_prompt() -> None:
     assert events[-1].payload['status'] == RunStatus.COMPLETED.value
 
 
+async def test_stream_propagates_gearshift_configurable() -> None:
+    """Executor передаёт requested/gear CognitiveGearshift в configurable графа."""
+    handle = _FakeHandle([('values', {'messages': [AIMessage(content='Готово')]})])
+    request = RunRequest(
+        agent_id='assistant',
+        prompt='Сложный запрос',
+        user_id='usr_1',
+        conversation_id='conv-1',
+        thread_id='conv-1',
+        run_id='run-gear',
+        provider='deepseek',
+        model='deepseek-chat',
+        reasoning='high',
+        requested_model='auto',
+        requested_reasoning='auto',
+        gearshift_gear='high',
+    )
+
+    events = [event async for event in _executor(handle).stream(request)]
+
+    configurable = handle.kwargs['config']['configurable']
+    assert configurable['gearshift_requested_model'] == 'auto'
+    assert configurable['gearshift_requested_reasoning'] == 'auto'
+    assert configurable['gearshift_gear'] == 'high'
+    assert events[-1].payload['status'] == RunStatus.COMPLETED.value
+
+
+async def test_resume_propagates_gearshift_configurable() -> None:
+    """Resume сохраняет requested/gear в configurable продолжения графа."""
+    handle = _FakeResumeHandle()
+    request = ResumeRequest(
+        run_id='run-resume',
+        agent_id='assistant',
+        user_id='usr_1',
+        thread_id='conv-1',
+        conversation_id='conv-1',
+        decisions=({'decision': 'approve'},),
+        requested_model='auto',
+        requested_reasoning='auto',
+        gearshift_gear='standard',
+    )
+
+    events = [event async for event in _executor(handle).resume(request)]
+
+    configurable = handle.graph.configs[-1]['configurable']
+    assert configurable['gearshift_requested_model'] == 'auto'
+    assert configurable['gearshift_requested_reasoning'] == 'auto'
+    assert configurable['gearshift_gear'] == 'standard'
+    assert events[-1].payload['status'] == RunStatus.COMPLETED.value
+
+
 async def test_memory_context_is_injected_before_user_request() -> None:
     """Pinned-проекция добавляется отдельным untrusted-блоком перед запросом."""
     handle = _FakeHandle([('values', {'messages': [AIMessage(content='Готово')]})])
@@ -214,13 +265,15 @@ _RESUME_REQUEST = ResumeRequest(
 
 
 class _FakeResumeGraph:
-    """Подмена скомпилированного графа: запоминает `Command` resume."""
+    """Подмена скомпилированного графа: запоминает `Command` resume и config."""
 
     def __init__(self) -> None:
         self.commands: list[Any] = []
+        self.configs: list[Any] = []
 
-    async def astream(self, command: Any, **_: Any) -> AsyncIterator[Any]:
+    async def astream(self, command: Any, **kwargs: Any) -> AsyncIterator[Any]:
         self.commands.append(command)
+        self.configs.append(kwargs.get('config'))
         yield ('values', {'messages': [AIMessage(content='Продолжаю после паузы')]})
 
 

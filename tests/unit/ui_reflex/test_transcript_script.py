@@ -139,6 +139,18 @@ def test_script_confirms_copy_with_transient_title_and_state() -> None:
     assert '[data-answer-action="copy"][data-copied="true"]' in css
 
 
+def test_script_labels_code_copy_from_answer_copy_action() -> None:
+    """Fenced-код получает локализованное имя без хука состояния в карте markdown."""
+    labels = _function('syncCodeCopyLabels')
+
+    assert 'syncCodeCopyLabels()' in _function('sync')
+    assert '[data-code-copy="true"]' in labels
+    assert "closest('[data-message]')" in labels
+    assert '\'[data-answer-action="copy"]\'' in labels
+    assert "getAttribute('aria-label')" in labels
+    assert "setAttribute('aria-label', label)" in labels
+
+
 def test_script_restarts_copy_mark_instead_of_racing_timers() -> None:
     """Повторное копирование снимает прошлый таймер, а не оставляет его гонку."""
     mark = _function('markCopied')

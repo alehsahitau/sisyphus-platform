@@ -25,6 +25,7 @@
 | `db/` | `replay_deletions.py` | Повтор удалений из внешнего `deletions.jsonl` после restore/PITR; dotenv стенда читается до DSN, пул — общий `postgres_pool` | `db_restore.sh`, `restore_drill.py` |
 | `db/` | `restore_drill.py` | Drill: seed A/B → backup → restore → release → replay → проверки | `Makefile db-restore-drill`, CI (`restore-drill`) |
 | `ops/` | `secrets.py` | Шифрование секретов env-файлов (`enc:`): статус, encrypt, decrypt; значения не печатаются | оператор, CI (`status`) |
+| `ops/` | `rotate_secrets_kek.py` | Ротация KEK Secret Vault: перевыпуск `wrapped_dek`/`kek_version` батчами (`--from-version`/`--to-version`, `--dry-run`), без перешифрования значения; ключи/DSN не печатаются | оператор (runbook ротации KEK) |
 | `ops/` | `checkpoint_metrics.py` | Read-only замер checkpoint LangGraph: строки, байты, p50/p95 | `Makefile db-checkpoint-metrics` |
 | `ops/` | `schema_perf.py` | Read-only `EXPLAIN (ANALYZE, BUFFERS)` latency планов readiness/checkpoint/store/retention: p50/p95, `synthetic: true`, порог `--max-p95-ms`; DSN только `SCHEMA_PERF_DATABASE_URL`/`--dsn` | оператор, приёмка latency (make-цели нет) |
 | `ops/` | `model_capabilities.py` | Read-only скаутинг reasoning: `/models`, `/api/show`, `model.profile`, ручные `[capabilities.*]` | `Makefile model-capabilities` |
@@ -58,7 +59,7 @@
 `load/graph_load.py`, `load/phase4_load_probe.py`,
 `ops/checkpoint_metrics.py`,
 `ops/durability_probe.py`, `ops/phase4_triggers.py`,
-`ops/production_preflight.py`, `ops/schema_perf.py`, `ops/storage_init.py`; `ops/storage_probe.py`
+`ops/production_preflight.py`, `ops/rotate_secrets_kek.py`, `ops/schema_perf.py`, `ops/storage_init.py`; `ops/storage_probe.py`
 и `ops/product_memory_sync.py` используют `safe_message` из `ops/storage_init.py`.
 
 `_bootstrap.py` в корне проверяет `pyproject.toml` и отдаёт `REPO_ROOT`; каждый

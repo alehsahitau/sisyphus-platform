@@ -75,6 +75,10 @@ class _McpChangeService:
         self._record('refresh_tools')
         return MCPServerView('srv-1', 'example', 'https://mcp.example.test', 'active', 1, False, '', ())
 
+    async def save_token(self, command: Any) -> MCPServerView:
+        self._record('save_token')
+        return MCPServerView('srv-1', 'example', 'https://mcp.example.test', 'active', 1, False, '', ())
+
     async def delete_server(self, command: Any) -> None:
         self._record('delete_server')
 
@@ -91,6 +95,10 @@ class _LlmService:
             raise self._failure
         return []
 
+    async def available_app_providers(self, *, user_id: str) -> list[Any]:
+        del user_id
+        return []
+
     def server_provider(self) -> Any:
         return None
 
@@ -105,6 +113,15 @@ class _LlmChangeService:
         self.calls.append('add')
         return SimpleNamespace(provider_id='prv-1')
 
+    async def save_key(self, *, user_id: str, provider_id: str, api_key: str) -> None:
+        del user_id, provider_id, api_key
+        self.calls.append('save_key')
+
+    async def clear_key(self, *, user_id: str, provider_id: str) -> bool:
+        del user_id, provider_id
+        self.calls.append('clear_key')
+        return True
+
     async def delete(self, command: Any) -> None:
         self.calls.append('delete')
 
@@ -114,7 +131,7 @@ def _mcp_view() -> Any:
 
 
 def _settings_view() -> Any:
-    return SimpleNamespace(llm_providers=[], llm_notice='', llm_enabled=False, _llm_keys={})
+    return SimpleNamespace(llm_providers=[], llm_notice='', llm_notice_kind='info', llm_enabled=False, locale='ru')
 
 
 async def test_load_mcp_empty_catalog_leaves_empty_state_to_section() -> None:
@@ -312,8 +329,9 @@ def _mcp_state_view() -> Any:
         mcp_servers=[],
         mcp_tools=[],
         mcp_notice='',
+        mcp_notice_kind='info',
         mcp_enabled=True,
-        _mcp_tokens={},
+        locale='ru',
     )
 
 
@@ -327,8 +345,8 @@ class _Reload:
         self.count += 1
 
 
-async def test_add_server_stores_token_in_session() -> None:
-    """Ключ нового сервера остаётся в приватном состоянии, сервис вызван один раз."""
+async def test_add_server_passes_token_to_service_without_storing_it() -> None:
+    """Ключ нового сервера уходит в прикладной сервис и не остаётся в view."""
     view = _mcp_state_view()
     service = _McpChangeService()
     container = cast('Any', SimpleNamespace(user_mcp_change_service=service))
@@ -343,7 +361,7 @@ async def test_add_server_stores_token_in_session() -> None:
     )
 
     assert service.calls == ['add_server']
-    assert view._mcp_tokens == {'srv-1': 'secret'}
+    assert 'secret' not in repr(view.__dict__)
     assert 'Сервер добавлен' in view.mcp_notice
     assert reload.count == 1
 
@@ -365,7 +383,6 @@ async def test_save_token_without_value_does_not_call_service() -> None:
 async def test_mcp_mutation_failure_keeps_notice_and_reloads() -> None:
     """Отказ каталога показывается безопасным текстом, раздел перечитывается."""
     view = _mcp_state_view()
-    view._mcp_tokens = {'srv-1': 'secret'}
     service = _McpChangeService(failure=RuntimeError('server down'))
     container = cast('Any', SimpleNamespace(user_mcp_change_service=service))
     reload = _Reload()
@@ -376,10 +393,9 @@ async def test_mcp_mutation_failure_keeps_notice_and_reloads() -> None:
     assert reload.count == 1
 
 
-async def test_delete_server_drops_session_token() -> None:
-    """Удаление сервера убирает его ключ из приватного состояния."""
+async def test_delete_server_delegates_revocation_to_service() -> None:
+    """Удаление сервера отзывает ключ силами прикладного сервиса, а не UI."""
     view = _mcp_state_view()
-    view._mcp_tokens = {'srv-1': 'secret', 'srv-2': 'other'}
     service = _McpChangeService()
     container = cast('Any', SimpleNamespace(user_mcp_change_service=service))
     reload = _Reload()
@@ -387,13 +403,12 @@ async def test_delete_server_drops_session_token() -> None:
     await delete_server(view, container, user_id=_USER, server_id='srv-1', reload=reload)
 
     assert service.calls == ['delete_server']
-    assert view._mcp_tokens == {'srv-2': 'other'}
     assert view.mcp_notice == 'Сервер удалён.'
     assert reload.count == 1
 
 
-async def test_add_provider_stores_key_privately() -> None:
-    """Ключ нового провайдера остаётся в приватном состоянии сессии."""
+async def test_add_provider_saves_key_in_vault_not_state() -> None:
+    """Ключ нового провайдера сохраняется через Secret Vault, без state-копии."""
     view = _settings_view()
     service = _LlmChangeService()
     container = cast('Any', SimpleNamespace(user_llm_service=service))
@@ -407,16 +422,15 @@ async def test_add_provider_stores_key_privately() -> None:
         reload=reload,
     )
 
-    assert service.calls == ['add']
-    assert view._llm_keys == {'prv-1': 'secret'}
-    assert 'Ключ хранится только в памяти сессии' in view.llm_notice
+    assert service.calls == ['add', 'save_key']
+    assert 'secret' not in repr(view.__dict__)
+    assert 'Провайдер добавлен' in view.llm_notice
     assert reload.count == 1
 
 
-async def test_delete_provider_drops_key() -> None:
-    """Удаление провайдера убирает его ключ из приватного состояния."""
+async def test_delete_provider_delegates_revocation_to_service() -> None:
+    """Удаление провайдера отзывает ключ в сервисе, а не в состоянии UI."""
     view = _settings_view()
-    view._llm_keys = {'prv-1': 'secret', 'prv-2': 'other'}
     service = _LlmChangeService()
     container = cast('Any', SimpleNamespace(user_llm_service=service))
     reload = _Reload()
@@ -424,7 +438,6 @@ async def test_delete_provider_drops_key() -> None:
     await delete_provider(view, container, user_id=_USER, provider_id='prv-1', reload=reload)
 
     assert service.calls == ['delete']
-    assert view._llm_keys == {'prv-2': 'other'}
     assert reload.count == 1
 
 

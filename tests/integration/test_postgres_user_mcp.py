@@ -1,8 +1,9 @@
-# ruff: noqa: S105, S106 - тестовые токены не являются секретами
-"""Интеграционная проверка каталога MCP и кратковременных секретов запуска."""
+# ruff: noqa: S106 - тестовые токены не являются секретами
+"""Интеграционная проверка каталога MCP и непрозрачных ссылок Secret Vault в запуске."""
 
 from __future__ import annotations
 
+import base64
 import json
 from datetime import UTC, datetime
 from typing import Any, ClassVar
@@ -19,25 +20,44 @@ from src.application.mcp.dto import (
 )
 from src.application.mcp.service import UserMCPPolicy, UserMCPService
 from src.application.runs.coordinator import RunCoordinator
+from src.application.secrets.dto import RunSecretRef
+from src.application.secrets.run_context import RunSecretAccess, set_run_secret_access
+from src.application.secrets.service import UserSecretsService
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools
 from src.domain.mcp import DiscoveredMCPTool
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+from src.domain.secret_bindings import mcp_server_binding_key
+from src.domain.secrets_vault import SecretScope
 from src.infrastructure.persistence import (
     PostgresMCPAuditRepository,
     PostgresRunEventStore,
     PostgresRunRepository,
     PostgresUserMCPRepository,
 )
+from src.infrastructure.persistence.secrets import PostgresUserSecretRepository
+from src.infrastructure.security.secrets_vault import EnvelopeSecretCipher, EnvKekProvider
 
 
 class _Discovery:
     """Фейковый discovery (внешний сервер не нужен)."""
 
-    async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:
+    async def list_tools(
+        self, *, url: str, token: object | None = None, allowed_hosts: object = ()
+    ) -> list[DiscoveredMCPTool]:
         return [
             DiscoveredMCPTool(name='list_jobs', input_schema={'type': 'object'}),
             DiscoveredMCPTool(name='delete_job', input_schema={'type': 'object'}),
         ]
+
+
+def _secrets_service(pool: Any) -> UserSecretsService:
+    """Production-сервис Secret Vault поверх тестового PostgreSQL-пула."""
+    cipher = EnvelopeSecretCipher(
+        kek_provider=EnvKekProvider(
+            active_version=1,
+            env={'SISYPHUS_SECRETS_KEK_V1': base64.b64encode(b'i' * 32).decode('ascii')},
+        )
+    )
+    return UserSecretsService(repository=PostgresUserSecretRepository(pool=pool), cipher=cipher)
 
 
 def _register_cleanup(registry: Any, *, user_id: str, conversation: str) -> None:
@@ -89,11 +109,13 @@ def test_user_mcp_and_run_secrets_on_postgres(
         _register_cleanup(cleanup_registry, user_id=user_id, conversation=conversation)
         pool = await pg_pool_factory(max_size=2)
         try:
+            secrets = _secrets_service(pool)
             service = UserMCPService(
                 repository=PostgresUserMCPRepository(pool=pool),
                 discovery=_Discovery(),
                 policy=UserMCPPolicy(enabled=True),
                 clock=lambda: datetime(2026, 10, 31, 12, 0, tzinfo=UTC),
+                secrets=secrets,
             )
             server = await service.add_server(
                 AddUserMCPServerCommand(
@@ -124,7 +146,7 @@ def test_user_mcp_and_run_secrets_on_postgres(
             await service.delete_server(DeleteUserMCPServerCommand(user_id=user_id, server_id=server.server_id))
             assert await service.exposed_tools(user_id) == []
 
-            # Секреты запуска очищаются отдельно от самого хода.
+            # Вход запуска хранит только непрозрачные ссылки Secret Vault.
             runs = PostgresRunRepository(pool=pool)
             coordinator = RunCoordinator(runs=runs, events=PostgresRunEventStore(pool=pool))
             record = await coordinator.accept(
@@ -133,10 +155,17 @@ def test_user_mcp_and_run_secrets_on_postgres(
                 user_id=user_id,
                 agent_id='assistant',
             )
-            await coordinator.save_input(run_id=record.run_id, prompt='x', secrets={'srv-1': 'token-1'})
-            assert await coordinator.secrets_for(record.run_id) == {'srv-1': 'token-1'}
-            await coordinator.drop_secrets(record.run_id)
-            assert await coordinator.secrets_for(record.run_id) == {}
+            ref = RunSecretRef(secret_id='secret-1', scope=SecretScope.USER_MCP, binding_key='mcp.srv-1')
+            await coordinator.save_input(run_id=record.run_id, prompt='x', secret_refs=(ref,))
+            assert await coordinator.secret_refs_for(record.run_id) == (ref,)
+            async with pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    'SELECT secret_refs::text AS raw FROM app.run_inputs WHERE run_id = %s',
+                    (record.run_id,),
+                )
+                input_row = await cur.fetchone()
+            assert input_row is not None
+            assert 'token-1' not in str(input_row['raw'])
             assert await coordinator.input_for(record.run_id) == 'x'
 
             audit = PostgresMCPAuditRepository(pool=pool)
@@ -169,7 +198,7 @@ class _FakeMCPManager:
 
     calls: ClassVar[list[str]] = []
 
-    def __init__(self, config: object, *, token: str | None = None) -> None:
+    def __init__(self, config: object, *, token: str | None = None, **_kwargs: object) -> None:
         self.config = config
         self.token = token
 
@@ -207,11 +236,13 @@ def test_revoked_tool_is_denied_on_each_call_on_postgres(
         _register_cleanup(cleanup_registry, user_id=user_id, conversation=ns.conversation('mcp-grant'))
         pool = await pg_pool_factory(max_size=2)
         try:
+            secrets = _secrets_service(pool)
             service = UserMCPService(
                 repository=PostgresUserMCPRepository(pool=pool),
                 discovery=_Discovery(),
                 policy=UserMCPPolicy(enabled=True),
                 clock=lambda: datetime(2026, 10, 31, 12, 0, tzinfo=UTC),
+                secrets=secrets,
             )
             server = await service.add_server(
                 AddUserMCPServerCommand(
@@ -230,12 +261,24 @@ def test_revoked_tool_is_denied_on_each_call_on_postgres(
                 )
             )
             exposed = await service.exposed_tools(user_id)
-            store = InMemoryMCPCredentialStore()
+            saved = await secrets.save_secret(
+                user_id,
+                scope=SecretScope.USER_MCP,
+                binding_key=mcp_server_binding_key(server.server_id),
+                value='tok',
+                allowed_hosts=('mcp.example.com',),
+            )
+            set_run_secret_access(
+                RunSecretAccess(
+                    user_id=user_id,
+                    refs=(RunSecretRef(saved.secret_id, saved.scope, saved.binding_key),),
+                    service=secrets,
+                )
+            )
             with run_credential_scope(run_id):
-                await store.load_run(user_id=user_id, run_id=run_id, secrets={server.server_id: 'tok'})
                 tool = build_user_mcp_tools(
                     exposed=exposed,
-                    credentials=store,
+                    secrets=secrets,
                     grant_check=service.tool_allowed,
                 )[0]
                 first = json.loads(await tool.ainvoke({'limit': 1}))
@@ -249,7 +292,13 @@ def test_revoked_tool_is_denied_on_each_call_on_postgres(
                     )
                 )
                 second = json.loads(await tool.ainvoke({'limit': 1}))
-                remaining_secret = await store.get(user_id=user_id, run_id=run_id, server_id=server.server_id)
+                metadata = await secrets.get_active_metadata(
+                    user_id,
+                    scope='user_mcp',
+                    binding_key=mcp_server_binding_key(server.server_id),
+                )
+                remaining_secret = metadata.secret_id if metadata is not None else None
+            set_run_secret_access(None)
             return first['status'], second['error_code'], len(_FakeMCPManager.calls), remaining_secret  # ty: ignore[unsound-return]  # строки БД не типизированы
         finally:
             await pool.close()
@@ -259,4 +308,4 @@ def test_revoked_tool_is_denied_on_each_call_on_postgres(
     assert first_status == 'ok'
     assert calls == 1
     assert denial_code == 'denied'
-    assert remaining_secret == 'tok'
+    assert remaining_secret is not None

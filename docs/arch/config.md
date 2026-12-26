@@ -8,18 +8,23 @@
 | `LoggingConfig` | `src/infrastructure/logging/settings.py` | нет — дефолты класса | `LOG_` |
 | `MaskingConfig` | `src/infrastructure/masking/settings.py` | нет — дефолты и правила `masking/rules.py` | `MASK_` |
 | `PhoenixTracingConfig` | `src/agent_core/agent_tracing/settings.py` | `config/tracing.toml` + `tracing.local.toml` + `tracing.prod.toml` | `PHOENIX_` |
+| `ObservabilityConfig` | `src/infrastructure/config/observability.py` | нет — только env и дефолты класса | `OBSERVABILITY_` |
 | `AgentRuntimeConfig` | `src/agent_core/agents/settings.py` | `config/agents.toml` | `AGENT_` |
 | `HarnessConfig` | `src/agent_core/harness/settings.py` | `config/harness.toml` | `HARNESS_` |
 | `LLMConfig` | `src/agent_core/models/settings.py` | `config/llm.toml` (`[pricing]` — тарифы, `[models.*]` — аргументы генерации, `[capabilities.*]` — reasoning) | `LLM_` |
 | `PersistenceConfig` | `src/agent_core/persistence/settings.py` | `config/persistence.prod.toml` (базы нет — дефолты класса) | `PERSISTENCE_` |
 | `FileMemoryConfig` | `src/infrastructure/config/file_memory.py` | нет — дефолты класса (`enabled=false`) | `FILE_MEMORY_` |
+| `InjectionScannerConfig` | `src/infrastructure/config/injection_scanner.py` | нет — дефолты класса (`decision_model_enabled=false`) | `INJECTION_SCANNER_` |
 | `NotificationsConfig` | `src/infrastructure/config/notifications.py` | нет — дефолты класса | `NOTIFICATIONS_` |
+| `ListenNotifyConfig` | `src/infrastructure/config/listen_notify.py` | нет — дефолты класса (`enabled=false`) | `LISTEN_NOTIFY_` |
 | `ScreeningConfig` | `src/infrastructure/config/screening.py` | нет — дефолты класса (выключен) | `SCREENING_` |
 | `DecisionModelsConfig` | `src/infrastructure/config/decision_models.py` | нет — дефолты класса (выключен) | `DECISION_MODELS_` |
+| `SpendLimitsConfig` | `src/infrastructure/config/spend_limits.py` | нет — дефолты класса (enforcement не реализован) | `SPEND_LIMITS_` |
 | `FeatureConfig` | `src/infrastructure/config/features.py` | `config/features.toml` (поддержка включена) | `FEATURES_` |
 | `MCPConfig` | `src/agent_core/mcp/settings.py` | нет — дефолты класса, примеры серверов в [src_agent_core_mcp](./src_agent_core_mcp.md) | `MCP_` |
 | `SearchConfig` | `src/infrastructure/search/settings.py` | нет — дефолты класса | `SEARCH_` |
 | `SpeechConfig` | `src/infrastructure/config/speech.py` | нет — дефолты класса (`small`/`int8`/CPU) | `SPEECH_` |
+| `SecretsVaultConfig` | `src/infrastructure/config/secrets_vault.py` | нет — дефолты класса, KEK из окружения | `SECRETS_VAULT_` |
 | `SandboxConfig` | `src/infrastructure/sandbox/settings.py` | нет — выключен по умолчанию, в `prod` запрещён | `SANDBOX_` |
 | `SupportConfig` | `src/infrastructure/config/support.py` | `config/support.toml` (GitHub-обращения включены) | `SUPPORT_` |
 | `StorageConfig` | `src/infrastructure/config/storage.py` | нет — значения из окружения; в `prod` обязателен `s3` | `STORAGE_` |
@@ -43,6 +48,18 @@
 Контракт каталога проверяет каждый лист TOML отдельно (`_LEAF_DEFAULT_EXCEPTIONS`
 для явных исключений), а не файл целиком: частичный дубль дефолта так же
 замораживает значение.
+
+`ObservabilityConfig` — нейтральный выбор backend'а наблюдаемости
+(`phoenix`/`langfuse`/`mlflow`/`opik`) с типизированными секциями. Файла
+`config/observability.toml` нет намеренно: значения приходят из env и дефолтов
+класса, а секции читают только явные `OBSERVABILITY_<BACKEND>__*` и не
+подхватывают vendor-переменные (`LANGFUSE_HOST`, `MLFLOW_TRACKING_URI`,
+`OPIK_API_KEY` и т.п.) автоматически. Пока в источниках нет ни одного
+`OBSERVABILITY_*`, `config_resolution` переводит совместимый `PhoenixTracingConfig`
+(старые `PHOENIX_*`, `config/tracing.toml`, профильные оверлеи) в Phoenix-секцию;
+явный `OBSERVABILITY_*` всегда сильнее legacy, а ошибка в нём не откатывается к
+Phoenix. Устройство адаптеров и жизненный цикл —
+[src_infrastructure_observability](./src_infrastructure_observability.md).
 
 `ApiSettings` — `BaseAppConfig`, но `config_files = ()`: файла `config/api.toml`
 нет намеренно, потому что все значения — дефолты класса, а файл из одних дефолтов
@@ -95,21 +112,80 @@
 
 `DecisionModelsConfig` — выключенный по умолчанию слой decision models
 (`TypeSafeClassifier`, `OpenAIClassifier`, `GoogleGenAIClassifier`) для
-маршрутизации моделей и auto-mode allowlist. Файла `config/decision_models.toml`
-нет намеренно: все значения — дефолты класса и приходят из `DECISION_MODELS_*`.
-Мастер-флаг `DECISION_MODELS_ENABLED`; `router_enabled`/`auto_mode_enabled`
-требуют его; локальный Jev из llama.cpp подключается через `backend=typesafe` и
-loopback `base_url`, внешний endpoint — только HTTPS с ключом. Маршруты задаются
-вложенной секцией (`DECISION_MODELS_ROUTES__FAST__PROVIDER=ollama`); при
-некорректной конфигурации слой выключается с `WARNING`, не роняя старт.
+маршрутизации моделей, auto-mode allowlist, CognitiveGearshift и независимых
+подфлагов `steer_triage_enabled`, `gearshift_enabled`, `autonomy_enabled`,
+`fork_advisor_enabled`, `speculative_fork_enabled`, `skill_automode_enabled`,
+`skill_automode_max_risk`, `skill_automode_allow_create`,
+`steer_triage_side_branch_min_confidence` (порог `0.5..1.0`, дефолт `0.8`),
+`steer_triage_max_side_branch_per_run` (лимит pending-предложений `1..10`,
+дефолт `3`), параметров gearshift: `gearshift_route_{low,standard,high}` (id
+маршрута из `routes`), `gearshift_effort_{low,standard,high}` (пусто или общий
+allowlist reasoning), пороги сложности `gearshift_low_threshold`/`high_threshold`
+(`0..2`, `low < high`), `gearshift_classify_every_calls` (`1..20`),
+`gearshift_min_dwell_calls` (`0..20`), `gearshift_max_shifts_per_run` (`0..20`) и
+`gearshift_breaker_repeats` (`1..10`), а также порогов AdaptiveAutonomy:
+`autonomy_high_min_confidence` (дефолт `0.9`) и
+`autonomy_unattended_min_confidence` (дефолт `0.75`), оба в диапазоне
+`0.5..1.0`. SmartSteerTriage при уверенном `side_branch` только создаёт
+pending-карточку ветки, а при любом сбое, выключенном флаге или низкой
+уверенности возвращает сообщение в обычную очередь (`additive_hint`);
+CognitiveGearshift при auto-выборе резолвит начальную передачу на приёме и
+переключает модель/effort в middleware, а при любом сбое откатывается на
+baseline. AdaptiveAutonomy при `autonomy_enabled` и режиме пользователя
+`high`/`unattended` может авто-разрешить не-P0 действие через классификатор
+(P0 всегда остаётся человеку; при выключенном флаге/`manual` классификатор не
+вызывается). Файла `config/decision_models.toml` нет намеренно: все значения —
+дефолты класса и приходят из `DECISION_MODELS_*`. Мастер-флаг
+`DECISION_MODELS_ENABLED`; при `enabled=false` классификатор не вызывается
+(ноль вызовов), все подфлаги требуют его, а `speculative_fork_enabled`
+дополнительно требует `fork_advisor_enabled`. Локальный Jev из llama.cpp
+подключается через `backend=typesafe` и loopback `base_url`, внешний endpoint —
+только HTTPS с ключом. Маршруты задаются вложенной секцией
+(`DECISION_MODELS_ROUTES__FAST__PROVIDER=ollama`); при некорректной конфигурации
+слой выключается с `WARNING`, не роняя старт.
+
+`SecretsVaultConfig` — параметры Secret Vault (`SECRETS_VAULT_*`): провайдер KEK
+(`provider`, сейчас только `env`), версия KEK по умолчанию
+(`active_kek_version`, положительная) и политика `require_kek_in_prod=true`.
+Файла `config/secrets_vault.toml` нет намеренно: ключи и активная версия —
+граница запуска и секреты, а не поставка. Сами ключи лежат в окружении:
+`SISYPHUS_SECRETS_KEK_V<N>` (например `SISYPHUS_SECRETS_KEK_V1`) — base64
+32 байта (допускаются 64 hex-символа), активная версия —
+`SISYPHUS_SECRETS_KEK_ACTIVE` (сильнее поля конфигурации). Интерфейс внешнего
+KMS — протокол `KekProvider` (`src/infrastructure/security/secrets_vault.py`);
+заглушка `KmsKekProvider` сетевых вызовов не делает. В `prod` при
+`require_kek_in_prod=true` граница запуска (`AppContainer.ensure_runtime_ready`
+через `validate_active_kek()`) fail-closed: без валидного активного KEK процесс
+пишет `FATAL` и завершается `SecretsVaultUnavailableError`/`EXIT_UNAVAILABLE`;
+ошибки не содержат значение ключа. В `local`/`test` старт без KEK разрешён, но
+операции сохранения и разрешения секретов отказывают типизированной ошибкой.
+
+`SpendLimitsConfig` — каркас собственных spend-лимитов (`SPEND_LIMITS_`):
+`max_cost_per_user_per_day_usd` и `max_cost_per_run_usd` (USD, > 0),
+`currency='USD'`, `source='provider_api'`. Enforcement не реализован:
+`enforcement_enabled=true` отвергается инвариантом, а `evaluate_spend_limit`
+всегда возвращает `enforced=false, allowed=true, reason='not_implemented'`;
+лимиты остаются декларацией и не блокируют вызовы. Файла
+`config/spend_limits.toml` нет намеренно: все значения — дефолты класса.
+`GetUserSpendSummaryQuery` передаёт эти суммы в сводку как `declared_limits` с
+`limits_enforced=false`.
+
+`InjectionScannerConfig` — параметры второго, необязательного контура
+Pre-Injection Scanner (`INJECTION_SCANNER_*`). Детерминированный сканер
+(`src/domain/security/injection_scanner.py`) работает всегда и от флагов не
+зависит; второй контур выключен по умолчанию (`decision_model_enabled=false`) и
+при выключенном флаге не делает ни одного вызова модели. Файла
+`config/injection_scanner.toml` нет намеренно: все значения — дефолты класса.
+Правила, вердикты и точки перехвата — [security](./security.md).
 
 `FileMemoryConfig` — файловая память, пользовательские скиллы и куратор
 (`FILE_MEMORY_*`). Файла `config/file_memory.toml` нет намеренно: значения —
 дефолты класса и окружение стенда. Мастер-флаг `FILE_MEMORY_ENABLED=false`;
 эффективные `curator_active`/`user_skills_active`/`product_memory_active` ложны
 при выключенном мастере, а декларации `curator_enabled`/`user_skills_enabled`/
-`product_memory_enabled` ошибкой не считаются. Лимиты ревизий/файла/ядра/inbox
-и интервалы куратора положительны (`Field` + `check_invariants`); назначение и
+`product_memory_enabled`/`skill_curator_enabled` ошибкой не считаются. Лимиты
+ревизий/файла/ядра/inbox, расписание и лимиты куратора скиллов/предложений
+положительны (`Field` + `check_invariants`); назначение и
 контракты — [src_application_memory](./src_application_memory.md) и
 [src_infrastructure_storage](./src_infrastructure_storage.md).
 
@@ -157,17 +233,20 @@ In-memory fallback удалён из рантайма и конфигураци�
 | `LoggingConfig` | Непустой `name`, валидные имена уровней; в `prod` запрещены `mask=False` и `format='text'` (только JSON с маскированием) |
 | `MaskingConfig` | `card_min_digits <= card_max_digits`; заглушки строго формата `<[A-Z_]{2,}>` (для идемпотентности `PLACEHOLDER_RULE`); в `prod` запрещены `key_aware=False` и непустой `disabled_tags` |
 | `PhoenixTracingConfig` | Валидный `http(s)` URL; `autostart=True` разрешён только для `local_hosts`; в `prod` запрещены `autostart=True`, `batch=False`, `mask_spans=False`, `capture_content=True` и внешний коллектор по `http://`; CA для TLS-прокси разрешается единым resolver (`PHOENIX_CA_CERTIFICATE` → `OTEL_EXPORTER_OTLP_CERTIFICATE`, конфликт/нечитаемость — ошибка); базовый профиль безопасен (`capture_content=false`, `mask_spans=true`), local-debug — `config/tracing.local.toml` |
+| `ObservabilityConfig` | Непустой `service_name`; известный уровень логгеров; валидный HTTP(S) endpoint выбранной секции; `phoenix.autostart` только для локального хоста; в `prod` запрещены `batch=False`, `mask_spans=False`, `capture_content=True`, `phoenix.autostart` и внешний `http://` у выбранного backend'а; секции запрещают переопределять приватность |
 | `AgentRuntimeConfig` | `subagent_recursion_limit <= recursion_limit`, если оба заданы (иначе бюджет шагов вычисляется по графу); `capabilities.summarization_keep < capabilities.summarization_trigger`; бюджеты `max_total_tokens`/`max_wall_clock_sec`/`max_cost_usd` > 0 |
 | `HarnessConfig` | Для секции с `family="qwen3"` (в любой секции провайдера) обязательны `tool_call_format="hermes"` и `forbid_react_stopwords=True`; секция `ollama` допускает любое семейство; для `mistral` — `strict_json_schema=True`; для `codestral` — `supports_tool_calling=False`; `family` остальных секций совпадает с её именем |
 | `LLMConfig` | `default_provider` присутствует среди известных профилей; нет конфликта имён `custom` со встроенными; ключи `[models.*]` и `[capabilities.*]` ссылаются на известный провайдер; аргументы поддержаны его видом; `omit` не выходит за managed-набор; `params` не перекрывает типизированные аргументы и SDK-алиасы; `capabilities.default` входит в `levels`; в `prod` активный внешний `ApiProviderProfile` обязан иметь `api_key` |
-| `FileMemoryConfig` | Лимиты и интервалы куратора/истории/inbox положительны (`Field` + `check_invariants`); `enabled=false` — мастер-флаг, при этом `curator_enabled`/skills/product-флаги остаются декларациями и не ошибка |
+| `FileMemoryConfig` | Лимиты и интервалы куратора памяти/скиллов, истории, inbox и предложений положительны (`Field` + `check_invariants`); `enabled=false` — мастер-флаг, при этом `curator_enabled`/skills/product/`skill_curator_enabled` остаются декларациями и не ошибка |
 | `StorageConfig` | в `prod` обязательны `backend='s3'` и `allow_db_fallback=False`; `backend='s3'` требует endpoint, access key и secret key |
 | `UiConfig` | Нативные props темы — только допустимые значения Radix; геометрия/радиусы/размеры шрифта — `CssLength` (число с единицей); трекинг — `LetterSpacing` (`em`-число); тени — `CssShadow` (слои фиксированной формы, без произвольного CSS); `typography.line_height` в `0.8..3`; токены — `"<палитра>.<оттенок 1..12>"`, неизвестное имя токена отклоняется, частичный набор дополняется умолчаниями |
 | `I18nConfig` | Ровно локали `SUPPORTED_LOCALES`; ключи и `{placeholders}` совпадают между RU/EN; `errors.*` покрывает все коды `ApplicationError`; пустые и необрезанные значения запрещены; оба TOML-файла обязательны, env и профильные оверлеи отключены |
 | `ReflexSettings` | `follow_timeout_seconds > stall_seconds`; `0.05 <= poll_interval_active_seconds <= poll_interval_seconds` (проверяются оба конца: слишком частый опрос и «ускоряющий» интервал, который на деле медленнее базового); `history.page_size` в `1..500` |
 | `MCPConfig` | имена серверов уникальны; `default_deny=false` запрещён; `user_connectors_enabled` не зависит от админского `enabled` |
 | `ScreeningConfig` | `mode='enforce'` в v1 отвергается; включённая задача требует `enabled=true`; `content_mode='text'` требует `backend='typesafe'`; `typesafe` требует `base_url` со схемой `https` вне loopback-хоста |
-| `DecisionModelsConfig` | `router_enabled`/`auto_mode_enabled` требуют `enabled=true`; роутер без `routes` или с маршрутом без `provider`/`model` отвергается; `base_url` только `http(s)`, HTTP — лишь для loopback; `typesafe` подставляет `jev-latest` и требует ключ вне loopback; `openai`/`google` требуют модель и ключ |
+| `DecisionModelsConfig` | Все подфлаги (`router_enabled`, `auto_mode_enabled`, `steer_triage_enabled`, `gearshift_enabled`, `autonomy_enabled`, `fork_advisor_enabled`, `speculative_fork_enabled`, `skill_automode_enabled`) требуют `enabled=true`; `speculative_fork_enabled` дополнительно требует `fork_advisor_enabled`; `skill_automode_allow_create` требует `skill_automode_enabled`, `skill_automode_max_risk` в `(0, 0.5]`; `steer_triage_side_branch_min_confidence` в `[0.5, 1.0]`, `steer_triage_max_side_branch_per_run` в `[1, 10]`; `gearshift_route_*` ссылается на существующий маршрут `provider`/`model`, `gearshift_effort_*` пуст или из allowlist reasoning, `gearshift_low_threshold < gearshift_high_threshold` в `0..2`, `classify_every`/`dwell`/`max_shifts`/`breaker_repeats` в границах `Field`; пороги `autonomy_high_min_confidence`/`autonomy_unattended_min_confidence` в `[0.5, 1.0]`; роутер без `routes` или с маршрутом без `provider`/`model` отвергается; `base_url` только `http(s)`, HTTP — лишь для loopback; `typesafe` подставляет `jev-latest` и требует ключ вне loopback; `openai`/`google` требуют модель и ключ |
+| `SpendLimitsConfig` | `enforcement_enabled=true` отвергается: enforcement spend-лимитов не реализован; заданные суммы лимитов строго больше 0 |
+| `SecretsVaultConfig` | `provider` только `env`; `active_kek_version >= 1`; `SISYPHUS_SECRETS_KEK_ACTIVE` перекрывает поле версии; `require_kek_in_prod=true` — политика fail-closed, `validate_active_kek()` проверяет наличие 32-байтного ключа без раскрытия значения |
 
 ## `general_purpose_subagent`: два переключателя
 
@@ -296,6 +375,11 @@ UI, версия сборки) и секреты. TOML — поведение и
 | `PHOENIX_BATCH`, `PHOENIX_BATCH_SCHEDULE_DELAY_MS`, `PHOENIX_PERIODIC_FLUSH_INTERVAL_MS` | пакетный экспорт, период фонового батча и принудительный flush по таймеру |
 | `PHOENIX_API_KEY`, `PHOENIX_CA_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CERTIFICATE` | ключ self-hosted инстанса и единый CA TLS-прокси (health-check, экспортёр и preflight): `PHOENIX_CA_CERTIFICATE` приоритетнее; конфликт разных путей и нечитаемый/отсутствующий файл — ошибка |
 | `PHOENIX_SQL_DATABASE_URL`, `PHOENIX_ENABLE_AUTH` | хранилище коллектора (отдельная БД/SQLite) и auth; читает compose, не приложение |
+| `OBSERVABILITY_ENABLED`, `OBSERVABILITY_BACKEND`, `OBSERVABILITY_REQUIRED`, `OBSERVABILITY_SERVICE_NAME`, `OBSERVABILITY_CAPTURE_CONTENT`, `OBSERVABILITY_MASK_SPANS` | нейтральный выбор backend'а наблюдаемости (`phoenix`/`langfuse`/`mlflow`/`opik`), выключатель, отказ вместо деградации, `service.name` спанов и общая приватность; `OBSERVABILITY_*` сильнее legacy `PHOENIX_*`, а vendor env автоматически не читаются |
+| `OBSERVABILITY_PHOENIX__COLLECTOR_ENDPOINT`, `OBSERVABILITY_PHOENIX__PROJECT_NAME`, `OBSERVABILITY_PHOENIX__API_KEY`, `OBSERVABILITY_PHOENIX__CA_CERTIFICATE`, `OBSERVABILITY_PHOENIX__FEEDBACK_ANNOTATIONS_ENABLED`, `OBSERVABILITY_PHOENIX__AUTOSTART` | Phoenix-секция neutral-конфига: endpoint, проект, ключ, CA, opt-in feedback-аннотаций и локальный autostart; старые `PHOENIX_*` совместимы, пока нейтральные ключи не заданы |
+| `OBSERVABILITY_LANGFUSE__BASE_URL`, `OBSERVABILITY_LANGFUSE__PROJECT_ID`, `OBSERVABILITY_LANGFUSE__PUBLIC_KEY`, `OBSERVABILITY_LANGFUSE__SECRET_KEY`, `OBSERVABILITY_LANGFUSE__FEEDBACK_ENABLED`, `OBSERVABILITY_LANGFUSE__CA_CERTIFICATE` | Langfuse: OTLP endpoint, project id/public key, secret и явное включение Scores API feedback, CA |
+| `OBSERVABILITY_MLFLOW__BASE_URL`, `OBSERVABILITY_MLFLOW__EXPERIMENT_ID`, `OBSERVABILITY_MLFLOW__WORKSPACE`, `OBSERVABILITY_MLFLOW__API_KEY`, `OBSERVABILITY_MLFLOW__CA_CERTIFICATE` | MLflow: OTLP endpoint, experiment id, workspace и API key; feedback capability в этом срезе выключена |
+| `OBSERVABILITY_OPIK__BASE_URL`, `OBSERVABILITY_OPIK__API_KEY`, `OBSERVABILITY_OPIK__PROJECT_NAME`, `OBSERVABILITY_OPIK__WORKSPACE`, `OBSERVABILITY_OPIK__CA_CERTIFICATE` | Opik: OTLP endpoint, API key, project и workspace; feedback capability выключена до подтверждения маппинга `trace_id` |
 | `SISYPHUS_VERSION` | версия сборки в `service.version` спанов и в поле `env`-логов процесса (build-arg, дефолт `dev`) |
 | `SISYPHUS_SESSION_COOKIE_SECURE` | `Secure`/`__Host-` cookie; в prod только `1`, `0` — plain-HTTP стенд |
 | `REFLEX_SECRET_KEY` | подпись сессионных cookie Reflex 0.12: один случайный ключ ≥32 байт на все backend-реплики; без него рестарт сбрасывает state вкладок, а реплики отвергают сессии друг друга; реальное значение — только env/секрет-стор, в git заглушка |
@@ -305,11 +389,17 @@ UI, версия сборки) и секреты. TOML — поведение и
 | `SISYPHUS_UI_BRAND__PUBLIC_BASE_URL`, `SISYPHUS_PDF_FONT_PATH` | публичный адрес стенда для canonical/og и TTF с кириллицей для PDF |
 | `SISYPHUS_UI_THEME__ACCENT_COLOR`, `SISYPHUS_UI_PALETTES__CORAL__TOKENS__TEXT_PRIMARY`, `SISYPHUS_UI_PALETTES__CORAL__TOKENS__ACCENT_BRAND`, `SISYPHUS_UI_LAYOUT__CHAT_MAX_WIDTH`, `SISYPHUS_UI_TYPOGRAPHY__LINE_HEIGHT` | отладочные override темы, токенов, геометрии и типографики; поставка — `config/ui.toml`. Токен адресуется только через имя палитры: плоский `SISYPHUS_UI_TOKENS__*` не читается |
 | `SISYPHUS_REFLEX_FOLLOWER__POLL_INTERVAL_SECONDS`, `SISYPHUS_REFLEX_FOLLOWER__POLL_INTERVAL_ACTIVE_SECONDS`, `SISYPHUS_REFLEX_WATCHER__POLL_INTERVAL_SECONDS`, `SISYPHUS_REFLEX_WATCHER__RECONNECT_MAX_INTERVAL_SECONDS`, `SISYPHUS_REFLEX_HISTORY__PAGE_SIZE`, `SISYPHUS_REFLEX_ACTIVITY__EXPANDED_BY_DEFAULT`, `SISYPHUS_REFLEX_SHARING__ENABLED` | override follower/watcher/history/activity/sharing; базовый ритм опроса и ускоренный, пока пишется ответ (`0.4`/`0.12` с, второй не больше первого); watcher читает state-endpoint раз в секунду с потолком backoff `5` с (потолок не ниже базы); дефолты — в `ReflexSettings` |
-| `FILE_MEMORY_ENABLED`, `FILE_MEMORY_CURATOR_ENABLED`, `FILE_MEMORY_CURATOR_SCHEDULE_DAYS`, `FILE_MEMORY_CURATOR_SCAN_SECONDS`, `FILE_MEMORY_CURATOR_LEASE_SECONDS`, `FILE_MEMORY_CURATOR_BATCH_RUNS`, `FILE_MEMORY_CURATOR_MAX_INPUT_CHARS`, `FILE_MEMORY_REVISION_HISTORY_LIMIT`, `FILE_MEMORY_REVISION_RETENTION_DAYS`, `FILE_MEMORY_MAX_MEMORY_FILE_BYTES`, `FILE_MEMORY_CORE_MAX_CHARS`, `FILE_MEMORY_INBOX_MAX_ITEMS`, `FILE_MEMORY_USER_SKILLS_ENABLED`, `FILE_MEMORY_PRODUCT_MEMORY_ENABLED` | файловая память S3 (`FileMemoryConfig`): мастер-флаг выключен по умолчанию и отключает всю подсистему честно; лимиты ревизий/файлов/ядра/inbox, расписание и батч куратора, пользовательские скиллы и продуктовая память; отдельного `config/file_memory.toml` нет — дефолты класса |
+| `FILE_MEMORY_ENABLED`, `FILE_MEMORY_CURATOR_ENABLED`, `FILE_MEMORY_CURATOR_SCHEDULE_DAYS`, `FILE_MEMORY_CURATOR_SCAN_SECONDS`, `FILE_MEMORY_CURATOR_LEASE_SECONDS`, `FILE_MEMORY_CURATOR_BATCH_RUNS`, `FILE_MEMORY_CURATOR_MAX_INPUT_CHARS`, `FILE_MEMORY_REVISION_HISTORY_LIMIT`, `FILE_MEMORY_REVISION_RETENTION_DAYS`, `FILE_MEMORY_MAX_MEMORY_FILE_BYTES`, `FILE_MEMORY_CORE_MAX_CHARS`, `FILE_MEMORY_INBOX_MAX_ITEMS`, `FILE_MEMORY_USER_SKILLS_ENABLED`, `FILE_MEMORY_PRODUCT_MEMORY_ENABLED`, `FILE_MEMORY_SKILL_CURATOR_ENABLED`, `FILE_MEMORY_SKILL_CURATOR_SCHEDULE_DAYS`, `FILE_MEMORY_SKILL_CURATOR_SCAN_SECONDS`, `FILE_MEMORY_SKILL_CURATOR_LEASE_SECONDS`, `FILE_MEMORY_SKILL_PROPOSAL_MAX_SOURCES`, `FILE_MEMORY_SKILL_PROPOSAL_MAX_PER_JOB`, `FILE_MEMORY_SKILL_AUTOMODE_MAX_APPLIED_PER_JOB` | файловая память S3 (`FileMemoryConfig`): мастер-флаг выключен по умолчанию и отключает всю подсистему честно; лимиты ревизий/файлов/ядра/inbox, расписание и батч куратора, пользовательские скиллы, продуктовая память и куратор скиллов (по умолчанию выключен); отдельного `config/file_memory.toml` нет — дефолты класса |
+| `INJECTION_SCANNER_DECISION_MODEL_ENABLED` | второй контур Pre-Injection Scanner (`InjectionScannerConfig`); по умолчанию `false` — ноль вызовов модели, детерминированный сканер активен всегда; файла `config/injection_scanner.toml` нет |
 | `MCP_ENABLED`, `MCP_USER_CONNECTORS_ENABLED`, `MCP_TOOL_SEARCH_ENABLED`, `MCP_TOOL_SEARCH_NATIVE_ENABLED` | выключатель MCP и пользовательских коннекторов (оба `false`); мастер-выключатель поиска по MCP-инструментам (`true` при наличии MCP); opt-in provider-native поиска (по умолчанию `false`; только сертифицированный прямой OpenAI/Anthropic и без `fallback_providers`, иначе bind-ветка) |
 | `NOTIFICATIONS_ENABLED` | колокольчик уведомлений: без флага нет ни иконки, ни записи событий |
+| `LISTEN_NOTIFY_ENABLED`, `LISTEN_NOTIFY_RECONCILE_INTERVAL_SECONDS`, `LISTEN_NOTIFY_SECRET` | эмиссия `pg_notify` (канал — HMAC от `user_id` и секрета, сигнал ≤256 байт без PII): по умолчанию выключено; ритм сверки UI-слушателя 10..15 с (дефолт 12); секрет сильнее `APPLICATION_KEY`/`REFLEX_SECRET_KEY`, в `prod` включённый режим без секрета запрещён инвариантом; DSN слушателя — `SISYPHUS_LISTEN_DSN`/`SISYPHUS_WORKER_LOCK_DSN` |
 | `SCREENING_ENABLED`, `SCREENING_MODE`, `SCREENING_BACKEND`, `SCREENING_BASE_URL`, `SCREENING_API_KEY`, `SCREENING_TIMEOUT_MS`, `SCREENING_MAX_CALLS_PER_RUN`, `SCREENING_SAMPLE_RATE`, `SCREENING_CONTENT_MODE`, `SCREENING_TASKS__REVIEWER_GATE__ENABLED` | pre-filter вызовов инструментов: мастер-флаг, режим (в v1 только `shadow`), бэкенд и адрес typesafe-endpoint, таймаут и пределы оценок на запуск, egress структурой/текстом, включение задачи по инструменту; поставка выключена |
-| `DECISION_MODELS_ENABLED`, `DECISION_MODELS_BACKEND`, `DECISION_MODELS_MODEL`, `DECISION_MODELS_BASE_URL`, `DECISION_MODELS_API_KEY`, `DECISION_MODELS_TIMEOUT_MS`, `DECISION_MODELS_MAX_CALLS_PER_RUN`, `DECISION_MODELS_ROUTER_ENABLED`, `DECISION_MODELS_AUTO_MODE_ENABLED`, `DECISION_MODELS_ROUTES__FAST__PROVIDER`, `DECISION_MODELS_ROUTES__FAST__MODEL`, `DECISION_MODELS_ROUTES__FAST__CRITERIA` | decision models: мастер-флаг (по умолчанию `false`), backend `typesafe`/`openai`/`google`, модель/endpoint/ключ, таймаут и бюджет вызовов на запуск, включение router/auto mode и маршруты выбора моделей (пример `FAST`; секции `<ID>` адресуются так же); поставка выключена, ключ — только env |
+| `DECISION_MODELS_ENABLED`, `DECISION_MODELS_BACKEND`, `DECISION_MODELS_MODEL`, `DECISION_MODELS_BASE_URL`, `DECISION_MODELS_API_KEY`, `DECISION_MODELS_TIMEOUT_MS`, `DECISION_MODELS_MAX_CALLS_PER_RUN`, `DECISION_MODELS_ROUTER_ENABLED`, `DECISION_MODELS_AUTO_MODE_ENABLED`, `DECISION_MODELS_STEER_TRIAGE_ENABLED`, `DECISION_MODELS_STEER_TRIAGE_SIDE_BRANCH_MIN_CONFIDENCE`, `DECISION_MODELS_STEER_TRIAGE_MAX_SIDE_BRANCH_PER_RUN`, `DECISION_MODELS_GEARSHIFT_ENABLED`, `DECISION_MODELS_GEARSHIFT_ROUTE_LOW`, `DECISION_MODELS_GEARSHIFT_ROUTE_STANDARD`, `DECISION_MODELS_GEARSHIFT_ROUTE_HIGH`, `DECISION_MODELS_GEARSHIFT_EFFORT_LOW`, `DECISION_MODELS_GEARSHIFT_EFFORT_STANDARD`, `DECISION_MODELS_GEARSHIFT_EFFORT_HIGH`, `DECISION_MODELS_GEARSHIFT_LOW_THRESHOLD`, `DECISION_MODELS_GEARSHIFT_HIGH_THRESHOLD`, `DECISION_MODELS_GEARSHIFT_CLASSIFY_EVERY_CALLS`, `DECISION_MODELS_GEARSHIFT_MIN_DWELL_CALLS`, `DECISION_MODELS_GEARSHIFT_MAX_SHIFTS_PER_RUN`, `DECISION_MODELS_GEARSHIFT_BREAKER_REPEATS`, `DECISION_MODELS_AUTONOMY_ENABLED`, `DECISION_MODELS_AUTONOMY_HIGH_MIN_CONFIDENCE`, `DECISION_MODELS_AUTONOMY_UNATTENDED_MIN_CONFIDENCE`, `DECISION_MODELS_FORK_ADVISOR_ENABLED`, `DECISION_MODELS_FORK_ADVISOR_MIN_CONFIDENCE`, `DECISION_MODELS_SPECULATIVE_FORK_ENABLED`, `DECISION_MODELS_SPECULATIVE_FORK_ADJUDICATION_MIN_CONFIDENCE`, `DECISION_MODELS_SKILL_AUTOMODE_ENABLED`, `DECISION_MODELS_SKILL_AUTOMODE_MAX_RISK`, `DECISION_MODELS_SKILL_AUTOMODE_ALLOW_CREATE`, `DECISION_MODELS_ROUTES__FAST__PROVIDER`, `DECISION_MODELS_ROUTES__FAST__MODEL`, `DECISION_MODELS_ROUTES__FAST__CRITERIA` | decision models: мастер-флаг (по умолчанию `false`), backend `typesafe`/`openai`/`google`, модель/endpoint/ключ, таймаут и бюджет вызовов на запуск, независимые подфлаги (все требуют мастер-флага, `SPECULATIVE_FORK_ENABLED` — ещё и `FORK_ADVISOR_ENABLED`), пороги уверенности ForkAdvisor (`0.75`) и reverse-арбитража (`0.7`) в диапазоне `0.5..1.0`, порог и лимит pending-предложений SmartSteerTriage (значения по умолчанию `0.8` и `3`), CognitiveGearshift (маршруты/effort/пороги/dwell/лимит сдвигов/breaker), маршруты выбора моделей (пример `FAST`; секции `<ID>` адресуются так же); поставка выключена, ключ — только env |
+| `SPEND_LIMITS_ENFORCEMENT_ENABLED`, `SPEND_LIMITS_MAX_COST_PER_USER_PER_DAY_USD`, `SPEND_LIMITS_MAX_COST_PER_RUN_USD`, `SPEND_LIMITS_CURRENCY`, `SPEND_LIMITS_SOURCE` | каркас spend-лимитов (USD, source `provider_api`): суммы — декларация, enforcement не реализован, `ENFORCEMENT_ENABLED=true` отвергается инвариантом |
+| `SECRETS_VAULT_PROVIDER`, `SECRETS_VAULT_ACTIVE_KEK_VERSION`, `SECRETS_VAULT_REQUIRE_KEK_IN_PROD` | параметры `SecretsVaultConfig`: провайдер KEK (`env`), версия KEK по умолчанию и политика fail-closed в `prod`; отдельного `config/secrets_vault.toml` нет |
+| `SISYPHUS_SECRETS_KEK_V<N>`, `SISYPHUS_SECRETS_KEK_ACTIVE` | ключи KEK Secret Vault (base64 32 байта или 64 hex-символа; активная версия сильнее конфигурации); значения — только env/secret mount, не TOML, не логи; ротация — `scripts/ops/rotate_secrets_kek.py` |
+| `SECRETS_VAULT_DATABASE_URL` | DSN для ops-ротации Secret Vault (fallback `DATABASE_URL`), ошибки санитизируются |
 | `SANDBOX_ENABLED`, `SANDBOX_PROVIDER`, `SANDBOX_IMAGE`, `SANDBOX_FALLBACK_TO_VFS`, `SANDBOX_MEMORY_LIMIT`, `SANDBOX_CPU_LIMIT`, `SANDBOX_PIDS_LIMIT`, `SANDBOX_COMMAND_TIMEOUT_SEC`, `SANDBOX_E2B_API_KEY`, `SANDBOX_E2B_TEMPLATE`, `SANDBOX_E2B_TIMEOUT_SEC`, `SANDBOX_DOCKER_BIN` | опциональный материализованный sandbox-workspace: включение (только local/test), провайдер `docker`/`e2b`, образ, откат на VFS, лимиты контейнера, E2B-ключ (секрет) и шаблон, путь к Docker CLI; `SANDBOX_ENABLED` в production запрещён |
 | `SISYPHUS_WSL_DISTRO` | WSL-дистрибутив для release БД с Windows-хоста |
 
@@ -320,6 +410,22 @@ statements для PgBouncer без их поддержки. `PHOENIX_CA_CERTIFIC
 Стандартная `OTEL_EXPORTER_OTLP_CERTIFICATE` — запасной источник того же CA:
 единый resolver выбирает `PHOENIX_CA_CERTIFICATE` при наличии, отвергает
 конфликт разных путей и нечитаемый/отсутствующий файл.
+
+## LISTEN/NOTIFY (`LISTEN_NOTIFY_`)
+
+`ListenNotifyConfig` (`src/infrastructure/config/listen_notify.py`, префикс
+`LISTEN_NOTIFY_`, `config_files = ()`) управляет только эмиссией сигналов из
+существующих транзакций (`select pg_notify`): `enabled` (дефолт `false`),
+`reconcile_interval_seconds` (10..15, дефолт 12) и `secret`. Явный
+`LISTEN_NOTIFY_SECRET` приоритетнее `APPLICATION_KEY` и `REFLEX_SECRET_KEY`; в
+production включённый режим без секрета отвергается инвариантом. Имя канала —
+`sisyphus_u_<hmac-sha256[:40]>` (≤63 байт, без открытого `user_id`), payload —
+`{"entity_id","kind","seq"}` ≤256 байт без текста сообщений, документов и
+секретов. Сигналы уходят только при commit транзакции: откат ничего не
+доставляет. DSN UI-слушателя в конфиг не входит и читается из
+`SISYPHUS_LISTEN_DSN` с fallback на `SISYPHUS_WORKER_LOCK_DSN`;
+`reconcile_interval_seconds` задаёт ритм сверки активного слушателя для
+follower/watcher и fallback-опроса разделов.
 
 ## Хранилище исходных файлов (`STORAGE_`)
 

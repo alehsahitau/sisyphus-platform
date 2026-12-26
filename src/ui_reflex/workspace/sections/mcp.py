@@ -8,6 +8,7 @@ from src.application.mcp.dto import (
     AddUserMCPServerCommand,
     DeleteUserMCPServerCommand,
     RefreshUserMCPToolsCommand,
+    SaveUserMCPTokenCommand,
     SetMCPEgressCommand,
     SetMCPServerEnabledCommand,
     SetMCPToolEnabledCommand,
@@ -53,9 +54,7 @@ class McpView(Protocol):
 
 
 class McpStateView(McpView, Protocol):
-    """Дополнительные приватные поля, нужные мутациям."""
-
-    _mcp_tokens: dict[str, str]
+    """Поля раздела MCP, нужные мутациям (секретов в состоянии нет)."""
 
 
 async def load_mcp(
@@ -144,11 +143,11 @@ async def add_server(
     form_data: dict[str, str] | None,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
-    """Добавить сервер, запомнить ключ в сессии и перечитать каталог."""
+    """Добавить сервер: однократный токен формы уходит в Vault, не в состояние."""
     data = form_data or {}
     token = str(data.get('token') or '').strip()
     try:
-        server = await container.user_mcp_change_service.add_server(
+        await container.user_mcp_change_service.add_server(
             AddUserMCPServerCommand(
                 user_id=user_id,
                 name=str(data.get('name') or '').strip(),
@@ -164,8 +163,6 @@ async def add_server(
         )
         set_section_notice(view, 'mcp', _mcp_error(exc, locale_of(view)), 'error')
     else:
-        if token:
-            view._mcp_tokens = {**view._mcp_tokens, server.server_id: token}
         set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_added', locale_of(view)), 'success')
     await reload()
 
@@ -178,18 +175,17 @@ async def save_token(
     form_data: dict[str, str] | None,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
-    """Сохранить ключ в приватном состоянии сессии и обновить каталог."""
+    """Сохранить токен сервера в Secret Vault и обновить каталог."""
     data = form_data or {}
     server_id = str(data.get('server_id') or '')
     token = str(data.get('token') or '').strip()
     if not server_id or not token:
         set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_key_required', locale_of(view)), 'error')
         return
-    view._mcp_tokens = {**view._mcp_tokens, server_id: token}
     await _apply(
         view,
-        lambda: container.user_mcp_change_service.refresh_tools(
-            RefreshUserMCPToolsCommand(user_id=user_id, server_id=server_id, token=token)
+        lambda: container.user_mcp_change_service.save_token(
+            SaveUserMCPTokenCommand(user_id=user_id, server_id=server_id, token=token)
         ),
         user_id=user_id,
         action='save_token',
@@ -206,15 +202,11 @@ async def refresh_tools(
     server_id: str,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
-    """Обновить каталог сервера ключом из приватного состояния сессии."""
-    token = view._mcp_tokens.get(server_id, '')
-    if not token:
-        set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_key_missing', locale_of(view)))
-        return
+    """Обновить каталог сервера по токену из Secret Vault (owner-scoped)."""
     await _apply(
         view,
         lambda: container.user_mcp_change_service.refresh_tools(
-            RefreshUserMCPToolsCommand(user_id=user_id, server_id=server_id, token=token)
+            RefreshUserMCPToolsCommand(user_id=user_id, server_id=server_id)
         ),
         user_id=user_id,
         action='refresh_tools',
@@ -303,7 +295,7 @@ async def delete_server(
     server_id: str,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
-    """Удалить сервер и убрать его ключ из приватного состояния сессии."""
+    """Удалить сервер; его токен в Vault отзывается сервисом каталога."""
     try:
         await container.user_mcp_change_service.delete_server(
             DeleteUserMCPServerCommand(user_id=user_id, server_id=server_id)
@@ -316,8 +308,5 @@ async def delete_server(
         )
         set_section_notice(view, 'mcp', _mcp_error(exc, locale_of(view)), 'error')
     else:
-        tokens = dict(view._mcp_tokens)
-        tokens.pop(server_id, None)
-        view._mcp_tokens = tokens
         set_section_notice(view, 'mcp', resolve('workspace.mcp.notice_deleted', locale_of(view)), 'success')
     await reload()

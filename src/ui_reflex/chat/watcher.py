@@ -13,13 +13,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from src.application.errors import ApplicationError
 from src.application.events import is_terminal_run_status
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 from src.ui_reflex.projection.status import ConnectionStatus
+from src.ui_reflex.runtime import notify_runtime
 
 __all__ = [
     'CONNECTED',
@@ -177,14 +181,22 @@ class ConversationWatcher:
         poll_interval: float,
         reconnect_max_interval: float,
         locale: str = DEFAULT_LOCALE,
+        reconcile_interval: Callable[[], float | None] | None = None,
     ) -> None:
-        """Петля не хранит память наблюдения: её владелец — состояние."""
+        """Петля не хранит память наблюдения: её владелец — состояние.
+
+        `reconcile_interval` возвращает текущий reconcile-интервал активного
+        LISTEN/NOTIFY-слушателя или `None` — тогда действует прежний polling.
+        """
         self._port = port
         self._conversation_id = conversation_id
         self._generation = generation
         self._poll_interval = poll_interval
         self._reconnect_max_interval = reconnect_max_interval
         self._locale = locale
+        self._reconcile_interval = (
+            notify_runtime.active_reconcile_interval if reconcile_interval is None else reconcile_interval
+        )
         self._idle_polls = 0
 
     async def run(self) -> WatchOutcome:  # noqa: C901, PLR0911, PLR0912, PLR0915 - линейный policy-цикл
@@ -228,7 +240,7 @@ class ConversationWatcher:
                 # Пока follower жив, журнал читает он: watcher не читает state,
                 # но и не просыпается каждую секунду — пауза растёт до потолка.
                 self._idle_polls += 1
-                await self._port.sleep(self._idle_delay())
+                await self._port.sleep(self._wait_interval(self._idle_delay()))
                 continue
 
             try:
@@ -312,10 +324,18 @@ class ConversationWatcher:
                 await self._port.remember(step, snapshot)
             if step.empty:
                 self._idle_polls += 1
-                await self._port.sleep(self._idle_delay())
+                await self._port.sleep(self._wait_interval(self._idle_delay()))
             else:
                 self._idle_polls = 0
-                await self._port.sleep(self._poll_interval)
+                await self._port.sleep(self._wait_interval(self._poll_interval))
+
+    def _wait_interval(self, default: float) -> float:
+        """Reconcile-интервал активного слушателя вместо polling-паузы."""
+        if self._reconcile_interval is not None:
+            reconcile = self._reconcile_interval()
+            if reconcile is not None:
+                return reconcile
+        return default
 
     def _idle_delay(self) -> float:
         """Пауза на пустых тиках: удваивается от базовой и упирается в потолок."""

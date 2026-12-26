@@ -7,12 +7,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx
-from pydantic import SecretStr
 
 from src.agent_core.models.errors import ProviderConfigError
+from src.agent_core.models.protocols import ChatProtocol, build_protocol_chat_model
 from src.application.errors import SourceUnavailableError
 from src.domain.llm_provider import LLMCompatibility, UserLLMProvider, validate_user_base_url
 from src.infrastructure.http.http_factory import create_guarded_async_client
@@ -54,11 +54,27 @@ def build_user_chat_model(provider: UserLLMProvider, *, model: str, api_key: str
     key = api_key.strip()
     if provider.compatibility.requires_api_key and not key:
         raise ProviderConfigError('Не задан ключ пользовательского провайдера.')
-    if provider.compatibility is LLMCompatibility.OLLAMA:
-        return _build_ollama(provider, selected)
-    if provider.compatibility is LLMCompatibility.ANTHROPIC:
-        return _build_anthropic(provider, selected, key)
-    return _build_openai(provider, selected, key, responses=provider.compatibility is LLMCompatibility.OPENAI_RESPONSES)
+    protocol = _protocol_for_compatibility(provider.compatibility)
+    return build_protocol_chat_model(
+        protocol,
+        model=selected,
+        base_url=provider.base_url,
+        api_key=key or None,
+        timeout=_REQUEST_TIMEOUT,
+        max_retries=0,
+        no_auth=not provider.compatibility.requires_api_key,
+    )
+
+
+def _protocol_for_compatibility(compatibility: LLMCompatibility) -> ChatProtocol:
+    """Сопоставить доменный протокол пользователя общему chat-model factory."""
+    if compatibility is LLMCompatibility.OPENAI_RESPONSES:
+        return ChatProtocol.OPENAI_RESPONSES
+    if compatibility is LLMCompatibility.ANTHROPIC:
+        return ChatProtocol.ANTHROPIC
+    if compatibility is LLMCompatibility.OLLAMA:
+        return ChatProtocol.OLLAMA
+    return ChatProtocol.OPENAI_CHAT
 
 
 def _validate_provider_endpoint(provider: UserLLMProvider) -> None:
@@ -109,57 +125,6 @@ async def _probe_endpoint_allowed(provider: UserLLMProvider) -> bool:
         )
         return False
     return True
-
-
-def _build_openai(provider: UserLLMProvider, model: str, api_key: str, *, responses: bool) -> BaseChatModel:
-    """Собрать `ChatOpenAI` для chat/completions или responses."""
-    try:
-        from langchain_openai import ChatOpenAI  # noqa: PLC0415 - ленивый импорт интеграции
-    except ImportError as exc:  # pragma: no cover - защита от неполной установки
-        raise ProviderConfigError('Не установлен langchain-openai.') from exc
-    kwargs: dict[str, Any] = {
-        'model': model,
-        'api_key': SecretStr(api_key) if api_key else SecretStr('not-needed'),
-        'base_url': provider.base_url,
-        'timeout': _REQUEST_TIMEOUT,
-        'max_retries': 0,
-    }
-    if responses:
-        kwargs['use_responses_api'] = True
-        # Без серверного хранения reasoning-блоки возвращаются только с
-        # encrypted_content; иначе следующий ход молча потеряет reasoning.
-        kwargs['store'] = False
-        kwargs['include'] = ['reasoning.encrypted_content']
-    return ChatOpenAI(**kwargs)
-
-
-def _build_anthropic(provider: UserLLMProvider, model: str, api_key: str) -> BaseChatModel:
-    """Собрать нативный клиент Anthropic."""
-    try:
-        from langchain_anthropic import ChatAnthropic  # noqa: PLC0415 - ленивый импорт интеграции
-    except ImportError as exc:  # pragma: no cover - защита от неполной установки
-        raise ProviderConfigError('Не установлен langchain-anthropic.') from exc
-    kwargs: dict[str, Any] = {
-        'model': model,
-        'anthropic_api_key': SecretStr(api_key),
-        'anthropic_api_url': provider.base_url,
-        'default_request_timeout': _REQUEST_TIMEOUT,
-        'max_retries': 0,
-    }
-    return ChatAnthropic(**kwargs)
-
-
-def _build_ollama(provider: UserLLMProvider, model: str) -> BaseChatModel:
-    """Собрать локальный клиент Ollama."""
-    try:
-        from langchain_ollama import ChatOllama  # noqa: PLC0415 - ленивый импорт интеграции
-    except ImportError as exc:  # pragma: no cover - защита от неполной установки
-        raise ProviderConfigError('Не установлен langchain-ollama.') from exc
-    return ChatOllama(
-        model=model,
-        base_url=provider.base_url,
-        client_kwargs={'timeout': _REQUEST_TIMEOUT},
-    )
 
 
 async def probe_user_provider(  # noqa: C901, PLR0911 - у каждого класса отказа свой исход

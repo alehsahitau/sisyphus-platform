@@ -128,22 +128,35 @@ def _memory_switch(
 
 
 def _curation_poll_trigger() -> rx.Component:
-    """Скрытый опрос статуса куратора: быстрый вначале, затем медленный."""
+    """Скрытый опрос статуса куратора: быстрый вначале, затем медленный.
+
+    При активном LISTEN/NOTIFY быстрый опрос не нужен: редкая сверка по
+    reconcile-интервалу, а событие `notification.created` будит состояние.
+    """
     component: rx.Component = rx.cond(
         MemoryState.memory_curation_polling,
         rx.cond(
-            MemoryState.memory_curation_fast_poll,
-            _visible_poll_trigger(
-                MemoryState.poll_memory_curation,
-                poll_id='memory-curation-fast',
-                interval_ms=1500,
-                extra_attrs={'data-memory-curation-poll': 'fast'},
-            ),
+            MemoryState.notify_active,
             _visible_poll_trigger(
                 MemoryState.poll_memory_curation,
                 poll_id='memory-curation-slow',
-                interval_ms=8000,
+                interval_ms=MemoryState.notify_poll_ms,
                 extra_attrs={'data-memory-curation-poll': 'slow'},
+            ),
+            rx.cond(
+                MemoryState.memory_curation_fast_poll,
+                _visible_poll_trigger(
+                    MemoryState.poll_memory_curation,
+                    poll_id='memory-curation-fast',
+                    interval_ms=1500,
+                    extra_attrs={'data-memory-curation-poll': 'fast'},
+                ),
+                _visible_poll_trigger(
+                    MemoryState.poll_memory_curation,
+                    poll_id='memory-curation-slow',
+                    interval_ms=8000,
+                    extra_attrs={'data-memory-curation-poll': 'slow'},
+                ),
             ),
         ),
         rx.fragment(),

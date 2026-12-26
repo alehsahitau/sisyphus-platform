@@ -16,7 +16,7 @@ from src.agent_core.mcp.run_context import run_credential_scope
 from src.application.mcp.dto import ExposedMCPTool
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools
 from src.domain.mcp import MCPToolRisk, UserMCPTool, canonical_schema_hash
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+from tests.support.secrets import MCPSecretFixture
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -36,7 +36,7 @@ class _FakeManager:
     fail_list: ClassVar[bool] = False
     fail_call: ClassVar[bool] = False
 
-    def __init__(self, config: object, *, token: str | None = None) -> None:
+    def __init__(self, config: object, *, token: str | None = None, **_kwargs: object) -> None:
         self.config = config
         self.token = token
         self.closed = False
@@ -101,9 +101,9 @@ async def test_second_call_reuses_discovery_within_ttl(monkeypatch: pytest.Monke
     """Два вызова одного run не повторяют `list_tools`, но каждый клиент закрыт."""
     # Arrange
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='secret')
-    tool = build_user_mcp_tools(exposed=_exposed(), credentials=store)[0]
+    tool = build_user_mcp_tools(exposed=_exposed(), secrets=store.service)[0]
 
     # Act
     first = json.loads(await tool.ainvoke({'limit': 1}))
@@ -121,9 +121,9 @@ async def test_token_change_invalidates_discovery_key(monkeypatch: pytest.Monkey
     """Смена ключа не переиспользует discovery, полученный под другим ключом."""
     # Arrange
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='first')
-    tool = build_user_mcp_tools(exposed=_exposed(), credentials=store)[0]
+    tool = build_user_mcp_tools(exposed=_exposed(), secrets=store.service)[0]
     await tool.ainvoke({'limit': 1})
 
     # Act
@@ -139,9 +139,9 @@ async def test_call_failure_closes_manager_and_drops_discovery(monkeypatch: pyte
     """Сбой вызова закрывает клиент и заставляет следующий вызов перечитать схему."""
     # Arrange
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='secret')
-    tool = build_user_mcp_tools(exposed=_exposed(), credentials=store)[0]
+    tool = build_user_mcp_tools(exposed=_exposed(), secrets=store.service)[0]
     await tool.ainvoke({'limit': 1})
     _FakeManager.fail_call = True
 
@@ -165,9 +165,9 @@ async def test_discovery_failure_closes_manager_without_leaking_token(
     # Arrange
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     _FakeManager.fail_list = True
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='super-secret-token')
-    tool = build_user_mcp_tools(exposed=_exposed(), credentials=store)[0]
+    tool = build_user_mcp_tools(exposed=_exposed(), secrets=store.service)[0]
 
     # Act
     with caplog.at_level(logging.DEBUG):

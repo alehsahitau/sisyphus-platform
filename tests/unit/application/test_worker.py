@@ -32,8 +32,9 @@ from src.application.runs import worker_execution
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.dto import QueuedRunMessage, RunEventRecord, RunLease
 from src.application.runs.worker import RunWorker
+from src.application.secrets.dto import RunSecretRef
+from src.domain.secrets_vault import SecretScope
 from src.infrastructure.logging import clear_log_context
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -1706,103 +1707,52 @@ async def test_heartbeat_outage_stops_silent_stream_after_lease() -> None:
     assert terminals == []
 
 
-class _RecordingCredentials(InMemoryMCPCredentialStore):
-    """Хранилище, которое помнит загрузку и очистку конкретного run."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.loaded: list[tuple[str, dict[str, str]]] = []
-        self.cleared: list[str] = []
-
-    async def load_run(self, *, user_id: str, run_id: str, secrets: Any) -> None:
-        self.loaded.append((run_id, dict(secrets)))
-        await super().load_run(user_id=user_id, run_id=run_id, secrets=secrets)
-
-    async def clear_run(self, *, user_id: str, run_id: str) -> None:
-        self.cleared.append(run_id)
-        await super().clear_run(user_id=user_id, run_id=run_id)
-
-
-async def test_worker_loads_mcp_secrets_and_clears_them_on_terminal() -> None:
-    """Ключи MCP привязаны к run: загружаются из входа и удаляются на терминале."""
+async def test_worker_passes_secret_refs_to_executor_without_raw_values() -> None:
+    """Worker читает refs запуска и передаёт их исполнителю; raw-секретов в запросе нет."""
     coordinator, _runs, _events, _clock = _coordinator()
     record = await _accepted(coordinator)
-    await coordinator.save_input(
-        run_id=record.run_id,
-        prompt='Разбери задачу',
-        secrets={'srv-1': 'token-1'},
-    )
-    credentials = _RecordingCredentials()
+    ref = RunSecretRef(secret_id='secret-1', scope=SecretScope.USER_MCP, binding_key='mcp.srv-1')  # noqa: S106
+    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу', secret_refs=(ref,))
+    executor = _Executor(_completed_events())
     worker = RunWorker(
         runs=coordinator,
-        executor=_Executor(_completed_events()),
+        executor=executor,
         resumer=_Resumer([]),
         worker_id='worker-a',
-        mcp_credentials=credentials,
     )
 
     await worker.tick()
 
-    assert credentials.loaded == [(record.run_id, {'srv-1': 'token-1'})]
-    assert credentials.cleared == [record.run_id]
-    assert await credentials.get(user_id=_USER, run_id=record.run_id, server_id='srv-1') is None
-    assert await coordinator.secrets_for(record.run_id) == {}
+    assert len(executor.requests) == 1
+    assert executor.requests[0].secret_refs == (ref,)
+    assert not hasattr(executor.requests[0], 'provider_api_key')
+    # Терминальный статус удаляет строку входа вместе со ссылками.
+    assert await coordinator.secret_refs_for(record.run_id) == ()
 
 
-async def test_llm_key_is_not_stored_as_mcp_secret() -> None:
-    """Ключ модели остаётся ключом модели: MCP-хранилище его не получает."""
-    # Arrange
+async def test_worker_resume_passes_secret_refs_saved_at_accept() -> None:
+    """HITL-resume не требует повторной передачи секретов: refs остаются во входе."""
     coordinator, _runs, _events, _clock = _coordinator()
     record = await _accepted(coordinator)
-    await coordinator.save_input(
-        run_id=record.run_id,
-        prompt='Разбери задачу',
-        secrets={'srv-1': 'token-1', 'llm:openai': 'sk-secret'},
-    )
-    credentials = _RecordingCredentials()
+    ref = RunSecretRef(secret_id='secret-1', scope=SecretScope.LLM_PROVIDER, binding_key='provider.openai')  # noqa: S106
+    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу', secret_refs=(ref,))
+    await coordinator.finish(record.run_id, status=RunStatus.AWAITING_DECISION)
+    await coordinator.requeue(record.run_id, decisions=[{'type': 'approve'}])
+    resumer = _Resumer(_completed_events())
+    executor = _Executor([])
     worker = RunWorker(
         runs=coordinator,
-        executor=_Executor(_completed_events()),
-        resumer=_Resumer([]),
+        executor=executor,
+        resumer=resumer,
         worker_id='worker-a',
-        mcp_credentials=credentials,
-    )
-
-    # Act
-    await worker.tick()
-
-    # Assert
-    assert credentials.loaded == [(record.run_id, {'srv-1': 'token-1'})]
-    assert await credentials.get(user_id=_USER, run_id=record.run_id, server_id='llm:openai') is None
-
-
-async def test_worker_clears_secrets_even_when_loading_fails() -> None:
-    """Сбой загрузки ключа не оставляет секреты в `app.run_inputs`."""
-
-    class _BrokenStore:
-        async def load_run(self, *, user_id: str, run_id: str, secrets: Any) -> None:
-            raise RuntimeError('store unavailable')
-
-        async def clear_run(self, *, user_id: str, run_id: str) -> None:
-            return None
-
-        async def clear_user(self, user_id: str) -> None:
-            return None
-
-    coordinator, _runs, _events, _clock = _coordinator()
-    record = await _accepted(coordinator)
-    await coordinator.save_input(run_id=record.run_id, prompt='Разбери задачу', secrets={'srv-1': 'token-1'})
-    worker = RunWorker(
-        runs=coordinator,
-        executor=_Executor(_completed_events()),
-        resumer=_Resumer([]),
-        worker_id='worker-a',
-        mcp_credentials=_BrokenStore(),
     )
 
     await worker.tick()
 
-    assert await coordinator.secrets_for(record.run_id) == {}
+    assert len(resumer.requests) == 1
+    assert resumer.requests[0].secret_refs == (ref,)
+    assert not hasattr(resumer.requests[0], 'provider_api_key')
+    assert await coordinator.secret_refs_for(record.run_id) == ()
 
 
 class _FailingRecordCoordinator(RunCoordinator):
@@ -2725,3 +2675,47 @@ async def test_worker_periodic_sweep_reconciles_goals() -> None:
 
     # Assert
     assert calls == 1
+
+
+async def test_worker_propagates_gearshift_fields_to_stream_and_resume() -> None:
+    """Worker передаёт requested/gear в RunRequest и ResumeRequest без потерь."""
+    # Arrange
+    coordinator, _runs, _events, _clock = _coordinator()
+    record = await coordinator.accept(
+        conversation_id='conv-1',
+        thread_id='conv-1',
+        user_id=_USER,
+        agent_id=_AGENT,
+        prompt='Сложный запрос',
+        provider='deepseek',
+        model='deepseek-chat',
+        reasoning='high',
+        requested_model='auto',
+        requested_reasoning='auto',
+        gearshift_gear='high',
+    )
+    executor = _Executor(
+        [
+            RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.AWAITING_DECISION.value}),
+        ]
+    )
+    resumer = _Resumer([RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})])
+    worker = RunWorker(
+        runs=coordinator,
+        executor=executor,
+        resumer=resumer,
+        worker_id='worker-a',
+    )
+
+    # Act: первый сегмент и resume после HITL
+    await worker.tick()
+    await coordinator.requeue(record.run_id, decisions=[{'type': 'approve'}])
+    await worker.tick()
+
+    # Assert
+    stream_request = executor.requests[0]
+    assert (stream_request.requested_model, stream_request.requested_reasoning) == ('auto', 'auto')
+    assert stream_request.gearshift_gear == 'high'
+    resume_request = resumer.requests[0]
+    assert (resume_request.requested_model, resume_request.requested_reasoning) == ('auto', 'auto')
+    assert resume_request.gearshift_gear == 'high'

@@ -103,15 +103,15 @@ async def test_memory_worker_warns_when_curator_has_no_model(
             del args
             return False
 
-    async def _tracing(**_kwargs: Any) -> SimpleNamespace:
+    async def _observability(**_kwargs: Any) -> SimpleNamespace:
         return SimpleNamespace(enabled=False)
 
     async def _loop(*_args: Any, **_kwargs: Any) -> None:
         return None
 
     monkeypatch.setattr(memory_worker, 'single_memory_worker_lock', lambda _dsn: _FreeLock())
-    monkeypatch.setattr(memory_worker, 'setup_tracing', _tracing)
-    monkeypatch.setattr(memory_worker, 'shutdown_tracing', _tracing)
+    monkeypatch.setattr(memory_worker, 'setup_observability', _observability)
+    monkeypatch.setattr(memory_worker, 'shutdown_observability', _observability)
     monkeypatch.setattr(memory_worker, 'install_stop_handlers', lambda *_: None)
     monkeypatch.setattr(memory_worker, '_curation_loop', _loop)
 

@@ -1,54 +1,46 @@
-"""Настройка трейсинга Arize Phoenix для агентного ядра.
+"""Нейтральное ядро трейсинга: провайдер, инструментация, flush и маскирование.
 
-Публичный вход — `setup_tracing()`: вызывается один раз на старте приложения
-(например, в `@cl.on_chat_start` или в lifespan сервиса) и возвращает
-`TracingHandle`. Если коллектор не поднят, handle приходит выключенным, и
-приложение продолжает работать без спанов.
-
-Инструментируется не отдельный агент, а библиотека: OpenInference оборачивает
-callback-manager LangChain, поэтому спаны появляются у всего, что строится
-через `create_agent`, включая tool-вызовы и узлы LangGraph.
-
-Example:
-    ```python
-    from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
-
-    handle = await setup_tracing()
-    ...
-    await shutdown_tracing()  # дожать буфер спанов перед выходом
-    ```
+Публичный вход — `setup_tracing()`: он принимает нейтральную `TracingPolicy`
+либо конфиг с методом `to_tracing_setup()` и backend-адаптер, создаёт
+единственный `TracerProvider`, подключает OpenInference-инструментаторы,
+оборачивает exporter в обязательный masking pipeline и возвращает
+`TracingHandle`. При недоступном коллекторе слой остаётся выключенным, если
+`required=False`.
 """
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import logging
 import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
-from src.agent_core.agent_tracing.ca import (
-    OTEL_CA_CERTIFICATE_ENV,
-    resolve_ca_certificate,
-)
-from src.agent_core.agent_tracing.collector import (
-    CollectorHealth,
-    check_collector,
-    close_local_collector,
-    launch_local_collector,
-    local_session_url,
-)
 from src.agent_core.agent_tracing.errors import (
     CollectorUnavailableError,
     TracingError,
     TracingNotInstalledError,
 )
-from src.agent_core.agent_tracing.masking import attach_masking_exporter
-from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
+from src.agent_core.agent_tracing.lifecycle import (
+    _close_backend,
+    _close_handle_backend,
+    _dispose_provider,
+    _elapsed_ms,
+    _handle_flush_timeout,
+    _quiet_exporter_logs,
+    _restore_exporter_logs,
+    _start_periodic_flush,
+    _stop_periodic_flush,
+)
+from src.agent_core.agent_tracing.masking import MaskingSpanExporter, SemanticMappingSpanExporter
+from src.agent_core.agent_tracing.policy import (
+    ExporterDescriptor,
+    ExporterPlan,
+    TracingPolicy,
+    policy_from_config_like,
+)
+from src.agent_core.agent_tracing.provider_bridge import bind_global_provider, clear_global_provider
 from src.infrastructure.config.app_config import detect_profile
 from src.infrastructure.config.runtime_env import DEFAULT_SERVICE_VERSION, RuntimeEnvConfig
 from src.infrastructure.logging import get_logger
@@ -58,6 +50,9 @@ _log = get_logger(__name__)
 #: Переменная окружения с версией сборки; приходит build-arg'ом образа.
 SERVICE_VERSION_ENV: str = 'SISYPHUS_VERSION'
 
+#: Стандартная переменная OTel: период фонового экспорта батча спанов.
+SCHEDULE_DELAY_ENV = 'OTEL_BSP_SCHEDULE_DELAY'
+
 
 @dataclass(slots=True)
 class TracingHandle:
@@ -65,22 +60,23 @@ class TracingHandle:
 
     Attributes:
         enabled: Отправляются ли спаны в коллектор.
-        project_name: Проект Phoenix, в который пишутся трейсы.
+        project_name: Имя проекта/назначения для наблюдаемости.
         endpoint: Адрес приёма трейсов.
-        ui_url: Адрес UI Phoenix, если он известен.
+        ui_url: Адрес UI коллектора, если он известен.
         reason: Причина, по которой трейсинг выключен.
         health: Результат проверки коллектора.
         instrumented: Имена включённых инструментаторов.
         provider: Зарегистрированный `TracerProvider` — единственный владелец
             провайдера этого слоя.
-        config: Конфиг, с которым слой был поднят: нужен `shutdown_tracing`,
-            чтобы дожать буфер и приглушить экспортёр теми же настройками.
-        instrumentors: Инструментаторы, включённые этим слоем: снимаются при
-            остановке/пересборке, чтобы старый провайдер не остался в обёртках.
-        quiet_logger_levels: Прежние уровни логгеров экспортёра для восстановления
-            при остановке/пересборке.
+        config: Политика/конфиг, с которым слой поднят: нужен `shutdown_tracing`,
+            чтобы дожать буфер и приглушить exporter теми же настройками.
+        instrumentors: Инструментаторы, включённые этим слоем.
+        quiet_logger_levels: Прежние уровни логгеров exporter'а для восстановления.
         flush_thread: Поток периодического flush, если он включён конфигом.
         flush_stop: Событие остановки этого потока.
+        backend: Адаптер, который создал exporter и владеет backend-ресурсами.
+        backend_id: Идентификатор backend'а.
+        backend_closed: Backend уже закрыт этим слоем; защищает от повторного close.
     """
 
     enabled: bool
@@ -88,81 +84,44 @@ class TracingHandle:
     endpoint: str
     ui_url: str | None = None
     reason: str | None = None
-    health: CollectorHealth | None = None
+    health: Any = None
     instrumented: tuple[str, ...] = ()
     provider: Any = field(default=None, repr=False)
-    config: PhoenixTracingConfig | None = field(default=None, repr=False)
+    config: Any = field(default=None, repr=False)
     instrumentors: tuple[Any, ...] = field(default=(), repr=False)
     quiet_logger_levels: dict[str, int] = field(default_factory=dict, repr=False)
     flush_thread: Any = field(default=None, repr=False)
     flush_stop: Any = field(default=None, repr=False)
+    backend: Any = field(default=None, repr=False)
+    backend_id: str = ''
+    backend_closed: bool = field(default=False, repr=False)
 
 
 #: Текущее состояние слоя: настройка идемпотентна в рамках процесса.
 _HANDLE: TracingHandle | None = None
 
+#: Загрузчик legacy-конфига по умолчанию; регистрируется совместимым слоем.
+_DEFAULT_CONFIG_LOADER: Any = None
 
-class _GlobalProviderBridge:
-    """Совместимый мост для потребителей, берущих tracer через глобальный OTel API.
+#: Загрузчик политики контента для prompts при отсутствии активного handle.
+_DEFAULT_CONTENT_LOADER: Any = None
 
-    Владелец провайдера — только `_HANDLE`: `phoenix.otel.register` вызывается с
-    `set_global_tracer_provider=False`, поэтому глобальный провайдер не становится
-    вторым владельцем и не устаревает после `setup_tracing(force=True)`/shutdown.
-    Мост ставится один раз (OTel разрешает установить глобальный провайдер только
-    однажды) и делегирует `get_tracer` текущему `_HANDLE.provider` (или no-op).
-    Это сохраняет работоспособность devtools/bench и screening-спанов.
-    """
-
-    __slots__ = ('_target',)
-
-    def __init__(self) -> None:
-        """Создать мост без активного провайдера."""
-        self._target: Any = None
-
-    def bind(self, provider: Any) -> None:
-        """Переключить мост на новый провайдер (или `None` при остановке)."""
-        self._target = provider
-
-    def get_tracer(self, name: str, *args: Any, **kwargs: Any) -> Any:
-        """Вернуть tracer активного провайдера либо no-op tracer."""
-        target = self._target
-        if target is None:
-            from opentelemetry import trace as trace_api  # noqa: PLC0415 - опциональная зависимость
-
-            return trace_api.NoOpTracerProvider().get_tracer(name, *args, **kwargs)
-        try:
-            return target.get_tracer(name, *args, **kwargs)
-        except TypeError as exc:
-            _log.debug('провайдер не принял расширенные аргументы get_tracer', extra={'error_type': type(exc).__name__})
-            return target.get_tracer(name)
-
-    def add_span_processor(self, processor: Any) -> None:
-        """Делегировать добавление процессора активному провайдеру, если он это умеет."""
-        target = self._target
-        if target is not None:
-            method = getattr(target, 'add_span_processor', None)
-            if callable(method):
-                method(processor)
-
-    def shutdown(self) -> None:
-        """Не завершать провайдер через глобальный мост: им владеет слой трейсинга."""
-        return
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        """Делегировать flush активному провайдеру либо вернуть успех для no-op."""
-        target = self._target
-        if target is None:
-            return True
-        method = getattr(target, 'force_flush', None)
-        if callable(method):
-            return bool(method(timeout_millis))
-        return True
+#: Ленивый резолвер backend'а по идентификатору из политики.
+_DEFAULT_BACKEND_RESOLVER: Any = None
 
 
-_GLOBAL_BRIDGE = _GlobalProviderBridge()
+def _set_default_loaders(config_loader: Any, content_loader: Any) -> None:
+    """Зарегистрировать совместимые загрузчики конфига и политики контента."""
+    global _DEFAULT_CONFIG_LOADER, _DEFAULT_CONTENT_LOADER  # noqa: PLW0603 - совместимая точка входа
+    _DEFAULT_CONFIG_LOADER = config_loader
+    _DEFAULT_CONTENT_LOADER = content_loader
 
-#: Стандартная переменная OTel: период фонового экспорта батча спанов.
-SCHEDULE_DELAY_ENV = 'OTEL_BSP_SCHEDULE_DELAY'
+
+def set_default_backend_resolver(resolver: Any) -> None:
+    """Зарегистрировать резолвер backend'а для вызовов с одной лишь политикой."""
+    global _DEFAULT_BACKEND_RESOLVER  # noqa: PLW0603 - composition-root hook
+    _DEFAULT_BACKEND_RESOLVER = resolver
+
 
 #: Исполнитель точечных flush'ей: один рабочий поток на процесс.
 _FLUSH_EXECUTOR: ThreadPoolExecutor | None = None
@@ -171,62 +130,216 @@ _FLUSH_EXECUTOR: ThreadPoolExecutor | None = None
 _FLUSH_GATE = threading.Lock()
 
 
-async def setup_tracing(  # noqa: C901, PLR0912, PLR0915 - линейный протокол настройки и деградации слоя
-    config: PhoenixTracingConfig | None = None,
+def _coerce_setup(config: Any | None, backend: Any | None) -> tuple[TracingPolicy, Any | None]:
+    """Привести вход `setup_tracing` к паре «нейтральная политика + backend»."""
+    resolved_config = config
+    if resolved_config is None and _DEFAULT_CONFIG_LOADER is not None:
+        resolved_config = _DEFAULT_CONFIG_LOADER()
+    if resolved_config is None:
+        return TracingPolicy(enabled=False), backend
+
+    converter = getattr(resolved_config, 'to_tracing_setup', None)
+    if callable(converter):
+        policy, converted_backend = converter()
+        return policy, backend or converted_backend
+
+    policy = policy_from_config_like(resolved_config)
+    resolved_backend = backend
+    if resolved_backend is None and _DEFAULT_BACKEND_RESOLVER is not None:
+        resolved_backend = _DEFAULT_BACKEND_RESOLVER(policy)
+    return policy, resolved_backend
+
+
+def _backend_label(backend: Any, descriptor: ExporterDescriptor | None = None) -> str:
+    """Вернуть человекочитаемое имя backend'а для логов и ошибок."""
+    if backend is not None:
+        label = getattr(backend, 'display_name', None)
+        if isinstance(label, str) and label.strip():
+            return f'{label.strip()}'
+    if descriptor is not None and descriptor.display_name:
+        return descriptor.display_name
+    return 'трейсинг'
+
+
+def _backend_id(backend: Any, policy: TracingPolicy) -> str:
+    """Вернуть идентификатор backend'а."""
+    if backend is not None:
+        value = getattr(backend, 'id', None)
+        if isinstance(value, str) and value.strip():
+            return f'{value.strip()}'
+    return policy.backend or 'unknown'
+
+
+async def setup_tracing(  # noqa: C901, PLR0911, PLR0912, PLR0915 - линейный протокол настройки и деградации слоя
+    config: Any | None = None,
     *,
     force: bool = False,
+    backend: Any | None = None,
 ) -> TracingHandle:
-    """Настроить экспорт трейсов в Phoenix.
+    """Настроить экспорт трейсов через нейтральное ядро.
 
-    Порядок действий: проверка выключателя -> проверка доступности коллектора
-    (при необходимости — локальный запуск) -> регистрация tracer provider ->
-    инструментация LangChain. Любой неуспешный шаг при `required=False` даёт
-    выключенный handle, а не исключение.
+    Порядок действий: проверка выключателя -> probe backend'а -> подготовка
+    exporter'а с обязательным маскированием -> регистрация tracer provider ->
+    инструментация. Неуспешный шаг при `required=False` даёт выключенный handle.
 
     Args:
-        config: Конфиг трейсинга; при `None` используется `PhoenixTracingConfig.load()`.
+        config: `TracingPolicy`, конфиг с `to_tracing_setup()` либо legacy-конфиг;
+            при `None` используется зарегистрированный совместимый загрузчик.
         force: Пересобрать состояние, даже если трейсинг уже настроен.
+        backend: Явный backend-адаптер (composition root / тесты).
 
     Returns:
         Состояние слоя трейсинга.
 
     Raises:
         CollectorUnavailableError: Если `required=True`, а коллектор недоступен.
-        TracingNotInstalledError: Если `required=True`, а пакеты трейсинга
-            не установлены.
+        TracingNotInstalledError: Если `required=True`, а пакеты трейсинга не установлены.
+        TracingError: Если `required=True`, а инициализация не удалась.
     """
     global _HANDLE  # noqa: PLW0603 - состояние слоя одно на процесс
 
     if _HANDLE is not None and not force:
         return _HANDLE
-    if _HANDLE is not None:
-        # Пересборка: старый провайдер, инструментаторы и уровни логов закрываются
-        # до создания нового, иначе остаётся второй таймер и обёртки на старый provider.
-        old_handle = _HANDLE
+
+    previous = _HANDLE
+    policy, resolved_backend = _coerce_setup(config, backend)
+    previous_backend_closed = False
+    if previous is not None:
+        # Один и тот же экземпляр backend переходит новому handle без закрытия.
+        shared_backend = previous.backend is resolved_backend
+        previous_backend_closed = shared_backend and previous.backend_closed
         _HANDLE = None
-        await _shutdown_handle(old_handle, restore_logs=True, close_collector=False, context='force')
+        await _shutdown_handle(previous, restore_logs=True, close_backend=not shared_backend, context='force')
 
-    resolved = config or PhoenixTracingConfig.load()
+    display = _backend_label(resolved_backend)
+    backend_id = _backend_id(resolved_backend, policy)
 
-    if not resolved.enabled:
-        _log.debug('трейсинг Phoenix выключен конфигурацией', extra={'project': resolved.project_name})
-        _HANDLE = _disabled(resolved, 'трейсинг выключен конфигурацией')
+    if not policy.enabled:
+        _log.debug('трейсинг выключен конфигурацией', extra={'backend': backend_id})
+        handle = _disabled(
+            policy,
+            display,
+            backend_id,
+            'трейсинг выключен конфигурацией',
+            backend=resolved_backend,
+            backend_closed=previous_backend_closed,
+        )
+        await _close_handle_backend(handle, context='disabled')
+        _HANDLE = handle
         return _HANDLE
 
-    health = await _ensure_collector(resolved)
-    if health is not None and not health.available:
-        detail = health.detail or 'коллектор не ответил'
-        if resolved.required:
+    if resolved_backend is None:
+        reason = 'backend_not_configured'
+        if policy.required:
             _log.fatal(
-                'обязательный коллектор Phoenix недоступен (required=True)',
-                extra={'endpoint': health.endpoint, 'detail': detail},
+                'инициализация трейсинга не удалась при required=True',
+                extra={'backend': backend_id, 'reason': reason, 'error_type': 'TracingError'},
             )
-            raise CollectorUnavailableError(health.endpoint, detail)
+            raise TracingError(f'backend {backend_id!r} не настроен для трейсинга')
         _log.error(
-            'Phoenix недоступен, трейсинг выключен',
-            extra={'endpoint': health.endpoint, 'detail': detail, 'hint': _autostart_hint(resolved)},
+            'инициализация трейсинга не удалась, трейсинг выключен',
+            extra={'backend': backend_id, 'reason': reason, 'error_type': 'TracingError'},
         )
-        _HANDLE = _disabled(resolved, detail, health=health)
+        _HANDLE = _disabled(policy, display, backend_id, reason)
+        return _HANDLE
+
+    handle_backend_closed = previous_backend_closed and resolved_backend is not None
+
+    fallback_descriptor = ExporterDescriptor(
+        endpoint=policy.endpoint,
+        display_name=display,
+        project_name=policy.project_name,
+        ui_url=policy.ui_url,
+        backend_id=backend_id,
+    )
+    try:
+        descriptor = _describe_backend(resolved_backend, policy, backend_id)
+    except Exception as exc:  # noqa: BLE001 - ошибка описания backend'а не роняет сценарий при required=False
+        _HANDLE = await _fail_setup(
+            policy,
+            resolved_backend,
+            fallback_descriptor,
+            display,
+            backend_id,
+            exc,
+            health=None,
+            context='describe_failed',
+            backend_closed=handle_backend_closed,
+        )
+        return _HANDLE
+    display = _backend_label(resolved_backend, descriptor)
+    health = None
+    if policy.probe:
+        try:
+            probe = resolved_backend.probe
+        except AttributeError:
+            probe = None
+        if callable(probe):
+            try:
+                health = await probe(policy, descriptor)
+            except TracingNotInstalledError as exc:
+                _HANDLE = await _fail_setup(
+                    policy,
+                    resolved_backend,
+                    descriptor,
+                    display,
+                    backend_id,
+                    exc,
+                    health=None,
+                    context='probe_not_installed',
+                    backend_closed=handle_backend_closed,
+                )
+                return _HANDLE
+            except Exception as exc:  # noqa: BLE001 - сбой probe не должен ронять сценарий при required=False
+                _HANDLE = await _fail_setup(
+                    policy,
+                    resolved_backend,
+                    descriptor,
+                    display,
+                    backend_id,
+                    exc,
+                    health=None,
+                    context='probe_failed',
+                    backend_closed=handle_backend_closed,
+                )
+                return _HANDLE
+    health_available = True
+    if health is not None:
+        try:
+            health_available = bool(health.available)
+        except AttributeError:
+            health_available = True
+    if health is not None and not health_available:
+        detail = getattr(health, 'detail', None) or 'коллектор не ответил'
+        endpoint = getattr(health, 'endpoint', descriptor.endpoint)
+        if policy.required:
+            if not handle_backend_closed:
+                await _close_backend(resolved_backend, context='collector_unavailable')
+            _log.fatal(
+                f'обязательный коллектор {display} недоступен (required=True)',
+                extra={'endpoint': endpoint, 'detail': detail},
+            )
+            raise CollectorUnavailableError(endpoint, detail, label=display)
+        _log.error(
+            f'{display} недоступен, трейсинг выключен',
+            extra={
+                'endpoint': endpoint,
+                'detail': detail,
+                'hint': _autostart_hint(resolved_backend, policy),
+            },
+        )
+        handle = _disabled(
+            policy,
+            display,
+            backend_id,
+            detail,
+            health=health,
+            descriptor=descriptor,
+            backend=resolved_backend,
+            backend_closed=handle_backend_closed,
+        )
+        await _close_handle_backend(handle, context='collector_unavailable')
+        _HANDLE = handle
         return _HANDLE
 
     provider: Any = None
@@ -234,69 +347,147 @@ async def setup_tracing(  # noqa: C901, PLR0912, PLR0915 - линейный пр
     instrumentor_sink: list[Any] = []
     quiet_logger_levels: dict[str, int] = {}
     try:
-        provider = _register_provider(resolved)
-        instrumented = _instrument(resolved, provider, sink=instrumentor_sink)
-        if resolved.quiet_exporter_logs:
-            quiet_logger_levels = _quiet_exporter_logs(resolved)
+        provider = _register_provider(policy, resolved_backend, descriptor)
+        instrumented = _instrument(policy, provider, sink=instrumentor_sink)
+        if policy.quiet_exporter_logs:
+            quiet_logger_levels = _quiet_exporter_logs(policy)
     except TracingNotInstalledError as exc:
-        if provider is not None:
-            await _dispose_provider(provider, flush_timeout_ms=_handle_timeout(resolved), context='init_failure')
-        if resolved.required:
-            _log.fatal(
-                'пакеты трейсинга не установлены при required=True',
-                extra={'package': exc.package, 'purpose': exc.purpose},
-            )
-            raise
-        _log.error('пакеты трейсинга не установлены, трейсинг выключен', extra={'package': exc.package})
-        _HANDLE = _disabled(resolved, str(exc), health=health)
-        return _HANDLE
-    except Exception as exc:  # контракт: required=False не роняет старт
-        for instrumentor in instrumentor_sink:
-            _safe_uninstrument(instrumentor)
-        if provider is not None:
-            await _dispose_provider(provider, flush_timeout_ms=_handle_timeout(resolved), context='init_failure')
-        if resolved.required:
-            _log.fatal(
-                'инициализация трейсинга не удалась при required=True',
-                extra={'error_type': type(exc).__name__},
-                exc_info=True,
-            )
-            raise
-        _log.error(
-            'инициализация трейсинга не удалась, трейсинг выключен',
-            extra={'error_type': type(exc).__name__},
-            exc_info=True,
+        _HANDLE = await _fail_setup(
+            policy,
+            resolved_backend,
+            descriptor,
+            display,
+            backend_id,
+            exc,
+            health=health,
+            provider=provider,
+            instrumentors=instrumentor_sink,
+            context='init_not_installed',
+            backend_closed=handle_backend_closed,
         )
-        _HANDLE = _disabled(resolved, type(exc).__name__, health=health)
+        return _HANDLE
+    except Exception as exc:  # noqa: BLE001 - контракт: required=False не роняет старт
+        _HANDLE = await _fail_setup(
+            policy,
+            resolved_backend,
+            descriptor,
+            display,
+            backend_id,
+            exc,
+            health=health,
+            provider=provider,
+            instrumentors=instrumentor_sink,
+            context='init_failed',
+            backend_closed=handle_backend_closed,
+        )
         return _HANDLE
 
     handle = TracingHandle(
         enabled=True,
-        project_name=resolved.project_name,
-        endpoint=resolved.traces_url,
-        ui_url=resolved.base_url,
+        project_name=descriptor.project_name or policy.project_name or policy.backend or 'sisyphus',
+        endpoint=descriptor.endpoint,
+        ui_url=descriptor.ui_url,
         health=health,
         instrumented=instrumented,
         provider=provider,
-        config=resolved,
+        config=policy,
         instrumentors=tuple(instrumentor_sink),
         quiet_logger_levels=quiet_logger_levels,
+        backend=resolved_backend,
+        backend_id=backend_id,
+        backend_closed=handle_backend_closed,
     )
     _HANDLE = handle
-    handle.ui_url = local_session_url() or handle.ui_url
+    backend_ui = getattr(resolved_backend, 'ui_url', None)
+    if isinstance(backend_ui, str) and backend_ui:
+        handle.ui_url = backend_ui
     if callable(getattr(provider, 'get_tracer', None)):
-        _bind_global_provider(provider)
+        bind_global_provider(provider)
     _start_periodic_flush(handle)
     _log.info(
-        'трейсинг Phoenix включён',
+        f'трейсинг {display} включён',
         extra={
-            'project': resolved.project_name,
-            'endpoint': resolved.traces_url,
-            'batch': resolved.batch,
-            'batch_schedule_delay_ms': resolved.batch_schedule_delay_ms,
+            'backend': backend_id,
+            'project': handle.project_name,
+            'endpoint': handle.endpoint,
+            'batch': policy.batch,
+            'batch_schedule_delay_ms': policy.batch_schedule_delay_ms,
             'instrumented': list(instrumented),
         },
     )
+    return handle
+
+
+def _describe_backend(backend: Any, policy: TracingPolicy, backend_id: str) -> ExporterDescriptor:
+    """Получить описание exporter'а у backend'а; при сбое — нейтральный fallback."""
+    describe = getattr(backend, 'describe_exporter', None)
+    if callable(describe):
+        descriptor = describe(policy)
+        if isinstance(descriptor, ExporterDescriptor):
+            return descriptor
+    return ExporterDescriptor(
+        endpoint=policy.endpoint,
+        display_name=_backend_label(backend),
+        project_name=policy.project_name,
+        ui_url=policy.ui_url,
+        backend_id=backend_id,
+    )
+
+
+async def _fail_setup(  # noqa: PLR0913 - единая точка обработки сбоя настройки
+    policy: TracingPolicy,
+    backend: Any,
+    descriptor: ExporterDescriptor,
+    display: str,
+    backend_id: str,
+    exc: BaseException,
+    *,
+    health: Any = None,
+    provider: Any = None,
+    instrumentors: list[Any] | None = None,
+    context: str,
+    backend_closed: bool = False,
+) -> TracingHandle:
+    """Обработать сбой настройки по `required` и вернуть выключенный handle."""
+    for instrumentor in tuple(instrumentors or ()):
+        _safe_uninstrument(instrumentor)
+    if provider is not None:
+        await _dispose_provider(provider, flush_timeout_ms=policy.flush_timeout_ms, context=context)
+    handle = _disabled(
+        policy,
+        display,
+        backend_id,
+        str(exc) or type(exc).__name__,
+        health=health,
+        descriptor=descriptor,
+        backend=backend,
+        backend_closed=backend_closed,
+    )
+    await _close_handle_backend(handle, context=context)
+    if policy.required:
+        if isinstance(exc, TracingNotInstalledError):
+            _log.fatal(
+                'пакеты трейсинга не установлены при required=True',
+                extra={'package': exc.package, 'purpose': exc.purpose},
+            )
+        else:
+            _log.fatal(
+                'инициализация трейсинга не удалась при required=True',
+                extra={'backend': backend_id, 'reason': context, 'error_type': type(exc).__name__},
+                exc_info=True,
+            )
+        raise exc
+    if isinstance(exc, TracingNotInstalledError):
+        _log.error(
+            'пакеты трейсинга не установлены, трейсинг выключен',
+            extra={'backend': backend_id, 'package': exc.package, 'purpose': exc.purpose},
+        )
+    else:
+        _log.error(
+            'инициализация трейсинга не удалась, трейсинг выключен',
+            extra={'backend': backend_id, 'reason': context, 'error_type': type(exc).__name__},
+            exc_info=True,
+        )
     return handle
 
 
@@ -304,9 +495,8 @@ async def shutdown_tracing() -> None:
     """Дожать буфер спанов и снять инструментацию.
 
     Обязательный шаг при `batch=True`: незавершённый батч иначе теряется.
-    Восстанавливает прежние уровни логгеров экспортёра и снимает только
-    инструментаторы, включённые этим слоем. Вызовы при выключенном трейсинге
-    безопасны.
+    Восстанавливает прежние уровни логгеров exporter'а и снимает только
+    инструментаторы, включённые этим слоем.
     """
     global _HANDLE  # noqa: PLW0603 - состояние слоя одно на процесс
 
@@ -314,77 +504,28 @@ async def shutdown_tracing() -> None:
     _HANDLE = None
     if handle is None:
         return
-    await _shutdown_handle(handle, restore_logs=True, close_collector=handle.enabled, context='shutdown')
+    await _shutdown_handle(handle, restore_logs=True, close_backend=True, context='shutdown')
     if handle.enabled:
-        _log.info('трейсинг Phoenix остановлен', extra={'project': handle.project_name})
+        display = _backend_label(handle.backend)
+        _log.info(f'трейсинг {display} остановлен', extra={'project': handle.project_name})
 
 
 async def _shutdown_handle(
     handle: TracingHandle,
     *,
     restore_logs: bool,
-    close_collector: bool,
+    close_backend: bool,
     context: str,
 ) -> None:
-    """Остановить провайдер, таймер, инструментаторы и мост для одного handle."""
+    """Остановить провайдер, таймер, инструментаторы, backend и мост."""
     _stop_periodic_flush(handle)
     await _dispose_provider(handle.provider, flush_timeout_ms=_handle_flush_timeout(handle), context=context)
     _uninstrument(handle)
     if restore_logs:
         _restore_exporter_logs(handle)
-    _GLOBAL_BRIDGE.bind(None)
-    if close_collector:
-        await close_local_collector()
-
-
-async def _dispose_provider(provider: Any, *, flush_timeout_ms: int | None, context: str) -> None:
-    """Дожать и остановить провайдер, не подменяя исходную ошибку сбоем закрытия."""
-    if provider is None:
-        return
-    flush = getattr(provider, 'force_flush', None)
-    if callable(flush):
-        try:
-            if flush_timeout_ms is not None:
-                await asyncio.to_thread(flush, flush_timeout_ms)
-            else:
-                await asyncio.to_thread(flush)
-        except Exception as exc:  # noqa: BLE001 - остановка трейсинга не должна ронять сценарий
-            _log.warning(
-                'flush трейсов при остановке не удался',
-                extra={'reason': context, 'error_type': type(exc).__name__},
-            )
-    shutdown = getattr(provider, 'shutdown', None)
-    if callable(shutdown):
-        try:
-            await asyncio.to_thread(shutdown)
-        except Exception as exc:  # noqa: BLE001 - остановка трейсинга не должна ронять сценарий
-            _log.warning(
-                'остановка провайдера трейсинга не удалась',
-                extra={'reason': context, 'error_type': type(exc).__name__},
-            )
-
-
-def _handle_timeout(config: PhoenixTracingConfig) -> int | None:
-    """Вернуть таймаут flush для конфига инициализации."""
-    return config.flush_timeout_ms
-
-
-def _bind_global_provider(provider: Any) -> None:
-    """Привязать совместимый глобальный мост к активному провайдеру слоя."""
-    try:
-        from opentelemetry import trace as trace_api  # noqa: PLC0415 - опциональная зависимость
-
-        current = trace_api.get_tracer_provider()
-        if current is _GLOBAL_BRIDGE:
-            _GLOBAL_BRIDGE.bind(provider)
-            return
-        if isinstance(current, trace_api.ProxyTracerProvider):
-            trace_api.set_tracer_provider(cast('Any', _GLOBAL_BRIDGE))
-            _GLOBAL_BRIDGE.bind(provider)
-            return
-        _log.debug('глобальный OTel-провайдер занят внешним кодом: мост не установлен')
-    except Exception as exc:  # noqa: BLE001 - совместимый мост не должен ломать инициализацию
-        _log.debug('глобальный мост трейсинга не установлен', extra={'error_type': type(exc).__name__})
+    clear_global_provider()
+    if close_backend:
+        await _close_handle_backend(handle, context=context)
 
 
 def flush_tracing(timeout_millis: int | None = None) -> Future[bool] | None:
@@ -392,19 +533,13 @@ def flush_tracing(timeout_millis: int | None = None) -> Future[bool] | None:
 
     Вызывается после фиксации терминального статуса запуска: спаны завершённого
     запуска уходят раньше, чем пользователь увидит ответ. Вызов не блокирует
-    вызывающий поток: `force_flush` ограничивает только экспортёр (на мёртвом
-    коллекторе один вызов ≈9–10 секунд), поэтому работа идёт в отдельном потоке,
-    а финализация запуска не ждёт сеть.
+    вызывающий поток; работа идёт в отдельном потоке, одно задание за раз.
 
     Args:
-        timeout_millis: Таймаут дожатия; `None` — `flush_timeout_ms` из конфига
-            активного handle. Установленный `BatchSpanProcessor` таймаут
-            игнорирует, поэтому `True` от `force_flush` не доказывает доставку.
+        timeout_millis: Таймаут дожатия; `None` — `flush_timeout_ms` политики.
 
     Returns:
-        `Future` с результатом flush'а; `None`, если flush не запланирован:
-        трейсинг выключен, провайдера нет или предыдущий flush ещё выполняется.
-        Задание одно за раз: мёртвый коллектор не должен копить экспортёры.
+        `Future` с результатом flush'а; `None`, если flush не запланирован.
     """
     handle = _HANDLE
     if handle is None or not handle.enabled or handle.provider is None:
@@ -443,8 +578,6 @@ def _run_flush(provider: Any, timeout: int | None) -> bool:
         return False
     finally:
         _FLUSH_GATE.release()
-    # Результат `force_flush` не доказывает доставку: таймаут игнорируется,
-    # при провале экспорта возвращается `True`. Пишем факт вызова, не успех.
     _log.debug(
         'flush трейсов завершён',
         extra={'duration_ms': _elapsed_ms(started), 'timeout_ms': timeout, 'result': bool(result)},
@@ -456,305 +589,144 @@ def _flush_executor() -> ThreadPoolExecutor:
     """Вернуть исполнитель точечных flush'ей (создаётся при первом вызове)."""
     global _FLUSH_EXECUTOR  # noqa: PLW0603 - один исполнитель на процесс
     if _FLUSH_EXECUTOR is None:
-        _FLUSH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='phoenix-flush')
+        _FLUSH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='tracing-flush')
     return _FLUSH_EXECUTOR
 
 
-def _start_periodic_flush(handle: TracingHandle) -> None:
-    """Запустить фоновый таймер flush, если он включён конфигом.
-
-    Таймер — страховка, а не основной путь: `BatchSpanProcessor` экспортирует
-    сам. Поток, а не `asyncio.Task`: состояние слоя глобально для процесса, а
-    задачи вызывающих сторон живут в разных event loop'ах.
-    """
-    config = handle.config
-    if config is None or config.periodic_flush_interval_ms <= 0:
-        return
-    provider = handle.provider
-    if not handle.enabled or provider is None:
-        return
-    interval = config.periodic_flush_interval_ms / 1000
-    timeout = config.flush_timeout_ms
-    stop = threading.Event()
-
-    def _loop() -> None:
-        while not stop.wait(interval):
-            started = time.monotonic()
-            try:
-                provider.force_flush(timeout_millis=timeout)
-            except Exception as exc:  # noqa: BLE001 - фоновый flush не роняет сценарий
-                _log.warning(
-                    'периодический flush трейсов не удался',
-                    extra={
-                        'reason': 'periodic_flush_error',
-                        'error_type': type(exc).__name__,
-                        'duration_ms': _elapsed_ms(started),
-                    },
-                )
-            else:
-                _log.debug(
-                    'периодический flush трейсов завершён',
-                    extra={'duration_ms': _elapsed_ms(started), 'interval_ms': config.periodic_flush_interval_ms},
-                )
-
-    thread = threading.Thread(target=_loop, name='phoenix-trace-flush', daemon=True)
-    handle.flush_stop = stop
-    handle.flush_thread = thread
-    thread.start()
-
-
-def _stop_periodic_flush(handle: TracingHandle | None) -> None:
-    """Остановить таймер до `provider.shutdown`.
-
-    Иначе тик может уйти в уже закрытый провайдер и вернуть `False` в журнал,
-    который примут за дефект.
-    """
-    if handle is None:
-        return
-    stop, thread = handle.flush_stop, handle.flush_thread
-    handle.flush_stop = None
-    handle.flush_thread = None
-    if stop is not None:
-        stop.set()
-    if thread is not None and thread.is_alive():
-        join_timeout = max((handle.config.flush_timeout_ms if handle.config is not None else 1000) / 1000, 1.0)
-        thread.join(timeout=join_timeout)
-
-
-def _handle_flush_timeout(handle: TracingHandle) -> int | None:
-    """Вернуть таймаут дожатия из конфига активного handle."""
-    return handle.config.flush_timeout_ms if handle.config is not None else None
-
-
-def _elapsed_ms(started: float) -> float:
-    """Перевести монотонное время в миллисекунды для лога длительности."""
-    return round((time.monotonic() - started) * 1000, 3)
-
-
 def current_handle() -> TracingHandle | None:
-    """Вернуть текущее состояние слоя трейсинга.
-
-    Returns:
-        Handle либо `None`, если `setup_tracing` ещё не вызывался.
-    """
+    """Вернуть текущее состояние слоя трейсинга либо `None`."""
     return _HANDLE
 
 
 def is_tracing_enabled() -> bool:
-    """Проверить, включён ли экспорт трейсов.
-
-    Returns:
-        `True`, если спаны уходят в коллектор.
-    """
+    """Проверить, включён ли экспорт трейсов."""
     return _HANDLE is not None and _HANDLE.enabled
 
 
-async def _ensure_collector(config: PhoenixTracingConfig) -> CollectorHealth | None:
-    """Проверить коллектор и при необходимости поднять локальный инстанс.
-
-    Args:
-        config: Конфиг трейсинга.
-
-    Returns:
-        Результат проверки либо `None`, если проверка отключена.
-
-    Raises:
-        TracingNotInstalledError: Если `autostart` включён, а пакет `arize-phoenix`
-            не установлен и `required=True`.
-    """
-    if not config.probe:
-        return None
-
-    health = await check_collector(config)
-    if health.available or not config.autostart:
-        return health
-
-    _log.info('коллектор не найден, поднимаем локальный Phoenix', extra={'port': config.autostart_port})
-    try:
-        return await launch_local_collector(config)
-    except TracingNotInstalledError as exc:
-        if config.required:
-            _log.error(
-                'пакет arize-phoenix не установлен: локальный коллектор не запущен',
-                extra={'package': exc.package, 'autostart': True},
-            )
-            raise
-        _log.warning(
-            'локальный запуск Phoenix невозможен: пакет не установлен',
-            extra={'package': exc.package},
-        )
-        return CollectorHealth(endpoint=health.endpoint, available=False, detail=str(exc))
+def capture_content_enabled() -> bool:
+    """Вернуть действующую политику записи контента промптов в спаны."""
+    handle = _HANDLE
+    if handle is not None and handle.enabled and handle.config is not None:
+        return bool(getattr(handle.config, 'capture_content', False))
+    loader = _DEFAULT_CONTENT_LOADER
+    if loader is not None:
+        try:
+            return bool(loader())
+        except Exception as exc:  # noqa: BLE001 - политика контента не должна ронять сборку промпта
+            _log.debug('не удалось прочитать политику контента', extra={'error_type': type(exc).__name__})
+    return False
 
 
-@contextlib.contextmanager
-def _scoped_env(updates: dict[str, str]) -> Any:
-    """Временно выставить переменные окружения и вернуть прежние значения.
-
-    Экспортёр читает `OTEL_EXPORTER_OTLP_CERTIFICATE` и период батча только в
-    конструкторе; после `register()` глобальное окружение процесса не должно
-    оставаться изменённым, иначе следующие настройки/тесты видят чужой след.
-    """
-    previous = {name: os.environ.get(name) for name in updates}
-    os.environ.update(updates)
-    try:
-        yield
-    finally:
-        for name, old in previous.items():
-            if old is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = old
-
-
-@contextlib.contextmanager
-def _schedule_delay_scope(config: PhoenixTracingConfig) -> Any:
-    """Передать период батча в `register()` через scoped env и восстановить окружение.
-
-    `phoenix.otel.register()` создаёт `BatchSpanProcessor` внутри и не принимает
-    `schedule_delay_millis`, поэтому период читается SDK из
-    `OTEL_BSP_SCHEDULE_DELAY` в момент конструирования процессора. Явная внешняя
-    переменная сохраняет приоритет и не перезаписывается; выставленное нами
-    значение восстанавливается сразу после `register()`.
-    """
-    if not config.batch:
-        yield
-        return
-    desired = str(config.batch_schedule_delay_ms)
+def _resolve_schedule_delay(policy: TracingPolicy) -> int | None:
+    """Вернуть период батча с учётом явной стандартной env-переменной."""
+    desired = str(policy.batch_schedule_delay_ms)
     current = os.environ.get(SCHEDULE_DELAY_ENV)
-    if current is not None and current.strip() != desired:
+    if current is not None and current.strip() and current.strip() != desired:
         _log.warning(
             'период экспорта батча задан переменной окружения, конфиг не применён',
-            extra={'env_value': current, 'batch_schedule_delay_ms': config.batch_schedule_delay_ms},
+            extra={'env_value': current, 'batch_schedule_delay_ms': policy.batch_schedule_delay_ms},
         )
-        yield
-        return
-    previous = current
-    os.environ[SCHEDULE_DELAY_ENV] = desired
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(SCHEDULE_DELAY_ENV, None)
-        else:
-            os.environ[SCHEDULE_DELAY_ENV] = previous
+        return None
+    return policy.batch_schedule_delay_ms
 
 
-def _register_provider(config: PhoenixTracingConfig) -> Any:
-    """Создать tracer provider Phoenix.
+def _resource_attributes(policy: TracingPolicy, descriptor: ExporterDescriptor) -> Any:
+    """Собрать OTel-ресурс с метками окружения и backend-атрибутами."""
+    from opentelemetry.sdk.resources import Resource  # noqa: PLC0415 - ленивый импорт OTel
 
-    Провайдер принадлежит только этому слою: `register()` вызывается с
-    `set_global_tracer_provider=False`, `auto_instrument=False` (инструментаторы
-    подключает `_instrument` с проектным `TraceConfig`), а CA и период батча
-    подставляются в env лишь на время конструирования экспортёра.
+    version = RuntimeEnvConfig.load().version.strip() or DEFAULT_SERVICE_VERSION
+    base = {
+        'deployment.environment': detect_profile().value,
+        'service.name': policy.service_name,
+        'service.version': version,
+    }
+    return Resource.create({**dict(descriptor.resource_attributes), **base})
 
-    Args:
-        config: Конфиг трейсинга.
 
-    Returns:
-        Зарегистрированный `TracerProvider`.
+def _build_pipeline_exporter(policy: TracingPolicy, backend: Any, descriptor: ExporterDescriptor) -> Any:
+    """Подготовить exporter адаптера и обернуть его в обязательный pipeline.
 
-    Raises:
-        TracingNotInstalledError: Если не установлен `arize-phoenix-otel`.
-        TracingError: Если CA-сертификат нечитаем или источники конфликтуют.
+    Semantic mapping адаптера выполняется первым, затем маскирование; при
+    `mask_spans=True` адаптер не может вернуть необёрнутый exporter.
     """
-    try:
-        from phoenix.otel import register  # noqa: PLC0415 - ленивый импорт опционального пакета
-    except ImportError as exc:
-        raise TracingNotInstalledError('arize-phoenix-otel', 'экспорта трейсов в Phoenix') from exc
+    prepare = getattr(backend, 'prepare_exporter', None) or getattr(backend, 'build_exporter', None)
+    if not callable(prepare):
+        raise TracingError(f'backend {_backend_id(backend, policy)!r} не умеет готовить exporter')
+    plan = prepare(policy, descriptor)
+    if isinstance(plan, ExporterPlan):
+        exporter = plan.exporter
+        semantic_mapping = plan.semantic_mapping
+    else:
+        exporter = plan
+        semantic_mapping = None
+    if semantic_mapping is None:
+        mapper = getattr(backend, 'semantic_mapping', None)
+        if callable(mapper):
+            candidate = mapper()
+            if callable(candidate):
+                semantic_mapping = candidate
+    if not callable(getattr(exporter, 'export', None)):
+        raise TracingError(f'backend {_backend_id(backend, policy)!r} вернул некорректный exporter')
+    if policy.mask_spans:
+        return MaskingSpanExporter(exporter, semantic_mapping=semantic_mapping)
+    if semantic_mapping is not None:
+        return SemanticMappingSpanExporter(exporter, semantic_mapping)
+    return exporter
 
-    resolution = resolve_ca_certificate(config.ca_certificate)
-    if resolution.error is not None:
-        raise TracingError(resolution.detail or f'CA-сертификат Phoenix: {resolution.error}')
-    env_updates: dict[str, str] = {}
-    if resolution.path is not None:
-        # Экспортёр читает стандартный OTLP-путь; health-check и feedback обязаны
-        # доверять тому же файлу, поэтому значение синхронизировано resolver'ом.
-        env_updates[OTEL_CA_CERTIFICATE_ENV] = resolution.path
-    with _scoped_env(env_updates), _schedule_delay_scope(config):
-        provider = register(
-            endpoint=config.traces_url,
-            project_name=config.project_name,
-            protocol=config.protocol,
-            batch=config.batch,
-            headers=dict(config.headers) or None,
-            api_key=config.api_key.get_secret_value() if config.api_key else None,
-            auto_instrument=False,
-            set_global_tracer_provider=False,
-            config=_trace_config(config),
-            # Окружение стенда в спанах: без него prod и локальный коллектор неразличимы.
-            resource=_resource_attributes(config),
-            # Логи ведём сами: register печатает конфигурацию в stdout без маскирования.
-            verbose=False,
+
+def _register_provider(
+    config_or_policy: Any, backend: Any | None = None, descriptor: ExporterDescriptor | None = None
+) -> Any:
+    """Создать `TracerProvider` с процессором и exporter'ом адаптера.
+
+    Поддерживает как нейтральный вызов `(policy, backend, descriptor)`, так и
+    совместимый одноаргументный вызов с конфигом, у которого есть
+    `to_tracing_setup()`.
+    """
+    if backend is None:
+        policy, resolved_backend = _coerce_setup(config_or_policy, None)
+        if resolved_backend is None:
+            raise TracingError('backend не настроен для трейсинга')
+        resolved_descriptor = _describe_backend(resolved_backend, policy, _backend_id(resolved_backend, policy))
+    else:
+        policy = (
+            config_or_policy
+            if isinstance(config_or_policy, TracingPolicy)
+            else policy_from_config_like(config_or_policy)
         )
-    if config.mask_spans:
-        try:
-            attach_masking_exporter(provider)
-        except Exception:
-            # Провайдер уже создал экспортёр/поток; без маскирования экспорт
-            # недопустим, поэтому закрываем его до отказа настройки.
-            with contextlib.suppress(Exception):
-                shutdown = getattr(provider, 'shutdown', None)
-                if callable(shutdown):
-                    shutdown()
-            raise
+        resolved_backend = backend
+        resolved_descriptor = descriptor or _describe_backend(
+            resolved_backend, policy, _backend_id(resolved_backend, policy)
+        )
+
+    exporter = _build_pipeline_exporter(policy, resolved_backend, resolved_descriptor)
+    resource = _resource_attributes(policy, resolved_descriptor)
+    try:
+        from openinference.instrumentation import TracerProvider as OpenInferenceTracerProvider  # noqa: PLC0415 - OpenInference-обёртка
+    except ImportError:
+        from opentelemetry.sdk.trace import TracerProvider  # noqa: PLC0415 - базовый fallback
+
+        provider: Any = TracerProvider(resource=resource)
+    else:
+        provider = OpenInferenceTracerProvider(config=_trace_config(policy), resource=resource)
+
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor  # noqa: PLC0415 - ленивый импорт OTel
+
+    if policy.batch:
+        processor: Any = BatchSpanProcessor(exporter, schedule_delay_millis=_resolve_schedule_delay(policy))
+    else:
+        processor = SimpleSpanProcessor(exporter)
+    provider.add_span_processor(processor)
     return provider
 
 
-def _resource_attributes(config: PhoenixTracingConfig) -> Any:
-    """Собрать OTel-ресурс с метками окружения.
-
-    `deployment.environment` берётся из процесса (`APP_ENV`), а не из конфига:
-    профиль — граница запуска, и второй источник разошёлся бы с набором
-    прочитанных dotenv-файлов. Имя сервиса (`sisyphus-<роль>`) задаёт стенд через
-    `PHOENIX_SERVICE_NAME`: процесс не угадывает свою роль. В ресурс попадают
-    только метки стенда — `user_id`, `run_id` и тексты относятся к атрибутам
-    спанов, а не к ресурсу.
-
-    Args:
-        config: Конфиг трейсинга.
-
-    Returns:
-        `Resource` для `phoenix.otel.register`.
-    """
-    from opentelemetry.sdk.resources import Resource  # noqa: PLC0415 - рядом с ленивым импортом phoenix
-
-    version = RuntimeEnvConfig.load().version.strip() or DEFAULT_SERVICE_VERSION
-    return Resource.create(
-        {
-            'deployment.environment': detect_profile().value,
-            'service.name': config.service_name,
-            'service.version': version,
-        }
-    )
-
-
 def _instrument(  # noqa: C901 - явная ветка auto-инструментаторов с cleanup при ошибке
-    config: PhoenixTracingConfig,
+    config: Any,
     provider: Any,
     *,
     sink: list[Any] | None = None,
 ) -> tuple[str, ...]:
-    """Включить инструментаторы OpenInference с проектным `TraceConfig`.
-
-    `auto_instrument` не передаётся в `phoenix.otel.register`: его auto-режим
-    вызывает `instrument(tracer_provider=...)` без `config`, из-за чего скрытие
-    контента не применяется, а `instrument_langchain=False` не соблюдается.
-    Entry points группы `openinference_instrumentor` инструментируются здесь
-    явно с `config=_trace_config(config)`; LangChain обрабатывается отдельно и
-    пропускается в auto-цикле, если он выключен.
-
-    Args:
-        config: Конфиг трейсинга.
-        provider: Tracer provider, к которому привязываются спаны.
-        sink: Необязательный список, куда складываются включённые инструментаторы
-            для последующего `shutdown_tracing`.
-
-    Returns:
-        Имена включённых инструментаторов.
-
-    Raises:
-        TracingNotInstalledError: Если не установлен `openinference-instrumentation-langchain`.
-    """
+    """Включить инструментаторы OpenInference с проектным `TraceConfig`."""
     trace_config = _trace_config(config)
     enabled: list[str] = []
     instrumentors: list[Any] = sink if sink is not None else []
@@ -841,14 +813,7 @@ def _safe_uninstrument(instrumentor: Any) -> None:
 
 
 def _langchain_instrumentor() -> Any:
-    """Вернуть инструментатор LangChain.
-
-    Returns:
-        Экземпляр `LangChainInstrumentor` (синглтон внутри OpenInference).
-
-    Raises:
-        TracingNotInstalledError: Если пакет инструментации не установлен.
-    """
+    """Вернуть инструментатор LangChain либо поднять `TracingNotInstalledError`."""
     try:
         from openinference.instrumentation.langchain import (  # noqa: PLC0415 - ленивый импорт
             LangChainInstrumentor,
@@ -860,91 +825,68 @@ def _langchain_instrumentor() -> Any:
     return LangChainInstrumentor()
 
 
-def _trace_config(config: PhoenixTracingConfig) -> Any:
-    """Собрать `TraceConfig` OpenInference по настройкам приватности.
-
-    Args:
-        config: Конфиг трейсинга.
-
-    Returns:
-        `TraceConfig` со скрытием содержимого при `capture_content=False`.
-    """
+def _trace_config(config: Any) -> Any:
+    """Собрать `TraceConfig` OpenInference по настройкам приватности."""
     from openinference.instrumentation import TraceConfig  # noqa: PLC0415 - ленивый импорт
 
-    if config.capture_content:
+    if config is not None and getattr(config, 'capture_content', False):
         return TraceConfig()
     return TraceConfig(hide_inputs=True, hide_outputs=True, hide_input_messages=True, hide_output_messages=True)
 
 
 def _disabled(
-    config: PhoenixTracingConfig,
+    policy: TracingPolicy,
+    display: str,
+    backend_id: str,
     reason: str,
     *,
-    health: CollectorHealth | None = None,
+    health: Any = None,
+    descriptor: ExporterDescriptor | None = None,
+    backend: Any = None,
+    backend_closed: bool = False,
 ) -> TracingHandle:
-    """Собрать handle выключенного трейсинга.
-
-    Args:
-        config: Конфиг трейсинга.
-        reason: Причина отключения.
-        health: Результат проверки коллектора, если она выполнялась.
-
-    Returns:
-        Handle с `enabled=False`.
-    """
+    """Собрать handle выключенного трейсинга."""
+    project = (
+        (descriptor.project_name if descriptor is not None else '') or policy.project_name or policy.backend or display
+    )
+    endpoint = (descriptor.endpoint if descriptor is not None else '') or policy.endpoint
+    ui_url = descriptor.ui_url if descriptor is not None else policy.ui_url
     return TracingHandle(
         enabled=False,
-        project_name=config.project_name,
-        endpoint=config.traces_url,
+        project_name=project,
+        endpoint=endpoint,
+        ui_url=ui_url,
         reason=reason,
         health=health,
+        config=policy,
+        backend=backend,
+        backend_id=backend_id,
+        backend_closed=backend_closed,
     )
 
 
-def _autostart_hint(config: PhoenixTracingConfig) -> str:
-    """Подсказка, как поднять коллектор.
-
-    Args:
-        config: Конфиг трейсинга.
-
-    Returns:
-        Строка с подсказкой для локального или удалённого сценария.
-    """
-    if not config.is_local:
-        return 'проверьте доступность удалённого Phoenix и PHOENIX_COLLECTOR_ENDPOINT'
-    return 'запустите `docker compose up phoenix` либо включите PHOENIX_AUTOSTART=true'
-
-
-def _quiet_exporter_logs(config: PhoenixTracingConfig) -> dict[str, int]:
-    """Приглушить логи OTLP-экспортёра и вернуть прежние уровни для восстановления.
-
-    Нужно на случай, когда коллектор отваливается уже после старта: экспортёр
-    пишет ошибку на каждую неудачную отправку батча. Имена логгеров и уровень
-    задаются в `config/tracing.toml`. Прежние уровни сохраняются, чтобы
-    `shutdown_tracing`/пересборка не оставляли чужой процессный след.
-
-    Args:
-        config: Конфиг трейсинга.
-
-    Returns:
-        Отображение имени логгера в прежний числовой уровень.
-    """
-    level = config.exporter_log_level_value
-    previous: dict[str, int] = {}
-    try:
-        for name in config.exporter_loggers:
-            logger = logging.getLogger(name)
-            previous[name] = logger.level
-            logger.setLevel(level)
-    except Exception:
-        for name, old_level in previous.items():
-            logging.getLogger(name).setLevel(old_level)
-        raise
-    return previous
+def _autostart_hint(backend: Any, policy: TracingPolicy) -> str:
+    """Вернуть подсказку backend'а по недоступному коллектору."""
+    hint = getattr(backend, 'autostart_hint', None)
+    if callable(hint):
+        try:
+            value = hint(policy)
+            if isinstance(value, str) and value:
+                return value
+        except Exception as exc:  # noqa: BLE001 - подсказка не должна ломать деградацию
+            _log.debug('подсказка backend не получена', extra={'error_type': type(exc).__name__})
+    return 'проверьте доступность коллектора и настройки трейсинга'
 
 
-def _restore_exporter_logs(handle: TracingHandle) -> None:
-    """Вернуть логгерам экспортёра уровни, которые были до приглушения."""
-    for name, level in handle.quiet_logger_levels.items():
-        logging.getLogger(name).setLevel(level)
-    handle.quiet_logger_levels.clear()
+__all__ = [
+    'SCHEDULE_DELAY_ENV',
+    'SERVICE_VERSION_ENV',
+    'TracingHandle',
+    'capture_content_enabled',
+    'current_handle',
+    'flush_tracing',
+    'is_tracing_enabled',
+    'set_default_backend_resolver',
+    'setup_tracing',
+    'shutdown_tracing',
+]

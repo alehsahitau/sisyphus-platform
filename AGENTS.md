@@ -141,6 +141,11 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
   `docs/arch/deployment.md`). Make-цели с POSIX-скриптами (`db-*`,
   `check-fast`, `db-backup`, `db-restore`) на Windows без `sh` в PATH сами
   выполняются в WSL, а compose внутри WSL — `docker.exe` хоста.
+- **POSIX-скрипты в CRLF-дереве.** На NTFS tracked `*.sh` в рабочем дереве
+  могут оказаться с CRLF, и WSL `sh` падает на `\r` (`not found`). Не коммить
+  CRLF-нормализацию и не переписывай script ради обхода: используй LF-checkout
+  (`.gitattributes`) либо на время запуска сними `\r` во временной копии,
+  восстанови исходный файл и проверь чистый `git status`.
 - **Сетевой `git` — только `git.exe`.** WSL-`git` в этом окружении не умеет
   `fetch`/`push`; локальные `add`/`commit`/`diff` работают и в WSL. Чтение PR,
   issue и CI, а также правка тела PR и запись файлов в ветку идут через
@@ -385,6 +390,11 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   валидации → `failed` без движения watermark; Forget All/epoch → `discarded`;
   `update_paused` → defer. `memory.updated` (`artifact_type=memory_revision`,
   `artifact_id=revision_id`) публикуется идемпотентно только после commit.
+- **Скрытые системные спеки.** `skill_curator` — ephemeral/system-only куратор
+  пользовательских скиллов без tools/ФС/skills/memory/subagents;
+  `speculative_fork_assistant` — system-only read-only спека спекулятивных
+  веток без side-effect/HITL/MCP и пользовательских скиллов. Обе не входят в
+  UI-каталог и доступны только системному сценарию.
 - **Пользовательские правки и удаления — закон:** куратор их не откатывает и не
   восстанавливает удалённое без нового явного упоминания. `read_paused` скрывает
   память только от агента (файлы/история/куратор остаются); `update_paused`
@@ -605,6 +615,25 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   `product_memory_enabled` при выключенном мастере — декларации и не ошибка.
 - `DATABASE_URL` — PostgreSQL DSN (`postgresql://...`; `+asyncpg`/`+psycopg`
   нормализуются в `psycopg`-conninfo). Отдельного UI-секрета больше нет.
+- Наблюдаемость: `ObservabilityConfig` (`OBSERVABILITY_*`) — нейтральный выбор
+  backend'а (`phoenix`/`langfuse`/`mlflow`/`opik`); явный `OBSERVABILITY_*`
+  сильнее legacy `PhoenixTracingConfig` (`PHOENIX_*`, `config/tracing*.toml`),
+  а ошибка в нём не откатывается к Phoenix. Добавление backend'а — SPI
+  `src/infrastructure/observability`, не правка домена/агентов.
+- Секреты: `SecretsVaultConfig` (`SECRETS_VAULT_*`) и KEK только из env
+  (`SISYPHUS_SECRETS_KEK_V<N>`, `SISYPHUS_SECRETS_KEK_ACTIVE`); в `prod`
+  отсутствие валидного активного KEK — fail-closed на границе запуска.
+  Пользовательские LLM/MCP-ключи хранятся как непрозрачные `secret_refs`
+  (`app.run_inputs.secret_refs`), а не открытым текстом в настройках/логах;
+  ротация — `scripts/ops/rotate_secrets_kek.py`.
+- Триггеры и `LISTEN/NOTIFY`: `ListenNotifyConfig` (`LISTEN_NOTIFY_*`,
+  мастер-флаг `enabled=false`, в `prod` включённый режим требует секрет);
+  пользовательские cron/interval/event-триггеры и unattended-HITL описаны в
+  `docs/arch/src_application_triggers.md`. Слушатель UI — опциональный
+  `pg_notify` с polling fallback, не обязательный транспорт.
+- Куратор скиллов: `FILE_MEMORY_SKILL_CURATOR_*` / `DECISION_MODELS_SKILL_AUTOMODE_*`
+  (по умолчанию выключены) — backend-предложения и ручной запуск; отдельного
+  продуктового экрана настроек куратора/автономии на платформе нет.
 
 ## 5. БД
 
@@ -689,6 +718,11 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
 - E2E без PostgreSQL/миграций, при живом чужом lease или занятом порте 8913 не
   пропускается молча: `make.exe test-ui` передаёт `--require-ui`, где skip = fail.
   Он проверяет submit → lease → журнал → финал → reload → историю, а не только рендеринг.
+- **Новая user-таблица — seed для удаления.** Таблица, добавленная в
+  `db/catalog.toml` и `account_data_registry`, должна получить seed-строку в
+  `tests/integration/test_postgres_account_data.py` (с проверкой удаления A и
+  сохранности sentinel-данных B). Иначе `make check` зелёный, а `make check-db`
+  падает на инвентаризации только в интеграционном контуре.
 - Новая миграция сначала применяется к локальной dev-БД (`make.exe db-setup`),
   затем запускаются E2E и полный гейт: E2E работает на `sisyphus_dev`, и
   устаревшая схема даёт падения не по коду (например, accept читает новую
@@ -830,6 +864,13 @@ UI-процесс (`make reflex-run`) только принимает запус
   агентов скрыт при одном варианте (`show_agent_switcher = len(agent_options) > 1`;
   платформенный каталог — `assistant`, плюс `support_assistant` при включённом
   флаге).
+- **`disabled` у `rx.segmented_control.root` — только через `custom_attrs`.**
+  В Reflex 0.12.1 `SegmentedControlRoot` не объявляет prop `disabled`, поэтому
+  `disabled=...` попадает в CSS-объект (`css: {disabled: ...}`), а не в
+  DOM-атрибут. Передавай `custom_attrs={'disabled': <Var>}` (сохраняя
+  `aria-label`/`data-*`) и проверяй структурным тестом дерева рендера, что
+  `disabled` есть в props и отсутствует в `css`; обычная проверка подстроки
+  `'disabled'` даёт ложный положительный результат.
 - **Геометрия и приёмочные ловушки UI** (Radix-тултипы, ghost-кнопки в
   скроллящихся контейнерах, замеры `scrollWidth`/`clientWidth`,
   `getBoundingClientRect` вместо `locator.bounding_box`) — канон в
@@ -937,6 +978,8 @@ UI-процесс (`make reflex-run`) только принимает запус
   `devtools/sync/sync_rules.toml` (исключения, переименования, адаптации,
   кластеры владения, модели, лексикон и разрешённый провенанс), состояние
   последнего среза — `devtools/sync/sync_state.toml`.
+- Организационный процесс синка и ревью-гейты зафиксированы в skill
+  `.skills/sync-sisyphus/SKILL.md`.
 - Рабочий порядок: `status` → `plan` → `snapshot`/`briefs` → перенос по
   кластерам с worker/reviewer-брифами → `verify` и затронутые `gates` →
   `domain-trace` и `db-check` → зелёные гейты → `mirror` → `record`.

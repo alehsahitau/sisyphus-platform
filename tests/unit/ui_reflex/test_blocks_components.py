@@ -74,6 +74,16 @@ def test_message_bubble_renders_without_chat_state() -> None:
     assert 'data-message-text' in rendered
 
 
+def test_message_bubble_markdown_disables_raw_html() -> None:
+    """Ответ ассистента — markdown без rehypeRaw: HTML из текста не исполняется."""
+    # Act
+    rendered = _markup(message_bubble({'role': 'assistant', 'text': '<script>alert(1)</script>'}))
+
+    # Assert
+    assert 'ReactMarkdown' in rendered
+    assert 'rehypeRaw' not in rendered
+
+
 def test_message_bubble_appends_passed_feedback_row() -> None:
     """Переданный ряд оценок становится действием ответа и не меняет разметку."""
     # Arrange

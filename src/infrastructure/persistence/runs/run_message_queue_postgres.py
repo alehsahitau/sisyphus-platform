@@ -175,6 +175,23 @@ class PostgresRunMessageQueue:
                 await record_history(bound)
         return _to_message(row)
 
+    async def find_by_idempotency(self, run_id: str, idempotency_key: str) -> QueuedRunMessage | None:
+        """Вернуть сообщение по ключу идемпотентности; после redaction — отказ."""
+        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f'SELECT {_COLUMNS}, redacted_at FROM app.run_messages WHERE run_id = %s AND idempotency_key = %s',
+                (run_id, idempotency_key),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        if row.get('redacted_at') is not None:
+            raise InvalidCommandError(
+                'Сообщение уже обработано: после завершения запуска повтор ключа не возвращает исходный текст.',
+                details={'reason': 'message_redacted'},
+            )
+        return _to_message(row)
+
     async def count_pending(self, run_id: str) -> int:
         """Сколько сообщений ещё не доставлено."""
         async with self._pool.connection() as conn, conn.cursor() as cur:

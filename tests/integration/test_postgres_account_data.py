@@ -119,6 +119,11 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
         ),
     )
     await cur.execute(
+        'INSERT INTO app.user_autonomy_settings (user_id, mode) VALUES (%s, %s)',
+        (ids['user'], 'high'),
+    )
+    await _seed_vault_and_skills(cur, ids)
+    await cur.execute(
         'INSERT INTO app.conversations (conversation_id, user_id, thread_id, title) VALUES (%s, %s, %s, %s)',
         (ids['conversation'], ids['user'], ids['thread'], 'seed'),
     )
@@ -159,9 +164,10 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
         (ids['run'], f'{ids["run"]}-e0'),
     )
     await cur.execute(
-        "INSERT INTO app.run_metrics (run_id, agent_id, status) VALUES (%s, 'agent', 'completed')",
-        (ids['run'],),
+        'INSERT INTO app.run_metrics (run_id, agent_id, status) VALUES (%s, %s, %s)',
+        (ids['run'], 'agent', 'completed'),
     )
+    await _seed_routing_and_triggers(cur, ids)
     await cur.execute(
         'INSERT INTO app.proposals '
         '(proposal_id, run_id, conversation_id, user_id, profile_id, section, before_text, after_text, '
@@ -240,6 +246,85 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
         '(research_task_id, user_id, title, question, agent_id, status, run_id, conversation_id) '
         "VALUES (%s, %s, 'seed research', 'seed question', 'research_assistant', 'completed', %s, %s)",
         (ids['research_task'], ids['user'], ids['run'], ids['conversation']),
+    )
+
+
+async def _seed_vault_and_skills(cur: Any, ids: dict[str, str]) -> None:
+    """Засеять Secret Vault и control plane куратора скиллов."""
+    await cur.execute(
+        'INSERT INTO app.user_secrets '
+        '(secret_id, user_id, scope, binding_key, display_hint, ciphertext, nonce, wrapped_dek, kek_version) '
+        "VALUES (%s, %s, 'llm_provider', %s, 'seed', %s, %s, %s, 1)",
+        (
+            f'{ids["user"]}-secret',
+            ids['user'],
+            f'llm.{ids["tag"]}',
+            b'ciphertext',
+            b'0' * 12,
+            b'wrapped',
+        ),
+    )
+    await cur.execute(
+        'INSERT INTO app.skill_curator_state (user_id) VALUES (%s)',
+        (ids['user'],),
+    )
+    await cur.execute(
+        'INSERT INTO app.skill_curation_jobs (job_id, user_id, "trigger", status, finished_at) '
+        "VALUES (%s, %s, 'manual', 'completed', NOW())",
+        (str(uuid4()), ids['user']),
+    )
+    await cur.execute(
+        'INSERT INTO app.skill_proposals '
+        '(proposal_id, user_id, kind, status, proposed_fingerprint, dedupe_key, object_key) '
+        "VALUES (%s, %s, 'create', 'pending', %s, %s, %s)",
+        (
+            str(uuid4()),
+            ids['user'],
+            f'fp-{ids["tag"]}',
+            f'dedupe-{ids["tag"]}',
+            f'users/{ids["user"]}/skill_proposals/{ids["tag"]}.json',
+        ),
+    )
+
+
+async def _seed_routing_and_triggers(cur: Any, ids: dict[str, str]) -> None:
+    """Засеять triage-предложения, fork-группы и пользовательские триггеры."""
+    await cur.execute(
+        'INSERT INTO app.steer_branch_proposals '
+        '(proposal_id, user_id, conversation_id, run_id, content, idempotency_key, content_fingerprint, status) '
+        "VALUES (%s, %s, %s, %s, 'seed', %s, 'fingerprint', 'pending')",
+        (
+            str(uuid4()),
+            ids['user'],
+            ids['conversation'],
+            ids['run'],
+            f'steer-{ids["tag"]}',
+        ),
+    )
+    fork_group_id = str(uuid4())
+    await cur.execute(
+        'INSERT INTO app.fork_groups '
+        '(group_id, user_id, source_conversation_id, source_run_id, kind, status, suggestion) '
+        "VALUES (%s, %s, %s, %s, 'speculative', 'running', 'speculative_auto_fork')",
+        (fork_group_id, ids['user'], ids['conversation'], f'{ids["run"]}-fork'),
+    )
+    await cur.execute(
+        'INSERT INTO app.fork_group_branches '
+        '(branch_id, group_id, branch_index, conversation_id, run_id, strategy) '
+        "VALUES (%s, %s, 0, %s, %s, 'direct')",
+        (str(uuid4()), fork_group_id, ids['conversation'], f'{ids["run"]}-branch'),
+    )
+    await cur.execute(
+        'INSERT INTO app.user_triggers '
+        '(trigger_id, user_id, name, kind, schedule_type, cron_expr, timezone, payload_json) '
+        "VALUES (%s, %s, %s, 'memory_curation', 'cron', '0 3 * * 1', 'UTC', '{}'::jsonb)",
+        (f'{ids["run"]}-trigger', ids['user'], f'seed-trigger-{ids["tag"]}'),
+    )
+    await cur.execute(
+        'INSERT INTO app.trigger_runs '
+        '(trigger_run_id, trigger_id, user_id, scheduled_for, status) '
+        "VALUES (%s, %s, %s, NOW(), 'completed')",
+        (f'{ids["run"]}-trigger-run', f'{ids["run"]}-trigger', ids['user']),
     )
 
 

@@ -24,6 +24,7 @@ from src.ui_reflex.chat.watcher import (
 )
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE
 from src.ui_reflex.projection.status import ConnectionStatus
+from src.ui_reflex.runtime import notify_runtime
 
 __all__ = ['_ConversationWatchPort', 'watch_conversation']
 
@@ -224,6 +225,7 @@ async def watch_conversation(state: Any, *, policy: Any, follower_policy: Any) -
         follower_policy=follower_policy,
         locale=locale,
     )
+    notify_runtime.request_sync()
     watcher = ConversationWatcher(
         port=port,
         conversation_id=conversation_id,
@@ -231,6 +233,7 @@ async def watch_conversation(state: Any, *, policy: Any, follower_policy: Any) -
         poll_interval=policy.poll_interval_seconds,
         reconnect_max_interval=policy.reconnect_max_interval_seconds,
         locale=locale,
+        reconcile_interval=notify_runtime.active_reconcile_interval,
     )
     _log.debug(
         'reflex: наблюдение за разговором запущено',

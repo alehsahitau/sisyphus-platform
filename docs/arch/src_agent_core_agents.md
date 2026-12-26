@@ -13,6 +13,10 @@ src/agent_core/agents/
 │   ├── attempts.py            # ToolAttemptMiddleware: номер попытки внутри retry
 │   ├── model_retry.py         # ModelRetryMiddleware
 │   ├── model_fallback.py      # ModelFallbackMiddleware (+ validate_fallback_privacy)
+│   ├── prompt_caching.py      # PromptCacheMiddleware: system/tools Anthropic + prompt_cache_key OpenAI
+│   ├── anchor_index.py        # AnchorIndexExtractor: детерминированные якоря сжимаемой истории
+│   ├── memory_flush.py        # MemoryFlushPort + компактная заметка pre-compaction flush
+│   ├── gearshift.py           # GearshiftMiddleware: переключение модели/effort по передачам
 │   ├── summarization.py       # ContextEditSummarizationMiddleware (deepagents, backend offload)
 │   ├── context_editing.py     # ContextEditingMiddleware (очистка старых ToolMessage/аргументов)
 │   ├── context_budget.py      # пороги контекста от окна модели и общий token counter
@@ -95,7 +99,8 @@ builder'ы берут числовые дефолты из `CAPABILITY_DEFAULTS`
      здесь даже при builder-позиции выше), `ReasoningEffortMiddleware`;
   8. `SkillsMiddleware` (при непустом `capabilities.skills`; контент —
      [src_agent_core_skills](src_agent_core_skills.md));
-  9. prompt-caching middleware провайдеров;
+  9. prompt-caching slot `AnthropicPromptCachingMiddleware` (встроенный
+     deepagents заменён нашим `PromptCacheMiddleware` по `.name`);
   10. `MemoryMiddleware` (при `capabilities.memory`);
   11. `HumanInTheLoopMiddleware` (при `interrupt_on`; replacement на месте);
   12. `UnsupportedContentMiddleware`;
@@ -108,6 +113,39 @@ builder'ы берут числовые дефолты из `CAPABILITY_DEFAULTS`
 после блока ретраев, в profile-слоте; `AgentToolPolicy` — до
 `HumanInTheLoop`; `HumanInTheLoop` — в tail deepagents, а не до
 `AgentToolPolicy`. Сборщики не воспроизводят core-стек вручную.
+
+### CognitiveGearshift и reasoning-передача
+
+`GearshiftMiddleware` (`middlewares/gearshift.py`) добавляется composition
+root'ом в `extra_middleware` при `DECISION_MODELS_GEARSHIFT_ENABLED` и получает
+узкую `GearshiftPolicy` (пороги `Score`, интервал классификации, dwell,
+`max_shifts`, `breaker_repeats`, effort-уровни), `DecisionModelGuard` и
+частичную карту `models_by_gear`. Middleware активна только если в
+`RunnableConfig.configurable` пришёл auto-запрос модели/effort и непустой
+`gearshift_gear` (`low|standard|high`); иначе она no-op и классификатор не
+вызывает. Состояние `gearshift`/`gearshift_effort` — JSON-примитивы
+(ступень, счётчики вызовов, флаги breaker, `run_id`, хэши сигнатур в окне 4) без
+Pydantic-моделей и без текста сообщений/аргументов инструментов, поэтому
+`JsonPlusSerializer` пишет и читает его без предупреждений. `abefore_model`
+учитывает вызовы модели, запускает вопрос `Score` `complexity` (в `state`
+уходит только обрезанный до 2000 символов пользовательский текст с маркером
+обрезки), двигает передачу максимум на одну ступень с dwell/лимитом, а
+детерминированный Semantic Circuit Breaker по повтору хэшированных сигнатур
+ответов/инструментов открывает breaker, один раз поднимает ступень до `high`
+при доступной модели/effort и блокирует классификатор до нового
+`HumanMessage`. Любой сбой/не-OK/невалидный `Score` не меняет передачу и
+пишет WARNING без payload; `awrap_model_call` подставляет модель ступени
+только для auto-модели. Синхронный `before_model` безопасно инициализирует
+состояние без классификатора.
+
+`ReasoningEffortMiddleware` (`harness/reasoning.py`) перед run-level
+`configurable['reasoning']` читает `request.state['gearshift_effort']`: непустое
+значение передачи имеет приоритет (включая `'auto'`, снимающее прежний
+run-level override), а пустое/отсутствующее возвращает прежнее поведение.
+Проверка capability модели и мягкий пропуск неподдерживаемого уровня
+сохраняются для обоих путей; при выборе другой модели передачи проверка
+применяется уже к ней, потому что `ReasoningEffortMiddleware` стоит в
+profile-слое после custom `GearshiftMiddleware`.
 
 Потоковые `message.delta`/`reasoning.delta` проходят границу
 `AgentHandle.astream`: `sanitize_stream_message` вырезает `<think>`-блоки в
@@ -219,15 +257,21 @@ builder'ы берут числовые дефолты из `CAPABILITY_DEFAULTS`
   `usage_metadata` последней модели; Anthropic получает `chars_per_token=3.3`.
 - `create_context_editing_middleware` строит `ContextEditingMiddleware` с
   `ClearToolUsesEdit`: `trigger = max(1, int(max_input_tokens *
-  context_editing_trigger_fraction))`, `keep = context_editing_keep`,
-  `clear_tool_inputs=True` (аргументы исходного tool call очищаются вместе с
-  результатом) и `exclude_tools = interrupt_on ∪ capabilities.side_effect_tools`.
+  context_editing_trigger_fraction))`, `keep = context_editing_keep`
+  (дефолты `CapabilityDefaults`: `0.35` и `3`), `clear_tool_inputs=True`
+  (аргументы исходного tool call очищаются вместе с результатом) и
+  `exclude_tools = interrupt_on ∪ capabilities.side_effect_tools`.
   Результаты HITL и side-effect инструментов не трогаются. Тот же
   `ClearToolUsesEdit` передаётся в `ContextEditSummarizationMiddleware`: перед
   проверкой 80%-порога суммаризации он пробует очистить старые tool results на
   копии запроса и, если порог опустился ниже, не сжимает историю целиком. Слой
   не добавляется без известного окна модели или при `context_editing=False`.
-  Контракт проверяет `tests/unit/agent_core/test_context_budget.py`.
+  Серверный Anthropic `context_management`/`clear_tool_uses_20250919` не
+  включается: поле есть в pinned `langchain-anthropic`, но per-request override
+  и совместимость с шлюзами/прокси не подтверждены; контракт — клиентский
+  `ClearToolUsesEdit`. Контракт проверяют
+  `tests/unit/agent_core/test_context_budget.py`,
+  `test_summarization_compaction.py`.
 - `build_ollama` выставляет `ChatOllama.profile = {'max_input_tokens': num_ctx}`
   до кэширования, поэтому локальная модель тоже получает token-aware окно.
 - Субагент не наследует `context_window`, `reasoning_capability` и
@@ -239,6 +283,66 @@ builder'ы берут числовые дефолты из `CAPABILITY_DEFAULTS`
   `resolve_with_runtime`; валидация требует
   `summarization_keep_fraction < summarization_trigger_fraction` и `keep >= 1`.
   Значения по умолчанию не дублируются в `config/agents.toml`.
+
+### Cache-aware compaction, AnchorIndex и tail_mode
+
+- **AnchorIndex.** `AnchorIndexExtractor` (`middlewares/anchor_index.py`,
+  чистый Python без LLM) до вызова суммаризатора регулярками извлекает из
+  сжимаемой части истории: UUID (`run_id`, `conversation_id`, `proposal_id`,
+  `trigger_id`, `secret_id` и голые UUID), VFS/S3-пути (`/skills/`, `/memory/`,
+  `/memories/`, `/product-memory/`, `/input/`, `/conversation_history/`,
+  `users/<id>/...`), URL, коды ошибок/`snake_case` и числовые ограничения
+  (даты, единицы, лимиты). Результат дедуплицирован, сортируется по категории
+  и значению, ограничен `200` якорями/`300` символами на якорь/`12000`
+  символами блока и детерминированно помечает обрезку.
+- **Три блока сводки.** `ContextEditSummarizationMiddleware._create_summary`/
+  `_acreate_summary` оборачивают LLM-сводку в `[ANCHOR_INDEX]` (дословный
+  детерминированный список, не перефразируется моделью), `[SESSION_SUMMARY]`
+  (дефолтный промпт требует разделы «Цель», «Решения», «Открытые вопросы»,
+  «Мутации» и сохраняет media-reference addendum deepagents) и `[RECOVERY_HINT]`
+  (детали остались в истории/сообщениях и сохранённом файле истории; для поиска
+  названий диалогов доступен `session_search`, но он не ищет по содержимому
+  сообщений). Offload/media-механика и `_summarization_event` deepagents не
+  меняются; якоря считаются по полному `messages_to_summarize` до обрезки
+  промпта.
+- **`tail_mode`.** `AgentCapabilities.tail_mode` (`'legacy' | 'lean'`, дефолт
+  `'lean'`), `min_tail_user_messages=2` пробрасываются в суммаризатор. В
+  `lean` дословный хвост ограничивается бюджетом
+  `clamp(0.025 * max_input_tokens, 4000, 20000)` (без окна — fallback `8000`),
+  но не расширяется сверх `keep`; последние `min_tail_user_messages` реальных
+  `HumanMessage` (кроме индекса 0, иначе один длинный ход навсегда блокировал бы
+  сжатие) сохраняются дословно даже сверх бюджета. Внутри хвоста старые
+  `ToolMessage` заменяются однострочным стабом
+  `[tool_result collapsed: <tool_name> status=<ok|error>]`; результаты
+  последнего `AIMessage.tool_calls` и сообщения с media-ссылками остаются
+  целыми. `legacy` сохраняет прежние cutoff/partition без стабов.
+- **MemoryFlush.** `memory_flush_enabled` (дефолт `True`) и
+  `memory_flush_lead_fraction` (дефолт `0.05`) в `AgentCapabilities` задают
+  soft-порог `summarization_trigger_fraction - lead` (или
+  `summarization_trigger * (1 - lead)` в сообщениях). На нём
+  `ContextEditSummarizationMiddleware` один раз на `(user_id, thread_id, run_id)`
+  (LRU `256`) строит детерминированную компактную заметку из сжимаемых
+  сообщений и отдаёт её узкому порту `MemoryFlushPort`/`MemoryFlushRequest`
+  (`MiddlewareDependencies.memory_flush`); `agent_core` не обращается к
+  БД/S3. `user_id`/`run_id`/`thread_id` берутся из `configurable` запуска.
+  Ошибка/таймаут порта — `WARNING` с `event=memory_flush_failed` без текста
+  заметки, ход продолжается; отсутствие порта/владельца/выключенный флаг —
+  no-op. Пустая заметка не расходует однократную попытку run.
+- **`prepare_ahead`.** `AgentCapabilities.prepare_ahead_enabled` (дефолт
+  `False`) на `0.85 * compaction_trigger` запускает фоновую задачу подготовки
+  черновика (отдельного `auxiliary.compression` в репозитории нет — fallback на
+  модель суммаризации, включая настроенный `summarization_provider`, без
+  agent-prompt reuse). Кэш — LRU `64` по `(user_id, thread_id)` с lock;
+  черновик применяется только если не изменился SHA-256 отпечаток всего
+  диапазона (длина, `id`/роль/контент/tool-поля каждого сообщения), поэтому
+  замена или перестановка средних сообщений инвалидирует черновик. При росте
+  истории cutoff сдвигается, поэтому устаревший черновик часто игнорируется —
+  это безопасное ограничение, а не ошибка. Фоновая задача запускается в чистом
+  `contextvars.Context()` (без наследования `_AGENT_CALL`/config родителя),
+  одновременно выполняется не более `4` задач; `cancel_prepare_ahead()` отменяет
+  незавершённые, а done-callback снимает pending-слот при отмене/ошибке. Ошибки
+  задач пишут `WARNING` (`prepare_ahead_failed`), не роняют run и не
+  повторяются для того же диапазона; checkpoint state не меняется.
 
 ### Мелкие инварианты
 
@@ -365,6 +469,46 @@ metadata не читает — он приходит только через `tr
   (`cache_control`, `prompt_cache_key`, session affinity); локальный слой
   пишет `WARNING`/`ERROR` о попытках и сохраняет privacy guard `Local → Cloud`.
 
+## Prompt caching
+
+`PromptCacheMiddleware` (`middlewares/prompt_caching.py`) применяет политику
+prompt caching через `wrap_model_call`/`awrap_model_call` на копии запроса
+(`request.override(...)`), не мутируя исходный. Имя слота совпадает со
+встроенным `AnthropicPromptCachingMiddleware` deepagents: `create_deep_agent`
+заменяет его по `.name`, поэтому встроенный слой не добавляет `cache_control`
+в `model_settings` и не помечает хвост истории. Корневой агент получает
+middleware через `MiddlewareDependencies.extra_middleware`
+(`src/bootstrap/factories/prompt_caching.py`), вложенные `SubAgentSpec` —
+через `with_prompt_cache_subagents` в `extra_middleware` своих capabilities;
+general-purpose субагент наследует слот по имени.
+
+- Семейство модели определяется по `get_model_provider`/`get_model_identifier`
+  (`models/identity.py`), `_llm_type` и имени класса без сети.
+- `auto`: Anthropic/Claude — `anthropic_ephemeral`; OpenAI/OpenAI-compatible —
+  `openai_cache_key`; неподдерживаемые провайдеры — no-op. Явные режимы
+  применяются только к своему семейству, `off` выключает слой.
+- `anthropic_ephemeral`: `cache_control={'type':'ephemeral','ttl':...}`
+  добавляется к последнему текстовому блоку system-сообщения и последнему
+  определению инструмента (`BaseTool.extras`; Anthropic-словарь — копией;
+  OpenAI-словари и прочие форматы не меняются), если приблизительный размер
+  стабильного префикса `system+tools` достигает `prompt_cache_min_tokens`.
+  Повторный вызов идемпотентен, существующий `cache_control` не перезаписывается.
+- `openai_cache_key`: в `model_settings` добавляется
+  `prompt_cache_key = sha256(f'{user_id}:{thread_id}:{prefix_fingerprint}')[:32]`
+  (32 hex); `user_id`/`thread_id` берутся из `get_config()['configurable']`,
+  без них ключ не ставится. Отпечаток считается только по стабильному
+  `system+tools` без пользовательских сообщений; существующий ключ
+  (`model_settings`, `model_kwargs`, `extra_body`) сохраняется.
+- `prompt_cache_user_prefix_enabled=False` по умолчанию: сообщения истории,
+  `memory_context` и пользовательские документы не получают `cache_control`.
+  Opt-in помечает только завершённый `AIMessage`-блок как границу
+  пользовательского префикса и никогда не помечает `HumanMessage`.
+- Ошибка определения модели или построения запроса — fail-open: `WARNING` с
+  `error_type` без payload, обработчик получает исходный запрос. Настройки
+  берутся из `ProviderHarnessSection` выбранной модели; санитизация
+  `ModelFallbackMiddleware` при смене модели продолжает действовать, а
+  middleware применяет стратегию к фактической модели попытки.
+
 ## Саб-агенты
 
 `subagents.py` не импортирует `factory` в рантайме: `build_agent_at_depth`
@@ -473,6 +617,12 @@ metadata не читает — он приходит только через `tr
 | `search_memory` | read-only | `optional` | активные файлы памяти (`MemoryWorkspaceService`) |
 | `propose_memory_note` | write только в inbox | `side-effect` | `MemoryInboxService`, куратор активирует отдельно |
 | `propose_support_issue` | write (HITL при publisher) | `side-effect` | черновик обращения + подтверждение |
+| `session_search` | read-only | `optional` | `ConversationReadModelPort.search_conversations_by_title` |
+
+`session_search` (`bootstrap/tools/session_search_tool.py`) ищет только названия
+неудалённых диалогов владельца (включая `research`) через envelope
+`conversation_titles`/`untrusted_data`; содержимое сообщений не читается и
+`user_id` берётся из `RunnableConfig.configurable`.
 
 Внутри `ToolRetryMiddleware` стоит `ToolAttemptMiddleware`: он видит каждую
 попытку, которую библиотека иначе скрывает, и передаёт номер через
@@ -523,11 +673,26 @@ LangGraph прерывается до записи, executor создаёт dura
 
 - `tests/unit/agent_core/` — сборка, порядок middleware,
   fallback, наследование deps/инструментов (без `defer_loading`), бюджеты;
+- `tests/unit/agent_core/test_prompt_caching_middleware.py` — режимы и
+  семейства prompt caching, TTL/порог, system/tools, ключ OpenAI, opt-in
+  пользовательского префикса, fail-open и замена слота deepagents;
+- `tests/unit/bootstrap/test_prompt_caching_wiring.py` — harness-секции,
+  рекурсивная раздача middleware саб-агентам и привязка в composition root;
 - `tests/unit/agent_core/test_product_agent.py` — общий агент, HITL после
   раскрытия скиллом, `tool_search` при MCP-выключателе;
 - `tests/unit/agent_core/test_context_budget.py` — общий backend графа и
   суммаризатора, token-aware суммаризация, context editing и сохранение
   HITL-результатов;
+- `tests/unit/agent_core/test_anchor_index.py` — детерминированный
+  AnchorIndex, лимиты, дедупликация и три блока сводки без перефразирования
+  якорей LLM;
+- `tests/unit/agent_core/test_summarization_compaction.py` — lean/legacy хвост,
+  clamp-бюджет, защита последних HumanMessage, стабы ToolMessage и media,
+  memoryFlush и prepare ahead (устаревание/ошибки/изоляция/LRU);
+- `tests/unit/agent_core/test_memory_flush_note.py`,
+  `tests/unit/infrastructure/test_memory_flush_adapter.py`,
+  `tests/unit/bootstrap/test_memory_flush_wiring.py` — заметка, inbox-адаптер
+  (owner, сканер C1, лимит, ошибки без PII) и feature-gated проводка;
 - `tests/unit/agent_core/test_critical_rubric.py` — матрица триггеров,
   фиксированная рубрика, ревизия при `max_iterations=2`, деградация грейдера,
   HITL/resume, флаг, шаг бюджета и отсутствие PII в логах;
@@ -550,5 +715,10 @@ LangGraph прерывается до записи, executor создаёт dura
 - `tests/unit/test_registry_and_ui_orchestration.py` — продуктовые спеки;
 - `tests/unit/test_loop_guard.py` — порог, ключи и полный envelope
   `loop_detected`;
+- `tests/unit/agent_core/test_gearshift_middleware.py` — CognitiveGearshift:
+  активация/no-op, плановые сдвиги с dwell/лимитом, Semantic Circuit Breaker
+  без классификатора, JSON-состояние и реальный граф с подменой модели/
+  `reasoning_effort`; `tests/unit/agent_core/test_reasoning_middleware.py` —
+  приоритет `gearshift_effort`, `auto`/пусто и capability-проверка;
 - `tests/unit/test_degraded_signal.py`, `test_run_executor.py` — деградация и
   goal-predicate.

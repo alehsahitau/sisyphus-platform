@@ -68,7 +68,7 @@ async def test_decision_requeues_run_when_batch_complete(make_client, auth_heade
     assert body['status_message'].startswith('Вызов внешнего инструмента подтверждён.')
     assert body['resume'] == {'requested': True, 'status': 'requeued'}
     assert resume.calls[0].decisions == ({'type': 'approve'},)
-    assert resume.calls[0].run_secrets is None
+    assert not hasattr(resume.calls[0], 'run_secrets')
 
 
 async def test_decision_returns_same_result_on_repeat(make_client, auth_headers) -> None:

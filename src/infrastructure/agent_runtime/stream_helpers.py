@@ -344,9 +344,9 @@ def _run_span_attributes(  # noqa: C901, PLR0912, PLR0913 - плоский на�
                 attributes.setdefault(f'run.{key}', value)
     if not usage:
         return attributes
-    for key in ('input_tokens', 'output_tokens', 'total_tokens'):
+    for key in ('input_tokens', 'output_tokens', 'total_tokens', 'cache_read_tokens', 'cache_creation_tokens'):
         tokens = usage.get(key)
-        if isinstance(tokens, int):
+        if isinstance(tokens, int) and not isinstance(tokens, bool):
             attributes[f'run.{key}'] = tokens
     cost = usage.get('cost_usd')
     if isinstance(cost, (int, float)):

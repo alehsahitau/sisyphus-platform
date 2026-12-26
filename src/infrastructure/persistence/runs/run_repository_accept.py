@@ -6,7 +6,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from psycopg.errors import UniqueViolation as UniqueViolationError
-from psycopg.types.json import Jsonb
 
 from src.application.errors import (
     AccountDeletedError,
@@ -17,18 +16,21 @@ from src.application.errors import (
 )
 from src.application.events import RunStatus
 from src.application.runs.policy import BUSY_CONVERSATION_MESSAGE
+from src.infrastructure.persistence.runs.run_input_refs import refs_to_json
 from src.infrastructure.persistence.runs.run_store_postgres import (
     _COLUMNS,
     _to_record,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
     from src.application.runs.dto import RunRecord
+    from src.application.secrets.dto import RunSecretRef
+    from src.infrastructure.persistence.pg_notify import PgNotifyPublisher
 
 
 class _RunAcceptMixin:
@@ -36,16 +38,18 @@ class _RunAcceptMixin:
 
     if TYPE_CHECKING:
         _pool: AsyncConnectionPool[Any]
+        _notify: PgNotifyPublisher | None
 
     async def create(self, run: RunRecord) -> RunRecord:
         """Вставить запуск; при конфликте `idempotency_key` вернуть существующий."""
         sql = f"""
             INSERT INTO app.runs (
                 run_id, conversation_id, thread_id, user_id, agent_id, status,
-                provider, model, reasoning, goal_id, execution_class,
+                provider, model, reasoning, requested_model, requested_reasoning, gearshift_gear,
+                goal_id, execution_class,
                 required_credentials, idempotency_key, attempt, last_seq, created_at, updated_at, trace_id, trace_parent
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (conversation_id, idempotency_key) WHERE idempotency_key IS NOT NULL
             DO NOTHING
             RETURNING {_COLUMNS}
@@ -60,6 +64,9 @@ class _RunAcceptMixin:
             run.provider,
             run.model,
             run.reasoning,
+            run.requested_model or run.model,
+            run.requested_reasoning or run.reasoning,
+            run.gearshift_gear,
             run.goal_id or None,
             run.execution_class,
             list(run.required_credentials),
@@ -71,7 +78,7 @@ class _RunAcceptMixin:
             run.trace_id,
             run.trace_parent,
         )
-        async with self._pool.connection() as conn, conn.cursor() as cur:
+        async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             try:
                 await cur.execute(sql, params)
             except UniqueViolationError as exc:
@@ -86,6 +93,13 @@ class _RunAcceptMixin:
             else:
                 row = await cur.fetchone()
                 if row is not None:
+                    if self._notify is not None:
+                        await self._notify.emit(
+                            cur,
+                            user_id=run.user_id,
+                            kind='run.accepted',
+                            entity_id=str(row['run_id']),
+                        )
                     return _to_record(row)
             if run.idempotency_key is None:
                 raise InvalidCommandError('Запуск с таким идентификатором уже существует.')
@@ -145,7 +159,7 @@ class _RunAcceptMixin:
         *,
         run: RunRecord,
         prompt: str | None,
-        secrets: Mapping[str, str] | None,
+        secret_refs: Sequence[RunSecretRef] | None,
     ) -> None:
         """Записать входной ход; пустой prompt откатывает и сам запуск.
 
@@ -158,10 +172,10 @@ class _RunAcceptMixin:
             raise InvalidCommandError('Входной ход не может быть пустым.', details={'run_id': run.run_id})
         await cur.execute(
             """
-            INSERT INTO app.run_inputs (run_id, prompt, created_at, secrets)
+            INSERT INTO app.run_inputs (run_id, prompt, created_at, secret_refs)
             VALUES (%s, %s, COALESCE(%s, NOW()), %s)
             """,
-            (run.run_id, prompt, run.created_at, Jsonb(dict(secrets)) if secrets else None),
+            (run.run_id, prompt, run.created_at, refs_to_json(secret_refs)),
         )
 
     async def accept_with_input(
@@ -169,7 +183,7 @@ class _RunAcceptMixin:
         *,
         run: RunRecord,
         prompt: str | None,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
         fingerprint: str | None = None,
         conn: AsyncConnection[Any] | None = None,
     ) -> tuple[RunRecord, bool]:
@@ -198,9 +212,21 @@ class _RunAcceptMixin:
             NotFoundError: Разговор удалён владельцем после отправки хода.
         """
         if conn is not None:
-            return await self._accept_with_input(conn, run=run, prompt=prompt, secrets=secrets, fingerprint=fingerprint)
+            return await self._accept_with_input(
+                conn,
+                run=run,
+                prompt=prompt,
+                secret_refs=secret_refs,
+                fingerprint=fingerprint,
+            )
         async with self._pool.connection() as own:
-            return await self._accept_with_input(own, run=run, prompt=prompt, secrets=secrets, fingerprint=fingerprint)
+            return await self._accept_with_input(
+                own,
+                run=run,
+                prompt=prompt,
+                secret_refs=secret_refs,
+                fingerprint=fingerprint,
+            )
 
     async def _accept_with_input(
         self,
@@ -208,17 +234,18 @@ class _RunAcceptMixin:
         *,
         run: RunRecord,
         prompt: str | None,
-        secrets: Mapping[str, str] | None,
+        secret_refs: Sequence[RunSecretRef] | None,
         fingerprint: str | None,
     ) -> tuple[RunRecord, bool]:
         """Выполнить вставку/повтор в транзакции `conn` (собственной или внешней)."""
         sql = f"""
             INSERT INTO app.runs (
                 run_id, conversation_id, thread_id, user_id, agent_id, status,
-                provider, model, reasoning, goal_id, execution_class,
+                provider, model, reasoning, requested_model, requested_reasoning, gearshift_gear,
+                goal_id, execution_class,
                 required_credentials, idempotency_key, command_fingerprint, attempt, last_seq, created_at, updated_at, trace_id, trace_parent
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT DO NOTHING
             RETURNING {_COLUMNS}
         """
@@ -232,6 +259,9 @@ class _RunAcceptMixin:
             run.provider,
             run.model,
             run.reasoning,
+            run.requested_model or run.model,
+            run.requested_reasoning or run.reasoning,
+            run.gearshift_gear,
             run.goal_id or None,
             run.execution_class,
             list(run.required_credentials),
@@ -252,7 +282,14 @@ class _RunAcceptMixin:
             await cur.execute(sql, params)
             row = await cur.fetchone()
             if row is not None:
-                await self._store_input(cur, run=run, prompt=prompt, secrets=secrets)
+                await self._store_input(cur, run=run, prompt=prompt, secret_refs=secret_refs)
+                if self._notify is not None:
+                    await self._notify.emit(
+                        cur,
+                        user_id=run.user_id,
+                        kind='run.accepted',
+                        entity_id=str(row['run_id']),
+                    )
                 return _to_record(row), True
 
             if run.idempotency_key is not None:
@@ -274,12 +311,12 @@ class _RunAcceptMixin:
                                 'idempotency_key': run.idempotency_key,
                             },
                         )
-                    if secrets and existing['status'] == RunStatus.ACCEPTED.value:
-                        # Строка уже под lock: дозапись сериализована с claim,
-                        # после захвата worker сам очищает ключи.
+                    if secret_refs and existing['status'] == RunStatus.ACCEPTED.value:
+                        # Строка уже под lock: дозапись снимка ссылок сериализована
+                        # с claim; значения секретов сюда не попадают.
                         await cur.execute(
-                            'UPDATE app.run_inputs SET secrets = %s WHERE run_id = %s AND secrets IS NULL',
-                            (Jsonb(dict(secrets)), existing['run_id']),
+                            'UPDATE app.run_inputs SET secret_refs = %s WHERE run_id = %s AND secret_refs IS NULL',
+                            (refs_to_json(secret_refs), existing['run_id']),
                         )
                     return _to_record(existing), False
 

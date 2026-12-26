@@ -12,6 +12,8 @@ from src.agent_core.persistence import (
     init_persistence_with_fallback,
 )
 from src.infrastructure.config import StorageConfig
+from src.infrastructure.config.listen_notify import ListenNotifyConfig
+from src.infrastructure.persistence.pg_notify import PgNotifyPublisher
 from src.infrastructure.storage import S3MemoryContentStore, S3ObjectStore
 
 if TYPE_CHECKING:
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
         ProposalRepositoryPort,
         WriteOperationJournalPort,
     )
+    from src.application.autonomy.ports import UserAutonomySettingsRepositoryPort, UserSpendRepositoryPort
     from src.application.conversations.ports import (
         ConversationReadModelPort,
         ConversationRepositoryPort,
@@ -54,7 +57,12 @@ if TYPE_CHECKING:
         RunRepositoryPort,
         TurnAcceptUnitOfWorkPort,
     )
+    from src.application.runs.steer_triage import SteerProposalRepositoryPort
     from src.application.search.ports import WebSearchUsagePort
+    from src.application.secrets.ports import UserSecretRepositoryPort
+    from src.application.skill_curator.ports import SkillCuratorStorePort
+    from src.application.speculative_fork.ports import ForkGroupRepositoryPort
+    from src.application.triggers.ports import UserTriggerRepositoryPort
     from src.domain.ports import UserRepositoryPort
     from src.domain.ports.contracts import ObjectStorePort
 
@@ -65,6 +73,7 @@ from src.infrastructure.persistence import (
     PostgresConversationRepository,
     PostgresConversationShareRepository,
     PostgresDeletedUserSweep,
+    PostgresForkGroupRepository,
     PostgresGoalRepository,
     PostgresMCPAuditRepository,
     PostgresMemoryCurationJobRepository,
@@ -80,10 +89,16 @@ from src.infrastructure.persistence import (
     PostgresRunMessageQueue,
     PostgresRunRepository,
     PostgresSessionRepository,
+    PostgresSkillCuratorRepository,
+    PostgresSteerProposalRepository,
     PostgresTurnAcceptUnitOfWork,
+    PostgresUserAutonomySettingsRepository,
     PostgresUserLLMProviderRepository,
     PostgresUserMCPRepository,
     PostgresUserRepository,
+    PostgresUserSecretRepository,
+    PostgresUserSpendRepository,
+    PostgresUserTriggerRepository,
     PostgresWebSearchUsageRepository,
     PostgresWriteOperationJournal,
 )
@@ -114,6 +129,8 @@ class StorageBundle:
     journal: WriteOperationJournalPort
     runs: RunRepositoryPort
     run_messages: RunMessageQueuePort
+    steer_proposals: SteerProposalRepositoryPort
+    fork_groups: ForkGroupRepositoryPort
     run_events: RunEventStorePort
     finalizer: RunFinalizerPort
     turn_accept_uow: TurnAcceptUnitOfWorkPort
@@ -125,12 +142,17 @@ class StorageBundle:
     user_llm: UserLLMProviderRepositoryPort
     user_mcp: UserMCPRepositoryPort
     mcp_audit: MCPAuditPort
+    user_secrets: UserSecretRepositoryPort
+    autonomy_settings: UserAutonomySettingsRepositoryPort
+    spend: UserSpendRepositoryPort
     #: Внешнее объектное хранилище тяжёлых байтов; `None`, если выключено.
     object_store: ObjectStorePort | None = None
     memory_workspace: MemoryWorkspaceRepositoryPort | None = None
     memory_inbox: MemoryInboxRepositoryPort | None = None
     memory_content: MemoryContentPort | None = None
     memory_curation_jobs: MemoryCurationJobRepositoryPort | None = None
+    user_triggers: UserTriggerRepositoryPort | None = None
+    skill_curator: SkillCuratorStorePort | None = None
 
 
 def build_postgres_storage(
@@ -149,9 +171,11 @@ def build_postgres_storage(
     users = PostgresUserRepository(pool=pool)
     account_data = PostgresAccountData(pool=pool)
     sweep = PostgresDeletedUserSweep(pool=pool)
-    runs_repository = PostgresRunRepository(pool=pool)
+    notify = PgNotifyPublisher.from_config(ListenNotifyConfig.load())
+    runs_repository = PostgresRunRepository(pool=pool, notify=notify)
     turn_accept_uow = PostgresTurnAcceptUnitOfWork(pool=pool, runs=runs_repository)
     memory_workspace_repo = PostgresMemoryWorkspaceRepository(pool=pool)
+    skill_curator_repo = PostgresSkillCuratorRepository(pool=pool)
     return StorageBundle(
         backend='postgres',
         users=users,
@@ -162,14 +186,16 @@ def build_postgres_storage(
         conversation_read_model=PostgresConversationReadModel(pool=pool),
         shares=PostgresConversationShareRepository(pool=pool),
         feedback=PostgresMessageFeedbackRepository(pool=pool),
-        notifications=PostgresNotificationRepository(pool=pool),
+        notifications=PostgresNotificationRepository(pool=pool, notify=notify),
         goals=PostgresGoalRepository(pool=pool),
         proposals=PostgresProposalRepository(pool=pool),
         journal=PostgresWriteOperationJournal(pool=pool),
         runs=runs_repository,
         run_messages=PostgresRunMessageQueue(pool=pool),
-        run_events=PostgresRunEventStore(pool=pool),
-        finalizer=PostgresRunFinalizer(pool=pool),
+        steer_proposals=PostgresSteerProposalRepository(pool=pool),
+        fork_groups=PostgresForkGroupRepository(pool=pool),
+        run_events=PostgresRunEventStore(pool=pool, notify=notify),
+        finalizer=PostgresRunFinalizer(pool=pool, notify=notify),
         turn_accept_uow=turn_accept_uow,
         decision_uow=PostgresProposalDecisionUnitOfWork(pool=pool),
         account_data=account_data,
@@ -179,11 +205,16 @@ def build_postgres_storage(
         user_llm=PostgresUserLLMProviderRepository(pool=pool),
         user_mcp=PostgresUserMCPRepository(pool=pool),
         mcp_audit=PostgresMCPAuditRepository(pool=pool),
+        user_secrets=PostgresUserSecretRepository(pool=pool),
+        autonomy_settings=PostgresUserAutonomySettingsRepository(pool=pool),
+        spend=PostgresUserSpendRepository(pool=pool),
         object_store=object_store,
         memory_workspace=memory_workspace_repo,
         memory_inbox=memory_workspace_repo,
         memory_content=S3MemoryContentStore(storage_config.s3),
         memory_curation_jobs=PostgresMemoryCurationJobRepository(pool=pool),
+        user_triggers=PostgresUserTriggerRepository(pool=pool),
+        skill_curator=skill_curator_repo,
     )
 
 

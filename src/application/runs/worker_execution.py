@@ -36,15 +36,15 @@ from src.application.shared.dto import RunRequest
 from src.application.shared.ports import ResumeRequest, RunSteeringPort
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from typing import Any
 
     from src.application.approvals.ports import ProposalRepositoryPort
     from src.application.events import EventEnvelope, RuntimeEvent
-    from src.application.mcp.ports import MCPRunCredentialPort
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RunMessageQueuePort
+    from src.application.secrets.dto import RunSecretRef
     from src.application.shared.ports import RunExecutorPort, RunResumerPort
 
 _log = logging.getLogger(__name__)
@@ -173,13 +173,6 @@ def _resume_decisions(payload: dict[str, Any] | None) -> tuple[dict[str, str], .
     return tuple(decisions)
 
 
-def _provider_key(secrets: Mapping[str, str], provider: str) -> str:
-    """Достать ключ выбранного провайдера из кратковременных секретов запуска."""
-    if not secrets or not provider:
-        return ''
-    return str(secrets.get(f'llm:{provider}') or '').strip()
-
-
 class _DeltaBuffer:
     """Батчирование `message.delta` перед записью в журнал.
 
@@ -272,7 +265,6 @@ class WorkerExecutionMixin:
     worker_id: str
     _delta_flush_chars: int
     _delta_flush_interval: float
-    _mcp_credentials: MCPRunCredentialPort | None
     _proposals: ProposalRepositoryPort | None
     _id_factory: Callable[[], str]
     _run_messages: RunMessageQueuePort | None
@@ -304,9 +296,9 @@ class WorkerExecutionMixin:
         """Исполнить (или возобновить) один захваченный запуск.
 
         Побочные эффекты: ведёт heartbeat lease, пишет события и терминальный
-        статус через `RunCoordinator`, загружает и сразу очищает кратковременные
-        ключи запуска; при остановке worker'а оставляет запуск `running` до
-        reconcile.
+        статус через `RunCoordinator`, читает непрозрачные `secret_refs` запуска
+        (значения остаются в Secret Vault); при остановке worker'а оставляет
+        запуск `running` до reconcile.
 
         Args:
             record: Запись, возвращённая `claim` (владелец lease).
@@ -355,8 +347,7 @@ class WorkerExecutionMixin:
         heartbeat = asyncio.create_task(
             self._heartbeat_loop(run_id, record.user_id, record.attempt, lost, cancelled, deleted, steer)
         )
-        secrets = await self._load_mcp_credentials(record)
-        provider_api_key = _provider_key(secrets, record.provider)
+        secret_refs = await self._load_secret_refs(record)
         request: RunRequest | None = None
         try:
             checkpoint_resume = bool((record.resume_payload or {}).get(CHECKPOINT_RESUME_MARKER))
@@ -378,8 +369,11 @@ class WorkerExecutionMixin:
                     reasoning=record.reasoning,
                     goal_id=record.goal_id,
                     execution_class=record.execution_class,
-                    provider_api_key=provider_api_key,
+                    secret_refs=secret_refs,
                     resume_from_checkpoint=True,
+                    requested_model=record.requested_model,
+                    requested_reasoning=record.requested_reasoning,
+                    gearshift_gear=record.gearshift_gear,
                 )
                 stream = self._executor.stream(request)
             elif record.resume_payload is not None:
@@ -404,8 +398,11 @@ class WorkerExecutionMixin:
                     reasoning=record.reasoning,
                     goal_id=record.goal_id,
                     execution_class=record.execution_class,
-                    provider_api_key=provider_api_key,
+                    secret_refs=secret_refs,
                     resume_from_checkpoint=True,
+                    requested_model=record.requested_model,
+                    requested_reasoning=record.requested_reasoning,
+                    gearshift_gear=record.gearshift_gear,
                 )
                 stream = self._resumer.resume(
                     ResumeRequest(
@@ -420,9 +417,12 @@ class WorkerExecutionMixin:
                         provider=record.provider,
                         model=record.model,
                         reasoning=record.reasoning,
+                        secret_refs=secret_refs,
                         goal_id=record.goal_id,
                         execution_class=record.execution_class,
-                        provider_api_key=provider_api_key,
+                        requested_model=record.requested_model,
+                        requested_reasoning=record.requested_reasoning,
+                        gearshift_gear=record.gearshift_gear,
                     )
                 )
             else:
@@ -454,7 +454,10 @@ class WorkerExecutionMixin:
                     reasoning=record.reasoning,
                     goal_id=record.goal_id,
                     execution_class=record.execution_class,
-                    provider_api_key=provider_api_key,
+                    secret_refs=secret_refs,
+                    requested_model=record.requested_model,
+                    requested_reasoning=record.requested_reasoning,
+                    gearshift_gear=record.gearshift_gear,
                 )
                 stream = self._executor.stream(request)
 
@@ -881,34 +884,21 @@ class WorkerExecutionMixin:
             for event in events
         )
 
-    async def _load_mcp_credentials(self, record: RunRecord) -> dict[str, str]:
-        """Загрузить кратковременные ключи запуска и сразу очистить их в `app.run_inputs`.
+    async def _load_secret_refs(self, record: RunRecord) -> tuple[RunSecretRef, ...]:
+        """Прочитать непрозрачные ссылки Secret Vault запуска без значений.
 
-        Возвращает копию секретов, чтобы исполнитель взял ключ провайдера, пока
-        worker не удалил строку из БД.
+        Ссылки остаются в `app.run_inputs` до терминала (они не секретны) и
+        передаются исполнителю, который разрешает значение на egress-границе
+        через Vault с проверкой владельца и отзыва.
         """
-        secrets: dict[str, str] = {}
         try:
-            secrets = await self._runs.secrets_for(record.run_id)
-            # `llm:<провайдер>` — ключ модели, а не MCP-сервер: в store серверов
-            # он был бы «неизвестным токеном» и мог быть отдан по имени сервера.
-            mcp_secrets = {key: value for key, value in secrets.items() if not key.startswith('llm:')}
-            if mcp_secrets and self._mcp_credentials is not None:
-                await self._mcp_credentials.load_run(
-                    user_id=record.user_id,
-                    run_id=record.run_id,
-                    secrets=mcp_secrets,
-                )
-        except Exception as exc:  # noqa: BLE001 - ключи не должны блокировать запуск
+            return await self._runs.secret_refs_for(record.run_id)
+        except Exception as exc:  # noqa: BLE001 - сбой чтения ссылок не должен блокировать запуск
             _log.warning(
-                'не удалось загрузить ключи запуска',
+                'не удалось прочитать ссылки секретов запуска',
                 extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
             )
-        finally:
-            # Очистка входа не зависит от успеха загрузки: ключ не должен
-            # оставаться в БД до reconcile/finalize.
-            await self._runs.drop_secrets(record.run_id)
-        return secrets
+            return ()
 
     def _lease(self, record: RunRecord) -> RunLease:
         """Собрать право записи текущей попытки запуска."""

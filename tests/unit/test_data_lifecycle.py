@@ -190,48 +190,30 @@ class _RuntimeCache:
         self.invalidated.append(user_id)
 
 
-class _Credentials:
-    """Фейк сессионных ключей MCP."""
-
-    def __init__(self) -> None:
-        self.users: list[str] = []
-
-    async def clear_server(self, *, user_id: str, server_id: str) -> None:
-        return None
-
-    async def clear_user(self, user_id: str) -> None:
-        self.users.append(user_id)
-
-
 async def test_delete_account_clears_runtime_state_after_removal() -> None:
-    """Удаление аккаунта сбрасывает графы и сессионные ключи пользователя."""
+    """Удаление аккаунта сбрасывает графы пользователя; секреты уходят по реестру/каскаду."""
     data = _DurableAccountData()
     cache = _RuntimeCache()
-    credentials = _Credentials()
     use_case = DeleteAccountUseCase(
         account_data=data,
         ledger=_Ledger(),
         runtime_cache=cache,
-        credentials=credentials,
     )
 
     await use_case.execute(user_id=_USER, actor_user_id=_USER)
 
     assert data.deleted == {_USER}
     assert cache.invalidated == [_USER]
-    assert credentials.users == [_USER]
 
 
 async def test_delete_account_rejection_leaves_runtime_state_untouched() -> None:
     """Чужой аккаунт не удаляется и не сбрасывает кэш владельца."""
     data = _DurableAccountData()
     cache = _RuntimeCache()
-    credentials = _Credentials()
     use_case = DeleteAccountUseCase(
         account_data=data,
         ledger=_Ledger(),
         runtime_cache=cache,
-        credentials=credentials,
     )
 
     with pytest.raises(ForbiddenError):
@@ -239,7 +221,6 @@ async def test_delete_account_rejection_leaves_runtime_state_untouched() -> None
 
     assert data.deleted == set()
     assert cache.invalidated == []
-    assert credentials.users == []
 
 
 async def test_runtime_bind_keeps_file_deletion_ledger(
@@ -261,23 +242,20 @@ async def test_runtime_bind_keeps_file_deletion_ledger(
 
 
 async def test_delete_account_survives_runtime_cache_failure(caplog: pytest.LogCaptureFixture) -> None:
-    """Сбой кэша не отменяет удаление и виден как ERROR, а ключи всё равно чистятся."""
+    """Сбой кэша не отменяет удаление и виден как ERROR."""
     data = _DurableAccountData()
     cache = _RuntimeCache()
     cache.failure = RuntimeError('cache unavailable')
-    credentials = _Credentials()
     use_case = DeleteAccountUseCase(
         account_data=data,
         ledger=_Ledger(),
         runtime_cache=cache,
-        credentials=credentials,
     )
 
     with caplog.at_level(logging.ERROR):
         await use_case.execute(user_id=_USER, actor_user_id=_USER)
 
     assert data.deleted == {_USER}
-    assert credentials.users == [_USER]
     assert any(
         record.levelno == logging.ERROR and record.getMessage() == 'кэш графов удалённого аккаунта не сброшен'
         for record in caplog.records
@@ -358,13 +336,11 @@ async def test_delete_account_refuses_without_durable_storage() -> None:
     """In-memory аккаунт не удаляется: сценарий отказывает, данные не меняются."""
     data = InMemoryAccountData()
     cache = _RuntimeCache()
-    credentials = _Credentials()
     ledger = _Ledger()
     use_case = DeleteAccountUseCase(
         account_data=data,
         ledger=ledger,
         runtime_cache=cache,
-        credentials=credentials,
     )
 
     with pytest.raises(DeletionUnavailableError) as exc_info:
@@ -374,7 +350,6 @@ async def test_delete_account_refuses_without_durable_storage() -> None:
     assert data.deleted == set()
     assert ledger.appended == []
     assert cache.invalidated == []
-    assert credentials.users == []
 
 
 class _FakeStore:

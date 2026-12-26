@@ -27,10 +27,11 @@ from src.application.runs.policy import normalize_required_credentials
 from src.application.runs.ports import RunHeartbeatStatus
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
     from src.application.conversations.dto import FinalReply
     from src.application.runs.ports import RunEventStorePort, RunFinalizerPort, RunRepositoryPort
+    from src.application.secrets.dto import RunSecretRef
 
 # Прикладной слой не импортирует `src.infrastructure`: namespace `src.*` подключается
 # к тому же хендлеру с маскированием в `setup_logging`.
@@ -87,7 +88,7 @@ class RunCoordinator:
         idempotency_key: str | None = None,
         run_id: str | None = None,
         prompt: str | None = None,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
         fingerprint: str | None = None,
         provider: str = '',
         model: str = '',
@@ -95,6 +96,9 @@ class RunCoordinator:
         goal_id: str = '',
         execution_class: str = 'interactive',
         required_credentials: Sequence[str] = (),
+        requested_model: str = '',
+        requested_reasoning: str = '',
+        gearshift_gear: str = '',
     ) -> RunRecord:
         """Сохранить принятый запуск и, если передан `prompt`, его вход.
 
@@ -110,7 +114,7 @@ class RunCoordinator:
             idempotency_key: Ключ повтора команды (повтор вернёт существующий запуск).
             run_id: Явный идентификатор (иначе генерируется).
             prompt: Входной ход; `None` — вход не сохраняется (совместимый путь дозаполнения).
-            secrets: Кратковременные ключи MCP (не входят в fingerprint).
+            secret_refs: Непрозрачные ссылки Secret Vault (не входят в fingerprint).
             fingerprint: Хэш содержимого команды для проверки конфликта ключа.
             provider: Выбранный провайдер; пусто — по умолчанию.
             model: Выбранная модель; пусто — модель профиля.
@@ -118,6 +122,9 @@ class RunCoordinator:
             goal_id: Цель, в рамках которой выпускается запуск.
             execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
             required_credentials: Несекретные имена ключей для resume.
+            requested_model: Запрошенная модель (`'auto'` или явная).
+            requested_reasoning: Запрошенный reasoning (`'auto'` или явный).
+            gearshift_gear: Активная передача CognitiveGearshift (`''`, если нет).
 
         Returns:
             Сохранённая запись запуска.
@@ -139,11 +146,14 @@ class RunCoordinator:
             goal_id=goal_id,
             execution_class=execution_class,
             required_credentials=required_credentials,
+            requested_model=requested_model,
+            requested_reasoning=requested_reasoning,
+            gearshift_gear=gearshift_gear,
         )
         accepted, created = await self._runs.accept_with_input(
             run=record,
             prompt=prompt,
-            secrets=secrets,
+            secret_refs=secret_refs,
             fingerprint=fingerprint,
         )
         if not created:
@@ -168,13 +178,17 @@ class RunCoordinator:
         goal_id: str = '',
         execution_class: str = 'interactive',
         required_credentials: Sequence[str] = (),
+        requested_model: str = '',
+        requested_reasoning: str = '',
+        gearshift_gear: str = '',
     ) -> RunRecord:
         """Собрать запись запуска без записи в хранилище.
 
         `run_id` и время берутся из координатора: внешняя транзакция приёма
         должна вставить запуск и вход под одним идентификатором. Имена
         требуемых ключей нормализуются здесь, чтобы порт получал уже
-        безопасное значение.
+        безопасное значение. Пустые `requested_*` наследуют resolved-выбор,
+        сохраняя совместимость старых вызовов.
         """
         now = self._clock()
         return RunRecord(
@@ -193,7 +207,14 @@ class RunCoordinator:
             idempotency_key=idempotency_key,
             created_at=now,
             updated_at=now,
+            requested_model=requested_model or model,
+            requested_reasoning=requested_reasoning or reasoning,
+            gearshift_gear=gearshift_gear,
         )
+
+    def new_run_id(self) -> str:
+        """Сгенерировать `run_id` до сборки записи (ранний резолв передач)."""
+        return self._id_factory()
 
     async def record(
         self,
@@ -232,32 +253,22 @@ class RunCoordinator:
         *,
         run_id: str,
         prompt: str,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
     ) -> bool:
-        """Сохранить входной ход запуска и кратковременные секреты (MCP-ключи).
+        """Сохранить входной ход запуска и непрозрачные ссылки Secret Vault.
 
         Returns:
             `True`, если вход вставлен; `False`, если он уже существует.
         """
-        return await self._runs.save_input(run_id=run_id, prompt=prompt, now=self._clock(), secrets=secrets)
+        return await self._runs.save_input(run_id=run_id, prompt=prompt, now=self._clock(), secret_refs=secret_refs)
 
     async def input_for(self, run_id: str) -> str | None:
         """Вернуть входной ход запуска либо `None`, если он недоступен."""
         return await self._runs.get_input(run_id)
 
-    async def secrets_for(self, run_id: str) -> dict[str, str]:
-        """Вернуть кратковременные секреты запуска (пусто, если их нет)."""
-        return await self._runs.get_input_secrets(run_id)
-
-    async def drop_secrets(self, run_id: str) -> None:
-        """Очистить секреты запуска сразу после claim (key minimization)."""
-        try:
-            await self._runs.drop_input_secrets(run_id)
-        except Exception as exc:  # noqa: BLE001 - очистка ключей не должна ломать запуск
-            _log.warning(
-                'не удалось очистить секреты запуска',
-                extra={'run_id': run_id, 'error_type': type(exc).__name__},
-            )
+    async def secret_refs_for(self, run_id: str) -> tuple[RunSecretRef, ...]:
+        """Вернуть непрозрачные ссылки Secret Vault запуска (без значений)."""
+        return await self._runs.get_input_secret_refs(run_id)
 
     async def drop_input(self, run_id: str) -> None:
         """Удалить входной ход после терминального статуса (privacy minimization)."""
@@ -277,21 +288,16 @@ class RunCoordinator:
             max_active_per_user=max_active_per_user,
         )
 
-    async def save_secrets(self, run_id: str, secrets: Mapping[str, str]) -> None:
-        """Сохранить ключи перед resume после HITL (не логируются)."""
-        await self._runs.set_input_secrets(run_id, secrets)
-
     async def requeue(
         self,
         run_id: str,
         *,
         decisions: Sequence[dict[str, str]],
-        secrets: Mapping[str, str] | None = None,
     ) -> RunRecord:
         """Вернуть запуск из `awaiting_decision` в очередь на resume с решениями HITL.
 
-        Секреты resume сохраняются той же операцией порта: при отказе перехода
-        они не попадают в хранилище.
+        Ссылки Secret Vault остаются в `app.run_inputs` до терминала: worker
+        повторно разрешит их на resume с проверкой владельца и отзыва.
 
         Raises:
             NotFoundError: Если запуск не найден или уже не ждёт решения.
@@ -300,7 +306,6 @@ class RunCoordinator:
             run_id=run_id,
             decisions=decisions,
             now=self._clock(),
-            secrets=secrets,
         )
         if updated is None:
             raise NotFoundError('Запуск не ожидает решения.', details={'run_id': run_id})

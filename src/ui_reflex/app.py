@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
@@ -23,7 +24,12 @@ from src.infrastructure.config.env import load_env_file
 load_env_file()
 os.environ['SISYPHUS_RUN_EXECUTION_MODE'] = 'worker'
 
-from src.bootstrap import bootstrap_app_container, setup_tracing, shutdown_tracing  # noqa: E402 - bootstrap до первого запроса
+from src.application.errors import SecretsVaultUnavailableError  # noqa: E402 - bootstrap до первого запроса
+from src.bootstrap import (  # noqa: E402 - bootstrap до первого запроса
+    bootstrap_app_container,
+    setup_observability,
+    shutdown_observability,
+)
 from src.infrastructure.logging import get_logger  # noqa: E402 - логгер после загрузки `.env`
 from src.ui_reflex.auth.routes import auth_app  # noqa: E402 - HttpOnly-сессия вне JS
 from src.ui_reflex.auth.state import PrincipalState  # noqa: E402 - principal дочерних состояний
@@ -47,6 +53,9 @@ from src.ui_reflex.design.theme import (  # noqa: E402 - CSS-переменны�
     selection_css,
     shadow_style,
     token_style,
+)
+from src.ui_reflex.runtime.pg_notify_listener import (  # noqa: E402 - слушатель после загрузки `.env`
+    build_pg_notify_listener,
 )
 from src.ui_reflex.workspace.components import workspace_page  # noqa: E402 - shell использует оба state
 from src.ui_reflex.workspace.navigation import (  # noqa: E402 - карта заголовков разделов
@@ -166,27 +175,67 @@ app = rx.App(
 # Coroutine-задачу Reflex планирует через create_task и не ждёт до
 # `startup.complete`, поэтому регистрируем контекстный менеджер.
 async def _startup_runtime() -> None:
-    """Поднять контейнер и инициализировать трейсинг UI.
+    """Поднять контейнер и инициализировать наблюдаемость UI.
 
     UI отправляет accept-спан и передаёт его traceparent запуску; при
-    `PHOENIX_REQUIRED=false` недоступный коллектор даёт выключенный handle и
-    не роняет процесс.
+    `required=false` недоступный коллектор (или выключенная наблюдаемость)
+    даёт выключенный handle и не роняет процесс. В production без валидного
+    KEK Secret Vault старт прекращается с FATAL, чтобы не отвечать отказом на
+    каждый запрос.
     """
-    await bootstrap_app_container()
-    await setup_tracing()
+    try:
+        await bootstrap_app_container()
+    except SecretsVaultUnavailableError as exc:
+        _log.fatal(
+            'ui: Secret Vault недоступен в production',
+            extra={'error_type': type(exc).__name__, 'code': exc.code},
+        )
+        raise
+    await setup_observability()
 
 
 @asynccontextmanager
 async def _bootstrap_lifespan() -> AsyncGenerator[None]:
-    """Дождаться PG-контейнера и трейсинга до старта запросов; закрыть трейсинг на выходе."""
+    """Дождаться PG-контейнера и наблюдаемости до старта запросов; закрыть слой на выходе."""
     try:
         await _startup_runtime()
         yield
     finally:
-        await shutdown_tracing()
+        await shutdown_observability()
 
 
 app.register_lifespan_task(_bootstrap_lifespan)
+
+
+@asynccontextmanager
+async def _notify_lifespan() -> AsyncGenerator[None]:
+    """Поднять UI-слушатель LISTEN/NOTIFY после bootstrap и остановить на выходе.
+
+    Выключенный `LISTEN_NOTIFY_ENABLED` — no-op; недоступный DSN или соединение
+    переводят слушатель в `degraded`, а не останавливают UI: polling остаётся
+    fallback'ом.
+    """
+    listener = build_pg_notify_listener(app)
+    task: asyncio.Task[None] | None = None
+    if listener is not None:
+        task = asyncio.create_task(listener.run(), name='sisyphus_listen_notify')
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001 - остановка слушателя не должна ронять shutdown
+                _log.warning(
+                    'listen-notify: задача слушателя завершилась с ошибкой',
+                    extra={'error_type': type(exc).__name__},
+                )
+
+
+app.register_lifespan_task(_notify_lifespan)
 _ROUTE_LOAD = [
     PrincipalState.on_load,
     WorkspaceState.on_load_route,

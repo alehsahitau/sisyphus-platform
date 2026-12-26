@@ -17,15 +17,20 @@ from typing import TYPE_CHECKING, Any
 
 from src.application.approvals.dto import ProposalStatus
 from src.application.conversations.dto import (
+    CONVERSATION_KIND_CHAT,
     ConversationRecord,
     ConversationState,
     ConversationSummary,
     RunRef,
+    SessionSearchHit,
 )
 from src.application.conversations.read_models import ConversationSnapshot
 from src.application.events import RunStatus
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
-from src.infrastructure.persistence.conversations.fork_store_postgres import select_fork_view
+from src.infrastructure.persistence.conversations.fork_store_postgres import (
+    HIDDEN_SPECULATIVE_BRANCH_SQL,
+    select_fork_view,
+)
 from src.infrastructure.persistence.conversations.history_store_postgres import _conversation, _message
 from src.infrastructure.persistence.hitl.hitl_store_postgres import _PROPOSAL_COLUMNS, _to_proposal
 from src.infrastructure.persistence.runs.run_store_postgres import _COLUMNS, _to_event, _to_record
@@ -56,7 +61,7 @@ class PostgresConversationReadModel:
         """Вернуть строки списка с `last_message_seq` одним запросом."""
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                """
+                f"""
                 SELECT c.conversation_id,
                        c.title,
                        c.agent_id,
@@ -69,10 +74,13 @@ class PostgresConversationReadModel:
                         FROM app.messages
                        WHERE conversation_id = c.conversation_id
                   ) AS m ON TRUE
-                 WHERE c.user_id = %s AND c.deleted_at IS NULL AND c.conversation_kind = 'chat'
+                 WHERE c.user_id = %s
+                   AND c.deleted_at IS NULL
+                   AND c.conversation_kind = 'chat'
+                   AND {HIDDEN_SPECULATIVE_BRANCH_SQL}
                  ORDER BY c.updated_at DESC, c.conversation_id DESC
                  LIMIT %s
-                """,
+                """,  # noqa: S608 - подставляется константа колонок и условие скрытности веток
                 (user_id, max(0, limit)),
             )
             rows = await cur.fetchall()
@@ -84,6 +92,45 @@ class PostgresConversationReadModel:
                 created_at=row.get('created_at'),
                 updated_at=row.get('updated_at'),
                 last_message_seq=int(row.get('last_seq') or 0),
+            )
+            for row in rows
+        )
+
+    async def search_conversations_by_title(
+        self,
+        *,
+        user_id: str,
+        title_pattern: str,
+        limit: int,
+    ) -> tuple[SessionSearchHit, ...]:
+        """Найти живые разговоры владельца по заголовку (chat и research).
+
+        ACL и исключение tombstone встроены в SQL; `title_pattern` уже
+        экранирован сервисом, поэтому `%` и `_` из запроса ищутся буквально.
+        Возвращаются только метаданные разговора, без сообщений.
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT c.conversation_id, c.title, c.updated_at, c.conversation_kind
+                  FROM app.conversations AS c
+                 WHERE c.user_id = %s
+                   AND c.deleted_at IS NULL
+                   AND c.conversation_kind IN ('chat', 'research')
+                   AND {HIDDEN_SPECULATIVE_BRANCH_SQL}
+                   AND c.title ILIKE %s ESCAPE '\\'
+                 ORDER BY c.updated_at DESC, c.conversation_id DESC
+                 LIMIT %s
+                """,  # noqa: S608 - подставляется условие скрытности веток, значения — параметры
+                (user_id, title_pattern, max(0, limit)),
+            )
+            rows = await cur.fetchall()
+        return tuple(
+            SessionSearchHit(
+                conversation_id=str(row['conversation_id']),
+                title=str(row.get('title') or ''),
+                updated_at=row.get('updated_at'),
+                conversation_kind=str(row.get('conversation_kind') or CONVERSATION_KIND_CHAT),
             )
             for row in rows
         )

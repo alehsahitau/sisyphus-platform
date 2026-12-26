@@ -184,3 +184,113 @@ def test_ledger_seeds_prior_root_usage_without_triggering_budget_hook() -> None:
         'output_tokens': 3,
         'total_tokens': 8,
     }
+
+
+def test_ledger_records_normalized_anthropic_cache_tokens() -> None:
+    """`input_token_details` (cache_read/cache_creation/1h) входят в usage и бакет."""
+    # Arrange
+    ledger = UsageLedger()
+    message = AIMessage(
+        content='ответ',
+        id='cache-1',
+        usage_metadata={
+            'input_tokens': 300,
+            'output_tokens': 20,
+            'total_tokens': 320,
+            'input_token_details': {
+                'cache_read': 180,
+                'cache_creation': 0,
+                'ephemeral_5m_input_tokens': 30,
+                'ephemeral_1h_input_tokens': 70,
+            },
+        },
+    )
+
+    # Act
+    ledger.record_message(message, provider='anthropic', model='claude-sonnet-4')
+
+    # Assert
+    assert ledger.cache_read_tokens == 180
+    assert ledger.cache_creation_tokens == 100
+    assert ledger.usage_payload() == {
+        'input_tokens': 300,
+        'output_tokens': 20,
+        'total_tokens': 320,
+        'cache_read_tokens': 180,
+        'cache_creation_tokens': 100,
+    }
+    assert ledger.bucket_tokens('anthropic', 'claude-sonnet-4') == {
+        'input_tokens': 300,
+        'output_tokens': 20,
+        'total_tokens': 320,
+        'cache_read_tokens': 180,
+        'cache_creation_tokens': 100,
+    }
+
+
+def test_ledger_records_raw_openai_and_anthropic_cache_tokens() -> None:
+    """Сырые `token_usage` OpenAI и Anthropic дают cache-метрики без `input_token_details`."""
+    # Arrange
+    ledger = UsageLedger()
+    openai_message = AIMessage(
+        content='openai',
+        id='raw-openai',
+        response_metadata={
+            'token_usage': {
+                'prompt_tokens': 100,
+                'completion_tokens': 10,
+                'total_tokens': 110,
+                'prompt_tokens_details': {'cached_tokens': 64, 'cache_write_tokens': 8},
+            },
+        },
+    )
+    anthropic_message = AIMessage(
+        content='anthropic',
+        id='raw-anthropic',
+        response_metadata={
+            'token_usage': {
+                'input_tokens': 50,
+                'output_tokens': 5,
+                'cache_read_input_tokens': 20,
+                'cache_creation_input_tokens': 10,
+            },
+        },
+    )
+
+    # Act
+    ledger.record_message(openai_message, provider='openai', model='gpt-4o')
+    ledger.record_message(anthropic_message, provider='anthropic', model='claude-sonnet-4')
+
+    # Assert
+    assert ledger.cache_read_tokens == 84
+    assert ledger.cache_creation_tokens == 18
+    assert ledger.usage_payload() == {
+        'input_tokens': 150,
+        'output_tokens': 15,
+        'total_tokens': 165,
+        'cache_read_tokens': 84,
+        'cache_creation_tokens': 18,
+    }
+
+
+def test_ledger_carries_cache_tokens_in_resume_prior_usage() -> None:
+    """Повторный сегмент resume сохраняет cache-метрики прошлого сегмента."""
+    # Arrange
+    ledger = UsageLedger()
+
+    # Act
+    ledger.seed_root_usage(
+        'openai',
+        'gpt-4o',
+        {
+            'input_tokens': 100,
+            'output_tokens': 10,
+            'total_tokens': 110,
+            'cache_read_tokens': 40,
+            'cache_creation_tokens': 5,
+        },
+    )
+
+    # Assert
+    assert ledger.cache_read_tokens == 40
+    assert ledger.cache_creation_tokens == 5

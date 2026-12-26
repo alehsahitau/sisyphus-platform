@@ -14,10 +14,9 @@ import os
 import signal
 from typing import TYPE_CHECKING
 
-from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
 from src.application.events import EventKind, RunStatus, RuntimeEvent
 from src.application.runs.worker import RunWorker
-from src.bootstrap import bootstrap_app_container
+from src.bootstrap import bootstrap_app_container, setup_observability, shutdown_observability
 from src.infrastructure.config.env import load_env_file
 from src.infrastructure.runtime import run_compatible
 
@@ -42,6 +41,25 @@ _HITL_PREFIX = 'hitl:'
 #: после перезагрузки UI обязан восстановить статус и текст причины из журнала.
 _FAIL_PREFIX = 'fail:'
 _FAIL_MESSAGE = 'E2E: провайдер недоступен.'
+
+#: Префикс markdown-ответа: списки, таблица и fenced code для проверки rich-рендера.
+_MARKDOWN_PREFIX = 'markdown:'
+_MARKDOWN_ANSWER = (
+    '## Итог\n\n'
+    'Проверка закрывает **5 из 7** пунктов.\n\n'
+    '- Сверил требования с фактами.\n'
+    '- Нашёл три основания в памяти.\n\n'
+    '1. Проверил актуальность данных.\n'
+    '2. Сравнил ожидания и результат.\n\n'
+    '| Пункт | Покрытие |\n'
+    '|---|---|\n'
+    '| Python и SQL | подтверждено |\n'
+    '| Платёжные сервисы | подтверждено |\n\n'
+    '```python\n'
+    'def match_score(matched: int, total: int) -> float:\n'
+    '    return round(matched / total, 2)\n'
+    '```\n'
+)
 
 #: Нейтральное имя инструмента и аргументы: ProposalService создаёт
 #: `mcp_tool`-предложение без вложений, цитат и внешних зависимостей.
@@ -92,6 +110,10 @@ class FakeExecutor:
         if request.prompt.startswith(_HITL_PREFIX):
             async for event in self._hitl_events(request):
                 yield event
+            return
+        if request.prompt.startswith(_MARKDOWN_PREFIX):
+            yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _MARKDOWN_ANSWER})
+            yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
             return
         if request.prompt.startswith(_SLOW_PREFIX):
             yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': _SLOW_DELTA})
@@ -170,6 +192,10 @@ class FakeExecutor:
     async def _capture_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
         """Сценарий съёмки по обычному запросу: без служебных префиксов в заголовке чата."""
         low = request.prompt.lower()
+        if low.startswith(_MARKDOWN_PREFIX):
+            yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _MARKDOWN_ANSWER})
+            yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+            return
         if 'внешн' in low or 'подтверди' in low:
             proposal = await self._proposals.create_from_action(
                 run_id=request.run_id,
@@ -347,7 +373,7 @@ async def _main() -> int:
     load_env_file()
     # Без startup-maintenance: reconcile/TTL глобальны и не должны трогать чужие runs.
     container = await bootstrap_app_container()
-    await setup_tracing()
+    await setup_observability()
     worker = ScopedWorker(
         runs=container.run_coordinator,
         executor=FakeExecutor(proposals=container.proposal_service),
@@ -368,7 +394,7 @@ async def _main() -> int:
     try:
         await worker.run_forever(stop)
     finally:
-        await shutdown_tracing()
+        await shutdown_observability()
         await container.aclose()
     return 0
 

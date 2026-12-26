@@ -445,13 +445,8 @@ async def test_send_fork_uses_start_forked_turn_and_updates_state(  # noqa: PLR0
     async def _role(_: Any) -> str:
         return 'user'
 
-    async def _secrets(_: Any, _container: Any, *, user_id: str) -> dict[str, str]:
-        del user_id
-        return {'llm:openai': 'secret'}
-
     monkeypatch.setattr(ChatState, '_principal', _principal)
     monkeypatch.setattr(ChatState, '_principal_role', _role)
-    monkeypatch.setattr(ChatState, '_run_secrets', _secrets)
     monkeypatch.setattr(
         'src.application.shared.dto.StartForkedTurnCommand',
         _Command,
@@ -472,7 +467,7 @@ async def test_send_fork_uses_start_forked_turn_and_updates_state(  # noqa: PLR0
     assert kwargs['prompt'] == 'Новый вопрос'
     assert kwargs['modes'] == {'agent': 'assistant', 'model': 'openai:gpt-4o', 'reasoning': 'high'}
     assert kwargs['session_agent_id'] == 'assistant'
-    assert kwargs['run_secrets'] == {'llm:openai': 'secret'}
+    assert 'run_secrets' not in kwargs
     assert kwargs['execution_class'] == 'interactive'
     assert kwargs['idempotency_key'].startswith('fork-c1:')
     assert 'conversation_id' not in kwargs
@@ -534,13 +529,9 @@ async def test_send_fork_application_error_keeps_draft_and_shows_notice(
     async def _role(_: Any) -> str:
         return 'user'
 
-    async def _no_secrets(_: Any, _container: Any, *, user_id: str) -> None:
-        del user_id
-
     monkeypatch.setattr(ChatState, '_principal', _principal)
     monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', lambda: container)
     monkeypatch.setattr(ChatState, '_principal_role', _role)
-    monkeypatch.setattr(ChatState, '_run_secrets', _no_secrets)
 
     # Act
     events = [event async for event in state._send_prompt('вопрос')]
@@ -567,7 +558,6 @@ def test_build_forked_turn_command_returns_application_command() -> None:
         session_agent_id=None,
         chat_profile=None,
         idempotency_key='fork-c1:key',
-        run_secrets=None,
         execution_class='interactive',
     )
     assert command.source_conversation_id == 'c1'

@@ -28,7 +28,6 @@ from src.application.user_skills import (
 )
 from src.bootstrap.agents.user_agents import UserAgentProvider
 from src.bootstrap.agents.user_skills import with_user_skills
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
 from src.infrastructure.storage.user_skills_backend import UserSkillsBackend
 from tests.support.storage.memory_workspace_store import InMemoryMemoryContent
 
@@ -95,7 +94,7 @@ def _provider(
     provider = UserAgentProvider(
         registry=registry,
         service=cast('Any', _DisabledMCP()),
-        credentials=InMemoryMCPCredentialStore(),
+        secrets=None,
         builtin_providers=frozenset({'ollama'}),
         file_memory_active=False,
         user_memory_backend_factory=memory_factory,

@@ -26,6 +26,11 @@ from src.ui_reflex.chat.components_approvals import (
     _approval_receipt,
     _approvals_dock,
 )
+from src.ui_reflex.chat.components_fork_groups import (
+    _fork_group_card,
+    _fork_groups_dock,
+    _fork_groups_poll_trigger,
+)
 from src.ui_reflex.chat.components_history import (
     _conversation_item,
     _history_drawer,
@@ -60,6 +65,10 @@ from src.ui_reflex.chat.components_panel import (
     _welcome_stage,
     chat_view,
 )
+from src.ui_reflex.chat.components_steer_triage import (
+    _steer_proposal_card,
+    _steer_proposals_dock,
+)
 from src.ui_reflex.chat.components_support import (
     support_launcher,
     support_widget,
@@ -87,6 +96,9 @@ __all__ = [
     '_copy_button',
     '_feedback_button',
     '_feedback_row',
+    '_fork_group_card',
+    '_fork_groups_dock',
+    '_fork_groups_poll_trigger',
     '_history_drawer',
     '_history_list',
     '_history_sidebar',
@@ -100,6 +112,8 @@ __all__ = [
     '_share_link_row',
     '_share_notice',
     '_status_badge',
+    '_steer_proposal_card',
+    '_steer_proposals_dock',
     '_steps_group',
     '_steps_group_style',
     '_subagent_badge',

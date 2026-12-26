@@ -41,8 +41,8 @@ _MOMENT = datetime(2026, 11, 14, 13, 30, tzinfo=UTC)
 #: канонический JSON (`sort_keys`, компактные разделители). Меняется только
 #: вместе с осознанной правкой текстов и новыми ключами раздела.
 _SNAPSHOT: dict[str, tuple[int, int, str]] = {
-    'ru': (1100, 91_239, 'ec8ca810def5fb85d4c2ba952ef6fd20df5a77cefb1aedcc21eb8dceac4684e6'),
-    'en': (1100, 65_236, '67af695a5f760942fc90c143261558713d4965a029e3077ef845b2eea4db25bc'),
+    'ru': (1253, 105_428, 'e6afa37dbf0bb372f26a3e93716db15356e75554014523d684d84ff7a0fd0a50'),
+    'en': (1253, 75_858, 'a0527692e6fd1b509ccc3e2dbd3b0127173d5e6c6c4d11519c59bb231627b9d1'),
 }
 
 
@@ -140,6 +140,7 @@ def test_plural_forms_exist_in_both_locales() -> None:
         'chat.activity.done_many',
         'chat.activity.done_many_short',
         'chat.activity.retry_suffix',
+        'chat.fork_group.branches',
     ):
         for suffix in ('one', 'few', 'many'):
             key = f'{base}.{suffix}'
@@ -221,8 +222,9 @@ def test_messages_is_a_bounded_json_primitive() -> None:
     """Словарь уходит в состояние сессии: только строки и разумный размер."""
     payload = json.dumps(CATALOGS['ru'], ensure_ascii=False).encode('utf-8')
     assert all(isinstance(key, str) and isinstance(value, str) for key, value in CATALOGS['ru'].items())
-    # Бюджет ограничивает объём состояния: 1512 ключей — это 124.4 КБ при пороге
-    # 128 КБ. Когда запас кончится, каталог делим на группы, а не поднимаем порог.
+    # Бюджет ограничивает объём состояния: 1253 ключа — это 107.9 КБ pretty-payload
+    # (105.4 КБ компактного JSON) при пороге 128 КБ. Когда запас кончится,
+    # каталог делим на группы, а не поднимаем порог.
     assert len(payload) < 128_000, f'каталог вырос до {len(payload)} байт: делите на группы'
 
 

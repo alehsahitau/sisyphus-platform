@@ -1,11 +1,9 @@
-"""Единый resolver CA-сертификата Phoenix для probe, экспортёра и preflight.
+"""Единый resolver CA-сертификата для probe, exporter'а и preflight.
 
-Приложение и эксплуатационные скрипты должны доверять одному и тому же файлу:
-health-check раньше читал только `PHOENIX_CA_CERTIFICATE`, а OTLP-экспортёр —
-ещё и стандартный `OTEL_EXPORTER_OTLP_CERTIFICATE`. Если переменные заданы
-разными путями, проверка коллектора и экспорт расходятся, поэтому resolver
-явно задаёт приоритет (`PHOENIX_CA_CERTIFICATE`, затем стандартная переменная),
-отклоняет конфликт и проверяет читаемость файла.
+Приоритет источников: основной путь из конфигурации/основной переменной, затем
+стандартная переменная OTLP. Конфликт разных путей и нечитаемость файла —
+явная ошибка: проверка коллектора и экспорт не должны молча доверять разным
+сертификатам.
 """
 
 from __future__ import annotations
@@ -18,18 +16,17 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = [
-    'OTEL_CA_CERTIFICATE_ENV',
-    'PHOENIX_CA_CERTIFICATE_ENV',
-    'CaCertificateResolution',
-    'resolve_ca_certificate',
-]
-
-#: Проектная переменная пути к CA для self-hosted Phoenix.
-PHOENIX_CA_CERTIFICATE_ENV: str = 'PHOENIX_CA_CERTIFICATE'
-
-#: Стандартная переменная OTLP-экспортёра с тем же CA.
+#: Стандартная переменная OTLP-сертификата (не зависит от backend'а).
 OTEL_CA_CERTIFICATE_ENV: str = 'OTEL_EXPORTER_OTLP_CERTIFICATE'
+
+#: Имя основного источника CA; задаётся совместимым фасадом при импорте пакета.
+_PRIMARY_CA_ENV: str = ''
+
+
+def configure_primary_ca_env(name: str) -> None:
+    """Задать имя основной переменной CA для resolver'а."""
+    global _PRIMARY_CA_ENV  # noqa: PLW0603 - совместимая настройка фасада пакета
+    _PRIMARY_CA_ENV = name.strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,10 +35,9 @@ class CaCertificateResolution:
 
     Attributes:
         path: Проверенный путь к CA либо `None`, если сертификат не задан.
-        source: Имя переменной-источника (`PHOENIX_CA_CERTIFICATE` или
-            `OTEL_EXPORTER_OTLP_CERTIFICATE`).
+        source: Имя переменной-источника.
         error: Код ошибки конфигурации (`conflict`, `missing`, `unreadable`) либо `None`.
-        detail: Безопасное описание ошибки для лога/отчёта preflight.
+        detail: Безопасное описание ошибки без содержимого сертификата.
     """
 
     path: str | None = None
@@ -59,7 +55,7 @@ def _clean(value: str | None) -> str | None:
 
 
 def _normalized(path: str) -> str:
-    """Нормализовать путь для сравнения двух источников CA без раскрытия значения."""
+    """Нормализовать путь для сравнения источников без раскрытия значения."""
     return os.path.normcase(os.path.normpath(path))
 
 
@@ -69,37 +65,31 @@ def resolve_ca_certificate(
     env: Mapping[str, str] | None = None,
     validate: bool = True,
 ) -> CaCertificateResolution:
-    """Разрешить путь к CA и проверить его согласованность/читаемость.
-
-    Приоритет источников: значение конфига/`PHOENIX_CA_CERTIFICATE`, затем
-    стандартная `OTEL_EXPORTER_OTLP_CERTIFICATE`. Если заданы оба разных пути,
-    возвращается ошибка `conflict`: exporter и probe не должны молча доверять
-    разным сертификатам.
+    """Разрешить путь к CA и проверить согласованность/читаемость.
 
     Args:
-        configured: Значение `PhoenixTracingConfig.ca_certificate`; при `None`
-            читается `PHOENIX_CA_CERTIFICATE` из `env`.
+        configured: Значение поля `ca_certificate`; при `None` читается
+            настроенная основная переменная конфигурации коллектора.
         env: Отображение окружения; при `None` используется `os.environ`.
         validate: Проверять существование и читаемость файла.
 
     Returns:
-        Разрешённый путь либо ошибка конфигурации.
+        Разрешённый путь либо описание ошибки конфигурации.
     """
     source_env = os.environ if env is None else env
-    phoenix = _clean(configured) or _clean(source_env.get(PHOENIX_CA_CERTIFICATE_ENV))
+    primary_env_name = _PRIMARY_CA_ENV
+    primary = _clean(configured) or (_clean(source_env.get(primary_env_name)) if primary_env_name else None)
     otel = _clean(source_env.get(OTEL_CA_CERTIFICATE_ENV))
 
-    if phoenix is not None and otel is not None and _normalized(phoenix) != _normalized(otel):
-        return CaCertificateResolution(
-            error='conflict',
-            detail='PHOENIX_CA_CERTIFICATE и OTEL_EXPORTER_OTLP_CERTIFICATE указывают на разные файлы',
-        )
+    if primary is not None and otel is not None and _normalized(primary) != _normalized(otel):
+        detail = f'{primary_env_name or "основная переменная"} и {OTEL_CA_CERTIFICATE_ENV} указывают на разные файлы'
+        return CaCertificateResolution(error='conflict', detail=detail)
 
-    if phoenix is None and otel is None:
+    if primary is None and otel is None:
         return CaCertificateResolution()
 
-    path = phoenix if phoenix is not None else otel
-    source = PHOENIX_CA_CERTIFICATE_ENV if phoenix is not None else OTEL_CA_CERTIFICATE_ENV
+    path = primary if primary is not None else otel
+    source = (primary_env_name or 'configured') if primary is not None else OTEL_CA_CERTIFICATE_ENV
     if path is None:
         return CaCertificateResolution()
     if validate:
@@ -115,12 +105,20 @@ def _validate_path(path: str, source: str) -> CaCertificateResolution | None:
         return CaCertificateResolution(
             error='missing',
             source=source,
-            detail=f'CA-сертификат Phoenix не найден ({source})',
+            detail=f'CA-сертификат коллектора не найден ({source})',
         )
     if not os.access(path, os.R_OK):
         return CaCertificateResolution(
             error='unreadable',
             source=source,
-            detail=f'CA-сертификат Phoenix нечитаем ({source})',
+            detail=f'CA-сертификат коллектора нечитаем ({source})',
         )
     return None
+
+
+__all__ = [
+    'OTEL_CA_CERTIFICATE_ENV',
+    'CaCertificateResolution',
+    'configure_primary_ca_env',
+    'resolve_ca_certificate',
+]

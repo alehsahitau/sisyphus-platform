@@ -33,6 +33,9 @@ dependencies = [
     "mcp>=2.4.0,<3",
     "openinference-instrumentation>=0.1.86",
     "openinference-instrumentation-langchain>=0.1.94",
+    # Прямые OTLP-экспортёры нейтрального ядра трейсинга (HTTP и gRPC).
+    "opentelemetry-exporter-otlp-proto-grpc>=1.46.2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.2",
     "opentelemetry-instrumentation>=0.67b2",
     "psycopg[binary]>=3.3.10",
     "pydantic>=2.14.4",

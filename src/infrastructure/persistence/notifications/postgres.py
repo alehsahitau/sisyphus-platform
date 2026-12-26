@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from psycopg_pool import AsyncConnectionPool
 
     from src.application.notifications.dto import NotificationCursor
+    from src.infrastructure.persistence.pg_notify import PgNotifyPublisher
 
 __all__ = ['PostgresNotificationRepository']
 
@@ -26,13 +27,19 @@ _COLUMNS = 'notification_id, user_id, kind, artifact_type, artifact_id, created_
 class PostgresNotificationRepository:
     """Уведомления пользователей в PostgreSQL."""
 
-    def __init__(self, *, pool: AsyncConnectionPool[Any]) -> None:
+    def __init__(
+        self,
+        *,
+        pool: AsyncConnectionPool[Any],
+        notify: PgNotifyPublisher | None = None,
+    ) -> None:
         """Собрать репозиторий поверх общего пула `psycopg`."""
         self._pool = pool
+        self._notify = notify
 
     async def create(self, notification: Notification) -> Notification:
         """Сохранить уведомление; повтор с тем же id/артефактом возвращает существующее."""
-        async with self._pool.connection() as conn, conn.cursor() as cur:
+        async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
                 f"""
                 INSERT INTO app.notifications
@@ -53,6 +60,14 @@ class PostgresNotificationRepository:
             )
             row = await cur.fetchone()
             if row is not None:
+                # Сигнал уходит той же транзакцией: откат INSERT не разбудит UI.
+                if self._notify is not None:
+                    await self._notify.emit(
+                        cur,
+                        user_id=notification.user_id,
+                        kind='notification.created',
+                        entity_id=notification.notification_id,
+                    )
                 return _notification(row)
             await cur.execute(
                 f'SELECT {_COLUMNS} FROM app.notifications WHERE notification_id = %s',  # noqa: S608 - константа колонок

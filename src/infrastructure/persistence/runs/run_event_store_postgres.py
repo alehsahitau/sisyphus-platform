@@ -22,14 +22,21 @@ if TYPE_CHECKING:
 
     from src.application.events import EventKind
     from src.application.runs.dto import RunEventRecord, RunLease
+    from src.infrastructure.persistence.pg_notify import PgNotifyPublisher
 
 
 class PostgresRunEventStore:
     """Журнал событий в `app.run_events`."""
 
-    def __init__(self, *, pool: AsyncConnectionPool[Any]) -> None:
+    def __init__(
+        self,
+        *,
+        pool: AsyncConnectionPool[Any],
+        notify: PgNotifyPublisher | None = None,
+    ) -> None:
         """Собрать хранилище поверх готового пула."""
         self._pool = pool
+        self._notify = notify
 
     async def append(
         self,
@@ -56,7 +63,7 @@ class PostgresRunEventStore:
             return -1
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
-                'SELECT last_seq, leased_by, attempt FROM app.runs WHERE run_id = %s FOR UPDATE',
+                'SELECT last_seq, leased_by, attempt, user_id FROM app.runs WHERE run_id = %s FOR UPDATE',
                 (run_id,),
             )
             current = await cur.fetchone()
@@ -118,6 +125,15 @@ class PostgresRunEventStore:
                 """,
                 (last_seq, now, run_id),
             )
+            if self._notify is not None:
+                # Один сигнал на батч: UI перечитывает журнал с next_seq.
+                await self._notify.emit(
+                    cur,
+                    user_id=str(current['user_id']),
+                    kind='run.events',
+                    entity_id=run_id,
+                    seq=max(0, last_seq),
+                )
         return last_seq
 
     async def list_after(self, *, run_id: str, after_seq: int = -1, limit: int = 500) -> list[RunEventRecord]:

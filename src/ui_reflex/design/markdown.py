@@ -4,8 +4,8 @@
 покрывают. Здесь два механизма:
 
 * `MARKDOWN_COMPONENT_MAP` заменяет дефолтные обёртки react-markdown для
-  абзацев, списков и inline-кода — иначе их собственные inline-отступы
-  (`margin_y="1em"`) перебивают любые CSS-правила;
+  абзацев, списков, inline-кода и fenced code — иначе их собственные
+  inline-отступы (`margin_y="1em"`) перебивают любые CSS-правила;
 * `MARKDOWN_STYLE` задаёт стили для тегов, которые react-markdown рисует сам
   (`table`, `blockquote`, `hr`, `img`, `a`): это descendant-селекторы на
   обёртке markdown-блока.
@@ -18,8 +18,11 @@ from typing import TYPE_CHECKING, Any
 import reflex as rx
 
 from src.infrastructure.config.ui import UiConfig
-from src.ui_reflex.design.layout import BORDERS
+from src.ui_reflex.design.focus import focus_outline
+from src.ui_reflex.design.fonts import FONT_MONO
+from src.ui_reflex.design.layout import BORDERS, CONTROL_LINE_HEIGHT, ICONS, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.tokens import TOKENS
+from src.ui_reflex.i18n import DEFAULT_LOCALE, resolve
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -73,19 +76,22 @@ def markdown_style(ui: UiConfig) -> dict[str, Any]:
         'table': {
             'display': 'block',
             'width': '100%',
+            'max_width': '100%',
             'overflow_x': 'auto',
             'border_collapse': 'collapse',
             'margin_bottom': spacing,
         },
         'th': {
+            'background': TOKENS.surface_muted_bg,
             'border': border,
-            'padding': '0.35em 0.6em',
+            'padding': '0.5em 0.75em',
+            'font_weight': '600',
             'text_align': 'left',
             'white_space': 'nowrap',
         },
         'td': {
             'border': border,
-            'padding': '0.35em 0.6em',
+            'padding': '0.5em 0.75em',
             'vertical_align': 'top',
         },
         'blockquote': {
@@ -115,9 +121,9 @@ def markdown_style(ui: UiConfig) -> dict[str, Any]:
 def markdown_component_map(ui: UiConfig) -> dict[str, Callable[..., Any]]:
     """Собрать замены дефолтных компонентов react-markdown.
 
-    Переопределяются только те теги, у которых дефолтный inline-отступ мешает
-    компактному чату. Блок кода (`pre`) остаётся штатным `CodeBlock` с
-    подсветкой синтаксиса.
+    Переопределяются теги, у которых дефолтный inline-отступ мешает
+    компактному чату; fenced code получает шапку с языком и копированием поверх
+    подсветки `rx.code_block`.
 
     Args:
         ui: Валидированная конфигурация оформления.
@@ -133,12 +139,26 @@ def markdown_component_map(ui: UiConfig) -> dict[str, Callable[..., Any]]:
         return rx.text(value, margin_top='0', margin_bottom=spacing)
 
     def _unordered(value: object) -> Any:
-        """Маркированный список с компактным отступом."""
-        return rx.el.ul(value, margin_top='0', margin_bottom=spacing, padding_left='1.25em')
+        """Маркированный список с компактным отступом и видимым маркером."""
+        return rx.el.ul(
+            value,
+            list_style_type='disc',
+            list_style_position='outside',
+            margin_top='0',
+            margin_bottom=spacing,
+            padding_left='1.25em',
+        )
 
     def _ordered(value: object) -> Any:
-        """Нумерованный список с компактным отступом."""
-        return rx.el.ol(value, margin_top='0', margin_bottom=spacing, padding_left='1.25em')
+        """Нумерованный список с компактным отступом и видимой нумерацией."""
+        return rx.el.ol(
+            value,
+            list_style_type='decimal',
+            list_style_position='outside',
+            margin_top='0',
+            margin_bottom=spacing,
+            padding_left='1.25em',
+        )
 
     def _list_item(value: object) -> Any:
         """Пункт списка: меньше отступа, чем между абзацами."""
@@ -148,12 +168,82 @@ def markdown_component_map(ui: UiConfig) -> dict[str, Callable[..., Any]]:
         """Inline-код: размер из конфигурации."""
         return rx.code(value, font_size=code_size)
 
+    def _fenced_code(value: Any, language: Any = '') -> Any:
+        """Блок кода: шапка с языком и копированием, подсветка с переносом."""
+        lang = rx.Var.create(language)
+        # Статический fallback из каталога: реактивный `t()` в карте markdown
+        # добавил бы хук состояния в render и сломал хуки React. Актуальную
+        # локаль ставит `transcript.js` по aria-label действия копирования.
+        copy_button = rx.button(
+            rx.icon('copy', size=ICONS.sm, flex_shrink='0'),
+            aria_label=resolve('chat.copy', DEFAULT_LOCALE),
+            type='button',
+            variant='ghost',
+            size='1',
+            on_click=rx.set_clipboard(value),
+            width=SIZES.touch_compact,
+            height=SIZES.touch_compact,
+            min_width=SIZES.touch_compact,
+            min_height=SIZES.touch_compact,
+            padding='0',
+            margin='0',
+            color=TOKENS.text_muted,
+            _hover={'background': TOKENS.surface_raised, 'color': TOKENS.text_primary},
+            _focus_visible=focus_outline(),
+            custom_attrs={'data-code-copy': 'true'},
+        )
+        header = rx.hstack(
+            rx.cond(
+                lang != '',
+                rx.text(
+                    lang.to(str).upper(),
+                    font_size=TYPE.meta,
+                    font_family=FONT_MONO,
+                    color=TOKENS.text_muted,
+                    font_weight='600',
+                    line_height=CONTROL_LINE_HEIGHT,
+                ),
+                rx.fragment(),
+            ),
+            rx.spacer(flex='1'),
+            copy_button,
+            align='center',
+            spacing='2',
+            width='100%',
+            padding_x=SPACE.gap_sm,
+            padding_y=SPACE.gap_xs,
+            background=TOKENS.surface_muted_bg,
+            border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        )
+        return rx.box(
+            header,
+            rx.code_block(
+                value,
+                language=rx.cond(lang != '', lang, 'text'),
+                wrap_long_lines=True,
+                font_size=code_size,
+                background=TOKENS.surface_sunken,
+                width='100%',
+                overflow_x='auto',
+            ),
+            display='flex',
+            flex_direction='column',
+            width='100%',
+            margin_top=spacing,
+            margin_bottom=spacing,
+            border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+            border_radius=RADII.surface,
+            overflow='hidden',
+            custom_attrs={'data-code-block': 'true'},
+        )
+
     return {
         'p': _paragraph,
         'ul': _unordered,
         'ol': _ordered,
         'li': _list_item,
         'code': _inline_code,
+        'pre': _fenced_code,
     }
 
 

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from src.application.identity.ports import DeletionTombstonePort
     from src.application.runs.dto import RunLease, RunRecord
+    from src.application.secrets.dto import RunSecretRef
     from tests.support.storage.conversations_history_store import InMemoryConversationRepository
 
 _log = get_logger(__name__)
@@ -112,7 +113,7 @@ class InMemoryRunRepository:
         self._runs: dict[str, RunRecord] = {}
         self._inputs: dict[str, str] = {}
         self._input_times: dict[str, datetime] = {}
-        self._secrets: dict[str, dict[str, str]] = {}
+        self._secret_refs: dict[str, tuple[RunSecretRef, ...]] = {}
         self._fingerprints: dict[str, str] = {}
         self._tombstones = tombstones
         self._conversations = conversations
@@ -139,7 +140,7 @@ class InMemoryRunRepository:
             runs_snapshot = dict(self._runs)
             inputs_snapshot = dict(self._inputs)
             input_times_snapshot = dict(self._input_times)
-            secrets_snapshot = {run_id: dict(values) for run_id, values in self._secrets.items()}
+            refs_snapshot = dict(self._secret_refs)
             fingerprints_snapshot = dict(self._fingerprints)
             metrics_snapshot = dict(self.metrics)
             succeeded = False
@@ -154,8 +155,8 @@ class InMemoryRunRepository:
                     self._inputs.update(inputs_snapshot)
                     self._input_times.clear()
                     self._input_times.update(input_times_snapshot)
-                    self._secrets.clear()
-                    self._secrets.update({run_id: dict(values) for run_id, values in secrets_snapshot.items()})
+                    self._secret_refs.clear()
+                    self._secret_refs.update(refs_snapshot)
                     self._fingerprints.clear()
                     self._fingerprints.update(fingerprints_snapshot)
                     self.metrics.clear()
@@ -189,13 +190,13 @@ class InMemoryRunRepository:
         *,
         run: RunRecord,
         prompt: str | None,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
         fingerprint: str | None = None,
     ) -> tuple[RunRecord, bool]:
         """Атомарно сохранить запуск и вход (in-memory паритет PostgreSQL).
 
         Повтор с тем же ключом возвращает существующую запись и не перезаписывает
-        prompt. Секреты дозаполняются, пока запуск ещё `accepted` и ключей нет.
+        prompt. Ссылки Secret Vault дозаполняются, пока запуск ещё `accepted` и их нет.
         Расхождение fingerprint — типизированный конфликт. Пустой prompt — та же
         терминальная валидация, что и CHECK `length(prompt) > 0` в PostgreSQL.
         После tombstone удалённого аккаунта приём запрещён.
@@ -225,8 +226,12 @@ class InMemoryRunRepository:
                                     'idempotency_key': run.idempotency_key,
                                 },
                             )
-                        if secrets and existing.status is RunStatus.ACCEPTED and existing.run_id not in self._secrets:
-                            self._secrets[existing.run_id] = dict(secrets)
+                        if (
+                            secret_refs
+                            and existing.status is RunStatus.ACCEPTED
+                            and existing.run_id not in self._secret_refs
+                        ):
+                            self._secret_refs[existing.run_id] = tuple(secret_refs)
                         return existing, False
             if any(
                 existing.conversation_id == run.conversation_id and existing.status in _ACTIVE
@@ -250,8 +255,8 @@ class InMemoryRunRepository:
             if prompt is not None:
                 self._inputs[run.run_id] = prompt
                 self._input_times[run.run_id] = run.created_at or datetime.now(tz=UTC)
-                if secrets:
-                    self._secrets[run.run_id] = dict(secrets)
+                if secret_refs:
+                    self._secret_refs[run.run_id] = tuple(secret_refs)
             return run, True
 
     async def get(self, run_id: str) -> RunRecord | None:
@@ -310,7 +315,7 @@ class InMemoryRunRepository:
                 self._runs.pop(run_id, None)
                 self._inputs.pop(run_id, None)
                 self._input_times.pop(run_id, None)
-                self._secrets.pop(run_id, None)
+                self._secret_refs.pop(run_id, None)
                 self._fingerprints.pop(run_id, None)
                 self.metrics.pop(run_id, None)
         if self._events is not None:
@@ -340,7 +345,11 @@ class InMemoryRunRepository:
 
     async def list_for_user(self, *, user_id: str, limit: int = 50) -> tuple[RunRecord, ...]:
         """Вернуть последние обычные запуски пользователя от новых к старым."""
-        runs = [run for run in self._runs.values() if run.user_id == user_id and run.execution_class != 'research']
+        runs = [
+            run
+            for run in self._runs.values()
+            if run.user_id == user_id and run.execution_class not in {'research', 'speculative_fork'}
+        ]
         runs.sort(key=_created_key, reverse=True)
         return tuple(runs[: max(0, limit)])
 
@@ -350,12 +359,11 @@ class InMemoryRunRepository:
         run_id: str,
         prompt: str,
         now: datetime,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
     ) -> bool:
-        """Сохранить входной ход запуска и кратковременные секреты (prompt неизменяем).
+        """Сохранить входной ход запуска и ссылки Secret Vault (prompt неизменяем).
 
-        Секреты дозаполняются, только пока запуск не захвачен и в строке их нет:
-        поздняя доставка не должна воскрешать очищенные ключи.
+        Ссылки дозаполняются, только пока запуск не захвачен и в строке их нет.
 
         Returns:
             `True`, если вход вставлен; `False`, если он уже существует.
@@ -365,8 +373,8 @@ class InMemoryRunRepository:
                 return False
             if run_id in self._inputs:
                 run = self._runs[run_id]
-                if secrets and run.status is RunStatus.ACCEPTED and run_id not in self._secrets:
-                    self._secrets[run_id] = dict(secrets)
+                if secret_refs and run.status is RunStatus.ACCEPTED and run_id not in self._secret_refs:
+                    self._secret_refs[run_id] = tuple(secret_refs)
                 return False
             if prompt == '':
                 # Терминальная валидация порта, паритет с CHECK в PostgreSQL.
@@ -376,35 +384,24 @@ class InMemoryRunRepository:
                 )
             self._inputs[run_id] = prompt
             self._input_times[run_id] = now
-            if secrets:
-                self._secrets[run_id] = dict(secrets)
+            if secret_refs:
+                self._secret_refs[run_id] = tuple(secret_refs)
             return True
 
     async def get_input(self, run_id: str) -> str | None:
         """Вернуть входной ход запуска."""
         return self._inputs.get(run_id)
 
-    async def get_input_secrets(self, run_id: str) -> dict[str, str]:
-        """Вернуть секреты запуска."""
-        return dict(self._secrets.get(run_id, {}))
-
-    async def set_input_secrets(self, run_id: str, secrets: Mapping[str, str]) -> None:
-        """Дозаполнить секреты запуска перед resume."""
-        async with self._lock:
-            if run_id in self._inputs:
-                self._secrets[run_id] = {str(key): str(value) for key, value in secrets.items()}
-
-    async def drop_input_secrets(self, run_id: str) -> None:
-        """Очистить секреты запуска."""
-        async with self._lock:
-            self._secrets.pop(run_id, None)
+    async def get_input_secret_refs(self, run_id: str) -> tuple[RunSecretRef, ...]:
+        """Вернуть непрозрачные ссылки Secret Vault запуска."""
+        return tuple(self._secret_refs.get(run_id, ()))
 
     async def delete_input(self, run_id: str) -> None:
-        """Удалить входной ход запуска и его секреты."""
+        """Удалить входной ход запуска и его непрозрачные ссылки."""
         async with self._lock:
             self._inputs.pop(run_id, None)
             self._input_times.pop(run_id, None)
-            self._secrets.pop(run_id, None)
+            self._secret_refs.pop(run_id, None)
 
     async def list_awaiting_before(self, *, cutoff: datetime, limit: int) -> tuple[RunRecord, ...]:
         """Вернуть ожидающие решения запуски, не обновлявшиеся после `cutoff`."""
@@ -431,7 +428,7 @@ class InMemoryRunRepository:
             for run_id in stale:
                 self._inputs.pop(run_id, None)
                 self._input_times.pop(run_id, None)
-                self._secrets.pop(run_id, None)
+                self._secret_refs.pop(run_id, None)
         return len(stale)
 
     async def list_claimable(
@@ -475,7 +472,7 @@ class InMemoryRunRepository:
         run_id: str,
         decisions: Sequence[Mapping[str, str]],
         now: datetime,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
     ) -> RunRecord | None:
         """Вернуть ожидающий решения запуск в очередь на resume.
 
@@ -500,8 +497,6 @@ class InMemoryRunRepository:
                 updated_at=now,
             )
             self._runs[run_id] = updated
-            if secrets and run_id in self._inputs:
-                self._secrets[run_id] = {str(key): str(value) for key, value in secrets.items()}
             return updated
 
     async def save_resume_budget(self, *, run_id: str, budget: dict[str, object], now: datetime) -> None:
@@ -1158,6 +1153,19 @@ class InMemoryRunMessageQueue:
         self._states[message.message_id] = 'queued'
         self._keys[(message.run_id, idempotency_key)] = message.message_id
         self._fingerprints[(message.run_id, idempotency_key)] = fingerprint
+
+    async def find_by_idempotency(self, run_id: str, idempotency_key: str) -> QueuedRunMessage | None:
+        """Вернуть сообщение по ключу идемпотентности; после redaction — отказ."""
+        async with self._lock:
+            message_id = self._keys.get((run_id, idempotency_key))
+            if message_id is None:
+                return None
+            if message_id in self._redacted:
+                raise InvalidCommandError(
+                    'Сообщение уже обработано: после завершения запуска повтор ключа не возвращает исходный текст.',
+                    details={'reason': 'message_redacted'},
+                )
+            return self._items[message_id]
 
     async def count_pending(self, run_id: str) -> int:
         """Сколько сообщений ещё не доставлено."""

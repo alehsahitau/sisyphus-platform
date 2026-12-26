@@ -32,6 +32,8 @@ TOOL_CRITICALITY: dict[str, ToolCriticality] = {
     # Внешние источники — обогащение, их сбой не отменяет задачу.
     'search_public_web': 'optional',
     'fetch_public_document': 'optional',
+    # Поиск по заголовкам диалогов — read-only подсказка, не обязателен для ответа.
+    'session_search': 'optional',
     # Справка и диагностика обязательны для цели поддержки; обращение — write.
     'search_product_docs': 'required',
     'get_run_diagnostics': 'required',

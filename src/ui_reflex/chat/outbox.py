@@ -13,6 +13,7 @@ from uuid import uuid4
 from src.application.errors import ApplicationError
 from src.application.runs.queue import EnqueueRunMessageCommand, RequestSteerCommand
 from src.infrastructure.logging import get_logger
+from src.ui_reflex.chat.steer_triage import add_proposal
 from src.ui_reflex.chat.wire import sync_wire_timeline
 from src.ui_reflex.i18n import resolve, translate_error
 
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 
     from src.ui_reflex.projection import ChatView
 
-__all__ = ['OutboxState', 'deliver_now', 'enqueue', 'queue_insert_index']
+__all__ = ['OutboxState', 'apply_queued_message', 'deliver_now', 'enqueue', 'queue_insert_index']
 
 _log = get_logger(__name__)
 
@@ -30,6 +31,7 @@ class OutboxState(Protocol):
     """Поля и обработчики диалога, которые использует очередь сообщений."""
 
     outbox: list[dict[str, str]]
+    steer_proposals: list[dict[str, str]]
     draft: str
     locale: str
     _run_id: str
@@ -57,19 +59,35 @@ def queue_insert_index(messages: list[dict[str, str]], assistant_index: int, run
     return len(messages)
 
 
+def apply_queued_message(state: OutboxState, message: Any, run_id: str) -> None:
+    """Добавить принятое сообщение очереди в outbox и ленту перед ответом запуска."""
+    state.outbox = [*state.outbox, {'message_id': message.message_id, 'text': message.content}]
+    # Сообщение встаёт перед ответом текущего запуска: история хранит
+    # [вопрос, уточнение, ответ], и живая лента не должна расходиться с ней.
+    insert_at = queue_insert_index(state._messages, state._assistant_index, run_id)
+    state._messages = [
+        *state._messages[:insert_at],
+        {'role': 'user', 'text': message.content, 'caveat': '', 'run_id': run_id, 'rating': '0'},
+        *state._messages[insert_at:],
+    ]
+    if 0 <= state._assistant_index >= insert_at:
+        state._assistant_index += 1
+    sync_wire_timeline(state._view(), state)
+
+
 async def enqueue(
     state: OutboxState,
     prompt: str,
     user_id: str,
     get_container: Callable[[], Any],
 ) -> None:
-    """Поставить сообщение в очередь: текст в истории и outbox, в граф — по кнопке или на вызове модели."""
+    """Триаж сообщения: очередь запуска либо карточка предложения отдельной ветки."""
     run_id = state._run_id or await state._recover_active_run_id(user_id)
     if not run_id:
         state._notify(resolve('chat.notice.queue_unavailable', state.locale), 'error')
         return
     try:
-        message = await get_container().enqueue_run_message_use_case.execute(
+        result = await get_container().triage_run_message_use_case.execute(
             EnqueueRunMessageCommand(
                 user_id=user_id,
                 run_id=run_id,
@@ -84,18 +102,20 @@ async def enqueue(
         )
         state._notify(translate_error(exc.code, state.locale, message=exc.message), 'error')
         return
-    state.outbox = [*state.outbox, {'message_id': message.message_id, 'text': message.content}]
-    # Сообщение встаёт перед ответом текущего запуска: история хранит
-    # [вопрос, уточнение, ответ], и живая лента не должна расходиться с ней.
-    insert_at = queue_insert_index(state._messages, state._assistant_index, run_id)
-    state._messages = [
-        *state._messages[:insert_at],
-        {'role': 'user', 'text': message.content, 'caveat': '', 'run_id': run_id, 'rating': '0'},
-        *state._messages[insert_at:],
-    ]
-    if 0 <= state._assistant_index >= insert_at:
-        state._assistant_index += 1
-    sync_wire_timeline(state._view(), state)
+    if getattr(result, 'kind', '') != 'queued':
+        proposal = getattr(result, 'proposal', None)
+        if proposal is None:
+            state._notify(resolve('chat.notice.send_failed', state.locale), 'error')
+            return
+        add_proposal(state, proposal, locale=state.locale)
+        state.draft = ''
+        state._notify(resolve('chat.notice.steer_branch_proposed', state.locale), 'info')
+        return
+    message = getattr(result, 'queued', None)
+    if message is None:
+        state._notify(resolve('chat.notice.send_failed', state.locale), 'error')
+        return
+    apply_queued_message(state, message, run_id)
     state.draft = ''
     state._notify(resolve('chat.notice.queued', state.locale), 'info')
 

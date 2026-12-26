@@ -1,300 +1,234 @@
-# src/agent_core/agent_tracing — трейсинг на Arize Phoenix
+# src/agent_core/agent_tracing — нейтральное ядро трейсинга и backend-адаптеры
 
-Наблюдаемость на OpenTelemetry: `phoenix.otel.register()` создаёт tracer provider
-с OTLP-экспортёром, `openinference-instrumentation-langchain` оборачивает
-callback-manager. Отдельный `CallbackHandler` в агент не прокидывается —
-инструментируется библиотека, поэтому спаны получают все графы `create_agent`,
-узлы LangGraph и вызовы инструментов.
+Ядро трейсинга на OpenTelemetry / OpenInference не знает конкретных vendor SDK:
+оно владеет жизненным циклом `TracerProvider`, batch-процессором,
+инструментацией LangChain/LangGraph, контекстом/W3C propagation, flush/shutdown
+и обязательным masking pipeline. Конкретный backend подключает composition root
+через адаптер из `src/infrastructure/observability/`.
 
 ```text
 agent_tracing/
-├── settings.py    # PhoenixTracingConfig (env_prefix='PHOENIX_', config/tracing.toml)
-├── collector.py   # /healthz (или TCP для gRPC), autostart, закрытие сессии
-├── tracing.py     # setup_tracing / shutdown_tracing / TracingHandle
-├── masking.py     # MaskingSpanExporter, attributes/events/status/resource, fail-closed
-├── context.py     # trace_context(), run_span_context(), current_trace_id(), current_traceparent()
-└── errors.py      # CollectorUnavailableError / TracingNotInstalledError
+├── policy.py          # TracingPolicy, ExporterDescriptor, ExporterPlan, TracingBackend
+├── tracing.py         # setup_tracing / shutdown_tracing / flush_tracing / TracingHandle
+├── masking.py         # MaskingSpanExporter, SemanticMappingSpanExporter, mask_readable_span
+├── context.py         # trace_context(), run_span_context(), current_trace_id(), current_traceparent()
+├── collector.py       # CollectorHealth, probe HTTP health / TCP gRPC
+├── ca.py              # единый resolver CA (основная переменная -> OTEL_EXPORTER_OTLP_CERTIFICATE)
+├── provider_bridge.py # совместимый мост глобального OTel API к активному provider'у слоя
+├── lifecycle.py       # flush-таймер, приглушение логов и закрытие provider/backend
+├── errors.py          # CollectorUnavailableError / TracingNotInstalledError / TracingError
+├── settings.py        # совместимый фасад PhoenixTracingConfig
+└── __init__.py        # публичный API и регистрация legacy-загрузчика
 ```
+
+Vendor-специфичные вещи вынесены в `src/infrastructure/observability/` и
+`src/infrastructure/config/observability.py`. Совместимые фасады сохраняют
+прежние импорты (`PhoenixTracingConfig`, `resolve_ca_certificate`,
+`check_collector`, публичные функции трейсинга) на переходный период.
 
 ## Жизненный цикл
 
-1. `setup_tracing()` идемпотентно на процесс: `enabled` → проверка коллектора
-   (HTTP `/healthz` или TCP фактического gRPC endpoint; при необходимости
-   `autostart`) → `register(set_global_tracer_provider=False, auto_instrument=False,
-   config=TraceConfig)` → явная инструментация LangChain и/или entry points
-   `openinference_instrumentor` с проектом `TraceConfig` → приглушение логов
-   OTLP-экспортёра с сохранением прежних уровней.
-   - Владелец tracer provider — только `_HANDLE`; глобальный OTel-провайдер не
-     становится вторым владельцем и не устаревает после пересборки. Для
-     совместимых потребителей (`devtools/bench`, `screening`), берущих tracer
-     через `opentelemetry.trace.get_tracer`, один раз ставится делегирующий мост
-     к `_HANDLE.provider` (или no-op при выключенном трейсинге).
-   - `auto_instrument=True` не передаётся в `phoenix.otel.register`: его
-     auto-режим вызывает `instrument(tracer_provider=...)` без `config`. Слой
-     сам инструментирует entry points с `config=_trace_config(config)` и
-     соблюдает `instrument_langchain=False`, не подключая LangChain через
-     auto-цикл.
-   - TLS CA и период батча подставляются в scoped env только на время
-     конструирования экспортёра и восстанавливаются после `register()`.
-2. Во время работы атрибуты навешиваются через `trace_context(...)`
-   (`session.id`, `user.id`, `metadata`, `tag.tags`). `run_id` входит в
-   корреляционные ключи и не маскируется. Worker оборачивает claim и исполнение
-   в `run_span_context(...)`: контекст входит до старта спана, поэтому спаны
-   `run.claim` и `run.execute` (`execute` включает финализацию) создаются
-   OpenInference-трассировщиком активного провайдера с `openinference.span.kind=CHAIN`,
-   контекстными атрибутами, `run.*`-атрибутами и проектным `TraceConfig`; при
-   выключенном трейсинге остаётся только `log_context`. UI поднимает трейсинг
-   в lifespan `src/ui_reflex/app.py` после `bootstrap_app_container()` и закрывает
-   в `finally` (`shutdown_tracing()`); при `PHOENIX_REQUIRED=false` недоступный
-   коллектор даёт выключенный handle и не роняет UI. `AcceptTurnUseCase`
-   обёрнут в `run_span_context` (`phase='accept'`, wiring
-   `bootstrap/factories/runs.py`), захватывает W3C `traceparent` и `trace_id`
-   активного спана в `app.runs.trace_parent`/`trace_id`; worker передаёт
-   `trace_parent` в `run_span_context` и создаёт спаны `run.execute` дочерними
-   accept-спану с тем же `trace_id`. UI auth-маршруты привязывают `log_context`
-   для login/register/logout/transcribe. Спанов UI decide/cancel и отдельного
-   `run.finalize` пока нет.
-3. `shutdown_tracing()` — остановка таймера периодического flush,
-   `force_flush()` + `shutdown()` провайдера, снятие только инструментаторов
-   этого слоя, восстановление прежних уровней логгеров экспортёра, очистка
-   моста и закрытие локальной сессии. При `batch=True` обязателен, иначе
-   теряется последний батч. `setup_tracing(force=True)` сначала выполняет тот
-   же teardown старого handle, поэтому повторная настройка не оставляет
-   обёрток на старый провайдер.
+1. `setup_tracing(config=None, *, force=False, backend=None)` идемпотентно
+   настраивает процесс. Вход — нейтральная `TracingPolicy` + backend-адаптер,
+   объект с `to_tracing_setup()` либо совместимый конфиг. При `config=None`
+   используется зарегистрированный совместимый загрузчик (legacy Phoenix-конфиг).
+   Повторный вызов с `force=True` сначала останавливает старый handle.
+2. Ядро спрашивает у адаптера `describe_exporter(policy)` (endpoint, протокол,
+   заголовки, CA-путь, resource attributes, отображаемые имя/UI) и при
+   `policy.probe=True` вызывает `probe(...)`. Недоступный коллектор при
+   `required=False` даёт выключенный handle и `ERROR`; при `required=True` —
+   `FATAL` и `CollectorUnavailableError`.
+3. `prepare_exporter(...)` возвращает `ExporterPlan(exporter, semantic_mapping)`.
+   Ядро **всегда** оборачивает exporter: при `mask_spans=True` — в
+   `MaskingSpanExporter(mapper)`; при `mask_spans=False` semantic mapping всё
+   равно выполняется перед экспортом (`SemanticMappingSpanExporter`). Адаптер не
+   может вернуть необёрнутый exporter при включённом маскировании. Ошибка
+   mapping или маскирования отменяет экспорт (fail-closed).
+4. Создаётся единственный `TracerProvider` (OpenInference-обёртка с проектным
+   `TraceConfig`), добавляется `BatchSpanProcessor` (или `SimpleSpanProcessor`
+   при `batch=False`). OpenInference-инструментаторы LangChain и auto-entry
+   points получают тот же `TraceConfig` с учётом `capture_content`. Глобальный
+   OTel-провайдер не назначается владельцем: совместимый мост
+   `provider_bridge` делегирует `get_tracer`/flush активному `_HANDLE.provider`.
+5. Во время работы `trace_context(...)` кладёт `session.id`, `user.id`,
+   `metadata`, `tag.tags` и correlation-поля в OTel-контекст; `run_span_context`
+   создаёт спаны `run.claim`/`run.execute` (`openinference.span.kind=CHAIN`) с
+   `run.*`-атрибутами, W3C `traceparent`-родителем и `log_context`.
+   `current_trace_id()`/`current_traceparent()` читают активный спан через общий
+   helper логгера; `prompt_trace_context` получает политику контента через
+   `capture_content_enabled()`, не импортируя Phoenix-конфиг.
+6. `flush_tracing(timeout_millis=None)` ставит `force_flush` в отдельный поток
+   (одно задание за раз) и не блокирует финализацию запуска; ошибка остаётся
+   `WARNING` и не меняет статус сценария. `shutdown_tracing()` останавливает
+   периодический flush, дожимает и закрывает провайдер, снимает только
+   инструментаторы этого слоя, восстанавливает уровни логгеров exporter'а и
+   закрывает backend-адаптер (например, локальную сессию Phoenix).
+
+`build_agent` не вызывает `setup_tracing`: фабрика читает активное состояние
+`is_tracing_enabled()` и передаёт разрешённый флаг `tracing` в рантайм
+саб-агентов (`SubAgentRuntime`). Backend стартует только явный composition root /
+entrypoint; entrypoints и UI поднимают слой через
+`src.bootstrap.observability.setup_observability()` (см.
+[src_infrastructure_observability](./src_infrastructure_observability.md)),
+который выбирает backend по нейтральному `ObservabilityConfig`. Прямой вызов
+`setup_tracing()` с `config=None` в ядре остаётся совместимым и использует
+зарегистрированный legacy-загрузчик.
+
+## Конфигурация
+
+`ObservabilityConfig` (`src/infrastructure/config/observability.py`,
+`env_prefix='OBSERVABILITY_'`, TOML-файла нет) содержит общие поля `enabled`,
+`backend`, `required`, `batch`, `flush_timeout_ms`, `batch_schedule_delay_ms`,
+`periodic_flush_interval_ms`, `capture_content`, `mask_spans`, `probe`,
+`probe_timeout`, `auto_instrument`, `instrument_langchain`, уровень логгеров
+exporter'а и `service_name`, а также типизированные секции `phoenix`,
+`langfuse`, `mlflow`, `opik`. Секции читают только явные поля приложения
+(`OBSERVABILITY_<BACKEND>__*`) и не подхватывают vendor-переменные автоматически.
+Секреты — только `SecretStr` (env/secrets), в TOML не хранятся; секции
+`extra='forbid'` не принимают `capture_content`/`mask_spans`. В production
+запрещены `capture_content=true`, `mask_spans=false`, `batch=false` и внешний
+HTTP-endpoint.
+
+Совместимый `PhoenixTracingConfig` сохранён в том же модуле: прежние
+`PHOENIX_*`, `config/tracing.toml` и профильные оверлеи работают как раньше.
+Канонический `PHOENIX_PROJECT` имеет приоритет над алиасом
+`PHOENIX_PROJECT_NAME` с предупреждением о конфликте; `PHOENIX_GRPC_PORT`
+переопределяет `default_grpc_port`; `autostart`, `probe`, `batch` и остальные
+инварианты production действуют по-прежнему. CA-resolver (`ca.py`) отдаёт
+приоритет основной переменной (`PHOENIX_CA_CERTIFICATE`), затем
+`OTEL_EXPORTER_OTLP_CERTIFICATE`; разные пути — `conflict`, отсутствующий или
+нечитаемый файл — `missing`/`unreadable`.
+
+## SPI адаптеров
+
+`src/infrastructure/observability/spi.py` определяет `ObservabilityBackend`
+(`id`, `display_name`, `capabilities: BackendCapabilities`, `describe_exporter`,
+опциональный `probe`, `prepare_exporter` / `semantic_mapping`,
+`feedback_sink`, `close`) и `BaseObservabilityBackend`. `BackendCapabilities`
+описывает `spans`, `feedback` с причиной отказа, `trace_lookup`, `metrics`,
+`logs`. Реестр `registry.py` лениво импортирует адаптер по идентификатору
+(`phoenix`, `langfuse`, `mlflow`, `opik`), поэтому загрузка пакета наблюдаемости
+не тянет vendor SDK.
+
+- **Phoenix** (`phoenix_backend.py`): OTLP HTTP/gRPC через общий
+  `otlp.build_otlp_exporter`, CA-resolver, `Authorization: Bearer` при
+  `api_key`, `project.name` в resource, probe/autostart локального коллектора и
+  `PhoenixFeedbackAnnotator` (существующий allowlist-аннотатор по
+  `/v1/trace_annotations`, opt-in флаг).
+- **Langfuse** (`langfuse_backend.py`): только HTTP OTLP на
+  `/api/public/otel/v1/traces`, заголовки `Authorization: Bearer <secret>`,
+  `langfuse-project-id`, `x-langfuse-ingestion-version: 4`; feedback —
+  HTTP `/api/public/scores` через `LangfuseFeedbackSink` с allowlist-полями
+  (`id`, `traceId`, `name`, `value`, `dataType`, `metadata.run_id`), без текста
+  и PII.
+- **MLflow** (`mlflow_backend.py`): только HTTP OTLP на `/v1/traces`,
+  `x-mlflow-experiment-id` и необязательный `x-mlflow-workspace`; feedback
+  намеренно выключен (`native_feedback_requires_mlflow_sdk`) без тяжёлого SDK.
+- **Opik** (`opik_backend.py`): только HTTP OTLP на
+  `/api/v1/private/otel/v1/traces`, `Authorization` без `Bearer`,
+  `projectName`/`Comet-Workspace`; feedback выключен
+  (`trace_id_mapping_unconfirmed`).
+
+Новые backend'ы изолируют стандартные OTLP env-переменные при создании
+exporter'а, чтобы явные поля приложения не смешивались с окружением.
 
 ## Периодичность отправки и дожатие буфера
 
-В Phoenix уходят **спаны**, а не OTel-логи: отдельного `LoggerProvider` в
-проекте нет, и flush спанов к логам отношения не имеет.
+В коллектор уходят **спаны**, не OTel-логи: отдельного `LoggerProvider` нет.
 
 | Механизм | Что делает | Настройка |
 |---|---|---|
 | `BatchSpanProcessor` | фоновый поток экспортирует батч каждые `batch_schedule_delay_ms` | `batch_schedule_delay_ms`, дефолт **5000** |
 | Точечный flush | `force_flush` после терминального статуса запуска | `flush_timeout_ms` |
-| Периодический flush | дополнительный `force_flush` по таймеру | `periodic_flush_interval_ms`, дефолт **0** (выключен) |
+| Периодический flush | дополнительный `force_flush` по таймеру | `periodic_flush_interval_ms`, дефолт **0** |
 
-- `phoenix.otel.register()` создаёт `BatchSpanProcessor` внутри и не принимает
-  `schedule_delay_millis`; pinned `phoenix.otel.BatchSpanProcessor` этот параметр
-  **принимает** (`schedule_delay_millis=...`). Поскольку слой использует
-  `register()`, период передаётся стандартной переменной
-  `OTEL_BSP_SCHEDULE_DELAY` в scoped-окне вокруг `register()`: SDK читает её в
-  конструкторе процессора, после чего прежнее значение окружения
-  восстанавливается (включая отсутствие переменной). Явная внешняя настройка
-  сохраняет приоритет; два последовательных setup с разными `delay` не
-  наследуют значение друг друга.
-- `15000` — допустимое, но **более редкое** значение, чем дефолт: спаны
-  появляются в Phoenix позже, а потолок дренажа очереди падает примерно втрое
-  (2048 спанов / период). Менять осознанно.
-- `force_flush` в установленной версии SDK игнорирует `timeout_millis` и
-  возвращает `True` даже при провале экспорта; фактическую границу задаёт
-  HTTP-экспортёр (`OTEL_EXPORTER_OTLP_TIMEOUT`, 10 с, до 6 ретраев). Поэтому
-  успешный `force_flush` не доказывает доставку, и слой не логирует его как
-  успех.
-- На мёртвом коллекторе один flush занимает ~9–10 секунд. `flush_tracing()`
-  поэтому только ставит задание в отдельный поток (одно за раз) и не
-  блокирует финализацию запуска; ошибка остаётся `WARNING` и не меняет статус.
-- `shutdown_tracing()` дожимает буфер дважды (явный `force_flush` и финальный
-  `EXPORT_ALL` внутри `provider.shutdown()`); это идемпотентно и является
-  штатным путём закрытия хвоста.
-- При недоступном коллекторе спаны копятся в очереди (2048) и затем
-  отбрасываются; трейсинг fail-open, сценарий не падает при
-  `PHOENIX_REQUIRED=false`.
+Период батча передаётся в `BatchSpanProcessor` напрямую; явная внешняя
+`OTEL_BSP_SCHEDULE_DELAY` имеет приоритет и остаётся нетронутой (при
+расхождении — `WARNING`). `flush_tracing()` не блокирует вызывающий поток;
+`force_flush` не доказывает доставку и ошибка exporter'а остаётся `WARNING`,
+не меняя сценарный результат. `shutdown_tracing()` дожимает буфер и закрывает
+провайдер.
 
 ## Маскирование спанов
 
-`MaskingSpanExporter` оборачивает реальный OTLP-экспортёр и на `export()`
-создаёт новые `ReadableSpan`/`Event`/`Link`/`Status`/`Resource` с маскированными
-атрибутами (включая resource attributes спанов). В этом пути исходный спан не
-мутируется: `BoundedAttributes._immutable` и `Status._description` не
-трогаются. Публичный вход один — `attach_masking_exporter(provider)`;
-`MaskingSpanProcessor`, `attach_masking_processor` и `mask_span_in_place`
-удалены. Если процессор/экспортёр провайдера не удалось обернуть или
-маскирование спана упало, экспорт отменяется fail-closed: `setup_tracing`
-выключает трейсинг при `required=False` или падает при `required=True`, а не
-оставляет экспорт без маски. Корреляционные ключи (`session_id`, `thread_id`,
-`user_id`, `run_id`, `conversation_id`, `worker_id`, `agent`) и маскирование JSON
-`metadata` задаются одним контрактом `src/infrastructure/logging/correlation.py`:
-его используют `MaskingFilter`, `trace_context` и `MaskingSpanExporter`, поэтому
-`run_id` и остальные идентификаторы сохраняются, а секреты/PII в значениях
-маскируются; `user.id` псевдонимизируется одной идемпотентной функцией.
-
-## Три флага деградации
-
-| Флаг | Смысл |
-|---|---|
-| `probe` | Проверять `/healthz` (или TCP-порт для gRPC) до регистрации |
-| `autostart` | Поднять локальный in-process Phoenix, если коллектора нет (только `local_hosts`) |
-| `required` | Падать с `CollectorUnavailableError` вместо тихой деградации (prod) |
-
-Имена полей совпадают с официальными переменными Phoenix
-(`PHOENIX_COLLECTOR_ENDPOINT`, `PHOENIX_PROJECT_NAME`, `PHOENIX_API_KEY`).
-`PHOENIX_PROJECT` — каноническая переменная проекта (как в pinned
-`phoenix.otel.settings`); `PHOENIX_PROJECT_NAME` остаётся алиасом, при
-расхождении используется `PHOENIX_PROJECT` с `WARNING`. `PHOENIX_GRPC_PORT`
-маппится в `grpc_port` и переопределяет `default_grpc_port` для `protocol=grpc`.
-
-## Почему probe обязателен
-
-OTLP-экспортёр не умеет мягко жить без коллектора: `SimpleSpanProcessor`
-экспортирует синхронно при закрытии спана (сетевой таймаут в горячем пути), а
-`BatchSpanProcessor` засоряет логи ошибками по таймеру. Отсюда `probe=True`,
-`batch=True` по умолчанию (в prod `batch=False` запрещён) и
-`quiet_exporter_logs` для случая, когда коллектор отвалился после старта.
-
-## Контекст и async
-
-`trace_context()` — обёртка над `using_attributes`; атрибуты живут в
-OpenTelemetry-контексте (`contextvars`). Вход и выход должны происходить **в
-одной задаче**: async-генераторы не имеют собственного контекста (PEP 550
-отклонён), поэтому `AgentHandle.astream` нужно итерировать в той же задаче, а
-не через `create_task`, иначе привязка спанов рвётся.
-
-- `session_id → session.id`, `user_id → user.id`, `metadata → metadata`,
-  `tags → tag.tags`.
-- `run_span_context` берёт трассировщик из `_HANDLE.provider` и оборачивает его
-  в `OITracer` с проектным `TraceConfig`; контекст `trace_context` входит до
-  старта спана. `run_span_context` не смотрит в глобальный OTel-провайдер, а
-  `current_trace_id()` читает общий с логгером helper (`otel_trace_ids`:
-  активный OTel-спан, fallback OpenInference/LangChain) и от провайдера не
-  зависит.
-- `trace_parent` (W3C `traceparent`) в `trace_context`/`run_span_context`
-  разбирается `TraceContextTextMapPropagator` и привязывает remote-родителя до
-  старта спана; битый заголовок оставляет спан корневым.
-  `current_traceparent()` возвращает W3C-заголовок активного спана.
-- `suppressed_tracing()` удалён: публичного API подавления спанов нет.
-- Импорт из `openinference.instrumentation`, а не `phoenix.otel`, чтобы слой не
-  зависел от Phoenix-SDK (без пакета функции превращаются в no-op).
-
-## Endpoint'ы и протокол
-
-- `base_url` — HTTP/REST-база Phoenix без пути OTLP (`http://host:6006`):
-  health-check, ссылка UI и `POST {base_url}/v1/trace_annotations` feedback-адаптера.
-- `traces_url` — фактический OTLP endpoint экспортёра и probe:
-  для `http/protobuf` это `<base_url><traces_path>`; для `grpc` — `grpc_url` с
-  хостом из `base_url` и портом gRPC (`PHOENIX_GRPC_PORT`, иначе
-  `default_grpc_port`, дефолт 4317). HTTP-порт `:6006` в gRPC не подставляется;
-  TCP-probe проверяет тот же `traces_url`.
-- `PhoenixFeedbackAnnotator` всегда использует HTTP `base_url`, даже если
-  спаны экспортируются по gRPC.
+`MaskingSpanExporter` создаёт новые `ReadableSpan`/`Event`/`Link`/`Status`/
+`Resource` с маскированными атрибутами, не мутируя исходный спан
+(`BoundedAttributes._immutable` и `Status._description` не трогаются).
+Semantic mapping адаптера выполняется до маскирования; сбой mapping или
+маскирования отменяет экспорт fail-closed. Корреляционные ключи (`session_id`,
+`thread_id`, `user_id`, `run_id`, `conversation_id`, `worker_id`, `agent`)
+задаются одним контрактом `src/infrastructure/logging/correlation.py`: JSON
+`metadata` маскируется с сохранением идентификаторов, `user.id`
+псевдонимизируется одной идемпотентной функцией. Публичный вход обёртки —
+`attach_masking_exporter(provider)`; при выключенном трейсинге и в
+не-production профилях `mask_spans`/`capture_content` управляются политикой.
 
 ## Приватность
 
-- `capture_content=False` разворачивается в
+- `capture_content=False` превращается в
   `TraceConfig(hide_inputs=True, hide_outputs=True, hide_input_messages=True,
-  hide_output_messages=True)` и применяется ко всем инструментаторам, включая
-  auto-режим, и к ручным `run_span_context`. `prompt_trace_context` при этом
-  передаёт маркер `'<REDACTED>'` вместо сырого текста шаблона, сохраняя
-  `prompt.name`/`prompt.version`.
-- Базовый `config/tracing.toml` безопасен для любого не-prod профиля, включая
-  `APP_ENV=test`: `capture_content=false`, `mask_spans=true`. Только
+  hide_output_messages=True)` для всех инструментаторов, включая auto-режим и
+  ручные спаны; `prompt_trace_context` передаёт `<REDACTED>` вместо сырого
+  шаблона/переменных, сохраняя `prompt.name`/`prompt.version`.
+- Базовый `config/tracing.toml` безопасен для любого не-prod профиля:
+  `capture_content=false`, `mask_spans=true`. Только
   `config/tracing.local.toml` включает `capture_content=true` и
-  `mask_spans=false`: в локальной разработке OTLP-спаны Phoenix намеренно
-  содержат промпты, ответы и PII (email, телефон, ключи) для отладки;
-  regression-тест — `tests/unit/infrastructure/test_tracing_local_content.py`.
-- В production в спаны запрещено передавать открытые PII или секреты — только
-  технические идентификаторы (`session_id`, хэшированный `user.id`, `agent`,
-  `provider`, `model`, `system_prompt_chars`, `run_id`); `MaskingSpanExporter`
-  маскирует атрибуты, события и статус.
-- `verbose=False`: стандартный вывод Phoenix печатает конфигурацию без
-  маскирования; логирование идёт через `MaskingFilter`.
+  `mask_spans=false` для локальной отладки; invariant production запрещает
+  небезопасные значения.
+- В production в спаны не попадают открытые PII/секреты; `MaskingSpanExporter`
+  маскирует атрибуты, события, статус и resource. `verbose=False`: конфигурация
+  exporter'а не печатается без маскирования.
 
-## Корреляция запуска и аннотации оценок
+## Endpoint'ы, TLS и локальный autostart
 
-`current_trace_id()` (`context.py`) возвращает 32-hex trace id активного спана
-через общий с `ProfileFilter` helper (`src/infrastructure/logging/trace_ids.py`:
-активный OTel-спан, fallback OpenInference/LangChain) или `None`, если трейсинг
-выключен либо спана нет. `current_traceparent()` отдаёт W3C-заголовок активного
-спана; `AcceptTurnUseCase` сохраняет его в nullable `app.runs.trace_parent`
-вместе с `trace_id`. Worker передаёт `record.trace_parent` в
-`run_span_context`, поэтому `run.execute` — дочерний спан accept-спана с тем же
-`trace_id`. При финализации `current_trace_id()` пишется в `app.runs.trace_id`
-через `COALESCE(%s, trace_id)`: resume без нового спана не затирает ранее
-сохранённый идентификатор; `trace_parent` так же сохраняется через `COALESCE`.
-Оба поля внутренние и в публичный API-allowlist не входят.
+- `base_url` Phoenix — HTTP/REST-база без пути OTLP (health-check, ссылка UI и
+  `POST {base_url}/v1/trace_annotations`); `traces_url` — фактический OTLP
+  endpoint (`<base_url><traces_path>` для HTTP или `grpc_url` с
+  `PHOENIX_GRPC_PORT` для gRPC).
+- В production внешний коллектор обязан использовать HTTPS; локальный стенд
+  может работать через TLS-прокси с проверкой CA.
+- Локальный autostart `arize-phoenix` (`phoenix_collector.py`) — только для
+  локальных хостов и не входит в зависимости приложения; без пакета
+  `arize-phoenix` при `required=True` поднимается `TracingNotInstalledError`, при
+  `required=False` слой деградирует. Сессия закрывается `shutdown_tracing()`.
+- Битый/отсутствующий CA при `required=False` даёт недоступность probe и
+  выключенный трейсинг, не роняя процесс.
 
-Опция `PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED` (дефолт `false`, активируется
-вместе с `PHOENIX_ENABLED=true`) включает best-effort отправку оценки
-лайк/дизлайк/снятие как HUMAN-аннотации в Phoenix:
+## Корреляция запуска и feedback
 
-- оценка `1` → `label=like, score=1`, `-1` → `dislike/-1`, `0` → `cleared/0`;
-- `RateAssistantMessageUseCase` после успешной записи/удаления оценки читает
-  `trace_id` запуска и синхронно с коротким таймаутом адаптера (`1.5` с)
-  вызывает `POST {base_url}/v1/trace_annotations` — без фоновой задачи, чтобы
-  не оставлять сирот; цена — ограниченная задержка ответа UI при включённой
-  опции;
-- payload строится по allowlist: `trace_id`, `name="user_feedback"`,
-  `annotator_kind="HUMAN"`, `result`, `metadata={"run_id": ...}`,
-  `identifier="sisyphus-feedback:<run_id>"`; текст сообщения, промпт, email,
-  `user_id` и `explanation` не отправляются и не маскируются (их нет по
-  построению); TLS CA и bearer-ключ берутся из `PhoenixTracingConfig`;
-- 404 (трейс мог ещё не дойти до коллектора), 5xx, таймаут и сетевой сбой
-  остаются `WARNING` без payload и не меняют сохранённую оценку; повторов и
-  outbox в MVP нет;
-- внешние аннотации хранятся в Phoenix и не удаляются удалением аккаунта или
-  разговора в приложении — это отдельное окно retention оператора Phoenix.
+`current_trace_id()` возвращает 32-hex trace id активного спана (общий helper
+логгера), `current_traceparent()` — W3C-заголовок. `AcceptTurnUseCase`
+сохраняет `trace_parent`/`trace_id` в `app.runs`; worker передаёт
+`trace_parent` в `run_span_context`, поэтому `run.execute` — дочерний спан
+accept-спана с тем же `trace_id`. `COALESCE` при resumed/finalize не затирает
+ранее сохранённый идентификатор.
 
-## TLS, CA и auth
-
-Prod-профиль запрещает внешний коллектор по `http://`. Для локального
-prod-like стенда используется NGINX-прокси `phoenix-tls`, который терминирует
-TLS и проксирует OTLP в `phoenix:6006` (топология — [deployment](./deployment.md)).
-
-- Единый resolver CA (`agent_tracing/ca.py::resolve_ca_certificate`) читает
-  `PHOENIX_CA_CERTIFICATE` (приоритет; также `ca_certificate` конфига) и
-  `OTEL_EXPORTER_OTLP_CERTIFICATE`. Если заданы оба разных пути — ошибка
-  `conflict`; отсутствующий/нечитаемый файл — ошибка `missing`/`unreadable`.
-  Его используют health-check, `_register_provider` (scoped env на время
-  `register()`, после — восстановление прежнего окружения), feedback-annotator
-  и `scripts/ops/production_preflight.py`.
-- Сертификат должен содержать SAN с именем upstream (`phoenix-tls`) — иначе
-  hostname-проверка не пройдёт.
-- Auth: `PHOENIX_ENABLE_AUTH=true`, `PHOENIX_SECRET`, `PHOENIX_ADMIN_SECRET`.
-  Admin secret можно использовать как bearer для OTLP только на стенде;
-  в production нужен system API key, а admin secret убирается.
-- Битый или отсутствующий CA не роняет процесс при `required=false`: health-check
-  возвращает недоступность, трейсинг выключается.
-- Если коллектор недоступен на старте, повторной попытки нет: процесс живёт с
-  выключенным трейсингом до рестарта. `/readyz` проверяет БД, а не Phoenix.
-
-## Локальный `autostart`
-
-`arize-phoenix` не входит в зависимости приложения: пакет тянет серверный
-стек, поэтому ставится только для локальной отладки —
-`uv pip install arize-phoenix==23.2.0`, версия совпадает с образом (Phoenix
-v23.2.0 с закреплённым digest). Runtime-экспорт спанов работает
-на `arize-phoenix-otel` и от этого пакета не зависит.
-
-`px.launch_app(port=...)` устарел: порт задаётся окружением `PHOENIX_PORT`.
-Сессия живёт в памяти процесса; для постоянного инстанса — `make phoenix-up`.
-Без `px.close_app()` поток сервера печатает `PythonFinalizationError` при
-shutdown — `shutdown_tracing()` закрывает сессию. `px.Client` не используется:
-спаны читаются официальным клиентом `phoenix.client.Client(base_url=...)`.
-
-## Открытые вопросы
-
-- `prompt_trace_context` подключён к live-пути (`AgentHandle.prompt_template`):
-  `prompt.name`/`prompt.version` пишутся в активный спан, а `trace_context`
-  добавляет `prompt_name`/`prompt_version` в `log_context`; ручной LLM-eval
-  промптов остаётся решением владельца ([plan](../plans/plan.md)).
+Оценки ответов: composition root выбирает annotator по capabilities backend'а
+(`build_feedback_annotation_binding` в
+`src/infrastructure/observability/feedback.py`). Phoenix с opt-in
+`feedback_annotations_enabled`/`PHOENIX_FEEDBACK_ANNOTATIONS_ENABLED` отправляет
+HUMAN-аннотацию по allowlist (`trace_id`, `name`, `annotator_kind`, `result`,
+`metadata.run_id`, `identifier`) на `POST {base_url}/v1/trace_annotations`;
+Langfuse при секрете и `feedback_enabled` — allowlist-оценку в Scores API.
+Текст, промпт, пользовательские документы, email, `user_id` и `explanation`
+не отправляются. Сбой
+(404/5xx/таймаут/сеть) остаётся `WARNING` и не меняет сохранённую оценку.
+MLflow/Opik feedback в этом срезе выключены с явной причиной в capabilities.
+Детали адаптеров — [src_infrastructure_observability](./src_infrastructure_observability.md).
 
 ## Тесты
 
-`tests/unit/infrastructure/test_observability.py`,
-`test_span_masking_exporter.py`,
-`test_tracing_local_content.py` (локальный профиль сохраняет prompt/output/PII в OTLP-спанах),
-`test_tracing_flush.py` (scoped период батча, shutdown/force-пересборка, восстановление логгеров, неблокирующий flush),
-`test_tracing_privacy_contract.py` (auto-инструментаторы с TraceConfig и `instrument_langchain=False`),
-`test_tracing_endpoints_and_ca.py` (HTTP/gRPC endpoint, `PHOENIX_GRPC_PORT`, единый CA-resolver и preflight),
-`test_tracing_project_alias.py` (`PHOENIX_PROJECT`/алиас, изоляция env-валидации),
-`test_phoenix_annotations.py` (payload/trace lookup/fail-open, REST base),
-`test_middleware_logging.py`, `test_logging.py`, `test_trace_metadata_masking.py` (единый контракт корреляции/metadata/trace id),
-`tests/unit/agent_core/test_run_span_context.py` (`current_trace_id`, parent traceparent),
-`tests/unit/agent_core/test_observability_spans.py` (OpenInference-контекст/kind/маскирование run-спанов),
-`tests/unit/agent_core/test_prompt_trace_live_span.py` (prompt.name/version и скрытие шаблона),
-`tests/unit/application/test_observability_accept_span.py` (accept-спан и захват trace_parent),
-`tests/unit/application/test_trace_parent_flow.py` (сквозной trace accept→execute),
-`tests/unit/infrastructure/test_run_trace_parent_migration.py` (миграция trace_parent),
-`tests/contract/test_observability_public_api.py` (удалённые legacy API),
-`tests/unit/infrastructure/test_observability_trace_attributes.py` (атрибуты спана и HITL-логи);
-`tests/unit/domain/` и contract-тесты проверяют отсутствие Phoenix/agent_core
-в приложении.
+- `tests/unit/infrastructure/test_observability.py`, `test_span_masking_exporter.py`,
+  `test_tracing_local_content.py`, `test_tracing_flush.py`,
+  `test_tracing_privacy_contract.py`, `test_tracing_endpoints_and_ca.py`,
+  `test_tracing_project_alias.py`, `test_tracing_resource.py`,
+  `test_phoenix_annotations.py`, `test_trace_metadata_masking.py`,
+  `test_logging.py`, `test_observability_trace_attributes.py`.
+- Новые контракты: `test_observability_config.py`,
+  `test_observability_backends.py`, `tests/contract/test_observability_vendor_boundary.py`,
+  `tests/unit/agent_core/test_build_agent_tracing.py`.
+- Спаны и контекст: `tests/unit/agent_core/test_run_span_context.py`,
+  `test_observability_spans.py`, `test_prompt_trace_live_span.py`,
+  `tests/unit/application/test_observability_accept_span.py`,
+  `test_trace_parent_flow.py`, `tests/contract/test_observability_public_api.py`,
+  `tests/contract/test_feedback_annotations_contract.py`.

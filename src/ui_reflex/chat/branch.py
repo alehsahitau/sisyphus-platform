@@ -512,7 +512,6 @@ async def send_fork_prompt(state: Any, container: Any, prompt: str, *, user_id: 
             session_agent_id=state.selected_agent_id or None,
             chat_profile=None,
             idempotency_key=state._pending_turn_key,
-            run_secrets=await state._run_secrets(container, user_id=user_id),
             execution_class='interactive',
         )
         record = await container.start_forked_turn_use_case.execute(command)

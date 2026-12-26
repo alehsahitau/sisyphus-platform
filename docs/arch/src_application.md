@@ -16,9 +16,21 @@ UI (Reflex) не разбирает `AIMessageChunk`, `state['todos']` или `i
 ## Раскладка пакета
 
 Возможности собираются в самодостаточные пакеты: `memory_workspace/`,
-`user_skills/`, `runs/`, `approvals/`, `conversations/`, `identity/`, `mcp/`,
-`llm/`, `search/`, `goals/`, `notifications/`, `screening/`, `speech/`,
-`support/`, `tasks/`, `research_tasks/` и `shared/`.
+`user_skills/`, `skill_curator/`, `runs/`, `approvals/`, `autonomy/`, `spend/`,
+`speculative_fork/`, `triggers/`, `conversations/`, `identity/`, `mcp/`,
+`llm/`, `search/`, `secrets/`, `goals/`, `notifications/`, `screening/`,
+`speech/`, `support/`, `tasks/`, `research_tasks/` и `shared/`.
+
+`autonomy/` — режимы пользователя и авто-резолв не-P0 HITL (детерминированная
+политика P0/allowlist, настройки режима, `AutonomyHitlService` после паузы);
+`spend/` — owner-scoped справочная сводка расходов по `app.run_metrics` без
+enforcement лимитов. `skill_curator/` — предложения куратора пользовательских
+скиллов и auto-mode; `speculative_fork/` — совет ветвления, спекулятивные
+ветки и reverse-арбитраж; `triggers/` — пользовательские cron/interval/event
+триггеры и диспетчеризация в durable run. Детали —
+[decision_models](./decision_models.md), [src_application_memory](./src_application_memory.md),
+[src_application_triggers](./src_application_triggers.md),
+[src_application_runs](./src_application_runs.md).
 Внутри пакета — `dto.py`, `ports.py` и сценарии; capability-модули
 импортируются напрямую (`src.application.runs.coordinator`,
 `src.application.conversations.queries`). Плоские `dto/`, `ports/` и
@@ -43,6 +55,14 @@ inbox, куратор и пользовательские скиллы (`memory_
 `SpeechTranscriptionService` (`max_audio_bytes` + `transcribe`) для локального
 голосового ввода: HTTP-граница получает лимит и распознавание, не читая
 настройки инфраструктурного `WhisperTranscriber`.
+
+`secrets/` — Secret Vault: `UserSecretsService` (владелец, шифрование,
+`resolve_ref`/`resolve_for_binding` с проверкой egress и отзыва,
+`refs_for_user`/`revoke_by_binding`), непрозрачный `RunSecretRef` и
+`run_context.py` (`RunSecretAccess` в `ContextVar` для снимка `secret_refs`
+запуска, восстановление previous-value без `reset(token)`). Детали хранения и
+KEK — [security](./security.md#secret-vault),
+[src_infrastructure_persistence](./src_infrastructure_persistence.md).
 
 Файловый I/O не живёт в `application`: `UserDocsService` (`support/docs.py`)
 работает через порт `DocsCatalogPort`, а дисковый адаптер `FileDocsCatalog`

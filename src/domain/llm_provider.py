@@ -1,7 +1,7 @@
 """Домен пользовательских LLM-провайдеров.
 
-Пользователь сам задаёт endpoint, совместимость и список моделей; ключ при этом
-не хранится — он живёт только в памяти сессии и на время запуска. Домен знает
+Пользователь сам задаёт endpoint, совместимость и список моделей; ключ хранится
+отдельно в Secret Vault, а запуск получает непрозрачную ссылку. Домен знает
 адрес и протокол, но не секрет.
 
 Инварианты:
@@ -26,8 +26,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     'PROVIDER_ID_PATTERN',
+    'RESERVED_APP_PROVIDER_IDS',
     'LLMCompatibility',
     'UserLLMProvider',
+    'is_reserved_app_provider_id',
     'normalize_compatibility',
     'validate_provider_id',
     'validate_user_base_url',
@@ -35,6 +37,15 @@ __all__ = [
 
 #: Допустимый идентификатор провайдера: попадает в `modes.model` и кэш графов.
 PROVIDER_ID_PATTERN = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
+
+#: Идентификаторы app-соединений и их исторических алиасов: пользовательский
+#: провайдер не может занять такое имя, иначе выбор смешивал бы два источника.
+RESERVED_APP_PROVIDER_IDS: frozenset[str] = frozenset({'ollama', 'mistral', 'openai', 'deepseek', 'server', 'qwen3'})
+
+
+def is_reserved_app_provider_id(provider_id: str) -> bool:
+    """Проверить, зарезервирован ли идентификатор за app-соединением."""
+    return provider_id.strip().lower() in RESERVED_APP_PROVIDER_IDS
 
 
 class LLMCompatibility(StrEnum):

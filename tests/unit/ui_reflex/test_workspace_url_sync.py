@@ -34,16 +34,12 @@ _NOW = datetime(2026, 11, 13, 12, 0, tzinfo=UTC)
 
 
 class _DecideView:
-    """View для `decide`: поля состояния и пустые run-secret'ы."""
+    """View для `decide`: поля состояния без секретов."""
 
     def __init__(self, *, section: str) -> None:
         self.notice = ''
         self.section = section
         self.locale = 'ru'
-
-    async def _run_secrets(self, container: Any, *, user_id: str) -> dict[str, str] | None:
-        del container, user_id
-        return None
 
 
 def _workspace() -> WorkspaceState:

@@ -6,10 +6,11 @@
 
 ```text
 src/application/conversations/
-├── dto.py          # ConversationRecord/MessageRecord, ConversationForkView/Record, RunRef, State, Summary, Page
-├── ports.py        # ConversationRepositoryPort + read-модель, share/feedback/fork-порты
+├── dto.py          # ConversationRecord/MessageRecord, SessionSearchHit, ConversationForkView/Record, RunRef, State, Summary, Page
+├── ports.py        # ConversationRepositoryPort + read-модель (включая поиск по названию), share/feedback/fork-порты
 ├── read_models.py  # ConversationSnapshot: согласованные части открытия, включая fork
 ├── queries.py      # ListConversationSummariesQuery, GetConversationMessagesQuery, GetConversationPageQuery
+├── search.py       # SessionSearchService: read-only поиск разговоров по названию
 ├── fork.py         # чистые правила ветки: excerpt, normalize контекста, fingerprint, modes
 ├── fork_queries.py # GetForkContextQuery для seed контекста ветки
 ├── state.py        # GetConversationStateQuery
@@ -106,7 +107,48 @@ N+1. Список ограничен `MAX_CONVERSATION_PAGE` (200); полная
 `research`. Все пользовательские чтения (`list_for_user`, `get`,
 `list_conversations`, `read_state`, `read_snapshot`), ссылки и удаление
 фильтруют `chat`; скрытый разговор доступен только владельцу задачи через
-`GetResearchTaskResultQuery`.
+`GetResearchTaskResultQuery`. Исключение — отдельный поиск по названию
+(`search_conversations_by_title`): он намеренно охватывает и `chat`, и
+`research` владельца.
+
+## Спекулятивные ветки
+
+`speculative_fork` создаёт две скрытые ветки-разговора (`conversation_kind='chat'`),
+`fork_groups.kind='speculative'` и ветки в `app.fork_group_branches`. До явного
+`adopted_at` их `conversation_id` исключаются из `list_for_user`,
+`list_conversations` и `search_conversations_by_title`; прямой
+`GetConversationPageQuery`/`GetConversationMessagesQuery` по id продолжает
+работать для владельца. `AdoptSpeculativeBranchUseCase` owner-scoped ставит
+`adopted_at` идемпотентно, после чего ветка появляется в истории и поиске.
+Запуски веток имеют `execution_class='speculative_fork'` и исключены из
+`ListRunsQuery` и выборок кураторов/триггеров.
+
+## Поиск разговоров по названию (`session_search`)
+
+`SessionSearchService` (`search.py`) — read-only поиск только по заголовку
+разговора, без чтения содержимого сообщений:
+
+- `SessionSearchHit` содержит `conversation_id`, `title`, `updated_at` и
+  `conversation_kind`; текста и цитат сообщений в DTO нет;
+- `search(*, user_id, query, limit=5)` проверяет непустой `user_id`, обрезает
+  `query` по краям (непустой, не длиннее 200 символов) и держит `limit` в
+  `1..10`, иначе `InvalidCommandError`;
+- спецсимволы LIKE (`\`, `%`, `_`) экранируются в `escape_like_pattern`, затем
+  read-модель получает шаблон `%<экранированная подстрока>%`;
+- `ConversationReadModelPort.search_conversations_by_title` выполняет
+  owner-scoped SQL: `WHERE c.user_id = %s AND c.deleted_at IS NULL
+  AND c.conversation_kind IN ('chat', 'research')
+  AND NOT EXISTS (непринятая ветка fork_group_branches)
+  AND c.title ILIKE %s ESCAPE '\'`,
+  `ORDER BY c.updated_at DESC, c.conversation_id DESC LIMIT %s`. Чужие,
+  мягко удалённые разговоры и скрытые спекулятивные ветки отсекаются в SQL;
+- пустой кортеж означает «по названию не найдено», а не отсутствие диалогов;
+- инструмент агента `session_search` (`bootstrap/tools/session_search_tool.py`)
+  берёт `user_id` из `RunnableConfig.configurable`, возвращает envelope
+  `data.hits` с `provenance.source='conversation_titles'` и
+  `trust_level='untrusted_data'`; критичность `optional`, входит в
+  `retryable_tools`, bundles `assistant` и `research_assistant`
+  (support его не получает).
 
 ## Оценки ответов и внешняя аннотация
 
@@ -124,9 +166,15 @@ UI вместо фоновой задачи, которая могла бы ос
 - `tests/unit/application/test_conversation_state.py`;
 - `tests/unit/application/test_conversation_snapshot.py`;
 - `tests/unit/application/test_conversation_messages.py`;
+- `tests/unit/application/test_session_search_service.py` (валидация,
+  экранирование LIKE и границы лимита);
 - `tests/unit/infrastructure/test_conversation_read_model.py` (режим транзакции и
   in-memory семантика);
+- `tests/unit/infrastructure/test_session_search_store.py` (SQL-контракт
+  поиска и in-memory семантика);
 - `tests/integration/test_postgres_conversation_read_api.py` (живой PostgreSQL:
   пагинация, снимок, state, ACL);
+- `tests/integration/test_session_search.py` (живой PostgreSQL: owner-scoped
+  поиск по заголовку, `chat`/`research`, удалённые и экранирование wildcard);
 - `tests/unit/application/test_feedback.py` (ACL, best-effort аннотация,
   allowlist аргументов).

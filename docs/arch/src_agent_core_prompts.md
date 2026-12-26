@@ -18,6 +18,7 @@ prompts/
     ├── support_assistant.md
     ├── research_assistant.md
     ├── memory_curator.md
+    ├── skill_curator.md
     └── subagents/workers/{code_worker,data_analyst,doc_analyst,integration_worker}.md
 ```
 
@@ -49,7 +50,8 @@ md-файла с поднятием `version` в frontmatter.
 содержат плейсхолдеров). `PromptRegistry` регистрирует и выдаёт шаблон по
 имени и опциональной версии. `default_prompt_registry()` регистрирует
 продуктовые агенты под именами `platform.<stem>` (`assistant`,
-`support_assistant`, `research_assistant`, `memory_curator`): тело и версия
+`support_assistant`, `research_assistant`, `memory_curator`,
+`skill_curator`): тело и версия
 берутся из `system/<stem>.md`, собственной копии текста реестр не хранит.
 
 ## Промпты субагентов

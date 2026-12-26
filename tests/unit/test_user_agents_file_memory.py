@@ -15,7 +15,6 @@ from src.agent_core.registry.specs import (
 )
 from src.application.mcp.service import UserMCPPolicy
 from src.bootstrap.agents.user_agents import UserAgentProvider
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
 
 if TYPE_CHECKING:
     import pytest
@@ -59,7 +58,7 @@ def _provider(
     provider = UserAgentProvider(
         registry=registry,
         service=cast('Any', _DisabledMCP()),
-        credentials=InMemoryMCPCredentialStore(),
+        secrets=None,
         builtin_providers=frozenset({'ollama'}),
         file_memory_active=active,
         user_memory_backend_factory=factory,

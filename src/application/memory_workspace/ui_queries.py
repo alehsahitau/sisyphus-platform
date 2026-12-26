@@ -12,6 +12,22 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from src.application.errors import InvalidCommandError, NotFoundError, SourceUnavailableError
+from src.application.memory_workspace.policy import require_memory_user
+from src.application.skill_curator.dto import (
+    SkillCurationRequestOutcome,
+    SkillCurationRequestResult,
+    SkillProposalDetailView,
+    SkillProposalDiffView,
+    SkillProposalView,
+    UserSkillSettings,
+)
+from src.application.triggers.dto import (
+    CreateTriggerCommand,
+    ListTriggersCommand,
+    ToggleTriggerCommand,
+    TriggerView,
+    UpdateTriggerCommand,
+)
 from src.domain.memory_workspace import MemoryPathError, is_core_memory_path, normalize_memory_path
 
 if TYPE_CHECKING:
@@ -26,6 +42,11 @@ if TYPE_CHECKING:
     from src.application.memory_workspace.inbox import MemoryInboxService
     from src.application.memory_workspace.policy import FileMemoryPolicy
     from src.application.memory_workspace.service import MemoryWorkspaceService
+    from src.application.skill_curator.curation import SkillCurationService
+    from src.application.skill_curator.ports import SkillCuratorStorePort
+    from src.application.skill_curator.proposals import SkillProposalService
+    from src.application.skill_curator.settings import UserSkillSettingsService
+    from src.application.triggers.use_cases import UserTriggerService
     from src.application.user_skills.dto import UserSkillFields, UserSkillView
     from src.application.user_skills.service import UserSkillsService
 
@@ -39,6 +60,8 @@ __all__ = [
     'MemoryRevisionDiff',
     'MemoryRevisionSummary',
     'MemoryUiFacade',
+    'SkillCurationStatusView',
+    'SkillCuratorOverview',
 ]
 
 
@@ -131,22 +154,61 @@ class MemoryControlsView:
     update_paused: bool
 
 
+@dataclass(frozen=True, slots=True)
+class SkillCuratorOverview:
+    """Флаги и настройки куратора скиллов владельца для UI."""
+
+    memory_enabled: bool
+    user_skills_enabled: bool
+    skill_curator_enabled: bool
+    skill_automode_enabled: bool = False
+    skill_automode_scope: str = 'patches_only'
+    skill_automode_min_confidence: float = 0.85
+    skill_curator_paused: bool = False
+    skill_curator_schedule_days: int = 30
+    last_curated_at: datetime | None = None
+    triggers_available: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SkillCurationStatusView:
+    """Безопасный статус последней или активной задачи куратора скиллов."""
+
+    job_id: str = ''
+    status: str = ''
+    trigger: str = ''
+    error_code: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
 class MemoryUiFacade:
     """Единая прикладная поверхность UI для файловой памяти и скиллов."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - явный DI прикладных сервисов памяти и куратора скиллов
         self,
         *,
         service: MemoryWorkspaceService | None,
         inbox: MemoryInboxService | None,
         skills: UserSkillsService | None,
         policy: FileMemoryPolicy,
+        skill_curator: SkillCurationService | None = None,
+        skill_proposals: SkillProposalService | None = None,
+        skill_settings: UserSkillSettingsService | None = None,
+        triggers: UserTriggerService | None = None,
+        skill_store: SkillCuratorStorePort | None = None,
     ) -> None:
         """Собрать фасад; при выключенной политике сервисы могут быть `None`."""
         self._service = service
         self._inbox = inbox
         self._skills = skills
         self._policy = policy
+        self._skill_curator = skill_curator
+        self._skill_proposals = skill_proposals
+        self._skill_settings = skill_settings
+        self._triggers = triggers
+        self._skill_store = skill_store
 
     async def overview(self, user_id: str) -> MemoryOverview:
         """Вернуть обзор активной ревизии, inbox и флагов без текстов файлов."""
@@ -397,6 +459,248 @@ class MemoryUiFacade:
         """Удалить пользовательский скилл владельца с проверкой ревизии."""
         skills = self._require_skills()
         await skills.delete_skill(user_id, skill_id, expected_revision=expected_revision)
+
+    async def skill_curator_overview(self, user_id: str) -> SkillCuratorOverview:
+        """Вернуть флаги и настройки куратора скиллов без содержимого предложений."""
+        if not self._policy.enabled:
+            return self._disabled_skill_overview()
+        active = self._policy.skill_curator_active
+        settings = UserSkillSettings(user_id=user_id)
+        if active and self._skill_settings is not None:
+            settings = await self._skill_settings.get(user_id)
+        return SkillCuratorOverview(
+            memory_enabled=True,
+            user_skills_enabled=self._policy.user_skills_active,
+            skill_curator_enabled=active,
+            skill_automode_enabled=settings.automode_enabled if active else False,
+            skill_automode_scope=settings.automode_scope if active else 'patches_only',
+            skill_automode_min_confidence=settings.automode_min_confidence if active else 0.85,
+            skill_curator_paused=settings.curation_paused if active else False,
+            skill_curator_schedule_days=self._policy.skill_curator_schedule_days,
+            last_curated_at=settings.last_curated_at if active else None,
+            triggers_available=active and self._triggers is not None,
+        )
+
+    async def request_skill_curation(self, user_id: str) -> SkillCurationRequestResult:
+        """Поставить ручной анализ диалогов; выключенный куратор честно отвечает `disabled`."""
+        if not self._policy.skill_curator_active or self._skill_curator is None:
+            return SkillCurationRequestResult(outcome=SkillCurationRequestOutcome.DISABLED.value)
+        return await self._skill_curator.request_manual(user_id, trigger_source='manual')
+
+    async def skill_curation_status(self, user_id: str) -> SkillCurationStatusView:
+        """Вернуть активную или последнюю задачу куратора скиллов владельца."""
+        if not self._policy.skill_curator_active or self._skill_store is None:
+            return SkillCurationStatusView()
+        actor = require_memory_user(user_id)
+        job = await self._skill_store.get_active_for_user(user_id=actor)
+        if job is None:
+            jobs = await self._skill_store.list_jobs(user_id=actor, limit=1)
+            job = jobs[0] if jobs else None
+        if job is None:
+            return SkillCurationStatusView()
+        return SkillCurationStatusView(
+            job_id=str(job.job_id),
+            status=job.status,
+            trigger=job.trigger,
+            error_code=job.error_code,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+            finished_at=job.finished_at,
+        )
+
+    async def list_skill_proposals(
+        self,
+        user_id: str,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> tuple[SkillProposalView, ...]:
+        """Вернуть предложения куратора владельца; выключенный слой — пусто."""
+        if not self._policy.skill_curator_active:
+            return ()
+        proposals = self._require_skill_proposals()
+        normalized = status.strip() if isinstance(status, str) else None
+        rows = await proposals.list_proposals(user_id, status=normalized or None, limit=limit)
+        return tuple(rows)
+
+    async def get_skill_proposal(self, user_id: str, proposal_id: str) -> SkillProposalDetailView:
+        """Вернуть предложение владельца с полями формы; чужое — `NotFoundError`."""
+        return await self._require_skill_proposals().get_proposal(user_id, proposal_id)
+
+    async def skill_proposal_diff(self, user_id: str, proposal_id: str) -> SkillProposalDiffView:
+        """Вернуть серверный field-level и unified diff предложения владельца."""
+        return await self._require_skill_proposals().diff(user_id, proposal_id)
+
+    async def approve_skill_proposal(self, user_id: str, proposal_id: str) -> SkillProposalDetailView:
+        """Применить ожидающее предложение владельца вручную."""
+        return await self._require_skill_proposals().approve(user_id, proposal_id)
+
+    async def reject_skill_proposal(self, user_id: str, proposal_id: str) -> SkillProposalView:
+        """Отклонить ожидающее предложение владельца без изменения скиллов."""
+        return await self._require_skill_proposals().reject(user_id, proposal_id)
+
+    async def edit_skill_proposal(
+        self,
+        user_id: str,
+        proposal_id: str,
+        fields: UserSkillFields,
+        *,
+        rationale: str | None = None,
+    ) -> SkillProposalDetailView:
+        """Изменить только поля формы ожидающего предложения владельца."""
+        return await self._require_skill_proposals().edit(user_id, proposal_id, fields, rationale=rationale)
+
+    async def rollback_skill_proposal(self, user_id: str, proposal_id: str) -> SkillProposalDetailView:
+        """Откатить применённое предложение владельца без затирания его правок."""
+        return await self._require_skill_proposals().rollback(user_id, proposal_id)
+
+    async def get_skill_settings(self, user_id: str) -> UserSkillSettings:
+        """Вернуть настройки auto-mode и паузы владельца."""
+        if not self._policy.skill_curator_active:
+            return UserSkillSettings(user_id=user_id)
+        return await self._require_skill_settings().get(user_id)
+
+    async def update_skill_settings(
+        self,
+        user_id: str,
+        *,
+        automode_enabled: bool | None = None,
+        automode_scope: str | None = None,
+        automode_min_confidence: float | None = None,
+        curation_paused: bool | None = None,
+    ) -> UserSkillSettings:
+        """Сохранить настройки куратора скиллов владельца; значения проверяет сервис."""
+        return await self._require_skill_settings().update(
+            user_id,
+            automode_enabled=automode_enabled,
+            automode_scope=automode_scope,
+            automode_min_confidence=automode_min_confidence,
+            curation_paused=curation_paused,
+        )
+
+    async def list_skill_curation_triggers(self, user_id: str) -> tuple[TriggerView, ...]:
+        """Вернуть только триггеры расписания куратора скиллов владельца."""
+        if not self._policy.skill_curator_active or self._triggers is None:
+            return ()
+        items = await self._triggers.list(ListTriggersCommand(user_id=user_id, limit=100))
+        return tuple(item for item in items if item.kind == 'skill_curation')
+
+    async def create_skill_curation_trigger(
+        self,
+        user_id: str,
+        *,
+        name: str,
+        schedule_type: str,
+        cron_expr: str | None = None,
+        timezone: str = 'UTC',
+        interval_seconds: int | None = None,
+        enabled: bool = True,
+    ) -> TriggerView:
+        """Создать триггер `skill_curation` с проверкой расписания сервисом."""
+        triggers = self._require_skill_curation_triggers()
+        return await triggers.create(
+            CreateTriggerCommand(
+                user_id=user_id,
+                name=name,
+                kind='skill_curation',
+                schedule_type=schedule_type,
+                cron_expr=cron_expr,
+                timezone=timezone,
+                interval_seconds=interval_seconds,
+                payload={},
+                enabled=enabled,
+            )
+        )
+
+    async def update_skill_curation_trigger(
+        self,
+        user_id: str,
+        *,
+        trigger_id: str,
+        name: str,
+        schedule_type: str,
+        cron_expr: str | None = None,
+        timezone: str = 'UTC',
+        interval_seconds: int | None = None,
+        enabled: bool = True,
+    ) -> TriggerView:
+        """Обновить только свой триггер `skill_curation`; чужой вид неотличим от отсутствия."""
+        triggers = self._require_skill_curation_triggers()
+        await self._require_skill_trigger(user_id, trigger_id)
+        return await triggers.update(
+            UpdateTriggerCommand(
+                user_id=user_id,
+                trigger_id=trigger_id,
+                name=name,
+                kind='skill_curation',
+                schedule_type=schedule_type,
+                cron_expr=cron_expr,
+                timezone=timezone,
+                interval_seconds=interval_seconds,
+                payload={},
+                enabled=enabled,
+            )
+        )
+
+    async def toggle_skill_curation_trigger(
+        self,
+        user_id: str,
+        *,
+        trigger_id: str,
+        enabled: bool,
+    ) -> TriggerView:
+        """Включить или выключить свой триггер `skill_curation`."""
+        triggers = self._require_skill_curation_triggers()
+        await self._require_skill_trigger(user_id, trigger_id)
+        return await triggers.toggle(ToggleTriggerCommand(user_id=user_id, trigger_id=trigger_id, enabled=enabled))
+
+    async def delete_skill_curation_trigger(self, user_id: str, *, trigger_id: str) -> bool:
+        """Удалить свой триггер `skill_curation`; прочие виды триггеров недоступны UI."""
+        triggers = self._require_skill_curation_triggers()
+        await self._require_skill_trigger(user_id, trigger_id)
+        return await triggers.delete(user_id=user_id, trigger_id=trigger_id)
+
+    def _disabled_skill_overview(self) -> SkillCuratorOverview:
+        """Выключенный обзор куратора скиллов без обращения к сервисам."""
+        return SkillCuratorOverview(
+            memory_enabled=False,
+            user_skills_enabled=False,
+            skill_curator_enabled=False,
+            skill_curator_schedule_days=self._policy.skill_curator_schedule_days,
+            triggers_available=False,
+        )
+
+    def _require_skill_proposals(self) -> SkillProposalService:
+        """Вернуть сервис предложений или явный отказ выключенного/недоступного слоя."""
+        if not self._policy.skill_curator_active:
+            raise InvalidCommandError('Куратор скиллов выключен.')
+        if self._skill_proposals is None:
+            raise SourceUnavailableError('Куратор скиллов недоступен.')
+        return self._skill_proposals
+
+    def _require_skill_settings(self) -> UserSkillSettingsService:
+        """Вернуть сервис настроек или явный отказ выключенного/недоступного слоя."""
+        if not self._policy.skill_curator_active:
+            raise InvalidCommandError('Куратор скиллов выключен.')
+        if self._skill_settings is None:
+            raise SourceUnavailableError('Настройки куратора скиллов недоступны.')
+        return self._skill_settings
+
+    def _require_skill_curation_triggers(self) -> UserTriggerService:
+        """Вернуть сервис триггеров только для активного куратора скиллов."""
+        if not self._policy.skill_curator_active:
+            raise InvalidCommandError('Куратор скиллов выключен.')
+        if self._triggers is None:
+            raise SourceUnavailableError('Триггеры недоступны.')
+        return self._triggers
+
+    async def _require_skill_trigger(self, user_id: str, trigger_id: str) -> TriggerView:
+        """Проверить владение и вид триггера до изменения расписания куратора."""
+        triggers = self._require_skill_curation_triggers()
+        target = await triggers.get(user_id=user_id, trigger_id=trigger_id)
+        if target.kind != 'skill_curation':
+            raise NotFoundError('Триггер не найден.', details={'trigger_id': trigger_id})
+        return target
 
     def _disabled_overview(self) -> MemoryOverview:
         """Обзор выключенной подсистемы: без обращения к БД и S3."""

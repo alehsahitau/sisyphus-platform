@@ -183,11 +183,13 @@ def test_platform_bundles_and_skills_cover_only_platform_agents() -> None:
         'search_public_web',
         'search_memory',
         'propose_memory_note',
+        'session_search',
     }
     assert set(BUNDLES['support_assistant']) == {'search_product_docs', 'get_run_diagnostics'}
     assert set(BUNDLES['research_assistant']) == {
         'fetch_public_document',
         'search_public_web',
+        'session_search',
     }
     assert {source_dir for source_dir, _name, _content in _skill_files()} == {'assistant'}
 

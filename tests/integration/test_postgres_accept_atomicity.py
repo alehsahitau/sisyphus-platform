@@ -1,3 +1,4 @@
+# ruff: noqa: S106 - тестовые ссылки не являются секретами
 """Атомарное принятие запуска и fingerprint идемпотентной команды на PostgreSQL.
 
 Проверяется то, чего не видно в unit-тестах: run и `app.run_inputs` появляются
@@ -33,7 +34,9 @@ from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.dto import RunRecord
 from src.application.runs.ports import TurnAcceptContext
 from src.application.runs.turn import AcceptTurnUseCase, command_fingerprint
+from src.application.secrets.dto import RunSecretRef
 from src.application.shared.dto import SubmitTurnCommand
+from src.domain.secrets_vault import SecretScope
 from src.infrastructure.persistence import (
     PostgresConversationRepository,
     PostgresRunEventStore,
@@ -43,7 +46,7 @@ from src.infrastructure.persistence import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from psycopg_pool import AsyncConnectionPool
 
@@ -52,6 +55,7 @@ if TYPE_CHECKING:
 _AGENT = 'assistant'
 _NOW = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
 _LEASE_SECONDS = 30.0
+_REF = RunSecretRef(secret_id='secret-late', scope=SecretScope.USER_MCP, binding_key='mcp.srv-1')
 
 
 def _register_cleanup(registry: Any, ns: Any) -> None:
@@ -159,7 +163,7 @@ def test_retry_same_key_and_fingerprint_returns_existing_input(
     key = ns.name('key')
     _register_cleanup(cleanup_registry, ns)
 
-    async def _scenario() -> tuple[str, str, str | None, dict[str, str], int, int]:
+    async def _scenario() -> tuple[str, str, str | None, tuple[RunSecretRef, ...], int, int]:
         pool, coordinator = await _open_coordinator(pg_pool_factory)
         try:
             first = await coordinator.accept(
@@ -180,22 +184,22 @@ def test_retry_same_key_and_fingerprint_returns_existing_input(
                 idempotency_key=key,
                 run_id=ns.run('retry-2'),
                 prompt='второй ход',
-                secrets={'srv-1': 'token-late'},
+                secret_refs=(_REF,),
                 fingerprint='fp-1',
             )
             prompt = await coordinator.input_for(first.run_id)
-            secrets = await coordinator.secrets_for(first.run_id)
+            secret_refs = await coordinator.secret_refs_for(first.run_id)
             runs = await _count(pool, 'SELECT count(*) AS n FROM app.runs WHERE conversation_id = %s', (conversation,))
             inputs = await _count(pool, 'SELECT count(*) AS n FROM app.run_inputs WHERE run_id = %s', (first.run_id,))
-            return first.run_id, second.run_id, prompt, secrets, runs, inputs
+            return first.run_id, second.run_id, prompt, secret_refs, runs, inputs
         finally:
             await pool.close()
 
-    first_id, second_id, prompt, secrets, runs, inputs = selector_run(_scenario())
+    first_id, second_id, prompt, secret_refs, runs, inputs = selector_run(_scenario())
 
     assert first_id == second_id
     assert prompt == 'первый ход'
-    assert secrets == {'srv-1': 'token-late'}
+    assert secret_refs == (_REF,)
     assert runs == 1
     assert inputs == 1
 
@@ -402,7 +406,7 @@ class _SignalingRunRepository(PostgresRunRepository):
         *,
         run: RunRecord,
         prompt: str | None,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
         fingerprint: str | None = None,
         conn: AsyncConnection[Any] | None = None,
     ) -> tuple[RunRecord, bool]:
@@ -411,7 +415,7 @@ class _SignalingRunRepository(PostgresRunRepository):
         return await super().accept_with_input(
             run=run,
             prompt=prompt,
-            secrets=secrets,
+            secret_refs=secret_refs,
             fingerprint=fingerprint,
             conn=conn,
         )
@@ -474,7 +478,7 @@ def test_repeat_during_claim_returns_current_status(
                         idempotency_key=key,
                         run_id=ns.run('claim-race-2'),
                         prompt='вопрос',
-                        secrets={'srv-1': 'token-late'},
+                        secret_refs=(_REF,),
                         fingerprint='fp-1',
                     )
                 )

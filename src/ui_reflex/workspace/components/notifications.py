@@ -273,12 +273,22 @@ def _panel() -> rx.Component:
 
 def _poll_trigger() -> rx.Component:
     """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` только на видимой вкладке."""
-    return _visible_poll_trigger(
-        NotificationsState.poll_notifications,
-        poll_id='notifications',
-        interval_ms=60_000,
-        extra_attrs={'data-notifications-poll': 'true'},
+    component: rx.Component = rx.cond(
+        NotificationsState.notify_active,
+        _visible_poll_trigger(
+            NotificationsState.poll_notifications,
+            poll_id='notifications',
+            interval_ms=NotificationsState.notify_poll_ms,
+            extra_attrs={'data-notifications-poll': 'true'},
+        ),
+        _visible_poll_trigger(
+            NotificationsState.poll_notifications,
+            poll_id='notifications',
+            interval_ms=60_000,
+            extra_attrs={'data-notifications-poll': 'true'},
+        ),
     )
+    return component
 
 
 def notifications_popover() -> rx.Component:

@@ -44,6 +44,7 @@ from src.infrastructure.agent_runtime.usage import (
     is_generated_message_id,
     message_dedup_key,
     message_usage_map,
+    usage_cache_tokens,
     usage_tokens,
 )
 from src.infrastructure.logging import get_logger
@@ -86,6 +87,8 @@ class _ProjectionAccumulator:
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
     model_call_count: int = 0
     tool_call_count: int = 0
     tool_failure_count: int = 0
@@ -165,6 +168,8 @@ class _ProjectionAccumulator:
         self.input_tokens = self.usage_ledger.input_tokens
         self.output_tokens = self.usage_ledger.output_tokens
         self.total_tokens = self.usage_ledger.total_tokens
+        self.cache_read_tokens = self.usage_ledger.cache_read_tokens
+        self.cache_creation_tokens = self.usage_ledger.cache_creation_tokens
 
     def cost_tokens(self) -> tuple[int, int]:
         """Вернуть входные/выходные токены родителя для расчёта его стоимости."""
@@ -177,11 +182,16 @@ class _ProjectionAccumulator:
         self.sync_usage()
         if not self.total_tokens:
             return None
-        return {
+        payload = {
             'input_tokens': self.input_tokens,
             'output_tokens': self.output_tokens,
             'total_tokens': self.total_tokens,
         }
+        if self.cache_read_tokens:
+            payload['cache_read_tokens'] = self.cache_read_tokens
+        if self.cache_creation_tokens:
+            payload['cache_creation_tokens'] = self.cache_creation_tokens
+        return payload
 
     def _collect_usage(self, payload: Any, *, mode: str | None = None) -> None:
         """Сложить usage-метаданные без двойного счёта.
@@ -218,9 +228,12 @@ class _ProjectionAccumulator:
                 continue
             self._seen_usage.add(key)
             input_tokens, output_tokens, total = tokens
+            cache_read, cache_creation = usage_cache_tokens(usage)
             self.input_tokens += input_tokens
             self.output_tokens += output_tokens
             self.total_tokens += total
+            self.cache_read_tokens += cache_read
+            self.cache_creation_tokens += cache_creation
 
     def _register_model_call(self, message: Any, *, mode: str | None, first_seen: bool) -> None:  # noqa: PLR0911 - явные ветки классификации
         """Посчитать вызов модели один раз на потоковый ответ.

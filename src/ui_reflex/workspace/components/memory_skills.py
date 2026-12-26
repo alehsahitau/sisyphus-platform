@@ -6,25 +6,19 @@ from typing import Any
 
 import reflex as rx
 
-from src.application.user_skills.render import (
-    MAX_SKILL_BOUNDARIES_CHARS,
-    MAX_SKILL_DESCRIPTION_CHARS,
-    MAX_SKILL_NAME_CHARS,
-    MAX_SKILL_VERIFICATION_CHARS,
-    MAX_SKILL_WHEN_CHARS,
-)
 from src.ui_reflex.design.dialogs import confirm_dialog
 from src.ui_reflex.design.headings import section_title
-from src.ui_reflex.design.layout import BORDERS, COMPONENTS, LAYOUT, SPACE, TYPE
+from src.ui_reflex.design.layout import BORDERS, LAYOUT, SPACE, TYPE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.components.helpers import (
     _empty_state,
-    _form_field,
     _form_panel,
     _primary,
     _skeleton,
 )
+from src.ui_reflex.workspace.components.memory_skill_fields import _skill_field, skill_form_fields
+from src.ui_reflex.workspace.components.memory_skill_proposals import _skill_curator_panel
 from src.ui_reflex.workspace.memory_state import MemoryState
 
 __all__ = ['_skill_field', '_skill_form', '_skill_row', '_skills_tab']
@@ -88,118 +82,9 @@ def _skill_row(item: Any) -> rx.Component:
     return component
 
 
-def _skill_field(
-    label: Any,
-    control: Any,
-    *,
-    field_id: str,
-    hint: Any | None = None,
-    field_name: str,
-) -> rx.Component:
-    """Поле формы скилла с постоянной подписью и стабильным `data-*`."""
-    component: rx.Component = _form_field(
-        label,
-        control,
-        hint=hint,
-        for_id=field_id,
-    ).set(custom_attrs={'data-skill-field': field_name})
-    return component
-
-
 def _skill_form() -> rx.Component:
     """Форма скилла: только человеческие поля, без slug и frontmatter."""
-    body: rx.Component = rx.vstack(
-        _skill_field(
-            t('workspace.memory.skill_field_name'),
-            rx.input(
-                value=MemoryState.memory_skill_name,
-                on_change=MemoryState.set_memory_skill_name,
-                id='memory-skill-name',
-                max_length=MAX_SKILL_NAME_CHARS,
-                width='100%',
-            ),
-            field_id='memory-skill-name',
-            field_name='name',
-        ),
-        _skill_field(
-            t('workspace.memory.skill_field_description'),
-            rx.input(
-                value=MemoryState.memory_skill_description,
-                on_change=MemoryState.set_memory_skill_description,
-                id='memory-skill-description',
-                max_length=MAX_SKILL_DESCRIPTION_CHARS,
-                width='100%',
-            ),
-            field_id='memory-skill-description',
-            field_name='description',
-        ),
-        _skill_field(
-            t('workspace.memory.skill_field_when_to_use'),
-            rx.input(
-                value=MemoryState.memory_skill_when_to_use,
-                on_change=MemoryState.set_memory_skill_when_to_use,
-                id='memory-skill-when-to-use',
-                max_length=MAX_SKILL_WHEN_CHARS,
-                width='100%',
-            ),
-            field_id='memory-skill-when-to-use',
-            field_name='when_to_use',
-        ),
-        _skill_field(
-            t('workspace.memory.skill_field_when_not_to_use'),
-            rx.input(
-                value=MemoryState.memory_skill_when_not_to_use,
-                on_change=MemoryState.set_memory_skill_when_not_to_use,
-                id='memory-skill-when-not-to-use',
-                max_length=MAX_SKILL_WHEN_CHARS,
-                width='100%',
-            ),
-            field_id='memory-skill-when-not-to-use',
-            field_name='when_not_to_use',
-        ),
-        _skill_field(
-            t('workspace.memory.skill_field_steps'),
-            rx.text_area(
-                value=MemoryState.memory_skill_steps,
-                on_change=MemoryState.set_memory_skill_steps,
-                id='memory-skill-steps',
-                min_height=COMPONENTS.tile_min_height,
-                width='100%',
-            ),
-            field_id='memory-skill-steps',
-            hint=t('workspace.memory.skill_field_steps_hint'),
-            field_name='steps',
-        ),
-        _skill_field(
-            t('workspace.memory.skill_field_boundaries'),
-            rx.text_area(
-                value=MemoryState.memory_skill_boundaries,
-                on_change=MemoryState.set_memory_skill_boundaries,
-                id='memory-skill-boundaries',
-                max_length=MAX_SKILL_BOUNDARIES_CHARS,
-                min_height='5rem',
-                width='100%',
-            ),
-            field_id='memory-skill-boundaries',
-            field_name='boundaries',
-        ),
-        _skill_field(
-            t('workspace.memory.skill_field_verification'),
-            rx.text_area(
-                value=MemoryState.memory_skill_verification,
-                on_change=MemoryState.set_memory_skill_verification,
-                id='memory-skill-verification',
-                max_length=MAX_SKILL_VERIFICATION_CHARS,
-                min_height='5rem',
-                width='100%',
-            ),
-            field_id='memory-skill-verification',
-            field_name='verification',
-        ),
-        spacing='4',
-        align_items='start',
-        width='100%',
-    )
+    body: rx.Component = skill_form_fields()
     action: rx.Component = rx.hstack(
         _primary(
             t('common.save'),
@@ -249,6 +134,7 @@ def _skills_tab() -> rx.Component:
         custom_attrs={'data-action': 'memory-skill-new', 'data-memory-skill-new': 'true'},
     )
     enabled_content: rx.Component = rx.vstack(
+        _skill_curator_panel(),
         rx.hstack(
             section_title(t('workspace.memory.skills_title')),
             rx.spacer(),

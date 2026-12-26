@@ -31,8 +31,10 @@ class _Discovery:
             DiscoveredMCPTool(name='delete_job', description='Удалить задачу', input_schema={'type': 'object'}),
         ]
 
-    async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:
-        del url, token
+    async def list_tools(
+        self, *, url: str, token: object | None = None, allowed_hosts: object = ()
+    ) -> list[DiscoveredMCPTool]:
+        del url, token, allowed_hosts
         if self.fail:
             raise RuntimeError('server down')
         return list(self.tools)

@@ -275,21 +275,26 @@ def _approval_receipt(item: Any) -> rx.Component:
     return component
 
 
-def _approvals_dock(state: Any = ChatState) -> rx.Component:
+def _approvals_dock(state: Any = ChatState, *, embedded: bool = False) -> rx.Component:
     """Карточки HITL над композером: блокирующее действие не тонет в скролле.
 
     Контейнер отделяет очередь решений от ленты: без собственной рамки вокруг
     карточек, чтобы не строить матрёшку «карточка в карточке». Предел высоты и
-    прокрутка остаются, контракт `data-approvals` не меняется.
+    прокрутка остаются у отдельного дока; внутри общего дока (`embedded`) их
+    задаёт внешний контейнер, иначе лимиты складывались бы.
     """
+    props: dict[str, Any] = {
+        'spacing': '3',
+        'width': '100%',
+        'custom_attrs': {'data-approvals': 'true'},
+    }
+    if not embedded:
+        props['padding_y'] = SPACE.gap_sm
+        props['max_height'] = COMPONENTS.approvals_max_height
+        props['overflow_y'] = 'auto'
     component: rx.Component = rx.vstack(
         section_title(t('chat.approval.title')),
         rx.foreach(state.approvals, lambda item: _approval_card(item, state=state)),
-        spacing='3',
-        width='100%',
-        max_height=COMPONENTS.approvals_max_height,
-        overflow_y='auto',
-        padding_y=SPACE.gap_sm,
-        custom_attrs={'data-approvals': 'true'},
+        **props,
     )
     return component

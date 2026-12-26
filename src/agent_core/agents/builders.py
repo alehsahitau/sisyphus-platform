@@ -59,7 +59,7 @@ from src.agent_core.harness.think import ThinkMiddleware, ThinkSettings
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from typing import Literal
 
     from deepagents.backends.protocol import BackendProtocol
@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from langchain.agents.middleware.types import AgentMiddleware
     from langchain_core.language_models import BaseChatModel
 
+    from src.agent_core.agents.middlewares.memory_flush import MemoryFlushPort
     from src.agent_core.agents.middlewares.summarization import SummarizationWindowSpec
     from src.agent_core.agents.middlewares.tool_error import (
         AsyncToolErrorHandler,
@@ -113,6 +114,11 @@ class MiddlewareDependencies:
         extra_middleware: Дополнительные middleware уровня composition root
             (например, decision models), добавляемые к корневому агенту после
             декларативных `capabilities.extra_middleware`.
+        memory_flush: Узкий порт тихого pre-compaction flush в inbox памяти;
+            `None` (выключенная память) делает шаг no-op.
+        secret_redactor: Узкий редактирующий вызов из composition root для
+            известных значений секретов текущего запуска в ошибках инструментов;
+            `None` — только общая маска `mask_text`.
     """
 
     summarization_model: BaseChatModel | None = None
@@ -130,6 +136,8 @@ class MiddlewareDependencies:
     context_window: int | None = None
     reasoning_capability: ReasoningCapability | None = None
     extra_middleware: tuple[AgentMiddleware[Any, Any, Any], ...] = ()
+    memory_flush: MemoryFlushPort | None = None
+    secret_redactor: Callable[[str], str] | None = None
 
 
 def _think_middleware(enabled: bool, settings: ThinkSettings | None) -> ThinkMiddleware:
@@ -238,6 +246,7 @@ def _append_resilience_middlewares(  # noqa: PLR0913 - явный DI middleware-
             create_tool_error_middleware(
                 on_error=deps.on_tool_error,
                 aon_error=deps.aon_tool_error,
+                redactor=deps.secret_redactor,
             )
         )
 
@@ -302,6 +311,43 @@ def _summarization_window(
     )
 
 
+def _memory_flush_trigger(
+    capabilities: AgentCapabilities,
+    trigger: SummarizationWindowSpec,
+    window: int | None,
+) -> SummarizationWindowSpec | None:
+    """Выбрать soft-порог memoryFlush на `memory_flush_lead_fraction` раньше сжатия."""
+    if not capabilities.memory_flush_enabled:
+        return None
+    lead = capabilities.memory_flush_lead_fraction
+    if window is not None:
+        soft_fraction = capabilities.summarization_trigger_fraction - lead
+        if soft_fraction <= 0:
+            return None
+        return ('tokens', max(1, int(window * soft_fraction)))
+    if trigger[0] == 'messages':
+        soft_messages = int(trigger[1] * max(0.0, 1.0 - lead))
+        if soft_messages <= 0:
+            return None
+        return ('messages', max(1, soft_messages))
+    return None
+
+
+def _prepare_ahead_threshold(
+    capabilities: AgentCapabilities,
+    trigger: SummarizationWindowSpec,
+) -> SummarizationWindowSpec | None:
+    """Выбрать порог подготовки черновика `0.85 * compaction_trigger`."""
+    if not capabilities.prepare_ahead_enabled:
+        return None
+    factor = 0.85
+    if trigger[0] == 'tokens':
+        return ('tokens', max(1, int(trigger[1] * factor)))
+    if trigger[0] == 'messages':
+        return ('messages', max(1, int(trigger[1] * factor)))
+    return None
+
+
 def _append_context_budget_middlewares(
     stack: list[AgentMiddleware[Any, Any, Any]],
     capabilities: AgentCapabilities,
@@ -346,6 +392,7 @@ def _append_context_budget_middlewares(
         clear_edit: ClearToolUsesEdit | None = None
         if editing_middleware is not None:
             clear_edit = cast('ClearToolUsesEdit', editing_middleware.edits[0])
+        summarization_window = resolve_context_window(deps.summarization_model, effective_window)
         stack.append(
             create_summarization_middleware(
                 deps.summarization_model,
@@ -355,6 +402,15 @@ def _append_context_budget_middlewares(
                 truncate_args_settings=truncate_args_settings,
                 token_counter=token_counter,
                 clear_tool_uses_edit=clear_edit,
+                tail_mode=capabilities.tail_mode,
+                min_tail_user_messages=capabilities.min_tail_user_messages,
+                context_window=summarization_window,
+                memory_flush=deps.memory_flush if capabilities.memory_flush_enabled else None,
+                memory_flush_enabled=capabilities.memory_flush_enabled,
+                memory_flush_trigger=_memory_flush_trigger(capabilities, trigger, summarization_window),
+                memory_flush_lead_fraction=capabilities.memory_flush_lead_fraction,
+                prepare_ahead_enabled=capabilities.prepare_ahead_enabled,
+                prepare_ahead_threshold=_prepare_ahead_threshold(capabilities, trigger),
             )
         )
 

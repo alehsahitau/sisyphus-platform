@@ -7,13 +7,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
     from src.application.events import RuntimeEvent
+    from src.application.secrets.dto import RunSecretRef
     from src.application.shared.dto import RunRequest, RuntimeStatus
 
 
@@ -115,9 +116,13 @@ class ResumeRequest:
         provider: Выбранный провайдер (из записи запуска).
         model: Выбранная модель (из записи запуска).
         reasoning: Уровень reasoning из записи запуска.
-        provider_api_key: Ключ пользовательского провайдера; только в памяти.
+        secret_refs: Непрозрачные ссылки Secret Vault для повторного разрешения
+            на resume; значения секретов не передаются.
         goal_id: Цель, в рамках которой исполняется запуск; пусто — обычный ход.
         execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
+        requested_model: Запрошенная пользователем модель (`'auto'` для auto/best).
+        requested_reasoning: Запрошенный пользователем reasoning (`'auto'`/явный).
+        gearshift_gear: Активная передача CognitiveGearshift на старте запуска.
     """
 
     run_id: str
@@ -131,9 +136,12 @@ class ResumeRequest:
     provider: str = ''
     model: str = ''
     reasoning: str = ''
-    provider_api_key: str = field(default='', repr=False)
+    secret_refs: tuple[RunSecretRef, ...] = ()
     goal_id: str = ''
     execution_class: str = 'interactive'
+    requested_model: str = ''
+    requested_reasoning: str = ''
+    gearshift_gear: str = ''
 
 
 @runtime_checkable

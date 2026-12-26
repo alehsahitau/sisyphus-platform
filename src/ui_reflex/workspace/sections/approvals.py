@@ -34,10 +34,6 @@ class ApprovalsStateView(Protocol):
     section: str
     locale: str
 
-    async def _run_secrets(self, container: AppContainer, *, user_id: str) -> dict[str, str] | None:
-        """Ключи сессии для resume: только нужные выбранному запуску."""
-        ...
-
 
 async def resume_run(
     container: AppContainer,
@@ -45,10 +41,10 @@ async def resume_run(
     user_id: str,
     run_id: str,
     decisions: tuple[dict[str, str], ...],
-    run_secrets: dict[str, str] | None,
 ) -> None:
     """Передать durable-решения worker'у как `Command(resume=...)`.
 
+    Секреты не передаются: непрозрачные ссылки уже лежат во входе запуска.
     Ошибки не перехватываются: решение уже записано, а текст для пользователя
     зависит от экрана, поэтому его формирует вызывающий.
     """
@@ -57,7 +53,6 @@ async def resume_run(
             actor_user_id=user_id,
             run_id=run_id,
             decisions=decisions,
-            run_secrets=run_secrets,
         )
     ):
         pass
@@ -127,7 +122,6 @@ async def decide(
             user_id=user_id,
             run_id=result.proposal.run_id,
             decisions=result.resume_decisions,
-            run_secrets=await view._run_secrets(container, user_id=user_id),
         )
     except Exception as exc:  # noqa: BLE001 - граница адаптера: решение уже durable
         _log.error(
@@ -189,7 +183,6 @@ async def retry_resume(
             user_id=user_id,
             run_id=plan.run_id,
             decisions=plan.decisions,
-            run_secrets=await view._run_secrets(container, user_id=user_id),
         )
     except Exception as exc:  # noqa: BLE001 - решение уже durable, run мог уйти вперёд
         try:

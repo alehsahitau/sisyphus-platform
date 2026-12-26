@@ -1,16 +1,20 @@
 """Сборка LangChain-инструментов пользовательских MCP-серверов.
 
 Отличия от админского `build_mcp_tools`:
-    * ключ берётся из сессионного хранилища на **каждый** вызов, поэтому
-      скомпилированный агент можно кэшировать между сессиями;
+    * токен разрешается из Secret Vault на **каждый** вызов по снимку
+      `secret_refs` запуска (или активной привязке владельца) с проверкой
+      egress-хоста, поэтому скомпилированный агент можно кэшировать между
+      сессиями;
     * живая схема инструмента сверяется с `schema_hash`, подтверждённым
       пользователем: подмена сервером каталога даёт отказ, а не скрытое
       исполнение другой операции;
     * перед вызовом повторно проверяется, что сервер активен, а инструмент
       подтверждён: отзыв прав посреди run не должен исполняться;
     * каждый вызов пишется в durable-аудит (без аргументов и результата);
-    * клиент создаётся и закрывается внутри вызова — credentials не переживают
+    * клиент создаётся и закрывается внутри вызова — значения не переживают
       запуск и не переиспользуются между пользователями;
+    * ответ сервера редактируется от известного значения токена до попадания в
+      `ToolMessage`/события;
     * discovery успешного инструмента кэшируется на короткий TTL в пределах
       ревизии, схемы и run-scoped ключа: повторный вызов не делает лишний
       `list_tools`, но схема всё равно сверяется с подтверждённым хешем.
@@ -39,16 +43,25 @@ from src.agent_core.mcp.tools import (
     sanitized_tool_schema,
     tool_description,
 )
+from src.application.secrets.run_context import resolve_egress_secret
 from src.domain.mcp import canonical_schema_hash
+from src.domain.secret_bindings import mcp_server_binding_key
+from src.domain.secret_egress import SecretEgressViolationError
+from src.domain.secrets_vault import SecretScope, SecretVaultError
 from src.infrastructure.logging import get_logger
 from src.infrastructure.mcp.client import MCPClientManager
+from src.infrastructure.security.secret_redaction import (
+    SecretRedactor,
+    redact_current_secrets,
+    register_current_secret,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from src.application.mcp.dto import ExposedMCPTool
     from src.application.mcp.ports import MCPAuditPort
-    from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+    from src.application.secrets.service import UserSecretsService
 
 __all__ = ['build_user_mcp_tools', 'user_server_alias']
 
@@ -92,7 +105,7 @@ def user_server_alias(server_name: str) -> str:
 def build_user_mcp_tools(
     *,
     exposed: list[ExposedMCPTool],
-    credentials: InMemoryMCPCredentialStore,
+    secrets: UserSecretsService | None = None,
     audit: MCPAuditPort | None = None,
     grant_check: Callable[[str, str, str], Awaitable[bool]] | None = None,
     timeout_sec: float | None = None,
@@ -101,7 +114,8 @@ def build_user_mcp_tools(
 
     Args:
         exposed: Подтверждённые инструменты активных серверов.
-        credentials: Сессионные ключи MCP (только память).
+        secrets: Secret Vault service; в worker-контексте токен всё равно
+            разрешается по `secret_refs` текущего запуска.
         audit: Durable-аудит вызовов (best-effort).
         grant_check: Повторная проверка «сервер активен + инструмент подтверждён».
         timeout_sec: Таймаут discovery и вызова; при `None` берётся
@@ -111,7 +125,7 @@ def build_user_mcp_tools(
     return tuple(
         _make_user_tool(
             item,
-            credentials=credentials,
+            secrets=secrets,
             audit=audit,
             grant_check=grant_check,
             timeout_sec=effective_timeout,
@@ -123,12 +137,12 @@ def build_user_mcp_tools(
 def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инструмента с проверками
     item: ExposedMCPTool,
     *,
-    credentials: InMemoryMCPCredentialStore,
+    secrets: UserSecretsService | None,
     audit: MCPAuditPort | None,
     grant_check: Callable[[str, str, str], Awaitable[bool]] | None,
     timeout_sec: float,
 ) -> StructuredTool:
-    """Один инструмент с проверкой прав, ключа и схемы на каждом вызове."""
+    """Один инструмент с проверкой прав, ключа из Vault и схемы на каждом вызове."""
     server_name = user_server_alias(item.server_name)
     tool_name = str(item.tool.name)
     risk = str(getattr(item.tool, 'risk', 'write'))
@@ -160,14 +174,39 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                 retryable=True,
             )
         run_id = current_run_id()
-        token = await credentials.get(user_id=item.user_id, run_id=run_id, server_id=item.server_id) if run_id else None
-        if not token:
+        try:
+            token_value = await resolve_egress_secret(
+                user_id=item.user_id,
+                scope=SecretScope.USER_MCP,
+                binding_key=mcp_server_binding_key(item.server_id),
+                target_url=item.url,
+                service=secrets,
+            )
+        except SecretEgressViolationError as exc:
+            _log.warning(
+                'MCP: egress токена сервера запрещён',
+                extra={'server_id': item.server_id, 'error_type': type(exc).__name__},
+            )
+            await _audit(audit, item, tool_name, status='denied', code=REASON_AUTHORIZATION_REQUIRED, digest=digest)
+            return mcp_error_envelope(
+                'authorization_required',
+                'Ключ MCP-сервера не разрешён для этого адреса.',
+                retryable=False,
+            )
+        except (SecretVaultError, ValueError) as exc:
+            _log.warning(
+                'MCP: ключ сервера недоступен',
+                extra={'server_id': item.server_id, 'error_type': type(exc).__name__},
+            )
             await _audit(audit, item, tool_name, status='denied', code=REASON_AUTHORIZATION_REQUIRED, digest=digest)
             return mcp_error_envelope(
                 'authorization_required',
                 'Ключ MCP-сервера недоступен для этого запуска. Откройте раздел MCP и введите ключ заново.',
                 retryable=False,
             )
+        token = token_value.reveal()
+        register_current_secret(token)
+        redactor = SecretRedactor([token])
         config = MCPConfig(
             enabled=True,
             servers=(
@@ -192,13 +231,31 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
             expected_hash,
             token_digest,
         )
-        manager = MCPClientManager(config, token=token)
+        manager = MCPClientManager(
+            config,
+            token=token,
+            token_allowed_hosts=None,
+            redactor=redactor,
+        )
         try:
             live = _cached_discovery(discovery_cache, discovery_key)
             from_cache = live is not None
             if live is None:
                 try:
                     live = await _live_spec(manager, server_name, tool_name)
+                except SecretEgressViolationError as exc:
+                    _log.warning(
+                        'MCP: egress при вызове инструмента запрещён',
+                        extra={'server_id': item.server_id, 'error_type': type(exc).__name__},
+                    )
+                    await _audit(
+                        audit, item, tool_name, status='denied', code=REASON_AUTHORIZATION_REQUIRED, digest=digest
+                    )
+                    return mcp_error_envelope(
+                        'authorization_required',
+                        'Ключ MCP-сервера не разрешён для этого адреса.',
+                        retryable=False,
+                    )
                 except MCPCallError as exc:
                     _log.warning(
                         'MCP-сервер пользователя недоступен',
@@ -284,6 +341,18 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
                     'MCP-сервер не ответил вовремя. Продолжай без этого инструмента.',
                     retryable=True,
                 )
+            except SecretEgressViolationError as exc:
+                discovery_cache.pop(discovery_key, None)
+                _log.warning(
+                    'MCP: egress при вызове инструмента запрещён',
+                    extra={'server_id': item.server_id, 'error_type': type(exc).__name__},
+                )
+                await _audit(audit, item, tool_name, status='denied', code=REASON_AUTHORIZATION_REQUIRED, digest=digest)
+                return mcp_error_envelope(
+                    'authorization_required',
+                    'Ключ MCP-сервера не разрешён для этого адреса.',
+                    retryable=False,
+                )
             except MCPCallError as exc:
                 discovery_cache.pop(discovery_key, None)
                 _log.warning(
@@ -366,7 +435,8 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
             await _audit(audit, item, tool_name, status='error', code=REASON_MCP_ERROR, digest=digest)
         else:
             await _audit(audit, item, tool_name, status='ok', code=REASON_OK, digest=digest)
-        return mcp_result_envelope(server_name, tool_name, result)
+        envelope = mcp_result_envelope(server_name, tool_name, result)
+        return redact_current_secrets(redactor.redact(envelope))
 
     return StructuredTool.from_function(
         coroutine=_invoke,

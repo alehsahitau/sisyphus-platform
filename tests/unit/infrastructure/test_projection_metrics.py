@@ -116,3 +116,24 @@ def test_resume_does_not_count_primed_history() -> None:
 
     assert accumulator.tool_call_count == 1
     assert accumulator.tool_failure_count == 1
+
+
+def test_projection_records_cache_tokens_without_ledger() -> None:
+    """Fallback-проекция без ledger тоже переносит cache-токены в usage-payload."""
+    accumulator = _ProjectionAccumulator()
+    usage: UsageMetadata = {
+        'input_tokens': 100,
+        'output_tokens': 10,
+        'total_tokens': 110,
+        'input_token_details': {'cache_read': 60, 'cache_creation': 20},
+    }
+
+    accumulator.events_for('messages', AIMessageChunk(content='Готово', usage_metadata=usage))
+
+    assert accumulator.usage_payload() == {
+        'input_tokens': 100,
+        'output_tokens': 10,
+        'total_tokens': 110,
+        'cache_read_tokens': 60,
+        'cache_creation_tokens': 20,
+    }

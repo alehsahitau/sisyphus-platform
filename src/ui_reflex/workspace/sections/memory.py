@@ -21,6 +21,7 @@ from src.ui_reflex.projection import (
     memory_revision_row,
 )
 from src.ui_reflex.workspace.derivations import normalize_memory_tab
+from src.ui_reflex.workspace.sections import memory_skill_proposals as skill_proposals_section
 from src.ui_reflex.workspace.sections._common import locale_of, set_section_notice
 from src.ui_reflex.workspace.sections.errors import memory_curation_error, memory_form_error
 from src.ui_reflex.workspace.sections.memory_skills import (
@@ -155,6 +156,7 @@ def _apply_overview(view: MemoryStateView, overview: Any, *, locale: str) -> Non
         view.memory_curation_job_id = ''
         view.memory_curation_error_code = ''
         view.memory_curation_polling = False
+        skill_proposals_section.reset_skill_curator_state(view)
         return
     files = tuple(getattr(overview, 'files', ()) or ())
     view.memory_files = [
@@ -225,6 +227,7 @@ async def load_memory_section(
     await load_overview(view, container, user_id=user_id, keep_notice=keep_notice)
     if not view.memory_enabled:
         return
+    await skill_proposals_section.load_skill_curator_overview(view, container, user_id=user_id)
     query = getattr(container, 'get_memory_curation_status_query', None)
     if query is not None:
         try:
@@ -252,8 +255,11 @@ async def ensure_tab_loaded(
         await load_history(view, container, user_id=user_id)
     elif tab == 'inbox' and not view.memory_inbox_loaded:
         await load_inbox(view, container, user_id=user_id)
-    elif tab == 'skills' and not view.memory_skills_loaded:
-        await load_skills(view, container, user_id=user_id)
+    elif tab == 'skills':
+        if not view.memory_skills_loaded:
+            await load_skills(view, container, user_id=user_id)
+        if not view.memory_skill_proposals_loaded and view.memory_skill_curator_enabled:
+            await skill_proposals_section.load_skill_proposals(view, container, user_id=user_id)
 
 
 async def apply_route_query(
@@ -263,19 +269,31 @@ async def apply_route_query(
     user_id: str,
     tab: str,
     revision: str,
+    proposal: str = '',
 ) -> None:
-    """Применить query-параметры уведомления/ссылки: вкладка и выбранная ревизия."""
+    """Применить query уведомления/ссылки: вкладка, ревизия истории и предложение скилла."""
     if not view.memory_enabled:
         return
     normalized = normalize_memory_tab(tab) if tab else None
     if normalized is not None:
         view.memory_tab = normalized
+    if proposal:
+        view.memory_tab = 'skills'
     target_tab = normalized or view.memory_tab
+    if proposal:
+        target_tab = 'skills'
     await ensure_tab_loaded(view, container, user_id=user_id, tab=target_tab)
     if target_tab == 'history' and revision:
         parsed = _parse_revision_id(revision)
         if parsed is not None:
             await select_revision(view, container, user_id=user_id, revision_id=str(parsed))
+    if proposal and view.memory_skill_curator_enabled:
+        await skill_proposals_section.select_skill_proposal(
+            view,
+            container,
+            user_id=user_id,
+            proposal_id=proposal,
+        )
 
 
 async def open_file(

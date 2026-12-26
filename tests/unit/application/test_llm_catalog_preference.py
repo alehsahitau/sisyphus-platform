@@ -11,12 +11,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from src.application.llm.dto import ModelOptionView
-from src.application.llm.service import UserLLMProviderService
+from src.application.llm.capabilities import ALLOWED_REASONING_EFFORTS, REASONING_EFFORT_ORDER
+from src.application.llm.dto import AUTO_MODEL_ID, ModelOptionView
+from src.application.llm.service import UserLLMProviderPolicy, UserLLMProviderService
 from src.domain.llm_provider import LLMCompatibility, UserLLMProvider
 from src.ui_reflex.chat.models import load_model_options
 
 if TYPE_CHECKING:
+    import pytest
+
     from src.application.llm.ports import UserLLMProviderRepositoryPort
 
 
@@ -66,6 +69,87 @@ def _provider(*, provider_id: str, default_model: str, models: tuple[str, ...] =
         default_model=default_model,
         models=models,
     )
+
+
+async def test_catalog_omits_auto_option_by_default() -> None:
+    """Без включённого gearshift каталог не предлагает синтетическую auto-модель."""
+    service = UserLLMProviderService(
+        repository=cast('UserLLMProviderRepositoryPort', _Repository([])),
+        builtin_models={'ollama': 'qwen3:8b'},
+    )
+
+    options = await service.catalog(user_id='usr_1')
+
+    assert [item.id for item in options] == ['ollama:qwen3:8b']
+
+
+async def test_catalog_auto_option_is_first_with_honest_capabilities() -> None:
+    """Auto-опция первая, не preferred и не приписывает себе чужие возможности."""
+    service = UserLLMProviderService(
+        repository=cast(
+            'UserLLMProviderRepositoryPort',
+            _Repository([_provider(provider_id='first', default_model='model-a')]),
+        ),
+        builtin_models={'ollama': 'qwen3:8b'},
+        auto_model_enabled=True,
+    )
+
+    # Act
+    options = await service.catalog(user_id='usr_1')
+
+    # Assert
+    assert [item.id for item in options] == [AUTO_MODEL_ID, 'ollama:qwen3:8b', 'first:model-a']
+    auto = options[0]
+    assert auto.label == AUTO_MODEL_ID
+    assert auto.preferred is False
+    assert auto.brand == ''
+    assert auto.context_window is None
+    assert auto.vision is None
+    assert auto.tools is None
+    assert auto.reasoning_supported is True
+    assert auto.reasoning_levels == tuple(level for level in REASONING_EFFORT_ORDER if level != 'auto')
+    assert set(auto.reasoning_levels) <= ALLOWED_REASONING_EFFORTS
+    assert auto.reasoning_default == 'auto'
+    assert auto.reasoning_toggle is False
+    assert auto.reasoning_source == ''
+    assert [item.id for item in options if item.preferred] == ['first:model-a']
+
+
+async def test_catalog_auto_option_survives_disabled_user_provider_policy() -> None:
+    """Политика пользовательских провайдеров не скрывает auto-режим сервера."""
+    service = UserLLMProviderService(
+        repository=cast(
+            'UserLLMProviderRepositoryPort',
+            _Repository([_provider(provider_id='first', default_model='model-a')]),
+        ),
+        policy=UserLLMProviderPolicy(enabled=False),
+        builtin_models={'ollama': 'qwen3:8b'},
+        auto_model_enabled=True,
+    )
+
+    options = await service.catalog(user_id='usr_1')
+
+    assert [item.id for item in options] == [AUTO_MODEL_ID, 'ollama:qwen3:8b']
+
+
+async def test_catalog_does_not_duplicate_existing_auto_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Если каталог уже содержит id auto, синтетическая опция не добавляется."""
+    service = UserLLMProviderService(
+        repository=cast('UserLLMProviderRepositoryPort', _Repository([])),
+        builtin_models={'ollama': 'qwen3:8b'},
+        auto_model_enabled=True,
+    )
+
+    async def _existing_auto(*, provider: str, model: str, label: str) -> ModelOptionView:
+        del provider, model, label
+        return ModelOptionView(id=AUTO_MODEL_ID, label='existing-auto')
+
+    monkeypatch.setattr(service, '_builtin_catalog_option', _existing_auto)
+
+    options = await service.catalog(user_id='usr_1')
+
+    assert [item.id for item in options] == [AUTO_MODEL_ID]
+    assert options[0].label == 'existing-auto'
 
 
 async def test_catalog_marks_provider_default_model() -> None:

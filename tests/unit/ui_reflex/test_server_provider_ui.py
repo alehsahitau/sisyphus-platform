@@ -30,6 +30,10 @@ class _LlmService:
     async def list_providers(self, *, user_id: str) -> list[Any]:
         return []
 
+    async def available_app_providers(self, *, user_id: str) -> list[Any]:
+        del user_id
+        return []
+
     def server_provider(self) -> ServerProviderView | None:
         return self._server
 
@@ -55,12 +59,12 @@ def _server(*, models: tuple[str, ...] = ('m1', 'm2')) -> ServerProviderView:
 def _view() -> Any:
     return SimpleNamespace(
         llm_providers=[],
+        available_app_providers=[],
         llm_notice='',
         llm_notice_kind='info',
         llm_enabled=False,
         server_provider={},
         server_models=[],
-        _llm_keys={},
     )
 
 

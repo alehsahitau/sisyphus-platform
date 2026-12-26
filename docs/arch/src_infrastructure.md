@@ -18,8 +18,10 @@ src/infrastructure/
 │   ├── features.py     # FeatureConfig (FEATURES_): tri-state off/soon/on
 │   ├── file_memory.py  # FileMemoryConfig (FILE_MEMORY_): память, куратор, user skills, product
 │   ├── notifications.py # NotificationsConfig (NOTIFICATIONS_): выключатель и размер страницы
+│   ├── observability.py # ObservabilityConfig (OBSERVABILITY_) и совместимый PhoenixTracingConfig
 │   ├── retention.py    # метаданные сроков хранения: ключи i18n и метки db/catalog.toml
 │   ├── secrets.py      # шифрование секретов enc: в env-файлах (Fernet + APPLICATION_KEY)
+│   ├── secrets_vault.py # SecretsVaultConfig (SECRETS_VAULT_): KEK env, активная версия, fail-closed
 │   ├── screening.py    # ScreeningConfig (SCREENING_): режим, backend и задачи pre-filter
 │   ├── speech.py       # SpeechConfig (SPEECH_): локальный STT (модель, потоки, пределы)
 │   ├── storage.py      # StorageConfig (STORAGE_): backend postgres/s3, TTL байтов, креды S3
@@ -31,7 +33,7 @@ src/infrastructure/
 │   ├── user_memory_backend.py # read-only /memory/ активной ревизии
 │   ├── user_skills_backend.py # read-only /skills/user/ (SKILL.md)
 │   └── user_input_backend.py # read-only /input/ исходных файлов (заявленный TTL 3 дня)
-├── observability/      # Phoenix-аннотации и адаптеры feedback
+├── observability/      # SPI backend'ов, OTLP, Phoenix/Langfuse/MLflow/Opik и generic feedback
 ├── sandbox/            # опциональный Docker/E2B workspace + VFS-fallback
 ├── support/            # DocsCatalogPort и UserDocsService (справка)
 ├── logging/
@@ -50,9 +52,9 @@ src/infrastructure/
 ├── screening/          # gateway, fake-модель, observer и runtime-policy pre-filter'а
 ├── speech/
 │   └── transcriber.py  # WhisperTranscriber: faster-whisper int8 на CPU, без хранения аудио
-├── mcp/                # MCP-клиент, discovery, сессионные ключи
-├── agent_runtime/      # executor, projection, stream_helpers, budget, status, file_memory_context, memory_curator
-├── security/           # InMemoryLoginThrottle: лимит попыток входа (окно + блокировка)
+├── mcp/                # MCP-клиент, discovery, egress-guard токена и редактирование ответа
+├── agent_runtime/      # executor, executor_support, projection, stream_helpers, budget, status, file_memory_context, memory_curator, skill_curator, memory_flush
+├── security/           # InMemoryLoginThrottle; Secret Vault (KekProvider/EnvKekProvider, EnvelopeSecretCipher); SecretRedactor/StreamingSecretRedactor
 ├── mail/               # доставка reset-ссылок: dev inline / production mail_not_configured
 ├── persistence/        # PostgreSQL-адаптеры app.* и LangGraph-схемы
 └── runtime.py          # run_compatible(), RecoveringSelectorEventLoop, create_selector_loop()
@@ -294,5 +296,7 @@ http/
 ## Тесты
 
 `tests/unit/infrastructure/` (`test_configs_and_masking.py`, `test_logging.py`,
-`test_db_inventory.py`, `test_rendered_web.py`, `test_rendered_web_reuse.py`),
-`tests/unit/test_runtime_event_loop.py`.
+`test_db_inventory.py`, `test_rendered_web.py`, `test_rendered_web_reuse.py`,
+`test_observability_config.py`, `test_observability_backends.py`,
+`test_observability_feedback.py`), `tests/unit/test_runtime_event_loop.py`,
+`tests/unit/test_production_preflight.py`, `tests/unit/test_dev_stack.py`.

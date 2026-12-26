@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from src.agent_core.models import check_default_provider_on_startup
+from src.application.errors import SecretsVaultUnavailableError
 from src.application.mcp.changes import UserMCPChangeService
 from src.application.shared.runtime_status import GetRuntimeStatusQuery
 from src.bootstrap.factories.assembly import create_app_container
@@ -44,6 +45,8 @@ if TYPE_CHECKING:
     )
     from src.application.approvals.resolve_approval import ResolveApprovalUseCase
     from src.application.approvals.resume_run import ResumeRunUseCase
+    from src.application.autonomy.hitl import AutonomyHitlService
+    from src.application.autonomy.settings import GetAutonomySettingsQuery, SetAutonomyModeUseCase
     from src.application.conversations.deletion import DeleteConversationUseCase
     from src.application.conversations.feedback import (
         ListMessageFeedbackQuery,
@@ -94,9 +97,11 @@ if TYPE_CHECKING:
     from src.application.identity.selection import ResolveAgentSelectionUseCase
     from src.application.identity.user_locale import SetLocaleUseCase
     from src.application.identity.user_palette import SetPaletteUseCase
+    from src.application.llm.catalog import ProviderCatalog
     from src.application.llm.ports import UserLLMProviderRepositoryPort
+    from src.application.llm.resolver import ModelResolver
     from src.application.llm.service import UserLLMProviderService
-    from src.application.mcp.ports import MCPAuditPort, MCPCredentialStorePort, UserMCPRepositoryPort
+    from src.application.mcp.ports import MCPAuditPort, UserMCPRepositoryPort
     from src.application.mcp.service import UserMCPService
     from src.application.memory_workspace.curation import (
         GetMemoryCurationStatusQuery,
@@ -140,15 +145,37 @@ if TYPE_CHECKING:
         ListRunQueueQuery,
         RequestSteerUseCase,
     )
+    from src.application.runs.steer_triage import (
+        ListSteerProposalsQuery,
+        ResolveSteerProposalUseCase,
+        TriageActiveRunMessageUseCase,
+    )
     from src.application.runs.turn import AcceptTurnUseCase
     from src.application.runs.worker import RunWorker
     from src.application.search.ports import PublicWebPort, WebSearchUsagePort
     from src.application.search.service import WebSearchService
+    from src.application.secrets.service import UserSecretsService
     from src.application.shared.ports import AgentRuntimeCachePort
+    from src.application.skill_curator.curation import SkillCurationService
+    from src.application.skill_curator.proposals import SkillProposalService
+    from src.application.skill_curator.settings import UserSkillSettingsService
+    from src.application.speculative_fork.actions import (
+        AdoptSpeculativeBranchUseCase,
+        ResolveForkProposalUseCase,
+    )
+    from src.application.speculative_fork.adjudicator_service import ForkAdjudicatorService
+    from src.application.speculative_fork.advisor import ForkAdvisorService
+    from src.application.speculative_fork.queries import GetForkGroupQuery, ListForkGroupsQuery
+    from src.application.speculative_fork.start import StartSpeculativeForkUseCase
     from src.application.speech.service import SpeechTranscriptionService
+    from src.application.spend.queries import GetUserSpendSummaryQuery
     from src.application.support.docs import UserDocsService
+    from src.application.triggers.dispatcher import TriggerDispatcher
+    from src.application.triggers.scheduler import TriggerScheduler
+    from src.application.triggers.use_cases import UserTriggerService
     from src.domain.entities import User
     from src.infrastructure.config import RunExecutionConfig
+    from src.infrastructure.config.secrets_vault import SecretsVaultConfig
     from src.infrastructure.decision_models import DecisionModelRuntimePolicy
     from src.infrastructure.github import GitHubIssuesClient
     from src.infrastructure.mcp import MCPClientManager
@@ -181,8 +208,14 @@ _REQUIRED_FIELDS: frozenset[str] = frozenset(
         'start_forked_turn_use_case',
         'resolve_approval_use_case',
         'resume_run_use_case',
+        'get_autonomy_settings_query',
+        'set_autonomy_mode_use_case',
+        'get_user_spend_summary_query',
         'cancel_run_use_case',
         'enqueue_run_message_use_case',
+        'triage_run_message_use_case',
+        'list_steer_proposals_query',
+        'resolve_steer_proposal_use_case',
         'request_steer_use_case',
         'list_run_queue_query',
         'expire_stale_proposals_use_case',
@@ -195,6 +228,7 @@ _REQUIRED_FIELDS: frozenset[str] = frozenset(
         'research_progress_service',
         'user_mcp_service',
         'user_llm_service',
+        'user_secrets_service',
         'user_agent_provider',
         'auth_service',
         'api_token_auth_service',
@@ -299,6 +333,9 @@ class AppContainer:
     get_proposals_query: GetProposalsQuery
     list_pending_proposals_query: ListPendingProposalsQuery
     list_proposal_history_query: ListProposalHistoryQuery
+    get_autonomy_settings_query: GetAutonomySettingsQuery
+    set_autonomy_mode_use_case: SetAutonomyModeUseCase
+    get_user_spend_summary_query: GetUserSpendSummaryQuery
     list_runs_query: ListRunsQuery
     get_run_query: GetRunQuery
     user_docs_service: UserDocsService
@@ -349,8 +386,8 @@ class AppContainer:
     user_mcp_service: UserMCPService
     user_llm_repo: UserLLMProviderRepositoryPort
     user_llm_service: UserLLMProviderService
-    #: Сессионные ключи MCP (только память процесса); очистка — прикладным сценарием.
-    mcp_credentials: MCPCredentialStorePort
+    #: Secret Vault: единственный источник пользовательских секретов.
+    user_secrets_service: UserSecretsService
     mcp_audit_repo: MCPAuditPort
     user_agent_provider: AgentRuntimeCachePort
     #: Прикладной фасад локального STT: лимит записи и распознавание без деталей адаптера.
@@ -362,14 +399,30 @@ class AppContainer:
     persistence_handle: PersistenceHandle
     cancel_run_use_case: CancelRunUseCase
     enqueue_run_message_use_case: EnqueueRunMessageUseCase
+    triage_run_message_use_case: TriageActiveRunMessageUseCase
+    list_steer_proposals_query: ListSteerProposalsQuery
+    resolve_steer_proposal_use_case: ResolveSteerProposalUseCase
     request_steer_use_case: RequestSteerUseCase
     list_run_queue_query: ListRunQueueQuery
     expire_stale_proposals_use_case: ExpireStaleProposalsUseCase
+    list_fork_groups_query: ListForkGroupsQuery
+    get_fork_group_query: GetForkGroupQuery
+    resolve_fork_proposal_use_case: ResolveForkProposalUseCase
+    adopt_speculative_branch_use_case: AdoptSpeculativeBranchUseCase
+    start_speculative_fork_use_case: StartSpeculativeForkUseCase
     run_worker: RunWorker | None = None
+    #: Пользовательские триггеры: CRUD-фасад, планировщик и диспетчер.
+    trigger_service: UserTriggerService | None = None
+    trigger_scheduler: TriggerScheduler | None = None
+    trigger_dispatcher: TriggerDispatcher | None = None
     #: Файловая память и куратор; `None` при `FILE_MEMORY_ENABLED=false` или curator off.
     memory_workspace_service: MemoryWorkspaceService | None = None
     memory_inbox_service: MemoryInboxService | None = None
     memory_curation_service: MemoryCurationService | None = None
+    #: Куратор пользовательских скиллов, предложения и настройки auto-mode.
+    skill_curation_service: SkillCurationService | None = None
+    skill_proposal_service: SkillProposalService | None = None
+    user_skill_settings_service: UserSkillSettingsService | None = None
     storage_backend: str = 'postgres'
     run_execution_mode: str = 'inprocess'
     run_fallback_reason: str | None = None
@@ -381,6 +434,14 @@ class AppContainer:
     #: Рантайм screening-слоя: kill switch и снимок политики; `None` — слой выключен.
     screening_runtime: ScreeningRuntimePolicy | None = None
     decision_models_runtime: DecisionModelRuntimePolicy | None = None
+    #: Единый каталог app/user LLM-соединений и резолвер выбора модели.
+    provider_catalog: ProviderCatalog | None = None
+    model_resolver: ModelResolver | None = None
+    #: Авто-резолв не-P0 HITL после паузы; `None` вне собранного run-стека.
+    autonomy_hitl_service: AutonomyHitlService | None = None
+    #: Хуки спекулятивных веток; `None`, если decision models/fork advisor выключен.
+    fork_advisor_service: ForkAdvisorService | None = None
+    fork_adjudicator_service: ForkAdjudicatorService | None = None
     #: Публичный веб-адаптер процесса; `aclose()` закрывает его браузерный fallback.
     public_web: PublicWebPort | None = None
     #: GitHub-клиент поддержки; общий `httpx.AsyncClient` закрывается в `aclose()`.
@@ -389,8 +450,10 @@ class AppContainer:
     mcp_tools: tuple[Any, ...] = ()
     #: Диагностика рантайма для UI без доступа к адаптерам.
     get_runtime_status_query: GetRuntimeStatusQuery = field(init=False, repr=False)
-    #: Изменение MCP-каталога с инвалидацией кэша и очисткой ключей.
+    #: Изменение MCP-каталога с инвалидацией кэша и отзывом токена в Vault.
     user_mcp_change_service: UserMCPChangeService = field(init=False, repr=False)
+    #: Параметры Secret Vault: в `prod` проверяются до первого запроса.
+    secrets_vault_config: SecretsVaultConfig | None = None
     #: Хранилища уже собраны фабрикой; повторный bind запрещён.
     _runtime_initialized: bool = False
     _runtime_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -419,7 +482,6 @@ class AppContainer:
         self.user_mcp_change_service = UserMCPChangeService(
             service=self.user_mcp_service,
             runtime_cache=self.user_agent_provider,
-            credentials=self.mcp_credentials,
         )
 
     async def ensure_runtime_ready(
@@ -443,6 +505,7 @@ class AppContainer:
         """
         async with self._runtime_lock:
             if not self._runtime_initialized:
+                self._validate_secrets_vault()
                 handle = self.persistence_handle
                 await self._register_mcp_tools()
                 await self._ensure_bootstrap_user(handle)
@@ -493,6 +556,35 @@ class AppContainer:
             password=password,
             role=role,
         )
+
+    def _validate_secrets_vault(self) -> None:
+        """Fail-closed проверка KEK Secret Vault в production до обслуживания запросов.
+
+        В local/test старт без KEK разрешён: операции сохранения/разрешения
+        секретов вернут типизированную ошибку, а не остановят процесс.
+
+        Raises:
+            SecretsVaultUnavailableError: В production нет валидного активного KEK.
+        """
+        config = self.secrets_vault_config
+        if config is None:
+            return
+        if not config.is_production or not config.require_kek_in_prod:
+            return
+        try:
+            config.validate_active_kek()
+        except Exception as exc:
+            _log.fatal(
+                'секреты: KEK Secret Vault недоступен в production',
+                extra={
+                    'error_type': type(exc).__name__,
+                    'code': 'secrets_vault_unavailable',
+                },
+            )
+            raise SecretsVaultUnavailableError(
+                'Secret Vault недоступен: в production не настроен валидный KEK.',
+                details={'reason': 'secrets_vault_unavailable'},
+            ) from exc
 
     async def _register_mcp_tools(self) -> None:
         """Обнаружить MCP-инструменты и перерегистрировать спеки агентов."""

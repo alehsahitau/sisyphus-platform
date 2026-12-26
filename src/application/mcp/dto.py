@@ -15,6 +15,7 @@ __all__ = [
     'MCPServerView',
     'MCPToolView',
     'RefreshUserMCPToolsCommand',
+    'SaveUserMCPTokenCommand',
     'SetMCPEgressCommand',
     'SetMCPServerEnabledCommand',
     'SetMCPToolEnabledCommand',
@@ -36,7 +37,7 @@ class MCPToolView:
 
 @dataclass(frozen=True, slots=True)
 class MCPServerView:
-    """Сервер для UI без секретов."""
+    """Сервер для UI без секретов; только факт и маска токена из Vault."""
 
     server_id: str
     name: str
@@ -46,11 +47,17 @@ class MCPServerView:
     allow_data_egress: bool
     last_error: str
     tools: tuple[MCPToolView, ...]
+    token_configured: bool = False
+    token_hint: str = ''
 
 
 @dataclass(frozen=True, slots=True)
 class AddUserMCPServerCommand:
-    """Добавить сервер: discovery выполняется сразу, инструменты ждут подтверждения."""
+    """Добавить сервер: discovery выполняется сразу, инструменты ждут подтверждения.
+
+    `token` — однократный ввод формы: он сразу сохраняется в Secret Vault и не
+    возвращается в представления/состояние UI.
+    """
 
     user_id: str
     name: str
@@ -61,11 +68,19 @@ class AddUserMCPServerCommand:
 
 @dataclass(frozen=True, slots=True)
 class RefreshUserMCPToolsCommand:
-    """Перечитать каталог инструментов сервера."""
+    """Перечитать каталог инструментов сервера; токен берётся из Vault по владельцу."""
 
     user_id: str
     server_id: str
-    token: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SaveUserMCPTokenCommand:
+    """Сохранить новый токен сервера в Secret Vault и обновить каталог."""
+
+    user_id: str
+    server_id: str
+    token: str
 
 
 @dataclass(frozen=True, slots=True)

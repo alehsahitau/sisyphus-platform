@@ -141,23 +141,6 @@ class _WorkspaceStateHelpersMixin:
         self.locale = normalize_locale(str(getattr(principal, 'locale', '') or DEFAULT_LOCALE))
         return (user_id or None), str(getattr(principal, 'role', 'user') or 'user')
 
-    async def _run_secrets(self, container: AppContainer, *, user_id: str) -> dict[str, str] | None:
-        """Ключи сессии для HITL-resume: только нужное текущему запуску.
-
-        LLM-ключ — выбранного провайдера, MCP-токены — включённых серверов,
-        у которых есть разрешённые инструменты. Чужие ключи в worker не уходят.
-        """
-        merged: dict[str, str] = {}
-        mcp = await self._mcp_state()
-        if mcp is not None:
-            merged.update(await mcp._enabled_secrets_for_run(container, user_id=user_id))
-        llm = await self._llm_state()
-        if llm is not None:
-            secret = await llm._selected_secret()
-            if secret:
-                merged.update(secret)
-        return merged or None
-
     async def reset_goals_state(self) -> None:
         """Публичный сброс `GoalsState` для lifecycle удаления аккаунта."""
         await self._reset_goals_state()
@@ -508,16 +491,23 @@ class _WorkspaceStateHelpersMixin:
         await memory.load_section_data(container, user_id=user_id, keep_notice=keep_notice)
 
     async def _apply_memory_route_query(self, container: AppContainer, *, user_id: str) -> None:
-        """Применить query уведомления (`?tab=history&revision=N`) к разделу памяти."""
+        """Применить query уведомления (`?tab=history&revision=N&proposal=...`) к памяти."""
         memory = await self._memory_state()
         if memory is None:
             return
         memory.locale = self.locale
         tab = router_param(self.router, 'tab')
         revision = router_param(self.router, 'revision')
-        if not tab and not revision:
+        proposal = router_param(self.router, 'proposal')
+        if not tab and not revision and not proposal:
             return
-        await memory.apply_route_query(container, user_id=user_id, tab=tab, revision=revision)
+        await memory.apply_route_query(
+            container,
+            user_id=user_id,
+            tab=tab,
+            revision=revision,
+            proposal=proposal,
+        )
 
     async def _load_pending(self, container: AppContainer, *, user_id: str) -> None:
         """Прочитать очередь решений в `RunsState`."""

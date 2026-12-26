@@ -91,6 +91,7 @@ def _provider_item() -> dict[str, str]:
         'enabled': '1',
         'requires_api_key': '1',
         'key_present': '1',
+        'key_hint': 'sk-...3456',
     }
 
 

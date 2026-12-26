@@ -29,12 +29,18 @@ from tests.support.storage import (
     InMemoryRunRepository,
     InMemorySessionRepository,
     InMemoryTurnAcceptUnitOfWork,
+    InMemoryUserAutonomySettingsRepository,
     InMemoryUserLLMProviderRepository,
     InMemoryUserMCPRepository,
     InMemoryUserRepository,
+    InMemoryUserSecretRepository,
+    InMemoryUserSpendRepository,
     InMemoryWebSearchUsageRepository,
     InMemoryWriteOperationJournal,
 )
+from tests.support.storage.skill_curator_store import InMemorySkillCuratorStore
+from tests.support.storage.speculative_fork_store import InMemoryForkGroupRepository
+from tests.support.storage.steer_triage_store import InMemorySteerProposalRepository
 
 if TYPE_CHECKING:
     from src.agent_core.registry import AgentRegistry
@@ -75,10 +81,13 @@ def build_inmemory_storage() -> StorageBundle:
     async def _threads(user_id: str) -> tuple[str, ...]:
         """Собрать thread-ids пользователя из тестовых runs и разговоров."""
         user_runs = await runs.list_for_user(user_id=user_id, limit=10_000)
-        page = await conversations.list_for_user(user_id=user_id, limit=10_000)
+        page = await conversations.list_all_for_user(user_id=user_id)
         return tuple({run.thread_id for run in user_runs} | {item.thread_id for item in page})
 
     workspace_repository = InMemoryMemoryWorkspaceRepository()
+    fork_groups = InMemoryForkGroupRepository()
+    conversations.attach_fork_groups(fork_groups)
+    fork_groups_repo = fork_groups
     run_messages = InMemoryRunMessageQueue(conversations=conversations, runs=runs)
     conversation_read_model = InMemoryConversationReadModel(
         conversations=conversations,
@@ -104,8 +113,14 @@ def build_inmemory_storage() -> StorageBundle:
         runs=runs,
         run_events=events,
         run_messages=run_messages,
+        steer_proposals=InMemorySteerProposalRepository(runs=runs),
+        fork_groups=fork_groups_repo,
         finalizer=InMemoryRunFinalizer(runs=runs, events=events),
-        turn_accept_uow=InMemoryTurnAcceptUnitOfWork(conversations=conversations, runs=runs),
+        turn_accept_uow=InMemoryTurnAcceptUnitOfWork(
+            conversations=conversations,
+            runs=runs,
+            fork_groups=fork_groups_repo,
+        ),
         decision_uow=InMemoryProposalDecisionUnitOfWork(
             runs=runs,
             proposals=proposals,
@@ -118,10 +133,14 @@ def build_inmemory_storage() -> StorageBundle:
         user_llm=InMemoryUserLLMProviderRepository(),
         user_mcp=InMemoryUserMCPRepository(),
         mcp_audit=InMemoryMCPAuditRepository(),
+        user_secrets=InMemoryUserSecretRepository(),
+        autonomy_settings=InMemoryUserAutonomySettingsRepository(),
+        spend=InMemoryUserSpendRepository(),
         memory_workspace=workspace_repository,
         memory_inbox=workspace_repository,
         memory_content=InMemoryMemoryContent(),
         memory_curation_jobs=workspace_repository,
+        skill_curator=InMemorySkillCuratorStore(),
     )
 
 

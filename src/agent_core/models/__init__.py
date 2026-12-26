@@ -15,9 +15,11 @@ from src.agent_core.models.factory import (
     check_default_provider_on_startup,
     check_provider,
     get_chat_model,
+    get_chat_model_for_target,
     reset_model_cache,
 )
 from src.agent_core.models.identity import get_model_identifier, get_model_provider
+from src.agent_core.models.protocols import ChatProtocol, build_protocol_chat_model
 from src.agent_core.models.providers import (
     register_builder,
     reset_rate_limiters,
@@ -39,6 +41,7 @@ from src.agent_core.models.settings import (
 __all__ = [
     'ApiProviderProfile',
     'ChatModelError',
+    'ChatProtocol',
     'CustomProviderProfile',
     'DeepSeekProfile',
     'LLMConfig',
@@ -51,9 +54,11 @@ __all__ = [
     'ProviderNotInstalledError',
     'ProviderProfile',
     'UnknownProviderError',
+    'build_protocol_chat_model',
     'check_default_provider_on_startup',
     'check_provider',
     'get_chat_model',
+    'get_chat_model_for_target',
     'get_model_identifier',
     'get_model_provider',
     'register_builder',

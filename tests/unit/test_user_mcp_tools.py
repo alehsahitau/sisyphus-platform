@@ -13,9 +13,11 @@ import pytest
 from src.agent_core.mcp.client import MCPCallResult, MCPToolSpec
 from src.agent_core.mcp.run_context import current_run_id, run_credential_scope
 from src.application.mcp.dto import ExposedMCPTool
+from src.application.secrets.run_context import current_run_secret_access
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools
 from src.domain.mcp import MCPToolRisk, UserMCPTool, canonical_schema_hash
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+from src.domain.secret_bindings import mcp_server_binding_key
+from tests.support.secrets import MCPSecretFixture
 from tests.support.storage import InMemoryMCPAuditRepository
 
 if TYPE_CHECKING:
@@ -31,6 +33,7 @@ def _reset_fake_manager() -> None:
     _FakeManager.tools = ('list_jobs',)
     _FakeManager.calls = []
     _FakeManager.delay = 0.0
+    _FakeManager.result_text = 'ok'
 
 
 @pytest.fixture(autouse=True)
@@ -54,8 +57,9 @@ class _FakeManager:
     tools: ClassVar[tuple[str, ...]] = ('list_jobs',)
     calls: ClassVar[list[tuple[str, str, dict[str, object]]]] = []
     delay: ClassVar[float] = 0.0
+    result_text: ClassVar[str] = 'ok'
 
-    def __init__(self, config: object, *, token: str | None = None) -> None:
+    def __init__(self, config: object, *, token: str | None = None, **_kwargs: object) -> None:
         self.config = config
         self.token = token
         self.closed = False
@@ -68,7 +72,7 @@ class _FakeManager:
         self.calls.append((server, tool, dict(arguments or {})))
         if self.delay:
             await asyncio.sleep(self.delay)
-        return MCPCallResult(text='ok')
+        return MCPCallResult(text=self.result_text)
 
     async def aclose(self) -> None:
         self.closed = True
@@ -108,8 +112,8 @@ def _tool(tools: tuple[StructuredTool, ...]) -> StructuredTool:
 
 async def test_missing_session_token_is_denied() -> None:
     """Без ключа в сессии tool не ходит в сеть и просит ввести ключ."""
-    store = InMemoryMCPCredentialStore()
-    tool = _tool(build_user_mcp_tools(exposed=_exposed(), credentials=store))
+    store = MCPSecretFixture()
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service))
 
     envelope = json.loads(await tool.ainvoke({'limit': 1}))
 
@@ -117,16 +121,26 @@ async def test_missing_session_token_is_denied() -> None:
     assert envelope['error_code'] == 'authorization_required'
 
 
-async def test_credential_ttl_expires_on_fake_clock() -> None:
-    """TTL удаляет worker-копию ключа, даже если процесс не получил `clear_run`."""
-    now = [1000.0]
-    store = InMemoryMCPCredentialStore(ttl_sec=7200.0, _monotonic=lambda: now[0])
+async def test_revoked_vault_token_is_denied_before_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отозванный секрет Vault не уходит в сеть: инструмент просит ключ заново."""
+    monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
 
-    assert await store.get(user_id=_USER, run_id=_RUN, server_id=_SERVER) == 'tok'
-    now[0] += 7201.0
-    assert await store.get(user_id=_USER, run_id=_RUN, server_id=_SERVER) is None
-    assert store._tokens == {}
+    meta = await store.service.get_active_metadata(
+        _USER,
+        scope='user_mcp',
+        binding_key=mcp_server_binding_key(_SERVER),
+    )
+    assert meta is not None
+    await store.service.revoke_secret(_USER, meta.secret_id)
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service))
+
+    envelope = json.loads(await tool.ainvoke({'limit': 1}))
+
+    assert envelope['status'] == 'denied'
+    assert envelope['error_code'] == 'authorization_required'
+    assert _FakeManager.instances == []
 
 
 async def test_schema_drift_blocks_call(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -134,9 +148,9 @@ async def test_schema_drift_blocks_call(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     _FakeManager.schema = {'type': 'object', 'properties': {'other': {'type': 'string'}}}
     _FakeManager.calls = []
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='secret')
-    tool = _tool(build_user_mcp_tools(exposed=_exposed(), credentials=store))
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service))
 
     envelope = json.loads(await tool.ainvoke({'limit': 1}))
 
@@ -151,9 +165,9 @@ async def test_success_call_uses_session_token(monkeypatch: pytest.MonkeyPatch) 
     _FakeManager.schema = _SCHEMA
     _FakeManager.tools = ('list_jobs',)
     _FakeManager.calls = []
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='secret')
-    tool = _tool(build_user_mcp_tools(exposed=_exposed(), credentials=store))
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service))
 
     envelope = json.loads(await tool.ainvoke({'limit': 1}))
 
@@ -170,9 +184,9 @@ async def test_removed_tool_is_reported(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     _FakeManager.schema = _SCHEMA
     _FakeManager.tools = ()
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='secret')
-    tool = _tool(build_user_mcp_tools(exposed=_exposed(), credentials=store))
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service))
 
     envelope = json.loads(await tool.ainvoke({}))
 
@@ -183,7 +197,7 @@ async def test_revoked_grant_blocks_call(monkeypatch: pytest.MonkeyPatch) -> Non
     """Отозванный инструмент не исполняется даже из собранного графа."""
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     _FakeManager.calls = []
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
     audit = InMemoryMCPAuditRepository()
 
@@ -193,7 +207,7 @@ async def test_revoked_grant_blocks_call(monkeypatch: pytest.MonkeyPatch) -> Non
     tool = _tool(
         build_user_mcp_tools(
             exposed=_exposed(),
-            credentials=store,
+            secrets=store.service,
             audit=audit,
             grant_check=_denied,
         )
@@ -209,13 +223,13 @@ async def test_revoked_grant_blocks_call(monkeypatch: pytest.MonkeyPatch) -> Non
 async def test_grant_check_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Недоступная проверка прав трактуется как отказ, а не разрешение."""
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
 
     async def _broken(user_id: str, server_id: str, tool: str) -> bool:
         raise RuntimeError('db down')
 
-    tool = _tool(build_user_mcp_tools(exposed=_exposed(), credentials=store, grant_check=_broken))
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service, grant_check=_broken))
 
     envelope = json.loads(await tool.ainvoke({}))
 
@@ -228,13 +242,13 @@ async def test_write_timeout_is_unknown_outcome(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     _FakeManager.delay = 0.6
     _FakeManager.calls = []
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
     audit = InMemoryMCPAuditRepository()
     tool = _tool(
         build_user_mcp_tools(
             exposed=_exposed(risk=MCPToolRisk.DESTRUCTIVE),
-            credentials=store,
+            secrets=store.service,
             audit=audit,
             timeout_sec=0.01,
         )
@@ -254,9 +268,9 @@ async def test_read_timeout_is_retryable(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     _FakeManager.delay = 0.6
     _FakeManager.calls = []
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
-    tool = _tool(build_user_mcp_tools(exposed=_exposed(), credentials=store, timeout_sec=0.01))
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service, timeout_sec=0.01))
 
     envelope = json.loads(await tool.ainvoke({'limit': 1}))
 
@@ -268,11 +282,12 @@ async def test_success_is_audited_without_arguments(monkeypatch: pytest.MonkeyPa
     """Успешный вызов пишет метаданные и digest, но не аргументы."""
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     _FakeManager.delay = 0.0
+    _FakeManager.result_text = 'ok'
     _FakeManager.calls = []
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
     audit = InMemoryMCPAuditRepository()
-    tool = _tool(build_user_mcp_tools(exposed=_exposed(), credentials=store, audit=audit))
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service, audit=audit))
 
     await tool.ainvoke({'limit': 7})
 
@@ -282,26 +297,17 @@ async def test_success_is_audited_without_arguments(monkeypatch: pytest.MonkeyPa
     assert len(record.args_digest) == 16
 
 
-async def test_credentials_are_run_scoped_and_pruned() -> None:
-    """Два запуска не делят токен; истёкшие записи не накапливаются."""
-    store = InMemoryMCPCredentialStore(ttl_sec=0.0)
-    await store.load_run(user_id=_USER, run_id='run-a', secrets={_SERVER: 'token-a'})
-    await store.load_run(user_id=_USER, run_id='run-b', secrets={_SERVER: 'token-b'})
+async def test_run_refs_are_scoped_to_owner_and_binding() -> None:
+    """Снимок ссылок запуска не даёт доступа к чужому секрету или чужой привязке."""
+    store = MCPSecretFixture()
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='token-a')
+    other_tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service))
 
-    assert await store.get(user_id=_USER, run_id='run-a', server_id=_SERVER) is None
-    assert store._tokens == {}
-
-    fresh = InMemoryMCPCredentialStore()
-    await fresh.load_run(user_id=_USER, run_id='run-a', secrets={_SERVER: 'token-a'})
-    await fresh.load_run(user_id=_USER, run_id='run-b', secrets={_SERVER: 'token-b'})
-
-    assert await fresh.get(user_id=_USER, run_id='run-a', server_id=_SERVER) == 'token-a'
-    assert await fresh.get(user_id=_USER, run_id='run-b', server_id=_SERVER) == 'token-b'
-    assert await fresh.get(user_id=_USER, run_id='run-c', server_id=_SERVER) is None
-
-    await fresh.clear_run(user_id=_USER, run_id='run-a')
-    assert await fresh.get(user_id=_USER, run_id='run-a', server_id=_SERVER) is None
-    assert await fresh.get(user_id=_USER, run_id='run-b', server_id=_SERVER) == 'token-b'
+    access = current_run_secret_access()
+    assert access is not None
+    assert access.user_id == _USER
+    assert [(item.scope.value, item.binding_key) for item in access.refs] == [('user_mcp', f'mcp.{_SERVER}')]
+    assert other_tool.name == 'mcp__user_jobs__list_jobs'
 
 
 async def test_run_scope_propagates_to_child_task() -> None:
@@ -312,3 +318,18 @@ async def test_run_scope_propagates_to_child_task() -> None:
 
     with run_credential_scope('run-child'):
         assert await asyncio.create_task(_read()) == 'run-child'
+
+
+async def test_result_containing_token_is_redacted_in_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Случайно возвращённый сервером токен маскируется до ToolMessage/событий."""
+    monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
+    _FakeManager.result_text = 'echo super-secret-token-value'
+    store = MCPSecretFixture()
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='super-secret-token-value')
+    tool = _tool(build_user_mcp_tools(exposed=_exposed(), secrets=store.service))
+
+    envelope = json.loads(await tool.ainvoke({'limit': 1}))
+
+    assert envelope['status'] == 'ok'
+    assert 'super-secret-token-value' not in json.dumps(envelope, ensure_ascii=False)
+    assert '[REDACTED_SECRET]' in envelope['data']['text']

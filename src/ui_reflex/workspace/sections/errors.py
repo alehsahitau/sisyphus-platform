@@ -13,6 +13,8 @@ __all__ = [
     'memory_error',
     'memory_form_error',
     'memory_skill_error',
+    'skill_curation_error',
+    'skill_proposal_error',
     'token_error',
 ]
 
@@ -82,6 +84,26 @@ def memory_curation_error(code: str, locale: str = DEFAULT_LOCALE) -> str:
     if value and key in KEYS:
         return f'{base} {translate_error(value, locale)}'
     return base
+
+
+def skill_curation_error(code: str, locale: str = DEFAULT_LOCALE) -> str:
+    """Безопасный текст отказа куратора скиллов: общий плюс перевод известного кода."""
+    base = resolve('workspace.memory.skill_curation_failed', locale)
+    value = str(code or '').strip()
+    key = error_key(value)
+    if value and key in KEYS:
+        return f'{base} {translate_error(value, locale)}'
+    return base
+
+
+def skill_proposal_error(
+    exc: Exception,
+    locale: str = DEFAULT_LOCALE,
+    *,
+    fallback_key: str = 'workspace.memory.skill_proposal_error',
+) -> str:
+    """Безопасный текст отказа действия с предложением куратора скиллов."""
+    return memory_form_error(exc, locale, fallback_key=fallback_key)
 
 
 def llm_error(exc: Exception, locale: str = DEFAULT_LOCALE) -> str:

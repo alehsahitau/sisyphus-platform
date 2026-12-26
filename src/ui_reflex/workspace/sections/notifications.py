@@ -37,6 +37,8 @@ def _artifact_path(artifact_type: str, artifact_id: str) -> str:
         return section_route('goals')
     if artifact_type == 'memory_revision':
         return memory_route(tab='history', revision=str(artifact_id or ''))
+    if artifact_type == 'skill_proposal':
+        return memory_route(tab='skills', proposal=str(artifact_id or ''))
     return ''
 
 

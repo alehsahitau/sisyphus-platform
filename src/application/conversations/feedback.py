@@ -134,7 +134,7 @@ class RateAssistantMessageUseCase:
         return effective_rating
 
     async def _annotate_feedback(self, *, run_id: str, rating: int) -> None:
-        """Опубликовать оценку в Phoenix, не влияя на результат сценария.
+        """Опубликовать внешнюю аннотацию оценки, не влияя на результат сценария.
 
         Ожидание синхронное с коротким таймаутом адаптера: фоновая задача
         пережила бы запрос и могла остаться сиротой при остановке процесса,
@@ -149,7 +149,7 @@ class RateAssistantMessageUseCase:
             await self._annotator.annotate(trace_id=trace_id, run_id=run_id, rating=rating)
         except Exception as exc:  # noqa: BLE001 - аннотация не меняет оценку и не ломает сценарий
             _log.warning(
-                'оценка ответа не отправлена в Phoenix',
+                'внешняя аннотация оценки не отправлена',
                 extra={'error_type': type(exc).__name__},
             )
 

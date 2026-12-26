@@ -4,6 +4,11 @@
 тот же сценарий получает либо эти двойники, либо PostgreSQL-адаптеры.
 """
 
+from tests.support.storage.autonomy_store import (
+    InMemorySpendRun,
+    InMemoryUserAutonomySettingsRepository,
+    InMemoryUserSpendRepository,
+)
 from tests.support.storage.conversations_feedback_store import (
     InMemoryMessageFeedbackRepository,
 )
@@ -69,6 +74,10 @@ from tests.support.storage.runs_turn_accept import InMemoryTurnAcceptUnitOfWork
 from tests.support.storage.search_web_search_usage_store import (
     InMemoryWebSearchUsageRepository,
 )
+from tests.support.storage.secrets_repository import InMemoryUserSecretRepository
+from tests.support.storage.skill_curator_store import InMemorySkillCuratorStore
+from tests.support.storage.speculative_fork_store import InMemoryForkGroupRepository
+from tests.support.storage.steer_triage_store import InMemorySteerProposalRepository
 
 __all__ = [
     'PARITY_BACKENDS',
@@ -79,6 +88,7 @@ __all__ = [
     'InMemoryConversationReadModel',
     'InMemoryConversationRepository',
     'InMemoryConversationShareRepository',
+    'InMemoryForkGroupRepository',
     'InMemoryGoalRepository',
     'InMemoryMCPAuditRepository',
     'InMemoryMemoryContent',
@@ -95,10 +105,16 @@ __all__ = [
     'InMemoryRunMessageQueue',
     'InMemoryRunRepository',
     'InMemorySessionRepository',
+    'InMemorySkillCuratorStore',
+    'InMemorySpendRun',
+    'InMemorySteerProposalRepository',
     'InMemoryTurnAcceptUnitOfWork',
+    'InMemoryUserAutonomySettingsRepository',
     'InMemoryUserLLMProviderRepository',
     'InMemoryUserMCPRepository',
     'InMemoryUserRepository',
+    'InMemoryUserSecretRepository',
+    'InMemoryUserSpendRepository',
     'InMemoryWebSearchUsageRepository',
     'InMemoryWriteOperationJournal',
     'LocalPasswordAuthService',

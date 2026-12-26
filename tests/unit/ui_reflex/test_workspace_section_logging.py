@@ -52,7 +52,7 @@ async def test_mcp_add_server_logs_user_action_and_hides_token(
     # Arrange
     view = cast(
         'Any',
-        SimpleNamespace(mcp_notice='', mcp_notice_kind='info', _mcp_tokens={}, locale='ru'),
+        SimpleNamespace(mcp_notice='', mcp_notice_kind='info', locale='ru'),
     )
     container = cast('Any', SimpleNamespace(user_mcp_change_service=_FailingMcpChange()))
     secret = 'mcp-secret-token'  # noqa: S105 - тестовое значение, проверяется отсутствие в логе
@@ -83,7 +83,7 @@ async def test_mcp_apply_logs_user_and_action(caplog: pytest.LogCaptureFixture) 
     # Arrange
     view = cast(
         'Any',
-        SimpleNamespace(mcp_notice='', mcp_notice_kind='info', _mcp_tokens={}, locale='ru'),
+        SimpleNamespace(mcp_notice='', mcp_notice_kind='info', locale='ru'),
     )
     container = cast('Any', SimpleNamespace(user_mcp_change_service=_FailingMcpChange()))
     caplog.set_level(logging.ERROR, logger=mcp._log.name)

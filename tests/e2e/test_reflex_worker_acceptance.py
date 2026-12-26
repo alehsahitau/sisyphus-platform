@@ -668,6 +668,11 @@ def _composer(page: Page) -> Locator:
     return page.locator('[data-chat-input]')
 
 
+def _transcript(page: Page) -> Locator:
+    """Лента сообщений: не смешивать с записями скрытой колонки истории."""
+    return page.locator('[data-transcript]')
+
+
 def _assert_memory_headline(page: Page) -> None:
     """`h1` памяти — заголовок файлового раздела, ровно один на экране."""
     expect(page.get_by_role('heading', level=1)).to_have_count(1)
@@ -680,15 +685,16 @@ _CHAT_URL = re.compile(r'/chat/([0-9a-zA-Z_-]+)$')
 def _current_conversation_id(page: Page) -> str | None:
     """Идентификатор открытого разговора: из URL, иначе из шторки истории.
 
-    Постоянной колонки истории в чате больше нет, поэтому `[data-conversation]`
-    существует только внутри открытой шторки. Сначала берём адрес разговора:
-    после отправки хода он всегда `/chat/<id>`.
+    От 105em колонка истории видна постоянно и дублирует строки шторки, поэтому
+    строку ищем внутри открытой шторки `[data-chat-history]`, а не глобально.
+    Сначала берём адрес разговора: после отправки хода он всегда `/chat/<id>`.
     """
     match = _CHAT_URL.search(page.url)
     if match:
         return str(match.group(1))
     page.locator('[data-history-trigger]').click()
-    conversation = page.locator('[data-conversation]').first
+    drawer = page.locator('[data-chat-history]')
+    conversation = drawer.locator('[data-conversation]').first
     expect(conversation).to_be_visible()
     return conversation.get_attribute('data-conversation')
 
@@ -851,7 +857,7 @@ def _assert_live_run_reload(page: Page, *, prompt: str, answer: str) -> None:
     _nav(page, 'chat').click()
     _send_message(page, prompt)
     expect(page).to_have_url(re.compile(rf'{re.escape(_BASE_URL)}/chat/[0-9a-f]{{32}}'))
-    expect(page.get_by_text(prompt, exact=True).first).to_be_visible()
+    expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
     expect(page.get_by_text('работа ещё идёт', exact=False)).to_be_visible()
     # Статус берётся из `app.runs`: после claim это `running`, а не «подготовка».
     busy = page.get_by_text('выполняется', exact=True)
@@ -864,7 +870,7 @@ def _assert_live_run_reload(page: Page, *, prompt: str, answer: str) -> None:
     busy = page.get_by_text('выполняется', exact=True)
     expect(busy.first).to_be_visible()
     expect(_cancel_run(page)).to_be_enabled()
-    expect(page.get_by_text(prompt, exact=True).first).to_be_visible()
+    expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
     expect(page.get_by_text('работа ещё идёт', exact=False)).to_be_visible()
     expect(page.get_by_text(answer, exact=False)).to_be_visible(timeout=60_000)
     expect(page.get_by_role('log').get_by_text(prompt, exact=True)).to_have_count(1)
@@ -1188,7 +1194,7 @@ def _assert_chat_deep_link(page: Page, *, prompt: str, answer: str) -> None:
     conversation_id = _current_conversation_id(page)
     assert conversation_id
     page.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
-    expect(page.get_by_text(prompt, exact=True).first).to_be_visible()
+    expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
     expect(page.get_by_text(answer, exact=False)).to_be_visible()
 
     page.goto(f'{_BASE_URL}/chat/unknown-conversation', wait_until='domcontentloaded')
@@ -1452,14 +1458,22 @@ def _assert_navigation_links(page: Page) -> None:
     _nav(page, 'docs').click()
     expect(page.get_by_role('heading', name='Документация', exact=True)).to_be_visible()
     _assert_docs_geometry(page)
-    doc_row = page.locator('[data-doc]').first
-    expect(doc_row).to_be_visible()
-    doc_row.click()
+    # Первый документ открыт автоматически; выбираем другой, чтобы событие
+    # open_doc наблюдаемо завершилось до повторного клика по разделу.
+    expect(page.locator('#docs-content')).to_be_visible()
+    doc_rows = page.locator('[data-doc]')
+    second_doc = doc_rows.nth(1)
+    expect(second_doc).to_be_visible()
+    second_path = second_doc.get_attribute('data-doc')
+    assert second_path
+    second_doc.click()
+    expect(page.locator('#docs-content')).to_have_attribute('data-doc-path', second_path)
     expect(page.get_by_text('Раздел не выбран', exact=False)).not_to_be_visible()
     # Повторный клик по «Документация» возвращает к оглавлению.
     _nav(page, 'docs').click()
     expect(page.get_by_text('Раздел не выбран', exact=False)).to_be_visible()
-    doc_row.click()
+    page.locator('[data-doc]').first.click()
+    expect(page.locator('#docs-content')).to_be_visible()
     # Ссылка внутри страницы открывает соседний файл, а не несуществующий маршрут.
     page.locator('#docs-content').get_by_role('link', name='Чат', exact=True).first.click()
     expect(page.locator('#docs-content').get_by_role('heading', name='Чат', exact=True)).to_be_visible()
@@ -1704,7 +1718,8 @@ def _assert_chat_welcome_visual_modes(page: Page) -> None:
     # виден; модель ждём до снимка, её подпись приходит тем же on_load.
     expect(page.locator('[data-agent-switcher]')).to_be_visible()
     expect(page.locator('[data-agent-pill]')).to_have_count(2)
-    expect(page.locator('[data-composer-settings]')).to_contain_text('·')
+    # Холодный каталог может сначала опрашивать capability провайдера с таймаутом.
+    expect(page.locator('[data-composer-settings]')).to_contain_text('·', timeout=30_000)
 
     assert_screenshot(page, 'chat-welcome-light')
     page.emulate_media(color_scheme='dark')
@@ -1802,13 +1817,13 @@ def test_worker_mode_streams_answer_and_restores_history(stack: subprocess.Popen
             _assert_composer_enter_semantics(page)
             _send_message(page, prompt)
             expect(page.get_by_text(answer, exact=False)).to_be_visible()
-            expect(page.get_by_text(prompt, exact=True).first).to_be_visible()
+            expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
 
             page.reload(wait_until='domcontentloaded')
             _nav(page, 'chat').click()
-            expect(page.get_by_text(prompt, exact=True).first).to_be_visible()
-            page.get_by_text(prompt, exact=True).first.click()
-            expect(page.get_by_text(prompt, exact=True).first).to_be_visible()
+            expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
+            _transcript(page).get_by_text(prompt, exact=True).first.click()
+            expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
             expect(page.get_by_text(answer, exact=False)).to_be_visible()
             # Шаги последнего завершённого хода восстанавливаются из журнала
             # после reload, а не исчезают вместе с live-проекцией.
@@ -1871,7 +1886,7 @@ def _open_live_pair(playwright: Any, *, prompt: str) -> tuple[Any, Page, Page, l
     conversation_id = _current_conversation_id(page_b)
     assert conversation_id, 'разговор не закреплён в URL'
     page_a.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
-    expect(page_a.get_by_text(prompt, exact=True).first).to_be_visible(timeout=60_000)
+    expect(_transcript(page_a).get_by_text(prompt, exact=True).first).to_be_visible(timeout=60_000)
     _live_marker(page_a)
     return browser, page_b, page_a, errors_b, errors_a, conversation_id
 
@@ -1892,7 +1907,7 @@ def test_second_window_turn_and_answer_appear_without_reload(stack: subprocess.P
         try:
             _send_message(page_b, second)
 
-            expect(page_a.get_by_text(second, exact=True).first).to_be_visible(timeout=60_000)
+            expect(_transcript(page_a).get_by_text(second, exact=True).first).to_be_visible(timeout=60_000)
             expect(page_a.get_by_text(answer, exact=False)).to_be_visible(timeout=60_000)
             _assert_no_reload(page_a)
             expect(page_a.locator('[data-connection-badge]')).to_have_count(0)
@@ -2375,13 +2390,16 @@ def test_delete_conversation_from_history_removes_it(stack: subprocess.Popen[str
             _login(page)
             _nav(page, 'chat').click()
             _send_message(page, f'удалить меня {int(time.time())}')
-            # История живёт в шторке: список разговоров открывается триггером.
+            # История открывается триггером; строку ищем в шторке, потому что
+            # на широком экране та же строка есть в постоянной колонке.
             page.locator('[data-history-trigger]').click()
-            expect(page.locator('[data-conversation]').first).to_be_visible(timeout=20_000)
-            conversation_id = page.locator('[data-conversation]').first.get_attribute('data-conversation')
+            drawer = page.locator('[data-chat-history]')
+            conversation = drawer.locator('[data-conversation]').first
+            expect(conversation).to_be_visible(timeout=20_000)
+            conversation_id = conversation.get_attribute('data-conversation')
             assert conversation_id, 'строка истории должна нести data-conversation'
 
-            page.locator(f'[data-conversation-delete="{conversation_id}"]').click()
+            drawer.locator(f'[data-conversation-delete="{conversation_id}"]').click()
             confirm = page.locator(f'[data-conversation-delete-confirm="{conversation_id}"]')
             expect(confirm).to_be_visible()
             confirm.click()
@@ -2831,6 +2849,74 @@ def test_transcript_has_no_horizontal_scroll_on_mobile(stack: subprocess.Popen[s
             assert widths['transcript'] is not None, widths
             assert widths['transcript'][0] <= widths['transcript'][1], widths
             assert widths['wide'] == 0, widths
+            assert not console_errors, console_errors[:5]
+        finally:
+            browser.close()
+
+
+def test_markdown_lists_table_and_code_render_with_copy(stack: subprocess.Popen[str]) -> None:
+    """Markdown-ответ: видимые маркеры, шапка таблицы и копирование кода."""
+    del stack
+    with sync_playwright() as playwright:
+        browser, context, page, console_errors = _open_page(playwright)
+        try:
+            # Arrange
+            context.grant_permissions(['clipboard-read', 'clipboard-write'], origin=_BASE_URL)
+            page.set_viewport_size({'width': 1440, 'height': 900})
+            page.goto(_BASE_URL, wait_until='domcontentloaded')
+            _login(page)
+            page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
+            expect(page.locator('[data-composer-card]')).to_be_visible(timeout=20_000)
+
+            # Act
+            _send_message(page, 'markdown: проверка rich-ответа')
+            expect(page.get_by_text('Проверка закрывает', exact=False)).to_be_visible(timeout=30_000)
+            page.wait_for_timeout(300)
+
+            # Assert: маркеры списков, шапка таблицы и кнопка копирования кода.
+            styles = page.evaluate(
+                """() => {
+                    const root = document.querySelector('[data-message="assistant"] [data-message-text="true"]');
+                    const ul = root?.querySelector('ul');
+                    const ol = root?.querySelector('ol');
+                    const th = root?.querySelector('th');
+                    const code = root?.querySelector('[data-code-block="true"]');
+                    const copy = code?.querySelector('[data-code-copy="true"]');
+                    return {
+                        ul: ul ? getComputedStyle(ul).listStyleType : '',
+                        ol: ol ? getComputedStyle(ol).listStyleType : '',
+                        th: th ? getComputedStyle(th).backgroundColor : '',
+                        code: Boolean(code),
+                        copyLabel: copy ? copy.getAttribute('aria-label') : '',
+                    };
+                }"""
+            )
+            assert styles['ul'] == 'disc', styles
+            assert styles['ol'] == 'decimal', styles
+            assert styles['th'] not in {'', 'rgba(0, 0, 0, 0)', 'transparent'}, styles
+            assert styles['code'] is True, styles
+            assert styles['copyLabel'], styles
+
+            page.locator('[data-code-copy="true"]').click()
+            copied = page.evaluate('() => navigator.clipboard.readText()')
+            assert 'def match_score' in copied, copied
+
+            # На 390 rich-ответ не создаёт горизонтальный скролл ленты.
+            page.set_viewport_size({'width': 390, 'height': 844})
+            page.wait_for_timeout(400)
+            overflow = page.evaluate(
+                """() => {
+                    const doc = document.documentElement;
+                    const transcript = document.querySelector('[data-transcript="true"]');
+                    return {
+                        doc: [doc.scrollWidth, doc.clientWidth],
+                        transcript: transcript ? [transcript.scrollWidth, transcript.clientWidth] : null,
+                    };
+                }"""
+            )
+            assert overflow['doc'][0] <= overflow['doc'][1], overflow
+            assert overflow['transcript'] is not None, overflow
+            assert overflow['transcript'][0] <= overflow['transcript'][1], overflow
             assert not console_errors, console_errors[:5]
         finally:
             browser.close()

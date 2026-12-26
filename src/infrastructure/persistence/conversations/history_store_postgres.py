@@ -26,7 +26,10 @@ from src.application.conversations.dto import (
 from src.application.errors import AccountDeletedError, ForbiddenError, NotFoundError
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
 from src.infrastructure.logging import get_logger
-from src.infrastructure.persistence.conversations.fork_store_postgres import _ConversationForkMixin
+from src.infrastructure.persistence.conversations.fork_store_postgres import (
+    HIDDEN_SPECULATIVE_BRANCH_SQL,
+    _ConversationForkMixin,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -195,16 +198,19 @@ class PostgresConversationRepository(_ConversationForkMixin):
         return _conversation(row) if row is not None else None
 
     async def list_for_user(self, *, user_id: str, limit: int) -> tuple[ConversationRecord, ...]:
-        """Вернуть разговоры пользователя от новых к старым."""
+        """Вернуть обычные разговоры пользователя, скрывая непринятые спекулятивные ветки."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
                 SELECT {_CONVERSATION_COLUMNS}
-                FROM app.conversations
-                WHERE user_id = %s AND deleted_at IS NULL AND conversation_kind = 'chat'
-                ORDER BY updated_at DESC, conversation_id DESC
+                FROM app.conversations AS c
+                WHERE c.user_id = %s
+                  AND c.deleted_at IS NULL
+                  AND c.conversation_kind = 'chat'
+                  AND {HIDDEN_SPECULATIVE_BRANCH_SQL}
+                ORDER BY c.updated_at DESC, c.conversation_id DESC
                 LIMIT %s
-                """,  # noqa: S608 - подставляется только константа списка колонок
+                """,  # noqa: S608 - подставляется только константа списка колонок и условие скрытности
                 (user_id, limit),
             )
             rows = await cur.fetchall()

@@ -15,7 +15,7 @@ from src.application.identity.ports import (
     IdentityUserRepositoryPort,
     SessionAuthPort,
 )
-from src.application.mcp.ports import MCPCredentialStorePort, UserMCPMutationPort
+from src.application.mcp.ports import UserMCPMutationPort
 from src.application.shared.ports import (
     AgentRuntimeCachePort,
     RunExecutorPort,
@@ -91,6 +91,8 @@ _LAYER_MATRIX: dict[str, tuple[str, ...]] = {
         'src.bootstrap',
         'src.infrastructure.config',
         'src.infrastructure.logging',
+        # Чистый протокол HMAC-канала/сигнала LISTEN/NOTIFY без БД и пула.
+        'src.infrastructure.persistence.pg_notify',
         'src.infrastructure.runtime',
     ),
 }
@@ -1005,7 +1007,6 @@ def test_concrete_adapters_satisfy_domain_and_application_protocols() -> None:
     assert isinstance(container.transcription_service, SpeechTranscriptionService)
     assert isinstance(container.memory_store, DeclarativeMemoryStorePort)
     assert isinstance(container.user_agent_provider, AgentRuntimeCachePort)
-    assert isinstance(container.mcp_credentials, MCPCredentialStorePort)
     assert isinstance(container.user_mcp_service, UserMCPMutationPort)
     assert container.persistence_handle is not None
     assert container.registry.default_checkpointer is container.persistence_handle.checkpointer

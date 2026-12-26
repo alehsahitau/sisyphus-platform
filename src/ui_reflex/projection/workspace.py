@@ -195,6 +195,8 @@ def mcp_server_view(item: Any, *, locale: str = DEFAULT_LOCALE) -> dict[str, str
         'revision': str(item.revision),
         'allow_data_egress': '1' if item.allow_data_egress else '0',
         'last_error': translate_error('mcp_unavailable', locale) if item.last_error else '',
+        'token_configured': '1' if getattr(item, 'token_configured', False) else '0',
+        'token_hint': str(getattr(item, 'token_hint', '') or ''),
     }
 
 

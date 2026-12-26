@@ -13,6 +13,11 @@
        вопросу пользователя, запускается только серверным сценарием.
     4. `memory_curator` (системный, эфемерный): скрытый куратор файловой памяти
        без инструментов, ФС, скиллов и общего checkpointer.
+    5. `skill_curator` (системный, эфемерный): скрытый куратор пользовательских
+       скиллов со structured output и без инструментов, ФС, памяти и MCP.
+
+`speculative_fork_assistant` — скрытая read-only спека спекулятивных веток:
+composition root собирает её из смонтированной основной спеки.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from src.agent_core.agents.settings import AgentCapabilities, AgentSpec
 from src.agent_core.memory.curator_contract import CuratorDecision
 from src.agent_core.prompts.loader import load_system_prompt
 from src.agent_core.skills import AGENT_SKILL_SOURCES
+from src.agent_core.skills.curator_contract import SkillCuratorDecision
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -38,8 +44,14 @@ SUPPORT_ASSISTANT_ID = 'support_assistant'
 #: Идентификатор системного агента фонового исследования.
 RESEARCH_ASSISTANT_ID = 'research_assistant'
 
+#: Идентификатор скрытого read-only агента спекулятивных веток.
+SPECULATIVE_FORK_ASSISTANT_ID = 'speculative_fork_assistant'
+
 #: Идентификатор скрытого эфемерного куратора файловой памяти.
 MEMORY_CURATOR_ID = 'memory_curator'
+
+#: Идентификатор скрытого эфемерного куратора пользовательских скиллов.
+SKILL_CURATOR_ID = 'skill_curator'
 
 ASSISTANT_SPEC = AgentSpec(
     name=ASSISTANT_ID,
@@ -67,9 +79,8 @@ ASSISTANT_SPEC = AgentSpec(
 
 DEFAULT_PRODUCT_SPECS: tuple[AgentSpec, ...] = (ASSISTANT_SPEC,)
 
-#: Read-only поддержка: регистрируется composition root только при включённом
-#: флаге `FeatureConfig.support_assistant`. В `DEFAULT_PRODUCT_SPECS` не входит,
-#: иначе агент существовал бы независимо от продуктового решения.
+#: Read-only поддержка: регистрируется composition root только при флаге
+#: `FeatureConfig.support_assistant`; в `DEFAULT_PRODUCT_SPECS` не входит.
 SUPPORT_ASSISTANT_SPEC = AgentSpec(
     name=SUPPORT_ASSISTANT_ID,
     description='Поддержка продукта: ответы по справке и диагностика собственного запуска. Память, запись и пользовательские данные недоступны.',
@@ -146,7 +157,33 @@ MEMORY_CURATOR_SPEC = AgentSpec(
     metadata={'system_only': True, 'ephemeral': True},
 )
 
-CURATOR_SYSTEM_SPECS: tuple[AgentSpec, ...] = (MEMORY_CURATOR_SPEC,)
+#: Скрытый куратор пользовательских скиллов: не продуктовый выбор, без
+#: инструментов, файлов и памяти; собирается эфемерно без checkpointer.
+SKILL_CURATOR_SPEC = AgentSpec(
+    name=SKILL_CURATOR_ID,
+    description='Скрытый куратор пользовательских скиллов: предлагает создать или обновить скилл по новому окну разговоров.',
+    system_prompt=load_system_prompt('skill_curator'),
+    tools=(),
+    response_format=SkillCuratorDecision,
+    capabilities=AgentCapabilities(
+        todo_list=False,
+        think=False,
+        filesystem_mode='none',
+        allow_shell_execute=False,
+        general_purpose_subagent=False,
+        allow_user_mcp=False,
+        interrupt_on={},
+        skills=(),
+        memory=(),
+        subagents=(),
+        required_tools=(),
+    ),
+    allowed_roles=('system',),
+    tags=('platform', 'skills', 'system'),
+    metadata={'system_only': True, 'ephemeral': True},
+)
+
+CURATOR_SYSTEM_SPECS: tuple[AgentSpec, ...] = (MEMORY_CURATOR_SPEC, SKILL_CURATOR_SPEC)
 
 
 def _known_subagent_prompt_keys(specs: tuple[AgentSpec, ...]) -> set[str]:
@@ -222,6 +259,9 @@ __all__ = [
     'RESEARCH_ASSISTANT_ID',
     'RESEARCH_ASSISTANT_SPEC',
     'RESEARCH_SYSTEM_SPECS',
+    'SKILL_CURATOR_ID',
+    'SKILL_CURATOR_SPEC',
+    'SPECULATIVE_FORK_ASSISTANT_ID',
     'SUPPORT_ASSISTANT_ID',
     'SUPPORT_ASSISTANT_SPEC',
     'register_default_specs',

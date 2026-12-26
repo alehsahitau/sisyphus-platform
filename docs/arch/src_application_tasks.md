@@ -2,10 +2,13 @@
 
 Общий контракт для фоновых задач, которые отличаются доменной семантикой, но
 имеют одинаковый жизненный цикл: взять → удержать → выполнить → завершить →
-восстановить после сбоя. Сейчас типы — `agent_run` и `memory_curation`
-(куратор файловой памяти); старая `memory_extraction` удалена вместе с
-Memory v1. Единая таблица `app.tasks` не вводится — адаптеры работают поверх
-существующих `app.runs` и `app.memory_curation_jobs`.
+восстановить после сбоя. Сейчас типы — `agent_run`, `memory_curation` (куратор файловой памяти),
+`skill_curation` (куратор пользовательских скиллов) и `trigger` (зарезервирован
+для планировщика триггеров; сам планировщик работает отдельным циклом
+`TriggerScheduler` под memory-lock 22); старая `memory_extraction` удалена
+вместе с Memory v1. Единая таблица `app.tasks` не вводится — адаптеры работают
+поверх существующих `app.runs`, `app.memory_curation_jobs` и
+`app.skill_curation_jobs`.
 
 **Статус:** контракт, адаптеры, `TaskLoop`, очередь куратора, unified task
 worker и удаление транзитных дельт при терминале реализованы. Осталось
@@ -62,6 +65,15 @@ production-подтверждение на реальном объёме.
 - `MemoryCurationTaskHandler`: передаёт задачу в
   `MemoryCurationService.run_claimed(job_id, attempts)`; при несовпадении
   `attempts` или статуса `run_claimed` молча выходит.
+- `SkillCurationTaskQueue`/`SkillCurationTaskHandler` (`skill_curation_queue.py`)
+  повторяют CAS-контракт куратора памяти для `app.skill_curation_jobs`:
+  `task_id = job_id`, `backfill=enqueue_due` (≤20), lease продлевает
+  `SkillCurationService` вокруг вызова модели. При падении handler'а `TaskLoop`
+  пишет в лог `job_id` (как у `MEMORY_CURATION`).
+- `build_skill_curation_loop(service)`: `max_concurrent=1`, lease и
+  `scan_seconds` из `SkillCuratorPolicy`, poll ≤1 с. `memory_worker` и unified
+  `task_worker` запускают его рядом с куратором памяти и триггерами под
+  memory-lock 22.
 - `TaskLoop`: общий polling/claim/слоты/shutdown и периодические
   ownership/backfill sweep'ы; терминал пишет handler.
 - `RunTaskHandler`: отдаёт claimed run существующему `RunWorker.process`, не
@@ -81,6 +93,8 @@ production-подтверждение на реальном объёме.
   `test_task_adapters.py` — контракт loop, run-адаптера и запусков.
 - `tests/unit/application/test_memory_curation_task_queue.py` — CAS-очередь
   куратора: claim/lease/backfill/attempts, отсутствие heartbeat-продления.
+- `tests/unit/application/test_skill_curation_task_queue.py` — CAS-очередь
+  куратора скиллов и лог `job_id` при сбое handler'а.
 - `tests/unit/test_task_worker_entrypoint.py`,
   `tests/unit/test_memory_curation_worker_entrypoints.py` — unified worker,
   locks и отказ второго memory-worker.

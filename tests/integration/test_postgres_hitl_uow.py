@@ -468,10 +468,6 @@ class _FailingRequeueCoordinator:
         del run_id
         return self._record
 
-    async def save_secrets(self, run_id: str, secrets: Any) -> None:
-        """Секреты в этом сценарии не передаются."""
-        del run_id, secrets
-
     async def requeue(self, run_id: str, *, decisions: Any) -> Any:
         """Сбой очереди: решение к этому моменту уже durable."""
         del run_id, decisions

@@ -1,4 +1,4 @@
-"""In-memory вход запуска неизменяем по prompt; секреты живут только до claim."""
+"""In-memory вход запуска неизменяем по prompt; refs секретов не содержат значений."""
 
 from __future__ import annotations
 
@@ -9,12 +9,19 @@ import pytest
 from src.application.errors import IdempotencyConflictError, InvalidCommandError
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.dto import RunRecord
+from src.application.secrets.dto import RunSecretRef
+from src.domain.secrets_vault import SecretScope
 from tests.support.storage import (
     InMemoryRunEventStore,
     InMemoryRunRepository,
 )
 
 _NOW = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
+
+
+def _ref(secret_id: str = 'secret-1', binding_key: str = 'mcp.srv-1') -> RunSecretRef:  # noqa: S107
+    """Непрозрачная ссылка Secret Vault без значения."""
+    return RunSecretRef(secret_id=secret_id, scope=SecretScope.USER_MCP, binding_key=binding_key)
 
 
 def _coordinator() -> tuple[RunCoordinator, InMemoryRunRepository]:
@@ -33,7 +40,7 @@ async def _accepted(coordinator: RunCoordinator) -> str:
     return record.run_id
 
 
-async def test_repeated_input_keeps_the_first_prompt_and_secrets() -> None:
+async def test_repeated_input_keeps_the_first_prompt_and_refs() -> None:
     """Повторный `save_input` сообщает `False` и не меняет сохранённый вход."""
     coordinator, _runs = _coordinator()
     run_id = await _accepted(coordinator)
@@ -41,22 +48,22 @@ async def test_repeated_input_keeps_the_first_prompt_and_secrets() -> None:
     first = await coordinator.save_input(
         run_id=run_id,
         prompt='первый ход',
-        secrets={'srv-1': 'token-first'},
+        secret_refs=(_ref('secret-1'),),
     )
     second = await coordinator.save_input(
         run_id=run_id,
         prompt='второй ход',
-        secrets={'srv-1': 'token-second'},
+        secret_refs=(_ref('secret-2'),),
     )
 
     assert first is True
     assert second is False
     assert await coordinator.input_for(run_id) == 'первый ход'
-    assert await coordinator.secrets_for(run_id) == {'srv-1': 'token-first'}
+    assert await coordinator.secret_refs_for(run_id) == (_ref('secret-1'),)
 
 
-async def test_secrets_fill_while_run_is_still_accepted() -> None:
-    """Секреты можно дозаполнить до claim, не перезаписывая ход."""
+async def test_refs_fill_while_run_is_still_accepted() -> None:
+    """Ссылки можно дозаполнить до claim, не перезаписывая ход."""
     coordinator, _runs = _coordinator()
     run_id = await _accepted(coordinator)
     await coordinator.save_input(run_id=run_id, prompt='ход')
@@ -64,54 +71,47 @@ async def test_secrets_fill_while_run_is_still_accepted() -> None:
     saved = await coordinator.save_input(
         run_id=run_id,
         prompt='другой ход',
-        secrets={'srv-1': 'token-late'},
+        secret_refs=(_ref('secret-late'),),
     )
 
     assert saved is False
     assert await coordinator.input_for(run_id) == 'ход'
-    assert await coordinator.secrets_for(run_id) == {'srv-1': 'token-late'}
+    assert await coordinator.secret_refs_for(run_id) == (_ref('secret-late'),)
 
 
-async def test_mcp_key_is_snapshot_of_accepted_run() -> None:
-    """Семантика: ключ, переданный при accept, — снимок запуска.
-
-    Смена ключа в UI живёт в private-state сессии и не переписывает уже
-    принятый вход. HITL-resume передаёт ключ заново, поэтому обновление на
-    возобновлении — отдельная, явная операция.
-    """
+async def test_secret_refs_are_snapshot_of_accepted_run() -> None:
+    """Ссылки, переданные при accept, — снимок запуска; повтор его не переписывает."""
     coordinator, _runs = _coordinator()
     run_id = await _accepted(coordinator)
     await coordinator.save_input(
         run_id=run_id,
         prompt='Разбери задачу',
-        secrets={'srv-1': 'token-v1'},
+        secret_refs=(_ref('secret-v1'),),
     )
 
-    # Пользователь сохранил новый ключ в UI и повторно доставил тот же ход.
     resent = await coordinator.save_input(
         run_id=run_id,
         prompt='Разбери задачу',
-        secrets={'srv-1': 'token-v2'},
+        secret_refs=(_ref('secret-v2'),),
     )
     assert resent is False
 
     claimed = await coordinator.claim(run_id, worker_id='worker-a')
 
     assert claimed is not None
-    assert await coordinator.secrets_for(run_id) == {'srv-1': 'token-v1'}
+    assert await coordinator.secret_refs_for(run_id) == (_ref('secret-v1'),)
 
 
-async def test_secrets_are_not_restored_after_claim() -> None:
-    """Поздняя доставка не воскрешает ключи, очищенные worker'ом после claim."""
+async def test_late_refs_are_not_added_after_claim() -> None:
+    """Поздняя доставка не дописывает ссылки к уже идущему запуску."""
     coordinator, _runs = _coordinator()
     run_id = await _accepted(coordinator)
-    await coordinator.save_input(run_id=run_id, prompt='ход', secrets={'srv-1': 'token-1'})
+    await coordinator.save_input(run_id=run_id, prompt='ход', secret_refs=(_ref('secret-1'),))
     await coordinator.claim(run_id, worker_id='worker-a')
-    await coordinator.drop_secrets(run_id)
 
-    await coordinator.save_input(run_id=run_id, prompt='ход', secrets={'srv-1': 'token-2'})
+    await coordinator.save_input(run_id=run_id, prompt='ход', secret_refs=(_ref('secret-2'),))
 
-    assert await coordinator.secrets_for(run_id) == {}
+    assert await coordinator.secret_refs_for(run_id) == (_ref('secret-1'),)
 
 
 async def test_input_for_unknown_run_is_not_persisted() -> None:
@@ -145,13 +145,13 @@ async def test_accept_with_input_stores_run_and_input_together() -> None:
     record, created = await runs.accept_with_input(
         run=_record(),
         prompt='первый ход',
-        secrets={'srv-1': 'token-first'},
+        secret_refs=(_ref('secret-first'),),
         fingerprint='fp-1',
     )
 
     assert created is True
     assert await runs.get_input(record.run_id) == 'первый ход'
-    assert await runs.get_input_secrets(record.run_id) == {'srv-1': 'token-first'}
+    assert await runs.get_input_secret_refs(record.run_id) == (_ref('secret-first'),)
 
 
 async def test_repeat_with_same_fingerprint_returns_existing_input() -> None:
@@ -162,14 +162,14 @@ async def test_repeat_with_same_fingerprint_returns_existing_input() -> None:
     second, created = await runs.accept_with_input(
         run=_record(run_id='run-2'),
         prompt='второй ход',
-        secrets={'srv-1': 'token-late'},
+        secret_refs=(_ref('secret-late'),),
         fingerprint='fp-1',
     )
 
     assert created is False
     assert second.run_id == first.run_id
     assert await runs.get_input(first.run_id) == 'первый ход'
-    assert await runs.get_input_secrets(first.run_id) == {'srv-1': 'token-late'}
+    assert await runs.get_input_secret_refs(first.run_id) == (_ref('secret-late'),)
     assert await runs.get('run-2') is None
 
 

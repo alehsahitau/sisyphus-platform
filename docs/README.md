@@ -5,7 +5,7 @@
 [README](../README.md); правила разработки, инварианты и гейты — в
 [AGENTS.md](../AGENTS.md) и локальных `AGENTS.md` каталогов.
 
-> Актуализировано: 2026-12-22.
+> Актуализировано: 2026-12-26.
 
 ## С чего начать
 
@@ -25,6 +25,8 @@
 | Веб-поиск и провайдеры поиска | [src_infrastructure_search](arch/src_infrastructure_search.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) |
 | Голосовой ввод в чате | [src_infrastructure_speech](arch/src_infrastructure_speech.md) → [src_ui_reflex](arch/src_ui_reflex.md) → `SPEECH_*` |
 | Изменить БД, миграции, retention | `db/AGENTS.md` → `db/catalog.toml` (владелец, tier, PII, retention, удаление) → [src_agent_core_persistence](arch/src_agent_core_persistence.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) |
+| Триггеры и расписания | [src_application_triggers](arch/src_application_triggers.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) → [config](arch/config.md) |
+| Наблюдаемость и трейсинг | [src_infrastructure_observability](arch/src_infrastructure_observability.md) → [src_agent_core_agent_tracing](arch/src_agent_core_agent_tracing.md) → [config](arch/config.md) |
 | Терминальный клиент (CLI/TUI) | [sisyphus-cli](https://github.com/alehsahitau/sisyphus-cli) (отдельный репозиторий) → [view-API](arch/src_ui_reflex.md) |
 | UI: устройство адаптера | [src_ui_reflex](arch/src_ui_reflex.md) + `src/ui_reflex/AGENTS.md` |
 | Спроектировать или изменить UX/UI | [agentic_ux](reference/agentic_ux.md) — состояния операции, HITL, evidence, a11y и performance |
@@ -88,7 +90,7 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_bootstrap](arch/src_bootstrap.md) — composition root, порядок сборки и границы.
 - [src_agent_core_models](arch/src_agent_core_models.md) — `ProviderProfile` → модель, кэш, конструкторы, health-check.
 - [src_agent_core_harness](arch/src_agent_core_harness.md) — `HarnessProfile`, схемы/`think`, fallback, rate limiting.
-- [src_agent_core_agent_tracing](arch/src_agent_core_agent_tracing.md) — OpenTelemetry/OpenInference → Phoenix и приватность.
+- [src_agent_core_agent_tracing](arch/src_agent_core_agent_tracing.md) — OpenTelemetry/OpenInference → адаптеры backend'ов и приватность.
 - [src_agent_core_agents](arch/src_agent_core_agents.md) — middleware, бюджеты, ретраи, саб-агенты и HITL.
 - [src_agent_core_registry](arch/src_agent_core_registry.md) — `AgentRegistry`, ACL, `warmup`, `bind_persistence`.
 - [src_agent_core_prompts](arch/src_agent_core_prompts.md) — `PromptRegistry` и изоляция недоверенного ввода.
@@ -106,20 +108,22 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_application_runs](arch/src_application_runs.md) — durable run core, worker, отмена, Q1, TTL proposals.
 - [src_application_conversations](arch/src_application_conversations.md) — state/snapshot разговора, курсорная пагинация, read-модель.
 - [src_application_tasks](arch/src_application_tasks.md) — durable task core: claim/lease, два режима владения.
+- [src_application_triggers](arch/src_application_triggers.md) — пользовательские триггеры: cron/interval/event, квота, unattended HITL, `pg_notify`.
 - [worker_instances](arch/worker_instances.md) — один run-worker по умолчанию, multi-instance по флагу, locks.
 - [deployment](arch/deployment.md) — образы, PgBouncer, TLS, роли БД, бэкапы, нагрузка и приёмка.
-- [src_application_memory](arch/src_application_memory.md) — файловая память в S3 и control plane в PostgreSQL: ревизии, inbox, куратор, пользовательские скиллы.
+- [src_application_memory](arch/src_application_memory.md) — файловая память в S3 и control plane в PostgreSQL: ревизии, inbox, куратор, пользовательские скиллы и предложения куратора скиллов.
 - [src_application_hitl](arch/src_application_hitl.md) — журнал операций, proposals/decisions, resume.
 - [src_infrastructure_agent_runtime](arch/src_infrastructure_agent_runtime.md) — `RegistryRunExecutor`, бюджеты, goal-predicate.
+- [src_infrastructure_observability](arch/src_infrastructure_observability.md) — SPI backend'ов наблюдаемости, OTLP, Phoenix/Langfuse/MLflow/Opik, generic feedback и legacy Phoenix.
 - [src_infrastructure](arch/src_infrastructure.md) — `config`, `logging`, `masking`, `http`, `search`, `llm`, `mcp`, `screening`, `sandbox`, `storage`, `support`, `persistence`.
 - [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) — durable-хранилище, история разговоров, control plane памяти и retention.
 - [src_infrastructure_sandbox](arch/src_infrastructure_sandbox.md) — опциональный sandbox-workspace (Docker/E2B), VFS fallback и скиллы.
 - [src_infrastructure_storage](arch/src_infrastructure_storage.md) — приватный S3: память, skills, inbox, product и исходные файлы с заявленным TTL 3 дня (sweeper пока не реализован), fail-closed, restore.
 - [src_infrastructure_search](arch/src_infrastructure_search.md) — один инструмент веб-поиска, Exa/ddgs, квота.
-- [src_infrastructure_llm](arch/src_infrastructure_llm.md) — пользовательские LLM-провайдеры и ключ сессии.
+- [src_infrastructure_llm](arch/src_infrastructure_llm.md) — пользовательские LLM-провайдеры, каталог провайдеров и ключ в Secret Vault.
 - [src_infrastructure_speech](arch/src_infrastructure_speech.md) — локальный STT голосового ввода (faster-whisper, int8 на CPU).
 - [screening](arch/screening.md) — pre-filter вызовов инструментов: порты, режимы `shadow`/`enforce`, egress и фазы.
-- [decision_models](arch/decision_models.md) — типизированный decision-model слой: router fail-open, auto mode fail-closed, TypeSafe/OpenAI/Google, флаги и kill switch.
+- [decision_models](arch/decision_models.md) — типизированный decision-model слой: router fail-open, auto mode fail-closed, gearshift/steer triage/fork advisor/autonomy, TypeSafe/OpenAI/Google, флаги и kill switch.
 - [src_ui_reflex](arch/src_ui_reflex.md) — чат, история, HITL, остановка, guard клиента, запуск UI + worker.
 - [src_ui_reflex_i18n](arch/src_ui_reflex_i18n.md) — локализация RU/EN: каталоги, `t()`, даты, ошибки.
 - [config](arch/config.md) — классы `BaseAppConfig`, файлы `config/*.toml`, приоритет источников.

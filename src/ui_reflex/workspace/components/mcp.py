@@ -85,6 +85,18 @@ def _token_form(item: Any) -> rx.Component:
         rx.form(
             rx.vstack(
                 rx.input(name='server_id', value=item['server_id'], type='hidden'),
+                rx.cond(
+                    item['token_configured'] == '1',  # noqa: S105 - флаг конфигурации, не пароль
+                    rx.hstack(
+                        status_badge(t('workspace.mcp.token_configured'), 'success'),
+                        rx.cond(
+                            item['token_hint'] != '',
+                            rx.text(item['token_hint'], font_size=TYPE.micro, color=TOKENS.text_muted),
+                        ),
+                        spacing='2',
+                        align='center',
+                    ),
+                ),
                 _form_field(
                     t('workspace.mcp.token_label'),
                     rx.input(

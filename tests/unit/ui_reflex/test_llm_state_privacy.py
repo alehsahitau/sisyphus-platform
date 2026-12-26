@@ -1,21 +1,30 @@
 # ty: ignore[invalid-argument-type, unknown-argument]
-"""Ключи пользовательских LLM-провайдеров не попадают в публичное состояние."""
+"""Секреты LLM-провайдеров не живут в состоянии UI: только метаданные Secret Vault."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+from src.application.llm.dto import UserLLMProviderView
+from src.application.shared.dto import StartForkedTurnCommand, SubmitTurnCommand
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.workspace.llm_state import LlmSettingsState
 from src.ui_reflex.workspace.mcp_state import McpState
+from src.ui_reflex.workspace.sections.settings import load_llm_providers
 from src.ui_reflex.workspace.state import WorkspaceState
 
 
-def test_llm_keys_are_private_state() -> None:
-    """Ключи живут в backend-only поле и не синхронизируются с браузером."""
-    assert not hasattr(LlmSettingsState, 'llm_keys')
-    assert hasattr(LlmSettingsState, '_llm_keys')
+def test_llm_secret_fields_are_removed_from_state() -> None:
+    """Сырых ключей и privacy-хранилищ сессии в состояниях больше нет."""
+    assert not hasattr(LlmSettingsState, '_llm_keys')
+    assert not hasattr(LlmSettingsState, '_selected_secret')
+    assert not hasattr(WorkspaceState, '_run_secrets')
+    assert not hasattr(ChatState, '_mcp_secrets')
+    assert not hasattr(McpState, '_mcp_tokens')
+    assert not hasattr(McpState, '_enabled_secrets_for_run')
 
 
 def test_chat_has_model_selection_fields() -> None:
@@ -25,16 +34,21 @@ def test_chat_has_model_selection_fields() -> None:
     assert 'model_options' in ChatState.vars
 
 
-async def test_save_llm_key_keeps_value_private(monkeypatch: Any) -> None:
-    """Сохранение ключа не публикует его и перечитывает провайдеров."""
+async def test_save_llm_key_passes_value_to_vault_once_without_state(monkeypatch: Any) -> None:
+    """Сохранение ключа передаёт значение в Vault и не оставляет его в state."""
     state = LlmSettingsState(_reflex_internal_init=True, init_substates=False)
     loaded: list[str] = []
+    saved: list[dict[str, str]] = []
 
     class _Principal:
         locale = 'ru'
 
         async def ensure_valid(self) -> str:
             return 'usr-1'
+
+    class _Service:
+        async def save_key(self, *, user_id: str, provider_id: str, api_key: str) -> None:
+            saved.append({'user_id': user_id, 'provider_id': provider_id, 'api_key': api_key})
 
     async def _get_state(_self: Any, _cls: Any) -> Any:
         return _Principal()
@@ -45,51 +59,65 @@ async def test_save_llm_key_keeps_value_private(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(LlmSettingsState, 'get_state', _get_state)
     monkeypatch.setattr(LlmSettingsState, 'load_section_data', _load)
-    monkeypatch.setattr('src.ui_reflex.workspace.llm_state.get_app_container', SimpleNamespace)
+    monkeypatch.setattr(
+        'src.ui_reflex.workspace.llm_state.get_app_container',
+        lambda: SimpleNamespace(user_llm_service=_Service()),
+    )
 
     await state.save_llm_key({'provider_id': 'opencode', 'api_key': 'secret'})
 
-    assert state._llm_keys == {'opencode': 'secret'}
+    assert saved == [{'user_id': 'usr-1', 'provider_id': 'opencode', 'api_key': 'secret'}]
     assert loaded == ['usr-1']
+    assert 'secret' not in repr(state.dict())
+    assert not hasattr(state, '_llm_keys')
 
 
-async def test_resume_secrets_send_only_selected_provider_and_enabled_servers(
-    monkeypatch: Any,
-) -> None:
-    """Resume не передаёт чужие LLM-ключи и токены выключенных MCP-серверов."""
-    # Arrange
-    state = WorkspaceState(_reflex_internal_init=True, init_substates=False)
-    mcp = McpState(_reflex_internal_init=True, init_substates=False)
-    mcp.mcp_enabled = False
-    mcp._mcp_tokens = {'srv-on': 'mcp-token-on', 'srv-off': 'mcp-token-off'}
-    mcp.mcp_servers = [
-        {'server_id': 'srv-on', 'status': 'active'},
-        {'server_id': 'srv-off', 'status': 'disabled'},
-    ]
-    mcp.mcp_tools = [
-        {'server_id': 'srv-on', 'enabled': '1'},
-        {'server_id': 'srv-off', 'enabled': '0'},
-    ]
-    llm = LlmSettingsState(_reflex_internal_init=True, init_substates=False)
-    llm._llm_keys = {'openai': 'llm-key-openai', 'anthropic': 'llm-key-anthropic'}
+async def test_load_llm_providers_exposes_only_vault_metadata() -> None:
+    """Список провайдеров показывает факт и маску ключа, а не значение."""
 
-    async def _workspace_state(_self: Any, cls: Any) -> Any:
-        if cls is McpState:
-            return mcp
-        if cls is LlmSettingsState:
-            return llm
-        raise LookupError('неожиданное состояние')
+    class _Service:
+        policy = SimpleNamespace(enabled=True)
 
-    async def _llm_chat(_self: Any, cls: Any) -> Any:
-        if cls is ChatState:
-            return SimpleNamespace(selected_model='openai:gpt-x')
-        raise LookupError('неожиданное состояние')
+        async def list_providers(self, *, user_id: str) -> list[UserLLMProviderView]:
+            del user_id
+            return [
+                UserLLMProviderView(
+                    provider_id='opencode',
+                    label='OpenCode',
+                    base_url='https://api.example.test/v1',
+                    compatibility='openai_chat',
+                    default_model='m1',
+                    models=('m1',),
+                    key_configured=True,
+                    key_hint='sk-...3456',
+                )
+            ]
 
-    monkeypatch.setattr(WorkspaceState, 'get_state', _workspace_state)
-    monkeypatch.setattr(LlmSettingsState, 'get_state', _llm_chat)
+        async def available_app_providers(self, *, user_id: str) -> list[Any]:
+            del user_id
+            return []
 
-    # Act
-    secrets = await state._run_secrets(SimpleNamespace(), user_id='usr-1')
+        def server_provider(self) -> None:
+            return None
 
-    # Assert: нужный инструмент получает свой токен, чужие ключи не уходят.
-    assert secrets == {'srv-on': 'mcp-token-on', 'llm:openai': 'llm-key-openai'}
+    view = SimpleNamespace(
+        llm_providers=[],
+        server_provider={},
+        server_models=[],
+        llm_notice='',
+        llm_notice_kind='info',
+        llm_enabled=False,
+        locale='ru',
+    )
+    await load_llm_providers(view, SimpleNamespace(user_llm_service=_Service()), user_id='usr-1')
+
+    assert view.llm_providers[0]['key_present'] == '1'
+    assert view.llm_providers[0]['key_hint'] == 'sk-...3456'
+    assert 'secret' not in repr(view.llm_providers)
+
+
+@pytest.mark.parametrize('field', ['run_secrets'])
+def test_turn_commands_have_no_secret_field(field: str) -> None:
+    """Команды хода не принимают сырые секреты: их источник — серверный Vault."""
+    assert field not in SubmitTurnCommand.__dataclass_fields__
+    assert field not in StartForkedTurnCommand.__dataclass_fields__

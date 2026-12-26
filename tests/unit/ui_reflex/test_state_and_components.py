@@ -73,6 +73,7 @@ from src.ui_reflex.chat.components import (
     _timeline_item,
     chat_view,
 )
+from src.ui_reflex.chat.components_history import HISTORY_SIDEBAR_BREAKPOINT
 from src.ui_reflex.chat.composer import _mode_menu, composer_card
 from src.ui_reflex.chat.conversation import FOLLOW_POLICY, merge_history_rows
 from src.ui_reflex.chat.follow import _ChatFollowPort
@@ -325,6 +326,7 @@ def _run() -> RunRecord:
 def _container() -> Any:
     return SimpleNamespace(
         list_pending_proposals_query=_Query((_proposal(),)),
+        list_steer_proposals_query=_Query(()),
         list_runs_query=_Query((_run(),)),
         get_run_resume_plan_query=_Query(None),
         list_conversations_query=_Query(
@@ -1078,6 +1080,15 @@ def test_shell_and_chat_have_single_scroll_owner() -> None:
     assert _style_literal(transcript, 'flex') == '1'
     assert _style_literal(transcript, 'minHeight') == '0'
     assert _style_value(panel, 'overflowY') is None
+    # Лента и кнопка «Вниз» делят relative-область: скроллит по-прежнему только лента.
+    chat_parents = _parent_map(chat)
+    region = chat_parents[id(transcript)]
+    assert _style_literal(region, 'display') == 'flex'
+    assert _style_literal(region, 'flexDirection') == 'column'
+    assert _style_literal(region, 'flex') == '1'
+    assert _style_literal(region, 'minHeight') == '0'
+    assert _style_literal(region, 'position') == 'relative'
+    assert _style_value(region, 'overflowY') is None
 
     # Композер закреплён в доке и не является потомком скроллящейся ленты.
     dock = _find_component(panel, 'data-composer-dock')
@@ -1424,25 +1435,30 @@ def test_composer_dock_is_mobile_safe_full_width() -> None:
     assert '"data-action":"queue"' not in submit
 
 
-def test_history_sidebar_hidden_below_md_with_any_state() -> None:
-    """Колонка истории скрыта до `md` независимо от данных.
+def test_history_sidebar_hidden_below_105em_breakpoint() -> None:
+    """Колонка истории скрыта ниже 105em и видна от порога, условие — снаружи.
 
-    Условие «есть разговоры» принадлежит десктопной ветке: вложенный объект
-    точек останова внутри `cond` давал невалидный css, и на 390 px колонка
-    занимала 260 px, оставляя композеру ~100 px.
+    Условие «есть разговоры» держит `rx.cond` в `chat_view`, а не media-ветка:
+    вложенный объект breakpoints в css невалиден, и на узком экране колонка
+    занимала 260 px. Порог 105em (1680 px) — ширина, где помещаются рейл,
+    колонка истории, лента и инспектор.
     """
-    # Arrange: разметка колонки со снимком точек останова.
-    css = _markup(_history_sidebar())
-    marker = '["@media screen and (min-width: 62em)"]'
+    # Arrange: колонка со своим breakpoints-стилем.
+    sidebar = _history_sidebar()
 
-    # Act: разделить css на узкую и десктопную ветки.
-    media = css.split(marker)
+    # Act: снять display-карту и разметку media-условий.
+    display = cast('dict[str, Any]', _style_value(sidebar, 'display'))
+    markup = _markup(sidebar)
 
-    # Assert: скрытие относится ко всем экранам, условие — только к десктопу.
-    assert len(media) == 2, 'точка останова md потерялась'
-    assert '["display"] : "none"' in media[0], 'узкий экран обязан скрывать колонку'
-    assert 'has_conversations' not in media[0], 'условие не должно относиться ко всей колонке'
-    assert 'has_conversations' in media[1]
+    # Assert: ниже порога скрыто, от 105em — flex; состояние не вшито в media.
+    assert HISTORY_SIDEBAR_BREAKPOINT == '105em'
+    assert set(display) == {'0px', '105em'}
+    assert _display_at(sidebar, '0px') == 'none'
+    assert _display_at(sidebar, '105em') == 'flex'
+    assert '["@media screen and (min-width: 105em)"]' in markup
+    assert '["display"] : "none"' in markup
+    assert '["display"] : "flex"' in markup
+    assert 'has_conversations' not in str(display)
 
 
 def test_composer_has_one_action_slot_and_footer_settings() -> None:
@@ -2673,12 +2689,12 @@ async def test_send_while_busy_queues_message(monkeypatch: pytest.MonkeyPatch) -
 
     async def _enqueue(command: Any) -> Any:
         captured['command'] = command
-        return SimpleNamespace(message_id='m1', content=command.content)
+        return SimpleNamespace(kind='queued', queued=SimpleNamespace(message_id='m1', content=command.content))
 
     async def _unexpected(_: Any) -> Any:
         raise AssertionError('новый запуск при активном не создаётся')
 
-    container.enqueue_run_message_use_case = SimpleNamespace(execute=_enqueue)
+    container.triage_run_message_use_case = SimpleNamespace(execute=_enqueue)
     container.accept_turn_use_case = SimpleNamespace(execute=_unexpected)
 
     async def _principal(_: Any) -> str:
@@ -2767,9 +2783,9 @@ async def test_enqueue_on_hitl_pause_puts_message_before_answer(monkeypatch: pyt
     container = _container()
 
     async def _enqueue(command: Any) -> Any:
-        return SimpleNamespace(message_id='m2', content=command.content)
+        return SimpleNamespace(kind='queued', queued=SimpleNamespace(message_id='m2', content=command.content))
 
-    container.enqueue_run_message_use_case = SimpleNamespace(execute=_enqueue)
+    container.triage_run_message_use_case = SimpleNamespace(execute=_enqueue)
 
     async def _principal(_: Any) -> str:
         return _USER
@@ -2803,9 +2819,9 @@ async def test_enqueue_while_running_keeps_assistant_index(monkeypatch: pytest.M
     container = _container()
 
     async def _enqueue(command: Any) -> Any:
-        return SimpleNamespace(message_id='m2', content=command.content)
+        return SimpleNamespace(kind='queued', queued=SimpleNamespace(message_id='m2', content=command.content))
 
-    container.enqueue_run_message_use_case = SimpleNamespace(execute=_enqueue)
+    container.triage_run_message_use_case = SimpleNamespace(execute=_enqueue)
 
     async def _principal(_: Any) -> str:
         return _USER
@@ -2946,7 +2962,7 @@ async def test_send_when_accepted_does_not_enqueue(monkeypatch: pytest.MonkeyPat
     async def _unexpected(_: Any) -> Any:
         raise AssertionError('очередь недоступна, пока запуск не исполняется')
 
-    container.enqueue_run_message_use_case = SimpleNamespace(execute=_unexpected)
+    container.triage_run_message_use_case = SimpleNamespace(execute=_unexpected)
     container.accept_turn_use_case = SimpleNamespace(execute=_unexpected)
 
     async def _principal(_: Any) -> str:
@@ -3515,9 +3531,6 @@ async def test_send_regenerates_idempotency_key_after_refusal(monkeypatch: pytes
     async def _role(_self: Any) -> str:
         return 'user'
 
-    async def _secrets(_self: Any, _container: Any, *, user_id: str) -> None:
-        del user_id
-
     async def _accept(command: Any) -> Any:
         seen.append(command.idempotency_key)
         raise InvalidCommandError('сбой транспорта')
@@ -3531,7 +3544,6 @@ async def test_send_regenerates_idempotency_key_after_refusal(monkeypatch: pytes
     )
     monkeypatch.setattr(ChatState, '_principal', _principal)
     monkeypatch.setattr(ChatState, '_principal_role', _role)
-    monkeypatch.setattr(ChatState, '_mcp_secrets', _secrets)
     monkeypatch.setattr('src.ui_reflex.chat.state.get_app_container', lambda: container)
     monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', lambda: container)
 

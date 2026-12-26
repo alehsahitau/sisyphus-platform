@@ -11,6 +11,7 @@ from typing import Any, cast
 import reflex as rx
 
 from src.ui_reflex.chat.components import _transcript, chat_view
+from src.ui_reflex.chat.components_history import HISTORY_SIDEBAR_BREAKPOINT, _history_sidebar
 from src.ui_reflex.design.layout import LAYOUT
 from src.ui_reflex.i18n import CATALOGS
 from src.ui_reflex.workspace.components.inspector import (
@@ -60,6 +61,30 @@ def _style(component: rx.Component, key: str) -> Any:
     """Сырое значение style-prop: литерал, Var или карта точек останова."""
     raw = (getattr(component, 'style', {}) or {}).get(key)
     return getattr(raw, '_var_value', raw)
+
+
+def _rendered_cond(root: rx.Component, state_fragment: str) -> dict[str, Any]:
+    """Первый узел `rx.cond` сериализованного дерева по фрагменту состояния."""
+
+    def walk(node: Any) -> dict[str, Any] | None:
+        if isinstance(node, dict):
+            cond_state = node.get('cond_state')
+            if isinstance(cond_state, str) and state_fragment in cond_state:
+                return cast('dict[str, Any]', node)
+            for value in node.values():
+                found = walk(value)
+                if found is not None:
+                    return found
+        elif isinstance(node, (list, tuple)):
+            for value in node:
+                found = walk(value)
+                if found is not None:
+                    return found
+        return None
+
+    found = walk(root.render())
+    assert found is not None, f'нет cond по {state_fragment}'
+    return found
 
 
 def test_inspector_panel_is_static_column_from_xl() -> None:
@@ -204,14 +229,57 @@ def test_inspector_drawer_stays_inside_the_chat_band() -> None:
     assert _style(content, 'height') != '100%'
 
 
-def test_chat_view_has_inspector_and_history_drawer() -> None:
-    """Чат: лента + инспектор; история больше не занимает постоянную колонку."""
+def test_chat_view_has_history_column_inspector_and_drawer() -> None:
+    """Чат: колонка истории, лента и инспектор; шторка остаётся в шапке."""
     view = chat_view()
     widths = {_style(node, 'width') for node in _iter_components(view) if isinstance(_style(node, 'width'), str)}
+    column = _find_by_attr(view, 'data-chat-history-column')
 
+    assert _style(column, 'width') == LAYOUT.chat_sidebar_width
+    assert _style(column, 'minWidth') == LAYOUT.chat_sidebar_min_width
+    assert LAYOUT.chat_sidebar_width in widths
+    assert _find_by_attr(view, 'data-chat-panel') is not None
     assert _find_by_attr(view, 'data-inspector') is not None
     assert _find_by_attr(view, 'data-history-trigger') is not None
-    assert LAYOUT.chat_sidebar_width not in widths, 'постоянная колонка истории осталась в композиции'
+
+
+def test_chat_history_column_is_conditional_and_precedes_panel() -> None:
+    """Колонка истории — первая в ряду и рендерится только при разговорах."""
+    view = chat_view()
+    nodes = list(_iter_components(view))
+    positions = {id(node): index for index, node in enumerate(nodes)}
+    column = _find_by_attr(view, 'data-chat-history-column')
+    panel = _find_by_attr(view, 'data-chat-panel')
+    inspector = _find_by_attr(view, 'data-inspector')
+
+    assert positions[id(column)] < positions[id(panel)] < positions[id(inspector)]
+
+    cond = _rendered_cond(view, 'has_conversations')
+    assert 'data-chat-history-column' in str(cond['true_value'])
+    assert 'data-chat-history-column' not in str(cond['false_value'])
+    assert str(view.render()).count('data-chat-history-column') == 1
+
+
+def test_history_sidebar_breakpoint_is_105em_and_reuses_history_list() -> None:
+    """Колонка истории скрыта ниже 105em (1680 px), от порога — flex."""
+    sidebar = _history_sidebar()
+    display = _style(sidebar, 'display')
+    markup = str(sidebar.render())
+
+    assert HISTORY_SIDEBAR_BREAKPOINT == '105em'
+    assert set(display) == {'0px', HISTORY_SIDEBAR_BREAKPOINT}
+    assert display['0px']._var_value == 'none'
+    assert display['105em']._var_value == 'flex'
+    assert '@media screen and (min-width: 105em)' in markup
+    assert '["display"] : "flex"' in markup
+    assert _style(sidebar, 'overflowY') == 'auto'
+    assert 'data-chat-history-column' in markup
+    assert 'role:"navigation"' in markup
+    assert 'aria-label' in markup
+    assert 'data-conversation' in markup
+    assert 'data-conversation-delete' in markup
+    assert 'chat.history_title' in markup
+    assert 'chat.history_empty' in markup
 
 
 def test_chat_column_squeezes_before_inspector() -> None:

@@ -1,3 +1,4 @@
+# ruff: noqa: S106 - тестовые ссылки не являются секретами
 """Политики PostgreSQL-адаптера: неизменяемый input, resume-бюджет и владение transition."""
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from psycopg import AsyncConnection
 from src.application.events import EventFactory, EventKind, RunStatus
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.dto import RunEventRecord
+from src.application.secrets.dto import RunSecretRef
+from src.domain.secrets_vault import SecretScope
 from src.infrastructure.persistence import PostgresRunEventStore, PostgresRunFinalizer, PostgresRunRepository
 
 if TYPE_CHECKING:
@@ -185,7 +188,7 @@ def test_repeated_input_does_not_overwrite_prompt_or_secrets(
     conversation = ns.conversation('input')
     run_id = ns.run('input')
 
-    async def _scenario() -> tuple[str | None, dict[str, str], RunStatus]:
+    async def _scenario() -> tuple[str | None, tuple[RunSecretRef, ...], RunStatus]:
         fixture = await _open(pg_pool_factory)
         try:
             _register_cleanup(cleanup_registry, ns)
@@ -196,44 +199,48 @@ def test_repeated_input_does_not_overwrite_prompt_or_secrets(
                 agent_id='agent',
                 run_id=run_id,
             )
+            first_ref = RunSecretRef(secret_id='secret-first', scope=SecretScope.USER_MCP, binding_key='mcp.srv-1')
             await fixture.coordinator.save_input(
                 run_id=record.run_id,
                 prompt='первый ход',
-                secrets={'srv-1': 'token-first'},
+                secret_refs=(first_ref,),
             )
             await fixture.coordinator.claim(record.run_id, worker_id='worker-1')
+            second_ref = RunSecretRef(secret_id='secret-second', scope=SecretScope.USER_MCP, binding_key='mcp.srv-1')
             await fixture.coordinator.save_input(
                 run_id=record.run_id,
                 prompt='второй ход',
-                secrets={'srv-1': 'token-second'},
+                secret_refs=(second_ref,),
             )
             prompt = await fixture.coordinator.input_for(record.run_id)
-            secrets = await fixture.coordinator.secrets_for(record.run_id)
+            secret_refs = await fixture.coordinator.secret_refs_for(record.run_id)
             current = await fixture.coordinator.get(record.run_id)
             assert current is not None
-            return prompt, secrets, current.status
+            return prompt, secret_refs, current.status
         finally:
             await fixture.pool.close()
 
-    prompt, secrets, status = selector_run(_scenario())
+    prompt, secret_refs, status = selector_run(_scenario())
 
     assert prompt == 'первый ход'
-    assert secrets == {'srv-1': 'token-first'}
+    assert secret_refs == (RunSecretRef(secret_id='secret-first', scope=SecretScope.USER_MCP, binding_key='mcp.srv-1'),)
     assert status is RunStatus.RUNNING
 
 
-def test_secrets_fill_before_claim_and_are_not_restored_after(
+def test_refs_fill_before_claim_and_are_not_added_after(
     run_namespace: Any,
     pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
     cleanup_registry: Any,
     selector_run: Callable[[Any], Any],
 ) -> None:
-    """Секреты дозаполняются до claim и не воскрешаются после очистки worker'ом."""
+    """Ссылки дозаполняются до claim и не переписываются после захвата."""
     ns = run_namespace
     conversation = ns.conversation('fill')
     run_id = ns.run('fill')
+    late_ref = RunSecretRef(secret_id='secret-late', scope=SecretScope.USER_MCP, binding_key='mcp.srv-1')
+    resurrected = RunSecretRef(secret_id='secret-resurrected', scope=SecretScope.USER_MCP, binding_key='mcp.srv-1')
 
-    async def _scenario() -> tuple[bool, dict[str, str], dict[str, str]]:
+    async def _scenario() -> tuple[bool, tuple[RunSecretRef, ...], tuple[RunSecretRef, ...]]:
         fixture = await _open(pg_pool_factory)
         try:
             _register_cleanup(cleanup_registry, ns)
@@ -248,18 +255,17 @@ def test_secrets_fill_before_claim_and_are_not_restored_after(
             filled = await fixture.coordinator.save_input(
                 run_id=record.run_id,
                 prompt='другой ход',
-                secrets={'srv-1': 'token-late'},
+                secret_refs=(late_ref,),
             )
-            before_claim = await fixture.coordinator.secrets_for(record.run_id)
+            before_claim = await fixture.coordinator.secret_refs_for(record.run_id)
             assert filled is False
             await fixture.coordinator.claim(record.run_id, worker_id='worker-1')
-            await fixture.coordinator.drop_secrets(record.run_id)
             await fixture.coordinator.save_input(
                 run_id=record.run_id,
                 prompt='третий ход',
-                secrets={'srv-1': 'token-resurrected'},
+                secret_refs=(resurrected,),
             )
-            after_claim = await fixture.coordinator.secrets_for(record.run_id)
+            after_claim = await fixture.coordinator.secret_refs_for(record.run_id)
             assert await fixture.coordinator.input_for(record.run_id) == 'ход'
             return first, before_claim, after_claim
         finally:
@@ -268,5 +274,5 @@ def test_secrets_fill_before_claim_and_are_not_restored_after(
     first, before_claim, after_claim = selector_run(_scenario())
 
     assert first is True
-    assert before_claim == {'srv-1': 'token-late'}
-    assert after_claim == {}
+    assert before_claim == (late_ref,)
+    assert after_claim == (late_ref,)

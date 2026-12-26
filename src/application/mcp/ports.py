@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from datetime import datetime
 
     from src.application.mcp.dto import (
@@ -18,17 +18,17 @@ if TYPE_CHECKING:
         DeleteUserMCPServerCommand,
         MCPServerView,
         RefreshUserMCPToolsCommand,
+        SaveUserMCPTokenCommand,
         SetMCPEgressCommand,
         SetMCPServerEnabledCommand,
         SetMCPToolEnabledCommand,
     )
+    from src.application.secrets.dto import SecretValue
     from src.domain.mcp import DiscoveredMCPTool, UserMCPServer, UserMCPTool
 
 __all__ = [
     'MCPAuditPort',
-    'MCPCredentialStorePort',
     'MCPDiscoveryPort',
-    'MCPRunCredentialPort',
     'UserMCPMutationPort',
     'UserMCPRepositoryPort',
 ]
@@ -36,10 +36,19 @@ __all__ = [
 
 @runtime_checkable
 class MCPDiscoveryPort(Protocol):
-    """Discovery без хранения: URL и токен приходят на один вызов."""
+    """Discovery без хранения: URL и `SecretValue` приходят на один вызов."""
 
-    async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:
+    async def list_tools(
+        self,
+        *,
+        url: str,
+        token: SecretValue | None,
+        allowed_hosts: Sequence[str] = (),
+    ) -> list[DiscoveredMCPTool]:
         """Вернуть каталог инструментов сервера.
+
+        Адаптер обязан проверить хост URL против `allowed_hosts` до подстановки
+        токена в заголовок и раскрыть `SecretValue` только на границе клиента.
 
         Raises:
             Exception: Транспорт/авторизация недоступны (адаптер переводит в
@@ -68,40 +77,6 @@ class MCPAuditPort(Protocol):
 
 
 @runtime_checkable
-class MCPRunCredentialPort(Protocol):
-    """Сессионные ключи MCP на время запуска (только память процесса)."""
-
-    async def load_run(self, *, user_id: str, run_id: str, secrets: Mapping[str, str]) -> None:
-        """Положить ключи запуска в сессионное хранилище."""
-        ...
-
-    async def clear_run(self, *, user_id: str, run_id: str) -> None:
-        """Удалить ключи запуска после терминального статуса."""
-        ...
-
-    async def clear_user(self, user_id: str) -> None:
-        """Удалить ключи пользователя (logout/закрытие процесса)."""
-        ...
-
-
-@runtime_checkable
-class MCPCredentialStorePort(Protocol):
-    """Сессионные ключи MCP, привязанные к пользователю и серверу.
-
-    Очистка вызывается прикладным сценарием, а не UI: удаление сервера и
-    аккаунта должны убирать credential независимо от транспорта.
-    """
-
-    async def clear_server(self, *, user_id: str, server_id: str) -> None:
-        """Удалить ключи сервера во всех запусках пользователя."""
-        ...
-
-    async def clear_user(self, user_id: str) -> None:
-        """Удалить все ключи пользователя."""
-        ...
-
-
-@runtime_checkable
 class UserMCPMutationPort(Protocol):
     """Мутации каталога, после которых меняется набор инструментов агента."""
 
@@ -113,6 +88,10 @@ class UserMCPMutationPort(Protocol):
         """Перечитать каталог инструментов сервера."""
         ...
 
+    async def save_token(self, command: SaveUserMCPTokenCommand) -> MCPServerView:
+        """Сохранить токен сервера в Vault и обновить каталог."""
+        ...
+
     async def set_tool_enabled(self, command: SetMCPToolEnabledCommand) -> MCPServerView:
         """Подтвердить или отозвать инструмент."""
         ...
@@ -122,7 +101,7 @@ class UserMCPMutationPort(Protocol):
         ...
 
     async def set_egress(self, command: SetMCPEgressCommand) -> MCPServerView:
-        """Изменить разрешение на передачу профиля."""
+        """Изменить разрешение на передачу пользовательских данных."""
         ...
 
     async def delete_server(self, command: DeleteUserMCPServerCommand) -> None:

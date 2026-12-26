@@ -22,6 +22,7 @@ from src.application.user_skills.dto import (
     clean_single_line,
     normalize_steps,
 )
+from src.domain.security import contains_secret
 
 __all__ = [
     'MAX_SKILL_BOUNDARIES_CHARS',
@@ -109,44 +110,6 @@ _TRANSLIT: dict[str, str] = {
     'ў': 'u',
 }
 
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r'\bsk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{16,}\b'),
-    re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b'),
-    re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
-    re.compile(r'\bAIza[0-9A-Za-z_-]{30,}\b'),
-    re.compile(r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----'),
-    re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}'),
-)
-_SECRET_ASSIGNMENT = re.compile(
-    r'(?i)\b(?:password|passwd|pwd|api[_-]?key|access[_-]?token|secret[_-]?key|token|токен|пароль)'
-    r'\s*[:=]\s*["\']?(?P<value>[^\s"\'<>]{6,})'
-)
-_SECRET_PLACEHOLDERS = frozenset(
-    {
-        'example',
-        'examples',
-        'placeholder',
-        'redacted',
-        'changeme',
-        'change-me',
-        'password',
-        'passwd',
-        'secret',
-        'token',
-        'ваш',
-        'ваш_ключ',
-        'ключ',
-        'пароль',
-        'секрет',
-        '...',
-        '***',
-        '****',
-        'xxxx',
-        'xxxxx',
-    }
-)
-_SECRET_PLACEHOLDER_PREFIXES = ('<', '$', '{', '[', '%')
-
 
 @dataclass(frozen=True, slots=True)
 class _ParsedBody:
@@ -199,26 +162,6 @@ def _require_max_chars(value: str, limit: int, message: str) -> None:
     """Отклонить превышение лимита символов с безопасным сообщением."""
     if len(value) > limit:
         raise InvalidCommandError(message)
-
-
-def _contains_secret(text: str) -> bool:
-    """Найти типичные токены, приватные ключи и явные присваивания секретов."""
-    if any(pattern.search(text) for pattern in _SECRET_PATTERNS):
-        return True
-    for match in _SECRET_ASSIGNMENT.finditer(text):
-        if _is_placeholder_secret(match.group('value')):
-            continue
-        return True
-    return False
-
-
-def _is_placeholder_secret(value: str) -> bool:
-    """Пропустить только точную заглушку или явную ссылку на переменную/шаблон."""
-    lowered = value.casefold()
-    stripped = lowered.strip('.,;:!?)]}>')
-    if lowered.startswith(_SECRET_PLACEHOLDER_PREFIXES) or stripped.startswith(_SECRET_PLACEHOLDER_PREFIXES):
-        return True
-    return stripped in _SECRET_PLACEHOLDERS
 
 
 def _escape_section_text(text: str) -> str:
@@ -321,7 +264,7 @@ def _reject_secrets(normalized: UserSkillFields) -> None:
             normalized.verification,
         )
     )
-    if _contains_secret(combined):
+    if contains_secret(combined):
         raise InvalidCommandError('Текст скилла содержит данные, похожие на секрет.')
 
 

@@ -74,6 +74,7 @@ def open_skill_form(view: MemoryStateView, skill_id: str) -> None:
     item = next((row for row in view.memory_skills if row['skill_id'] == target), None)
     if item is None:
         return
+    view.memory_skill_proposal_editing = False
     view.memory_skill_editing = True
     view.memory_skill_original_id = item['skill_id']
     view.memory_skill_revision = item['revision']
@@ -90,6 +91,7 @@ def start_new_skill(view: MemoryStateView) -> None:
     """Открыть пустую форму нового скилла."""
     _clear_skill_form(view)
     view.memory_skill_editing = True
+    view.memory_skill_proposal_editing = False
 
 
 def close_skill_form(view: MemoryStateView) -> None:

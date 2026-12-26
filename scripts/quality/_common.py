@@ -53,6 +53,7 @@ LAYER_MATRIX: dict[str, tuple[str, ...]] = {
         'src.bootstrap',
         'src.infrastructure.config',
         'src.infrastructure.logging',
+        'src.infrastructure.persistence.pg_notify',
         'src.infrastructure.runtime',
     ),
 }

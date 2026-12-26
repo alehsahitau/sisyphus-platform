@@ -14,9 +14,13 @@ import asyncio
 import os
 from typing import TYPE_CHECKING
 
-from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
-from src.application.tasks import build_memory_curation_loop
-from src.bootstrap import create_bootstrap_container
+from src.application.errors import SecretsVaultUnavailableError
+from src.application.tasks import build_memory_curation_loop, build_skill_curation_loop
+from src.bootstrap import (
+    create_bootstrap_container,
+    setup_observability,
+    shutdown_observability,
+)
 from src.bootstrap.entrypoints._common import (
     EXIT_ALREADY_RUNNING,
     EXIT_UNAVAILABLE,
@@ -37,17 +41,41 @@ _log = get_logger(__name__)
 
 
 async def _curation_loop(container: AppContainer, stop: asyncio.Event) -> None:
-    """Крутить куратора файловой памяти в рамках memory-lock; без сервиса ждать stop."""
+    """Крутить циклы памяти и триггеров под memory-lock; без них ждать stop."""
+    tasks: list[asyncio.Task[None]] = []
     service = getattr(container, 'memory_curation_service', None)
-    if service is None:
+    if service is not None:
+        loop = build_memory_curation_loop(service)
+        tasks.append(asyncio.create_task(loop.run_forever(stop), name='task-loop:memory-curation'))
+    else:
         _log.info('memory worker: куратор памяти не активен')
+    skill_curator = getattr(container, 'skill_curation_service', None)
+    if skill_curator is not None:
+        skill_loop = build_skill_curation_loop(skill_curator)
+        tasks.append(asyncio.create_task(skill_loop.run_forever(stop), name='task-loop:skill-curation'))
+        _log.info('memory worker: куратор скиллов запущен')
+    else:
+        _log.info('memory worker: куратор скиллов не активен')
+    scheduler = getattr(container, 'trigger_scheduler', None)
+    if scheduler is not None:
+        tasks.append(asyncio.create_task(scheduler.run_forever(stop), name='trigger-scheduler'))
+        _log.info('memory worker: планировщик триггеров запущен')
+    else:
+        _log.info('memory worker: планировщик триггеров не активен')
+    if not tasks:
         await stop.wait()
         return
-    loop = build_memory_curation_loop(service)
-    await loop.run_forever(stop)
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        stop.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def run_memory_worker(container: AppContainer) -> int:
+async def run_memory_worker(container: AppContainer) -> int:  # noqa: PLR0911 - явные коды выхода
     """Инициализировать рантайм и обслуживать куратора памяти до остановки.
 
     Args:
@@ -61,7 +89,15 @@ async def run_memory_worker(container: AppContainer) -> int:
         return EXIT_ALREADY_RUNNING
     # Maintenance выполняет процесс после lock: скан/claim до lock дал бы
     # гонку двух только что стартовавших процессов.
-    handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
+    try:
+        handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
+    except SecretsVaultUnavailableError as exc:
+        _log.fatal(
+            'memory worker: Secret Vault недоступен в production',
+            extra={'error_type': type(exc).__name__, 'code': exc.code},
+        )
+        await container.aclose()
+        return EXIT_UNAVAILABLE
     if not handle.is_postgres:
         _log.fatal(
             'memory worker требует PostgreSQL',
@@ -70,8 +106,13 @@ async def run_memory_worker(container: AppContainer) -> int:
         return EXIT_UNAVAILABLE
 
     curator = getattr(container, 'memory_curation_service', None)
+    skill_curator = getattr(container, 'skill_curation_service', None)
     health = container.default_provider_health
-    if curator is not None and health is not None and (not health.available or health.model_available is False):
+    if (
+        (curator is not None or skill_curator is not None)
+        and health is not None
+        and (not health.available or health.model_available is False)
+    ):
         reason = 'provider_unavailable' if not health.available else 'model_unavailable'
         _log.warning(
             'memory worker: модель недоступна — продолжаю запуск',
@@ -101,8 +142,8 @@ async def run_memory_worker(container: AppContainer) -> int:
                 return EXIT_ALREADY_RUNNING
 
             locked = True
-            tracing_handle = await setup_tracing()
-            _log.info('memory worker: трейсинг инициализирован', extra={'enabled': tracing_handle.enabled})
+            tracing_handle = await setup_observability()
+            _log.info('memory worker: наблюдаемость инициализирована', extra={'enabled': tracing_handle.enabled})
             _log.info('durable memory worker запущен', extra={'worker_kind': 'memory'})
 
             stop = asyncio.Event()
@@ -128,7 +169,7 @@ async def run_memory_worker(container: AppContainer) -> int:
         # не закрывает.
         if locked:
             try:
-                await shutdown_tracing()
+                await shutdown_observability()
             finally:
                 await container.aclose()
     _log.info('durable memory worker остановлен')

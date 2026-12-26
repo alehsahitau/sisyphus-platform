@@ -14,6 +14,10 @@ from src.ui_reflex.design.layout import BORDERS, ICONS, LAYERS, LAYOUT, SIZES, S
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
 
+#: Порог постоянной колонки истории: 105em (1680 px) — рейл 224 + отступы 48 +
+#: колонка 260 + лента 720 + инспектор 320 = 1572 px.
+HISTORY_SIDEBAR_BREAKPOINT = '105em'
+
 
 def _conversation_item(item: Any) -> rx.Component:
     """Строка списка чатов: общий вид строки разговора с подсветкой открытого.
@@ -58,10 +62,10 @@ def _history_list() -> rx.Component:
 
 
 def _history_sidebar() -> rx.Component:
-    """Левая колонка десктопа: история разговоров со своим скроллом.
+    """Левая колонка истории на широком экране: свой скролл, от `105em` (1680 px).
 
-    Ниже `md` колонка скрыта: там историю открывает шторка в шапке панели,
-    поэтому третьей полосы прокрутки на 768–991 px нет.
+    Ниже порога колонка скрыта: историю открывает шторка из шапки панели, а
+    лента и инспектор делят ширину без третьей полосы прокрутки.
     """
     component: rx.Component = rx.vstack(
         _history_list(),
@@ -76,10 +80,12 @@ def _history_sidebar() -> rx.Component:
         # плавающий текст на фоне страницы.
         background=TOKENS.surface_card,
         border_right=f'{BORDERS.hairline} solid {TOKENS.border_default}',
-        # Пустая колонка отнимает четверть ширины у приветствия. Условие стоит
-        # внутри `md`-значения: вложенный объект `{{initial, md}}` в css невалиден,
-        # и колонка оставалась видимой на мобильном, оставляя композеру ~100 px.
-        display=rx.breakpoints(initial='none', md=rx.cond(ChatState.has_conversations, 'flex', 'none')),
+        # Условие «есть разговоры» держит `rx.cond` в `chat_view`: внутри
+        # breakpoints вложенный объект невалиден в CSS.
+        display=rx.breakpoints(custom={'initial': 'none', HISTORY_SIDEBAR_BREAKPOINT: 'flex'}),
+        role='navigation',
+        aria_label=t('chat.history_title'),
+        custom_attrs={'data-chat-history-column': 'true'},
     )
     return component
 
@@ -87,10 +93,9 @@ def _history_sidebar() -> rx.Component:
 def _history_drawer() -> rx.Component:
     """Шторка истории разговоров; внутри только список, без нового чата.
 
-    Постоянной колонки истории в чате больше нет: на 1280 рейл 224, панель
-    чата 720 и инспектор 320 не помещаются вместе, а на 992–1279 колонка
-    отнимала бы у ленты ещё 260 px. Поэтому история живёт в шторке на любой
-    ширине, а её место справа занимает контекст разговора.
+    Ниже порога рейл 224, лента 720 и инспектор 320 не помещаются вместе с
+    колонкой; от `105em` колонку показывает `_history_sidebar`, а шторка
+    остаётся доступной.
     """
     component: rx.Component = rx.drawer.root(
         rx.drawer.trigger(

@@ -67,6 +67,25 @@ batch будет неполным.
 не применяет решение второй раз. Инструменты без UoW (unit-двойники) сохраняют
 прежнюю семантику отдельных вызовов журнала.
 
+### Автономные решения (AdaptiveAutonomy)
+
+`ResolveApprovalUseCase.execute_autonomy` — внутренний путь для
+`AutonomyHitlService` (не вызывается из UI/HTTP). Под тем же lock'ом
+proposal+run он проверяет владельца, повторно применяет детерминированную
+политику P0 и `is_side_effect_proposal`: P0 (`propose_support_issue`,
+destructive/неизвестные MCP, `execute`), неизвестные виды, `manual` и иной
+исход отклоняются `InvalidCommandError(reason='autonomy_not_allowed')` до
+записи решения. Для явного non-P0 (MCP read/write в разрешённом режиме)
+записывается `Decision(decision='approve', actor_kind='autonomy',
+autonomy_mode='high'|'unattended', autonomy_outcome='silent_execute')`;
+решение проходит тот же владельческий путь и не даёт классификатору обойти
+HITL. Повтор возвращает сохранённое решение идемпотентно,
+`_batch_decisions`/mixed batch работают по значениям `approve`/`reject`
+независимо от `actor_kind`. Обычный `execute(...)` всегда пишет
+`actor_kind='user'` и не принимает `actor_kind` от клиента. После полного
+batch `ResumeRunUseCase`/`AutonomyHitlService` вызывают `requeue`, и квитанция
+`_record_approval_resolved` отражает решения из БД.
+
 ## Инварианты
 
 1. **Клиент не авторитет.** В payload только `proposal_id` и решение.
@@ -100,7 +119,7 @@ batch будет неполным.
 |---|---|
 | `app.operations` | PK `operation_id`; UNIQUE `(run_id, tool_name, payload_hash)`; `pending/committed/failed/unknown` |
 | `app.proposals` | PK `proposal_id`; UNIQUE `(run_id, proposal_hash)`; `base_version`, `batch_id`, `action_index`, `origin_subagent`, `evidence` JSONB; `pending/approved/rejected/expired/superseded` |
-| `app.decisions` | UNIQUE `proposal_id`; `approve|reject`; актор и время |
+| `app.decisions` | UNIQUE `proposal_id`; `approve|reject`; актор, время, `actor_kind` (`user`/`autonomy`), `autonomy_mode` (`high`/`unattended`) и `autonomy_outcome` (`silent_execute`) для автономных решений |
 
 Миграции: `db/migrations/020_hitl/010_hitl_and_operations.sql`,
 `020_proposal_batch.sql`, `030_proposal_batch_key.sql`,
@@ -136,4 +155,9 @@ write-инструмента субагента; пустое значение �
 - `tests/integration/test_postgres_hitl_uow.py` — атомарный approve, откат при
   `version_conflict`, отказ при неверном статусе run;
 - `tests/unit/infrastructure/test_observability_trace_attributes.py` — HITL-логи
-  с `run_id`/`user_id`/`conversation_id`.
+  с `run_id`/`user_id`/`conversation_id`;
+- `tests/unit/application/test_resolve_approval_autonomy.py` — автономные
+  решения: отказ для P0/non-side-effect, `actor_kind/mode/outcome`,
+  идемпотентность, смешанный batch и неизменность данных;
+- `tests/unit/application/test_autonomy_hitl.py` — авто-резолв после паузы и
+  `requeue` полного batch.

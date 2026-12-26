@@ -37,15 +37,17 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from src.application.approvals.ports import ProposalRepositoryPort
+    from src.application.autonomy.hitl import AutonomyHitlService
     from src.application.conversations.history import ConversationHistoryService
     from src.application.identity.ports import DeletionTombstonePort
-    from src.application.mcp.ports import MCPRunCredentialPort
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RunMessageQueuePort
     from src.application.runs.terminal_hooks import RunTerminalHookPort
     from src.application.shared.observability import TraceContextFactory
     from src.application.shared.ports import RunExecutorPort, RunResumerPort
+    from src.application.speculative_fork.adjudicator_service import ForkAdjudicatorService
+    from src.application.speculative_fork.advisor import ForkAdvisorService
 
 _log = logging.getLogger(__name__)
 
@@ -84,7 +86,6 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         history: ConversationHistoryService | None = None,
         expire_stale: Callable[[], Awaitable[int]] | None = None,
         sweep_deleted: Callable[[], Awaitable[int]] | None = None,
-        mcp_credentials: MCPRunCredentialPort | None = None,
         tombstones: DeletionTombstonePort | None = None,
         terminal_hooks: Sequence[RunTerminalHookPort] = (),
         reconcile_goals: Callable[[], Awaitable[int]] | None = None,
@@ -93,6 +94,9 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         run_messages: RunMessageQueuePort | None = None,
         trace_context: TraceContextFactory | None = None,
         trace_id_provider: Callable[[], str | None] | None = None,
+        autonomy: AutonomyHitlService | None = None,
+        fork_advisor: ForkAdvisorService | None = None,
+        fork_adjudicator: ForkAdjudicatorService | None = None,
     ) -> None:
         """Собрать worker.
 
@@ -115,8 +119,6 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
             expire_stale: Периодическая очистка proposals (TTL/терминальные запуски).
             sweep_deleted: Идемпотентная очистка запоздалых графовых строк удалённых
                 аккаунтов; вызывается в том же maintenance-тике.
-            mcp_credentials: Сессионные ключи MCP: worker кладёт их перед стримом
-                и очищает сам вход после claim.
             tombstones: Durable-признак удалённого аккаунта: claim без исполнения
                 графа и кооперативная остановка активного запуска.
             terminal_hooks: Хуки реакции на терминальный статус запуска
@@ -132,6 +134,12 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
                 наблюдаемость выключена, исполнение продолжается.
             trace_id_provider: Источник trace_id активного спана (из composition
                 root); `None` — trace id не записывается.
+            autonomy: Авто-резолв не-P0 HITL после фиксации `awaiting_decision`;
+                `None` — слой выключен.
+            fork_advisor: Советник ветвления после завершённого обычного хода;
+                `None` — слой выключен.
+            fork_adjudicator: Арбитр спекулятивных веток на терминальном статусе;
+                `None` — слой выключен.
         """
         if not worker_id.strip():
             raise ValueError('worker_id обязателен: lease должен быть именованным')
@@ -139,7 +147,6 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         self._executor = executor
         self._resumer = resumer
         self.worker_id = worker_id.strip()
-        self._mcp_credentials = mcp_credentials
         self._terminal_hooks = CompositeRunTerminalHook(terminal_hooks)
         self._reconcile_goals = reconcile_goals
         self._poll_interval = max(0.01, poll_interval)
@@ -161,6 +168,9 @@ class RunWorker(WorkerFinalizeMixin, WorkerExecutionMixin):
         self._run_messages = run_messages
         self._trace_context = trace_context
         self._trace_id_provider = trace_id_provider or (lambda: None)
+        self._autonomy = autonomy
+        self._fork_advisor = fork_advisor
+        self._fork_adjudicator = fork_adjudicator
         # Периодический reconcile: `running` с истёкшим lease становится `interrupted`
         # (автоматического переисполнения нет).
         self._reconcile_interval = max(self._runs.lease_seconds, 5.0)

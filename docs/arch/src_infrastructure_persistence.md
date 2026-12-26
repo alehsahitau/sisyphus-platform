@@ -60,6 +60,9 @@ Production OIDC/BFF не выбран.
 | `app.messages` | Сообщения хода | `message_id` UNIQUE — идемпотентность; у пользователя может быть несколько ходов на run (очередь), у ассистента — один (`messages_run_assistant_uniq`); `seq` — identity; `caveat` — оговорка к ответу; FK с `ON DELETE CASCADE` |
 | `app.conversation_forks` | Ветка разговора: источник, точка ответа, тема/выдержка и снимок `user`/`assistant` до cut-off | `conversation_id` PK → `app.conversations` `ON DELETE CASCADE`; `context_messages` JSONB-массив с CHECK; частичный UNIQUE `(source_conversation_id, idempotency_key)`; `source_conversation_id` без FK — ветка переживает удаление источника |
 | `app.run_messages` | Очередь сообщений внутри активного запуска | `state ∈ {queued, delivered, cancelled}`; `(run_id, idempotency_key)` UNIQUE; порядок по `seq`; `redacted_at` — когда текст заменён на `[redacted]`; FK на `app.runs`/`app.conversations` с каскадом |
+| `app.steer_branch_proposals` | Pending-предложение отдельной ветки SmartSteerTriage | `status ∈ {pending, accepted, enqueued, dismissed, expired}`; `(run_id, idempotency_key)` UNIQUE; CHECK: pending несёт непустой `content` и `decided_at IS NULL`, решённый статус — пустой `content` и `decided_at`; FK на `app.users`/`app.conversations`/`app.runs` с каскадом и `resolved_*` с `SET NULL`; индексы владельца, запуска и pending |
+| `app.fork_groups` | Durable группа ForkAdvisor (предложение или спекулятивный авто-запуск) | CHECK `kind`/`suggestion`/`status` и их согласованности; `source_run_id` UNIQUE; `source_excerpt <= 280`; `adjudication` JSONB-объект без текстов; FK на `app.users`/`app.conversations` с каскадом; `winner_branch_id` — ссылка на ветку без FK; индексы владельца/разговора и активных групп |
+| `app.fork_group_branches` | Две read-only ветки спекулятивной группы | `branch_index ∈ {0, 1}`; UNIQUE `(group_id, branch_index)`, `conversation_id`, `run_id`; FK на группу/разговор с каскадом; `adopted_at` скрывает ветку до явного выбора владельца |
 | `app.research_tasks` | Карточка фонового исследования 1:1 с durable-запуском | `run_id` UNIQUE → `app.runs` (`ON DELETE SET NULL`); `status ∈ {queued, running, completed, failed, cancelled, degraded}`; индекс `(user_id, created_at DESC, research_task_id DESC)` |
 
 `redacted_at` и частичный индекс по нему добавляет
@@ -88,10 +91,13 @@ WHERE status='awaiting_decision'`).
 ### Контракт
 
 - `ConversationRepositoryPort` (`application/conversations/ports.py`): `upsert`,
-  `append`, `get`, `list_for_user`, `list_messages`, `get_fork`,
+  `append`, `get`, `list_for_user` (исключает непринятые спекулятивные ветки
+  через `fork_group_branches.adopted_at IS NULL`), `list_messages`, `get_fork`,
   `get_fork_by_idempotency`, `lock_fork_idempotency`, `create_fork`,
   `list_messages_up_to`. Запись проверяет владельца
-  (чужой id → `ForbiddenError`); идемпотентность fork сериализуется
+  (чужой id → `ForbiddenError`); поиск по названию и `list_conversations`
+  read-модели тоже скрывают непринятые ветки, а прямой `get`/история по id
+  работают; идемпотентность fork сериализуется
   transaction-level advisory lock по паре `(source_conversation_id, key)`.
 - `ConversationHistoryService`: идемпотентная запись «вопрос/финальный ответ»,
   заголовок из первой непустой строки (≤ 80 символов).
@@ -190,6 +196,22 @@ In-memory очередь — отдельный адаптер, который
 `checkpoint_bytes` считается по треду (`langgraph.checkpoints`/`checkpoint_blobs`/
 `checkpoint_writes`) в терминальной транзакции, `checkpoint_ms` пока `NULL` до
 подключения замера записи checkpoint.
+
+Миграция `db/migrations/342_run_metrics_prompt_cache/010_run_metrics_prompt_cache.sql`
+добавляет `cache_read_tokens`, `cache_creation_tokens` (BIGINT NOT NULL DEFAULT 0)
+и `cache_hit_ratio` (DOUBLE PRECISION NOT NULL DEFAULT 0): первые две колонки
+переносятся из usage-метаданных (`input_token_details.cache_read`/
+`cache_creation` или сырых полей провайдера) через `UsageLedger` в
+`run.terminal.usage`, `cache_hit_ratio` вычисляется как
+`cache_read_tokens / max(1, input_tokens)`. Summary-вариант reconcile сохраняет
+существующие cache-метрики строки при обновлении сводки.
+
+Миграция `db/migrations/343_run_input_secret_refs/010_run_input_secret_refs.sql`
+добавляет `app.run_inputs.secret_refs JSONB` (массив непрозрачных
+`{secret_id, scope, binding_key}` с CHECK на массив) и удаляет legacy-колонку
+`secrets`: сырые ключи больше не хранятся во входе запуска. Сериализация и
+терпимый разбор — `src/infrastructure/persistence/runs/run_input_refs.py`,
+чтение — `get_input_secret_refs`.
 
 ### Приём хода одной транзакцией
 
@@ -296,6 +318,123 @@ PK `(conversation_id, run_id)`: у запуска ровно один финал
   в сервисе/репозитории. In-memory двойник
   `tests/support/storage/memory_workspace_store.py` повторяет порты для unit-
   тестов, но транзакционность PostgreSQL доказывают только integration-тесты.
+
+### 2d. Secret Vault: `app.user_secrets`
+
+Миграция `db/migrations/341_user_secrets_vault/010_user_secrets_vault.sql`
+создаёт таблицу зашифрованных пользовательских секретов (области
+`llm_provider`, `user_mcp`, `webhook`, `integration`). В ней только конверт
+(`ciphertext`, `nonce`, `wrapped_dek`, `kek_version`) и метаданные
+(`secret_id`, `user_id`, `scope`, `binding_key`, `display_hint`,
+`allowed_hosts`, timestamps); открытого значения нет, `user_id` — `TEXT` с
+FK на `app.users` (`ON DELETE CASCADE`). Частичный UNIQUE-индекс
+`user_secrets_active_binding_uniq` на `(user_id, scope, binding_key) WHERE
+revoked_at IS NULL` оставляет один активный секрет на привязку, а
+`user_secrets_user_updated_idx` обслуживает список владельца.
+
+- `PostgresUserSecretRepository` (`src/infrastructure/persistence/secrets/`)
+  делает все запросы owner-scoped (`user_id` в каждом `WHERE`): `list_for_user`,
+  `get`, `get_active_by_binding`, `upsert` (`ON CONFLICT ... WHERE revoked_at IS
+  NULL DO UPDATE`), `revoke` (только активная строка владельца) и `touch`.
+  Upsert не меняет `secret_id` победившей строки; сервис при гонке
+  перешифровывает конверт под возвращённый id.
+- `UserSecretsService` (`src/application/secrets/`) проверяет владельца,
+  нормализует область/привязку/хосты, шифрует значение через `SecretCipherPort`
+  и не логирует секрет. `resolve_secret` возвращает `SecretValue` только
+  доверенной границе egress, отказывает для чужого/отозванного и обновляет
+  `last_used_at` best-effort. Для запусков сервис отдаёт непрозрачные
+  `RunSecretRef` (`refs_for_user`), а `resolve_ref` перед расшифровкой
+  перепроверяет владельца, совпадение `scope`/`binding_key` и `allowed_hosts`
+  (`src/domain/secret_egress.py`); привязки LLM/MCP — `provider.<id>` и
+  `mcp.<id>` (`src/domain/secret_bindings.py`). `resolve_for_binding`,
+  `get_active_metadata` и `revoke_by_binding` обслуживают discovery/настройки
+  LLM и MCP без передачи сырых значений в UI.
+- `app.run_inputs.secret_refs` хранит только ссылки на строки Vault (без
+  значений); `app.run_inputs` удаляется терминальной транзакцией, а значения
+  секретов остаются в зашифрованном `app.user_secrets` до отзыва/удаления.
+- Конверт, KEK, AAD, egress и ротация описаны в
+  [security](./security.md#secret-vault); таблица входит в
+  `DELETION_PATHS` (явный `DELETE` раньше `app.users`), `db/catalog.toml`
+  (владелец `secrets`, `sensitive`) и критические таблицы
+  `scripts/db/restore_drill.py`.
+
+### 2c-2. Куратор скиллов: control plane без контента
+
+`PostgresSkillCuratorRepository` (`persistence/skill_curator/postgres.py`,
+миграция `349_skill_curator`) хранит `app.skill_curator_state`,
+`app.skill_curation_jobs`, `app.skill_proposals`; JSON предложений и
+immutable-снимки `SKILL.md` живут в S3 (`users/<id>/skill_proposals/`,
+`skills_history/`, `skills_staging/`). Все чтения/переходы предложений
+owner-scoped; lease проверяет `attempts`. `finalize_skill_curation` одной
+транзакцией блокирует state → job (`FOR UPDATE`), проверяет `attempts`,
+`update_paused` (возвращает job в `pending`), вставляет предложения с
+`ON CONFLICT (user_id, dedupe_key) DO NOTHING`, двигает watermark и фиксирует
+статус; ошибка вставки откатывает всю транзакцию, после чего сервис удаляет
+S3-объекты. Переходы `begin_apply/mark_applied/revert_apply/reject/rollback`
+— CAS по статусу, `update_proposed_content` обновляет отпечаток/dedupe и
+конвертирует unique-конфликт в `VersionConflictError`.
+
+### 2c-3. SmartSteerTriage: pending-предложения ветки
+
+`PostgresSteerProposalRepository` (`persistence/steer_triage/postgres.py`,
+миграция `350_smart_steer_triage`) хранит `app.steer_branch_proposals`.
+`create_pending` берёт advisory-lock по `run_id`, проверяет ключ
+идемпотентности (тот же ключ + другой fingerprint — `IdempotencyConflictError`)
+и лимит pending на запуск, затем вставляет строку; `list_pending_for_active_run`
+делает join `app.runs` и отдаёт только pending активных статусов владельца;
+`transition_pending` — CAS `pending → accepted/enqueued/dismissed/expired`,
+очищающий `content` и ставящий `decided_at`. Все чтения и переходы
+owner-scoped; чужое предложение неотличимо от отсутствующего.
+
+### 2c-4. AdaptiveAutonomy, ForkAdvisor и расходы
+
+Миграция `db/migrations/353_fork_groups/010_fork_groups.sql` создаёт `app.fork_groups`
+(группа ForkAdvisor/арбитража с `source_run_id` UNIQUE, CHECK согласованности
+kind/status/decided/finished/winner и JSONB `adjudication`) и
+`app.fork_group_branches` (две ветки на группу, UNIQUE индекса/разговора/run,
+`adopted_at`). Тем же файлом `app.runs.execution_class` принимает
+`speculative_fork`. `PostgresForkGroupRepository` owner-scoped: идемпотентные
+`create_group`/`add_branch`, CAS `claim_adjudication`/`complete_adjudication`/
+`fail_group`/`resolve_proposal` и `adopt_branch`; транзакционный приём ветки
+передаёт его через `TurnAcceptContext.fork_groups`.
+
+`db/migrations/352_autonomy_mode/010_autonomy_mode.sql` создаёт
+`app.user_autonomy_settings` (`user_id` PK → `app.users` `ON DELETE CASCADE`,
+`mode ∈ {manual, high, unattended}` с дефолтом `manual`, `updated_at`) и
+расширяет `app.decisions` колонками `actor_kind` (TEXT NOT NULL DEFAULT
+`'user'`, CHECK `user|autonomy`), `autonomy_mode` и `autonomy_outcome`
+(consistency CHECK: `user` → оба NULL; `autonomy` → режим `high|unattended` и
+исход `silent_execute`). Старые решения наследуют `actor_kind='user'`.
+
+- `PostgresUserAutonomySettingsRepository` (`persistence/autonomy/postgres.py`) —
+  owner-scoped `get`/`set` (upsert по `user_id`); владелец читает и меняет
+  только свою строку, остальные строки не возвращаются. Таблица входит в
+  `DELETION_PATHS` как каскад от `app.users`, в `db/catalog.toml` (owner
+  `autonomy`, tier T1, personal) и в критические таблицы restore drill.
+- `PostgresUserSpendRepository` (`persistence/autonomy/spend_postgres.py`) —
+  один owner-scoped `SELECT` по `app.run_metrics` с `JOIN app.runs` по
+  `r.user_id = %s`: стоимость/число запусков/токены за сегодня (UTC) и 30
+  дней, отдельные счётчики `priced_runs`/`unpriced_runs` (`cost_usd IS NULL`
+  не приравнивается к нулю). Запрос только читает: enforcement spend-лимитов
+  не реализован, `SpendLimitsConfig` остаётся декларацией.
+- `app.decisions` получает `actor_kind`/`autonomy_mode`/`autonomy_outcome`
+  через `PostgresProposalRepository` (`get_decision`/`get_decisions`/`decide`);
+  отдельной таблицы событий автономии нет — аудит идёт существующим журналом и
+  структурными логами без контента.
+
+### 2e. `app.runs`: requested/resolved и CognitiveGearshift
+
+`db/migrations/351_gearshift/010_gearshift.sql` добавляет к `app.runs`
+`requested_model`/`requested_reasoning` (TEXT NOT NULL DEFAULT `''`, backfill из
+`model`/`reasoning` для существующих строк с пустыми requested) и
+`gearshift_gear` (TEXT NOT NULL DEFAULT `''`, CHECK
+`runs_gearshift_gear_check`: `''|low|standard|high`). Resolved-поля
+`provider`/`model`/`reasoning` остаются эффективным выбором запуска, а
+`requested_*` хранят `'auto'` или явный выбор пользователя; `gearshift_gear`
+фиксирует активную ступень на старте (`''` — машина передач не активна или
+fallback). `RunRecord`/`RunRequest`/`ResumeRequest` и SQL accept/create
+переносят эти поля без секретов и PII; `_to_record` для старых/частичных строк
+даёт пустые значения по умолчанию. Отдельной таблицы событий передач нет.
 
 ## 3. Сборка без позднего связывания
 
@@ -426,19 +565,30 @@ maintenance закрыто отдельным repeatable-ledger `app.maintenance
 |---|---|---|
 | окно сервиса (20 ревизий / 90 дней) | S3 `users/<id>/memory/rev_<N>/` | `MemoryWorkspaceService.cleanup_history` удаляет ревизии вне окна (кроме активной) и их S3-префиксы best-effort; Forget All и удаление аккаунта чистят соответствующие префиксы; отдельной SQL purge-функции нет |
 | 3 дня (заявленный) | исходные файлы пользователя в S3 (`users/<id>/input/`) | `StorageConfig.ttl_days=3`; бакетный lifecycle не используется (общий бакет с бессрочной памятью); автоматический application sweeper пока не реализован (открытый долг в `docs/plans/plan.md`); приложение удаляет объект при удалении аккаунта/явном удалении |
-| до удаления аккаунта | `app.users`, `app.memory_workspace_state`, `app.memory_workspace_revisions`, `app.memory_inbox`, `app.memory_workspace_events`, `app.memory_curation_jobs`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.goals`, `app.goal_runs`, `app.research_tasks`, `langgraph.store` | удаление аккаунта (PG-строки и весь S3-префикс `users/<id>/`, включая память, skills, inbox, input, staging, и legacy `documents/<id>/`); Store — идемпотентный sweep по префиксу |
+| до удаления аккаунта | `app.users`, `app.memory_workspace_state`, `app.memory_workspace_revisions`, `app.memory_inbox`, `app.memory_workspace_events`, `app.memory_curation_jobs`, `app.skill_curator_state`, `app.skill_curation_jobs`, `app.skill_proposals`, `app.steer_branch_proposals`, `app.fork_groups`, `app.fork_group_branches`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.user_secrets`, `app.user_autonomy_settings`, `app.goals`, `app.goal_runs`, `app.research_tasks`, `app.user_triggers`, `langgraph.store` | удаление аккаунта (PG-строки и весь S3-префикс `users/<id>/`, включая память, skills, inbox, input, staging, и legacy `documents/<id>/`); Store — идемпотентный sweep по префиксу |
 | до удаления разговора | `app.conversation_shares`, `app.conversation_forks`, `app.message_feedback`, `app.web_search_usage` | FK-каскад от `app.conversations` |
 | до терминала запуска | `app.run_inputs` | worker удаляет вход после финала; каскад от `app.runs` |
 | сутки после терминала запуска | `app.run_messages` | текст обнуляется при терминале, `purge_run_messages(interval '1 day', 5000)` удаляет строку; каскад от `app.runs` |
 | 7 дней после удаления | `app.conversations` | `purge_soft_deleted_conversations(interval '7 days', 500)` — разговор с `deleted_at` старше окна удаляется физически вместе с сообщениями и тредом LangGraph; до этого он скрыт из списка, но восстановим |
 | 6 месяцев | `app.conversations`, `app.messages`, `langgraph.checkpoints`, `langgraph.checkpoint_blobs`, `langgraph.checkpoint_writes` | `purge_inactive_conversations(interval '6 months', 500)` — только разговоры `conversation_kind='chat'` без активности, кроме `accepted`/`running`/`awaiting_decision`; скрытые `research` живут до удаления аккаунта; сообщения и тред LangGraph уходят вместе с разговором; `purge_old_checkpoints(interval '6 months', 2000)` — целым тредом и без активного запуска |
-| 180 дней | `app.proposals`, `app.decisions`, `app.operations`, `app.runs`, `app.run_metrics` | `purge_terminal_runs(interval '180 days', 500)` (каскад уносит proposals/decisions/operations/metrics) |
+| 180 дней | `app.proposals`, `app.decisions`, `app.operations`, `app.runs`, `app.run_metrics`, `app.trigger_runs` | `purge_terminal_runs(interval '180 days', 500)` (каскад уносит proposals/decisions/operations/metrics; тем же проходом удаляются старые `trigger_runs`) |
 | 30 дней | `app.run_events`, `app.deleted_conversations`, `app.notifications` | `purge_terminal_run_events(interval '30 days', 5000)`; `purge_deleted_conversations(interval '30 days', 5000)` — tombstone после окна «забытой вкладки»; `purge_expired_notifications(interval '30 days', 5000)` — транспорт уведомлений |
 | 90 дней | `app.mcp_call_events` | `purge_mcp_call_events` |
 | сутки после истечения | `app.sessions`, `app.password_reset_tokens` | `purge_expired_sessions(interval '1 day', 5000)` и `purge_expired_password_reset_tokens(interval '1 day', 5000)`, обычный индекс по `expires_at` |
 | до удаления аккаунта + 30 дней после отзыва | `app.api_tokens` | `purge_revoked_api_tokens(interval '30 days', 5000)` по `COALESCE(revoked_at, expires_at)` (индекс `api_tokens_purge_idx`): активный бессрочный токен даёт `NULL` и не удаляется, отзыв после истечения хранение не укорачивает |
 | переживает удаление аккаунта | `app.deleted_users`, `app.deleted_user_threads` | durable tombstone и карта тредов для fencing и повторной очистки |
 | постоянно | `langgraph.checkpoint_migrations`, `langgraph.store_migrations` | версии схемы LangGraph, обновляются апгрейдом библиотеки |
+
+`pg_notify`-эмиттеры (`src/infrastructure/persistence/pg_notify.py`)
+встроены в существующие транзакции: append журнала (`run.events`), финализатор
+(`run.terminal`/`run.status`), приём/claim/requeue/transition запусков и
+`notification.created` только при реальном INSERT уведомления. Канал —
+HMAC-SHA256 от `user_id` и секрета `LISTEN_NOTIFY_SECRET`/`APPLICATION_KEY`
+(≤63 байт, без открытого идентификатора), сигнал — JSON ≤256 байт без PII;
+откат транзакции сигнал не доставляет. По умолчанию эмиссия выключена
+(`LISTEN_NOTIFY_ENABLED=false`); UI-слушатель —
+`src/ui_reflex/runtime/pg_notify_listener.py`, его wake-политика описана
+в [src_ui_reflex](./src_ui_reflex.md).
 
 При занятом advisory-lock функции `maintenance/010_retention.sql`,
 `030_versions_checkpoints.sql` и `050_notifications_retention.sql` возвращают

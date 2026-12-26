@@ -170,9 +170,9 @@ class _Discovery:
     """Детерминированный MCP discovery без внешнего сервера."""
 
     def __init__(self) -> None:
-        self.calls: list[tuple[str, str | None]] = []
+        self.calls: list[tuple[str, Any]] = []
 
-    async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:
+    async def list_tools(self, *, url: str, token: Any = None, allowed_hosts: object = ()) -> list[DiscoveredMCPTool]:
         self.calls.append((url, token))
         return [DiscoveredMCPTool(name='list_jobs', input_schema={'type': 'object'})]
 
@@ -675,7 +675,7 @@ def test_acl_llm_mcp_and_search_usage_on_postgres(
                     DeleteUserLLMProviderCommand(user_id=b_user, provider_id=provider_a.provider_id)
                 )
             with pytest.raises(NotFoundError):
-                await llm_service.probe(user_id=b_user, provider_id=provider_a.provider_id, api_key='secret')
+                await llm_service.probe(user_id=b_user, provider_id=provider_a.provider_id)
 
             assert [s.server_id for s in await mcp_service.list_servers(UserMCPServersQuery(user_id=b_user))] == [
                 server_b.server_id

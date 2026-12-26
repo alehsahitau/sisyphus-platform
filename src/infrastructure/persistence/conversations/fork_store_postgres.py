@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, LiteralString
 
 from psycopg.types.json import Jsonb
 
@@ -27,7 +27,29 @@ _FORK_COLUMNS = (
     'source_excerpt, context_messages, idempotency_key, run_id, created_at'
 )
 
-__all__ = ['_ConversationForkMixin', 'select_fork_view']
+__all__ = [
+    'HIDDEN_SPECULATIVE_BRANCH_SQL',
+    '_ConversationForkMixin',
+    'hidden_speculative_branch_sql',
+    'select_fork_view',
+]
+
+
+_HIDDEN_BRANCH_PREDICATE_C: LiteralString = (
+    'NOT EXISTS ('
+    'SELECT 1 FROM app.fork_group_branches AS fb '
+    'JOIN app.fork_groups AS fg ON fg.group_id = fb.group_id '
+    'WHERE fb.conversation_id = c.conversation_id '
+    "AND fg.kind = 'speculative' AND fb.adopted_at IS NULL)"
+)
+HIDDEN_SPECULATIVE_BRANCH_SQL: LiteralString = _HIDDEN_BRANCH_PREDICATE_C
+
+
+def hidden_speculative_branch_sql(alias: str = 'c') -> LiteralString:
+    """SQL-условие скрытности: поддержан только alias `c` (константа без подстановки)."""
+    if alias != 'c':
+        raise ValueError('условие скрытности поддерживает только alias c')
+    return _HIDDEN_BRANCH_PREDICATE_C
 
 
 def _fork_payload(context_messages: tuple[tuple[str, str], ...]) -> Jsonb:

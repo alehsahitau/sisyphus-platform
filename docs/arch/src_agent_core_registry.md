@@ -75,9 +75,10 @@ CLI `gws`/`gh`): аналитики имеют `filesystem_mode='all'`,
   composition root), явный `required_tools=()`. Инструменты приходят только
   через внутренний in-process MCP-шлюз и помечены `defer_loading` в
   представлении агента.
-- `support_assistant`, `research_assistant` и `memory_curator` — отдельные узкие
-  агенты без объединения с общим: support видит только справку/диагностику и
-  остаётся `allow_user_mcp=False`, `filesystem_mode='none'`; research — read-only.
+- `support_assistant`, `research_assistant`, `memory_curator` и
+  `skill_curator` — отдельные узкие агенты без объединения с общим: support
+  видит только справку/диагностику и остаётся `allow_user_mcp=False`,
+  `filesystem_mode='none'`; research — read-only.
 - `memory_curator` — скрытый системный эфемерный агент куратора файловой
   памяти: `allowed_roles=('system',)`, `metadata={'system_only': True,
   'ephemeral': True}`, без tools/ФС/skills/memory/subagents, `response_format`
@@ -85,6 +86,19 @@ CLI `gws`/`gh`): аналитики имеют `filesystem_mode='all'`,
   обычного пользователя его отклоняет; `get_handle`/`warmup` для эфемерной
   спеки отказывают, сборка идёт только через `get_ephemeral_handle` без общего
   checkpointer.
+- `skill_curator` — скрытый системный эфемерный агент куратора пользовательских
+  скиллов: те же ограничения, `response_format` — `SkillCuratorDecision`
+  (`extra='forbid'`, только поля `UserSkillFields`), без tools/ФС/skills/memory/
+  subagents; `warmup`/`get_handle` отказывают, вызов только через
+  `get_ephemeral_handle`.
+- `speculative_fork_assistant` — скрытая read-only спека спекулятивных веток:
+  `SPECULATIVE_FORK_ASSISTANT_ID` в `specs.py`, регистрируется composition
+  root'ом клонированием смонтированного `assistant` с фильтрацией
+  side-effect/HITL/execute/MCP инструментов, `allow_user_mcp=False`,
+  `filesystem_mode='read_only'`, `skills=()`, `user_skills=False`, `subagents=()`,
+  `tool_call_limit=10`, `model_call_limit=8`, `allowed_roles=('system',)`,
+  `metadata={'system_only': True}`. В `DEFAULT_PRODUCT_SPECS` и каталог UI не
+  входит.
 - `[subagent_prompts]` валидируется по `DEFAULT_PRODUCT_SPECS`.
 
 Промпт агента упоминает только инструменты, которые есть в его `BUNDLES`:

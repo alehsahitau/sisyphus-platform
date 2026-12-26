@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol
 
 from src.application.identity.selection import ALLOWED_REASONING_EFFORTS
+from src.application.llm.dto import AUTO_MODEL_ID
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 
@@ -28,7 +29,6 @@ __all__ = [
     'compact_model_label',
     'compact_selected_model_label',
     'format_context_window',
-    'llm_secret_entry',
     'load_model_options',
     'model_capabilities_text',
     'model_labels',
@@ -101,6 +101,18 @@ def _option_field(item: Any, name: str, default: Any = None) -> Any:
     if isinstance(item, Mapping):
         return item.get(name, default)
     return getattr(item, name, default)
+
+
+def _is_auto_option(option: Any) -> bool:
+    """Признак синтетической auto-опции CognitiveGearshift."""
+    return str(_option_field(option, 'id', '') or '') == AUTO_MODEL_ID
+
+
+def _option_label(option: Any, locale: str = DEFAULT_LOCALE) -> str:
+    """Отображаемая подпись опции: auto-модель локализуется по id, не сырым label."""
+    if _is_auto_option(option):
+        return resolve('chat.model_auto', locale)
+    return str(_option_field(option, 'label', '') or '')
 
 
 def _optional_bool(value: Any) -> bool | None:
@@ -235,16 +247,25 @@ def turn_modes(
     return modes
 
 
-def model_labels(options: Sequence[dict[str, Any]]) -> list[str]:
+def model_labels(options: Sequence[dict[str, Any]], locale: str = DEFAULT_LOCALE) -> list[str]:
     """Подписи моделей для Radix-селектора (он принимает только строки)."""
-    return [str(_option_field(item, 'label', '') or '') for item in options if _option_field(item, 'label', '')]
+    labels: list[str] = []
+    for item in options:
+        label = _option_label(item, locale)
+        if label:
+            labels.append(label)
+    return labels
 
 
-def selected_model_label(options: Sequence[dict[str, Any]], selected_model: str) -> str:
+def selected_model_label(
+    options: Sequence[dict[str, Any]],
+    selected_model: str,
+    locale: str = DEFAULT_LOCALE,
+) -> str:
     """Подпись выбранной модели для контролируемого селектора."""
     for item in options:
         if str(_option_field(item, 'id', '') or '') == selected_model:
-            return str(_option_field(item, 'label', '') or '')
+            return _option_label(item, locale)
     return ''
 
 
@@ -317,9 +338,13 @@ def compact_model_label(label: str) -> str:
     return ' '.join(parts)
 
 
-def compact_selected_model_label(options: Sequence[dict[str, Any]], selected_model: str) -> str:
+def compact_selected_model_label(
+    options: Sequence[dict[str, Any]],
+    selected_model: str,
+    locale: str = DEFAULT_LOCALE,
+) -> str:
     """Короткая подпись выбранной модели для триггера параметров."""
-    return compact_model_label(selected_model_label(options, selected_model))
+    return compact_model_label(selected_model_label(options, selected_model, locale))
 
 
 def set_selected_model(view: ModelSelectionView, value: str) -> None:
@@ -334,10 +359,10 @@ def set_selected_model(view: ModelSelectionView, value: str) -> None:
     view.selected_reasoning = normalize_reasoning(view.model_options, view.selected_model, view.selected_reasoning)
 
 
-def select_model_by_label(view: ModelSelectionView, label: str) -> None:
+def select_model_by_label(view: ModelSelectionView, label: str, locale: str = DEFAULT_LOCALE) -> None:
     """Выбрать модель по подписи: Radix отдаёт текст, а запуску нужен `id`."""
     for item in view.model_options:
-        if item.get('label') == label:
+        if _option_label(item, locale) == label:
             # Выбор из селектора — такой же ручной, как по `id`: иначе
             # следующий пересчёт каталога перебил бы его основной моделью.
             set_selected_model(view, str(item.get('id', '') or ''))
@@ -480,6 +505,8 @@ def model_option_meta(option: Any, locale: str = DEFAULT_LOCALE) -> str:
     за отсутствие: строка пропускает такие поля и честно пишет «нет данных»,
     если не известно ничего.
     """
+    if _is_auto_option(option):
+        return resolve('chat.model_auto_hint', locale)
     parts: list[str] = []
     context = format_context_window(_option_field(option, 'context_window', None))
     if context:
@@ -506,6 +533,8 @@ def model_capabilities_text(option: Any, locale: str = DEFAULT_LOCALE) -> str:
     no_data = resolve('chat.caps.no_data', locale)
     if option is None:
         return no_data
+    if _is_auto_option(option):
+        return resolve('chat.model_auto_hint', locale)
     context = format_context_window(_option_field(option, 'context_window', None)) or no_data
     vision = _optional_bool(_option_field(option, 'vision', None))
     tools = _optional_bool(_option_field(option, 'tools', None))
@@ -550,7 +579,7 @@ def model_option_views(options: Sequence[dict[str, Any]], locale: str = DEFAULT_
     views: list[dict[str, str]] = []
     for item in options:
         option_id = str(_option_field(item, 'id', '') or '')
-        label = str(_option_field(item, 'label', '') or '')
+        label = _option_label(item, locale)
         brand = str(_option_field(item, 'brand', '') or '').strip()
         views.append(
             {
@@ -581,11 +610,3 @@ def selected_model_capabilities(
 def provider_from_model_id(model_id: str) -> str:
     """Провайдер выбранной модели: идентификатор имеет вид `<provider>:<model>`."""
     return model_id.split(':', 1)[0] if ':' in model_id else ''
-
-
-def llm_secret_entry(provider: str, keys: Mapping[str, Any]) -> dict[str, str] | None:
-    """Ключ сессии выбранного провайдера в формате `run_secrets`."""
-    if not provider:
-        return None
-    key = str(keys.get(provider) or '').strip()
-    return {f'llm:{provider}': key} if key else None

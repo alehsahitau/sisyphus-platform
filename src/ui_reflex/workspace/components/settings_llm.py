@@ -115,6 +115,69 @@ def _server_provider_card() -> rx.Component:
     return component
 
 
+def _app_provider_row(item: Any) -> rx.Component:
+    """Строка доступного app-провайдера: имя и бейджи разрешённых моделей."""
+    component: rx.Component = rx.vstack(
+        rx.text(
+            item['label'],
+            font_size=TYPE.body,
+            weight='medium',
+            word_break='break-word',
+            overflow_wrap='anywhere',
+            width='100%',
+        ),
+        rx.hstack(
+            rx.foreach(
+                item['models'],
+                lambda model: status_badge(
+                    model,
+                    'neutral',
+                    size='1',
+                    max_width='100%',
+                    white_space='normal',
+                    word_break='break-all',
+                    custom_attrs={'data-app-provider-model': model},
+                ),
+            ),
+            spacing='2',
+            wrap='wrap',
+            width='100%',
+            align='center',
+        ),
+        spacing='1',
+        align_items='start',
+        width='100%',
+        min_width='0',
+        key=item['provider_id'],
+        custom_attrs={'data-app-provider': item['provider_id']},
+    )
+    return component
+
+
+def _app_providers_block() -> rx.Component:
+    """Read-only список app-провайдеров установки с доступными моделями.
+
+    Блок не содержит URL, ключей и действий: выбор модели остаётся в чате.
+    """
+    component: rx.Component = rx.card(
+        rx.vstack(
+            rx.text(t('settings.app_providers_title'), font_size=TYPE.body, weight='medium'),
+            rx.text(t('settings.app_providers_hint'), font_size=TYPE.meta, color=TOKENS.text_muted),
+            rx.foreach(LlmSettingsState.available_app_providers, _app_provider_row),
+            spacing='3',
+            width='100%',
+            align_items='start',
+        ),
+        width='100%',
+        custom_attrs={
+            'role': 'region',
+            'aria-label': t('settings.app_providers_title'),
+            'data-app-providers': 'true',
+        },
+    )
+    return component
+
+
 def _llm_provider_card(item: Any) -> rx.Component:
     """Карточка-строка провайдера: имя, адрес, модели и ключ по явному действию."""
     key_id = rx.Var.create('llm-key-') + item['provider_id']
@@ -127,6 +190,10 @@ def _llm_provider_card(item: Any) -> rx.Component:
                 item['key_present'] == '1',
                 status_badge(t('settings.models_key_present'), 'success'),
                 status_badge(t('settings.models_key_missing'), 'warning'),
+            ),
+            rx.cond(
+                item['key_hint'] != '',
+                rx.text(item['key_hint'], font_size=TYPE.micro, color=TOKENS.text_muted),
             ),
             rx.cond(
                 item['enabled'] == '1',
@@ -371,6 +438,11 @@ def _models_section() -> rx.Component:
             # Провайдер стенда не зависит от политики пользовательских
             # провайдеров: он настроен установкой, а не пользователем.
             rx.cond(LlmSettingsState.has_server_provider, _server_provider_card()),
+            rx.cond(
+                LlmSettingsState.app_providers_notice != '',
+                _local_notice(LlmSettingsState.app_providers_notice, LlmSettingsState.app_providers_notice_kind),
+            ),
+            rx.cond(LlmSettingsState.has_app_providers, _app_providers_block()),
             rx.cond(
                 LlmSettingsState.llm_enabled,
                 rx.vstack(

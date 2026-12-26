@@ -1,14 +1,15 @@
-"""Маскирование спанов Phoenix: атрибуты, события, статус и ресурс.
+"""Маскирование спанов перед экспортом: атрибуты, события, статус и ресурс.
 
-Модуль отделён от настройки провайдера: здесь только fail-closed очистка
-перед экспортом, без жизненного цикла коллектора и инструментации.
+Модуль не зависит от конкретного backend'а: здесь только fail-closed очистка
+перед передачей во вложенный exporter. Adapter semantic mapping применяется
+до маскирования и не может обойти этот слой.
 """
 
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from opentelemetry.sdk.trace.export import SpanExporter
 
@@ -16,11 +17,14 @@ from src.agent_core.agent_tracing.errors import TracingError
 from src.infrastructure.logging import get_logger, mask_json_metadata_preserving_correlation
 from src.infrastructure.masking import mask_data, mask_text
 
+if TYPE_CHECKING:
+    from src.agent_core.agent_tracing.policy import SpanMapper
+
 _log = get_logger(__name__)
 
 
 def _mask_single_attr_value(val: Any) -> Any:
-    """Замаскировать строку, bytes или контейнер (dict/list/tuple) одного атрибута спана."""
+    """Замаскировать строку, bytes или контейнер одного атрибута спана."""
     if isinstance(val, str):
         return mask_text(val)
     if isinstance(val, (list, tuple, Mapping, bytes)):
@@ -31,13 +35,12 @@ def _mask_single_attr_value(val: Any) -> Any:
 #: Значение-заглушка, если маскирование не удалось (fail-closed, а не утечка).
 MASKING_FAILED = '<MASKING_FAILED>'
 
-#: Атрибуты спанов OpenInference, которые не являются секретами по имени ключа
-#: (в отличие от строкового JSON-поля `metadata`, где `session_id` внутри строки иначе маскируется).
+#: Атрибуты спанов OpenInference, которые не являются секретами по имени ключа.
 _PRESERVED_SPAN_ATTRS: frozenset[str] = frozenset({'session.id', 'openinference.span.kind', 'tag.tags'})
 
 
 def _mask_json_metadata_preserving_ids(raw_meta: str) -> str:
-    """Замаскировать JSON-строку `metadata` в спане без замены корреляционных полей."""
+    """Замаскировать JSON-строку `metadata` без замены корреляционных полей."""
     return mask_json_metadata_preserving_correlation(raw_meta)
 
 
@@ -94,13 +97,7 @@ def _masked_status(status: Any) -> Any:
 
 
 def _masked_resource(resource: Any) -> Any:
-    """Создать копию `Resource` с атрибутами, замаскированными теми же правилами.
-
-    `ReadableSpan.resource` по умолчанию передавался в экспортёр без изменений;
-    при этом метаданные окружения/сервиса могут содержать path, URL или иные
-    пользовательские строки. Исключение при создании ресурса всплывает к
-    экспортёру и отменяет отправку батча (fail-closed).
-    """
+    """Создать копию `Resource` с атрибутами, замаскированными теми же правилами."""
     if resource is None:
         return None
     from opentelemetry.sdk.resources import Resource  # noqa: PLC0415 - ленивый импорт OTel
@@ -154,17 +151,61 @@ def mask_readable_span(span: Any) -> Any:
     )
 
 
-class MaskingSpanExporter(SpanExporter):
-    """Обёртка `SpanExporter`, маскирующая спаны до передачи реальному экспортёру."""
+class SemanticMappingSpanExporter(SpanExporter):
+    """Применить semantic mapping адаптера перед передачей спанов во вложенный exporter."""
 
-    def __init__(self, exporter: Any) -> None:
-        """Запомнить вложенный экспортёр."""
+    def __init__(self, exporter: Any, semantic_mapping: SpanMapper) -> None:
+        """Запомнить вложенный exporter и функцию mapping."""
         self._exporter = exporter
+        self._semantic_mapping = semantic_mapping
 
     def export(self, spans: Any) -> Any:
-        """Замаскировать спаны и отдать их вложенному экспортёру."""
+        """Преобразовать спаны и отдать их вложенному exporter'у; сбой mapping — fail-closed."""
         try:
-            masked = [mask_readable_span(span) for span in spans]
+            mapped = self._semantic_mapping(spans)
+        except Exception:  # noqa: BLE001 - не отправлять необработанные спаны при сбое adapter mapping
+            _log.error(
+                'semantic mapping спанов не удалось: спаны не отправлены',
+                extra={'count': len(spans), 'error_type': 'semantic_mapping'},
+            )
+            from opentelemetry.sdk.trace.export import SpanExportResult  # noqa: PLC0415 - ленивый импорт
+
+            return SpanExportResult.FAILURE
+        try:
+            return self._exporter.export(mapped)
+        except Exception as exc:  # noqa: BLE001 - ошибка exporter'а не меняет сценарный результат
+            _log.warning('ошибка экспортёра спанов', extra={'error_type': type(exc).__name__})
+            from opentelemetry.sdk.trace.export import SpanExportResult  # noqa: PLC0415 - ленивый импорт
+
+            return SpanExportResult.FAILURE
+
+    def shutdown(self) -> Any:
+        """Делегировать shutdown вложенному экспортёру."""
+        return self._exporter.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> Any:
+        """Делегировать force_flush вложенному экспортёру."""
+        return self._exporter.force_flush(timeout_millis)
+
+
+class MaskingSpanExporter(SpanExporter):
+    """Обёртка `SpanExporter`: semantic mapping, затем обязательное маскирование.
+
+    Исходный спан не мутируется; вложенный exporter получает только новые
+    маскированные `ReadableSpan`. Любой сбой mapping или маскирования
+    отменяет экспорт (fail-closed).
+    """
+
+    def __init__(self, exporter: Any, *, semantic_mapping: SpanMapper | None = None) -> None:
+        """Запомнить вложенный exporter и необязательный semantic mapping."""
+        self._exporter = exporter
+        self._semantic_mapping = semantic_mapping
+
+    def export(self, spans: Any) -> Any:
+        """Преобразовать и замаскировать спаны, затем отдать вложенному exporter'у."""
+        try:
+            mapped = self._semantic_mapping(spans) if self._semantic_mapping is not None else spans
+            masked = [mask_readable_span(span) for span in mapped]
         except Exception:  # noqa: BLE001 - fail-closed: не отправлять исходные спаны
             _log.error(
                 'маскирование спанов не удалось: спаны не отправлены',
@@ -173,7 +214,13 @@ class MaskingSpanExporter(SpanExporter):
             from opentelemetry.sdk.trace.export import SpanExportResult  # noqa: PLC0415 - ленивый импорт OTel
 
             return SpanExportResult.FAILURE
-        return self._exporter.export(masked)
+        try:
+            return self._exporter.export(masked)
+        except Exception as exc:  # noqa: BLE001 - ошибка exporter'а не меняет сценарный результат
+            _log.warning('ошибка экспортёра спанов', extra={'error_type': type(exc).__name__})
+            from opentelemetry.sdk.trace.export import SpanExportResult  # noqa: PLC0415 - ленивый импорт OTel
+
+            return SpanExportResult.FAILURE
 
     def shutdown(self) -> Any:
         """Делегировать shutdown вложенному экспортёру."""
@@ -185,11 +232,11 @@ class MaskingSpanExporter(SpanExporter):
 
 
 def attach_masking_exporter(provider: Any) -> None:
-    """Обернуть экспортёры процессоров провайдера в `MaskingSpanExporter`.
+    """Обернуть exporter'ы процессоров провайдера в `MaskingSpanExporter`.
 
     Маскирование выполняется на уровне публичного `SpanExporter.export`: исходные
     `BoundedAttributes._immutable` и `Status._description` не мутируются. Если
-    процессор/экспортёр не удалось обернуть, поднимается `TracingError`: оставлять
+    процессор/exporter не удалось обернуть, поднимается `TracingError`: оставлять
     экспорт без маски нельзя, слой трейсинга отключается или падает при
     `required=True`.
     """
@@ -223,3 +270,12 @@ def attach_masking_exporter(provider: Any) -> None:
             raise TracingError(
                 f'Не удалось обернуть экспортёр спанов: неизвестный процессор {type(processor).__name__}'
             )
+
+
+__all__ = [
+    'MASKING_FAILED',
+    'MaskingSpanExporter',
+    'SemanticMappingSpanExporter',
+    'attach_masking_exporter',
+    'mask_readable_span',
+]

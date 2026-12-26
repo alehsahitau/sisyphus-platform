@@ -163,15 +163,21 @@ class Proposal:
 
 @dataclass(frozen=True, slots=True)
 class Decision:
-    """Записанное решение человека по предложению.
+    """Записанное решение по предложению человеком или автономией.
 
     Attributes:
         decision_id: Идентификатор решения.
         proposal_id: Предложение, к которому относится решение.
-        actor_id: Кто решил (проверенный principal).
+        actor_id: Кто решил (проверенный principal-владелец предложения).
         decision: `approve` или `reject`.
         comment: Комментарий/причина отклонения.
         created_at: Время решения.
+        actor_kind: `user` (решение человека) или `autonomy` (авто-резолв
+            не-P0 decision model); по умолчанию `user`.
+        autonomy_mode: Режим автономии (`high`/`unattended`) для `actor_kind=autonomy`,
+            для пользовательского решения `None`.
+        autonomy_outcome: Исход автономии (`silent_execute`) для `actor_kind=autonomy`,
+            для пользовательского решения `None`.
     """
 
     decision_id: str
@@ -180,6 +186,9 @@ class Decision:
     decision: DecisionValue
     comment: str = ''
     created_at: datetime | None = None
+    actor_kind: str = 'user'
+    autonomy_mode: str | None = None
+    autonomy_outcome: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

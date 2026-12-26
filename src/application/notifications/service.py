@@ -74,13 +74,22 @@ class NotificationService:
         """Включена ли подсистема уведомлений."""
         return self._policy.enabled
 
-    async def publish(self, *, user_id: str, kind: NotificationKind, artifact_id: str) -> Notification | None:
+    async def publish(
+        self,
+        *,
+        user_id: str,
+        kind: NotificationKind,
+        artifact_id: str,
+        notification_id: str | None = None,
+    ) -> Notification | None:
         """Создать уведомление о значимом событии.
 
         Args:
             user_id: Владелец из проверенного principal.
             kind: Вид события; тип артефакта выводится из него, а не из клиента.
-            artifact_id: Идентификатор цели или артефакта.
+            artifact_id: Идентификатор цели, артефакта или триггера.
+            notification_id: Явный детерминированный id для идемпотентного
+                повтора (триггеры передают id по срабатыванию/дню).
 
         Returns:
             Созданная запись либо `None`, если подсистема выключена.
@@ -94,9 +103,18 @@ class NotificationService:
             raise InvalidCommandError('Не указан артефакт уведомления.')
         if not self._policy.enabled:
             return None
-        notification_id = (
-            f'memory-revision-{artifact}' if kind is NotificationKind.MEMORY_UPDATED else self._id_factory()
-        )
+        explicit_id = str(notification_id or '').strip()
+        if explicit_id:
+            resolved_id = explicit_id
+        elif kind is NotificationKind.MEMORY_UPDATED:
+            resolved_id = f'memory-revision-{artifact}'
+        elif kind is NotificationKind.SKILL_PROPOSAL_READY:
+            resolved_id = f'skill-proposal-{artifact}'
+        elif kind is NotificationKind.SKILL_AUTO_APPLIED:
+            resolved_id = f'skill-auto-applied-{artifact}'
+        else:
+            resolved_id = self._id_factory()
+        notification_id = resolved_id
         notification = Notification(
             notification_id=notification_id,
             user_id=actor,

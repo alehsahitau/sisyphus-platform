@@ -26,12 +26,14 @@ import src.infrastructure.mcp.client as mcp_client_module
 from src.agent_core.mcp import MCPCallError, MCPConfig, MCPServerConfig
 from src.agent_core.mcp.run_context import run_credential_scope
 from src.application.mcp.dto import ExposedMCPTool
+from src.application.secrets.dto import SecretValue
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools
 from src.domain.mcp import MCPToolRisk, UserMCPTool, canonical_schema_hash
+from src.domain.secret_egress import SecretEgressViolationError
 from src.infrastructure.http import url_guard as url_guard_module
 from src.infrastructure.http.url_guard import UrlGuard
 from src.infrastructure.mcp import MCPClientManager, MCPHttpDiscovery
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+from tests.support.secrets import MCPSecretFixture
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
@@ -523,7 +525,11 @@ async def test_discovery_uses_pinned_public_address_without_rebinding(
     discovery = MCPHttpDiscovery(timeout_sec=1.0)
 
     # Act
-    discovered = await discovery.list_tools(url='https://mcp.example/mcp', token='discovery-token')
+    discovered = await discovery.list_tools(
+        url='https://mcp.example/mcp',
+        token=SecretValue('discovery-token'),
+        allowed_hosts=('mcp.example',),
+    )
 
     # Assert
     assert [tool.name for tool in discovered] == ['ping']
@@ -559,7 +565,7 @@ async def test_user_mcp_tool_uses_pinned_public_address(
         return original_builder(**kwargs)
 
     monkeypatch.setattr(mcp_client_module, '_build_pinned_http_client', _spy_builder)
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id='usr_pin', run_id='run_pin', server_id='srv_pin', token='user-token')
     tool_domain = UserMCPTool(
         server_id='srv_pin',
@@ -583,7 +589,7 @@ async def test_user_mcp_tool_uses_pinned_public_address(
             tool=tool_domain,
         )
     ]
-    tool = build_user_mcp_tools(exposed=exposed, credentials=store)[0]
+    tool = build_user_mcp_tools(exposed=exposed, secrets=store.service)[0]
 
     # Act
     with run_credential_scope('run_pin'):
@@ -742,3 +748,47 @@ def test_pinned_transport_ignores_env_ca_and_verifies_by_hostname(
     # Assert
     assert ssl_context.check_hostname is True
     assert ssl_context.verify_mode == ssl.CERT_REQUIRED
+
+
+async def test_discovery_rejects_token_host_mismatch_before_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Egress-guard discovery отклоняет чужой хост до DNS и HTTP."""
+    dns_calls: list[str] = []
+
+    def _resolver(host: str, port: object, **kwargs: object) -> list[tuple[Any, ...]]:
+        del port, kwargs
+        dns_calls.append(host)
+        return [(2, 1, 6, '', ('93.184.216.34', 0))]
+
+    monkeypatch.setattr(url_guard_module.socket, 'getaddrinfo', _resolver)
+    discovery = MCPHttpDiscovery(timeout_sec=1.0)
+
+    with pytest.raises(SecretEgressViolationError):
+        await discovery.list_tools(
+            url='https://mcp.example/mcp',
+            token=SecretValue('user-token'),
+            allowed_hosts=('other.example',),
+        )
+    assert dns_calls == []
+
+
+async def test_manager_rejects_token_host_mismatch_before_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pinned-менеджер не подставляет токен и не открывает TCP на неразрешённый хост."""
+    dns_calls: list[str] = []
+
+    def _resolver(host: str, port: object, **kwargs: object) -> list[tuple[Any, ...]]:
+        del port, kwargs
+        dns_calls.append(host)
+        return [(2, 1, 6, '', ('93.184.216.34', 0))]
+
+    monkeypatch.setattr(url_guard_module.socket, 'getaddrinfo', _resolver)
+    manager = MCPClientManager(
+        _http_config(),
+        token='user-token',
+        token_allowed_hosts=frozenset({'other.example'}),
+    )
+    try:
+        with pytest.raises(SecretEgressViolationError):
+            await manager.list_tools('remote')
+    finally:
+        await manager.aclose()
+    assert dns_calls == []

@@ -7,7 +7,8 @@
 models/
 ├── settings.py   # ProviderKind, профили, LLMConfig (env_prefix='LLM_')
 ├── providers.py  # реестр ProviderKind -> builder, rate limiter, ленивые импорты
-├── factory.py    # get_chat_model(), кэш, check_provider()
+├── factory.py    # get_chat_model()/get_chat_model_for_target(), кэш, check_provider()
+├── protocols.py  # build_protocol_chat_model: общий SDK-клиент по протоколу
 ├── capabilities.py # скаутинг возможностей модели: live/manual/profile, TTL-кэш
 ├── metadata.py     # нормализованная capability и парсеры `/models`/`/api/show`/profile
 ├── identity.py   # единый get_model_identifier/get_model_provider
@@ -37,6 +38,17 @@ capability-каталога и логов. Приоритет идентифик
 - Базовые URL для health-check (`base_urls`), имена env-переменных с ключами
   (`api_key_env_vars`) и `health_check_timeout` имеют дефолты в `LLMConfig`;
   `config/llm.toml` и env (`LLM_*`) задают только отличия.
+- Метаданные app-провайдера для каталога и политики выбора: `label` (подпись),
+  `models` (известные модели селектора), `user_selectable` (скрыть соединение из
+  пользовательского выбора, оставив internal-назначению), `allowed_models`
+  (allowlist моделей; пусто — допустима любая валидная модель), `no_auth`
+  (явно без ключа, например локальный llama.cpp). `ProviderProfile.model`
+  остаётся моделью по умолчанию; свойство `default_model` возвращает её же.
+- `ApiProviderProfile.credential_ref` — имя переменной окружения с ключом для
+  конкретного профиля (`[custom.<name>]`). Это ссылка, а не секрет: она
+  позволяет нескольким custom-endpoint'ам иметь разные ключи; исторические
+  глобальные `api_key_env_vars` остаются fallback. Значения ключей не попадают
+  в read-model каталога, `ProviderConnection` и кэш.
 - `params: dict[str, Any]` — сквозной проброс kwargs конструктора без правки кода.
 - `[models."provider:model"]` — аргументы генерации для конкретной модели:
   `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
@@ -51,10 +63,10 @@ capability-каталога и логов. Приоритет идентифик
   выключенном флаге сохранённые провайдеры не исполняются и не попадают в
   каталог моделей (`LLM_USER_PROVIDERS__ENABLED=false` или секция TOML
   `[user_providers]` при необходимости отличия от дефолта).
-  Их endpoint/протокол/модели живут в БД
-  (`docs/arch/src_infrastructure_llm.md`), ключ — только в памяти сессии; в
-  `LLMConfig` их нет, потому что это пользовательские данные, а не конфиг
-  установки.
+  Их endpoint/протокол/модели живут в БД (`docs/arch/src_infrastructure_llm.md`),
+  ключ — зашифрованным в Secret Vault (`app.user_secrets`), а не в `LLMConfig`
+  и не в `app.user_llm_providers`; в `LLMConfig` их нет, потому что это
+  пользовательские данные, а не конфиг установки.
 
 ## Сборка и кэш
 
@@ -72,6 +84,25 @@ capability-каталога и логов. Приоритет идентифик
 Почему нет `with_fallbacks`: `create_agent` ждёт `str | BaseChatModel`, а
 `Runnable.with_fallbacks()` возвращает `RunnableWithFallbacks` и ломает контракт.
 Деградация провайдеров решается `ModelFallbackMiddleware` в агенте.
+
+После `ModelResolver` (каталог app/user соединений, `src/application/llm/`)
+сборка app-модели идёт через `get_chat_model_for_target`: резолвер уже проверил
+видимость, allowlist и credential, а фабрика подставляет разрешённые provider и
+model, сохраняя `[models.*]`, cache и pricing. Публичный `get_chat_model`
+остаётся входом для остальных сценариев.
+
+## Общий протокольный factory
+
+`src/agent_core/models/protocols.py::build_protocol_chat_model` создаёт SDK-клиент
+по закрытому протоколу: `openai_chat`, `openai_responses`, `anthropic`, `ollama`.
+Его используют и app-профили (`openai`, `openai_compatible`, `ollama`), и
+пользовательские провайдеры (`src/infrastructure/llm/user_models.py`). Типизированные
+app-профили `mistralai`/`deepseek` сохраняют собственные SDK-билдеры и маппинг
+аргументов. Ключ передаётся только в конструктор клиента на границе сборки;
+для явного `no_auth`/loopback OpenAI-совместимого соединения SDK получает
+несохраняемый placeholder. `openai_responses` отключает серверное хранение
+(`store=False`, `include=['reasoning.encrypted_content']`), `ollama` передаёт
+таймаут через `client_kwargs`.
 
 ## Аргументы генерации
 
@@ -171,7 +202,10 @@ OpenAI-совместимого провайдера, которого зада�
 `base_url` и `model` обязательны: без них профиль не собрать, и конфиг падает
 на валидации, а не на первом запросе. `headers` и `user_agent` переносятся в
 `CustomProviderProfile.default_headers`, поэтому шлюз с обязательным
-идентификатором сессии работает и в чате, и в каталоге моделей.
+идентификатором сессии работает и в чате, и в каталоге моделей. Профиль
+получает `label` из секции, модели — `(model)`, `no_auth` и ссылку
+`credential_ref='LLM_SERVER_PROVIDER__API_KEY'` (значение ключа остаётся в
+окружении/Secret Vault).
 
 ## Rate limiting
 
@@ -200,4 +234,7 @@ OpenAI-совместимого провайдера, которого зада�
 `tests/unit/test_llm_pricing.py`, `test_models_rate_limiter_and_health.py`,
 `tests/unit/infrastructure/test_configs_and_masking.py`,
 `tests/unit/agent_core/test_model_args.py`,
-`tests/unit/agent_core/test_model_capabilities.py`.
+`tests/unit/agent_core/test_model_capabilities.py`,
+`tests/unit/agent_core/test_model_protocols.py` (общий factory протоколов),
+`tests/unit/application/test_llm_provider_catalog.py` и
+`test_llm_model_resolver.py` (каталог/резолвер).

@@ -21,7 +21,6 @@ from src.application.mcp.service import UserMCPPolicy
 from src.bootstrap.agents.user_agents import UserAgentProvider
 from src.bootstrap.tools.mcp_tool_search import McpToolSearchMiddleware
 from src.domain.mcp import MCPToolRisk, UserMCPTool
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
 from tests.unit.agent_core._middleware_helpers import _FakeChatModel
 
 if TYPE_CHECKING:
@@ -109,7 +108,7 @@ def _provider(
     provider = UserAgentProvider(
         registry=registry,
         service=cast('Any', service),
-        credentials=InMemoryMCPCredentialStore(),
+        secrets=None,
         builtin_providers=frozenset({'ollama'}),
         model_builder=lambda *_: cast('Any', object()),
     )
@@ -375,7 +374,7 @@ async def test_user_graph_middleware_matches_registry_handle(monkeypatch: Any) -
     provider = UserAgentProvider(
         registry=registry,
         service=cast('Any', _Service(tools=[])),
-        credentials=InMemoryMCPCredentialStore(),
+        secrets=None,
         builtin_providers=frozenset({'ollama'}),
         model_builder=lambda *_: _FakeChatModel(messages=iter([AIMessage(content='ok')])),
     )
@@ -458,7 +457,7 @@ async def test_configured_user_mcp_timeout_reaches_tool_builder(monkeypatch: Any
     provider = UserAgentProvider(
         registry=AgentRegistry([ASSISTANT_SPEC]),
         service=cast('Any', service),
-        credentials=InMemoryMCPCredentialStore(),
+        secrets=None,
         builtin_providers=frozenset({'ollama'}),
         model_builder=lambda *_: cast('Any', object()),
         mcp_config=config,

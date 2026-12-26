@@ -26,6 +26,7 @@
   // Корень приложения, а не весь документ: вне него head и порталы, где поле
   // композера не появляется. Лента чата тоже исключена из фильтра ниже.
   const APP_ROOT = '[data-is-root-theme="true"], .radix-themes';
+  const PANEL = '[data-chat-panel]';
   const TRANSCRIPT = '[data-transcript="true"]';
 
   const observed = new WeakSet();
@@ -108,12 +109,13 @@
 
   function sync() {
     scheduled = false;
-    let changed = false;
     document.querySelectorAll(FIELD).forEach((field) => {
-      if (attach(field)) changed = true;
+      attach(field);
     });
-    if (observeDock()) changed = true;
-    if (changed) publishDockOffset();
+    observeDock();
+    // Появление/исчезновение соседних доков меняет высоту композера без resize
+    // поля и без смены DOM самого дока, поэтому offset публикуется на каждом sync.
+    publishDockOffset();
   }
 
   function schedule() {
@@ -131,12 +133,20 @@
     return !!(node && node.nodeType === 1 && node.closest && node.closest(TRANSCRIPT));
   }
 
+  function insideChatPanel(node) {
+    return !!(node && node.nodeType === 1 && node.closest && node.closest(PANEL));
+  }
+
   function onMutations(records) {
     // Дельта ответа меняет только текстовые узлы ленты; childList-мутации
     // внутри неё не могут добавить композер и пропускаются до обхода поддерева.
     for (const record of records) {
       if (record.type !== 'childList') continue;
       if (insideTranscript(record.target)) continue;
+      if (insideChatPanel(record.target)) {
+        schedule();
+        return;
+      }
       for (const node of record.addedNodes) {
         if (affectsComposer(node)) {
           schedule();

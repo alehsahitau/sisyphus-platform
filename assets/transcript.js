@@ -173,6 +173,20 @@
     });
   }
 
+  // Кнопка копирования fenced-кода не берёт i18n-подпись из карты компонентов:
+  // карта markdown строится внутри рендера, а хук состояния там ломает порядок
+  // хуков React. Подпись берём у действия копирования ответа в том же сообщении.
+  function syncCodeCopyLabels() {
+    for (const button of document.querySelectorAll('[data-code-copy="true"]')) {
+      const message = button.closest('[data-message]');
+      const action = message ? message.querySelector('[data-answer-action="copy"]') : null;
+      const label = action ? action.getAttribute('aria-label') : '';
+      if (label && button.getAttribute('aria-label') !== label) {
+        button.setAttribute('aria-label', label);
+      }
+    }
+  }
+
   function sync() {
     const next = Array.from(document.querySelectorAll(TRANSCRIPT));
     for (const transcript of transcripts) {
@@ -186,6 +200,7 @@
       setUnpinned(transcript, false);
       jumpToBottom(transcript);
     }
+    syncCodeCopyLabels();
   }
 
   function onScroll(event) {
@@ -484,7 +499,7 @@
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['data-streaming', 'aria-busy'],
+    attributeFilter: ['data-streaming', 'aria-busy', 'aria-label'],
   });
   // `sync` находит ленту и после замены маршрута; наблюдатель вызывается
   // только на значимых изменениях самой ленты, а не на каждом рендере.

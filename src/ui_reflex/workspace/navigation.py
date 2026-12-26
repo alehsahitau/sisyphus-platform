@@ -323,8 +323,8 @@ def review_route(proposal_id: Any = '') -> Any:
     return _with_id(section_route('review'), proposal_id)
 
 
-def memory_route(*, tab: str = '', revision: str = '') -> str:
-    """Адрес раздела памяти с выбранной вкладкой и ревизией истории.
+def memory_route(*, tab: str = '', revision: str = '', proposal: str = '') -> str:
+    """Адрес раздела памяти с выбранной вкладкой, ревизией истории или предложением скилла.
 
     Query-параметры собираются здесь: компоненты и уведомления не держат
     литеральный адрес `/memory?...` и переживают изменение маршрута раздела.
@@ -335,6 +335,8 @@ def memory_route(*, tab: str = '', revision: str = '') -> str:
         params.append(f'tab={quote(str(tab), safe="")}')
     if revision:
         params.append(f'revision={quote(str(revision), safe="")}')
+    if proposal:
+        params.append(f'proposal={quote(str(proposal), safe="")}')
     if not params:
         return base
     return f'{base}?{"&".join(params)}'

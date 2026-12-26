@@ -3,9 +3,10 @@
 Drill не трогает рабочую БД: source и target задаются двумя разными DSN, target
 обязан быть пустым. Скрипт сеет данные с уникальным префиксом, снимает копию
 через `db_backup.sh`, восстанавливает через `db_restore.sh` в direct-режиме,
-прогоняет release (приводит схему к head, включая N-1 дампы), повторяет
-удаления из временного реестра и проверяет ledger, обязательные таблицы и
-сохранность sentinel-данных.
+прогоняет release, повторяет удаления из временного реестра и проверяет
+ledger, обязательные таблицы и сохранность sentinel-данных. Release идёт
+раньше replay: дамп N-1 не содержит новых таблиц, которые replay затрагивает
+при удалении аккаунта.
 
     RESTORE_DRILL_SOURCE_DATABASE_URL=postgresql://.../sisyphus_src \
     RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_restore \
@@ -60,6 +61,14 @@ _CRITICAL_TABLES = (
     'app.runs',
     'app.messages',
     'app.run_events',
+    'app.user_secrets',
+    'app.user_autonomy_settings',
+    'app.user_triggers',
+    'app.trigger_runs',
+    'app.skill_proposals',
+    'app.steer_branch_proposals',
+    'app.fork_groups',
+    'app.fork_group_branches',
 )
 
 
@@ -346,7 +355,7 @@ def _backup(source: str, backup_dir: Path) -> Path:
 
 
 def _restore(target: str, dump: Path, *, ledger_dir: Path) -> None:
-    """Восстановить dump в target; replay выполняется отдельно и явно."""
+    """Восстановить dump в target; release и replay выполняются отдельно."""
     restore_path = _wsl_path(dump) if sys.platform == 'win32' else str(dump)
     result = _run_script(
         'scripts/db/db_restore.sh',
@@ -365,7 +374,7 @@ def _restore(target: str, dump: Path, *, ledger_dir: Path) -> None:
 
 
 def _replay(target: str, ledger_dir: Path) -> None:
-    """Повторить удаления из временного реестра в восстановленной БД."""
+    """Повторить удаления из временного реестра в восстановленной БД после release."""
     result = _run_python(
         'scripts/db/replay_deletions.py',
         env={
@@ -379,7 +388,11 @@ def _replay(target: str, ledger_dir: Path) -> None:
 
 
 def _release(target: str) -> None:
-    """Прогнать release на восстановленной БД: миграции идемпотентны."""
+    """Прогнать release на восстановленной БД: миграции идемпотентны.
+
+    Release применяет новые таблицы до replay удалений: дамп N-1 иначе падает
+    на `UndefinedTable`, когда удаление аккаунта затрагивает новую схему.
+    """
     result = _run_python(
         'scripts/db/db_release.py',
         env={'DATABASE_URL': target, 'MIGRATION_DATABASE_URL': target, 'DB_MODE': 'direct'},

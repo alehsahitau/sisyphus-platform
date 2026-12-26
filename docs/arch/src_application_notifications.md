@@ -17,16 +17,26 @@
 `Notification`: `notification_id`, `user_id`, `kind`, `artifact_type`,
 `artifact_id`, `created_at`, `read_at`.
 
-Закрытый набор видов: `goal.ready`, `memory.updated`. Тип артефакта выводится
-из вида сервером (`artifact_for`), поэтому клиент не может связать событие с
-чужим объектом: `memory.updated` ведёт к `memory_revision`, `artifact_id` —
-строковый `revision_id`. Уведомление не содержит текста файлов памяти и не
-создаётся для `no_changes`, ошибок, конфликтов, паузы и удалённого аккаунта.
+Закрытый набор видов: `goal.ready`, `memory.updated`, `trigger.awaiting_decision`,
+`trigger.paused_failures`, `trigger.budget_exhausted`, `skill.proposal_ready`,
+`skill.auto_applied`. Тип артефакта выводится из вида сервером (`artifact_for`),
+поэтому клиент не может связать событие с чужим объектом: `memory.updated`
+ведёт к `memory_revision` (`artifact_id` — строковый `revision_id`), виды
+`trigger.*` — к `user_trigger` (`artifact_id` — `trigger_id`), виды `skill.*`
+— к `skill_proposal` (`artifact_id` — `proposal_id`). Уведомление не содержит
+текста файлов памяти, полей скилла или rationale и не создаётся для
+`no_changes`, ошибок, конфликтов, паузы и удалённого аккаунта.
 
 ## Сценарии и запросы
 
-- `NotificationService.publish(user_id, kind, artifact_id)` — создать событие;
-  при выключенном флаге ничего не пишет и возвращает `None`.
+- `NotificationService.publish(user_id, kind, artifact_id, notification_id=None)` —
+  создать событие; при выключенном флаге ничего не пишет и возвращает `None`;
+  триггеры передают детерминированный `notification_id` (`trigger-awaiting-<run>`,
+  `trigger-paused-<trigger>-<run>`, `trigger-budget-<trigger>-<local_date>`),
+  поэтому повтор не создаёт дубль. Для `skill.proposal_ready` и
+  `skill.auto_applied` id детерминированы как `skill-proposal-<proposal_id>` и
+  `skill-auto-applied-<proposal_id>`; сбой публикации после commit фиксируется
+  `ERROR` и не откатывает предложение/применение.
 - `NotificationService.mark_read` / `mark_all_read` — идемпотентные отметки;
   чужой идентификатор не отмечается и не подтверждает существование записи.
 - `ListNotificationsQuery` — страница от новых к старым с курсором
@@ -56,6 +66,10 @@ notification_id DESC)` для списка и частичный `(user_id) WHER
 идемпотентного повтора. Публикация `memory.updated` использует детерминированный
 `notification_id='memory-revision-<revision_id>'` и выполняется после commit
 активации; сбой уведомления логируется `ERROR` и не откатывает ревизию.
+Миграция `349_skill_curator` добавляет виды `skill.proposal_ready`/
+`skill.auto_applied` и артефакт `skill_proposal` в те же CHECK-ограничения;
+миграция `348_user_triggers` добавляет виды `trigger.*` и артефакт
+`user_trigger`.
 Очистка — `maintenance.purge_expired_notifications` (30 дней,
 advisory-lock 72401/15), при отсутствии `pg_cron` вызывается вручную.
 

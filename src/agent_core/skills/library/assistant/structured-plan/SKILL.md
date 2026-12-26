@@ -2,7 +2,7 @@
 name: structured-plan
 description: "Разложение задачи на проверяемые шаги через write_todos: один шаг — один результат, критерий проверки до работы, честный итог с ограничениями. Используй, когда задача требует более двух действий или нескольких источников."
 metadata:
-  include_tools: fetch_public_document propose_memory_note search_memory search_public_web
+  include_tools: fetch_public_document propose_memory_note search_memory search_public_web session_search
 ---
 
 # Структурированный план задачи
@@ -42,6 +42,8 @@ metadata:
 - `fetch_public_document` — прочитать выбранную публичную страницу целиком.
 - `propose_memory_note` — предложить заметку в inbox памяти; она не становится
   фактом памяти до решения пользователя.
+- `session_search` — найти диалоги по названию (только заголовки, без
+  содержимого сообщений); пустой результат не значит, что диалогов нет.
 
 ## Итог
 

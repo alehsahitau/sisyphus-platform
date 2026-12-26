@@ -42,6 +42,10 @@ type SubAgentIsolationMode = Literal['isolated', 'fork']
 #: Явный профиль сборки middleware для специализированных субагентов (вместо копирования родителя).
 type SubAgentMiddlewareProfile = Literal['subagent', 'reviewer']
 
+#: Режим хвоста после суммаризации: `lean` ограничивает дословный хвост бюджетом
+#: токенов и сокращает старые `ToolMessage`, `legacy` сохраняет прежнее поведение.
+type TailMode = Literal['legacy', 'lean']
+
 #: Политика записи checkpoint LangGraph: `sync` ждёт до следующего шага, `async` пишет фоном,
 #: `exit` сохраняет только при завершении.
 type CheckpointDurability = Literal['async', 'sync', 'exit']
@@ -220,7 +224,7 @@ class CapabilityDefaults(ConfigSection):
     summarization_keep_fraction: float = Field(default=0.15, gt=0, lt=1)
     summarization_truncate_args: bool = True
     context_editing: bool = True
-    context_editing_trigger_fraction: float = Field(default=0.55, gt=0, lt=1)
+    context_editing_trigger_fraction: float = Field(default=0.35, gt=0, lt=1)
     context_editing_keep: int = Field(default=3, ge=1)
     context_editing_clear_tool_inputs: bool = True
     model_call_limit: int | None = Field(default=100, gt=0)
@@ -382,6 +386,15 @@ class AgentCapabilities(CapabilityDefaults):
             `AgentRuntimeConfig.critical_rubric_enabled`.
         subagents: Спеки саб-агентов (`SubAgentSpec`).
         extra_middleware: Готовые middleware, добавляемые в стек агента.
+        tail_mode: Режим дословного хвоста после сжатия (`lean` по умолчанию).
+        min_tail_user_messages: Минимум последних реальных `HumanMessage`, которые
+            `lean`-хвост оставляет дословно даже сверх токенного бюджета.
+        memory_flush_enabled: Разрешать тихий pre-compaction flush в inbox памяти
+            при наличии `MiddlewareDependencies.memory_flush`.
+        memory_flush_lead_fraction: Насколько раньше порога суммаризации (доля окна)
+            срабатывает memoryFlush.
+        prepare_ahead_enabled: Опционально готовить черновик сводки заранее
+            (фоново, дефолт выключен; применяется только при неизменном диапазоне).
     """
 
     model_config = ConfigDict(**SpecModel.model_config)
@@ -403,6 +416,11 @@ class AgentCapabilities(CapabilityDefaults):
     critical_rubric: CriticalRubricPolicy | None = None
     subagents: tuple[SubAgentSpec, ...] = ()
     extra_middleware: tuple[Any, ...] = ()
+    tail_mode: TailMode = 'lean'
+    min_tail_user_messages: int = Field(default=2, ge=1)
+    memory_flush_enabled: bool = True
+    memory_flush_lead_fraction: float = Field(default=0.05, ge=0, lt=1)
+    prepare_ahead_enabled: bool = False
 
     @field_validator('skills', 'memory')
     @classmethod

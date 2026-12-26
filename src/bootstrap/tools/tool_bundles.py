@@ -22,16 +22,18 @@ BUNDLES: dict[str, tuple[str, ...]] = {
         'search_public_web',
         'search_memory',
         'propose_memory_note',
+        'session_search',
     ),
     # Поддержка намеренно не получает память, профиль и веб-поиск.
     'support_assistant': (
         'search_product_docs',
         'get_run_diagnostics',
     ),
-    # Системный агент исследования: только публичный веб, без памяти и записи.
+    # Системный агент исследования: только публичный веб и поиск диалогов, без памяти и записи.
     'research_assistant': (
         'fetch_public_document',
         'search_public_web',
+        'session_search',
     ),
 }
 

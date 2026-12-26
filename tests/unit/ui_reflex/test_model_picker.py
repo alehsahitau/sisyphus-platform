@@ -9,16 +9,21 @@ from types import SimpleNamespace
 from typing import Any
 
 import reflex as rx
+from tests.support.storage import InMemoryUserLLMProviderRepository
 
-from src.application.llm.dto import ModelOptionView
+from src.application.llm.capabilities import ALLOWED_REASONING_EFFORTS
+from src.application.llm.dto import AUTO_MODEL_ID, ModelOptionView
+from src.application.llm.service import UserLLMProviderService
 from src.ui_reflex.chat import models as chat_models
 from src.ui_reflex.chat.composer import _mode_menu, _model_option_row
 from src.ui_reflex.chat.models import (
     REASONING_ORDER,
     available_reasoning_levels,
+    compact_selected_model_label,
     format_context_window,
     load_model_options,
     model_capabilities_text,
+    model_labels,
     model_option_meta,
     model_option_views,
     normalize_reasoning,
@@ -28,6 +33,7 @@ from src.ui_reflex.chat.models import (
     select_model_by_label,
     select_reasoning,
     selected_model_capabilities,
+    selected_model_label,
     set_selected_model,
 )
 from src.ui_reflex.chat.state import ChatState
@@ -87,7 +93,7 @@ class _Service:
 
 
 class _Container:
-    def __init__(self, service: _Service) -> None:
+    def __init__(self, service: Any) -> None:
         self.user_llm_service = service
 
 
@@ -109,6 +115,149 @@ def _option(**overrides: Any) -> dict[str, Any]:
     }
     option.update(overrides)
     return option
+
+
+def _auto_option() -> dict[str, Any]:
+    """Сериализованная синтетическая auto-опция, как её присылает сервис."""
+    return _option(
+        id=AUTO_MODEL_ID,
+        label=AUTO_MODEL_ID,
+        preferred='',
+        brand='',
+        context_window=None,
+        vision=None,
+        tools=None,
+        reasoning_supported=True,
+        reasoning_levels=['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+        reasoning_default='auto',
+        reasoning_toggle=False,
+        reasoning_budget=None,
+        reasoning_source='',
+    )
+
+
+async def test_auto_model_option_comes_from_service_with_localized_label_and_hint() -> None:
+    """Сервис отдаёт auto-опцию, а UI показывает локализованную подпись и честную подсказку."""
+    # Arrange
+    service = UserLLMProviderService(
+        repository=InMemoryUserLLMProviderRepository(),
+        builtin_models={'ollama': 'qwen3:8b'},
+        auto_model_enabled=True,
+    )
+    view = _View()
+
+    # Act
+    await load_model_options(view, _Container(service), user_id='usr-1', locale='ru')
+
+    # Assert
+    assert view.selected_model == AUTO_MODEL_ID
+    assert view.model_options[0]['id'] == AUTO_MODEL_ID
+    ru_view = model_option_views(view.model_options, 'ru')[0]
+    en_view = model_option_views(view.model_options, 'en')[0]
+    assert ru_view['label'] == resolve('chat.model_auto', 'ru') == 'Лучший (авто)'
+    assert ru_view['value'] == ru_view['label']
+    assert ru_view['brand'] == ''
+    assert ru_view['meta'] == resolve('chat.model_auto_hint', 'ru')
+    assert ru_view['capabilities'] == resolve('chat.model_auto_hint', 'ru')
+    assert en_view['label'] == resolve('chat.model_auto', 'en') == 'Best (auto)'
+    assert en_view['value'] == 'Best (auto)'
+    assert en_view['meta'] == resolve('chat.model_auto_hint', 'en')
+    assert en_view['capabilities'] == resolve('chat.model_auto_hint', 'en')
+    assert model_labels(view.model_options, 'ru')[0] == 'Лучший (авто)'
+    assert selected_model_label(view.model_options, AUTO_MODEL_ID, 'ru') == 'Лучший (авто)'
+    assert compact_selected_model_label(view.model_options, AUTO_MODEL_ID, 'ru') == 'Лучший (авто)'
+    levels = available_reasoning_levels(view.model_options, AUTO_MODEL_ID)
+    assert levels[0] == 'auto'
+    assert set(levels) == ALLOWED_REASONING_EFFORTS
+    labels = reasoning_labels_for(view.model_options, AUTO_MODEL_ID, 'en')
+    assert labels[0] == 'Auto'
+    assert len(labels) == len(levels)
+
+
+def test_state_auto_model_sends_auto_mode_and_keeps_reasoning_choice() -> None:
+    """Выбранный «Лучший (авто)» уходит в `modes.model`, reasoning нормализуется."""
+    # Arrange
+    state = _chat()
+    state.locale = 'ru'
+    state.model_options = [_auto_option()]
+    state.selected_model = AUTO_MODEL_ID
+    state.selected_reasoning = 'auto'
+
+    # Act / Assert
+    assert state.selected_model_label == 'Лучший (авто)'
+    assert state.selected_model_compact_label == 'Лучший (авто)'
+    assert state.selected_model_capabilities == resolve('chat.model_auto_hint', 'ru')
+    assert state.reasoning_order[0] == 'auto'
+    assert set(state.reasoning_order) == ALLOWED_REASONING_EFFORTS
+    assert state.reasoning_labels[0] == resolve('chat.reasoning_auto', 'ru')
+    assert 'Высокая' in state.reasoning_labels
+    assert state._turn_modes() == {'model': AUTO_MODEL_ID, 'reasoning': 'auto'}
+
+    state.select_reasoning_label('Высокая')
+    assert state.selected_reasoning == 'high'
+    assert state._turn_modes()['reasoning'] == 'high'
+    state.select_reasoning_label('Авто')
+    assert state._turn_modes()['reasoning'] == 'auto'
+
+
+def test_auto_model_selection_by_localized_label_marks_manual_and_survives_locale_switch() -> None:
+    """Подпись auto выбирается по локализованному тексту и переводится при смене языка."""
+    # Arrange
+    state = _chat()
+    state.locale = 'ru'
+    state.model_options = [_auto_option(), _option()]
+    state.selected_model = 'qwen:qwen3'
+    state.model_manual = False
+    state.selected_reasoning = 'high'
+
+    # Act
+    state.select_model_label('Лучший (авто)')
+
+    # Assert
+    assert state.selected_model == AUTO_MODEL_ID
+    assert state.model_manual is True
+    assert state.selected_reasoning == 'high'
+    assert state._turn_modes() == {'model': AUTO_MODEL_ID, 'reasoning': 'high'}
+
+    state.locale = 'en'
+    assert state.selected_model_label == 'Best (auto)'
+    state.select_model_label('Best (auto)')
+    assert state.selected_model == AUTO_MODEL_ID
+
+
+async def test_auto_model_choice_survives_catalog_reload() -> None:
+    """Ручной выбор auto не сбрасывается на preferred-модель провайдера."""
+    # Arrange
+    view = _View()
+    view.model_options = [_auto_option(), _option()]
+    view.selected_model = AUTO_MODEL_ID
+    view.model_manual = True
+    view.selected_reasoning = 'high'
+
+    # Act
+    await load_model_options(view, _Container(_Service([_auto_option(), _option()])), user_id='usr-1', locale='ru')
+
+    # Assert
+    assert view.selected_model == AUTO_MODEL_ID
+    assert view.selected_reasoning == 'high'
+
+
+async def test_auto_model_falls_back_when_option_disappears() -> None:
+    """Выключат gearshift — сохранённый auto заменяется preferred/first."""
+    # Arrange
+    view = _View()
+    view.model_options = [_auto_option()]
+    view.selected_model = AUTO_MODEL_ID
+    view.model_manual = True
+    view.selected_reasoning = 'high'
+    fallback = _option(id='qwen:qwen3', reasoning_levels=['low'])
+
+    # Act
+    await load_model_options(view, _Container(_Service([fallback])), user_id='usr-1', locale='ru')
+
+    # Assert
+    assert view.selected_model == 'qwen:qwen3'
+    assert view.selected_reasoning == 'auto'
 
 
 async def test_load_model_options_serializes_capabilities_as_json_primitives() -> None:
@@ -433,6 +582,8 @@ def test_brand_icons_are_local_monochrome_svgs_with_generic_fallback() -> None:
 def test_new_catalog_keys_have_ru_en_parity() -> None:
     """Новые ключи reasoning/model_caps/fork есть в обеих локалях."""
     keys = [
+        'chat.model_auto',
+        'chat.model_auto_hint',
         *(f'chat.reasoning_{value}' for value in ('auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')),
         *(
             f'chat.caps.{name}'

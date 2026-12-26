@@ -30,6 +30,8 @@ from src.application.errors import (
 )
 from src.application.events import RunStatus
 from src.application.llm.capabilities import capability_supports_level
+from src.application.runs.gearshift import apply_gearshift
+from src.application.runs.policy import normalize_required_credentials
 from src.application.shared.dto import SelectionRequest, SelectionResult, SubmitTurnCommand
 
 if TYPE_CHECKING:
@@ -41,7 +43,13 @@ if TYPE_CHECKING:
     from src.application.llm.service import UserLLMProviderService
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
-    from src.application.runs.ports import RequiredCredentialsResolverPort, TurnAcceptUnitOfWorkPort
+    from src.application.runs.ports import (
+        GearshiftResolverPort,
+        RequiredCredentialsResolverPort,
+        TurnAcceptUnitOfWorkPort,
+    )
+    from src.application.secrets.dto import RunSecretRef
+    from src.application.secrets.ports import UserSecretRefsPort
     from src.application.shared.observability import TraceContextFactory
 
 # Прикладной слой не импортирует `src.infrastructure`, поэтому здесь стандартный
@@ -98,9 +106,10 @@ def command_fingerprint(command: SubmitTurnCommand, *, agent_id: str) -> str:
 
     Хэшируется структурная часть после серверного резолвера: разговор, контекст,
     разрешённый агент, текст хода, команда, режимы, профиль и подсказка сессии.
-    `run_secrets` намеренно исключены: это кратковременные ключи MCP, а не
-    идентичность команды, и они не должны попадать даже в хэш. `user_id` и
-    `user_role` тоже не входят: это владелец и ACL, а не содержимое хода.
+    Ссылки секретов намеренно исключены: это непрозрачные Credential-ссылки
+    Vault, а не идентичность команды, и они не должны попадать даже в хэш.
+    `user_id` и `user_role` тоже не входят: это владелец и ACL, а не
+    содержимое хода.
 
     Вызывающий код считает хэш только при непустом `idempotency_key`: без ключа
     связывать содержимое не с чем, а лишняя производная от текста не нужна.
@@ -271,9 +280,11 @@ class AcceptTurnUseCase:
         conversations: ConversationRepositoryPort | None = None,
         credentials: RequiredCredentialsResolverPort | None = None,
         model_capabilities: UserLLMProviderService | None = None,
+        secrets: UserSecretRefsPort | None = None,
         trace_context: TraceContextFactory | None = None,
         trace_parent_provider: Callable[[], str | None] | None = None,
         trace_id_provider: Callable[[], str | None] | None = None,
+        gearshift: GearshiftResolverPort | None = None,
     ) -> None:
         """Собрать сценарий.
 
@@ -289,11 +300,15 @@ class AcceptTurnUseCase:
             credentials: Вывод несекретных имён ключей для resume; при `None` пусто.
             model_capabilities: Каталог метаданных моделей для проверки явного
                 уровня reasoning; при `None` проверка не выполняется.
+            secrets: Secret Vault service для снимка непрозрачных `secret_refs`
+                владельца; при `None` снимок пуст.
             trace_context: Фабрика спана/лог-контекста приёма; `None` — без трейсинга.
             trace_parent_provider: Источник W3C traceparent активного accept-спана
                 (composition root); снимок сохраняется в `app.runs.trace_parent`.
             trace_id_provider: Источник trace_id активного accept-спана; снимок
                 сохраняется в `app.runs.trace_id` без перезаписи при resume.
+            gearshift: Резолвер начальной передачи CognitiveGearshift для auto
+                модели/reasoning; при `None` остаётся baseline-выбор.
         """
         self._preparer = TurnPreparer(selection=selection)
         self._runs = runs
@@ -303,9 +318,11 @@ class AcceptTurnUseCase:
         self._conversations = conversations
         self._credentials = credentials
         self._model_capabilities = model_capabilities
+        self._secrets = secrets
         self._trace_context = trace_context
         self._trace_parent_provider = trace_parent_provider
         self._trace_id_provider = trace_id_provider
+        self._gearshift = gearshift
 
     async def _validate_reasoning(self, selection: SelectionResult) -> None:
         """Проверить явный reasoning по метаданным выбранной модели."""
@@ -320,6 +337,24 @@ class AcceptTurnUseCase:
         except Exception as exc:  # noqa: BLE001 - метаданные ключей не должны блокировать приём
             _log.warning(
                 'не удалось определить требуемые ключи запуска',
+                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+            )
+            return ()
+
+    async def _secret_refs(self, *, user_id: str) -> tuple[RunSecretRef, ...]:
+        """Снять непрозрачные ссылки Secret Vault владельца; сбой не блокирует приём."""
+        if self._secrets is None:
+            return ()
+        from src.domain.secrets_vault import SecretScope  # noqa: PLC0415 - нужен только на приёме
+
+        try:
+            return await self._secrets.refs_for_user(
+                user_id,
+                scopes=(SecretScope.LLM_PROVIDER, SecretScope.USER_MCP),
+            )
+        except Exception as exc:  # noqa: BLE001 - снимок ссылок не должен блокировать приём
+            _log.warning(
+                'не удалось снять ссылки секретов запуска',
                 extra={'user_id': user_id, 'error_type': type(exc).__name__},
             )
             return ()
@@ -431,12 +466,6 @@ class AcceptTurnUseCase:
                 details={'execution_mode': self._execution_mode},
             )
         selection = self._preparer.prepare(command)
-        await self._validate_reasoning(selection)
-        fingerprint = _fingerprint_for_idempotent(command, agent_id=selection.agent_id)
-        required = await self._required_credentials(user_id=command.user_id, provider=selection.provider)
-        conversation_kind = (
-            CONVERSATION_KIND_RESEARCH if command.execution_class == 'research' else CONVERSATION_KIND_CHAT
-        )
         record = self._runs.prepare_accept(
             conversation_id=command.conversation_id,
             thread_id=command.thread_id,
@@ -448,7 +477,33 @@ class AcceptTurnUseCase:
             reasoning=selection.reasoning_effort,
             goal_id=command.goal_id,
             execution_class=command.execution_class,
-            required_credentials=required,
+            required_credentials=(),
+            requested_model=selection.requested_model,
+            requested_reasoning=selection.requested_reasoning,
+            gearshift_gear='',
+        )
+        applied = await apply_gearshift(
+            resolver=self._gearshift,
+            selection=selection,
+            run_id=record.run_id,
+            prompt=command.prompt,
+        )
+        selection = applied.selection
+        record = replace(
+            record,
+            provider=selection.provider,
+            model=selection.model,
+            reasoning=selection.reasoning_effort,
+            gearshift_gear=applied.gear,
+        )
+        if (selection.requested_reasoning or '').strip().lower() != 'auto':
+            await self._validate_reasoning(selection)
+        fingerprint = _fingerprint_for_idempotent(command, agent_id=selection.agent_id)
+        required = await self._required_credentials(user_id=command.user_id, provider=selection.provider)
+        record = replace(record, required_credentials=normalize_required_credentials(required))
+        secret_refs = await self._secret_refs(user_id=command.user_id)
+        conversation_kind = (
+            CONVERSATION_KIND_RESEARCH if command.execution_class == 'research' else CONVERSATION_KIND_CHAT
         )
         trace_scope = (
             self._trace_context(
@@ -472,6 +527,7 @@ class AcceptTurnUseCase:
                 record=correlated,
                 fingerprint=fingerprint,
                 conversation_kind=conversation_kind,
+                secret_refs=secret_refs,
             )
             if created:
                 _log.info(
@@ -482,12 +538,21 @@ class AcceptTurnUseCase:
                         'agent': selection.agent_id,
                         'selection_source': selection.source.value,
                         'user_id': command.user_id,
+                        'gearshift_gear': applied.gear,
+                        'gearshift_fallback': applied.fallback,
+                        'gearshift_reason': applied.reason,
                     },
                 )
             else:
                 _log.info(
                     'повторная команда: возвращён существующий запуск',
-                    extra={'run_id': stored.run_id, 'conversation_id': command.conversation_id},
+                    extra={
+                        'run_id': stored.run_id,
+                        'conversation_id': command.conversation_id,
+                        'gearshift_gear': applied.gear,
+                        'gearshift_fallback': applied.fallback,
+                        'gearshift_reason': applied.reason,
+                    },
                 )
         return stored
 
@@ -498,6 +563,7 @@ class AcceptTurnUseCase:
         record: RunRecord,
         fingerprint: str | None,
         conversation_kind: str,
+        secret_refs: tuple[RunSecretRef, ...],
     ) -> tuple[RunRecord, bool]:
         """Зафиксировать запуск, вход и сообщение одной транзакцией приёма."""
         stored: RunRecord | None = None
@@ -512,7 +578,7 @@ class AcceptTurnUseCase:
                 stored, created = await tx.runs.accept_with_input(
                     run=record,
                     prompt=command.prompt,
-                    secrets=command.run_secrets,
+                    secret_refs=secret_refs,
                     fingerprint=fingerprint,
                 )
                 if stored.status is RunStatus.ACCEPTED and self._history is not None:

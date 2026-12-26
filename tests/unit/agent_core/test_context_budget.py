@@ -232,7 +232,7 @@ def test_context_editing_installed_after_summarization_and_before_hitl() -> None
     editing = cast('Any', stack[editing_index])
     edit = editing.edits[0]
     assert isinstance(edit, ClearToolUsesEdit)
-    assert edit.trigger == max(1, int(8192 * 0.55))
+    assert edit.trigger == max(1, int(8192 * 0.35))
     assert edit.keep == 3
     assert edit.clear_tool_inputs is True
     assert tuple(edit.exclude_tools) == ('approval_tool',)
@@ -394,7 +394,7 @@ def test_explicit_context_window_overrides_profile_and_uses_shared_counter() -> 
     assert summary._lc_helper.keep == ('tokens', 1500)
     assert summary._truncate_args_trigger == ('tokens', 8000)
     assert summary._truncate_args_keep == ('tokens', 1500)
-    assert editing.edits[0].trigger == 5500
+    assert editing.edits[0].trigger == 3500
     assert summary.token_counter is editing.token_counter
     assert model.profile == {'max_input_tokens': 8192}
 

@@ -19,6 +19,8 @@ _NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 _RUNS_DIR = Path('src/infrastructure/persistence/runs')
 _MIGRATION = Path('db/migrations/272_run_metrics_timing/010_run_metrics_timing.sql')
 _PREVIOUS = Path('db/migrations/271_run_status_indexes/010_run_status_indexes.sql')
+_CACHE_MIGRATION = Path('db/migrations/342_run_metrics_prompt_cache/010_run_metrics_prompt_cache.sql')
+_CACHE_PREVIOUS = Path('db/migrations/340_memory_v1_drop/010_drop_memory_v1.sql')
 
 
 class _Cursor:
@@ -45,6 +47,8 @@ def _metrics(**overrides: Any) -> RunMetrics:
         'input_tokens': 10,
         'output_tokens': 5,
         'total_tokens': 15,
+        'cache_read_tokens': 6,
+        'cache_creation_tokens': 4,
         'cost_usd': 0.001,
         'degraded_reason': None,
         'queue_wait_ms': 200,
@@ -85,6 +89,20 @@ def test_new_migration_sorts_after_271_and_adds_timing_columns() -> None:
     assert 'checkpoint_bytes BIGINT' in sql
 
 
+def test_cache_migration_sorts_after_340_and_adds_metric_columns() -> None:
+    """Миграция 342 идёт после 340 и добавляет cache-метрики с ограничениями."""
+    files = sorted(path.as_posix() for path in Path('db/migrations').glob('*/*.sql'))
+    sql = _CACHE_MIGRATION.read_text(encoding='utf-8')
+
+    assert _CACHE_MIGRATION.as_posix() in files
+    assert files.index(_CACHE_MIGRATION.as_posix()) > files.index(_CACHE_PREVIOUS.as_posix())
+    for column in ('cache_read_tokens', 'cache_creation_tokens', 'cache_hit_ratio'):
+        assert f'ADD COLUMN IF NOT EXISTS {column}' in sql
+    assert 'cache_read_tokens BIGINT NOT NULL DEFAULT 0' in sql
+    assert 'cache_creation_tokens BIGINT NOT NULL DEFAULT 0' in sql
+    assert 'cache_hit_ratio DOUBLE PRECISION NOT NULL DEFAULT 0' in sql
+
+
 async def test_upsert_run_metrics_writes_all_columns_and_summary_variant() -> None:
     """Общий upsert передаёт новые метрики; summary-вариант обновляет только сводку."""
     cursor = _Cursor()
@@ -98,14 +116,26 @@ async def test_upsert_run_metrics_writes_all_columns_and_summary_variant() -> No
     summary_sql, summary_params = cursor.queries[1]
     assert full_sql == UPSERT_RUN_METRICS_SQL
     assert summary_sql == UPSERT_RUN_METRICS_SUMMARY_SQL
-    for column in ('claim_latency_ms', 'finalize_ms', 'checkpoint_ms', 'checkpoint_bytes'):
+    for column in (
+        'claim_latency_ms',
+        'finalize_ms',
+        'checkpoint_ms',
+        'checkpoint_bytes',
+        'cache_read_tokens',
+        'cache_creation_tokens',
+        'cache_hit_ratio',
+    ):
         assert column in full_sql
     assert 'claim_latency_ms = EXCLUDED.claim_latency_ms' in full_sql
-    assert 'claim_latency_ms' not in summary_sql.split('ON CONFLICT', maxsplit=1)[1]
-    assert len(full_params) == 20
+    assert 'cache_hit_ratio = EXCLUDED.cache_hit_ratio' in full_sql
+    summary_update = summary_sql.split('ON CONFLICT', maxsplit=1)[1]
+    assert 'claim_latency_ms' not in summary_update
+    assert 'cache_read_tokens' not in summary_update
+    assert len(full_params) == 23
     assert summary_params == full_params
     assert full_params[10] == _NOW
     assert full_params[15:19] == (12, 34, None, 2048)
+    assert full_params[19:22] == (6, 4, 0.6)
     assert full_params[-1] == 'run-1'
 
 
@@ -123,5 +153,5 @@ async def test_full_upsert_measures_checkpoint_bytes_in_statement() -> None:
     for table in ('langgraph.checkpoints', 'langgraph.checkpoint_blobs', 'langgraph.checkpoint_writes'):
         assert table in sql
     assert 'r.thread_id' in sql
-    assert params[-2] is None
+    assert params[18] is None
     assert 'langgraph.' not in UPSERT_RUN_METRICS_SUMMARY_SQL

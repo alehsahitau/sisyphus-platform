@@ -45,6 +45,7 @@ def format_safe_tool_error(
     *,
     mask_errors: bool = True,
     include_detail: bool = True,
+    redactor: Callable[[str], str] | None = None,
 ) -> str:
     """Сформировать безопасное описание ошибки инструмента без утечки секретов и PII.
 
@@ -54,6 +55,9 @@ def format_safe_tool_error(
         mask_errors: Прогонять ли текст ошибки через `mask_text`.
         include_detail: Включать ли замаскированный текст исключения (если `False`,
             возвращается только имя класса исключения).
+        redactor: Узкий редактирующий вызов из composition root: заменяет
+            известные значения секретов запуска на маску до логирования и
+            возврата в `ToolMessage`.
 
     Returns:
         Безопасная строка для `ToolMessage(status='error')`.
@@ -71,8 +75,10 @@ def format_safe_tool_error(
             'Проверьте входные аргументы или выберите альтернативный шаг.'
         )
 
-    # mask → truncate: обрезка до маскирования может разрезать ключ/email и обойти regex.
+    # mask → redactor → truncate: обрезка до маскирования может разрезать ключ/email и обойти regex.
     detail = mask_text(str(exc).strip()) if mask_errors else str(exc).strip()
+    if redactor is not None:
+        detail = redactor(detail)
     raw_detail = detail[:_MAX_ERROR_DETAIL_CHARS]
     safe_detail = raw_detail
     _log.warning(
@@ -107,6 +113,7 @@ def create_tool_error_middleware(
     tools: Sequence[BaseTool | str] | None = None,
     mask_errors: bool = True,
     include_detail: bool = True,
+    redactor: Callable[[str], str] | None = None,
 ) -> ToolErrorMiddleware[Any, Any]:
     """Создать новый экземпляр `ToolErrorMiddleware` с явным внедрением обработчиков.
 
@@ -122,24 +129,35 @@ def create_tool_error_middleware(
             при `None` применяется ко всем инструментам агента.
         mask_errors: Маскировать ли секреты и PII в тексте ошибки дефолтного обработчика.
         include_detail: Включать ли текст ошибки (после маскирования) в `ToolMessage`.
+        redactor: Узкий редактирующий вызов из composition root для известных
+            значений секретов текущего запуска.
 
     Returns:
         Новый экземпляр `ToolErrorMiddleware`.
     """
 
+    def _redact(text: str) -> str:
+        return redactor(text) if redactor is not None else text
+
     def _sync_handler(exc: Exception, req: ToolCallRequest) -> str | list[ContentBlock] | None:
         if on_error is not None:
             out = on_error(exc, req)
-            if isinstance(out, str) and mask_errors:
-                return mask_text(out)
+            if isinstance(out, str):
+                return _redact(mask_text(out) if mask_errors else out)
             return out
-        return format_safe_tool_error(exc, req, mask_errors=mask_errors, include_detail=include_detail)
+        return format_safe_tool_error(
+            exc,
+            req,
+            mask_errors=mask_errors,
+            include_detail=include_detail,
+            redactor=redactor,
+        )
 
     async def _async_handler(exc: Exception, req: ToolCallRequest) -> str | list[ContentBlock] | None:
         if aon_error is not None:
             out = await aon_error(exc, req)
-            if isinstance(out, str) and mask_errors:
-                return mask_text(out)
+            if isinstance(out, str):
+                return _redact(mask_text(out) if mask_errors else out)
             return out
         return _sync_handler(exc, req)
 

@@ -35,14 +35,13 @@ def test_fingerprint_is_stable_and_content_addressed() -> None:
     assert first != changed
 
 
-def test_fingerprint_ignores_secrets_and_canonicalizes_modes() -> None:
-    """Секреты не хэшируются, а порядок `modes` не создаёт ложный конфликт."""
-    base = _command(run_secrets={'srv-1': 'token-a'}, modes={'agent': _AGENT, 'model': 'm1'})
-    other_secret = replace(base, run_secrets={'srv-1': 'token-b'})
+def test_fingerprint_canonicalizes_modes_without_secret_fields() -> None:
+    """Порядок `modes` не создаёт ложный конфликт, а секретов в команде нет."""
+    base = _command(modes={'agent': _AGENT, 'model': 'm1'})
     reordered = replace(base, modes={'model': 'm1', 'agent': _AGENT})
 
-    assert command_fingerprint(base, agent_id=_AGENT) == command_fingerprint(other_secret, agent_id=_AGENT)
     assert command_fingerprint(base, agent_id=_AGENT) == command_fingerprint(reordered, agent_id=_AGENT)
+    assert not hasattr(base, 'run_secrets')
 
 
 def test_fingerprint_covers_resolved_agent_and_command() -> None:

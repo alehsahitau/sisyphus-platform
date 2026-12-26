@@ -81,6 +81,18 @@ def _literal(value: Any) -> Any:
     return getattr(value, '_var_value', value)
 
 
+def _render_nodes(node: Any) -> list[dict[str, Any]]:
+    """Плоский список узлов рендера для структурных проверок props."""
+    if not isinstance(node, dict):
+        return []
+    found = [node]
+    for child in node.get('children', []) or []:
+        found.extend(_render_nodes(child))
+    for branch in ('true_value', 'false_value'):
+        found.extend(_render_nodes(node.get(branch)))
+    return found
+
+
 @pytest.mark.parametrize('palette', get_args(Palette))
 def test_palette_supported_by_installed_reflex(palette: Palette) -> None:
     """Каждая палитра токенов разрешается установленной версией Reflex."""
@@ -244,7 +256,9 @@ def test_motion_stylesheet_is_wired_and_respects_reduced_motion() -> None:
     assert 'animation: none' in reduced
     assert '64px' not in motion
     assert '8px' not in motion
-    assert 'var(--sis-size-composer)' in motion
+    # Кнопка «Вниз» больше не отсчитывается от дока композера.
+    assert 'var(--sis-size-composer)' not in motion
+    assert '--sis-composer-offset' not in motion
     assert 'var(--sis-space-sm)' in motion
 
 
@@ -635,9 +649,26 @@ def test_markdown_style_covers_wide_content() -> None:
     assert style['font_size'] == ui.typography.markdown_font_size
     assert style['table']['overflow_x'] == 'auto'
     assert style['table']['display'] == 'block'
+    assert style['table']['max_width'] == '100%'
     assert style['th']['border'].startswith('1px solid')
+    assert style['th']['background'] == TOKENS.surface_muted_bg
+    assert style['th']['font_weight'] == '600'
+    assert style['th']['padding'] == '0.5em 0.75em'
+    assert style['td']['padding'] == '0.5em 0.75em'
     assert style['a']['color'] == TOKENS.accent_text
     assert style['blockquote']['border_left'].startswith('3px solid')
+
+
+def test_markdown_lists_keep_browser_markers() -> None:
+    """Reset Reflex снимал маркеры списков; список снова рисует disc/decimal снаружи."""
+    mapping = markdown_component_map(UiConfig())
+    unordered = mapping['ul']('пункт')
+    ordered = mapping['ol']('пункт')
+
+    assert _literal(unordered.style['listStyleType']) == 'disc'
+    assert _literal(unordered.style['listStylePosition']) == 'outside'
+    assert _literal(ordered.style['listStyleType']) == 'decimal'
+    assert _literal(ordered.style['listStylePosition']) == 'outside'
 
 
 def test_markdown_style_normalizes_headings() -> None:
@@ -656,15 +687,52 @@ def test_markdown_style_normalizes_headings() -> None:
 
 
 def test_markdown_component_map_keeps_code_block() -> None:
-    """Переопределяются только теги с мешающими inline-отступами."""
+    """Fenced code получает шапку, язык и копирование; сырой HTML не включается."""
     ui = UiConfig()
     mapping = markdown_component_map(ui)
     paragraph = mapping['p']('текст')
+    fenced = mapping['pre']('print(1)', language='python')
+    nodes = _render_nodes(fenced.render())
+    highlighter = next(node for node in nodes if node.get('name') == 'SyntaxHighlighter')
+    highlighter_props = ' '.join(str(prop) for prop in highlighter['props'])
+    copy = next(node for node in nodes if any('data-code-copy' in str(prop) for prop in node.get('props', [])))
+    copy_props = ' '.join(str(prop) for prop in copy['props'])
+    markdown = rx.markdown(
+        '```python\nprint(1)\n```',
+        use_raw=False,
+        component_map=mapping,
+    )
 
-    assert {'p', 'ul', 'ol', 'li', 'code'} <= set(mapping)
-    assert 'pre' not in mapping
+    assert {'p', 'ul', 'ol', 'li', 'code', 'pre'} <= set(mapping)
     assert _literal(paragraph.style['marginBottom']) == ui.typography.paragraph_spacing
     assert _literal(mapping['li']('пункт').style['marginBottom']) == '0.25em'
+    assert 'wrapLongLines:true' in highlighter_props
+    assert 'language:' in highlighter_props
+    assert 'python' in highlighter_props
+    assert 'writeText' in copy_props
+    assert 'print(1)' in copy_props
+    assert 'data-code-copy' in copy_props
+    assert '"aria-label":' in copy_props
+    assert 'messages_rx_state' not in str(fenced.render())
+    assert 'toUpperCase' in str(fenced.render())
+    assert 'rehypeRaw' not in str(markdown.render())
+
+
+def test_markdown_fenced_code_handles_runtime_language_var() -> None:
+    """Шапка кода работает с `Var` языка и без языка оставляет fallback `text`."""
+    mapping = markdown_component_map(UiConfig())
+    value = rx.Var('children', _var_type=str)
+    language = rx.Var('_language', _var_type=str)
+    labelled = mapping['pre'](value, language=language)
+    plain = mapping['pre'](value, language='')
+    labelled_markup = str(labelled.render())
+    plain_highlighter = next(node for node in _render_nodes(plain.render()) if node.get('name') == 'SyntaxHighlighter')
+    plain_props = ' '.join(str(prop) for prop in plain_highlighter['props'])
+
+    assert '["writeText"](children)' in labelled_markup
+    assert '_language.toUpperCase()' in labelled_markup
+    assert '"text"' in plain_props
+    assert '["writeText"](children)' in str(plain.render())
 
 
 def test_shortcuts_asset_declares_dom_contract() -> None:

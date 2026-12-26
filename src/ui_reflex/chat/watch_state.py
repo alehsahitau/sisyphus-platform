@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from src.application.errors import ApplicationError
 from src.application.events import RunStatus
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.chat import feedback as chat_feedback, hitl as chat_hitl
+from src.ui_reflex.chat import feedback as chat_feedback, fork_groups as chat_fork_groups, hitl as chat_hitl
 from src.ui_reflex.chat.follow import BUSY_STATUSES
 from src.ui_reflex.chat.watcher import CONNECTED
 from src.ui_reflex.i18n import resolve
@@ -145,6 +145,7 @@ async def reload_history_messages(state: Any, container: Any, *, user_id: str) -
         'reflex: история перечитана',
         extra={'conversation_id': conversation_id, 'rows': len(rows), 'message_seq': message_seq},
     )
+    await chat_fork_groups.refresh_fork_groups(state, container, user_id)
     return True
 
 
@@ -276,6 +277,7 @@ async def attach_run(state: Any, container: Any, *, user_id: str, run_id: str) -
             state._detached_notice = False
             state.notice = ''
             state.notice_kind = 'info'
+        chat_fork_groups.stop_fork_groups_watch(state)
         if fresh:
             restart_stream(state, run_id)
             state._apply_snapshot(snapshot, cards)
@@ -361,6 +363,11 @@ async def restore_terminal(state: Any, container: Any, *, user_id: str) -> bool:
         if state._conversation_id != conversation_id:
             return False
         restore_terminal_view(state, run_state.terminal)
+    completed = run_state.terminal.run.status.value == RunStatus.COMPLETED.value
+    if completed:
+        await chat_fork_groups.watch_fork_groups_after_terminal(state, container, user_id)
+    else:
+        await chat_fork_groups.refresh_fork_groups(state, container, user_id)
     return True
 
 

@@ -67,6 +67,10 @@ _CHAT_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('open_conversation', ('conv-1',)),
     ('open_conversation_force', ('conv-1',)),
     ('delete_conversation', ('conv-1',)),
+    ('accept_fork_proposal', ('group-1',)),
+    ('dismiss_fork_proposal', ('group-1',)),
+    ('open_fork_branch', ('group-1', 'branch-1')),
+    ('poll_fork_groups', ()),
 ]
 
 _SUPPORT_CASES: list[tuple[str, tuple[Any, ...]]] = [
@@ -87,12 +91,14 @@ _NOTIFICATIONS_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('load_more_notifications', ()),
     ('navigate_notification', ('ntf-1',)),
     ('poll_notifications', ()),
+    ('on_notify_wake', ()),
     ('mark_all_notifications', ()),
 ]
 
 _GOALS_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('load_goals', ()),
     ('poll_goals', ()),
+    ('on_notify_wake', ()),
     ('create_goal', ()),
     ('start_goal', ('goal-1',)),
     ('accept_goal', ('goal-1',)),
@@ -104,6 +110,7 @@ _RESEARCH_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('load_research', ()),
     ('refresh_research', ()),
     ('poll_research', ()),
+    ('on_notify_wake', ()),
     ('start_research', ()),
     ('cancel_research', ('research-1',)),
     ('open_result', ('research-1',)),
@@ -151,7 +158,17 @@ _MEMORY_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('set_memory_update_paused', (True,)),
     ('request_memory_curation', ()),
     ('poll_memory_curation', ()),
+    ('on_notify_wake', ()),
     ('forget_all_memory', ()),
+    ('request_skill_curation', ()),
+    ('poll_skill_curation', ()),
+    ('select_memory_skill_proposal', ('proposal-1',)),
+    ('set_memory_skill_proposal_filter', ('pending',)),
+    ('retry_memory_skill_proposals', ()),
+    ('approve_memory_skill_proposal', ('proposal-1',)),
+    ('reject_memory_skill_proposal', ('proposal-1',)),
+    ('rollback_memory_skill_proposal', ('proposal-1',)),
+    ('save_memory_skill_proposal_edit', ()),
 ]
 
 _WORKSPACE_CASES: list[tuple[str, tuple[Any, ...]]] = [

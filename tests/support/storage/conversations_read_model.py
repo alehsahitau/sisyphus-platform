@@ -1,31 +1,56 @@
 """In-memory read-модель разговора для unit-контейнера и тестов.
 
-Повторяет контракт `ConversationReadModelPort` без SQL: state/snapshot/list
-собираются из тех же in-memory портов, что и запись. Снимок не транзакционен,
-но unit-контур детерминирован и однопоточен; согласованность SQL доказывает
-интеграционный тест.
+Повторяет контракт `ConversationReadModelPort` без SQL: state/snapshot/list/
+search собираются из тех же in-memory портов, что и запись. Снимок не
+транзакционен, но unit-контур детерминирован и однопоточен; согласованность SQL
+доказывает интеграционный тест.
 """
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from src.application.approvals.dto import ProposalStatus
 from src.application.conversations.dto import (
+    CONVERSATION_KIND_CHAT,
+    CONVERSATION_KIND_RESEARCH,
     ConversationState,
     ConversationSummary,
     RunRef,
+    SessionSearchHit,
 )
 from src.application.conversations.read_models import ConversationSnapshot
 
 if TYPE_CHECKING:
     from src.application.approvals.dto import Proposal
     from src.application.approvals.ports import ProposalRepositoryPort
-    from src.application.conversations.ports import ConversationRepositoryPort
     from src.application.runs.dto import RunEventRecord, RunRecord
     from src.application.runs.ports import RunEventStorePort, RunMessageQueuePort, RunRepositoryPort
+    from tests.support.storage.conversations_history_store import InMemoryConversationRepository
 
 __all__ = ['InMemoryConversationReadModel']
+
+
+def _like_pattern_to_regex(pattern: str) -> re.Pattern[str]:
+    """Перевести LIKE-шаблон с `ESCAPE '\\'` в regex для in-memory двойника."""
+    parts = ['^']
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == '\\' and index + 1 < len(pattern):
+            parts.append(re.escape(pattern[index + 1]))
+            index += 2
+            continue
+        if char == '%':
+            parts.append('.*')
+        elif char == '_':
+            parts.append('.')
+        else:
+            parts.append(re.escape(char))
+        index += 1
+    parts.append('$')
+    return re.compile(''.join(parts), re.IGNORECASE | re.DOTALL)
 
 
 class InMemoryConversationReadModel:
@@ -34,7 +59,7 @@ class InMemoryConversationReadModel:
     def __init__(
         self,
         *,
-        conversations: ConversationRepositoryPort,
+        conversations: InMemoryConversationRepository,
         runs: RunRepositoryPort,
         proposals: ProposalRepositoryPort,
         events: RunEventStorePort,
@@ -63,6 +88,39 @@ class InMemoryConversationReadModel:
                 )
             )
         return tuple(summaries)
+
+    async def search_conversations_by_title(
+        self,
+        *,
+        user_id: str,
+        title_pattern: str,
+        limit: int,
+    ) -> tuple[SessionSearchHit, ...]:
+        """Найти живые разговоры владельца по заголовку как SQL ILIKE (chat и research)."""
+        matcher = _like_pattern_to_regex(title_pattern)
+        records = await self._conversations.list_all_for_user(user_id=user_id)
+        visible = [
+            record for record in records if not await self._conversations.is_speculative_hidden(record.conversation_id)
+        ]
+        hits = [
+            SessionSearchHit(
+                conversation_id=record.conversation_id,
+                title=record.title,
+                updated_at=record.updated_at,
+                conversation_kind=record.conversation_kind,
+            )
+            for record in visible
+            if record.conversation_kind in (CONVERSATION_KIND_CHAT, CONVERSATION_KIND_RESEARCH)
+            and matcher.match(record.title) is not None
+        ]
+        hits.sort(
+            key=lambda hit: (
+                hit.updated_at.timestamp() if hit.updated_at else float('-inf'),
+                hit.conversation_id,
+            ),
+            reverse=True,
+        )
+        return tuple(hits[: max(0, limit)])
 
     async def read_state(self, *, conversation_id: str, actor_user_id: str) -> ConversationState | None:
         """Собрать состояние; чужой/удалённый разговор — `None`."""

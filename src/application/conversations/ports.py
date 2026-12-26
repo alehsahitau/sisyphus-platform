@@ -38,6 +38,7 @@ if TYPE_CHECKING:
         ConversationSummary,
         MessageFeedbackRecord,
         MessageRecord,
+        SessionSearchHit,
     )
     from src.application.conversations.read_models import ConversationSnapshot
 
@@ -191,6 +192,22 @@ class ConversationReadModelPort(Protocol):
 
     async def list_conversations(self, *, user_id: str, limit: int) -> tuple[ConversationSummary, ...]:
         """Вернуть строки списка разговоров с `last_message_seq`."""
+        ...
+
+    async def search_conversations_by_title(
+        self,
+        *,
+        user_id: str,
+        title_pattern: str,
+        limit: int,
+    ) -> tuple[SessionSearchHit, ...]:
+        r"""Найти живые разговоры владельца по заголовку (`chat` и `research`).
+
+        `title_pattern` — уже экранированный вызывающим LIKE-шаблон с `%`
+        вокруг подстроки; SQL применяет `ILIKE ... ESCAPE '\'`. Удалённые
+        разговоры и чужие заголовки не читаются; содержимое сообщений не
+        запрашивается.
+        """
         ...
 
     async def read_state(self, *, conversation_id: str, actor_user_id: str) -> ConversationState | None:

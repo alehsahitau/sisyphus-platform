@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from src.application.conversations.ports import ConversationRepositoryPort
     from src.application.events import EventKind, RunStatus
     from src.application.runs.dto import (
+        GearshiftRequest,
+        GearshiftResolution,
         QueuedRunMessage,
         RunEventRecord,
         RunLease,
@@ -30,6 +32,8 @@ if TYPE_CHECKING:
         RunRecord,
         RunSnapshot,
     )
+    from src.application.secrets.dto import RunSecretRef
+    from src.application.speculative_fork.ports import ForkGroupRepositoryPort
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +47,7 @@ class TurnAcceptContext:
 
     conversations: ConversationRepositoryPort
     runs: TurnAcceptRunsPort
+    fork_groups: ForkGroupRepositoryPort | None = None
 
 
 @runtime_checkable
@@ -54,7 +59,7 @@ class TurnAcceptRunsPort(Protocol):
         *,
         run: RunRecord,
         prompt: str | None,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
         fingerprint: str | None = None,
     ) -> tuple[RunRecord, bool]:
         """Атомарно сохранить запуск и вход в транзакции контекста."""
@@ -102,6 +107,20 @@ class RequiredCredentialsResolverPort(Protocol):
 
 
 @runtime_checkable
+class GearshiftResolverPort(Protocol):
+    """Резолвер начальной передачи CognitiveGearshift на приёме хода.
+
+    Вход содержит только пользовательский текст, baseline-выбор и запрошенные
+    режимы; секреты, история и CV не передаются. Реализация обязана вернуть
+    безопасный `GearshiftResolution` (fail-open на baseline при любом сбое).
+    """
+
+    async def resolve(self, request: GearshiftRequest) -> GearshiftResolution:
+        """Выполнить начальный резолв модели/effort и ступени передач."""
+        ...
+
+
+@runtime_checkable
 class RunRepositoryPort(Protocol):
     """Хранилище состояния запусков."""
 
@@ -118,7 +137,7 @@ class RunRepositoryPort(Protocol):
         *,
         run: RunRecord,
         prompt: str | None,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
         fingerprint: str | None = None,
     ) -> tuple[RunRecord, bool]:
         """Атомарно сохранить запуск и его неизменяемый вход.
@@ -132,14 +151,14 @@ class RunRepositoryPort(Protocol):
         и не перезаписывает сохранённый trace-контекст.
 
         Повтор с тем же `(conversation_id, idempotency_key)` не создаёт второй
-        запуск и не перезаписывает prompt. Секреты дозаполняются, только пока
-        запуск ещё `accepted` и в строке их нет. Если сохранённый fingerprint
-        расходится с переданным, поднимается `IdempotencyConflictError`.
+        запуск и не перезаписывает prompt. Ссылки Secret Vault дозаполняются,
+        только пока запуск ещё `accepted` и в строке их нет. Если сохранённый
+        fingerprint расходится с переданным, поднимается `IdempotencyConflictError`.
 
         Args:
             run: Подготовленная запись запуска (без входа).
-            prompt: Текст хода; `None` — вход не сохраняется (совместимый путь дозаполнения секретов).
-            secrets: Кратковременные ключи MCP; в fingerprint не входят.
+            prompt: Текст хода; `None` — вход не сохраняется (совместимый путь дозаполнения).
+            secret_refs: Непрозрачные ссылки Secret Vault (без значений); в fingerprint не входят.
             fingerprint: SHA-256 структурного содержимого команды; `None` —
                 сравнение не выполняется (прямой вызов без ключа идемпотентности).
 
@@ -216,9 +235,9 @@ class RunRepositoryPort(Protocol):
         run_id: str,
         prompt: str,
         now: datetime,
-        secrets: Mapping[str, str] | None = None,
+        secret_refs: Sequence[RunSecretRef] | None = None,
     ) -> bool:
-        """Сохранить входной ход запуска и кратковременные секреты до claim.
+        """Сохранить входной ход запуска и ссылки Secret Vault до claim.
 
         Returns:
             `True`, если вход вставлен; `False`, если он уже существует:
@@ -230,16 +249,8 @@ class RunRepositoryPort(Protocol):
         """Вернуть входной ход запуска либо `None`, если он уже удалён."""
         ...
 
-    async def get_input_secrets(self, run_id: str) -> dict[str, str]:
-        """Вернуть секреты запуска (до очистки worker'ом); пустой dict, если нет."""
-        ...
-
-    async def set_input_secrets(self, run_id: str, secrets: Mapping[str, str]) -> None:
-        """Дозаполнить секреты запуска перед resume (только память/кратковременная колонка)."""
-        ...
-
-    async def drop_input_secrets(self, run_id: str) -> None:
-        """Очистить секреты запуска сразу после claim."""
+    async def get_input_secret_refs(self, run_id: str) -> tuple[RunSecretRef, ...]:
+        """Вернуть непрозрачные ссылки секретов запуска (пустой кортеж, если нет)."""
         ...
 
     async def delete_input(self, run_id: str) -> None:
@@ -271,16 +282,14 @@ class RunRepositoryPort(Protocol):
         run_id: str,
         decisions: Sequence[Mapping[str, str]],
         now: datetime,
-        secrets: Mapping[str, str] | None = None,
     ) -> RunRecord | None:
         """Вернуть `awaiting_decision` в очередь на возобновление с решениями HITL.
 
         Переводит запуск в `accepted`, сохраняет `resume_payload`, сбрасывает
-        `resume_count` и снимает устаревший маркер checkpoint-resume. Секреты
-        resume пишутся той же операцией: при отказе или проигранной гонке
-        (статус уже не `awaiting_decision`) они не остаются в хранилище.
-        `None` — запуск не найден или уже не ждёт решения (идемпотентность
-        повторного клика — на уровне use case).
+        `resume_count` и снимает устаревший маркер checkpoint-resume. Ссылки
+        секретов остаются в `app.run_inputs` до терминала и повторно
+        проверяются worker'ом. `None` — запуск не найден или уже не ждёт
+        решения (идемпотентность повторного клика — на уровне use case).
         """
         ...
 
@@ -505,6 +514,15 @@ class RunMessageQueuePort(Protocol):
         """
         ...
 
+    async def find_by_idempotency(self, run_id: str, idempotency_key: str) -> QueuedRunMessage | None:
+        """Вернуть сообщение по ключу идемпотентности запуска либо `None`.
+
+        Нужен сценарию триажа до вызова классификатора: повтор ключа возвращает
+        уже поставленное сообщение. После redaction исходный текст недоступен,
+        поэтому повтор отклоняется `InvalidCommandError(message_redacted)`.
+        """
+        ...
+
     async def count_pending(self, run_id: str) -> int:
         """Сколько сообщений ещё не доставлено."""
         ...
@@ -574,6 +592,7 @@ class RunEventStorePort(Protocol):
 
 
 __all__ = [
+    'GearshiftResolverPort',
     'RequiredCredentialsResolverPort',
     'RunEventStorePort',
     'RunFinalizerPort',

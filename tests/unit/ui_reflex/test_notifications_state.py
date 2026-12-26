@@ -341,3 +341,64 @@ async def test_unknown_artifact_kind_does_not_invent_path() -> None:
 
     # Assert
     assert state.notifications[0]['path'] == ''
+
+
+async def test_skill_proposal_notifications_route_to_skills_tab() -> None:
+    """Уведомления куратора скиллов ведут во вкладку «Скиллы» с выбранным предложением."""
+    # Arrange
+    state = _workspace()
+    state.locale = 'ru'
+    state.notifications_enabled = True
+    proposal_id = '11111111-1111-4111-8111-111111111111'
+    ready = Notification(
+        notification_id='ntf_skill_ready',
+        user_id='user-a',
+        kind=NotificationKind.SKILL_PROPOSAL_READY,
+        artifact_type=NotificationArtifactType.SKILL_PROPOSAL,
+        artifact_id=proposal_id,
+        created_at=_NOW,
+    )
+    applied = Notification(
+        notification_id='ntf_skill_auto',
+        user_id='user-a',
+        kind=NotificationKind.SKILL_AUTO_APPLIED,
+        artifact_type=NotificationArtifactType.SKILL_PROPOSAL,
+        artifact_id=proposal_id,
+        created_at=_NOW,
+    )
+    page = NotificationPage(items=(ready, applied), next_cursor=None)
+
+    # Act
+    await load_notifications(state, _container(page=page, unread=2), user_id='user-a')
+
+    # Assert
+    assert state.notifications[0]['kind_label'] == 'Куратор предлагает изменение скилла'
+    assert state.notifications[1]['kind_label'] == 'Скилл обновлён автоматически'
+    expected = f'/memory?tab=skills&proposal={proposal_id}'
+    assert state.notifications[0]['path'] == expected
+    assert state.notifications[1]['path'] == expected
+
+
+async def test_skill_proposal_notification_opens_selected_proposal_path() -> None:
+    """Переход по уведомлению возвращает адрес предложения, не раскрывая чужих."""
+    # Arrange
+    state = _workspace()
+    state.locale = 'en'
+    state.notifications_enabled = True
+    ready = Notification(
+        notification_id='ntf_skill_ready',
+        user_id='user-a',
+        kind=NotificationKind.SKILL_PROPOSAL_READY,
+        artifact_type=NotificationArtifactType.SKILL_PROPOSAL,
+        artifact_id='proposal-7',
+        created_at=_NOW,
+    )
+    container = _container(page=NotificationPage(items=(ready,), next_cursor=None), unread=1)
+
+    # Act
+    await load_notifications(state, container, user_id='user-a')
+    path = await open_notification(state, container, user_id='user-a', notification_id='ntf_skill_ready')
+
+    # Assert
+    assert path == '/memory?tab=skills&proposal=proposal-7'
+    assert state.notifications[0]['kind_label'] == 'Skill curator proposed a change'

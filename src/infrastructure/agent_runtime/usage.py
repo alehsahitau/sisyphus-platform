@@ -67,6 +67,73 @@ def usage_tokens(usage: Mapping[str, Any] | None) -> tuple[int, int, int] | None
     return input_tokens, output_tokens, total
 
 
+def _token_count(value: Any) -> int:
+    """Безопасно привести значение токенов к неотрицательному int."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return 0
+    try:
+        return max(0, int(value))
+    except TypeError, ValueError, OverflowError:
+        return 0
+
+
+def _normalized_cache_tokens(details: Mapping[str, Any]) -> tuple[int, int]:
+    """Извлечь cache-токены из `input_token_details` с tier-префиксами и TTL-полями."""
+    read_tokens = 0
+    creation_tokens = 0
+    for key, value in details.items():
+        normalized = str(key).lower()
+        if normalized == 'cache_read' or normalized.endswith('_cache_read'):
+            read_tokens += _token_count(value)
+        elif normalized == 'cache_creation' or normalized.endswith('_cache_creation'):
+            creation_tokens += _token_count(value)
+    if creation_tokens == 0:
+        creation_tokens = _token_count(details.get('ephemeral_5m_input_tokens')) + _token_count(
+            details.get('ephemeral_1h_input_tokens')
+        )
+    return read_tokens, creation_tokens
+
+
+def _raw_cache_tokens(usage: Mapping[str, Any]) -> tuple[int, int]:
+    """Извлечь cache-токены из сырых usage-полей OpenAI/Anthropic/DeepSeek."""
+    read_tokens = (
+        _token_count(usage.get('cache_read_input_tokens'))
+        + _token_count(usage.get('prompt_cache_hit_tokens'))
+        + _token_count(usage.get('cache_read'))
+    )
+    creation_tokens = _token_count(usage.get('cache_creation_input_tokens'))
+    for details_key in ('prompt_tokens_details', 'input_tokens_details'):
+        block = usage.get(details_key)
+        if not isinstance(block, Mapping):
+            continue
+        read_tokens += _token_count(block.get('cached_tokens')) + _token_count(block.get('cache_read'))
+        creation_tokens += _token_count(block.get('cache_write_tokens')) + _token_count(block.get('cache_creation'))
+    if creation_tokens == 0:
+        cache_creation_block = usage.get('cache_creation')
+        if isinstance(cache_creation_block, Mapping):
+            creation_tokens = _token_count(cache_creation_block.get('ephemeral_5m_input_tokens')) + _token_count(
+                cache_creation_block.get('ephemeral_1h_input_tokens')
+            )
+        else:
+            creation_tokens = _token_count(cache_creation_block)
+    return read_tokens, creation_tokens
+
+
+def usage_cache_tokens(usage: Mapping[str, Any] | None) -> tuple[int, int]:
+    """Извлечь `(cache_read, cache_creation)` из usage-метаданных LangChain или провайдера.
+
+    Поддерживаются нормализованные `input_token_details` (`cache_read`,
+    `cache_creation`, tier-префиксы и TTL-поля Anthropic), а также сырые
+    `prompt_tokens_details`/`input_tokens_details` и поля usage Anthropic/DeepSeek.
+    """
+    if not isinstance(usage, Mapping):
+        return 0, 0
+    details = usage.get('input_token_details')
+    if isinstance(details, Mapping):
+        return _normalized_cache_tokens(details)
+    return _raw_cache_tokens(usage)
+
+
 def _first_value(usage: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
     """Вернуть первое присутствующее значение из списка ключей."""
     for key in keys:
@@ -129,20 +196,37 @@ class UsageBucket:
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
 
-    def add(self, input_tokens: int, output_tokens: int, total_tokens: int) -> None:
+    def add(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        total_tokens: int,
+        *,
+        cache_read_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+    ) -> None:
         """Добавить токены в бакет."""
         self.input_tokens += input_tokens
         self.output_tokens += output_tokens
         self.total_tokens += total_tokens
+        self.cache_read_tokens += cache_read_tokens
+        self.cache_creation_tokens += cache_creation_tokens
 
     def payload(self) -> dict[str, int]:
         """Вернуть токены бакета в форме usage-payload."""
-        return {
+        payload = {
             'input_tokens': self.input_tokens,
             'output_tokens': self.output_tokens,
             'total_tokens': self.total_tokens,
         }
+        if self.cache_read_tokens:
+            payload['cache_read_tokens'] = self.cache_read_tokens
+        if self.cache_creation_tokens:
+            payload['cache_creation_tokens'] = self.cache_creation_tokens
+        return payload
 
 
 class UsageLedger:
@@ -171,6 +255,8 @@ class UsageLedger:
         self._input_tokens = 0
         self._output_tokens = 0
         self._total_tokens = 0
+        self._cache_read_tokens = 0
+        self._cache_creation_tokens = 0
         self._root_input_tokens = 0
         self._root_output_tokens = 0
         self._root_total_tokens = 0
@@ -191,6 +277,16 @@ class UsageLedger:
         return self._total_tokens
 
     @property
+    def cache_read_tokens(self) -> int:
+        """Входные токены запуска, прочитанные из prompt-кэша."""
+        return self._cache_read_tokens
+
+    @property
+    def cache_creation_tokens(self) -> int:
+        """Входные токены запуска, записанные в prompt-кэш."""
+        return self._cache_creation_tokens
+
+    @property
     def root_input_tokens(self) -> int:
         """Входные токены родителя для расчёта существующей стоимости запуска."""
         return self._root_input_tokens
@@ -209,11 +305,16 @@ class UsageLedger:
         """Вернуть суммарный usage запуска либо `None`, если токенов нет."""
         if not self._total_tokens:
             return None
-        return {
+        payload = {
             'input_tokens': self._input_tokens,
             'output_tokens': self._output_tokens,
             'total_tokens': self._total_tokens,
         }
+        if self._cache_read_tokens:
+            payload['cache_read_tokens'] = self._cache_read_tokens
+        if self._cache_creation_tokens:
+            payload['cache_creation_tokens'] = self._cache_creation_tokens
+        return payload
 
     def record_message(
         self,
@@ -244,18 +345,21 @@ class UsageLedger:
         self._seen.add(key)
         resolved_provider, resolved_model = _message_usage_target(message, provider=provider, model=model)
         input_tokens, output_tokens, total_tokens = tokens
+        cache_read_tokens, cache_creation_tokens = usage_cache_tokens(usage_map)
         self._add(
             resolved_provider,
             resolved_model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=total_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
             scope=scope,
             check_budget=True,
         )
         return True
 
-    def record_usage(
+    def record_usage(  # noqa: PLR0913 - явные поля usage
         self,
         *,
         provider: str,
@@ -264,6 +368,8 @@ class UsageLedger:
         output_tokens: int,
         total_tokens: int,
         dedup_key: Any,
+        cache_read_tokens: int = 0,
+        cache_creation_tokens: int = 0,
         scope: UsageScope = 'root',
     ) -> bool:
         """Учесть готовые токены с явным ключом дедупликации."""
@@ -276,6 +382,8 @@ class UsageLedger:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=total_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
             scope=scope,
             check_budget=True,
         )
@@ -301,6 +409,8 @@ class UsageLedger:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=total_tokens,
+            cache_read_tokens=int(usage.get('cache_read_tokens') or 0),
+            cache_creation_tokens=int(usage.get('cache_creation_tokens') or 0),
             scope='root',
             check_budget=False,
         )
@@ -338,7 +448,7 @@ class UsageLedger:
             6,
         )
 
-    def _add(
+    def _add(  # noqa: PLR0913 - явные поля usage
         self,
         provider: str,
         model: str,
@@ -346,6 +456,8 @@ class UsageLedger:
         input_tokens: int,
         output_tokens: int,
         total_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_creation_tokens: int = 0,
         scope: UsageScope,
         check_budget: bool,
     ) -> None:
@@ -354,10 +466,18 @@ class UsageLedger:
         if bucket is None:
             bucket = UsageBucket(provider=provider, model=model)
             self.buckets[(provider, model)] = bucket
-        bucket.add(input_tokens, output_tokens, total_tokens)
+        bucket.add(
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+        )
         self._input_tokens += input_tokens
         self._output_tokens += output_tokens
         self._total_tokens += total_tokens
+        self._cache_read_tokens += cache_read_tokens
+        self._cache_creation_tokens += cache_creation_tokens
         if scope == 'root':
             self._root_input_tokens += input_tokens
             self._root_output_tokens += output_tokens

@@ -43,6 +43,7 @@ __all__ = [
     'RegistrationDisabledError',
     'RunExecutionUnavailableError',
     'RunFinalizeUnavailableError',
+    'SecretsVaultUnavailableError',
     'SourceUnavailableError',
     'SpeechRejectedError',
     'SpeechUnavailableError',
@@ -339,6 +340,19 @@ class RunFinalizeUnavailableError(ApplicationError):
     """
 
     code = 'run_finalize_unavailable'
+    http_status = 503
+
+
+class SecretsVaultUnavailableError(ApplicationError):
+    """Secret Vault не готов к запуску: в production нет валидного KEK.
+
+    Fail-closed на границе запуска: без KEK нельзя ни расшифровать
+    пользовательские секреты, ни безопасно принять новый секрет. Процесс
+    обязан завершиться кодом недоступности, а не отвечать отказом на каждый
+    последующий запрос.
+    """
+
+    code = 'secrets_vault_unavailable'
     http_status = 503
 
 

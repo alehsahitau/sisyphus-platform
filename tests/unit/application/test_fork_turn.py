@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from tests.support.secrets import build_test_secrets_service, save_test_secret
 from tests.support.storage import (
     InMemoryConversationReadModel,
     InMemoryConversationRepository,
@@ -43,10 +44,13 @@ from src.application.events import RunStatus
 from src.application.identity.selection import ResolveAgentSelectionUseCase
 from src.application.llm.dto import ModelCapability
 from src.application.runs.coordinator import RunCoordinator
+from src.application.runs.dto import GearshiftRequest, GearshiftResolution
 from src.application.runs.fork_turn import StartForkedTurnUseCase
 from src.application.runs.ports import TurnAcceptContext
 from src.application.runs.turn import MAX_TURN_PROMPT_CHARS
 from src.application.shared.dto import StartForkedTurnCommand
+from src.domain.secret_bindings import llm_provider_binding_key
+from src.domain.secrets_vault import SecretScope
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -132,7 +136,7 @@ class _Stack:
     history: ConversationHistoryService
 
 
-def _stack(
+def _stack(  # noqa: PLR0913 - явный DI тестового стека
     *,
     execution_mode: str = 'worker',
     ids: list[str] | None = None,
@@ -141,6 +145,8 @@ def _stack(
     trace_parent_provider: Any | None = None,
     trace_id_provider: Any | None = None,
     fail_operation: str | None = None,
+    secrets: Any | None = None,
+    gearshift: Any | None = None,
 ) -> _Stack:
     registry = AgentRegistry()
     registry.register(_spec())
@@ -163,10 +169,12 @@ def _stack(
         conversations=conversations,
         credentials=credentials,
         model_capabilities=model_capabilities,
+        secrets=secrets,
         trace_parent_provider=trace_parent_provider,
         trace_id_provider=trace_id_provider,
         id_factory=lambda: next(sequence),
         clock=lambda: _NOW,
+        gearshift=gearshift,
     )
     return _Stack(
         use_case=use_case,
@@ -659,3 +667,108 @@ async def test_fork_context_query_returns_context_only_to_branch_owner() -> None
     with pytest.raises(ForbiddenError):
         await query.execute('fork-1', 'usr_other')
     assert await query.execute('missing-branch', _USER) is None
+
+
+async def test_fork_snapshots_user_secret_refs_without_values() -> None:
+    """Первый ход ветки сохраняет непрозрачные refs владельца в app.run_inputs."""
+    secrets = build_test_secrets_service()
+    _, ref = await save_test_secret(
+        secrets,
+        _USER,
+        scope=SecretScope.LLM_PROVIDER,
+        binding_key=llm_provider_binding_key('openai'),
+        value='sk-fork-secret-value',
+        allowed_hosts=('api.openai.com',),
+    )
+    stack = _stack(secrets=secrets)
+    await _seed_source(stack.conversations)
+
+    record = await stack.use_case.execute(_command())
+
+    refs = await stack.coordinator.secret_refs_for(record.run_id)
+    assert refs == (ref,)
+    assert 'sk-fork-secret-value' not in repr(refs)
+
+
+class _Gearshift:
+    """Фейковый резолвер передач для ветки."""
+
+    def __init__(self, *, result: GearshiftResolution | None = None, error: Exception | None = None) -> None:
+        self._result = result
+        self._error = error
+        self.requests: list[GearshiftRequest] = []
+
+    async def resolve(self, request: GearshiftRequest) -> GearshiftResolution:
+        self.requests.append(request)
+        if self._error is not None:
+            raise self._error
+        assert isinstance(self._result, GearshiftResolution)
+        return self._result
+
+
+def _gearshift_result(**overrides: Any) -> GearshiftResolution:
+    values: dict[str, Any] = {
+        'gear': 'high',
+        'provider': 'deepseek',
+        'model': 'deepseek-chat',
+        'reasoning': 'high',
+        'fallback': False,
+        'reason': 'resolved',
+    }
+    values.update(overrides)
+    return GearshiftResolution(**values)
+
+
+async def test_fork_auto_resolves_gearshift_and_credentials() -> None:
+    """Первый ход ветки с auto получает resolved-модель, effort, передачу и ключи."""
+    resolver = _Gearshift(result=_gearshift_result())
+    credentials = _Resolver(names=('llm:deepseek',))
+    stack = _stack(ids=['fork-1'], credentials=credentials, gearshift=resolver)
+    await _seed_source(stack.conversations)
+    command = _command(modes={'agent': _AGENT, 'model': 'auto', 'reasoning': 'auto'})
+
+    record = await stack.use_case.execute(command)
+
+    assert (record.provider, record.model, record.reasoning) == ('deepseek', 'deepseek-chat', 'high')
+    assert (record.requested_model, record.requested_reasoning, record.gearshift_gear) == ('auto', 'auto', 'high')
+    assert credentials.calls == [(_USER, 'deepseek')]
+    assert record.required_credentials == ('llm:deepseek',)
+    assert len(resolver.requests) == 1
+    request = resolver.requests[0]
+    assert request.run_id == record.run_id
+    assert request.prompt == command.prompt
+    assert (request.baseline_provider, request.baseline_model, request.requested_model) == ('ollama', '', 'auto')
+
+
+async def test_fork_resolver_exception_fails_open_to_baseline() -> None:
+    """Сбой резолвера в ветке не отменяет приём и сохраняет requested auto."""
+    resolver = _Gearshift(error=RuntimeError('classifier down'))
+    stack = _stack(ids=['fork-1'], gearshift=resolver)
+    await _seed_source(stack.conversations)
+    command = _command(modes={'agent': _AGENT, 'model': 'auto', 'reasoning': 'auto'})
+
+    record = await stack.use_case.execute(command)
+
+    assert (record.provider, record.model, record.reasoning) == ('ollama', '', 'auto')
+    assert (record.requested_model, record.requested_reasoning, record.gearshift_gear) == ('auto', 'auto', '')
+    assert await stack.coordinator.input_for(record.run_id) == command.prompt
+    assert len(resolver.requests) == 1
+
+
+async def test_fork_explicit_selection_does_not_call_gearshift() -> None:
+    """Явный выбор модели и reasoning в ветке не вызывает резолвер передач."""
+    resolver = _Gearshift(error=AssertionError('не должен вызываться'))
+    stack = _stack(ids=['fork-1'], gearshift=resolver)
+    await _seed_source(stack.conversations)
+
+    record = await stack.use_case.execute(
+        _command(modes={'agent': _AGENT, 'model': 'ollama:qwen3:8b', 'reasoning': 'low'})
+    )
+
+    assert resolver.requests == []
+    assert (record.provider, record.model, record.reasoning) == ('ollama', 'qwen3:8b', 'low')
+    assert (record.requested_model, record.requested_reasoning, record.gearshift_gear) == (
+        'qwen3:8b',
+        'low',
+        '',
+    )

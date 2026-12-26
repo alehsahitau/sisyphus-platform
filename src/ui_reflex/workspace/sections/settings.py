@@ -19,6 +19,7 @@ from src.ui_reflex.workspace.sections.notices import settle_load_notice
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from src.application.llm.service import UserLLMProviderService
     from src.bootstrap import AppContainer
 
 __all__ = [
@@ -34,17 +35,22 @@ __all__ = [
 
 _log = get_logger(__name__)
 
+#: Идентификатор серверного провайдера стенда: у него отдельная карточка настроек.
+_SERVER_PROVIDER_ID = 'server'
+
 
 class SettingsView(Protocol):
     """Поля настроек, которые обновляет загрузка."""
 
     llm_providers: list[dict[str, str]]
+    available_app_providers: list[dict[str, str | list[str]]]
     server_provider: dict[str, str]
     server_models: list[str]
     llm_notice: str
     llm_notice_kind: str
+    app_providers_notice: str
+    app_providers_notice_kind: str
     llm_enabled: bool
-    _llm_keys: dict[str, str]
     locale: str
 
 
@@ -55,17 +61,19 @@ async def load_llm_providers(
     user_id: str,
     keep_notice: bool = False,
 ) -> None:
-    """Прочитать каталог провайдеров и отметить наличие ключа в сессии.
+    """Прочитать каталог провайдеров и метаданные ключей из Secret Vault.
 
-    Значения ключей остаются в private-state и в модель не попадают.
-    `keep_notice` — перечитывание по следам действия: его сообщение остаётся
-    на экране, а обычная загрузка раздела сообщение очищает.
+    Значения ключей не запрашиваются: в строку попадают только
+    `key_configured` и короткая `key_hint`. `keep_notice` — перечитывание по
+    следам действия: его сообщение остаётся на экране, а обычная загрузка
+    раздела сообщение очищает.
     """
     service = container.user_llm_service
     view.llm_enabled = bool(service.policy.enabled)
     # Провайдер стенда не зависит от каталога пользователя: сбой последнего не
     # должен прятать уже настроенную модель по умолчанию.
     _load_server_provider(view, container)
+    await _load_available_app_providers(view, service, user_id=user_id)
     try:
         views = await service.list_providers(user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - каталог не должен ломать настройки
@@ -83,7 +91,8 @@ async def load_llm_providers(
             'models': ', '.join(item.models),
             'enabled': '1' if item.enabled else '0',
             'requires_api_key': '1' if item.requires_api_key else '0',
-            'key_present': '1' if item.provider_id in view._llm_keys else '0',
+            'key_present': '1' if item.key_configured else '0',
+            'key_hint': item.key_hint,
         }
         for item in views
     ]
@@ -99,6 +108,48 @@ async def load_llm_providers(
         keep_notice=keep_notice,
         current_notice=view.llm_notice,
     )
+
+
+async def _load_available_app_providers(
+    view: SettingsView,
+    service: UserLLMProviderService,
+    *,
+    user_id: str,
+) -> None:
+    """Прочитать app-провайдеров, доступных пользователю для чата, без URL и ключей.
+
+    Сбой не роняет настройки: список очищается, а причина остаётся отдельным
+    мягким сообщением, не перетирая `llm_notice` пользовательских провайдеров.
+    """
+    try:
+        providers = await service.available_app_providers(user_id=user_id)
+    except Exception as exc:  # noqa: BLE001 - каталог не должен ломать настройки
+        _log.warning(
+            'workspace: app LLM-провайдеры не прочитаны',
+            extra={
+                'user_id': user_id,
+                'action': 'load_available_app_providers',
+                'error_type': type(exc).__name__,
+            },
+        )
+        view.available_app_providers = []
+        set_section_notice(
+            view,
+            'app_providers',
+            resolve('workspace.settings.notice_app_providers_failed', locale_of(view)),
+        )
+        return
+    set_section_notice(view, 'app_providers', '')
+    view.available_app_providers = [
+        {
+            'provider_id': item.provider_id,
+            'label': item.label,
+            'default_model': item.default_model,
+            'models': list(item.models),
+        }
+        for item in providers
+        if item.provider_id != _SERVER_PROVIDER_ID
+    ]
 
 
 def _load_server_provider(view: SettingsView, container: AppContainer) -> None:
@@ -160,9 +211,14 @@ async def add_provider(
     form_data: dict[str, str] | None,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
-    """Добавить провайдера и запомнить ключ в приватном состоянии сессии."""
+    """Добавить провайдера и однократно передать ключ из формы в Secret Vault.
+
+    Значение ключа не сохраняется в состоянии: если его не удалось записать в
+    Vault, созданный провайдер удаляется, чтобы не оставалась полусобранная настройка.
+    """
     data = form_data or {}
     api_key = str(data.get('api_key') or '').strip()
+    provider_id = ''
     try:
         result = await container.user_llm_service.add(
             AddUserLLMProviderCommand(
@@ -175,45 +231,89 @@ async def add_provider(
                 allow_private=str(data.get('allow_private') or '') in {'1', 'on', 'true'},
             )
         )
+        provider_id = result.provider_id
+        if api_key:
+            await container.user_llm_service.save_key(
+                user_id=user_id,
+                provider_id=provider_id,
+                api_key=api_key,
+            )
     except Exception as exc:  # noqa: BLE001 - граница UI
         _log.warning(
             'провайдер не добавлен',
             extra={'error_type': type(exc).__name__, 'code': str(getattr(exc, 'code', '') or '')},
         )
+        if api_key and provider_id:
+            await _rollback_provider(container, user_id=user_id, provider_id=provider_id)
         set_section_notice(view, 'llm', llm_error(exc, locale_of(view)), 'error')
         return
-    if api_key:
-        view._llm_keys = {**view._llm_keys, result.provider_id: api_key}
     set_section_notice(view, 'llm', resolve('workspace.settings.notice_added', locale_of(view)), 'success')
     await reload()
 
 
+async def _rollback_provider(container: AppContainer, *, user_id: str, provider_id: str) -> None:
+    """Удалить провайдера, для которого ключ не удалось сохранить в Vault."""
+    if not provider_id:
+        return
+    try:
+        await container.user_llm_service.delete(DeleteUserLLMProviderCommand(user_id=user_id, provider_id=provider_id))
+    except Exception as exc:  # noqa: BLE001 - исходная ошибка важнее очистки
+        _log.warning(
+            'провайдер не откатан после ошибки сохранения ключа',
+            extra={'provider_id': provider_id, 'error_type': type(exc).__name__},
+        )
+
+
 async def save_key(
     view: SettingsView,
+    container: AppContainer,
     *,
+    user_id: str,
     form_data: dict[str, str] | None,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
-    """Сохранить ключ провайдера в приватном состоянии сессии."""
+    """Сохранить ключ провайдера в Secret Vault (write-only, без состояния)."""
     data = form_data or {}
     provider_id = str(data.get('provider_id') or '').strip()
     api_key = str(data.get('api_key') or '').strip()
     if not provider_id or not api_key:
         set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_required', locale_of(view)), 'error')
         return
-    view._llm_keys = {**view._llm_keys, provider_id: api_key}
+    try:
+        await container.user_llm_service.save_key(
+            user_id=user_id,
+            provider_id=provider_id,
+            api_key=api_key,
+        )
+    except Exception as exc:  # noqa: BLE001 - граница UI
+        _log.warning(
+            'ключ провайдера не сохранён',
+            extra={'error_type': type(exc).__name__, 'code': str(getattr(exc, 'code', '') or '')},
+        )
+        set_section_notice(view, 'llm', llm_error(exc, locale_of(view)), 'error')
+        return
     set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_saved', locale_of(view)), 'success')
     await reload()
 
 
 async def clear_key(
     view: SettingsView,
+    container: AppContainer,
     *,
+    user_id: str,
     provider_id: str,
     reload: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """Удалить ключ провайдера из приватного состояния сессии."""
-    view._llm_keys = {key: value for key, value in view._llm_keys.items() if key != provider_id}
+    """Отозвать сохранённый ключ провайдера в Secret Vault."""
+    try:
+        await container.user_llm_service.clear_key(user_id=user_id, provider_id=provider_id)
+    except Exception as exc:  # noqa: BLE001 - граница UI
+        _log.warning(
+            'ключ провайдера не удалён',
+            extra={'error_type': type(exc).__name__, 'code': str(getattr(exc, 'code', '') or '')},
+        )
+        set_section_notice(view, 'llm', llm_error(exc, locale_of(view)), 'error')
+        return
     set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_cleared', locale_of(view)), 'success')
     if reload is not None:
         await reload()
@@ -239,11 +339,7 @@ def _probe_detail(ok: bool | None, reason: str, locale: str) -> str:
 
 
 async def test_key(view: SettingsView, container: AppContainer, *, user_id: str, provider_id: str) -> None:
-    """Проверить ключ провайдера дешёвым запросом."""
-    key = view._llm_keys.get(provider_id, '')
-    if not key:
-        set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_missing', locale_of(view)))
-        return
+    """Проверить сохранённый ключ провайдера; значение резолвит сервер из Vault."""
     provider = await container.user_llm_service.get_owned(user_id=user_id, provider_id=provider_id)
     if provider is None:
         set_section_notice(view, 'llm', resolve('workspace.settings.notice_provider_missing', locale_of(view)), 'error')
@@ -252,13 +348,15 @@ async def test_key(view: SettingsView, container: AppContainer, *, user_id: str,
         ok, reason = await container.user_llm_service.probe(
             user_id=user_id,
             provider_id=provider_id,
-            api_key=key,
         )
     except Exception as exc:  # noqa: BLE001 - граница UI
         _log.warning('workspace: проверка ключа упала', extra={'error_type': type(exc).__name__})
         set_section_notice(view, 'llm', resolve('workspace.settings.notice_probe_failed', locale_of(view)), 'error')
         return
     locale = locale_of(view)
+    if ok is False and reason == 'missing_key':
+        set_section_notice(view, 'llm', resolve('workspace.settings.notice_key_missing', locale))
+        return
     detail = _probe_detail(ok, reason, locale)
     if ok is None:
         set_section_notice(view, 'llm', detail)
@@ -302,13 +400,12 @@ async def delete_provider(
     provider_id: str,
     reload: Callable[[], Awaitable[None]],
 ) -> None:
-    """Удалить провайдера и его ключ из приватного состояния сессии."""
+    """Удалить провайдера; его ключ в Vault отзывается сервисом."""
     try:
         await container.user_llm_service.delete(DeleteUserLLMProviderCommand(user_id=user_id, provider_id=provider_id))
     except Exception as exc:  # noqa: BLE001 - граница UI
         set_section_notice(view, 'llm', llm_error(exc, locale_of(view)), 'error')
         return
-    view._llm_keys = {key: value for key, value in view._llm_keys.items() if key != provider_id}
     # У удаления нет своего сообщения: прошлый исход к нему не относится.
     set_section_notice(view, 'llm', '')
     await reload()

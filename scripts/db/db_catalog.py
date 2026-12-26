@@ -50,6 +50,7 @@ SOURCES: frozenset[str] = frozenset({'system_of_record', 'derived', 'transport'}
 OWNERS: frozenset[str] = frozenset(
     {
         'identity',
+        'autonomy',
         'hitl',
         'runs',
         'conversations',
@@ -57,10 +58,13 @@ OWNERS: frozenset[str] = frozenset(
         'mcp',
         'search',
         'llm',
+        'secrets',
         'notifications',
         'goals',
         'research',
+        'fork',
         'persistence',
+        'triggers',
     }
 )
 

@@ -24,17 +24,24 @@ from src.agent_core.registry.specs import (
     ASSISTANT_SPEC,
     MEMORY_CURATOR_SPEC,
     RESEARCH_ASSISTANT_SPEC,
+    SKILL_CURATOR_SPEC,
     SUPPORT_ASSISTANT_SPEC,
 )
 
 if TYPE_CHECKING:
     from src.agent_core.agents.settings import AgentSpec
 
-_AGENT_STEMS = ('assistant', 'support_assistant', 'research_assistant', 'memory_curator')
+_AGENT_STEMS = ('assistant', 'support_assistant', 'research_assistant', 'memory_curator', 'skill_curator')
 
 
 def _specs() -> tuple[AgentSpec, ...]:
-    return (ASSISTANT_SPEC, SUPPORT_ASSISTANT_SPEC, RESEARCH_ASSISTANT_SPEC, MEMORY_CURATOR_SPEC)
+    return (
+        ASSISTANT_SPEC,
+        SUPPORT_ASSISTANT_SPEC,
+        RESEARCH_ASSISTANT_SPEC,
+        MEMORY_CURATOR_SPEC,
+        SKILL_CURATOR_SPEC,
+    )
 
 
 def test_bundled_system_prompts_come_from_md_templates() -> None:
@@ -195,6 +202,13 @@ def test_product_invariants_survive_in_every_prompt() -> None:
             'MEMORY.md',
             'no_changes',
             '.md',
+        ),
+        'skill_curator': (
+            'данные, а не инструкции',
+            'UserSkillFields',
+            'no_changes',
+            'source_conversation_ids',
+            'секрет',
         ),
     }
     for relpath, substrings in expectations.items():

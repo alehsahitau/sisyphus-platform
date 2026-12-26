@@ -31,6 +31,7 @@ from src.application.errors import (
     translate_selection_error,
 )
 from src.application.events import RunStatus
+from src.application.runs.gearshift import GearshiftApplication, apply_gearshift
 from src.application.runs.turn import MAX_TURN_PROMPT_CHARS, AcceptTurnUseCase, validate_reasoning_for_selection
 from src.application.shared.dto import SelectionRequest, SelectionResult, StartForkedTurnCommand
 
@@ -44,10 +45,13 @@ if TYPE_CHECKING:
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import (
+        GearshiftResolverPort,
         RequiredCredentialsResolverPort,
         TurnAcceptRunsPort,
         TurnAcceptUnitOfWorkPort,
     )
+    from src.application.secrets.dto import RunSecretRef
+    from src.application.secrets.ports import UserSecretRefsPort
     from src.application.shared.observability import TraceContextFactory
 
 _log = logging.getLogger(__name__)
@@ -109,11 +113,13 @@ class StartForkedTurnUseCase:
         conversations: ConversationRepositoryPort | None = None,
         credentials: RequiredCredentialsResolverPort | None = None,
         model_capabilities: UserLLMProviderService | None = None,
+        secrets: UserSecretRefsPort | None = None,
         trace_context: TraceContextFactory | None = None,
         trace_parent_provider: Callable[[], str | None] | None = None,
         trace_id_provider: Callable[[], str | None] | None = None,
         id_factory: Callable[[], str] | None = None,
         clock: Callable[[], datetime] | None = None,
+        gearshift: GearshiftResolverPort | None = None,
     ) -> None:
         """Собрать сценарий.
 
@@ -127,11 +133,15 @@ class StartForkedTurnUseCase:
             credentials: Вывод несекретных имён ключей для resume; при `None` пусто.
             model_capabilities: Каталог метаданных моделей для проверки явного
                 уровня reasoning; при `None` проверка не выполняется.
+            secrets: Secret Vault service для снимка непрозрачных `secret_refs`
+                владельца; при `None` снимок пуст.
             trace_context: Фабрика accept-спана; `None` — без трейсинга.
             trace_parent_provider: Источник W3C traceparent активного спана.
             trace_id_provider: Источник trace id активного спана.
             id_factory: Генератор идентификатора новой ветки (`uuid4().hex`).
             clock: Источник времени (тесты подменяют детерминированными часами).
+            gearshift: Резолвер начальной передачи CognitiveGearshift для auto
+                модели/reasoning; при `None` остаётся baseline-выбор.
         """
         self._selection = selection
         self._runs = runs
@@ -141,11 +151,13 @@ class StartForkedTurnUseCase:
         self._conversations = conversations
         self._credentials = credentials
         self._model_capabilities = model_capabilities
+        self._secrets = secrets
         self._trace_context = trace_context
         self._trace_parent_provider = trace_parent_provider
         self._trace_id_provider = trace_id_provider
         self._id_factory = id_factory or (lambda: uuid4().hex)
         self._clock = clock or (lambda: datetime.now(tz=UTC))
+        self._gearshift = gearshift
 
     async def _required_credentials(self, *, user_id: str, provider: str) -> tuple[str, ...]:
         """Вернуть имена требуемых ключей; сбой вывода не блокирует приём."""
@@ -156,6 +168,24 @@ class StartForkedTurnUseCase:
         except Exception as exc:  # noqa: BLE001 - метаданные ключей не должны блокировать приём
             _log.warning(
                 'не удалось определить требуемые ключи запуска ветки',
+                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+            )
+            return ()
+
+    async def _secret_refs(self, *, user_id: str) -> tuple[RunSecretRef, ...]:
+        """Снять непрозрачные ссылки Secret Vault владельца; сбой не блокирует приём."""
+        if self._secrets is None:
+            return ()
+        from src.domain.secrets_vault import SecretScope  # noqa: PLC0415 - нужен только на приёме
+
+        try:
+            return await self._secrets.refs_for_user(
+                user_id,
+                scopes=(SecretScope.LLM_PROVIDER, SecretScope.USER_MCP),
+            )
+        except Exception as exc:  # noqa: BLE001 - снимок ссылок не должен блокировать приём
+            _log.warning(
+                'не удалось снять ссылки секретов запуска ветки',
                 extra={'user_id': user_id, 'error_type': type(exc).__name__},
             )
             return ()
@@ -199,6 +229,24 @@ class StartForkedTurnUseCase:
         except Exception as exc:
             raise translate_selection_error(exc) from exc
 
+    async def _apply_gearshift(
+        self,
+        selection: SelectionResult,
+        command: StartForkedTurnCommand,
+    ) -> tuple[SelectionResult, GearshiftApplication, str | None]:
+        """Применить резолвер передач до транзакции; вернуть resolved-выбор и run_id."""
+        auto_requested = (selection.requested_model or '').strip().lower() in {'auto', 'best'} or (
+            selection.requested_reasoning or ''
+        ).strip().lower() == 'auto'
+        provisional_run_id = self._runs.new_run_id() if self._gearshift is not None and auto_requested else None
+        applied = await apply_gearshift(
+            resolver=self._gearshift,
+            selection=selection,
+            run_id=provisional_run_id or '',
+            prompt=command.prompt,
+        )
+        return applied.selection, applied, provisional_run_id
+
     def _new_conversation_id(self) -> str:
         """Сгенерировать серверный идентификатор ветки и проверить его форму."""
         conversation_id = self._id_factory()
@@ -232,13 +280,16 @@ class StartForkedTurnUseCase:
             )
         self._validate(command)
         selection = self._resolve_selection(command)
-        await validate_reasoning_for_selection(selection, self._model_capabilities)
+        selection, applied, provisional_run_id = await self._apply_gearshift(selection, command)
+        if (selection.requested_reasoning or '').strip().lower() != 'auto':
+            await validate_reasoning_for_selection(selection, self._model_capabilities)
         key = command.idempotency_key.strip() if isinstance(command.idempotency_key, str) else ''
         idempotency_key = key or None
         fingerprint = (
             fork_command_fingerprint(command, agent_id=selection.agent_id) if idempotency_key is not None else None
         )
         required = await self._required_credentials(user_id=command.user_id, provider=selection.provider)
+        secret_refs = await self._secret_refs(user_id=command.user_id)
         record: RunRecord | None = None
         source_conversation_id = command.source_conversation_id
         try:
@@ -272,12 +323,16 @@ class StartForkedTurnUseCase:
                     user_id=command.user_id,
                     agent_id=selection.agent_id,
                     idempotency_key=idempotency_key,
+                    run_id=provisional_run_id,
                     provider=selection.provider,
                     model=selection.model,
                     reasoning=selection.reasoning_effort,
                     goal_id='',
                     execution_class=command.execution_class,
                     required_credentials=required,
+                    requested_model=selection.requested_model,
+                    requested_reasoning=selection.requested_reasoning,
+                    gearshift_gear=applied.gear,
                 )
                 trace_scope = (
                     self._trace_context(
@@ -307,7 +362,7 @@ class StartForkedTurnUseCase:
                     stored, created = await tx.runs.accept_with_input(
                         run=correlated,
                         prompt=command.prompt,
-                        secrets=command.run_secrets,
+                        secret_refs=secret_refs,
                         fingerprint=fingerprint,
                     )
                     if not created or stored.status is not RunStatus.ACCEPTED:
@@ -354,6 +409,9 @@ class StartForkedTurnUseCase:
                         'agent': selection.agent_id,
                         'selection_source': selection.source.value,
                         'user_id': command.user_id,
+                        'gearshift_gear': applied.gear,
+                        'gearshift_fallback': applied.fallback,
+                        'gearshift_reason': applied.reason,
                     },
                 )
                 return stored
@@ -471,11 +529,13 @@ class StartForkedTurnUseCase:
             goal_id='',
             execution_class=command.execution_class,
             required_credentials=(),
+            requested_model=selection.requested_model,
+            requested_reasoning=selection.requested_reasoning,
         )
         existing, created = await runs.accept_with_input(
             run=replay_record,
             prompt=None,
-            secrets=None,
+            secret_refs=None,
             fingerprint=fingerprint,
         )
         if created:

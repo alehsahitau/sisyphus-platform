@@ -12,15 +12,20 @@ import asyncio
 import os
 from typing import TYPE_CHECKING
 
-from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
+from src.application.errors import SecretsVaultUnavailableError
 from src.application.tasks import (
     NullOutcomeSink,
     RunTaskHandler,
     RunTaskQueue,
     TaskLoop,
     build_memory_curation_loop,
+    build_skill_curation_loop,
 )
-from src.bootstrap import create_bootstrap_container
+from src.bootstrap import (
+    create_bootstrap_container,
+    setup_observability,
+    shutdown_observability,
+)
 from src.bootstrap.entrypoints._common import (
     EXIT_ALREADY_RUNNING,
     EXIT_UNAVAILABLE,
@@ -45,9 +50,17 @@ if TYPE_CHECKING:
 _log = get_logger(__name__)
 
 
-async def run_task_worker(container: AppContainer) -> int:
+async def run_task_worker(container: AppContainer) -> int:  # noqa: PLR0911 - явные коды выхода
     """Крутить run и curation task-loop'ы до остановки; вернуть код выхода."""
-    handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
+    try:
+        handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
+    except SecretsVaultUnavailableError as exc:
+        _log.fatal(
+            'unified task worker: Secret Vault недоступен в production',
+            extra={'error_type': type(exc).__name__, 'code': exc.code},
+        )
+        await container.aclose()
+        return EXIT_UNAVAILABLE
     worker = container.run_worker
     if not handle.is_postgres or worker is None:
         _log.fatal(
@@ -90,7 +103,7 @@ async def run_task_worker(container: AppContainer) -> int:
                     _log.warning('unified task worker: memory-lock занят другим процессом')
                     return EXIT_ALREADY_RUNNING
                 locked = True
-                tracing_handle = await setup_tracing()
+                tracing_handle = await setup_observability()
                 _log.info('unified task worker запущен', extra={'tracing': tracing_handle.enabled})
                 await warm_runtime(container)
                 stop = asyncio.Event()
@@ -106,7 +119,7 @@ async def run_task_worker(container: AppContainer) -> int:
     finally:
         if locked:
             try:
-                await shutdown_tracing()
+                await shutdown_observability()
             finally:
                 await container.aclose()
     return 0
@@ -137,6 +150,19 @@ async def _run_loops(container: AppContainer, worker: Any, stop: asyncio.Event) 
         _log.info('unified task worker: куратор файловой памяти запущен')
     else:
         _log.info('unified task worker: куратор памяти не активен')
+    skill_curator = getattr(container, 'skill_curation_service', None)
+    if skill_curator is not None:
+        skill_loop = build_skill_curation_loop(skill_curator)
+        tasks.append(asyncio.create_task(skill_loop.run_forever(stop), name='task-loop:skill-curation'))
+        _log.info('unified task worker: куратор скиллов запущен')
+    else:
+        _log.info('unified task worker: куратор скиллов не активен')
+    scheduler = getattr(container, 'trigger_scheduler', None)
+    if scheduler is not None:
+        tasks.append(asyncio.create_task(scheduler.run_forever(stop), name='trigger-scheduler'))
+        _log.info('unified task worker: планировщик триггеров запущен')
+    else:
+        _log.info('unified task worker: планировщик триггеров не активен')
     try:
         await asyncio.gather(*tasks)
     finally:

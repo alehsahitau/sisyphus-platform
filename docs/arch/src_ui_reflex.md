@@ -34,7 +34,10 @@ src/ui_reflex/
 │   ├── body_limit.py      # BodyLimitMiddleware/BodyLimitPolicy: единая таблица лимитов тела
 │   ├── loop.py            # SelectorEventLoop Uvicorn: восстановление self-pipe на Windows
 │   ├── static_cache.py    # Cache-Control для `/assets`, HTML, `/_upload`, `/share`, `/auth`
-│   └── upload_guard.py    # политика лимита тела `/_upload` до парсинга multipart
+│   ├── upload_guard.py    # политика лимита тела `/_upload` до парсинга multipart
+│   ├── wake_bus.py        # процессный WakeBus: signal/wait/clear по client_token
+│   ├── notify_runtime.py  # статус LISTEN/NOTIFY disabled/active/degraded и reconcile-интервал
+│   └── pg_notify_listener.py # прямой LISTEN/NOTIFY: HMAC-каналы, debounce и fan-out
 ├── chat/                  # чат и просмотр по ссылке
 │   ├── conversation.py    # ConversationCore (mixin): accept/poll/HITL/cancel/очередь одного диалога
 │   ├── state.py           # ChatState: маршрут, история, ссылки и каталог моделей основного чата
@@ -54,6 +57,7 @@ src/ui_reflex/
 │   ├── tool_preview.py    # раскрываемое превью аргументов и результата tool-вызова
 │   ├── follower.py        # RunFollower: polling policy с инжектируемыми clock/sleep/port
 │   ├── follow.py          # порт `RunFollower` и фоновая петля опроса журнала
+│   ├── fork_groups.py     # карточки ForkAdvisor/SpeculativeFork: проекция, загрузка, действия владельца
 │   ├── watcher.py         # ConversationWatcher: чистая петля state-endpoint и триггеры
 │   ├── watch.py           # порт watcher'а: state-запрос, карточки, attach и поколения
 │   ├── watch_state.py     # изменения состояния live-sync: история, карточки, поток
@@ -72,8 +76,8 @@ src/ui_reflex/
 │   ├── goals_state.py     # GoalsState: цели, форма, poll и решения
 │   ├── notifications_state.py  # NotificationsState: колокольчик, unread, polling
 │   ├── memory_state.py    # MemoryState: файлы, история, inbox, скиллы, куратор и паузы
-│   ├── mcp_state.py       # McpState: серверы, инструменты и токены сессии
-│   ├── llm_state.py       # LlmSettingsState: провайдеры, каталог и ключи сессии
+│   ├── mcp_state.py       # McpState: серверы, инструменты и статус ключа (token_configured/token_hint)
+│   ├── llm_state.py       # LlmSettingsState: провайдеры, каталог и статус ключа (key_configured/key_hint)
 │   ├── cli_tokens_state.py # CliTokensState: CLI-токены, одноразовый показ и отзыв
 │   ├── research_state.py  # ResearchTasksState: фоновые исследования, статус и результат
 │   ├── runs_state.py      # RunsState: запуски, разговоры, очередь и решения
@@ -97,7 +101,9 @@ src/ui_reflex/
 │   │   ├── memory.py      # «Память»: управление, вкладки, файлы/редактор, inbox, куратор
 │   │   ├── memory_history.py # история ревизий, diff и подтверждение отката
 │   │   ├── memory_skills.py  # список и форма пользовательских скиллов
-│   │   ├── mcp.py         # «Подключения»: серверы, инструменты, ключи сессии
+│   │   ├── memory_skill_fields.py # общие поля формы скилла/предложения
+│   │   ├── memory_skill_proposals.py # предложения куратора скиллов, diff и ручной запуск
+│   │   ├── mcp.py         # «Подключения»: серверы, инструменты, статус ключа
 │   │   ├── history.py     # «История»: разговоры, запуски, решения
 │   │   ├── settings.py    # фасад секций настроек и справки
 │   │   ├── settings_appearance.py # тема, палитра, язык
@@ -118,6 +124,7 @@ src/ui_reflex/
 │       ├── mcp.py         # read-модель и мутации MCP без секретов
 │       ├── memory.py      # вкладки памяти: файлы, история, inbox, куратор, паузы и notice
 │       ├── memory_skills.py # CRUD пользовательских скиллов
+│       ├── memory_skill_proposals.py # предложения куратора скиллов, polling и ручной запуск
 │       ├── memory_view.py # MemoryStateView и доступ к MemoryUiFacade
 │       ├── notices.py     # итог загрузки раздела: объяснение состояния или очистка
 │       ├── notifications.py # уведомления: чтение, счётчик и отметка прочитанных
@@ -180,11 +187,12 @@ application — `tests/contract/test_application_no_file_io.py`; UI-границ
 ## Граница с контейнером
 
 UI получает из `AppContainer` только прикладные операции: use cases, запросы и
-сервисы. Репозитории, `PersistenceHandle`, политики, кэш графов и
-credential-store — внутренние детали: их чтение пришлось бы повторять в CLI и
+сервисы. Репозитории, `PersistenceHandle`, политики, кэш графов и Secret Vault
+(репозиторий/шифр) — внутренние детали: их чтение пришлось бы повторять в CLI и
 API, а изменение MCP-каталога — синхронизировать вручную. Диагностика режима и
 флагов приходит `GetRuntimeStatusQuery`, изменение MCP-каталога —
-`UserMCPChangeService` (инвалидация кэша и очистка ключей внутри сценария).
+`UserMCPChangeService` (сброс кэша графов и отзыв секрета в Vault внутри
+сценария).
 Голосовой ввод получает `transcription_service` —
 `SpeechTranscriptionService` (`max_audio_bytes` и `transcribe`), поэтому
 `/api/transcribe` не читает `WhisperTranscriber.config`.
@@ -257,8 +265,9 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   существующих клиентов; новый тонкий клиент его не вызывает, а view не является
   event-контрактом.
 - **DTO allow-list:** `dto.serialize_*` не отдают `user_id`, `thread_id`,
-  `run_secrets`, `resume_payload`, lease/attempt/`idempotency_key`. `RunDto`
-  включает `required_credentials` (имена ключей W1/W4). `EventDto` повторяет
+  `secret_refs`, значения секретов, `resume_payload`,
+  lease/attempt/`idempotency_key`. `RunDto` включает `required_credentials`
+  (имена ключей-подсказок). `EventDto` повторяет
   `EventEnvelope.to_dict`, гэпы `seq` — контракт, не ошибка.
 - **Лимит тела:** 64 КиБ на запросах к `/api/v1`; превышение — `413
   payload_too_large` с локализованным текстом, `Cache-Control: no-store`,
@@ -275,7 +284,8 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   `POST /turns` отвечает `200` с `conversation_id`, `run_id`, `message_id`
   (читается страницей истории после приёма; `null`, если прочитать не удалось),
   `status` и `required_credentials`. Тело — JSON-объект: `user_id`, `thread_id`,
-  `run_secrets`, `secrets`, `idempotency_key` запрещены, ключ передаётся только
+  `secret_refs`, ключи/секреты и `idempotency_key` запрещены (владелец и ссылки
+  Secret Vault задаются сервером), ключ идемпотентности передаётся только
   заголовком. Причина отказа формы — `params.reason` (`empty_text`,
   `text_too_long`, `unsupported_field`, `invalid_field`, `run_closed`,
   `queue_full`, `queue_empty`, `not_running`, `message_redacted`,
@@ -299,8 +309,11 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
 
 Логика разделов выносится в `workspace/sections/*.py` как функции, которые меняют
 только поля своего `Protocol`-представления. Данные и event-хендлеры раздела
-живут в его substate (`*_state.py`), приватные ключи — там же; `WorkspaceState`
-держит маршрут, загрузку текущего раздела, HITL-переходы и общий notice.
+живут в его substate (`*_state.py`), внутренние поля состояния — там же;
+`WorkspaceState` держит маршрут, загрузку текущего раздела, HITL-переходы и
+общий notice. Значения секретов в `rx.State` не хранятся: форма передаёт их в
+прикладной сервис однократно, а состояние показывает только
+`key_configured`/`key_hint` или `token_configured`/`token_hint`.
 Функции секций проверяются без поднятия Reflex-состояния: раздел не тянет импорт
 `rx.State` и не получает доступа к чужим полям. Граница импортов односторонняя:
 `sections/` не импортирует `components/`, а `components/*` импортирует
@@ -340,9 +353,12 @@ case через `workspace/confirmation.py` (без учёта регистра 
 краям); прикладной слой слово не получает и не проверяет. Пустые группы —
 одна строка `helpers._empty_row`, а не пунктирная карточка.
 
-Ключ провайдера остаётся в памяти сессии; иконка показа переключает `type`
-поля на клиенте через `rx.call_script`, поэтому значение не совершает лишний
-круг до сервера.
+Поле ключа провайдера — write-only: значение из формы однократно уходит в
+`UserLLMProviderService.save_key` и шифруется в Secret Vault, а `LlmSettingsState`
+хранит только `key_configured`/`key_hint`. Иконка показа переключает `type`
+поля на клиенте через `rx.call_script`; после сохранения форма очищается.
+Кнопка проверки вызывает `probe(user_id, provider_id)` без передачи ключа:
+сервер сам разрешает секрет из Vault с egress-проверкой.
 
 ## Общие блоки (`blocks/`)
 
@@ -428,7 +444,12 @@ mixin нет; поля и обработчики копируются насле
   (`chat.caps.no_data` для unknown) и `turn_modes`; каталог читается на
   маршрутах, где есть композер (`/`, `/today`, `/chat`, `/chat/<id>`). Пустой
   каталог выставляет `chat.models.not_configured`, сбой чтения —
-  `chat.models.load_failed`, а появившиеся модели очищают notice;
+  `chat.models.load_failed`, а появившиеся модели очищают notice.
+  Синтетическая опция `auto` приходит из `UserLLMProviderService.catalog`
+  только при включённом CognitiveGearshift; UI локализует её по id
+  (`chat.model_auto` — «Лучший (авто)»/«Best (auto)», `chat.model_auto_hint`
+  вместо capability-сводки), а после исчезновения опции сохранённый выбор
+  заменяется preferred/первой моделью, как любая пропавшая модель;
 - `chat/selection.py` — mixin выбора модели/reasoning и метаданных ветки
   (`model_options`, `selected_model`, уровни, `source_*`/`branch_*`), вынесенный
   из `conversation.py`; поля остаются JSON-примитивами; выбор модели и
@@ -439,6 +460,10 @@ mixin нет; поля и обработчики копируются насле
   `StartForkedTurnUseCase`, а клиент не передаёт их; при отказе черновик
   сохраняется, после успеха метаданные переносятся в карточку ветки; карточка
   показывает тему, выдержку и счётчик без идентификаторов источника;
+- `chat/fork_groups.py` — `ForkGroupsMixin` и проекция карточек
+  ForkAdvisor/SpeculativeFork: `list_fork_groups_query`, `resolve_fork_proposal`
+  и `adopt_speculative_branch`, состояния и busy-кадры без автозапуска ветки;
+  компоненты — `chat/components_fork_groups.py`;
 - `design/brand_icons.py` — локальные монохромные inline SVG брендов
   (`qwen`, `deepseek`, `openai`, `anthropic`, `google`, `mistral`, `meta`,
   `moonshot`, `zhipu`, `xai`, generic fallback) без внешних запросов, с
@@ -476,12 +501,62 @@ drawer открывают `support_widget` (`SupportChatState.start_support`) с
 
 ## Раздел «Подключения» (MCP)
 
-Пользователь добавляет HTTP MCP-сервер, хранит ключ в приватном
-(backend-only) поле `McpState._mcp_tokens` — оно не синхронизируется с
-браузером — и подтверждает инструменты поштучно. Риск и схема показываются в карточке;
-write/destructive помечены как требующие подтверждения. При отправке хода
-`ChatState` передаёт ключи в `SubmitTurnCommand.run_secrets`. Детали —
-[src_application_user_mcp](./src_application_user_mcp.md).
+Пользователь добавляет HTTP MCP-сервер и подтверждает инструменты поштучно.
+Токен из формы однократно передаётся в `UserMCPChangeService.add_server`/
+`save_token`, шифруется в Secret Vault (привязка `mcp.<server_id>`) и в
+`McpState` не хранится: UI видит только `token_configured`/`token_hint`.
+Риск и схема показываются в карточке; write/destructive помечены как требующие
+подтверждения. При отправке хода `ChatState` не передаёт ключи: сервер сам
+снимает непрозрачные `secret_refs` владельца. Удаление сервера отзывает секрет
+в Vault. Детали — [src_application_user_mcp](./src_application_user_mcp.md).
+
+## LISTEN/NOTIFY: wake и polling fallback
+
+- **Слушатель (`runtime/pg_notify_listener.py`)** регистрируется в `app.py`
+  через `app.register_lifespan_task(_notify_lifespan)` после
+  `_bootstrap_lifespan`. При `LISTEN_NOTIFY_ENABLED=false` — no-op. Включённый
+  слушатель открывает **прямое** `psycopg.AsyncConnection.connect(...)`
+  (`autocommit=True`, `prepare_threshold=None`, не pool и не PgBouncer) по
+  `SISYPHUS_LISTEN_DSN`, fallback `SISYPHUS_WORKER_LOCK_DSN`. Нет DSN/секрета
+  или соединение недоступно — `WARNING` с `error_type` (без DSN/секрета/PII),
+  статус `degraded`, UI и старт не падают; реконнект идёт с backoff до отмены,
+  на shutdown задача отменяется и соединение закрывается в `finally`.
+- **Подписка на per-user каналы.** PostgreSQL не поддерживает `LISTEN *`, а
+  эмиттер пишет в HMAC-канал `channel_for_user(user_id, secret)`. Процесс
+  периодически (и по `notify_runtime.request_sync()` при старте
+  follower/watcher) перечисляет активные `client_token` из
+  `app.event_namespace.token_to_sid`, читает `PrincipalState.user_id` через
+  `app.state_manager.get_state(BaseStateToken(...))` и держит `LISTEN` только
+  на каналах активных пользователей; исчезнувшие каналы получают `UNLISTEN`,
+  отложенные сигналы отключившихся токенов очищаются. В имени канала и логах
+  нет открытого `user_id`.
+- **Fan-out.** По `NOTIFY` payload ≤256 байт разбирается в `kind`/`entity_id`
+  (битый/длинный отбрасывается); токены выбираются заново по свежему principal
+  и совпадению HMAC-канала. Совпавшим токенам отправляется
+  `wake_bus.signal(token)`; пачка `pg_notify` склеивается debounce-окном ~75 мс.
+  Для `run.*` событие состояния не ставится: follower/watcher уже ждут
+  `WakeBus`. Для `notification.created` дополнительно ставится
+  `on_notify_wake` колокольчику и секциям Goals/Research/Memory с
+  `SessionToken.SYSTEM`, пустым payload и проверкой principal/секции внутри
+  обработчика — payload не влияет на данные, ownership проверяется при каждом
+  чтении.
+- **WakeBus (`runtime/wake_bus.py`)** — процессный реестр `client_token →
+  asyncio.Event`, не в `rx.State`. `signal` будит всех ожидающих или помнит
+  один отложенный сигнал; `wait(token, timeout)` возвращает `True` по сигналу
+  (включая гонку с таймаутом) и `False` по таймауту; `clear` при отключении
+  будит ожидающих и удаляет токен. Число токенов ограничено LRU-вытеснением,
+  пустые и чужие токены не накапливаются.
+- **Политика ожиданий.** `notify_runtime` хранит `disabled|active|degraded` и
+  `reconcile_interval_seconds` (10..15, дефолт 12). При `active` follower и
+  watcher ждут `WakeBus` с reconcile-интервалом вместо `0.4/0.12` и `1.0`,
+  а `_SessionGuardPort.sleep` будит тик сигналом; guard'ы `client_alive`,
+  `session_alive`, `is_current`/поколение сохраняются. При
+  `disabled`/`degraded` используется обычный `asyncio.sleep` с прежними
+  интервалами `FollowerPolicy`/watcher (и прежним fast-poll памяти 1500 мс):
+  выключенный флаг сохраняет поведение polling 100%. Активный слушатель
+  переводит polling-триггеры разделов на reconcile-интервал (`notify_active` /
+  `notify_poll_ms` в состояниях), а `assets/visible-poll.js` остаётся
+  fallback-механизмом и перечитывает интервал при смене ветки/атрибута.
 
 ## Что реализовано
 
@@ -508,7 +583,8 @@ write/destructive помечены как требующие подтвержд�
   запуски, история). Периодический опрос целей, исследований и уведомлений
   идёт скрытым триггером (`data-visible-poll`) через `assets/visible-poll.js`:
   таймер живёт только на видимой вкладке (`document.hidden`), а при возврате
-  опрос срабатывает сразу.
+  опрос срабатывает сразу. При активном LISTEN/NOTIFY те же триггеры переходят
+  на reconcile-интервал и редкий fallback, а состояние будится `on_notify_wake`.
 - Дельты и финал в одном сообщении ассистента (`projection.ChatView`). В браузер
   лента уходит полем `timeline`, а растущий текст потокового ответа — отдельным
   скаляром `streaming_text`, поэтому дельта не пересылает всю ленту; backend-only
@@ -639,8 +715,9 @@ write/destructive помечены как требующие подтвержд�
   (в JS пустой массив truthy).
 - Курсор нового run всегда `-1`; после failed/cancelled карточки очищаются.
 - На ширине `<md` чат и справка переходят в одну колонку: история разговоров
-  живёт в шторке на любой ширине, оглавление справки — над текстом, тулбары
-  памяти переносятся (`wrap`). Десктопная геометрия не меняется.
+  живёт в шторке до `105em` (1680 px), от порога — постоянная левая колонка;
+  оглавление справки — над текстом, тулбары памяти переносятся (`wrap`).
+  Десктопная геометрия не меняется.
 - Разрушающие действия подтверждаются диалогом: удаление MCP-сервера и
   LLM-провайдера, отзыв всех ссылок разговора. «Очистить всю память» вынесена
   в отдельный danger-блок с вводом слова `УДАЛИТЬ` (регистр не важен).
@@ -771,10 +848,12 @@ shell, типографики markdown и имени бренда. Владел�
   строка опции показывает бренд-знак, подпись, видимую мета-строку возможностей
   и полную hover-подсказку (`data-model-capabilities`, `title`, Radix tooltip);
   триггер несёт бренд выбранной модели, компактную подпись и `aria-description`
-  с возможностями. Уровни reasoning в селекторе — динамические подписи
-  `reasoning_labels` из capability выбранной модели; `_turn_modes()` отправляет
-  только нормализованный допустимый уровень. Это покрыто
-  `tests/unit/ui_reflex/test_model_picker.py` и `test_fork_ui.py`.
+  с возможностями. Опция «Лучший (авто)» показывает нейтральный общий знак
+  (пустой бренд) и локализованную подсказку автоматического выбора вместо
+  ложных capability; выбор уходит в `modes.model='auto'`. Уровни reasoning в
+  селекторе — динамические подписи `reasoning_labels` из capability выбранной
+  модели; `_turn_modes()` отправляет только нормализованный допустимый уровень.
+  Это покрыто `tests/unit/ui_reflex/test_model_picker.py` и `test_fork_ui.py`.
 - Ответвление разговора: у финального ответа (`_feedback_row`) есть действие
   `data-answer-action="fork"` (скрыто у busy/ошибки/пустого ответа и в
   support-виджете). `start_fork` создаёт локальный черновик с темой, выдержкой
@@ -793,7 +872,10 @@ shell, типографики markdown и имени бренда. Владел�
   повторная запись того же значения и чужие изменения DOM пересчёт не планируют.
   Тот же скрипт публикует `--sis-composer-offset` — расстояние от низа окна до
   верхней границы дока; по нему шторка инспектора заканчивается выше поля
-  ввода (`design.layout.inspector_drawer_height`).
+  ввода (`design.layout.inspector_drawer_height`). Offset пересчитывается на
+  каждом `sync()`, включая любые childList-мутации внутри `[data-chat-panel]`
+  вне ленты (`[data-transcript]`), поэтому появление/исчезновение соседних
+  доков HITL/steer/fork сразу сдвигает границу шторки.
 - Границы разделены по роли: `border_default` — разделители и карточки,
   `border_control` — граница поля ввода и других контролов, `border_strong` —
   сильная рамка. Только `border_control` обязан давать 3:1 к соседнему фону.
@@ -896,11 +978,21 @@ shell, типографики markdown и имени бренда. Владел�
   `chat/state.py`.
 - Текст подписей использует оттенки 11–12: 9–10 в Radix — фоны, а не текст.
 - Markdown-ответы: `design/markdown.py` переопределяет дефолтные
-  `p/ul/ol/li/code` (их inline-отступы перебивали CSS) и задаёт стили
+  `p/ul/ol/li/code/pre` (inline-отступы перебивали CSS) и задаёт стили
   таблиц, цитат, ссылок и разделителей; `h1–h6` нормализованы — кегль от
   markdown-токена (1.3…0.88), вес 600 и компактные отступы, чтобы
   заголовки внутри ответа не кричали гигантским кеглем; широкие таблицы
-  скроллятся внутри сообщения.
+  скроллятся внутри сообщения. Списки задают `list-style-type` и
+  `list-style-position` явно, иначе reset Reflex скрывает маркеры; шапка
+  таблицы — на `surface_muted_bg` с весом 600. Fenced code получает шапку с
+  языком в верхнем регистре (пусто — без подписи, для подсветки fallback
+  `text`) и кнопку копирования `rx.set_clipboard(value)`; `use_raw=False`
+  по-прежнему запрещает исполнение сырого HTML. В `component_map` нет
+  реактивных `Var`/`t()`: карта компилируется в функцию рендера, и хук
+  состояния внутри неё ломает порядок хуков React (#310). Кнопка кода несёт
+  статический fallback `chat.copy` из каталога, а актуальную локаль ставит
+  `assets/transcript.js` (`syncCodeCopyLabels`) по `aria-label` действия
+  копирования ответа в том же сообщении.
 - Вне конфигурации осознанно: event handlers, статусы/переходы run, права
   доступа, тексты кнопок и бизнес-правила.
 
@@ -1078,7 +1170,9 @@ unit-тестов и e2e.
 `normalize_memory_tab`; неизвестное значение не сбрасывает выбор). Вкладка
 грузится лениво (`ensure_tab_loaded`), а query `?tab=<tab>&revision=<id>`
 применяет `apply_route_query` — по нему уведомление `memory.updated` ведёт в
-`/memory?tab=history&revision=<revision_id>` (`memory_route`).
+`/memory?tab=history&revision=<revision_id>` (`memory_route`). Уведомление о
+предложении куратора скиллов открывает `/memory?tab=skills&proposal=<id>` и
+передаёт `proposal` в `apply_route_query`.
 
 - **Файлы.** Слева список `.md` активной ревизии (`MEMORY.md` первым с бейджем
   ядра), справа редактор пути/содержимого с фактическим размером и лимитами.
@@ -1099,6 +1193,22 @@ unit-тестов и e2e.
   сохранение/удаление передают `expected_revision` SHA-256, при конфликте
   показывается `skill_conflict` и список обновляется. При выключенном слое —
   честное `skills_disabled_*`.
+- **Куратор скиллов и предложения.** Над списком скиллов — `_skill_curator_panel`
+  (`components/memory_skill_proposals.py`): disabled-состояние при выключенном
+  кураторе, кнопка «Проанализировать диалоги и обновить скиллы»
+  (`request_skill_curation` → `MemoryUiFacade.request_skill_curation`), статус
+  задачи с polling (`poll_skill_curation`, fast/slow и LISTEN/NOTIFY wake),
+  последний анализ и пауза. Список предложений фильтруется по статусу
+  (`set_memory_skill_proposal_filter`), загружается лениво через
+  `ensure_tab_loaded` и показывает бейджи статуса, auto-вердикт/риск, число
+  источников и дату. Выбор предложения (`select_memory_skill_proposal`) тянет
+  `get_skill_proposal` и серверный `skill_proposal_diff` (field-level + unified,
+  с ограничением строк/длины); Approve/Reject/Edit/Rollback идут через фасад,
+  конфликт и чужой id дают единый безопасный notice без раскрытия
+  существования, Rollback и Reject подтверждаются `confirm_dialog`. Правка
+  предложения использует те же человеческие поля `UserSkillFields`, что и форма
+  скилла (`skill_form_fields` из `memory_skill_fields.py`), без
+  metadata/include_tools/frontmatter.
 - **Управление.** Тумблеры чтения и актуализации — `rx.switch` с постоянной
   подписью и статусом; события `set_memory_read_paused`/
   `set_memory_update_paused` принимают `bool`. Запрос куратора
@@ -1110,8 +1220,8 @@ unit-тестов и e2e.
   выполняется»/«статус недоступен»), в терминале перечитывает обзор и историю.
   Кнопка недоступна при выключенном кураторе, паузе или активной задаче.
 - **Forget All.** Опасная зона внизу раздела с `confirm_dialog` («Очистить
-  память»): текст предупреждает, что удалятся файлы, история и inbox, а скиллы,
-  скиллы и разговоры останутся; результат `content_cleaned=false` показывается как
+  память»): текст предупреждает, что удалятся файлы, история и inbox, а скиллы
+  и разговоры останутся; результат `content_cleaned=false` показывается как
   частичная очистка, а не как успех.
 - **Выключенная память.** При `FILE_MEMORY_ENABLED=false` компонент рисует
   `_disabled_state` с `data-memory-disabled` (без вкладок и операций), а не
@@ -1296,10 +1406,10 @@ builder — `helpers._local_notice`: `role='alert'` + `aria-live='assertive'` д
   остаются на графите, иначе акцент перестаёт указывать на действие;
 - радиус модалки — 16 px (`RADII.card`) вместо 19: шкала из трёх ступеней
   важнее одного числа, а диалог не должен быть меньше карточки;
-- инспектор — от 1536 px (`xl`), история разговоров — drawer на любой ширине: на
+- инспектор — от 1536 px (`xl`), история разговоров — постоянная колонка от
+  1680 px (`105em`, порог из арифметики 224 + 48 + 260 + 720 + 320 = 1572): на
   1280/1440 третья постоянная колонка не помещается рядом с лентой и рейлом,
-  поэтому инспектор открывается шторкой из шапки, а на широком экране остаётся
-  статичной колонкой;
+  поэтому инспектор открывается шторкой из шапки, а история — шторкой до `105em`;
 - сетка карточек раздела — `repeat(auto-fill, minmax(min(100%, 19.5rem), 1fr))`
   вместо `rx.breakpoints`: брейкпоинты измеряют вьюпорт, а предел `main` у
   раздела меняется 720 → 1280 независимо от окна, и медиазапрос на 1280 дал бы
@@ -1343,6 +1453,15 @@ Read-only страница ссылки использует тот же кон�
 `data-transcript="readonly"` и без pin-логики: читатель сам решает, где стоять.
 Верхний отступ ленты задан `SPACE.gap_md`, горизонтальное переполнение скрыто:
 край скролла не режет кнопки действий под плашкой сообщения.
+
+Кнопка «Вниз» позиционируется не от композера, а внутри общего
+relative-контейнера ленты (`_transcript` и кнопка — flex-колонка, `flex: 1`,
+`min-height: 0`): `bottom: var(--sis-space-sm)`, видимость по-прежнему включает
+CSS-сосед `[data-transcript][data-unpinned="true"] ~ [data-transcript-action="bottom"]`.
+У транскрипта есть нижний резерв `calc(touch_min + gap_sm)`, чтобы последний
+контент прокручивался выше кнопки; `--sis-composer-offset` остаётся только у
+шторки инспектора. Скролл-владелец по-прежнему один — `rx.auto_scroll`
+транскрипта.
 
 Терминальный исход `cancelled`/`failed`/`interrupted` без ответа ассистента
 оставляет в `timeline` компактную строку `kind='status'` под репликой
@@ -1485,9 +1604,10 @@ websocket-событие и не требует поля в `rx.State`. Подт
 `min_width='0'` и `max_width=720`, поэтому
 сжимается до остатка ряда, а не выталкивает инспектор за экран. Для чата
 `chat_view`, `main` и внешний контейнер не ограничены `workspace_max_width`:
-колонка ленты 720 px центрируется auto-margin'ами в свободной части слева от
-инспектора, а инспектор пристыкован к правому краю окна; при скрытом инспекторе
-колонка центрируется по всей ширине. Остальные экраны остаются на `content_width`
+колонка ленты 720 px центрируется auto-margin'ами в свободной части между
+колонкой истории (от `105em`) и инспектором, а инспектор пристыкован к правому
+краю окна; при скрытом инспекторе колонка центрируется по всей ширине.
+Остальные экраны остаются на `content_width`
 (720), пока их внутренние сетки не перестроены своими кластерами.
 
 В «Настройках» тема — нейтральный `rx.segmented_control` (`variant='surface'`,
@@ -1505,11 +1625,17 @@ soft-бейджи.
 секциями и ставит `data-active`/`aria-current` текущему якорю, а
 `assets/anchors.css` рисует ту же полосу/заливку, что у рейла.
 
-Постоянной колонки истории разговоров в чате больше нет: 224 рейла + 320
-панели + 720 ленты не помещаются даже на 1280, а на 992–1279 колонка отнимала
-бы у ленты ещё 260 px. История открывается существующей шторкой
-`_history_drawer` из шапки панели на любой ширине; функция `_history_sidebar`
-сохранена как компонент и покрыта unit-тестом, но в композицию не входит.
+Постоянная колонка истории разговоров (`_history_sidebar`, 260 px, свой
+`overflow_y='auto'`) смонтирована в `chat_view` первой в ряду, перед панелью
+чата, и только при `ChatState.has_conversations` (`rx.cond` по флагу, а не по
+списку): на приветствии и без истории она не занимает ширину. Видимость задаёт
+`display=rx.breakpoints(custom=...)` с порогом `105em` (1680 px) из
+`components_history.py`; арифметика порога: рейл 224 + боковые отступы 48 +
+колонка 260 + лента 720 + инспектор 320 = 1572 px, на 1536 колонка с
+инспектором не помещается. Внутри — общая `_history_list` (заголовок, строки
+`data-conversation` с удалением или пустое состояние). Ниже `105em` колонка
+скрыта (`display: none`), и история открывается шторкой `_history_drawer` из
+шапки панели; триггер шторки и сама шторка остаются доступными на всех ширинах.
 
 ### Метаданные документа
 
@@ -1562,7 +1688,7 @@ fallback/канонизации используется `replace=True`, что�
 |---|---|---|
 | Сегодня | Реализован | `ListPendingProposalsQuery` + `ListRunsQuery` |
 | Документация (служебная ссылка) | Реализован (read-only) | Файлы `docs/user/**/*.md` |
-| Память | Реализован | `MemoryUiFacade`: файлы/история/inbox, куратор, скиллы, паузы |
+| Память | Реализован | `MemoryUiFacade`: файлы/история/inbox, куратор, скиллы, предложения и ручной анализ |
 | MCP | Реализован | пользовательские HTTP-коннекторы |
 | История | Реализован | чаты, запуски, история решений |
 | Чат | Реализован | `ChatState` |
@@ -1873,6 +1999,11 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 - `tests/integration/test_postgres_workspace_queries.py` — ACL и границы очереди
   решений и истории запусков;
 - `tests/unit/ui_reflex/test_mcp_state_privacy.py` — токены MCP не в публичном state;
+- `tests/unit/ui_reflex/test_wake_bus.py`, `test_pg_notify_listener.py`,
+  `test_notify_polling.py` — `WakeBus`, подписки/fan-out/debounce/деградация
+  слушателя, wake-интервалы follower/watcher и fallback polling;
+  `tests/integration/test_pg_notify_listener.py` — `NOTIFY` после `COMMIT` и
+  отсутствие доставки после отката на живом PostgreSQL;
 - `tests/unit/ui_reflex/test_follower.py` — client lost, отзыв сессии, ошибки, stall,
   timeout, superseded, многостраничный финал;
 - `tests/unit/ui_reflex/test_watcher.py` — триггеры live-sync, поколения,
@@ -2099,3 +2230,114 @@ primary-кнопка с непустым черновиком ставят те�
 запуска — в том же порядке, что и история. При смене разговора `outbox`
 очищается и перечитывается по восстановленному `run_id`, поэтому чужая очередь
 не показывается.
+
+## ForkAdvisor и SpeculativeFork: карточки ветвления
+
+`ForkGroupsMixin` (`chat/fork_groups.py`, база `ConversationCore`) хранит
+`fork_groups: list[dict[str, str | list[dict[str, str]]]]` (только
+JSON-примитивы: скаляры группы и вложенный список веток), busy-поля
+`fork_groups_busy_id`/`fork_groups_busy_branch_id`, `fork_groups_loaded` и
+ограниченное ожидание `fork_groups_watching`/`fork_groups_watch_attempts`;
+computed vars `has_fork_groups`, `has_active_fork_groups` (`running`/
+`adjudicating`), `fork_groups_polling` (`активная группа или ожидание`),
+`shows_fork_groups_waiting` и `shows_fork_groups_dock` управляют доком и
+опросом. `chat/components_fork_groups.py` рендерит карточки и строку ожидания
+над композером в основном чате; виджет поддержки карточки не грузит и не
+показывает (`supports_fork_groups`), read-only просмотр по ссылке их не имеет.
+
+Проекция (`fork_group_rows`) оставляет только видимые статусы `proposed`,
+`running`, `adjudicating`, `decided`, `tied`, `failed`, сохраняет порядок
+backend (новые первыми) и ограничивает док тремя последними видимыми группами
+(`MAX_VISIBLE_FORK_GROUPS = 3`); `dismissed`/`accepted` скрыты. Подписи
+статусов, тона, заголовки, пояснения, число веток (`plural`), стратегии и
+выдержки вычисляются по локали; сырые `error_code`/`adjudication_reason` в
+состоянии не выводятся пользователю. `load_fork_groups` читает
+`list_fork_groups_query` владельца по текущему разговору и вызывается при
+открытии/reload разговора; после завершённого терминала follower и watcher
+(`restore_terminal`) вызывают `watch_fork_groups_after_terminal`: первый
+refresh, и если видимых групп нет и `list_fork_groups_query.enabled` (слой
+ForkAdvisor собран), включается ограниченное ожидание
+`fork_groups_watching` (5 опросов по 3 с = 15 с) с компактной строкой
+`chat.fork_group.checking` и `aria-busy` (`data-fork-waiting`). Каждый
+`poll_fork_groups` перечитывает группы; появление карточек, лимит попыток,
+новый запуск, `_reset_view`/смена principal или разговора снимают ожидание.
+Ошибка чтения пишет WARNING без контента, очищает карточки и не показывает
+ложный notice; при уже существующих группах или выключенном ForkAdvisor
+(`enabled=false`) ожидание не стартует — выполняется один refresh.
+
+Карточка `proposal` (`proposed`) показывает подписанный фрагмент исходного
+ответа (`chat.fork_group.source_label`), дату через `timestamp` и две кнопки:
+«Ответвить» (`accept_fork_proposal`) и «Не сейчас» (`dismiss_fork_proposal`).
+Обе отдают промежуточный кадр `yield` до await, блокируют кнопки всех карточек
+на время действия и отсекают повторный клик guard'ом; общая busy-подпись
+`chat.fork_group.deciding` (`data-fork-busy`) видна в доке, `aria-busy`
+выставлен на всех карточках. `accept_fork_proposal` проверяет principal и
+отсутствие активного run, вызывает `resolve_fork_proposal_use_case(action='accept')`,
+убирает карточку и открывает обычный черновик `chat_branch.start_fork(source_run_id)`
+(без запуска run; redirect `/chat` отдаётся, если он нужен, иначе черновик
+остаётся в state). `dismiss_fork_proposal` вызывает resolve с `dismiss`,
+убирает карточку и показывает notice. Чужое/неизвестное предложение даёт
+единый безопасный notice и убирает карточку; прочий отказ переводит код через
+`translate_error` и оставляет карточку; серверный текст не показывается.
+
+Спекулятивные карточки: `running`/`adjudicating` показывают заголовок и
+статусы веток без кнопок (`aria-busy`, ветки read-only и не меняют историю);
+`decided` показывает выдержку победителя и кнопку «Открыть ветку» (пустая
+выдержка даёт нейтральное `chat.fork_group.winner_excerpt_missing`, исходный
+ответ под меткой победителя не подставляется); `tied` — обе ветки с
+выдержками и отдельными кнопками без автовыбора; `failed` — компактное
+пояснение без действий и сырых кодов. «Открыть ветку» (`open_fork_branch`)
+вызывает
+`adopt_speculative_branch_use_case.execute(AdoptSpeculativeBranchCommand(...))`
+(идемпотентно для уже принятой ветки), обновляет карточку, показывает notice и
+отдаёт SPA-редирект `conversation_route(conversation_id)`; ошибка оставляет
+карточку и снимает busy, серверный текст не выводится.
+
+HITL-, steer- и fork-доки рендерятся одним контейнером `_composer_docks`
+(`data-composer-docks`) с общим `max_height=COMPONENTS.approvals_max_height` и
+`overflow_y='auto'`; встроенные доки (`embedded=True`) не задают второй лимит,
+иначе суммарная высота доходила бы до трёх пределов. Отдельный док поддержки
+сохраняет свой предел. Скрытый триггер
+`data-visible-poll="fork-groups"` с интервалом 3000 мс
+(`assets/visible-poll.js`) активен при `has_active_fork_groups` или
+`fork_groups_watching`; `poll_fork_groups` перечитывает группы только при
+подтверждённом principal и активной группе/ожидании, без запроса у анонима.
+Строки карточек — `config/i18n/{ru,en}.toml` (`chat.fork_group.*`,
+`chat.notice.fork_*`); контракт — `tests/unit/ui_reflex/test_fork_groups_ui.py`.
+
+## SmartSteerTriage: карточка отдельной ветки
+
+`ConversationCore` хранит `steer_proposals: list[dict[str, str]]` (только
+JSON-примитивы: `proposal_id`, `preview`, `created_label`, `created_at_iso`) и флаг
+`steer_deciding`; `has_steer_proposals` управляет доком
+`components_steer_triage.py` над композером. Карточка показывает заголовок,
+безопасный предпросмотр (перенос длинного текста без горизонтального overflow),
+строку-последствие (сообщение ещё не отправлено; что делают «Открыть ветку»,
+«Добавить в текущий запуск» и «Отклонить»), дату через общий `timestamp`
+(`TYPE.meta`, `tabular-nums`, полный `title` и UTC) и три явных действия.
+Пока идёт решение, кнопки заблокированы, `aria-busy` и подпись
+`chat.steer.deciding` видны: обработчик отдаёт промежуточный кадр `yield` до
+вызова сценария, повторный клик отсекается guard'ом до первого `await`;
+карточки нет при пустом списке.
+
+Отправка сообщения в активный запуск (`chat/outbox.py`) вызывает
+`triage_run_message_use_case`: при `queued` поведение прежнее (outbox, лента,
+очистка черновика, notice), при `side_branch_proposed` черновик очищается,
+добавляется карточка, notice предлагает ветку, но сообщение не попадает ни в
+ленту, ни в историю, ни в outbox — автозапуска ветки нет. `_load_outbox`
+перечитывает очередь и pending-предложения активного запуска
+(`list_steer_proposals_query`) при reload/смене разговора; ошибка чтения
+очищает карточки, пишет структурный WARNING и не ломает чат. При смене
+разговора/principal и `_reset_view` карточки очищаются.
+
+Обработчики `accept_steer_branch`, `enqueue_steer_proposal`,
+`dismiss_steer_proposal` проверяют проверенный principal и вызывают
+`resolve_steer_proposal_use_case` с действием `accept_branch`/`enqueue_now`/
+`dismiss`; владелец — из сессии, не из карточки. При успехе карточка убирается:
+`accept_branch` показывает notice и отдаёт SPA-редирект на
+`conversation_route(new_id)`, `enqueue_now` добавляет сообщение в outbox/ленту
+как обычная очередь, `dismiss` только сообщает об отклонении. Чужое/уже
+недоступное предложение даёт единый безопасный notice и убирает карточку;
+уже обработанное (`steer_proposal_resolved`) — тоже без серверного текста.
+Все новые строки — в `config/i18n/{ru,en}.toml` (`chat.steer.*`,
+`chat.notice.steer_*`).

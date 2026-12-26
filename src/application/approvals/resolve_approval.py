@@ -16,7 +16,12 @@ from uuid import uuid4
 
 from src.application.approvals.dto import ApprovalResult, Decision, Proposal, ProposalStatus
 from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
-from src.application.approvals.proposal_service import SUPPORT_ISSUE_SECTION, proposal_kind
+from src.application.approvals.proposal_service import (
+    SUPPORT_ISSUE_SECTION,
+    is_side_effect_proposal,
+    proposal_kind,
+)
+from src.application.autonomy.policy import autonomy_policy_for_proposal, is_autonomy_eligible
 from src.application.errors import (
     AlreadyResolvedError,
     ApplicationError,
@@ -26,6 +31,7 @@ from src.application.errors import (
 )
 from src.application.events import RunStatus
 from src.application.shared.time_limits import ONE_DAY_TTL
+from src.domain.autonomy import AutonomyMode, AutonomyOutcome, parse_autonomy_mode
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -115,6 +121,158 @@ class ResolveApprovalUseCase:
                 comment=comment,
             )
 
+    async def execute_autonomy(
+        self,
+        *,
+        actor_user_id: str,
+        proposal_id: str,
+        mode: str | AutonomyMode,
+        outcome: str = AutonomyOutcome.SILENT_EXECUTE.value,
+    ) -> ApprovalResult:
+        """Записать автономное разрешение не-P0 side effect без участия человека.
+
+        Внутренний путь для `AutonomyHitlService`; UI/HTTP его не вызывает.
+        Владелец и детерминированная политика перепроверяются под lock'ом:
+        P0, вид вне side-effect allowlist (`is_side_effect_proposal` false),
+        неизвестный вид, `manual` или иной исход отклоняются до записи решения.
+        Подтверждение только разрешает side effect и не мутирует данные.
+
+        Args:
+            actor_user_id: Владелец предложения (совпадает с `proposal.user_id`).
+            proposal_id: Предложение HITL.
+            mode: Режим `high` или `unattended`.
+            outcome: Поддерживается только `silent_execute`.
+
+        Returns:
+            `ApprovalResult` с решением `approve`; `resume_decisions` заполняется,
+            когда решены все предложения batch'а.
+
+        Raises:
+            InvalidCommandError: Недопустимый режим/исход или предложение не
+                входит в явный non-P0 allowlist.
+            ForbiddenError: Решение принимает не владелец предложения.
+            AlreadyResolvedError: Предложение уже решено/истекло, запуск не ждёт решения.
+        """
+        try:
+            resolved_mode = parse_autonomy_mode(mode)
+        except ValueError as exc:
+            raise InvalidCommandError(
+                'Недопустимый режим автономии.',
+                details={'reason': 'autonomy_not_allowed', 'mode': str(mode)},
+            ) from exc
+        if resolved_mode is AutonomyMode.MANUAL or outcome != AutonomyOutcome.SILENT_EXECUTE.value:
+            raise InvalidCommandError(
+                'Автономное решение недопустимо для этого режима или исхода.',
+                details={'reason': 'autonomy_not_allowed', 'mode': resolved_mode.value, 'outcome': str(outcome)},
+            )
+        async with self._uow.begin(proposal_id=proposal_id) as context:
+            return await self._resolve_autonomy_locked(
+                context,
+                actor_user_id=actor_user_id,
+                mode=resolved_mode,
+            )
+
+    async def _resolve_autonomy_locked(
+        self,
+        context: ProposalDecisionContext,
+        *,
+        actor_user_id: str,
+        mode: AutonomyMode,
+    ) -> ApprovalResult:
+        """Проверить политику/владельца и записать автономное approve под lock'ом."""
+        proposal = context.proposal
+        if proposal.user_id != actor_user_id:
+            _log.warning(
+                'автономное решение HITL отклонено: действует не владелец',
+                extra={
+                    'proposal_id': proposal.proposal_id,
+                    'run_id': proposal.run_id,
+                    'actor_user_id': actor_user_id,
+                    'owner_user_id': proposal.user_id,
+                },
+            )
+            raise ForbiddenError('Решение по предложению может принять только его владелец.')
+        policy = autonomy_policy_for_proposal(
+            proposal_kind=proposal_kind(proposal),
+            section=proposal.section,
+            evidence=proposal.evidence,
+        )
+        if not is_autonomy_eligible(policy) or not is_side_effect_proposal(proposal):
+            _log.warning(
+                'автономное решение HITL отклонено политикой P0',
+                extra={
+                    'proposal_id': proposal.proposal_id,
+                    'run_id': proposal.run_id,
+                    'mode': mode.value,
+                    'priority': policy.priority.value,
+                    'policy_reason': policy.reason,
+                },
+            )
+            raise InvalidCommandError(
+                'Автономное решение недопустимо для этого предложения.',
+                details={
+                    'reason': 'autonomy_not_allowed',
+                    'priority': policy.priority.value,
+                    'policy_reason': policy.reason,
+                },
+            )
+        existing = await context.proposals.get_decision(proposal.proposal_id)
+        if existing is not None:
+            _log.debug(
+                'автономное решение уже записано, возвращён сохранённый результат',
+                extra={'proposal_id': proposal.proposal_id, 'decision': existing.decision},
+            )
+            return await self._existing_result(proposal, existing, context.proposals)
+        self._require_pending(proposal)
+        self._require_awaiting_decision(proposal, context.run_status)
+        now = self._clock()
+        self._require_not_expired(proposal, now)
+        recorded = Decision(
+            decision_id=f'dec_{self._id_factory()[:16]}',
+            proposal_id=proposal.proposal_id,
+            actor_id=actor_user_id,
+            decision='approve',
+            comment='',
+            created_at=now,
+            actor_kind='autonomy',
+            autonomy_mode=mode.value,
+            autonomy_outcome=AutonomyOutcome.SILENT_EXECUTE.value,
+        )
+        updated = await context.proposals.decide(decision=recorded, now=now)
+        conflict = await self._concurrent_conflict(proposal, recorded, context.proposals)
+        if conflict is not None:
+            return conflict
+        if updated is None:
+            concurrent = await context.proposals.get_decision(proposal.proposal_id)
+            if concurrent is not None:
+                return await self._existing_result(proposal, concurrent, context.proposals)
+            raise AlreadyResolvedError(
+                'Предложение уже обработано.',
+                details={'proposal_id': proposal.proposal_id},
+            )
+        _log.info(
+            'автономное решение по предложению записано',
+            extra={
+                'code': 'autonomy_decision_recorded',
+                'proposal_id': updated.proposal_id,
+                'run_id': updated.run_id,
+                'mode': mode.value,
+                'priority': policy.priority.value,
+                'outcome': AutonomyOutcome.SILENT_EXECUTE.value,
+                'actor_kind': 'autonomy',
+            },
+        )
+        resume_decisions = await self._batch_decisions(updated, context.proposals)
+        status_message, status_params = _decision_status_message(updated, applied=True)
+        return ApprovalResult(
+            proposal=updated,
+            decision=recorded,
+            applied=True,
+            status_message=status_message,
+            resume_decisions=resume_decisions,
+            status_params=status_params,
+        )
+
     async def _resolve_locked(
         self,
         context: ProposalDecisionContext,
@@ -157,6 +315,7 @@ class ResolveApprovalUseCase:
             decision='approve' if decision == 'approve' else 'reject',
             comment=comment,
             created_at=now,
+            actor_kind='user',
         )
         updated = await context.proposals.decide(decision=recorded, now=now)
         conflict = await self._concurrent_conflict(proposal, recorded, context.proposals)

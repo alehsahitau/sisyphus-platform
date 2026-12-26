@@ -24,6 +24,7 @@ from src.agent_core.agents.middlewares.decision_models import (
     wrap_auto_mode_middleware,
     wrap_model_router_middleware,
 )
+from src.agent_core.agents.middlewares.gearshift import GearshiftMiddleware, GearshiftPolicy
 from src.agent_core.models.errors import ProviderConfigError
 from src.infrastructure.config.decision_models import DecisionModelsConfig, DecisionRouteSection
 from src.infrastructure.decision_models import (
@@ -32,6 +33,10 @@ from src.infrastructure.decision_models import (
     DecisionModelRuntimePolicy,
     build_decision_classifier,
 )
+from src.infrastructure.decision_models.autonomy import AdaptiveAutonomyGate
+from src.infrastructure.decision_models.fork_adjudicator import BranchAdjudicator
+from src.infrastructure.decision_models.fork_advisor import ForkAdvisor
+from src.infrastructure.decision_models.gearshift import GearshiftAdvisor
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -41,12 +46,19 @@ if TYPE_CHECKING:
     from langchain_core.decisions import BaseDecisionModel, NoulCriteria
     from langchain_core.language_models import BaseChatModel
 
+    from src.application.llm.resolver import ModelResolver
+
     type RouteModelFactory = Callable[[str, DecisionRouteSection], BaseChatModel]
 
 __all__ = [
     'DecisionModelsBundle',
+    'build_autonomy_gate',
+    'build_branch_adjudicator',
     'build_decision_model_middlewares',
     'build_decision_models',
+    'build_fork_advisor',
+    'build_gearshift_advisor',
+    'build_gearshift_policy',
 ]
 
 _log = get_logger(__name__)
@@ -97,11 +109,17 @@ class DecisionModelsBundle:
         )
 
 
-def build_decision_models(config: DecisionModelsConfig | None = None) -> DecisionModelsBundle | None:
+def build_decision_models(
+    config: DecisionModelsConfig | None = None,
+    *,
+    resolver: ModelResolver | None = None,
+) -> DecisionModelsBundle | None:
     """Собрать слой decision models; ошибка конфигурации выключает слой.
 
     Args:
         config: Готовая конфигурация либо `None`, чтобы загрузить `DECISION_MODELS_*`.
+        resolver: Единый `ModelResolver` каталога app-соединений для адресации
+            `provider + model + driver`; без него доступен legacy-путь полей.
 
     Returns:
         Bundle при `enabled=true` либо `None` для выключенного или
@@ -112,7 +130,10 @@ def build_decision_models(config: DecisionModelsConfig | None = None) -> Decisio
         if not resolved.enabled:
             return None
         resolved.check_invariants()
-        classifier = build_decision_classifier(resolved)
+        if resolver is None:
+            classifier = build_decision_classifier(resolved)
+        else:
+            classifier = build_decision_classifier(resolved, resolver=resolver)
         if classifier is None:
             return None
         policy = DecisionModelRuntimePolicy(resolved)
@@ -202,7 +223,185 @@ def build_decision_model_middlewares(  # noqa: PLR0913 - явный набор �
         )
         if auto_mode is not None:
             middlewares.append(auto_mode)
+    if config.gearshift_enabled:
+        gearshift = _build_gearshift(
+            config=config,
+            guard=guard,
+            route_models=route_models,
+            route_model_factory=route_model_factory,
+        )
+        if gearshift is not None:
+            middlewares.append(gearshift)
     return tuple(middlewares)
+
+
+def build_gearshift_policy(config: DecisionModelsConfig) -> GearshiftPolicy:
+    """Собрать узкую политику middleware из конфигурации decision models."""
+    return GearshiftPolicy(
+        enabled=bool(config.enabled and config.gearshift_enabled),
+        low_threshold=config.gearshift_low_threshold,
+        high_threshold=config.gearshift_high_threshold,
+        classify_every_calls=config.gearshift_classify_every_calls,
+        min_dwell_calls=config.gearshift_min_dwell_calls,
+        max_shifts=config.gearshift_max_shifts_per_run,
+        breaker_repeats=config.gearshift_breaker_repeats,
+        effort_low=config.gearshift_effort_low,
+        effort_standard=config.gearshift_effort_standard,
+        effort_high=config.gearshift_effort_high,
+    )
+
+
+def build_gearshift_advisor(
+    bundle: DecisionModelsBundle | None,
+    config: DecisionModelsConfig | None = None,
+) -> GearshiftAdvisor | None:
+    """Собрать резолвер начальной передачи или `None` при выключенном слое."""
+    if bundle is None:
+        return None
+    resolved = config or bundle.config
+    if not resolved.enabled or not resolved.gearshift_enabled:
+        return None
+    try:
+        resolved.check_invariants()
+    except (ValidationError, ValueError) as exc:
+        _log.warning(
+            'gearshift: резолвер выключен из-за ошибки конфигурации',
+            extra={
+                'code': 'gearshift_resolver_disabled_misconfigured',
+                'error_type': type(exc).__name__,
+                'reason': _validation_reason(exc) if isinstance(exc, ValidationError) else str(exc),
+            },
+        )
+        return None
+    return GearshiftAdvisor(guard=bundle.runtime, config=resolved)
+
+
+def build_autonomy_gate(bundle: DecisionModelsBundle | None) -> AdaptiveAutonomyGate | None:
+    """Собрать гейт AdaptiveAutonomy или `None` при выключенном слое/подфлаге."""
+    if bundle is None:
+        return None
+    config = bundle.config
+    if not config.enabled or not config.autonomy_enabled:
+        return None
+    return AdaptiveAutonomyGate(guard=bundle.runtime, config=config)
+
+
+def build_fork_advisor(bundle: DecisionModelsBundle | None) -> ForkAdvisor | None:
+    """Собрать ForkAdvisor или `None` при выключенном слое/подфлаге/ошибке конфигурации."""
+    if bundle is None:
+        return None
+    config = bundle.config
+    if not config.enabled or not config.fork_advisor_enabled:
+        return None
+    try:
+        config.check_invariants()
+    except (ValidationError, ValueError) as exc:
+        _log.warning(
+            'fork advisor выключен из-за ошибки конфигурации',
+            extra={
+                'code': 'fork_advisor_disabled_misconfigured',
+                'error_type': type(exc).__name__,
+                'reason': _validation_reason(exc) if isinstance(exc, ValidationError) else str(exc),
+            },
+        )
+        return None
+    return ForkAdvisor(guard=bundle.runtime, config=config)
+
+
+def build_branch_adjudicator(bundle: DecisionModelsBundle | None) -> BranchAdjudicator | None:
+    """Собрать BranchAdjudicator или `None` при выключенном слое/подфлаге/ошибке конфигурации."""
+    if bundle is None:
+        return None
+    config = bundle.config
+    if not config.enabled or not config.fork_advisor_enabled:
+        return None
+    try:
+        config.check_invariants()
+    except (ValidationError, ValueError) as exc:
+        _log.warning(
+            'branch adjudicator выключен из-за ошибки конфигурации',
+            extra={
+                'code': 'branch_adjudicator_disabled_misconfigured',
+                'error_type': type(exc).__name__,
+                'reason': _validation_reason(exc) if isinstance(exc, ValidationError) else str(exc),
+            },
+        )
+        return None
+    return BranchAdjudicator(guard=bundle.runtime, config=config)
+
+
+def _build_gearshift(
+    *,
+    config: DecisionModelsConfig,
+    guard: DecisionModelGuard,
+    route_models: Mapping[str, BaseChatModel] | None,
+    route_model_factory: RouteModelFactory | None,
+) -> GearshiftMiddleware | None:
+    """Собрать middleware передач; ошибка маршрута пропускает только эту ступень."""
+    if not config.enabled or not config.gearshift_enabled:
+        return None
+    models: dict[str, BaseChatModel] = {}
+    for gear in ('low', 'standard', 'high'):
+        route_id = str(getattr(config, f'gearshift_route_{gear}', '') or '').strip()
+        if not route_id:
+            continue
+        section = config.routes.get(route_id)
+        if section is None:
+            _log.warning(
+                'gearshift: маршрут передачи не найден, ступень без модели',
+                extra={
+                    'code': 'decision_model_gearshift_route_skipped',
+                    'gear': gear,
+                    'route': route_id,
+                    'reason': 'unknown_route',
+                },
+            )
+            continue
+        model = _resolve_gear_model(route_id, section, gear, route_models, route_model_factory)
+        if model is not None:
+            models[gear] = model
+    return GearshiftMiddleware(
+        guard=guard,
+        policy=build_gearshift_policy(config),
+        models_by_gear=models,
+    )
+
+
+def _resolve_gear_model(
+    route_id: str,
+    section: DecisionRouteSection,
+    gear: str,
+    route_models: Mapping[str, BaseChatModel] | None,
+    route_model_factory: RouteModelFactory | None,
+) -> BaseChatModel | None:
+    """Построить модель маршрута передачи, не роняя старт при ошибке."""
+    if route_models is not None and route_id in route_models:
+        return route_models[route_id]
+    if route_model_factory is None:
+        _log.warning(
+            'gearshift: фабрика моделей маршрутов не передана',
+            extra={
+                'code': 'decision_model_gearshift_route_skipped',
+                'gear': gear,
+                'route': route_id,
+                'reason': 'no_factory',
+            },
+        )
+        return None
+    try:
+        return route_model_factory(route_id, section)
+    except Exception as exc:  # noqa: BLE001 - ошибка одной ступени не роняет старт
+        _log.warning(
+            'gearshift: не удалось построить модель маршрута передачи',
+            extra={
+                'code': 'decision_model_gearshift_route_skipped',
+                'gear': gear,
+                'route': route_id,
+                'reason': 'model_build_failed',
+                'error_type': type(exc).__name__,
+            },
+        )
+        return None
 
 
 def _build_router(

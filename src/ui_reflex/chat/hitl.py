@@ -106,7 +106,6 @@ async def resume_after_decision(
     proposal: Proposal,
     decisions: tuple[dict[str, str], ...],
     reply: str,
-    run_secrets: dict[str, str] | None,
     locale: str = DEFAULT_LOCALE,
 ) -> bool:
     """Продолжить запуск, когда batch решён полностью.
@@ -120,7 +119,6 @@ async def resume_after_decision(
             user_id=user_id,
             run_id=proposal.run_id,
             decisions=decisions,
-            run_secrets=run_secrets,
         )
     except ApplicationError as exc:
         _log.error(

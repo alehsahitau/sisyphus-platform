@@ -24,6 +24,8 @@ class TaskType(StrEnum):
 
     AGENT_RUN = 'agent_run'
     MEMORY_CURATION = 'memory_curation'
+    SKILL_CURATION = 'skill_curation'
+    TRIGGER = 'trigger'
 
 
 class TaskOutcomeKind(StrEnum):

@@ -5,8 +5,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from psycopg.types.json import Jsonb
-
 from src.application.events import RunStatus
 from src.infrastructure.persistence.runs.message_redaction import (
     REDACT_TERMINAL_MESSAGES_SQL,
@@ -31,6 +29,7 @@ if TYPE_CHECKING:
 
     from src.application.runs.dto import RunLease, RunRecord
     from src.application.runs.ports import RunHeartbeatStatus
+    from src.infrastructure.persistence.pg_notify import PgNotifyPublisher
 
 
 #: SQL claim-выборки — общий источник текста для исполнения и EXPLAIN-стража:
@@ -64,6 +63,7 @@ class _RunQueueMixin:
 
     if TYPE_CHECKING:
         _pool: AsyncConnectionPool[Any]
+        _notify: PgNotifyPublisher | None
 
     async def list_claimable(
         self,
@@ -98,13 +98,11 @@ class _RunQueueMixin:
         run_id: str,
         decisions: Sequence[Mapping[str, str]],
         now: datetime,
-        secrets: Mapping[str, str] | None = None,
     ) -> RunRecord | None:
         """Вернуть ожидающий решения запуск в очередь на resume.
 
-        Переход и запись кратковременных секретов resume — одна транзакция:
-        проигравшая гонку команда (статус уже не `awaiting_decision`) не
-        оставляет ключи в `app.run_inputs`.
+        Переход не трогает `app.run_inputs`: непрозрачные ссылки Secret Vault
+        остаются до терминала и повторно разрешаются worker'ом.
         """
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
@@ -132,14 +130,14 @@ class _RunQueueMixin:
                 ),
             )
             row = await cur.fetchone()
-            if row is None:
-                return None
-            if secrets:
-                await cur.execute(
-                    'UPDATE app.run_inputs SET secrets = %s WHERE run_id = %s',
-                    (Jsonb(dict(secrets)), run_id),
+            if row is not None and self._notify is not None:
+                await self._notify.emit(
+                    cur,
+                    user_id=str(row['user_id']),
+                    kind='run.status',
+                    entity_id=str(row['run_id']),
                 )
-        return _to_record(row)
+        return _to_record(row) if row is not None else None
 
     async def claim(
         self,
@@ -208,6 +206,13 @@ class _RunQueueMixin:
                 )
             await cur.execute(sql, params)
             row = await cur.fetchone()
+            if row is not None and self._notify is not None:
+                await self._notify.emit(
+                    cur,
+                    user_id=str(row['user_id']),
+                    kind='run.status',
+                    entity_id=str(row['run_id']),
+                )
         return _to_record(row) if row is not None else None
 
     async def request_cancel(self, *, run_id: str, now: datetime) -> RunRecord | None:
@@ -447,6 +452,13 @@ class _RunQueueMixin:
                 await cur.execute(
                     REDACT_TERMINAL_MESSAGES_SQL,
                     (REDACTED_CONTENT, now, run_id),
+                )
+            if self._notify is not None:
+                await self._notify.emit(
+                    cur,
+                    user_id=str(row['user_id']),
+                    kind='run.terminal' if finished else 'run.status',
+                    entity_id=str(row['run_id']),
                 )
         return _to_record(row)
 

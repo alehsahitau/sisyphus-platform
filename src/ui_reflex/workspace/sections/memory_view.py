@@ -77,6 +77,30 @@ class MemoryStateView(Protocol):
     memory_curation_polling: bool
     memory_curation_polls: int
     memory_curation_poll_errors: int
+    memory_skill_curator_enabled: bool
+    memory_skill_automode_enabled: bool
+    memory_skill_curator_paused: bool
+    memory_skill_curator_schedule_days: int
+    memory_skill_last_curated_at: str
+    memory_skill_last_curated_at_iso: str
+    memory_skill_curation_status: str
+    memory_skill_curation_job_id: str
+    memory_skill_curation_error_code: str
+    memory_skill_curation_requesting: bool
+    memory_skill_curation_polling: bool
+    memory_skill_curation_polls: int
+    memory_skill_curation_poll_errors: int
+    memory_skill_proposals: list[dict[str, str]]
+    memory_skill_proposals_loaded: bool
+    memory_skill_proposals_loading: bool
+    memory_skill_proposal_filter: str
+    memory_skill_proposals_busy_id: str
+    memory_skill_proposal_id: str
+    memory_skill_proposal_detail: dict[str, str]
+    memory_skill_proposal_diff: list[dict[str, str]]
+    memory_skill_proposal_loading: bool
+    memory_skill_proposal_editing: bool
+    memory_skill_proposal_saving: bool
 
 
 def _facade(container: Any) -> Any:

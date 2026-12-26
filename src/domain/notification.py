@@ -22,6 +22,11 @@ class NotificationKind(StrEnum):
 
     GOAL_READY = 'goal.ready'
     MEMORY_UPDATED = 'memory.updated'
+    TRIGGER_AWAITING_DECISION = 'trigger.awaiting_decision'
+    TRIGGER_PAUSED_FAILURES = 'trigger.paused_failures'
+    TRIGGER_BUDGET_EXHAUSTED = 'trigger.budget_exhausted'
+    SKILL_PROPOSAL_READY = 'skill.proposal_ready'
+    SKILL_AUTO_APPLIED = 'skill.auto_applied'
 
 
 class NotificationArtifactType(StrEnum):
@@ -29,6 +34,8 @@ class NotificationArtifactType(StrEnum):
 
     GOAL = 'goal'
     MEMORY_REVISION = 'memory_revision'
+    USER_TRIGGER = 'user_trigger'
+    SKILL_PROPOSAL = 'skill_proposal'
 
 
 #: Какой артефакт порождает каждый вид уведомления. Сервер не принимает пару
@@ -36,6 +43,11 @@ class NotificationArtifactType(StrEnum):
 _ARTIFACT_BY_KIND: dict[NotificationKind, NotificationArtifactType] = {
     NotificationKind.GOAL_READY: NotificationArtifactType.GOAL,
     NotificationKind.MEMORY_UPDATED: NotificationArtifactType.MEMORY_REVISION,
+    NotificationKind.TRIGGER_AWAITING_DECISION: NotificationArtifactType.USER_TRIGGER,
+    NotificationKind.TRIGGER_PAUSED_FAILURES: NotificationArtifactType.USER_TRIGGER,
+    NotificationKind.TRIGGER_BUDGET_EXHAUSTED: NotificationArtifactType.USER_TRIGGER,
+    NotificationKind.SKILL_PROPOSAL_READY: NotificationArtifactType.SKILL_PROPOSAL,
+    NotificationKind.SKILL_AUTO_APPLIED: NotificationArtifactType.SKILL_PROPOSAL,
 }
 
 

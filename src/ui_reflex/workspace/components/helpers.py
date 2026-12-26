@@ -81,13 +81,18 @@ def _visible_poll_trigger(
     handler: Any,
     *,
     poll_id: str,
-    interval_ms: int,
+    interval_ms: int | Any,
     extra_attrs: dict[str, str] | None = None,
 ) -> rx.Component:
-    """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` на видимой вкладке."""
+    """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` на видимой вкладке.
+
+    `interval_ms` — литерал для обычного polling или Var активного режима
+    LISTEN/NOTIFY (тогда ветку меняет `rx.cond`, и скрипт заново читает DOM).
+    """
+    interval: Any = interval_ms if isinstance(interval_ms, rx.Var) else str(interval_ms)
     attrs: dict[str, Any] = {
         'data-visible-poll': poll_id,
-        'data-poll-interval': str(interval_ms),
+        'data-poll-interval': interval,
         'tabindex': '-1',
         'aria-hidden': 'true',
     }

@@ -17,7 +17,9 @@ from src.application.mcp.service import UserMCPPolicy, UserMCPService
 from src.bootstrap.agents.user_agents import UserAgentProvider
 from src.domain.llm_provider import LLMCompatibility, UserLLMProvider
 from src.domain.mcp import DiscoveredMCPTool
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+from src.domain.secret_bindings import llm_provider_binding_key
+from src.domain.secrets_vault import SecretScope
+from tests.support.secrets import build_test_secrets_service, save_test_secret
 from tests.support.storage import InMemoryUserLLMProviderRepository, InMemoryUserMCPRepository
 
 if TYPE_CHECKING:
@@ -31,8 +33,10 @@ _NOW = datetime(2026, 11, 8, tzinfo=UTC)
 class _Discovery:
     """Фейковый discovery для каталога MCP."""
 
-    async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:
-        del url, token
+    async def list_tools(
+        self, *, url: str, token: object | None = None, allowed_hosts: object = ()
+    ) -> list[DiscoveredMCPTool]:
+        del url, token, allowed_hosts
         return [DiscoveredMCPTool(name='list_jobs', description='', input_schema={'type': 'object'})]
 
 
@@ -100,7 +104,6 @@ async def test_repeated_resolve_uses_cached_catalog_snapshot(monkeypatch: pytest
     provider = UserAgentProvider(
         registry=AgentRegistry([ASSISTANT_SPEC]),
         service=service,
-        credentials=InMemoryMCPCredentialStore(),
     )
 
     # Act
@@ -167,10 +170,19 @@ async def test_cache_hit_still_checks_revoked_user_provider(monkeypatch: pytest.
         clock=lambda: _NOW,
         id_factory=lambda: 'opencode',
     )
+    secrets = build_test_secrets_service()
+    await save_test_secret(
+        secrets,
+        _USER,
+        scope=SecretScope.LLM_PROVIDER,
+        binding_key=llm_provider_binding_key('opencode'),
+        value='sk-test',
+        allowed_hosts=('opencode.ai',),
+    )
     provider = UserAgentProvider(
         registry=AgentRegistry([ASSISTANT_SPEC]),
         service=cast('Any', _NoMCPCatalog()),
-        credentials=InMemoryMCPCredentialStore(),
+        secrets=secrets,
         user_llm=llm,
         builtin_providers=frozenset({'ollama'}),
     )
@@ -186,9 +198,9 @@ async def test_cache_hit_still_checks_revoked_user_provider(monkeypatch: pytest.
     )
 
     # Act
-    first = await provider.resolve(_AGENT, _USER, provider='opencode', model='glm-5.3', api_key='sk-test')
+    first = await provider.resolve(_AGENT, _USER, provider='opencode', model='glm-5.3')
     reads_before = llm_repo.reads
-    second = await provider.resolve(_AGENT, _USER, provider='opencode', model='glm-5.3', api_key='sk-test')
+    second = await provider.resolve(_AGENT, _USER, provider='opencode', model='glm-5.3')
 
     # Assert
     assert first is second

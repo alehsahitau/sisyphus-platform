@@ -38,8 +38,9 @@ lifecycle (глобальный TTL не создаётся: в бакете л�
 `memory-worker` ждут `service_healthy` для `s3` и `service_completed_successfully`
 для `storage-init`. Порт, TTL и restore — [src_infrastructure_storage](./src_infrastructure_storage.md).
 
-`make up` собирает шаги сам: Postgres, Phoenix и S3 — через compose хоста,
-`db-setup` — `sh scripts/db/db_manager.sh setup`. Раскладка CLI-скриптов
+`make up` собирает шаги сам: Postgres, Phoenix (только если выбранный
+`backend=phoenix` и `enabled=true`) и S3 — через compose хоста, `db-setup` —
+`sh scripts/db/db_manager.sh setup`. Раскладка CLI-скриптов
 (`db/`, `ops/`, `load/`, `quality/`, `dev/`), их назначение и вызывающий код —
 `scripts/README.md`. Python CLI-скрипты с DSN/секретом в env санитизируют
 ошибки через `scripts._errors.sanitize_error`: в stderr печатаются
@@ -86,6 +87,20 @@ dev-шаблоном (иначе prod-файл получил бы local-зна�
   `${REFLEX_SECRET_KEY}`. Секреты в образ и в git не попадают.
 - `.dockerignore` пропускает в контекст только `environment/.env*.sample`:
   реальные `.env.local` и `.env.prod` остаются на хосте.
+- **Secret Vault (`SECRETS_VAULT_*` и `SISYPHUS_SECRETS_KEK_*`).** Пользовательские
+  ключи LLM/MCP шифруются в `app.user_secrets` (AES-256-GCM); KEK приходит
+  только из окружения/секрет-стора как `SISYPHUS_SECRETS_KEK_V<N>` (base64
+  32 байта или 64 hex-символа) с активной версией
+  `SISYPHUS_SECRETS_KEK_ACTIVE`. В `prod` при `require_kek_in_prod=true`
+  `ensure_runtime_ready` пишет `FATAL` и останавливает процесс
+  (`SecretsVaultUnavailableError`/`EXIT_UNAVAILABLE`), если активный KEK не
+  задан или невалиден; в `local`/`test` старт без KEK разрешён, но операции с
+  секретами отказывают типизированной ошибкой. В `environment/.env.prod` лежат
+  только `SECRETS_VAULT_PROVIDER`/`SECRETS_VAULT_ACTIVE_KEK_VERSION`/
+  `SECRETS_VAULT_REQUIRE_KEK_IN_PROD`/`SISYPHUS_SECRETS_KEK_ACTIVE` и заглушка
+  `SISYPHUS_SECRETS_KEK_V1=<...>`; реальный KEK и его резервная копия (потеря
+  KEK — потеря секретов) — ответственность стенда. Ротация —
+  `scripts/ops/rotate_secrets_kek.py`.
 
 ## Статика, сжатие и HTTP/2
 
@@ -251,7 +266,9 @@ Reflex 0.12 выдаёт каждому табу подписанную HttpOnly
 `MCPConfig`), а не отсутствующим файлом. Включаются переменными процесса или
 `environment/.env.local` (личный стенд, в git не хранится); файлов
 `config/file_memory.toml` и `config/mcp.toml` нет — значения этих подсистем
-задаются дефолтами классов и окружением.
+задаются дефолтами классов и окружением. Пользовательские секреты (LLM/MCP)
+хранятся в Secret Vault (`app.user_secrets`, миграция `341`) и требуют KEK в
+`prod`; ссылки на них в `app.run_inputs.secret_refs` добавляет миграция `343`.
 
 Файловая память (`FILE_MEMORY_*`, мастер-флаг `FILE_MEMORY_ENABLED=false`):
 
@@ -275,16 +292,44 @@ Reflex 0.12 выдаёт каждому табу подписанную HttpOnly
   `FILE_MEMORY_REVISION_RETENTION_DAYS=90`,
   `FILE_MEMORY_MAX_MEMORY_FILE_BYTES=32768`,
   `FILE_MEMORY_CORE_MAX_CHARS=4000`, `FILE_MEMORY_INBOX_MAX_ITEMS=50`.
+- Куратор скиллов (`FILE_MEMORY_SKILL_CURATOR_ENABLED=false` по умолчанию,
+  `FILE_MEMORY_SKILL_CURATOR_SCHEDULE_DAYS=30`,
+  `FILE_MEMORY_SKILL_CURATOR_SCAN_SECONDS`, `FILE_MEMORY_SKILL_CURATOR_LEASE_SECONDS`,
+  `FILE_MEMORY_SKILL_PROPOSAL_MAX_SOURCES`, `FILE_MEMORY_SKILL_PROPOSAL_MAX_PER_JOB`,
+  `FILE_MEMORY_SKILL_AUTOMODE_MAX_APPLIED_PER_JOB`) работает в том же
+  memory-worker; ручной запуск — из панели предложений памяти, отдельного
+  экрана настроек куратора/автономии на платформе нет. `auto-mode` применений
+  дополнительно требует `DECISION_MODELS_ENABLED=true` и
+  `DECISION_MODELS_SKILL_AUTOMODE_ENABLED=true`.
 
-Куратор работает в процессе с memory-lock: `make worker` + `make memory-worker`
+Куратор, куратор скиллов и планировщик пользовательских триггеров работают в
+процессе с memory-lock 22: `make worker` + `make memory-worker`
 (или `make task-worker` с `SISYPHUS_UNIFIED_TASK_WORKER=true`, тогда отдельный
-memory-worker запрещён). `memory-worker` обслуживает только куратора
-(curation-loop: плановый скан раз в месяц и ручная кнопка), а не старый
-extraction; unified task-worker запускает run и curation-loop под тем же
-memory-lock. Для куратора нужен S3 (`STORAGE_BACKEND=s3`): недоступная модель
-на старте даёт `WARNING` и старт продолжается, конкретная задача завершается
-`failed` с безопасным `error_code`; ошибки модели/валидации не двигают
-watermark.
+memory-worker запрещён). `memory-worker` обслуживает куратора, куратора скиллов
+и `TriggerScheduler` (каждые ~15 с; при выключенном кураторе триггеры всё равно
+работают). Run-worker отдельный `TriggerScheduler` не запускает — единственный
+владелец планировщика держит memory-lock. Без запущенного `memory-worker` (или
+unified `task-worker`) пользовательские триггеры не исполняются.
+`memory-worker` обслуживает только куратора (curation-loop: плановый скан раз в
+месяц и ручная кнопка), а не старый extraction; unified task-worker запускает
+run и curation-loop под тем же memory-lock. Для куратора нужен S3
+(`STORAGE_BACKEND=s3`): недоступная модель на старте даёт `WARNING` и старт
+продолжается, конкретная задача завершается `failed` с безопасным `error_code`;
+ошибки модели/валидации не двигают watermark.
+
+LISTEN/NOTIFY: эмиттеры `pg_notify` встроены в транзакции запусков/уведомлений и
+UI-слушатель `runtime/pg_notify_listener.py` реализован, но всё вместе по
+умолчанию выключено (`LISTEN_NOTIFY_ENABLED=false`): включение — отдельное
+решение по production-замерам. Включение требует `LISTEN_NOTIFY_SECRET` (или
+`APPLICATION_KEY`/`REFLEX_SECRET_KEY`), в production без секрета процесс не
+стартует. Канал — HMAC от `user_id`, сигнал ≤256 байт без PII. UI-слушатель
+открывает прямое соединение (не пул, не PgBouncer) по `SISYPHUS_LISTEN_DSN`,
+fallback `SISYPHUS_WORKER_LOCK_DSN`, сам подписывается на каналы активных
+пользователей; при отсутствии DSN/секрета или обрыве соединения он пишет
+`WARNING` с `error_type` (без DSN/секретов/PII) и переходит в `degraded` с
+реконнектом/backoff, не роняя UI. Polling остаётся fallback'ом: при
+`disabled`/`degraded` интервалы прежние, при `active` — reconcile 10..15 с
+плюс немедленное пробуждение по сигналу.
 
 Пользовательские подключения (`MCP_*`):
 
@@ -297,13 +342,17 @@ watermark.
   команды для него запрещены. Discovery выполняет UI-процесс, вызовы
   инструментов — worker, поэтому сетевой egress нужен обоим.
 - Инструмент активен только после подтверждения; write/destructive требуют
-  HITL на каждый вызов. Ключ живёт в private state сессии и кратковременном
-  снимке запуска, в БД, логи и checkpoint не попадает.
+  HITL на каждый вызов. Токен сервера шифруется в Secret Vault (привязка
+  `mcp.<server_id>`), в UI-state и `app.run_inputs` его нет (там только
+  непрозрачные `secret_refs`), а значение разрешается worker'ом на egress-границе
+  с проверкой `allowed_hosts` и не попадает в события, логи и checkpoint.
 
 Конфиг кэшируется на процесс: после изменения флагов перезапусти UI, worker и
 memory-worker. Схема файловой памяти — миграции `310_memory_workspace` и
 `320_memory_curator` (старые таблицы Memory v1 удалены миграцией
-`340_memory_v1_drop`, данные не переносятся); `app.mcp_servers` — `090_mcp`.
+`340_memory_v1_drop` (данные не переносятся; новые таблицы 341–353 — Secret
+Vault, автономия/расходы, куратор скиллов, триггеры, fork/steer и
+gearshift); `app.mcp_servers` — `090_mcp`.
 Проверка: раздел «Память» показывает вкладки
 «Файлы»/«История»/«Предложения»/«Скиллы» и статус куратора, раздел
 «Подключения» — форму добавления; для полного сценария нужны
@@ -522,7 +571,9 @@ RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_drill_tgt \
   пережить restore. `--rows 0` не сеет данные и проверяет только ledger/таблицы.
 - Скрипт вызывает продуктовые `db_backup.sh`/`db_restore.sh`, затем
   `db_release.py`, `replay_deletions.py` и проверяет ledger, обязательные
-  таблицы, sentinel-строки и отсутствие victim.
+  таблицы, sentinel-строки и отсутствие victim. Release идёт раньше replay:
+  дамп N-1 не содержит новых таблиц, которые replay затрагивает при удалении
+  аккаунта, и без миграций падает на `UndefinedTable`.
 - В JSON — `dump_bytes`, `database_bytes` (source/target), `checks` и `timings`;
   `rto_seconds` считается от начала restore до конца проверок. DSN и пароли в
   отчёт не попадают.
@@ -557,7 +608,7 @@ RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_drill_tgt \
 UPGRADE_SMOKE_DATABASE_URL=postgresql://.../sisyphus_upgrade_src \
   uv run python scripts/db/db_upgrade_smoke.py --prepare
 
-# 2. dump N-1 → restore в пустую target → release → replay удалений.
+# 2. dump N-1 → restore в пустую target → release (последняя миграция) → replay удалений.
 RESTORE_DRILL_SOURCE_DATABASE_URL=postgresql://.../sisyphus_upgrade_src \
 RESTORE_DRILL_TARGET_DATABASE_URL=postgresql://.../sisyphus_upgrade_tgt \
   uv run python scripts/db/restore_drill.py --rows 20
@@ -773,6 +824,28 @@ standby с проверенным лагом; `BACKUP_DIR` на durable-хран
   result type` лечится `RECONNECT` на консоли PgBouncer: кэш планов сбрасывается
   без рестарта приложения.
 
+## Наблюдаемость и выбор backend'а
+
+- Entrypoints и UI поднимают слой через `src.bootstrap.observability`:
+  `setup_observability()` читает `ObservabilityConfig` (`OBSERVABILITY_*`),
+  проверяет инварианты и выбирает адаптер `phoenix`/`langfuse`/`mlflow`/`opik`;
+  `shutdown_observability()` закрывает handle и backend. `build_agent` слой не
+  запускает.
+- Пока не задан ни один `OBSERVABILITY_*`, старые `PHOENIX_*` и
+  `config/tracing*.toml` переводятся в Phoenix-секцию — существующий стенд
+  работает без миграции. Явный `OBSERVABILITY_*` сильнее legacy, vendor env
+  (`LANGFUSE_HOST`, `MLFLOW_TRACKING_URI`, `OPIK_API_KEY` и т.п.) автоматически
+  не читаются; секции задаются как `OBSERVABILITY_<BACKEND>__*`. Ошибка
+  конфигурации не откатывается к Phoenix.
+- В production внешний endpoint обязан быть HTTPS вне localhost; секции не
+  переопределяют `capture_content`/`mask_spans`; `required=true` у worker'ов
+  превращает недоступный коллектор/пакет в типизированную ошибку старта, UI
+  работает fail-open. `OBSERVABILITY_ENABLED=false` честно выключает слой без
+  probe. Устройство — [src_infrastructure_observability](./src_infrastructure_observability.md).
+- `scripts/dev/dev_stack.py` поднимает, ждёт health и печатает локальный Phoenix
+  только при `backend=phoenix` и `enabled=true`; для Langfuse/MLflow/Opik
+  Phoenix-контейнер не запускается. `--no-phoenix` сохранён.
+
 ## TLS к Phoenix
 
 ```
@@ -954,7 +1027,8 @@ PHASE4_DATABASE_URL=postgresql://... \
 (>500 мс), polling QPS (>1000), p95 ожидания пула (>50 мс) и число UI-процессов
 (>1). Отсутствующие production-метрики помечаются `insufficient_data`, а не
 нулём. Действие для каждого триггера — в JSON-поле `action`. Пока ни один
-триггер не сработал, партиционирование, LISTEN/NOTIFY и внешний UI-state не
+триггер не сработал, партиционирование, включение LISTEN/NOTIFY (слушатель UI
+реализован, но `LISTEN_NOTIFY_ENABLED=false`) и внешний UI-state не
 включаются (ADR §Фаза 4).
 
 
@@ -982,11 +1056,20 @@ Preflight читает те же dotenv-файлы стенда, что и пр�
 `prod` дополнительно требует `environment/.env.prod` (или явный `--env-file`):
 иначе проверка шла бы по неполному набору значений. Приоритет загрузки:
 переменные процесса → явный `--env-file` → автоматические файлы стенда.
-Production-инварианты `PersistenceConfig`, `StorageConfig` и
-`PhoenixTracingConfig` проверяются той же pydantic-валидацией, что и при старте
-приложения (`from_env_mapping(..., app_env=Environment.PROD)`); для Phoenix
-дополнительно проверяются ключ/CA и `PHOENIX_REQUIRED=true` у worker'а
-(`false` допустим только у сервиса `*-ui`).
+Production-инварианты `PersistenceConfig`, `StorageConfig`, выбранного
+observability-конфига (`ObservabilityConfig` с backend'ом, либо совместимый
+`PhoenixTracingConfig` при Phoenix-only env без `OBSERVABILITY_*`) проверяются
+той же pydantic-валидацией, что и при старте приложения
+(`from_env_mapping(..., app_env=Environment.PROD)`). Preflight блокирует
+неизвестный backend, отсутствие обязательных полей выбранной секции (Phoenix —
+ключ/CA/required, Langfuse — project/secret, MLflow — experiment и ключ
+внешнего endpoint, Opik — ключ/project/workspace) и внешний `http://`; для
+worker'а `required=true` обязателен (`false` допустим только у сервиса `*-ui`).
+Для legacy Phoenix сообщения и имена проверок (`phoenix_config`, `phoenix_key`,
+`phoenix_ca`, `phoenix_required`) сохранены. Секреты Vault preflight не
+расшифровывает: наличие/валидность активного KEK проверяет fail-closed граница
+запуска (`ensure_runtime_ready`/`validate_active_kek`), а ротация выполняется
+`scripts/ops/rotate_secrets_kek.py` с резервной копией KEK у оператора.
 
 `--metrics-out` пишет только ключи, которые принимает
 `phase4_triggers.py --metrics`: `checkpoint_max_thread_bytes`/`aget_state_p95_ms`

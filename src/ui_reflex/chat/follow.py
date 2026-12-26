@@ -20,6 +20,8 @@ from src.ui_reflex.chat.hitl import approval_ids
 from src.ui_reflex.chat.watcher import DETACHED
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 from src.ui_reflex.projection import STOP_STATUSES, approval_view
+from src.ui_reflex.runtime import notify_runtime
+from src.ui_reflex.runtime.wake_bus import get_wake_bus
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -144,7 +146,21 @@ class _SessionGuardPort:
         return time.monotonic()
 
     async def sleep(self, seconds: float) -> None:
-        """Подождать между опросами."""
+        """Подождать между опросами; при активном LISTEN/NOTIFY — до сигнала или таймаута.
+
+        Сигнал не отменяет guard'ы: после пробуждения цикл заново проверяет
+        `client_alive`/`session_alive`/`is_current`. При `disabled`/`degraded`
+        или ошибке шины остаётся обычный `asyncio.sleep` (polling fallback).
+        """
+        if self._token and notify_runtime.is_active():
+            try:
+                await get_wake_bus().wait(self._token, seconds)
+                return
+            except Exception as exc:  # noqa: BLE001 - сбой шины не должен ломать наблюдение
+                _log.warning(
+                    'reflex: пробуждение недоступно, возврат к polling',
+                    extra={'error_type': type(exc).__name__},
+                )
         await asyncio.sleep(seconds)
 
     async def connection(self, status: str, *, reason: str = '') -> None:
@@ -346,6 +362,7 @@ async def follow_run(state: Any, *, policy: FollowerSection) -> None:
         page_size=policy.event_page_size,
         locale=locale,
     )
+    notify_runtime.request_sync()
     follower = RunFollower(
         port=port,
         run_id=run_id,
@@ -357,7 +374,9 @@ async def follow_run(state: Any, *, policy: FollowerSection) -> None:
         max_failures=policy.max_fetch_failures,
         locale=locale,
         active_poll_interval=policy.poll_interval_active_seconds,
+        reconcile_interval=notify_runtime.active_reconcile_interval,
     )
+    outcome = None
     try:
         outcome = await follower.run()
         _log.debug(
@@ -380,3 +399,14 @@ async def follow_run(state: Any, *, policy: FollowerSection) -> None:
         async with state:
             if state._following_run_id == run_id:
                 state._following_run_id = ''
+        from src.ui_reflex.chat import fork_groups as chat_fork_groups  # noqa: PLC0415 - разрыв цикла branch → follow
+
+        completed = (
+            outcome is not None
+            and outcome.reason == 'stopped'
+            and str(getattr(state, 'status', '') or '') == RunStatus.COMPLETED.value
+        )
+        if completed:
+            await chat_fork_groups.watch_fork_groups_after_terminal(state, container, user_id)
+        else:
+            await chat_fork_groups.refresh_fork_groups(state, container, user_id)

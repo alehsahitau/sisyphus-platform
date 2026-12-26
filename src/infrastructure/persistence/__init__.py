@@ -10,6 +10,8 @@
 а не из модулей подпапок: конкретный путь файла — деталь реализации.
 """
 
+from src.infrastructure.persistence.autonomy.postgres import PostgresUserAutonomySettingsRepository
+from src.infrastructure.persistence.autonomy.spend_postgres import PostgresUserSpendRepository
 from src.infrastructure.persistence.conversations.conversation_read_model_postgres import PostgresConversationReadModel
 from src.infrastructure.persistence.conversations.feedback_store_postgres import PostgresMessageFeedbackRepository
 from src.infrastructure.persistence.conversations.history_store_postgres import PostgresConversationRepository
@@ -51,6 +53,11 @@ from src.infrastructure.persistence.runs.run_store_postgres import (
 )
 from src.infrastructure.persistence.runs.turn_accept_postgres import PostgresTurnAcceptUnitOfWork
 from src.infrastructure.persistence.search.web_search_usage_postgres import PostgresWebSearchUsageRepository
+from src.infrastructure.persistence.secrets.secret_repository_postgres import PostgresUserSecretRepository
+from src.infrastructure.persistence.skill_curator.postgres import PostgresSkillCuratorRepository
+from src.infrastructure.persistence.speculative_fork.postgres import PostgresForkGroupRepository
+from src.infrastructure.persistence.steer_triage.postgres import PostgresSteerProposalRepository
+from src.infrastructure.persistence.triggers.trigger_repository_postgres import PostgresUserTriggerRepository
 from src.infrastructure.security.passwords import hash_password, verify_password
 
 __all__ = [
@@ -64,6 +71,7 @@ __all__ = [
     'PostgresConversationRepository',
     'PostgresConversationShareRepository',
     'PostgresDeletedUserSweep',
+    'PostgresForkGroupRepository',
     'PostgresGoalRepository',
     'PostgresMCPAuditRepository',
     'PostgresMemoryCurationJobRepository',
@@ -79,11 +87,17 @@ __all__ = [
     'PostgresRunMessageQueue',
     'PostgresRunRepository',
     'PostgresSessionRepository',
+    'PostgresSkillCuratorRepository',
+    'PostgresSteerProposalRepository',
     'PostgresStoreCleaner',
     'PostgresTurnAcceptUnitOfWork',
+    'PostgresUserAutonomySettingsRepository',
     'PostgresUserLLMProviderRepository',
     'PostgresUserMCPRepository',
     'PostgresUserRepository',
+    'PostgresUserSecretRepository',
+    'PostgresUserSpendRepository',
+    'PostgresUserTriggerRepository',
     'PostgresWebSearchUsageRepository',
     'PostgresWriteOperationJournal',
     'hash_password',

@@ -619,13 +619,101 @@ def test_build_failure_check_ignores_previous_attempt(monkeypatch: pytest.Monkey
 
 
 def test_phoenix_config_uses_configured_endpoint_and_port(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Health/base URL берутся из `PhoenixTracingConfig`, а не из зашитого 127.0.0.1:6006."""
+    """Health/base URL берутся из neutral-конфига, а не из зашитого 127.0.0.1:6006."""
     monkeypatch.setenv('PHOENIX_COLLECTOR_ENDPOINT', 'http://phoenix.local:7123')
 
     config = dev_stack.phoenix_config()
 
     assert config.base_url == 'http://phoenix.local:7123'
     assert config.health_url == 'http://phoenix.local:7123/healthz'
+
+
+def test_phoenix_config_comes_from_neutral_section_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Явный `OBSERVABILITY_PHOENIX__*` сильнее legacy `PHOENIX_*`."""
+    monkeypatch.setenv('OBSERVABILITY_BACKEND', 'phoenix')
+    monkeypatch.setenv('OBSERVABILITY_PHOENIX__COLLECTOR_ENDPOINT', 'http://phoenix.neutral:7000')
+    monkeypatch.setenv('PHOENIX_COLLECTOR_ENDPOINT', 'http://phoenix.legacy:6006')
+
+    config = dev_stack.phoenix_config()
+
+    assert config.base_url == 'http://phoenix.neutral:7000'
+    assert config.health_url == 'http://phoenix.neutral:7000/healthz'
+
+
+def test_observability_config_selects_neutral_backend_over_legacy_phoenix() -> None:
+    """Neutral backend выбирается из env-снимка без чтения legacy Phoenix."""
+    config = dev_stack.observability_config(
+        {
+            'OBSERVABILITY_BACKEND': 'langfuse',
+            'OBSERVABILITY_LANGFUSE__BASE_URL': 'https://langfuse.example.test',
+            'OBSERVABILITY_LANGFUSE__SECRET_KEY': 'sk-lf-secret',
+            'PHOENIX_ENABLED': 'true',
+        }
+    )
+
+    assert config.backend == 'langfuse'
+    assert config.enabled is True
+    assert config.langfuse.base_url == 'https://langfuse.example.test'
+
+
+def test_dry_run_skips_phoenix_for_non_phoenix_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Для Langfuse план не содержит шага Phoenix и не запускает его."""
+    monkeypatch.setenv('OBSERVABILITY_BACKEND', 'langfuse')
+    monkeypatch.setenv('OBSERVABILITY_LANGFUSE__BASE_URL', 'https://langfuse.example.test')
+    monkeypatch.delenv('PHOENIX_SQL_DATABASE_URL', raising=False)
+
+    code = dev_stack.main(['--dry-run'])
+
+    output = capsys.readouterr().out
+    assert code == 0
+    assert 'db-setup' in output
+    assert 'phoenix:' not in output
+
+
+def test_launch_does_not_wait_for_phoenix_for_non_phoenix_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`_launch(with_phoenix=False)` не проверяет health и не печатает Phoenix."""
+    seen: list[str] = []
+
+    def _http_ready(url: str, *, timeout: float = 2.0) -> bool:
+        del timeout
+        seen.append(url)
+        return True
+
+    monkeypatch.setattr(dev_stack, '_http_ready', _http_ready)
+    monkeypatch.setattr(dev_stack, '_launch_ui', lambda **_kwargs: None)
+
+    dev_stack._launch(
+        with_phoenix=False,
+        no_worker=True,
+        timeout=1.0,
+        background=[],
+        with_s3=False,
+    )
+
+    assert seen == []
+    assert 'Phoenix:' not in capsys.readouterr().out
+
+
+def test_invalid_observability_backend_is_reported_without_phoenix(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Неизвестный backend — код 2 и ошибка конфигурации, а не запуск Phoenix."""
+    monkeypatch.setenv('OBSERVABILITY_BACKEND', 'unknown')
+    monkeypatch.setenv('PHOENIX_ENABLED', 'true')
+
+    assert dev_stack.main(['--dry-run']) == 2
+    captured = capsys.readouterr()
+    assert 'конфигурация наблюдаемости некорректна' in captured.err
+    assert 'db-setup' not in captured.out
 
 
 def test_launch_waits_and_prints_configured_phoenix_endpoint(

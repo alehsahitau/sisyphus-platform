@@ -73,6 +73,9 @@ _RUN_COLUMN_NAMES = (
     'finished_at',
     'trace_id',
     'trace_parent',
+    'requested_model',
+    'requested_reasoning',
+    'gearshift_gear',
 )
 
 _COLUMNS = ', '.join(_RUN_COLUMN_NAMES)
@@ -109,6 +112,9 @@ _ROW_TO_RECORD_KEYS = (
     'finished_at',
     'trace_id',
     'trace_parent',
+    'requested_model',
+    'requested_reasoning',
+    'gearshift_gear',
 )
 
 
@@ -119,6 +125,9 @@ def _to_record(row: dict[str, Any]) -> RunRecord:
     payload: dict[str, Any] = {key: row.get(key) for key in _ROW_TO_RECORD_KEYS}
     payload['status'] = RunStatus(str(row['status']))
     payload['required_credentials'] = tuple(str(item) for item in (row.get('required_credentials') or ()))
+    for key in ('requested_model', 'requested_reasoning', 'gearshift_gear'):
+        if payload.get(key) is None:
+            payload[key] = ''
     return RunRecord(**payload)
 
 

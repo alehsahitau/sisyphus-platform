@@ -19,7 +19,7 @@
   }
 
   function clearTimers() {
-    for (const timer of timers.values()) window.clearInterval(timer);
+    for (const entry of timers.values()) window.clearInterval(entry.timer);
     timers.clear();
   }
 
@@ -39,14 +39,18 @@
       return;
     }
     const desired = intervals();
-    for (const [id, timer] of timers) {
+    for (const [id, entry] of timers) {
       if (!desired.has(id)) {
-        window.clearInterval(timer);
+        window.clearInterval(entry.timer);
         timers.delete(id);
+      } else if (desired.get(id) !== entry.ms) {
+        window.clearInterval(entry.timer);
+        const ms = desired.get(id);
+        timers.set(id, {ms, timer: window.setInterval(() => trigger(id), ms)});
       }
     }
     for (const [id, ms] of desired) {
-      if (!timers.has(id)) timers.set(id, window.setInterval(() => trigger(id), ms));
+      if (!timers.has(id)) timers.set(id, {ms, timer: window.setInterval(() => trigger(id), ms)});
     }
   }
 
@@ -66,6 +70,10 @@
 
   function onMutations(records) {
     for (const record of records) {
+      if (record.type === 'attributes') {
+        discover();
+        return;
+      }
       for (const node of record.addedNodes) {
         if (affectsPoll(node)) {
           discover();
@@ -87,5 +95,10 @@
   } else {
     discover();
   }
-  new MutationObserver(onMutations).observe(document.documentElement, {childList: true, subtree: true});
+  new MutationObserver(onMutations).observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['data-poll-interval'],
+  });
 })();

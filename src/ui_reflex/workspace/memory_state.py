@@ -15,8 +15,9 @@ import reflex as rx
 from src.application.identity.user_locale import DEFAULT_LOCALE
 from src.bootstrap import get_app_container
 from src.ui_reflex.i18n import resolve
+from src.ui_reflex.runtime import notify_runtime
 from src.ui_reflex.workspace.derivations import normalize_memory_tab
-from src.ui_reflex.workspace.sections import memory as memory_section
+from src.ui_reflex.workspace.sections import memory as memory_section, memory_skill_proposals as skill_proposals_section
 from src.ui_reflex.workspace.support import ensure_principal
 
 __all__ = ['MemoryState']
@@ -109,6 +110,33 @@ class MemoryState(rx.State):
     memory_curation_polling: bool = False
     memory_curation_polls: int = 0
     memory_curation_poll_errors: int = 0
+    memory_skill_curator_enabled: bool = False
+    memory_skill_automode_enabled: bool = False
+    memory_skill_curator_paused: bool = False
+    memory_skill_curator_schedule_days: int = 0
+    memory_skill_last_curated_at: str = ''
+    memory_skill_last_curated_at_iso: str = ''
+    memory_skill_curation_job_id: str = ''
+    memory_skill_curation_status: str = ''
+    memory_skill_curation_error_code: str = ''
+    memory_skill_curation_requesting: bool = False
+    memory_skill_curation_polling: bool = False
+    memory_skill_curation_polls: int = 0
+    memory_skill_curation_poll_errors: int = 0
+    memory_skill_proposals: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    memory_skill_proposals_loaded: bool = False
+    memory_skill_proposals_loading: bool = False
+    memory_skill_proposal_filter: str = 'all'
+    memory_skill_proposals_busy_id: str = ''
+    memory_skill_proposal_id: str = ''
+    memory_skill_proposal_detail: dict[str, str] = {}  # noqa: RUF012 - class-level state Reflex
+    memory_skill_proposal_diff: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    memory_skill_proposal_loading: bool = False
+    memory_skill_proposal_editing: bool = False
+    memory_skill_proposal_saving: bool = False
+    #: Активный LISTEN/NOTIFY: быстрый опрос выключен, редкая сверка + wake.
+    notify_active: bool = False
+    notify_poll_ms: int = 12_000
 
     @rx.var
     def has_memory_files(self) -> bool:
@@ -134,6 +162,67 @@ class MemoryState(rx.State):
     def has_memory_skills(self) -> bool:
         """Есть ли пользовательские скиллы."""
         return bool(self.memory_skills)
+
+    @rx.var
+    def has_memory_skill_proposals(self) -> bool:
+        """Есть ли предложения куратора в текущем окне."""
+        return bool(self.memory_skill_proposals)
+
+    @rx.var
+    def memory_skill_curate_disabled(self) -> bool:
+        """Ручной анализ диалогов недоступен: выключен куратор, пауза или задача идёт."""
+        return not (
+            self.memory_enabled
+            and self.memory_skill_curator_enabled
+            and not self.memory_skill_curator_paused
+            and not self.memory_skill_curation_requesting
+            and self.memory_skill_curation_status not in ('pending', 'running')
+        )
+
+    @rx.var
+    def memory_skill_curator_status_key(self) -> str:
+        """Машинный ключ состояния куратора скиллов для `data-*` и подписи."""
+        return skill_proposals_section.skill_curator_status_key(self)
+
+    @rx.var
+    def memory_skill_curator_status_label(self) -> str:
+        """Локализованная подпись состояния куратора скиллов."""
+        return skill_proposals_section.skill_curator_status_label(self, self.locale)
+
+    @rx.var
+    def memory_skill_curator_status_tone(self) -> str:
+        """Тон бейджа куратора скиллов без опоры только на цвет."""
+        return skill_proposals_section.skill_curator_status_tone(self)
+
+    @rx.var
+    def memory_skill_curation_status_label(self) -> str:
+        """Локализованная подпись статуса задачи куратора скиллов."""
+        key = _CURATION_STATUS_KEYS.get(self.memory_skill_curation_status)
+        return resolve(key, self.locale) if key else ''
+
+    @rx.var
+    def memory_skill_curation_status_tone(self) -> str:
+        """Тон бейджа статуса задачи куратора скиллов."""
+        return _CURATION_STATUS_TONES.get(self.memory_skill_curation_status, 'neutral')
+
+    @rx.var
+    def memory_skill_curation_fast_poll(self) -> bool:
+        """Первые опросы статуса куратора скиллов идут чаще, затем интервал растёт."""
+        return self.memory_skill_curation_polls < skill_proposals_section.SKILL_CURATION_FAST_POLLS
+
+    @rx.var
+    def memory_skill_curator_schedule_hint(self) -> str:
+        """Подпись планового расписания куратора скиллов из политики."""
+        return resolve(
+            'workspace.memory.skill_curator_schedule_hint',
+            self.locale,
+            days=self.memory_skill_curator_schedule_days,
+        )
+
+    @rx.var
+    def memory_skill_proposal_save_disabled(self) -> bool:
+        """Сохранение правки предложения недоступно без открытой формы или во время запроса."""
+        return not self.memory_skill_proposal_editing or self.memory_skill_proposal_saving
 
     @rx.var
     def memory_can_save(self) -> bool:
@@ -293,11 +382,21 @@ class MemoryState(rx.State):
 
     async def load_section_data(self, container: Any, *, user_id: str, keep_notice: bool = False) -> None:
         """Plain-метод для оркестратора `_load_section('memory')`."""
+        notify_runtime.sync_poll_state(self)
         await memory_section.load_memory_section(self, container, user_id=user_id, keep_notice=keep_notice)
 
-    async def apply_route_query(self, container: Any, *, user_id: str, tab: str, revision: str) -> None:
-        """Применить query-параметры перехода (вкладка и ревизия из уведомления)."""
-        await memory_section.apply_route_query(self, container, user_id=user_id, tab=tab, revision=revision)
+    async def apply_route_query(
+        self, container: Any, *, user_id: str, tab: str, revision: str, proposal: str = ''
+    ) -> None:
+        """Применить query-параметры перехода (вкладка, ревизия, предложение скилла)."""
+        await memory_section.apply_route_query(
+            self,
+            container,
+            user_id=user_id,
+            tab=tab,
+            revision=revision,
+            proposal=proposal,
+        )
 
     def reset_content(self) -> None:  # noqa: PLR0915 - полный сброс JSON-полей состояния
         """Убрать память и её состояние при смене/утрате principal."""
@@ -366,12 +465,16 @@ class MemoryState(rx.State):
         self.memory_curation_polling = False
         self.memory_curation_polls = 0
         self.memory_curation_poll_errors = 0
+        skill_proposals_section.reset_skill_curator_content(self)
+        self.notify_active = False
+        self.notify_poll_ms = 12_000
 
     def clear_notice(self) -> None:
         """Уход из раздела не показывает прошлое сообщение и останавливает опрос."""
         self.memory_notice = ''
         self.memory_notice_kind = 'info'
         self.memory_curation_polling = False
+        self.memory_skill_curation_polling = False
 
     @rx.event
     async def load_memory(self) -> None:
@@ -393,9 +496,18 @@ class MemoryState(rx.State):
             return
         if tab != self.memory_tab:
             self.memory_tab = tab
+            if tab == 'skills' and self.memory_enabled:
+                # Кадр после yield рисует вкладку до первого запроса: без флага
+                # «загружается» пустой список предложений выглядел бы ошибкой.
+                if not self.memory_skills_loaded:
+                    self.memory_skills_loading = True
+                if self.memory_skill_curator_enabled and not self.memory_skill_proposals_loaded:
+                    self.memory_skill_proposals_loading = True
             yield
         user_id = await ensure_principal(self)
         if user_id is None:
+            self.memory_skills_loading = False
+            self.memory_skill_proposals_loading = False
             return
         await memory_section.ensure_tab_loaded(self, get_app_container(), user_id=user_id, tab=tab)
 
@@ -654,6 +766,36 @@ class MemoryState(rx.State):
     @rx.event
     async def poll_memory_curation(self) -> None:
         """Опросить статус активной задачи куратора только на открытом разделе."""
+        notify_runtime.sync_poll_state(self)
+        await self._poll_curation_on_section()
+
+    @rx.event(background=True)
+    async def on_notify_wake(self) -> None:
+        """Опросить кураторов по сигналу LISTEN/NOTIFY, если раздел открыт."""
+        notify_runtime.sync_poll_state(self)
+        await self._poll_curation_on_section()
+        await self._poll_skill_curation_on_section()
+
+    async def _poll_skill_curation_on_section(self) -> None:
+        """Общая часть опроса куратора скиллов: чужой раздел выключает polling."""
+        from src.ui_reflex.workspace.state import WorkspaceState  # noqa: PLC0415 - разрыв цикла импортов
+
+        try:
+            workspace: Any = await self.get_state(WorkspaceState)
+        except Exception:  # noqa: BLE001 - вне event-контекста опрос не нужен
+            return
+        if str(getattr(workspace, 'section', '') or '') != 'memory':
+            self.memory_skill_curation_polling = False
+            return
+        if not self.memory_skill_curation_polling:
+            return
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        await skill_proposals_section.poll_skill_curation(self, get_app_container(), user_id=user_id)
+
+    async def _poll_curation_on_section(self) -> None:
+        """Общая часть опроса и пробуждения: чужой раздел выключает polling."""
         from src.ui_reflex.workspace.state import WorkspaceState  # noqa: PLC0415 - разрыв цикла импортов
 
         try:
@@ -684,3 +826,156 @@ class MemoryState(rx.State):
             await memory_section.forget_all(self, get_app_container(), user_id=user_id)
         finally:
             self.memory_forgetting = False
+
+    @rx.event
+    async def request_skill_curation(self) -> AsyncIterator[None]:
+        """Поставить ручной анализ диалогов для куратора скиллов в durable-очередь."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_skill_curation_requesting:
+            return
+        container = get_app_container()
+        self.memory_skill_curation_requesting = True
+        try:
+            yield
+            await skill_proposals_section.request_skill_curation(self, container, user_id=user_id)
+        finally:
+            self.memory_skill_curation_requesting = False
+
+    @rx.event
+    async def poll_skill_curation(self) -> None:
+        """Опросить статус задачи куратора скиллов только на открытом разделе."""
+        notify_runtime.sync_poll_state(self)
+        await self._poll_skill_curation_on_section()
+
+    @rx.event
+    async def select_memory_skill_proposal(self, proposal_id: str) -> None:
+        """Загрузить детальное представление и diff предложения куратора скиллов."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        target = str(proposal_id or '').strip()
+        if not target:
+            return
+        await skill_proposals_section.select_skill_proposal(
+            self,
+            get_app_container(),
+            user_id=user_id,
+            proposal_id=target,
+        )
+
+    @rx.event
+    async def set_memory_skill_proposal_filter(self, value: str | list[str]) -> None:
+        """Сменить фильтр статуса предложений куратора и перечитать список."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        await skill_proposals_section.set_skill_proposal_filter(
+            self,
+            get_app_container(),
+            user_id=user_id,
+            value=value,
+        )
+
+    @rx.event
+    async def retry_memory_skill_proposals(self) -> None:
+        """Повторить чтение предложений куратора после ошибки."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        await skill_proposals_section.load_skill_proposals(self, get_app_container(), user_id=user_id)
+
+    @rx.event
+    async def approve_memory_skill_proposal(self, proposal_id: str) -> AsyncIterator[None]:
+        """Применить предложение куратора скиллов после явного клика."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_skill_proposals_busy_id or self.memory_skill_proposal_saving:
+            return
+        target = str(proposal_id or '').strip()
+        if not target:
+            return
+        self.memory_skill_proposals_busy_id = target
+        try:
+            yield
+            await skill_proposals_section.approve_skill_proposal(
+                self,
+                get_app_container(),
+                user_id=user_id,
+                proposal_id=target,
+            )
+        finally:
+            self.memory_skill_proposals_busy_id = ''
+
+    @rx.event
+    async def reject_memory_skill_proposal(self, proposal_id: str) -> AsyncIterator[None]:
+        """Отклонить предложение куратора скиллов после подтверждения."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_skill_proposals_busy_id or self.memory_skill_proposal_saving:
+            return
+        target = str(proposal_id or '').strip()
+        if not target:
+            return
+        self.memory_skill_proposals_busy_id = target
+        try:
+            yield
+            await skill_proposals_section.reject_skill_proposal(
+                self,
+                get_app_container(),
+                user_id=user_id,
+                proposal_id=target,
+            )
+        finally:
+            self.memory_skill_proposals_busy_id = ''
+
+    @rx.event
+    async def rollback_memory_skill_proposal(self, proposal_id: str) -> AsyncIterator[None]:
+        """Откатить применённое предложение куратора скиллов после подтверждения."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_skill_proposals_busy_id or self.memory_skill_proposal_saving:
+            return
+        target = str(proposal_id or '').strip()
+        if not target:
+            return
+        self.memory_skill_proposals_busy_id = target
+        try:
+            yield
+            await skill_proposals_section.rollback_skill_proposal(
+                self,
+                get_app_container(),
+                user_id=user_id,
+                proposal_id=target,
+            )
+        finally:
+            self.memory_skill_proposals_busy_id = ''
+
+    @rx.event
+    def edit_memory_skill_proposal(self) -> None:
+        """Открыть форму правки выбранного предложения куратора скиллов."""
+        skill_proposals_section.open_proposal_edit(self)
+
+    @rx.event
+    def cancel_memory_skill_proposal_edit(self) -> None:
+        """Закрыть форму правки предложения без сохранения."""
+        skill_proposals_section.close_proposal_edit(self)
+
+    @rx.event
+    async def save_memory_skill_proposal_edit(self) -> AsyncIterator[None]:
+        """Сохранить изменённые поля формы предложения через прикладной фасад."""
+        user_id = await ensure_principal(self)
+        if user_id is None:
+            return
+        if self.memory_skill_proposal_saving or not self.memory_skill_proposal_editing:
+            return
+        self.memory_skill_proposal_saving = True
+        try:
+            yield
+            await skill_proposals_section.save_proposal_edit(self, get_app_container(), user_id=user_id)
+        finally:
+            self.memory_skill_proposal_saving = False

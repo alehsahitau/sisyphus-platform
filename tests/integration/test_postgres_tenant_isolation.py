@@ -105,7 +105,9 @@ class _NoopDeletionLedger:
 class _Discovery:
     """Детерминированный discovery без внешнего MCP-сервера."""
 
-    async def list_tools(self, *, url: str, token: str | None) -> list[DiscoveredMCPTool]:
+    async def list_tools(
+        self, *, url: str, token: object | None = None, allowed_hosts: object = ()
+    ) -> list[DiscoveredMCPTool]:
         return [DiscoveredMCPTool(name='list_jobs', input_schema={'type': 'object'})]
 
 

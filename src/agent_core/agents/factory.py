@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage
 from langgraph.errors import GraphBubbleUp, GraphRecursionError
 
-from src.agent_core.agent_tracing import setup_tracing, trace_context
+from src.agent_core.agent_tracing import is_tracing_enabled, trace_context
 from src.agent_core.agents.builders import MiddlewareDependencies, build_main_middlewares, middleware_names
 from src.agent_core.agents.middlewares.context_budget import resolve_context_window
 from src.agent_core.agents.middlewares.critical_rubric import CriticalRubricMiddleware
@@ -558,7 +558,7 @@ async def build_agent(  # noqa: PLR0913 - публичная точка вход
         deps: Явно внедрённые зависимости `MiddlewareDependencies` для builder.
         checkpointer: Checkpointer LangGraph.
         store: Хранилище LangGraph.
-        tracing: Настраивать трейсинг Phoenix.
+        tracing: Использовать ли активный трейсинг (backend стартует composition root).
         context_window: Явное окно входа модели (max input tokens).
         reasoning_capability: Серверно разрешённая reasoning-capability модели.
 
@@ -599,10 +599,7 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
     load_configured_subagent_prompts(runtime)
     spec = spec.model_copy(update={'capabilities': spec.capabilities.resolve_with_runtime(runtime)})
     use_tracing = runtime.tracing if tracing is None else tracing
-
-    tracing_enabled = False
-    if use_tracing:
-        tracing_enabled = (await setup_tracing()).enabled
+    tracing_enabled = is_tracing_enabled() if use_tracing else False
 
     provider = spec.provider or runtime.default_provider
     chat_model = model or get_chat_model(provider, **spec.model_params)

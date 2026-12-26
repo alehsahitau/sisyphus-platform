@@ -127,7 +127,7 @@ async def test_task_worker_starts_with_warning_when_model_unavailable(
     async def _free(_dsn: str) -> Any:
         yield True
 
-    async def _tracing(**_: Any) -> SimpleNamespace:
+    async def _observability(**_: Any) -> SimpleNamespace:
         return SimpleNamespace(enabled=False)
 
     async def _warm(_container: Any) -> None:
@@ -138,8 +138,8 @@ async def test_task_worker_starts_with_warning_when_model_unavailable(
 
     monkeypatch.setattr(task_worker, 'single_worker_lock', _free)
     monkeypatch.setattr(task_worker, 'single_memory_worker_lock', _free)
-    monkeypatch.setattr(task_worker, 'setup_tracing', _tracing)
-    monkeypatch.setattr(task_worker, 'shutdown_tracing', _tracing)
+    monkeypatch.setattr(task_worker, 'setup_observability', _observability)
+    monkeypatch.setattr(task_worker, 'shutdown_observability', _observability)
     monkeypatch.setattr(task_worker, 'install_stop_handlers', lambda *_: None)
     monkeypatch.setattr(task_worker, 'warm_runtime', _warm)
     monkeypatch.setattr(task_worker, '_run_loops', _loops)
@@ -161,7 +161,7 @@ async def test_task_worker_warms_runtime_before_loops(monkeypatch: Any) -> None:
     async def _free(_dsn: str) -> Any:
         yield True
 
-    async def _tracing(**_: Any) -> SimpleNamespace:
+    async def _observability(**_: Any) -> SimpleNamespace:
         return SimpleNamespace(enabled=False)
 
     async def _warm(_container: Any) -> None:
@@ -172,8 +172,8 @@ async def test_task_worker_warms_runtime_before_loops(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(task_worker, 'single_worker_lock', _free)
     monkeypatch.setattr(task_worker, 'single_memory_worker_lock', _free)
-    monkeypatch.setattr(task_worker, 'setup_tracing', _tracing)
-    monkeypatch.setattr(task_worker, 'shutdown_tracing', _tracing)
+    monkeypatch.setattr(task_worker, 'setup_observability', _observability)
+    monkeypatch.setattr(task_worker, 'shutdown_observability', _observability)
     monkeypatch.setattr(task_worker, 'install_stop_handlers', lambda *_: None)
     monkeypatch.setattr(task_worker, 'warm_runtime', _warm)
     monkeypatch.setattr(task_worker, '_run_loops', _loops)

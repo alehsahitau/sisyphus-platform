@@ -34,7 +34,14 @@ async def test_load_outbox_logs_application_error_and_clears(monkeypatch: pytest
         async def execute(self, **_: Any) -> Any:
             raise InvalidCommandError('очередь недоступна')
 
-    container = SimpleNamespace(list_run_queue_query=_FailingQuery())
+    class _EmptyQuery:
+        async def execute(self, **_: Any) -> Any:
+            return ()
+
+    container = SimpleNamespace(
+        list_run_queue_query=_FailingQuery(),
+        list_steer_proposals_query=_EmptyQuery(),
+    )
     monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', lambda: container)
 
     # Act

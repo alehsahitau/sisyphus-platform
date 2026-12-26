@@ -17,9 +17,10 @@ from src.infrastructure.logging import get_logger
 from src.ui_reflex.chat.watcher import CONNECTED, RECONNECTING
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
 from src.ui_reflex.i18n.errors import translate_error
+from src.ui_reflex.runtime import notify_runtime
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from src.application.runs.dto import RunEventRecord, RunSnapshot
 
@@ -132,12 +133,15 @@ class RunFollower:
         max_failures: int,
         locale: str = DEFAULT_LOCALE,
         active_poll_interval: float | None = None,
+        reconcile_interval: Callable[[], float | None] | None = None,
     ) -> None:
         """Запомнить порт и параметры сопровождения.
 
         `active_poll_interval` — пауза, пока ответ ещё пишется (`None` — тот же
         базовый интервал, прежнее единое поведение). Инвариант «активный не
         медленнее базового» проверяет конфигурация, а не цикл.
+        `reconcile_interval` возвращает текущий reconcile-интервал активного
+        LISTEN/NOTIFY-слушателя или `None` — тогда действует обычный polling.
         """
         self._port = port
         self._run_id = run_id
@@ -155,10 +159,21 @@ class RunFollower:
         self._timeout_seconds = timeout_seconds
         self._max_failures = max_failures
         self._locale = locale
+        self._reconcile_interval = (
+            notify_runtime.active_reconcile_interval if reconcile_interval is None else reconcile_interval
+        )
 
     def next_poll_interval(self, *, status: str, has_events: bool) -> float:
         """Выбрать паузу до следующего опроса; правило — в `FollowerPolicy`."""
         return self._policy.next_poll_interval(status=status, has_events=has_events)
+
+    def next_wait_interval(self, *, status: str, has_events: bool) -> float:
+        """Пауза до следующего тика: reconcile при активном слушателе, иначе policy."""
+        if self._reconcile_interval is not None:
+            reconcile = self._reconcile_interval()
+            if reconcile is not None:
+                return reconcile
+        return self.next_poll_interval(status=status, has_events=has_events)
 
     async def run(self) -> FollowOutcome:  # noqa: C901, PLR0911, PLR0912, PLR0915 - policy-цикл, ветки покрыты тестами
         """Выполнять цикл до завершения; вернуть причину выхода."""
@@ -304,4 +319,4 @@ class RunFollower:
             if step.stopped:
                 continue
 
-            await self._port.sleep(self.next_poll_interval(status=step.status, has_events=bool(snapshot.events)))
+            await self._port.sleep(self.next_wait_interval(status=step.status, has_events=bool(snapshot.events)))

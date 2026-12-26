@@ -89,6 +89,8 @@ def _server_item() -> dict[str, str]:
         'revision': '2',
         'allow_data_egress': '0',
         'last_error': '',
+        'token_configured': '1',
+        'token_hint': 'mcp-...1234',
     }
 
 

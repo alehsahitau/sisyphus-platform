@@ -53,6 +53,14 @@ class RunDeletionCollaborator(Protocol):
         ...
 
 
+class HiddenConversationCollaborator(Protocol):
+    """Признак скрытой спекулятивной ветки для списка и поиска."""
+
+    async def is_speculative_hidden(self, conversation_id: str) -> bool:
+        """Вернуть `True`, если ветка ещё не принята владельцем."""
+        ...
+
+
 class InMemoryConversationRepository:
     """История разговоров в памяти процесса (не переживает рестарт)."""
 
@@ -72,6 +80,7 @@ class InMemoryConversationRepository:
         self._deleted: dict[str, str] = {}
         self._tombstones = tombstones
         self._runs: RunDeletionCollaborator | None = None
+        self._fork_groups: HiddenConversationCollaborator | None = None
         self._lock = ReentrantLock()
 
     def attach_runs(self, runs: RunDeletionCollaborator) -> None:
@@ -81,6 +90,16 @@ class InMemoryConversationRepository:
         проверяет только историю, но тогда оркестрация очистки не проверена.
         """
         self._runs = runs
+
+    def attach_fork_groups(self, fork_groups: HiddenConversationCollaborator) -> None:
+        """Подключить признак скрытых спекулятивных веток для списка и поиска."""
+        self._fork_groups = fork_groups
+
+    async def is_speculative_hidden(self, conversation_id: str) -> bool:
+        """Вернуть `True`, если ветка спекулятивной группы ещё не принята."""
+        if self._fork_groups is None:
+            return False
+        return await self._fork_groups.is_speculative_hidden(conversation_id)
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[None]:
@@ -241,16 +260,38 @@ class InMemoryConversationRepository:
             return stored
 
     async def list_for_user(self, *, user_id: str, limit: int) -> tuple[ConversationRecord, ...]:
-        """Вернуть обычные разговоры пользователя от новых к старым."""
-        items = [
+        """Вернуть обычные разговоры пользователя от новых к старым.
+
+        Скрытые спекулятивные ветки не попадают в список, пока владелец не принял
+        ветку (`adopted_at IS NULL`); прямой доступ по id при этом работает.
+        """
+        candidates = [
             item
             for item in self._conversations.values()
             if item.user_id == user_id
             and item.conversation_id not in self._deleted
             and item.conversation_kind == CONVERSATION_KIND_CHAT
         ]
+        hidden = {item.conversation_id for item in candidates if await self.is_speculative_hidden(item.conversation_id)}
+        items = [item for item in candidates if item.conversation_id not in hidden]
         items.sort(key=lambda item: (item.updated_at, item.conversation_id), reverse=True)
         return tuple(items[:limit])
+
+    async def list_all_for_user(self, *, user_id: str) -> tuple[ConversationRecord, ...]:
+        """Вернуть все живые разговоры владельца обоих видов (без фильтра скрытых)."""
+        items = [
+            item
+            for item in self._conversations.values()
+            if item.user_id == user_id and item.conversation_id not in self._deleted
+        ]
+        items.sort(
+            key=lambda item: (
+                item.updated_at.timestamp() if item.updated_at else float('-inf'),
+                item.conversation_id,
+            ),
+            reverse=True,
+        )
+        return tuple(items)
 
     async def get_message_by_run(self, run_id: str, *, role: str) -> MessageRecord | None:
         """Вернуть сообщение запуска по роли."""

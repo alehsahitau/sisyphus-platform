@@ -309,6 +309,96 @@ def test_runtime_unknown_capability_allows_ollama_and_skips_cloud(monkeypatch: A
     assert ('gpt-4.1-mini', 'high:capability_unknown') in middleware._warned
 
 
+def test_gearshift_effort_state_overrides_run_level() -> None:
+    """`gearshift_effort` в state важнее run-level `configurable['reasoning']`."""
+    config = _config(
+        **{
+            'ollama:qwen3:8b': ReasoningCapabilitySection(
+                supported=True,
+                levels=('low', 'high'),
+            )
+        }
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='ollama', level_provider=lambda: 'low')
+    request = ModelRequest(
+        model=ChatOllama(model='qwen3:8b'),
+        messages=[HumanMessage(content='hi')],
+        state=cast('Any', {'messages': [HumanMessage(content='hi')], 'gearshift_effort': 'high'}),
+    )
+
+    prepared = middleware._prepare(request)
+
+    assert prepared.model_settings['reasoning'] == 'high'
+
+
+def test_gearshift_effort_auto_suppresses_explicit_run_level() -> None:
+    """Передача со стандартным профилем (`auto`) снимает прежний run-level override."""
+    config = _config(
+        **{
+            'ollama:qwen3:8b': ReasoningCapabilitySection(
+                supported=True,
+                levels=('low', 'high'),
+            )
+        }
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='ollama', level_provider=lambda: 'high')
+    request = ModelRequest(
+        model=ChatOllama(model='qwen3:8b'),
+        messages=[HumanMessage(content='hi')],
+        state=cast('Any', {'messages': [HumanMessage(content='hi')], 'gearshift_effort': 'auto'}),
+    )
+
+    prepared = middleware._prepare(request)
+
+    assert prepared is request
+    assert prepared.model_settings == {}
+
+
+def test_gearshift_effort_empty_falls_back_to_run_level() -> None:
+    """Пустой `gearshift_effort` возвращает прежнее поведение run-level reasoning."""
+    config = _config(
+        **{
+            'ollama:qwen3:8b': ReasoningCapabilitySection(
+                supported=True,
+                levels=('low', 'high'),
+            )
+        }
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='ollama', level_provider=lambda: 'high')
+    request = ModelRequest(
+        model=ChatOllama(model='qwen3:8b'),
+        messages=[HumanMessage(content='hi')],
+        state=cast('Any', {'messages': [HumanMessage(content='hi')], 'gearshift_effort': ''}),
+    )
+
+    prepared = middleware._prepare(request)
+
+    assert prepared.model_settings['reasoning'] == 'high'
+
+
+def test_gearshift_effort_still_respects_capability() -> None:
+    """Выбранный передачей уровень не отправляется, если модель его не поддерживает."""
+    config = _config(
+        **{
+            'ollama:qwen3:8b': ReasoningCapabilitySection(
+                supported=True,
+                levels=('low',),
+            )
+        }
+    )
+    middleware = ReasoningEffortMiddleware(config=config, provider_hint='ollama', level_provider=lambda: 'low')
+    request = ModelRequest(
+        model=ChatOllama(model='qwen3:8b'),
+        messages=[HumanMessage(content='hi')],
+        state=cast('Any', {'messages': [HumanMessage(content='hi')], 'gearshift_effort': 'high'}),
+    )
+
+    prepared = middleware._prepare(request)
+
+    assert prepared.model_settings == {}
+    assert ('qwen3:8b', 'high:level_unsupported') in middleware._warned
+
+
 def test_runtime_capability_for_another_model_is_ignored(monkeypatch: Any) -> None:
     """Capability, привязанная к другой модели, не применяется к текущему запросу."""
     config = _config(**{'openai:gpt-4.1-mini': ReasoningCapabilitySection(supported=False)})

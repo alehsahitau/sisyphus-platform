@@ -19,8 +19,12 @@ import asyncio
 import os
 from typing import TYPE_CHECKING
 
-from src.agent_core.agent_tracing import setup_tracing, shutdown_tracing
-from src.bootstrap import create_bootstrap_container
+from src.application.errors import SecretsVaultUnavailableError
+from src.bootstrap import (
+    create_bootstrap_container,
+    setup_observability,
+    shutdown_observability,
+)
 from src.bootstrap.entrypoints._common import (
     EXIT_ALREADY_RUNNING,
     EXIT_UNAVAILABLE,
@@ -42,7 +46,7 @@ if TYPE_CHECKING:
 _log = get_logger(__name__)
 
 
-async def run_worker(container: AppContainer) -> int:  # noqa: C901 - явные коды выхода и unified-dispatch
+async def run_worker(container: AppContainer) -> int:  # noqa: C901, PLR0911, PLR0912, PLR0915 - явные коды выхода и unified-dispatch
     """Инициализировать рантайм и крутить цикл worker'а до остановки.
 
     Args:
@@ -57,7 +61,15 @@ async def run_worker(container: AppContainer) -> int:  # noqa: C901 - явные
         return await run_task_worker(container)
     # Startup-maintenance не нужен: RunWorker сам делает reconcile на первом
     # тике, а куратора памяти обслуживает отдельный процесс.
-    handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
+    try:
+        handle = await container.ensure_runtime_ready(run_startup_maintenance=False)
+    except SecretsVaultUnavailableError as exc:
+        _log.fatal(
+            'worker: Secret Vault недоступен в production',
+            extra={'error_type': type(exc).__name__, 'code': exc.code},
+        )
+        await container.aclose()
+        return EXIT_UNAVAILABLE
     worker = container.run_worker
     if not handle.is_postgres or worker is None:
         _log.fatal(
@@ -119,8 +131,8 @@ async def run_worker(container: AppContainer) -> int:  # noqa: C901 - явные
             locked = True
             if allow_multiple:
                 _log.info('worker: multi-instance режим (advisory lock отключён)')
-            tracing_handle = await setup_tracing()
-            _log.info('worker: трейсинг инициализирован', extra={'enabled': tracing_handle.enabled})
+            tracing_handle = await setup_observability()
+            _log.info('worker: наблюдаемость инициализирована', extra={'enabled': tracing_handle.enabled})
             await warm_runtime(container)
 
             stop = asyncio.Event()
@@ -148,7 +160,7 @@ async def run_worker(container: AppContainer) -> int:  # noqa: C901 - явные
         # в уже закрытый пул. Второй инстанс пул не закрывает.
         if locked:
             try:
-                await shutdown_tracing()
+                await shutdown_observability()
             finally:
                 await container.aclose()
     return 0

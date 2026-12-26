@@ -72,14 +72,17 @@ def test_transcript_keeps_auto_scroll_and_streaming_contract() -> None:
 
 
 def test_composer_autosize_observer_ignores_unrelated_changes() -> None:
-    """Авторазмер слушает `childList`, но реагирует только на поле и док."""
+    """Авторазмер слушает `childList`, реагирует на поле, док и соседей в панели."""
     script = _asset('composer-autosize.js')
+    on_mutations = _function(script, 'onMutations')
 
     assert 'new MutationObserver(onMutations)' in script
     assert 'new MutationObserver(schedule)' not in script
     assert 'affectsComposer' in script
     assert 'node.matches(FIELD)' in script
     assert 'node.matches(DOCK)' in script
+    assert 'insideChatPanel(record.target)' in on_mutations
+    assert 'node.closest(PANEL)' in _function(script, 'insideChatPanel')
 
 
 def test_composer_autosize_observer_is_scoped_to_app_root_and_skips_transcript() -> None:
@@ -94,6 +97,17 @@ def test_composer_autosize_observer_is_scoped_to_app_root_and_skips_transcript()
     assert "record.type !== 'childList'" in on_mutations
     assert 'insideTranscript(record.target)' in on_mutations
     assert 'node.closest(TRANSCRIPT)' in _function(script, 'insideTranscript')
+
+
+def test_composer_autosize_publishes_dock_offset_after_panel_mutations() -> None:
+    """Появление соседнего дока в панели пересчитывает `--sis-composer-offset`."""
+    script = _asset('composer-autosize.js')
+    sync = _function(script, 'sync')
+
+    assert 'if (changed) publishDockOffset()' not in script
+    assert 'publishDockOffset()' in sync
+    assert 'PANEL' in script
+    assert "'[data-chat-panel]'" in script
 
 
 def test_composer_autosize_skips_unchanged_value_and_duplicate_refits() -> None:

@@ -28,8 +28,8 @@ _log = logging.getLogger(__name__)
 #: Префикс имени канала LLM-провайдера в `required_credentials`.
 CREDENTIAL_LLM_PREFIX = 'llm:'
 
-#: Префикс имени MCP-сервера в `required_credentials`; не совпадает с ключами
-#: `run_secrets` (там `<server_id>` без префикса), поэтому списки не взаимозаменяемы.
+#: Префикс имени MCP-сервера в `required_credentials`; это несекретное имя
+#: канала для предупреждения клиенту, а не ссылка Secret Vault.
 CREDENTIAL_MCP_PREFIX = 'mcp:'
 
 #: Статус пользовательского MCP-сервера, при котором запуск может его вызвать.

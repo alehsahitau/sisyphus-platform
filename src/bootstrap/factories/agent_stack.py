@@ -9,14 +9,16 @@ from pydantic import ValidationError
 
 from src.agent_core.agents.builders import MiddlewareDependencies
 from src.agent_core.harness.profiles import set_shell_execute_allowed
-from src.agent_core.models import get_chat_model
 from src.agent_core.models.settings import SERVER_PROVIDER_NAME
 from src.agent_core.registry import (
     ASSISTANT_ID,
     DEFAULT_PRODUCT_SPECS,
     RESEARCH_SYSTEM_SPECS,
+    SPECULATIVE_FORK_ASSISTANT_ID,
 )
 from src.agent_core.skills import PackagedSkillsBackend, build_agent_backend
+from src.application.llm.catalog import ProviderCatalog
+from src.application.llm.resolver import ModelResolver
 from src.application.llm.server_catalog import ServerProviderCatalog
 from src.application.llm.service import UserLLMProviderPolicy, UserLLMProviderService
 from src.application.mcp.service import UserMCPPolicy, UserMCPService
@@ -29,6 +31,7 @@ from src.bootstrap.agents.user_agents import UserAgentProvider
 from src.bootstrap.agents.user_skills import with_user_skills
 from src.bootstrap.factories.decision_models import DecisionModelsBundle, build_decision_models
 from src.bootstrap.factories.mcp import with_required_tools
+from src.bootstrap.factories.prompt_caching import build_prompt_cache_middleware, with_prompt_cache_subagents
 from src.bootstrap.factories.sandbox_wiring import with_sandbox_workspace
 from src.bootstrap.factories.sandbox_workers import build_sandbox_worker_subagents, with_sandbox_workers
 from src.bootstrap.factories.screening import (
@@ -37,18 +40,22 @@ from src.bootstrap.factories.screening import (
     ScreeningSafetyConflict,
     build_screening,
 )
-from src.bootstrap.tools.mcp_tool_search import with_mcp_tool_search
+from src.bootstrap.tools.mcp_tool_search import is_external_mcp_tool, with_mcp_tool_search
 from src.bootstrap.tools.skill_tool_disclosure import with_deferred_skill_tools
 from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY, side_effect_tool_names
 from src.infrastructure.agent_runtime.steering_queue import RunMessageQueueSteeringAdapter
 from src.infrastructure.config.file_memory import FileMemoryConfig
 from src.infrastructure.config.screening import ScreeningConfig
+from src.infrastructure.llm.app_connections import app_connections_from_llm_config
+from src.infrastructure.llm.app_models import build_app_chat_model
 from src.infrastructure.llm.capability_resolver import ModelCapabilityResolver
+from src.infrastructure.llm.credentials import ConfigAppCredentialResolver
 from src.infrastructure.llm.model_catalog import OpenAIModelCatalog
 from src.infrastructure.llm.user_models import UserLLMProbe
 from src.infrastructure.logging import get_logger
-from src.infrastructure.mcp import InMemoryMCPCredentialStore, MCPHttpDiscovery
+from src.infrastructure.mcp import MCPHttpDiscovery
 from src.infrastructure.sandbox import SandboxCleanupService, SandboxConfig, build_sandbox_workspace
+from src.infrastructure.security.secret_redaction import redact_current_secrets
 from src.infrastructure.storage import S3ObjectStore
 from src.infrastructure.storage.user_input_backend import InputFilesBackend
 from src.infrastructure.storage.user_memory_backend import UserMemoryBackend
@@ -58,7 +65,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from deepagents.backends.protocol import BackendProtocol
+    from langchain.agents.middleware.types import AgentMiddleware
 
+    from src.agent_core.agents.middlewares.memory_flush import MemoryFlushPort
     from src.agent_core.agents.settings import AgentSpec, SubAgentSpec
     from src.agent_core.mcp import MCPConfig
     from src.agent_core.mcp.internal import InternalMCPGateway
@@ -68,10 +77,11 @@ if TYPE_CHECKING:
     from src.application.mcp.ports import MCPAuditPort, UserMCPRepositoryPort
     from src.application.memory_workspace.service import MemoryWorkspaceService
     from src.application.runs.ports import RunMessageQueuePort
+    from src.application.secrets.service import UserSecretsService
     from src.application.user_skills.service import UserSkillsService
     from src.domain.ports.contracts import ObjectStorePort
 
-__all__ = ['AgentStack', 'build_agent_stack']
+__all__ = ['AgentStack', 'build_agent_stack', 'build_speculative_fork_spec']
 
 _log = get_logger(__name__)
 
@@ -106,13 +116,14 @@ class AgentStack:
     """Собранные per-user сервисы LLM/MCP и зарегистрированные продуктовые спеки."""
 
     user_llm_service: UserLLMProviderService
-    mcp_credentials: InMemoryMCPCredentialStore
     user_mcp_service: UserMCPService
     screening: ScreeningBundle | None
     user_agent_provider: UserAgentProvider
     sandbox_cleanup: SandboxCleanupService | None = None
     user_skills_service: UserSkillsService | None = None
     decision_models: DecisionModelsBundle | None = None
+    provider_catalog: ProviderCatalog | None = None
+    model_resolver: ModelResolver | None = None
 
 
 def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и файловой памяти
@@ -129,6 +140,8 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
     memory_workspace: MemoryWorkspaceService | None = None,
     object_store: ObjectStorePort | None = None,
     user_skills_service: UserSkillsService | None = None,
+    memory_flush: MemoryFlushPort | None = None,
+    secrets: UserSecretsService | None = None,
 ) -> AgentStack:
     """Собрать LLM/MCP-сервисы, привязать middleware и зарегистрировать спеки."""
     invalidate_hook = _InvalidationHook()
@@ -149,6 +162,18 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
         if server_section.enabled
         else None
     )
+    provider_catalog = ProviderCatalog(
+        app_connections=app_connections_from_llm_config(llm_config),
+        user_repository=cast('Any', user_llm),
+        user_providers_enabled=llm_config.user_providers.enabled,
+        server_catalog=server_catalog,
+    )
+    model_resolver = ModelResolver(
+        catalog=provider_catalog,
+        app_credentials=ConfigAppCredentialResolver(llm_config),
+        secrets=secrets,
+    )
+    decision_models = build_decision_models(resolver=model_resolver)
     user_llm_service = UserLLMProviderService(
         repository=cast('Any', user_llm),
         policy=UserLLMProviderPolicy(
@@ -160,12 +185,18 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
         builtin_models={
             name: llm_config.profile(name).model for name in llm_config.provider_names() if name != SERVER_PROVIDER_NAME
         },
+        catalog=provider_catalog,
         probe=UserLLMProbe(),
         invalidate=invalidate_hook,
         server_catalog=server_catalog,
         capability_resolver=ModelCapabilityResolver(config=llm_config),
+        secrets=secrets,
+        # Опция «Лучший (авто)» существует только при активном gearshift:
+        # выключенный/битый слой не должен обещать динамический выбор модели.
+        auto_model_enabled=bool(
+            decision_models is not None and decision_models.config.enabled and decision_models.config.gearshift_enabled
+        ),
     )
-    mcp_credentials = InMemoryMCPCredentialStore()
     user_mcp_service = UserMCPService(
         repository=cast('Any', user_mcp),
         discovery=MCPHttpDiscovery(timeout_sec=mcp_config.user_timeout_sec),
@@ -174,22 +205,29 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
             max_servers_per_user=mcp_config.max_servers_per_user,
             max_tools_per_server=mcp_config.max_tools_per_server,
         ),
+        secrets=secrets,
     )
     screening = _build_screening_or_none(registry)
-    decision_models = build_decision_models()
     decision_middlewares: tuple[Any, ...] = ()
     if decision_models is not None:
         decision_middlewares = _decision_middlewares_for_stack(
             decision_models,
             registry=registry,
             llm_config=llm_config,
+            resolver=model_resolver,
         )
+    prompt_cache_middlewares = _prompt_cache_middlewares()
     registry.bind_middleware_deps(
         MiddlewareDependencies(
             steering_queue=RunMessageQueueSteeringAdapter(queue=run_messages),
             screening=screening.binding if screening is not None else None,
-            extra_middleware=decision_middlewares,
+            extra_middleware=(*decision_middlewares, *prompt_cache_middlewares),
+            memory_flush=memory_flush,
+            secret_redactor=redact_current_secrets,
         )
+    )
+    prompt_cache_middleware = (
+        cast('AgentMiddleware[Any, Any, Any]', prompt_cache_middlewares[0]) if prompt_cache_middlewares else None
     )
     file_memory = file_memory_config if file_memory_config is not None else FileMemoryConfig()
     sandbox_config = SandboxConfig.load()
@@ -239,9 +277,10 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
     user_agent_provider = UserAgentProvider(
         registry=registry,
         service=user_mcp_service,
-        credentials=mcp_credentials,
+        secrets=secrets,
         audit=cast('Any', mcp_audit),
         user_llm=user_llm_service,
+        model_resolver=model_resolver,
         builtin_providers=frozenset(llm_config.provider_names()),
         mcp_config=mcp_config,
         file_memory_active=file_memory.enabled,
@@ -273,7 +312,9 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
             product_memory_block=product_memory_block,
             is_default=(idx == 0),
             user_skills_active=user_skills_active,
+            prompt_cache_middleware=prompt_cache_middleware,
         )
+    _register_speculative_fork_spec(registry)
     for system_spec in RESEARCH_SYSTEM_SPECS:
         _register_spec(
             registry,
@@ -283,10 +324,10 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
             internal_mcp=internal_mcp,
             sandbox_active=False,
             product_memory_block=product_memory_block,
+            prompt_cache_middleware=prompt_cache_middleware,
         )
     return AgentStack(
         user_llm_service=user_llm_service,
-        mcp_credentials=mcp_credentials,
         user_mcp_service=user_mcp_service,
         screening=screening,
         user_agent_provider=user_agent_provider,
@@ -295,7 +336,21 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
         ),
         user_skills_service=user_skills_service,
         decision_models=decision_models,
+        provider_catalog=provider_catalog,
+        model_resolver=model_resolver,
     )
+
+
+def _prompt_cache_middlewares() -> tuple[Any, ...]:
+    """Собрать prompt-caching middleware; ошибка конфигурации оставляет стек без него."""
+    try:
+        return (build_prompt_cache_middleware(),)
+    except (ValidationError, ValueError) as exc:
+        _log.warning(
+            'prompt caching не подключён: ошибка конфигурации',
+            extra={'event': 'prompt_caching_disabled_misconfigured', 'error_type': type(exc).__name__},
+        )
+        return ()
 
 
 def _decision_middlewares_for_stack(
@@ -303,19 +358,28 @@ def _decision_middlewares_for_stack(
     *,
     registry: AgentRegistry,
     llm_config: LLMConfig,
+    resolver: ModelResolver,
 ) -> tuple[Any, ...]:
     """Собрать decision-model middleware для зарегистрированных спеков.
 
-    Маршруты строятся из профилей `LLMConfig`; auto mode наблюдает только
-    read-only инструменты из `TOOL_CRITICALITY`, исключая side-effect и HITL.
+    Маршруты разрешаются через единый `ModelResolver`/каталог (app-соединения);
+    auto mode наблюдает только read-only инструменты из `TOOL_CRITICALITY`,
+    исключая side-effect и HITL.
     """
 
     def _route_model(route_id: str, section: Any) -> Any:
         del route_id
-        provider = section.provider.strip() or None
+        provider = section.provider.strip() or llm_config.default_provider
         model = section.model.strip()
-        overrides = {'model': model} if model else {}
-        return get_chat_model(provider, config=llm_config, **overrides)
+        resolved = resolver.resolve_internal(provider=provider, model=model)
+        credential = resolver.resolve_credential_sync(resolved)
+        key = credential.reveal() if credential is not None else ''
+        return build_app_chat_model(
+            provider_id=resolved.provider_id,
+            model=resolved.model,
+            api_key=key,
+            config=llm_config,
+        )
 
     interrupt_on: set[str] = set()
     for spec in registry.list_specs():
@@ -391,6 +455,7 @@ def _register_spec(  # noqa: PLR0913 - явный DI монтирования с
     product_memory_block: str | None = None,
     is_default: bool = False,
     user_skills_active: bool = False,
+    prompt_cache_middleware: AgentMiddleware[Any, Any, Any] | None = None,
 ) -> None:
     """Смонтировать внутренний MCP-шлюз и собрать middleware/required-инструменты.
 
@@ -424,7 +489,67 @@ def _register_spec(  # noqa: PLR0913 - явный DI монтирования с
             tool_search_native_enabled=mcp_config.tool_search_native_enabled,
             fallback_providers=mounted.capabilities.fallback_providers,
         )
+    if prompt_cache_middleware is not None:
+        mounted = with_prompt_cache_subagents(mounted, prompt_cache_middleware)
     registry.register(with_required_tools(mounted), is_default=is_default)
+
+
+def _register_speculative_fork_spec(registry: AgentRegistry) -> None:
+    """Зарегистрировать скрытую read-only спеку спекулятивных веток из смонтированной основной."""
+    source = registry.get_spec(ASSISTANT_ID)
+    registry.register(build_speculative_fork_spec(source))
+
+
+def build_speculative_fork_spec(source: AgentSpec) -> AgentSpec:
+    """Склонировать смонтированную спеку и оставить только read-only инструменты.
+
+    Исключаются side-effect инструменты (`TOOL_CRITICALITY`), `interrupt_on`,
+    `execute`/shell, любые MCP-инструменты и пользовательские MCP/скиллы. Спека
+    скрыта (`system_only`, `allowed_roles=('system',)`) и не попадает в выбор UI.
+    """
+    forbidden = set(side_effect_tool_names()) | set(source.capabilities.interrupt_on) | {'execute'}
+    tools = tuple(tool for tool in source.tools if _is_read_only_tool(tool, forbidden))
+    capabilities = source.capabilities.model_copy(
+        update={
+            'todo_list': False,
+            'think': False,
+            'interrupt_on': {},
+            'allow_shell_execute': False,
+            'filesystem_mode': 'read_only',
+            'subagents': (),
+            'general_purpose_subagent': False,
+            'skills': (),
+            'memory': (),
+            'user_skills': False,
+            'user_memory': True,
+            'product_memory': True,
+            'allow_user_mcp': False,
+            'required_tools': (),
+            'tool_call_limit': 10,
+            'model_call_limit': 8,
+            'critical_rubric': None,
+            'extra_middleware': (),
+        }
+    )
+    return source.model_copy(
+        update={
+            'name': SPECULATIVE_FORK_ASSISTANT_ID,
+            'description': 'Скрытый read-only агент спекулятивных веток; пользователю не показывается.',
+            'tools': tools,
+            'capabilities': capabilities,
+            'allowed_roles': ('system',),
+            'tags': ('platform', 'assistant', 'system'),
+            'metadata': {'system_only': True},
+        }
+    )
+
+
+def _is_read_only_tool(tool: Any, forbidden: set[str]) -> bool:
+    """Оставить инструмент без побочных эффектов, HITL и внешнего MCP."""
+    name = str(getattr(tool, 'name', '') or '')
+    if not name or name in forbidden or name.startswith('mcp__'):
+        return False
+    return not is_external_mcp_tool(tool)
 
 
 def _build_screening_or_none(registry: AgentRegistry) -> ScreeningBundle | None:

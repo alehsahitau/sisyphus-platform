@@ -56,6 +56,10 @@ FATAL_ALLOWED = frozenset(
         # после захвата lock останавливает оба loop'а.
         'src/bootstrap/entrypoints/task_worker.py',
         'src/bootstrap/entrypoints/memory_worker.py',
+        # Граница запуска: без активного KEK в production процесс не может
+        # продолжать (контейнер и UI-процесс поднимают Vault до запросов).
+        'src/bootstrap/container.py',
+        'src/ui_reflex/app.py',
         # Тест проверяет сам уровень FATAL: вызов здесь — предмет проверки,
         # а не операционное событие.
         'tests/unit/infrastructure/test_logging.py',

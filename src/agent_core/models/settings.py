@@ -184,7 +184,15 @@ class ProviderProfile(ModelArgsSection):
     """Общие параметры профиля модели, не зависящие от провайдера.
 
     Attributes:
-        model: Идентификатор модели в терминах провайдера.
+        model: Идентификатор модели в терминах провайдера; одновременно модель
+            профиля по умолчанию.
+        label: Отображаемое имя соединения в каталоге; пусто — имя профиля.
+        models: Известные модели для селектора; пусто — только `model`.
+        user_selectable: Показывать ли соединение в пользовательском выборе модели.
+        allowed_models: Явный allowlist моделей; пусто — допустима любая валидная
+            модель, известная провайдеру.
+        no_auth: Соединение явно работает без ключа (локальный llama.cpp);
+            SDK получает только несохраняемый placeholder.
         timeout: Таймаут одного запроса в секундах.
         max_retries: Число повторов на стороне SDK провайдера.
         rate_limit_rps: Ограничение частоты запросов в секунду (`InMemoryRateLimiter`) на профиль;
@@ -197,10 +205,20 @@ class ProviderProfile(ModelArgsSection):
     kind: ClassVar[ProviderKind]
 
     model: str
+    label: str = ''
+    models: tuple[str, ...] = ()
+    user_selectable: bool = True
+    allowed_models: tuple[str, ...] = ()
+    no_auth: bool = False
     timeout: float = Field(default=120.0, gt=0)
     max_retries: int = Field(default=0, ge=0)
     rate_limit_rps: float | None = Field(default=None, gt=0)
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def default_model(self) -> str:
+        """Вернуть модель профиля по умолчанию."""
+        return self.model
 
     @property
     def provider_kind(self) -> ProviderKind:
@@ -280,12 +298,17 @@ class ApiProviderProfile(ProviderProfile):
     """Профиль внешнего API-провайдера.
 
     Attributes:
-        api_key: Ключ доступа. При `None` ключ ищется в переменной окружения,
-            принятой для соответствующего провайдера.
+        api_key: Ключ доступа. При `None` ключ ищется по явной ссылке
+            `credential_ref`, затем в переменной окружения, принятой для
+            соответствующего провайдера.
+        credential_ref: Имя переменной окружения с ключом для этого профиля;
+            позволяет нескольким custom-endpoint'ам иметь разные ключи. Это
+            ссылка, а не значение секрета.
         base_url: Переопределение endpoint (прокси, регион, self-hosted шлюз).
     """
 
     api_key: SecretStr | None = None
+    credential_ref: str = ''
     base_url: str | None = None
 
 
@@ -351,6 +374,7 @@ class ServerProviderSection(ConfigSection):
         timeout: Таймаут одного запроса к модели.
         models_timeout_sec: Таймаут запроса каталога `/models`.
         models_ttl_sec: Сколько секунд кэшировать каталог моделей.
+        no_auth: Серверный endpoint явно работает без ключа (локальный шлюз).
     """
 
     enabled: bool = False
@@ -363,6 +387,7 @@ class ServerProviderSection(ConfigSection):
     timeout: float = Field(default=60.0, gt=0)
     models_timeout_sec: float = Field(default=5.0, gt=0)
     models_ttl_sec: float = Field(default=300.0, gt=0)
+    no_auth: bool = False
 
     @property
     def api_key_value(self) -> str:
@@ -584,6 +609,10 @@ class LLMConfig(BaseAppConfig):
         if SERVER_PROVIDER_NAME not in self.custom:
             self.custom[SERVER_PROVIDER_NAME] = CustomProviderProfile(
                 model=section.model.strip(),
+                label=section.label,
+                models=(section.model.strip(),),
+                no_auth=section.no_auth,
+                credential_ref='LLM_SERVER_PROVIDER__API_KEY',
                 base_url=base_url,
                 api_key=section.api_key,
                 default_headers=section.request_headers,

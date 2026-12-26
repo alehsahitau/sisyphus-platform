@@ -212,7 +212,12 @@ def _empty() -> rx.Component:
 
 def _poll_trigger() -> rx.Component:
     """Скрытый триггер опроса: таймер ведёт `assets/visible-poll.js` только на видимой вкладке."""
-    return _visible_poll_trigger(GoalsState.poll_goals, poll_id='goals', interval_ms=10_000)
+    component: rx.Component = rx.cond(
+        GoalsState.notify_active,
+        _visible_poll_trigger(GoalsState.poll_goals, poll_id='goals', interval_ms=GoalsState.notify_poll_ms),
+        _visible_poll_trigger(GoalsState.poll_goals, poll_id='goals', interval_ms=10_000),
+    )
+    return component
 
 
 def goals_content() -> rx.Component:

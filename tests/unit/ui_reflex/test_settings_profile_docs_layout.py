@@ -133,6 +133,7 @@ def test_provider_row_keeps_key_action_local_and_revealable() -> None:
         'enabled': '1',
         'requires_api_key': '1',
         'key_present': '1',
+        'key_hint': 'sk-...3456',
     }
 
     # Act

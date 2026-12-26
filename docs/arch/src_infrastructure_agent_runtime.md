@@ -11,11 +11,14 @@
 
 ```text
 executor.py        # RegistryRunExecutor: stream/resume, HITL, бюджеты, терминальный статус
+executor_support.py # вспомогательные сборки контекста/ошибок исполнителя
 projection.py      # _ProjectionAccumulator, _DelegationStreamSink, _pump_graph_stream
 stream_helpers.py  # разбор чанка/interrupt, перенос ошибок, OTel-атрибуты, отказ batch
 budget.py          # тариф модели и сведение исхода инструмента/делегации
 usage.py           # UsageLedger: run-scoped бакеты provider/model, дедупликация, price hook
 status.py          # RuntimeStatusAdapter
+memory_flush.py    # MemoryInboxFlushAdapter: pre-compaction заметка в inbox памяти
+skill_curator.py   # адаптер куратора скиллов: изоляция входа и вызов ephemeral-агента
 ```
 
 Зависимости односторонние: `executor → projection → {stream_helpers, budget, usage}`;
@@ -184,6 +187,23 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
 журнал, UI читает через `GetRunSnapshotQuery`. Политика —
 [runs](./src_application_runs.md).
 
+## Pre-compaction memoryFlush
+
+`MemoryInboxFlushAdapter` (`memory_flush.py`) реализует узкий порт
+`MemoryFlushPort` из `agent_core`: `flush(MemoryFlushRequest)` вызывает
+`MemoryInboxService.add_note(user_id, note, source_run_id=run_id)`. Владелец
+берётся из `request.user_id` (middleware читает его из проверенного
+`configurable.user_id`), текст проходит сканер C1/санитайзер и лимит pending
+inbox. Выключенная политика/`inbox=None` — тихий no-op (`False`); отказ сканера,
+лимит или сбой хранилища — `WARNING` с событиями `memory_flush_rejected`/
+`memory_flush_failed` и `error_type` без текста заметки; исключение наружу не
+выходит и run не отменяет. Composition root создаёт адаптер только при
+включённой файловой памяти и передаёт его в `MiddlewareDependencies.memory_flush`
+через `build_agent_stack`, поэтому per-user графы `UserAgentProvider._build`
+получают тот же порт. Детали контракта —
+[src_agent_core_agents](./src_agent_core_agents.md#cache-aware-compaction-anchorindex-и-tail_mode)
+и [src_application_memory](./src_application_memory.md).
+
 ## Диагностика рантайма
 
 `RuntimeStatusAdapter` (`status.py`) собирает `RuntimeStatus` из лямбд
@@ -196,11 +216,24 @@ composition root на каждый вызов, без кэширования: п
 
 ## Границы
 
-- `provider`/`model` и `provider_api_key` из записи запуска доходят до сборки
-  пользовательского графа: `RunRequest` их несёт, worker передаёт, а
-  `UserAgentProvider.resolve` строит граф под выбранную модель. `reasoning`
-  хранится в записи запуска и едет в `RunRequest`, но в выборе модели и вызове
-  пока не участвует — это единственный оставшийся разрыв.
+- `provider`/`model` и непрозрачные `secret_refs` из записи запуска доходят до
+  сборки пользовательского графа: `RunRequest` их несёт, worker читает refs из
+  `app.run_inputs`, executor привязывает снимок через `run_secret_scope`
+  (`RunSecretAccess` в `ContextVar`), а `UserAgentProvider.resolve` разрешает
+  ключ из Secret Vault на границе сборки модели с egress-guard. Сырых ключей в
+  `RunRequest`/`resume_payload` нет. `reasoning` и поля CognitiveGearshift
+  (`requested_model`, `requested_reasoning`, `gearshift_gear`) едут из записи
+  запуска в `RunRequest`/`ResumeRequest`, а executor кладёт
+  `reasoning` и `gearshift_requested_model`/`gearshift_requested_reasoning`/
+  `gearshift_gear` в `RunnableConfig.configurable` на `stream` и `resume`.
+  `AgentHandle` кладёт `reasoning` в configurable; middleware передач и
+  `ReasoningEffortMiddleware` читают его на ходе модели, а `ReasoningEffortMiddleware`
+  применяет выбранный уровень с capability-проверкой.
+- События исполнителя проходят через `redacted_event`: строки payload
+  редактируются от известных значений секретов текущего запуска
+  (`SecretRedactor`/`redaction scopes`, маркер `[REDACTED_SECRET]`), а
+  `ToolErrorMiddleware` получает redactor из bootstrap и скрывает секрет в
+  тексте ошибки и логе.
 - `tool.*` и `delegation.*` эмитятся по нормализованному потоку LangGraph:
   `_ProjectionAccumulator` берёт `tool_calls` из `messages` и `ToolMessage` из
   `updates`/`values`; `task` (native) и `task_<name>` (tools-режим) дают

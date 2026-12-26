@@ -156,7 +156,7 @@ async def _accept(runs: PostgresRunRepository, *, owner: str, conversation: str,
         updated_at=_NOW,
     )
     try:
-        await runs.accept_with_input(run=record, prompt='ход', secrets=None, fingerprint=None)
+        await runs.accept_with_input(run=record, prompt='ход', secret_refs=None, fingerprint=None)
     except BusyError:
         return True
     return False
@@ -200,7 +200,7 @@ def test_postgres_charge_and_stuck_selection(
                 created_at=_NOW,
                 updated_at=_NOW,
             )
-            await runs.accept_with_input(run=record, prompt='ход', secrets=None, fingerprint=None)
+            await runs.accept_with_input(run=record, prompt='ход', secret_refs=None, fingerprint=None)
 
             assert await goals.charge_run(
                 goal_id=running.goal_id,

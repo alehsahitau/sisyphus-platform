@@ -4,16 +4,19 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.workspace.mcp_state import McpState
+from src.ui_reflex.workspace.sections.mcp import save_token
 
 
-def test_mcp_tokens_are_private_state() -> None:
-    """Токены живут в backend-only поле и не синхронизируются с браузером."""
+def test_mcp_token_fields_are_removed_from_state() -> None:
+    """Сырых токенов и session-store полей в состояниях больше нет."""
     assert not hasattr(McpState, 'mcp_tokens')
-    assert hasattr(McpState, '_mcp_tokens')
+    assert not hasattr(McpState, '_mcp_tokens')
+    assert not hasattr(McpState, '_enabled_secrets_for_run')
+    assert not hasattr(ChatState, '_mcp_secrets')
 
 
 async def test_set_mcp_server_enabled_uses_explicit_boolean(monkeypatch: Any) -> None:
@@ -50,29 +53,31 @@ async def test_set_mcp_server_enabled_uses_explicit_boolean(monkeypatch: Any) ->
     assert calls[0].enabled is False
 
 
-async def test_chat_mcp_secrets_only_include_enabled_servers(monkeypatch: Any) -> None:
-    """Чат, как и HITL-resume, не отправляет токены выключенных серверов."""
-    # Arrange
-    state = ChatState(_reflex_internal_init=True, init_substates=False)
-    mcp = McpState(_reflex_internal_init=True, init_substates=False)
-    mcp.mcp_enabled = False
-    mcp._mcp_tokens = {'srv-on': 'mcp-token-on', 'srv-off': 'mcp-token-off'}
-    mcp.mcp_servers = [
-        {'server_id': 'srv-on', 'status': 'active'},
-        {'server_id': 'srv-off', 'status': 'disabled'},
-    ]
-    mcp.mcp_tools = [
-        {'server_id': 'srv-on', 'enabled': '1'},
-        {'server_id': 'srv-off', 'enabled': '0'},
-    ]
+async def test_save_token_passes_value_to_vault_service_not_state() -> None:
+    """Токен формы уходит в прикладной сервис Vault и не остаётся в состоянии."""
+    calls: list[Any] = []
 
-    async def _get_state(_self: Any, _cls: Any) -> Any:
-        return mcp
+    class _Service:
+        async def save_token(self, command: Any) -> Any:
+            calls.append(command)
+            return SimpleNamespace(server_id=command.server_id)
 
-    monkeypatch.setattr(ChatState, 'get_state', _get_state)
+    async def _reload() -> None:
+        return None
 
-    # Act
-    secrets = await state._mcp_secrets(SimpleNamespace(), user_id='usr-1')
+    view = SimpleNamespace(mcp_servers=[], mcp_tools=[], mcp_notice='', mcp_notice_kind='info', mcp_enabled=True)
+    container = cast('Any', SimpleNamespace(user_mcp_change_service=_Service()))
 
-    # Assert: включённый сервер получает токен, выключенный — нет.
-    assert secrets == {'srv-on': 'mcp-token-on'}
+    await save_token(
+        view,
+        container,
+        user_id='usr-1',
+        form_data={'server_id': 'srv-1', 'token': 'mcp-secret'},
+        reload=_reload,
+    )
+
+    assert len(calls) == 1
+    assert calls[0].server_id == 'srv-1'
+    assert calls[0].token == 'mcp-secret'  # noqa: S105 - тестовый токен
+    assert 'mcp-secret' not in repr(view.__dict__)
+    assert not hasattr(view, '_mcp_tokens')

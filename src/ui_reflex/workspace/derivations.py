@@ -14,11 +14,19 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 __all__ = [
+    'AUTONOMY_MODES',
     'MEMORY_TABS',
+    'SKILL_AUTOMODE_CONFIDENCE_PRESETS',
+    'SKILL_AUTOMODE_SCOPES',
+    'SKILL_PROPOSAL_FILTERS',
+    'SKILL_SCHEDULE_TYPES',
     'filter_conversations',
     'filter_review_items',
     'fold_text',
+    'normalize_autonomy_mode',
     'normalize_memory_tab',
+    'normalize_skill_proposal_filter',
+    'normalize_skill_schedule_type',
 ]
 
 type Row = dict[str, str]
@@ -26,6 +34,21 @@ type Row = dict[str, str]
 #: Допустимые вкладки раздела памяти. Неизвестное значение клиента не меняет
 #: выбор: вкладка — представление загруженных данных, а не запрос.
 MEMORY_TABS: tuple[str, ...] = ('files', 'history', 'inbox', 'skills')
+
+#: Фильтры списка предложений куратора скиллов; `all` — без фильтра.
+SKILL_PROPOSAL_FILTERS: tuple[str, ...] = ('all', 'pending', 'applied', 'rejected', 'rolled_back')
+
+#: Типы расписания, которые UI создаёт для `skill_curation`.
+SKILL_SCHEDULE_TYPES: tuple[str, ...] = ('cron', 'interval')
+
+#: Области auto-mode из доменного контракта.
+SKILL_AUTOMODE_SCOPES: tuple[str, ...] = ('patches_only', 'create_and_patch')
+
+#: Пресеты порога уверенности auto-mode; сервер принимает 0.5..0.99.
+SKILL_AUTOMODE_CONFIDENCE_PRESETS: tuple[str, ...] = ('0.90', '0.85', '0.75')
+
+#: Режимы автономии из прикладного контракта; UI не импортирует домен.
+AUTONOMY_MODES: tuple[str, ...] = ('manual', 'high', 'unattended')
 
 
 def fold_text(value: str) -> str:
@@ -37,6 +60,12 @@ def fold_text(value: str) -> str:
     return str(value or '').strip().casefold()
 
 
+def normalize_autonomy_mode(value: str | list[str]) -> str | None:
+    """Привести значение сегментов к режиму автономии; неизвестное — `None`."""
+    candidate = str((value[0] if isinstance(value, list) and value else value) or '').strip().lower()
+    return candidate if candidate in AUTONOMY_MODES else None
+
+
 def normalize_memory_tab(value: str | list[str]) -> str | None:
     """Привести значение вкладки памяти к известной; иначе `None`.
 
@@ -46,6 +75,18 @@ def normalize_memory_tab(value: str | list[str]) -> str | None:
     """
     candidate = str((value[0] if isinstance(value, list) and value else value) or '').strip().lower()
     return candidate if candidate in MEMORY_TABS else None
+
+
+def normalize_skill_proposal_filter(value: str | list[str]) -> str:
+    """Привести фильтр предложений куратора к известному; иначе `all`."""
+    candidate = str((value[0] if isinstance(value, list) and value else value) or '').strip().lower()
+    return candidate if candidate in SKILL_PROPOSAL_FILTERS else 'all'
+
+
+def normalize_skill_schedule_type(value: str | list[str]) -> str:
+    """Привести тип расписания к `cron`/`interval`; иначе безопасный `cron`."""
+    candidate = str((value[0] if isinstance(value, list) and value else value) or '').strip().lower()
+    return candidate if candidate in SKILL_SCHEDULE_TYPES else 'cron'
 
 
 def filter_conversations(items: Sequence[Row], query: str) -> list[Row]:

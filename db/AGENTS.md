@@ -64,7 +64,9 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
   `purge_old_checkpoints`, `purge_orphan_checkpoint_rows`,
   `purge_mcp_call_events`, `purge_revoked_api_tokens`,
   `purge_deleted_conversations` (tombstone удалённых разговоров, 30 дней),
-  `purge_expired_notifications` (транспорт уведомлений, 30 дней).
+  `purge_expired_notifications` (транспорт уведомлений, 30 дней). Старые
+  срабатывания триггеров (`app.trigger_runs`, 180 дней) удаляются тем же
+  проходом `purge_terminal_runs`.
 - **Файловая память** (`app.memory_workspace_state`,
   `app.memory_workspace_revisions`, `app.memory_inbox`,
   `app.memory_workspace_events`, `app.memory_curation_jobs`; миграции
@@ -78,6 +80,35 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
   удалены миграцией `340_memory_v1_drop`, а SQL-функции
   `purge_expired_memories`/`purge_memory_events` — `DROP FUNCTION` в
   `010_retention.sql`.
+- **Куратор скиллов** (`app.skill_curator_state`, `app.skill_curation_jobs`,
+  `app.skill_proposals`; миграция `349_skill_curator`) — control plane без
+  контента: JSON предложений и снимки `SKILL.md` живут в S3 под
+  `users/<id>/skill_proposals/`, `skills_history/`, `skills_staging/`.
+  `349` расширяет CHECK `app.notifications` видами `skill.proposal_ready` и
+  `skill.auto_applied` (артефакт `skill_proposal`) и не добавляет SQL-retention:
+  строки удаляются каскадом/явно при удалении аккаунта, staging чистит сервис.
+- **SmartSteerTriage** (`app.steer_branch_proposals`; миграция
+  `350_smart_steer_triage`) — pending-предложение отдельной ветки без
+  автозапуска: текст хранится до решения владельца и очищается CAS-переходом
+  (`decided_at`); строки удаляются каскадом от аккаунта/разговора/запуска,
+  отдельной SQL-retention нет (`1 day after run` не применяется).
+- **CognitiveGearshift** (`351_gearshift`) — колонки `app.runs.requested_model`/
+  `requested_reasoning`/`gearshift_gear` (CHECK `''|low|standard|high`): requested
+  выбор отделён от resolved `model`/`reasoning`, backfill существующих строк из
+  resolved-значений; новых таблиц/индексов и SQL-retention нет.
+- **AdaptiveAutonomy** (`352_autonomy_mode`) — таблица
+  `app.user_autonomy_settings` (`user_id` PK → `app.users` `ON DELETE CASCADE`,
+  `mode ∈ {manual, high, unattended}`) и колонки `app.decisions.actor_kind`/
+  `autonomy_mode`/`autonomy_outcome` с CHECK согласованности (`user` → NULL,
+  `autonomy` → `high|unattended` + `silent_execute`). Старые решения получают
+  `actor_kind='user'`; новых индексов и SQL-retention нет, строка настроек
+  удаляется каскадом с аккаунтом.
+- **SpeculativeFork** (`353_fork_groups`) — `app.fork_groups` (предложение или
+  спекулятивная группа, `source_run_id` UNIQUE, `adjudication` JSONB без текстов)
+  и `app.fork_group_branches` (две read-only ветки, `adopted_at` скрывает их до
+  выбора); `app.runs.execution_class` расширен значением `speculative_fork`.
+  Строки удаляются каскадом от аккаунта/исходного разговора; отдельной
+  SQL-retention нет.
 - В `db/maintenance/` шесть файлов: `010_retention`, `020_cooling`,
   `030_versions_checkpoints`, `040_drop_public_langgraph_copies`,
   `050_notifications_retention`, `060_retention_lag`. Все они — repeatable

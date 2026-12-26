@@ -19,6 +19,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 import psycopg
 from pydantic import ValidationError
@@ -32,6 +33,11 @@ from src.agent_core.agent_tracing.settings import PhoenixTracingConfig
 from src.agent_core.persistence.settings import PersistenceConfig
 from src.infrastructure.config.app_config import Environment, parse_env_bool
 from src.infrastructure.config.env import env_dir, load_env_files, resolve_env_files, resolve_env_value
+from src.infrastructure.config.observability import (
+    LOCAL_HOSTS,
+    PHOENIX_CA_CERTIFICATE_ENV,
+    ObservabilityConfig,
+)
 from src.infrastructure.config.registration import (
     REGISTRATION_ALLOW_PUBLIC_ENV,
     REGISTRATION_ENABLED_ENV,
@@ -39,6 +45,7 @@ from src.infrastructure.config.registration import (
 from src.infrastructure.config.runtime_env import DEFAULT_BOOTSTRAP_ROLE
 from src.infrastructure.config.secrets import SecretStorageError
 from src.infrastructure.config.storage import StorageConfig
+from src.infrastructure.observability import available_backends, neutral_env_present
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -187,6 +194,206 @@ def _evaluate_phoenix(env: Mapping[str, str], add: Callable[[str, str, str], Non
         )
 
 
+def _is_local_endpoint(url: str) -> bool:
+    """Вернуть `True`, если хост URL входит в локальный allowlist."""
+    host = (urlparse(url).hostname or '').lower()
+    return host in LOCAL_HOSTS
+
+
+def _secret_text(secret: object | None) -> str:
+    """Вернуть непустое значение `SecretStr`/строки без раскрытия в отчёт."""
+    if secret is None:
+        return ''
+    getter = getattr(secret, 'get_secret_value', None)
+    raw = getter() if callable(getter) else str(secret)
+    return str(raw).strip()
+
+
+def _evaluate_required(
+    check_prefix: str, service_name: str, required: bool, add: Callable[[str, str, str], None]
+) -> None:
+    """Проверить production-политику `required` так же, как для Phoenix."""
+    env_name = 'PHOENIX_REQUIRED' if check_prefix == 'phoenix' else 'OBSERVABILITY_REQUIRED'
+    ui_service = _is_ui_service(service_name)
+    if required:
+        add(f'{check_prefix}_required', 'ok', f'в production worker требует {env_name}=true')
+    elif ui_service:
+        add(
+            f'{check_prefix}_required',
+            'ok',
+            f'UI-процесс ({service_name}) работает с {env_name}=false: трейсинг fail-open',
+        )
+    else:
+        add(
+            f'{check_prefix}_required',
+            'blocked',
+            f'в production worker обязан иметь {env_name}=true; false допустим только для UI',
+        )
+
+
+def _evaluate_ca(
+    name: str,
+    configured: str | None,
+    normalized: Mapping[str, str],
+    add: Callable[[str, str, str], None],
+    *,
+    required: bool,
+    label: str,
+) -> None:
+    """Проверить CA-сертификат backend'а; для новых backend'ов он необязателен."""
+    env = normalized
+    if name != 'phoenix_ca':
+        env = {key: value for key, value in normalized.items() if key != PHOENIX_CA_CERTIFICATE_ENV}
+    resolution = resolve_ca_certificate(configured, env=env)
+    if resolution.error is not None:
+        add(name, 'blocked', resolution.detail or f'CA-сертификат {label}: {resolution.error}')
+        return
+    if resolution.path:
+        add(name, 'ok', f'CA-сертификат {label} проверен')
+    elif required:
+        add(name, 'blocked', f'нужен CA-сертификат {label}')
+    else:
+        add(name, 'ok', f'CA-сертификат {label} не задан — системные корни')
+
+
+def _evaluate_phoenix_section(
+    config: ObservabilityConfig,
+    normalized: Mapping[str, str],
+    add: Callable[[str, str, str], None],
+) -> None:
+    """Проверить нейтральную Phoenix-секцию: ключ, CA и required."""
+    section = config.phoenix
+    add(
+        'phoenix_key',
+        'ok' if _secret_text(section.api_key) else 'blocked',
+        'Phoenix требует OBSERVABILITY_PHOENIX__API_KEY',
+    )
+    _evaluate_ca('phoenix_ca', section.ca_certificate, normalized, add, required=True, label='Phoenix')
+    _evaluate_required('phoenix', config.service_name, config.required, add)
+
+
+def _evaluate_langfuse(
+    config: ObservabilityConfig,
+    normalized: Mapping[str, str],
+    add: Callable[[str, str, str], None],
+) -> None:
+    """Проверить секцию Langfuse: проект, секрет, CA и required."""
+    section = config.langfuse
+    add(
+        'langfuse_project',
+        'ok' if section.effective_project_id else 'blocked',
+        'нужен OBSERVABILITY_LANGFUSE__PROJECT_ID или PUBLIC_KEY',
+    )
+    add(
+        'langfuse_secret_key',
+        'ok' if _secret_text(section.secret_key) else 'blocked',
+        'нужен OBSERVABILITY_LANGFUSE__SECRET_KEY',
+    )
+    _evaluate_ca('langfuse_ca', section.ca_certificate, normalized, add, required=False, label='Langfuse')
+    _evaluate_required('langfuse', config.service_name, config.required, add)
+
+
+def _evaluate_mlflow(
+    config: ObservabilityConfig,
+    normalized: Mapping[str, str],
+    add: Callable[[str, str, str], None],
+) -> None:
+    """Проверить секцию MLflow: эксперимент, ключ внешнего endpoint и CA."""
+    section = config.mlflow
+    add(
+        'mlflow_experiment_id',
+        'ok' if section.experiment_id.strip() else 'blocked',
+        'нужен OBSERVABILITY_MLFLOW__EXPERIMENT_ID',
+    )
+    if _is_local_endpoint(section.base_url):
+        add('mlflow_api_key', 'ok', 'локальный MLflow не требует ключа')
+    else:
+        add(
+            'mlflow_api_key',
+            'ok' if _secret_text(section.api_key) else 'blocked',
+            'для внешнего MLflow нужен OBSERVABILITY_MLFLOW__API_KEY',
+        )
+    _evaluate_ca('mlflow_ca', section.ca_certificate, normalized, add, required=False, label='MLflow')
+    _evaluate_required('mlflow', config.service_name, config.required, add)
+
+
+def _evaluate_opik(
+    config: ObservabilityConfig,
+    normalized: Mapping[str, str],
+    add: Callable[[str, str, str], None],
+) -> None:
+    """Проверить секцию Opik: ключ, проект, workspace и CA."""
+    section = config.opik
+    add(
+        'opik_api_key',
+        'ok' if _secret_text(section.api_key) else 'blocked',
+        'нужен OBSERVABILITY_OPIK__API_KEY',
+    )
+    add(
+        'opik_project',
+        'ok' if section.project_name.strip() else 'blocked',
+        'нужен OBSERVABILITY_OPIK__PROJECT_NAME',
+    )
+    add(
+        'opik_workspace',
+        'ok' if section.workspace.strip() else 'blocked',
+        'нужен OBSERVABILITY_OPIK__WORKSPACE',
+    )
+    _evaluate_ca('opik_ca', section.ca_certificate, normalized, add, required=False, label='Opik')
+    _evaluate_required('opik', config.service_name, config.required, add)
+
+
+def _evaluate_neutral_observability(
+    normalized: Mapping[str, str],
+    add: Callable[[str, str, str], None],
+) -> None:
+    """Проверить выбранный backend `ObservabilityConfig` в production."""
+    backend = str(normalized.get('OBSERVABILITY_BACKEND', '')).strip().lower() or 'phoenix'
+    allowed = available_backends()
+    if backend not in allowed:
+        add(
+            'observability_backend',
+            'blocked',
+            f'неизвестный backend наблюдаемости {backend!r}; доступно: {", ".join(allowed)}',
+        )
+        return
+    effective = dict(normalized)
+    if not str(effective.get('OBSERVABILITY_REQUIRED', '')).strip():
+        effective['OBSERVABILITY_REQUIRED'] = 'true'
+    try:
+        config = ObservabilityConfig.from_env_mapping(effective, app_env=Environment.PROD)
+    except ValidationError as exc:
+        add(f'{backend}_config', 'blocked', _format_validation_error(exc))
+        return
+    except (SecretStorageError, ValueError) as exc:
+        add(f'{backend}_config', 'blocked', str(exc))
+        return
+    add(
+        f'{backend}_config',
+        'ok',
+        f'ObservabilityConfig: production-инварианты выполнены (backend={config.backend})',
+    )
+    if not config.enabled:
+        return
+    if backend == 'phoenix':
+        _evaluate_phoenix_section(config, effective, add)
+    elif backend == 'langfuse':
+        _evaluate_langfuse(config, effective, add)
+    elif backend == 'mlflow':
+        _evaluate_mlflow(config, effective, add)
+    else:
+        _evaluate_opik(config, effective, add)
+
+
+def _evaluate_observability(env: Mapping[str, str], add: Callable[[str, str, str], None]) -> None:
+    """Проверить observability: legacy Phoenix-only или выбранный neutral backend."""
+    normalized = {str(key).strip().upper(): value for key, value in env.items()}
+    if not neutral_env_present(normalized):
+        _evaluate_phoenix(normalized, add)
+        return
+    _evaluate_neutral_observability(normalized, add)
+
+
 def evaluate_env(env: Mapping[str, str]) -> list[dict[str, object]]:
     """Проверить env-инварианты production-контура."""
     checks: list[dict[str, object]] = []
@@ -272,7 +479,7 @@ def evaluate_env(env: Mapping[str, str]) -> list[dict[str, object]]:
         'blocked' if _flag(env, REGISTRATION_ENABLED_ENV) and not _flag(env, REGISTRATION_ALLOW_PUBLIC_ENV) else 'ok',
         f'регистрация в prod требует {REGISTRATION_ENABLED_ENV}=1 и {REGISTRATION_ALLOW_PUBLIC_ENV}=1',
     )
-    _evaluate_phoenix(env, add)
+    _evaluate_observability(env, add)
     if env.get('APP_ENV', '').strip().lower() == 'prod':
         for check_name, config_cls in (
             ('persistence_config', PersistenceConfig),

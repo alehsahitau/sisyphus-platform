@@ -14,7 +14,7 @@ from src.agent_core.mcp.run_context import run_credential_scope
 from src.application.mcp.dto import ExposedMCPTool
 from src.bootstrap.tools.user_mcp_tools import build_user_mcp_tools
 from src.domain.mcp import MCPToolRisk, UserMCPTool, canonical_schema_hash
-from src.infrastructure.mcp.credentials import InMemoryMCPCredentialStore
+from tests.support.secrets import MCPSecretFixture
 from tests.support.storage import InMemoryMCPAuditRepository
 
 _USER = 'usr_write'
@@ -26,7 +26,7 @@ _SCHEMA = {'type': 'object', 'properties': {'job': {'type': 'string'}}}
 class _BaseManager:
     """Фейковый MCP-клиент с живой схемой инструмента."""
 
-    def __init__(self, config: object, *, token: str | None = None) -> None:
+    def __init__(self, config: object, *, token: str | None = None, **_kwargs: object) -> None:
         self.config = config
         self.token = token
 
@@ -81,13 +81,13 @@ def _exposed(*, risk: MCPToolRisk) -> list[ExposedMCPTool]:
 
 async def test_write_transport_failure_is_unknown_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
     """Разрыв соединения на write-вызове не доказывает отсутствие side effect."""
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FailingCallManager)
     audit = InMemoryMCPAuditRepository()
     tool = build_user_mcp_tools(
         exposed=_exposed(risk=MCPToolRisk.WRITE),
-        credentials=store,
+        secrets=store.service,
         audit=audit,
     )[0]
 
@@ -103,10 +103,10 @@ async def test_write_transport_failure_is_unknown_outcome(monkeypatch: pytest.Mo
 
 async def test_read_transport_failure_stays_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     """Read-вызов безопасно повторить: side effect отсутствует по семантике."""
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FailingCallManager)
-    tool = build_user_mcp_tools(exposed=_exposed(risk=MCPToolRisk.READ), credentials=store)[0]
+    tool = build_user_mcp_tools(exposed=_exposed(risk=MCPToolRisk.READ), secrets=store.service)[0]
 
     with run_credential_scope(_RUN):
         envelope = json.loads(await tool.ainvoke({'job': '1'}))
@@ -117,13 +117,13 @@ async def test_read_transport_failure_stays_retryable(monkeypatch: pytest.Monkey
 
 async def test_close_failure_does_not_discard_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ошибка `aclose()` не заменяет успешный результат и не мешает аудиту."""
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FailingCloseManager)
     audit = InMemoryMCPAuditRepository()
     tool = build_user_mcp_tools(
         exposed=_exposed(risk=MCPToolRisk.WRITE),
-        credentials=store,
+        secrets=store.service,
         audit=audit,
     )[0]
 
@@ -238,11 +238,11 @@ async def test_normalized_mcp_errors_preserve_write_safety(
 ) -> None:
     """Типизированные ошибки SDK дают точный код; write unknown_outcome только после старта."""
     # Arrange
-    store = InMemoryMCPCredentialStore()
+    store = MCPSecretFixture()
     await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _manager_raising(error))
     audit = InMemoryMCPAuditRepository()
-    tool = build_user_mcp_tools(exposed=_exposed(risk=risk), credentials=store, audit=audit)[0]
+    tool = build_user_mcp_tools(exposed=_exposed(risk=risk), secrets=store.service, audit=audit)[0]
 
     # Act
     with run_credential_scope(_RUN):

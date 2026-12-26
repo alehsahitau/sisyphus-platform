@@ -150,7 +150,7 @@ class ReasoningEffortMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def _prepare(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
         """Добавить reasoning-настройки, если это безопасно."""
-        level = (self._level_provider() or '').strip().lower()
+        level = self._requested_level(request)
         if not level or level == AUTO_REASONING:
             return request
 
@@ -166,6 +166,16 @@ class ReasoningEffortMiddleware(AgentMiddleware[Any, Any, Any]):
             self._warn_once(model_id, level, 'provider_mapping_missing')
             return request
         return request.override(model_settings={**request.model_settings, **settings})
+
+    def _requested_level(self, request: ModelRequest[Any]) -> str:
+        """Выбрать уровень: gearshift передачи важнее run-level `reasoning`."""
+        state = request.state if isinstance(request.state, Mapping) else {}
+        override: object = state.get('gearshift_effort')
+        if isinstance(override, str):
+            normalized = str(override).strip().lower()
+            if normalized:
+                return str(normalized)
+        return str(self._level_provider() or '').strip().lower()
 
     def _resolve_capability(self, model: BaseChatModel) -> ReasoningCapability | None:
         """Взять capability из запуска, иначе из статического каталога."""

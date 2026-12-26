@@ -125,8 +125,10 @@ class TaskLoop:
             if task.task_type is TaskType.AGENT_RUN:
                 # У run-задачи task_id и есть run_id; у задачи куратора это job_id.
                 extra['run_id'] = task.task_id
-            elif task.task_type is TaskType.MEMORY_CURATION:
+            elif task.task_type is TaskType.MEMORY_CURATION or task.task_type is TaskType.SKILL_CURATION:
                 extra['job_id'] = task.task_id
+            elif task.task_type is TaskType.TRIGGER:
+                extra['trigger_id'] = task.task_id
             _log.error(
                 'task handler завершился сбоем',
                 extra=extra,

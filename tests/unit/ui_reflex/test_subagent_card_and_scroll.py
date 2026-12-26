@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 import reflex as rx
 
 from src.ui_reflex.chat.components import chat_view, subagent_card
+from src.ui_reflex.chat.components_panel import _working_stage
+from src.ui_reflex.design.layout import SIZES, SPACE
 from src.ui_reflex.design.markdown import MARKDOWN_COMPONENT_MAP
 
 if TYPE_CHECKING:
@@ -68,6 +70,22 @@ def _find_custom(root: rx.Component, attribute: str) -> rx.Component:
     raise AssertionError(f'нет компонента с {attribute}')
 
 
+def _parent_map(root: rx.Component) -> dict[int, rx.Component]:
+    """Карта «id ребёнка → родитель» для проверки общего контейнера ленты."""
+    parents: dict[int, rx.Component] = {}
+    for parent in _iter_components(root):
+        for child in getattr(parent, 'children', []) or []:
+            if isinstance(child, rx.Component):
+                parents[id(child)] = parent
+    return parents
+
+
+def _style_literal(component: rx.Component, key: str) -> Any:
+    """Литеральное значение style-prop без обёртки Var."""
+    value = (getattr(component, 'style', {}) or {}).get(key)
+    return getattr(value, '_var_value', value)
+
+
 def _card_markdown_call() -> ast.Call:
     """Вызов `rx.markdown(...)` внутри `_card_markdown`."""
     tree = ast.parse(_COMPONENTS.read_text(encoding='utf-8'))
@@ -82,8 +100,8 @@ def _card_markdown_call() -> ast.Call:
 
 
 def test_shared_markdown_map_covers_card_elements() -> None:
-    """Компонент-карта ответа заменяет абзацы, списки и inline-код."""
-    assert {'p', 'ul', 'ol', 'li', 'code'} <= set(MARKDOWN_COMPONENT_MAP)
+    """Компонент-карта ответа заменяет абзацы, списки, inline-код и код-блок."""
+    assert {'p', 'ul', 'ol', 'li', 'code', 'pre'} <= set(MARKDOWN_COMPONENT_MAP)
 
 
 def test_card_markdown_uses_the_shared_component_map() -> None:
@@ -113,16 +131,29 @@ def test_subagent_card_renders_markdown_answer() -> None:
 
 
 def test_chat_panel_has_floating_scroll_to_bottom_button() -> None:
-    """Кнопка «Вниз» вне скроллящегося потока и подписана i18n-ключом."""
-    panel = chat_view()
-    button = _find_custom(panel, 'data-transcript-action')
-    transcript = _find_custom(panel, 'data-transcript')
+    """Кнопка «Вниз» живёт в контейнере ленты и подписана i18n-ключом."""
+    assert _find_custom(chat_view(), 'data-transcript-action') is not None
+    stage = _working_stage()
+    button = _find_custom(stage, 'data-transcript-action')
+    transcript = _find_custom(stage, 'data-transcript')
+    stage_parents = _parent_map(stage)
+    region = stage_parents[id(transcript)]
 
     props = str(button.render().get('props', []))
     assert 'chat.activity.scroll_to_bottom' in props
     assert '36px' in props
-    # Кнопка не является частью ленты: иначе она уезжала бы вместе с контентом.
+    # Кнопка и лента — соседи в одном relative-контейнере: кнопка не часть скролла.
+    assert stage_parents[id(button)] is region
+    assert region is not transcript
+    assert _style_literal(region, 'position') == 'relative'
+    assert _style_literal(region, 'display') == 'flex'
+    assert _style_literal(region, 'flexDirection') == 'column'
+    assert _style_literal(region, 'flex') == '1'
+    assert _style_literal(region, 'minHeight') == '0'
+    assert _style_literal(region, 'width') == '100%'
     assert all(node is not button for node in _iter_components(transcript))
+    # Нижний резерв позволяет проскроллить последний контент выше кнопки.
+    assert _style_literal(transcript, 'paddingBottom') == f'calc({SIZES.touch_min} + {SPACE.gap_sm})'
 
 
 def test_scroll_button_visibility_is_css_only() -> None:
@@ -130,3 +161,6 @@ def test_scroll_button_visibility_is_css_only() -> None:
     css = _MOTION_CSS.read_text(encoding='utf-8')
 
     assert '[data-transcript][data-unpinned="true"] ~ [data-transcript-action="bottom"]' in css
+    assert 'bottom: var(--sis-space-sm);' in css
+    # Кнопка больше не отсчитывается от высоты дока и композера.
+    assert '--sis-composer-offset' not in css

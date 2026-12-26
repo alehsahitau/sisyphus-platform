@@ -58,9 +58,9 @@ _NO_STORE = {'Cache-Control': 'no-store'}
 #: для логов транспорта и повторной доставки.
 IDEMPOTENCY_KEY_PATTERN = re.compile(r'^[A-Za-z0-9._:-]+$')
 
-#: Поля, которые нельзя принимать в теле ни при каких условиях: владелец,
-#: контекст графа и кратковременные секреты задаёт сервер.
-FORBIDDEN_BODY_FIELDS: frozenset[str] = frozenset({'user_id', 'thread_id', 'run_secrets', 'secrets', 'idempotency_key'})
+#: Поля, которые нельзя принимать в теле ни при каких условиях: владелец и
+#: контекст графа задаются сервером; секреты в теле API не принимаются вовсе.
+FORBIDDEN_BODY_FIELDS: frozenset[str] = frozenset({'user_id', 'thread_id', 'idempotency_key'})
 
 
 class WriteRejectionError(Exception):

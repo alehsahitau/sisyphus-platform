@@ -21,7 +21,8 @@ _COLUMNS = (
     'input_tokens, output_tokens, total_tokens, cost_usd, '
     'degraded_reason, wall_clock_ms, queue_wait_ms, first_token_ms, '
     'tool_calls, tool_failures, claim_latency_ms, finalize_ms, '
-    'checkpoint_ms, checkpoint_bytes'
+    'checkpoint_ms, checkpoint_bytes, cache_read_tokens, '
+    'cache_creation_tokens, cache_hit_ratio'
 )
 
 _FULL_UPDATE = (
@@ -41,7 +42,10 @@ _FULL_UPDATE = (
     'claim_latency_ms = EXCLUDED.claim_latency_ms, '
     'finalize_ms = EXCLUDED.finalize_ms, '
     'checkpoint_ms = EXCLUDED.checkpoint_ms, '
-    'checkpoint_bytes = EXCLUDED.checkpoint_bytes'
+    'checkpoint_bytes = EXCLUDED.checkpoint_bytes, '
+    'cache_read_tokens = EXCLUDED.cache_read_tokens, '
+    'cache_creation_tokens = EXCLUDED.cache_creation_tokens, '
+    'cache_hit_ratio = EXCLUDED.cache_hit_ratio'
 )
 
 _SUMMARY_UPDATE = (
@@ -63,7 +67,8 @@ def _upsert_sql(update_clause: str, *, measure_checkpoint_bytes: bool) -> str:
                    0,
                    EXTRACT(EPOCH FROM (%s - COALESCE(started_at, created_at))) * 1000
                )::BIGINT,
-               %s, %s, %s, %s, %s, %s, %s, {checkpoint_value}
+               %s, %s, %s, %s, %s, %s, %s, {checkpoint_value},
+               %s, %s, %s
           FROM app.runs AS r
          WHERE r.run_id = %s
         ON CONFLICT (run_id) DO UPDATE
@@ -128,6 +133,9 @@ async def upsert_run_metrics(
             metrics.finalize_ms,
             metrics.checkpoint_ms,
             metrics.checkpoint_bytes,
+            metrics.cache_read_tokens,
+            metrics.cache_creation_tokens,
+            metrics.cache_hit_ratio,
             target_run_id,
         ),
     )

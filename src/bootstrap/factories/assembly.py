@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
-from src.agent_core.agent_tracing import PhoenixTracingConfig
 from src.agent_core.mcp import MCPConfig
 from src.agent_core.models.settings import LLMConfig
 from src.agent_core.registry import AgentRegistry, default_registry, register_default_specs
@@ -19,6 +18,11 @@ from src.application.approvals.queries import (
     GetProposalsQuery,
     ListPendingProposalsQuery,
     ListProposalHistoryQuery,
+)
+from src.application.autonomy.settings import (
+    GetAutonomySettingsQuery,
+    SetAutonomyModeUseCase,
+    UserAutonomySettingsService,
 )
 from src.application.conversations.deletion import DeleteConversationUseCase
 from src.application.conversations.feedback import (
@@ -32,6 +36,7 @@ from src.application.conversations.queries import (
     ListConversationsQuery,
     ListConversationSummariesQuery,
 )
+from src.application.conversations.search import SessionSearchService
 from src.application.conversations.sharing import (
     CreateConversationShareUseCase,
     ExtendConversationShareUseCase,
@@ -58,11 +63,25 @@ from src.application.runs.queries import (
     GetRunResumePlanQuery,
     ListRunsQuery,
 )
+from src.application.secrets.service import UserSecretsService
+from src.application.skill_curator.curation import SkillCurationService
+from src.application.skill_curator.proposals import SkillProposalService
+from src.application.skill_curator.settings import UserSkillSettingsService
+from src.application.skill_curator.trigger import SkillCurationTriggerAdapter
+from src.application.spend.dto import DeclaredSpendLimits
+from src.application.spend.queries import GetUserSpendSummaryQuery
 from src.application.support.docs import UserDocsService
-from src.bootstrap.agents.user_skills import build_user_skills_service
+from src.application.triggers import TriggerDispatcher, TriggerScheduler, UserTriggerService
+from src.bootstrap.agents.user_skills import build_user_skills_service, reserved_user_skill_names
 from src.bootstrap.factories.agent_options import product_agent_options
 from src.bootstrap.factories.agent_stack import build_agent_stack
 from src.bootstrap.factories.auth import build_auth
+from src.bootstrap.factories.decision_models import (
+    build_autonomy_gate,
+    build_branch_adjudicator,
+    build_fork_advisor,
+    build_gearshift_advisor,
+)
 from src.bootstrap.factories.engagement import build_engagement, build_support
 from src.bootstrap.factories.internal_mcp import build_internal_mcp
 from src.bootstrap.factories.persistence import resolve_execution_mode
@@ -72,20 +91,32 @@ from src.bootstrap.factories.speech import create_transcription_service
 from src.bootstrap.factories.web_access import build_public_web, build_web_search_service
 from src.bootstrap.tools.file_memory_tools import build_file_memory_tools
 from src.bootstrap.tools.search_tools import build_fetch_document_tool, build_search_tool
+from src.bootstrap.tools.session_search_tool import build_session_search_tool
 from src.bootstrap.tools.tool_catalog import side_effect_tool_names
 from src.infrastructure.agent_runtime.memory_curator import (
     AgentCoreProductMemorySource,
     RegistryMemoryCuratorAgent,
 )
+from src.infrastructure.agent_runtime.memory_flush import MemoryInboxFlushAdapter
+from src.infrastructure.agent_runtime.skill_curator import RegistrySkillCuratorAgent
 from src.infrastructure.config import FileMemoryConfig, RunExecutionConfig
+from src.infrastructure.config.decision_models import DecisionModelsConfig
+from src.infrastructure.config.secrets_vault import SecretsVaultConfig
+from src.infrastructure.config.spend_limits import SpendLimitsConfig
+from src.infrastructure.decision_models.skill_automode import SkillAutoModeGate
+from src.infrastructure.decision_models.steer_triage import SmartSteerTriageClassifier
 from src.infrastructure.logging import get_logger, setup_logging
 from src.infrastructure.mcp import MCPClientManager
-from src.infrastructure.observability import build_feedback_annotation_adapters
+from src.infrastructure.observability import (
+    build_feedback_annotation_binding,
+    resolve_observability_config,
+)
 from src.infrastructure.persistence import (
     DeclarativeMemoryStoreAdapter,
     FileDeletionLedger,
     PostgresStoreCleaner,
 )
+from src.infrastructure.security.secrets_vault import EnvelopeSecretCipher, EnvKekProvider
 from src.infrastructure.support.user_docs import FileDocsCatalog
 
 if TYPE_CHECKING:
@@ -98,7 +129,7 @@ if TYPE_CHECKING:
 _log = get_logger(__name__)
 
 
-def create_app_container(  # noqa: PLR0915 - линейная сборка composition root
+def create_app_container(  # noqa: C901, PLR0915 - линейная сборка composition root
     *,
     registry: AgentRegistry | None = None,
     store: Any | None = None,
@@ -153,6 +184,7 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     file_memory_policy = file_memory_config.to_policy()
     memory_workspace_service: MemoryWorkspaceService | None = None
     memory_inbox_service: MemoryInboxService | None = None
+    memory_flush_adapter: MemoryInboxFlushAdapter | None = None
     memory_curation_service: MemoryCurationService | None = None
     user_skills_service: UserSkillsService | None = None
     if file_memory_config.enabled:
@@ -171,16 +203,14 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
             content=memory_content,
             policy=file_memory_policy,
         )
+        memory_flush_adapter = MemoryInboxFlushAdapter(
+            inbox=memory_inbox_service,
+            policy=file_memory_policy,
+        )
         user_skills_service = build_user_skills_service(
             content=memory_content,
             policy=file_memory_policy,
         )
-    memory_ui_facade = MemoryUiFacade(
-        service=memory_workspace_service,
-        inbox=memory_inbox_service,
-        skills=user_skills_service,
-        policy=file_memory_policy,
-    )
     memory_tools = build_file_memory_tools(
         workspace=memory_workspace_service,
         inbox=memory_inbox_service,
@@ -249,14 +279,25 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     web_search_service = build_web_search_service(usage=search_usage)
     public_web = build_public_web()
     fetch_tool = build_fetch_document_tool(web=public_web)
+    session_search_tool = build_session_search_tool(
+        service=SessionSearchService(read_model=storage.conversation_read_model)
+    )
     tool_map: dict[str, Any] = {
         **{tool.name: tool for tool in memory_tools},
         **({'search_public_web': build_search_tool(web_search_service)} if web_search_service is not None else {}),
         'fetch_public_document': fetch_tool,
+        session_search_tool.name: session_search_tool,
     }
     mcp_config = MCPConfig.load()
     mcp_manager = MCPClientManager(mcp_config) if mcp_config.enabled else None
     llm_config = LLMConfig.load()
+    secrets_vault_config = SecretsVaultConfig.load()
+    user_secrets_service = UserSecretsService(
+        repository=storage.user_secrets,
+        cipher=EnvelopeSecretCipher(
+            kek_provider=EnvKekProvider(active_version=secrets_vault_config.active_kek_version)
+        ),
+    )
     # Шлюз собирается до спек агентов: его scoped-обёртки попадают в spec.tools,
     # а поздняя support-регистрация добавляет отдельный scope до сборки поддержки.
     internal_mcp = build_internal_mcp(tool_map)
@@ -273,21 +314,64 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         memory_workspace=memory_workspace_service,
         object_store=storage.object_store,
         user_skills_service=user_skills_service,
+        memory_flush=memory_flush_adapter,
+        secrets=user_secrets_service,
     )
     user_llm_repo = storage.user_llm
     user_mcp_repo = storage.user_mcp
     mcp_audit_repo = storage.mcp_audit
     user_llm_service = agent_stack.user_llm_service
-    mcp_credentials = agent_stack.mcp_credentials
     user_mcp_service = agent_stack.user_mcp_service
     screening = agent_stack.screening
     user_agent_provider = agent_stack.user_agent_provider
+    skill_proposal_service: SkillProposalService | None = None
+    skill_curation_service: SkillCurationService | None = None
+    user_skill_settings_service: UserSkillSettingsService | None = None
+    skill_store = storage.skill_curator
+    memory_content_port = storage.memory_content
+    if (
+        file_memory_config.enabled
+        and skill_store is not None
+        and memory_content_port is not None
+        and user_skills_service is not None
+    ):
+        skill_proposal_service = SkillProposalService(
+            repository=skill_store,
+            content=memory_content_port,
+            skills=user_skills_service,
+        )
+        user_skill_settings_service = UserSkillSettingsService(repository=skill_store)
+        if file_memory_config.skill_curator_active:
+            decision_bundle = agent_stack.decision_models
+            automode_config = (
+                decision_bundle.config if decision_bundle is not None else DecisionModelsConfig.model_construct()
+            )
+            automode_gate = SkillAutoModeGate(
+                guard=decision_bundle.runtime if decision_bundle is not None else None,
+                config=automode_config,
+                policy=file_memory_policy,
+            )
+            skill_curation_service = SkillCurationService(
+                repository=skill_store,
+                proposals=skill_store,
+                content=memory_content_port,
+                skills=user_skills_service,
+                agent=RegistrySkillCuratorAgent(registry=active_registry),
+                policy=file_memory_policy,
+                notifications=notification_service,
+                tombstones=cast('Any', storage.account_data),
+                product_memory=(AgentCoreProductMemorySource() if file_memory_policy.product_memory_active else None),
+                proposal_service=skill_proposal_service,
+                automode_gate=automode_gate,
+                reserved_names=reserved_user_skill_names(),
+            )
     selection_use_case = ResolveAgentSelectionUseCase(
         registry=active_registry,
         allowed_providers=llm_config.provider_names(),
         default_provider=llm_config.default_provider,
         default_models={name: llm_config.profile(name).model for name in llm_config.provider_names()},
         allow_user_providers=llm_config.user_providers.enabled,
+        catalog=agent_stack.provider_catalog,
     )
     conversations = storage.conversations
     conversation_shares = storage.shares
@@ -319,6 +403,36 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
     research_progress = build_research_progress(tasks=storage.research_tasks)
     execution_mode, fallback_reason = resolve_execution_mode(run_config.mode, backend)
     worker_mode = execution_mode == 'worker'
+    steer_decision_bundle = agent_stack.decision_models
+    steer_decision_config = (
+        steer_decision_bundle.config if steer_decision_bundle is not None else DecisionModelsConfig.model_construct()
+    )
+    steer_classifier = (
+        SmartSteerTriageClassifier(guard=steer_decision_bundle.runtime, config=steer_decision_config)
+        if steer_decision_bundle is not None and steer_decision_config.steer_triage_enabled
+        else None
+    )
+    gearshift_resolver = build_gearshift_advisor(agent_stack.decision_models)
+    fork_advisor = build_fork_advisor(agent_stack.decision_models)
+    fork_adjudicator = build_branch_adjudicator(agent_stack.decision_models)
+    speculative_fork_enabled = bool(
+        steer_decision_bundle is not None
+        and steer_decision_config.enabled
+        and steer_decision_config.speculative_fork_enabled
+    )
+    autonomy_gate = build_autonomy_gate(agent_stack.decision_models)
+    autonomy_settings_service = UserAutonomySettingsService(
+        repository=storage.autonomy_settings,
+        feature_enabled=autonomy_gate is not None,
+    )
+    spend_limits = SpendLimitsConfig.load()
+    get_user_spend_summary_query = GetUserSpendSummaryQuery(
+        repository=storage.spend,
+        declared_limits=DeclaredSpendLimits(
+            max_cost_per_user_per_day_usd=spend_limits.max_cost_per_user_per_day_usd,
+            max_cost_per_run_usd=spend_limits.max_cost_per_run_usd,
+        ),
+    )
     run_stack = build_run_stack(
         RunStackDeps(
             registry=active_registry,
@@ -332,18 +446,28 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
             run_repository=run_repository,
             run_events=run_events,
             run_messages=storage.run_messages,
+            steer_proposals=storage.steer_proposals,
+            fork_groups=storage.fork_groups,
             finalizer=finalizer,
             turn_accept_uow=storage.turn_accept_uow,
             worker_mode=worker_mode,
             llm_providers=user_llm_service,
             mcp_servers=user_mcp_service,
+            secrets=user_secrets_service,
             memory_context_provider=memory_context_provider(file_memory=memory_workspace_service),
             user_handle_resolver=user_agent_provider.resolve,
-            mcp_credentials=mcp_credentials,
             tombstones=account_data,
             sweep_deleted=sweep_deleted,
             terminal_hooks=(goal_progress, research_progress),
             reconcile_goals=reconcile_goals.execute,
+            steer_classifier=steer_classifier,
+            max_side_branch_per_run=steer_decision_config.steer_triage_max_side_branch_per_run,
+            gearshift_resolver=gearshift_resolver,
+            autonomy_gate=autonomy_gate,
+            autonomy_settings=storage.autonomy_settings,
+            fork_advisor=fork_advisor,
+            fork_adjudicator=fork_adjudicator,
+            speculative_fork_enabled=speculative_fork_enabled,
         )
     )
     start_goal_use_case = StartGoalUseCase(
@@ -360,12 +484,37 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         cancel_run=run_stack.cancel_run_use_case,
         progress=research_progress,
     )
-    feedback_annotations = build_feedback_annotation_adapters(
-        PhoenixTracingConfig.load(),
+    feedback_annotator, feedback_trace_lookup = build_feedback_annotation_binding(
+        resolve_observability_config(),
         runs=run_stack.run_repository,
     )
-    feedback_annotator, feedback_trace_lookup = (
-        feedback_annotations if feedback_annotations is not None else (None, None)
+    trigger_repository = storage.user_triggers
+    trigger_service: UserTriggerService | None = None
+    trigger_dispatcher: TriggerDispatcher | None = None
+    trigger_scheduler: TriggerScheduler | None = None
+    if trigger_repository is not None:
+        trigger_service = UserTriggerService(repository=trigger_repository)
+        trigger_dispatcher = TriggerDispatcher(
+            accept_turn=run_stack.accept_turn_use_case,
+            research_start=research.start,
+            memory_curation=request_memory_curation_use_case,
+        )
+        trigger_dispatcher.bind_skill_curation(SkillCurationTriggerAdapter(service=skill_curation_service))
+        trigger_scheduler = TriggerScheduler(
+            repository=trigger_repository,
+            dispatcher=trigger_dispatcher,
+            notifications=notification_service,
+        )
+    memory_ui_facade = MemoryUiFacade(
+        service=memory_workspace_service,
+        inbox=memory_inbox_service,
+        skills=user_skills_service,
+        policy=file_memory_policy,
+        skill_curator=skill_curation_service,
+        skill_proposals=skill_proposal_service,
+        skill_settings=user_skill_settings_service,
+        triggers=trigger_service,
+        skill_store=skill_store,
     )
     return AppContainer(
         registry=active_registry,
@@ -381,7 +530,6 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
             account_data=cast('Any', account_data),
             ledger=deletion_ledger,
             runtime_cache=user_agent_provider,
-            credentials=mcp_credentials,
             objects=storage.object_store,
             workspaces=agent_stack.sandbox_cleanup,
         ),
@@ -456,6 +604,9 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         notification_service=notification_service,
         list_notifications_query=list_notifications_query,
         count_unread_notifications_query=count_unread_notifications_query,
+        trigger_service=trigger_service,
+        trigger_scheduler=trigger_scheduler,
+        trigger_dispatcher=trigger_dispatcher,
         goal_service=goal_service,
         get_goal_query=get_goal_query,
         list_goals_query=list_goals_query,
@@ -477,22 +628,39 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         proposal_service=proposal_service,
         resolve_approval_use_case=run_stack.resolve_approval_use_case,
         resume_run_use_case=run_stack.resume_run_use_case,
+        get_autonomy_settings_query=GetAutonomySettingsQuery(service=autonomy_settings_service),
+        set_autonomy_mode_use_case=SetAutonomyModeUseCase(service=autonomy_settings_service),
+        get_user_spend_summary_query=get_user_spend_summary_query,
+        autonomy_hitl_service=run_stack.autonomy_hitl_service,
+        fork_advisor_service=run_stack.fork_advisor_service,
+        fork_adjudicator_service=run_stack.fork_adjudicator_service,
         request_memory_curation_use_case=request_memory_curation_use_case,
         get_memory_curation_status_query=get_memory_curation_status_query,
+        memory_workspace_service=memory_workspace_service,
+        memory_inbox_service=memory_inbox_service,
+        memory_curation_service=memory_curation_service,
+        skill_curation_service=skill_curation_service,
+        skill_proposal_service=skill_proposal_service,
+        user_skill_settings_service=user_skill_settings_service,
         memory_ui_service=memory_ui_facade,
         cancel_run_use_case=run_stack.cancel_run_use_case,
         enqueue_run_message_use_case=run_stack.enqueue_run_message_use_case,
+        triage_run_message_use_case=run_stack.triage_run_message_use_case,
+        list_steer_proposals_query=run_stack.list_steer_proposals_query,
+        resolve_steer_proposal_use_case=run_stack.resolve_steer_proposal_use_case,
         request_steer_use_case=run_stack.request_steer_use_case,
         list_run_queue_query=run_stack.list_run_queue_query,
         expire_stale_proposals_use_case=run_stack.expire_stale_proposals_use_case,
+        list_fork_groups_query=run_stack.list_fork_groups_query,
+        get_fork_group_query=run_stack.get_fork_group_query,
+        resolve_fork_proposal_use_case=run_stack.resolve_fork_proposal_use_case,
+        adopt_speculative_branch_use_case=run_stack.adopt_speculative_branch_use_case,
+        start_speculative_fork_use_case=run_stack.start_speculative_fork_use_case,
         persistence_handle=persistence,
         storage_backend=storage.backend,
         run_worker=run_stack.run_worker if worker_mode else None,
         run_execution_mode=execution_mode,
         run_fallback_reason=fallback_reason,
-        memory_workspace_service=memory_workspace_service,
-        memory_inbox_service=memory_inbox_service,
-        memory_curation_service=memory_curation_service,
         product_tools=tuple(tool_map.values()),
         screening_runtime=screening.runtime if screening is not None else None,
         decision_models_runtime=(
@@ -505,7 +673,10 @@ def create_app_container(  # noqa: PLR0915 - линейная сборка compo
         user_mcp_service=user_mcp_service,
         user_llm_repo=user_llm_repo,
         user_llm_service=user_llm_service,
-        mcp_credentials=mcp_credentials,
+        provider_catalog=agent_stack.provider_catalog,
+        model_resolver=agent_stack.model_resolver,
+        user_secrets_service=user_secrets_service,
+        secrets_vault_config=secrets_vault_config,
         mcp_audit_repo=mcp_audit_repo,
         user_agent_provider=user_agent_provider,
         transcription_service=create_transcription_service(),

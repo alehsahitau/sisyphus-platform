@@ -15,6 +15,13 @@ resume после HITL), файловая память S3 (opt-in, курато�
 [ADR-0001](../adr/0001-engine-extraction.md); остатки их документации удалены
 вместе с кодом.
 
+Secret Vault хранит ключи пользовательских LLM/MCP зашифрованными
+(AES-256-GCM, KEK из окружения), а `app.run_inputs.secret_refs` — durable-снимок
+непрозрачных ссылок для accept/resume. Пользовательские триггеры, куратор
+скиллов, fork/steer/gearshift/autonomy и нейтральная наблюдаемость добавлены
+флагами по умолчанию выключенными; детали и остатки — ниже и в
+`docs/arch/`.
+
 Контракты и инварианты подсистем — `docs/arch/` (маршруты — `docs/README.md`);
 состав гейтов и команды — `AGENTS.md` §1 и `Makefile`; ниже — только открытые
 задачи, решения и операционные заметки. Индекс срезов аудита и статусы
@@ -43,6 +50,37 @@ ruff 0.17.8 (target `py314`, расширен на `RSE/ISC/PTH/G`); type-check 
 1000 строк (`scripts/quality/module_size.py --check`, `MONOLITHS` пуст).
 
 ## Открытые задачи
+
+### Синк 2026-12-26: generic-подсистемы (флаги по умолчанию выключены)
+
+- **Secret Vault и `secret_refs`.** Реализованы шифрованный `app.user_secrets`
+  (AES-256-GCM, KEK версиями из env), ссылки `app.run_inputs.secret_refs`,
+  redaction/egress-guard и ops-ротация `scripts/ops/rotate_secrets_kek.py`.
+  Открыто: внешний KMS/escrow KEK, ротация без простоя и production-проверка
+  восстановления из бэкапа при наличии KEK.
+- **Триггеры и `LISTEN/NOTIFY`.** Пользовательские cron/interval/event-триггеры
+  (`app.user_triggers`/`app.trigger_runs`) исполняет планировщик в memory-lock
+  22; `pg_notify`-эмиссия и UI-слушатель реализованы, но
+  `LISTEN_NOTIFY_ENABLED=false` по умолчанию. Включение — отдельное решение по
+  production-замерам; нужен замер нагрузки и регламент секрета канала.
+- **Наблюдаемость.** `ObservabilityConfig` выбирает backend
+  `phoenix`/`langfuse`/`mlflow`/`opik`; legacy `PHOENIX_*` совместим.
+  Открыто: production-приёмка альтернативных backend'ов, feedback для
+  MLflow/Opik (выключен до подтверждения маппинга `trace_id`) и единый
+  operator-runbook по CA/секретам для каждого backend'а.
+- **Куратор скиллов.** Backend-предложения, ручной запуск и auto-mode
+  (fail-closed, требует decision models) реализованы; флаги по умолчанию
+  выключены. Открыто: production-наблюдение за качеством предложений и лимиты
+  авто-применений на реальных данных.
+- **Fork/steer/gearshift/autonomy.** `SmartSteerTriage`,
+  `SpeculativeFork`/`ForkAdvisor`, `CognitiveGearshift` и `AdaptiveAutonomy`
+  подключены под независимыми флагами decision models; `SpendLimitsConfig` —
+  декларация без enforcement. Открыто: production-замеры, один доменный
+  валидатор выбора модели и решение по enforcement spend-лимитов.
+- **Restore drill и фиче-флаги.** Порядок `restore → release → replay → verify`
+  закреплён; новые таблицы входят в каталог/удаление аккаунта. Открыто:
+  прогон артефакта прошлой сборки и production-объёма, плюс ревизия флагов
+  перед включением по умолчанию.
 
 ### P1 — надёжность агента
 
@@ -239,8 +277,11 @@ HA UI (масштабирование). Single-replica UI — принятое �
   advisory lock, `src.bootstrap.entrypoints.memory_worker` и `try_mark_running`
   для атомарного claim job'ов; ключи — [worker_instances](../arch/worker_instances.md).
   Run-worker больше не запускает extraction inline.
-- **Credential grants** для resume после рестарта: это ослабление текущего
-  инварианта «ключ только в RAM», нужно отдельное решение.
+- **Credential grants** закрыты Secret Vault: ключи пользовательских LLM/MCP
+  лежат зашифрованными в `app.user_secrets`, а запуск и resume несут
+  непрозрачные `app.run_inputs.secret_refs`. Открытый остаток — внешний KMS
+  (`KmsKekProvider` — заглушка) и процедура escrow/резервной копии KEK:
+  потеря KEK означает потерю пользовательских секретов.
 - **Шифрование PII и реестр хранения:** ADR
   [adr_pii_encryption](adr_pii_encryption.md) — proposed (2026-11-12). Решение:
   baseline (шифрование volume/snapshot/WAL/backup) + application-level envelope
@@ -730,8 +771,13 @@ details-механики.
 Не начинать без отдельного решения владельца: HITL-редактирование аргументов
 и `reject+message` (смена инварианта подтверждения), native-режим субагентов
 (оценка после J1), сворачиваемый инспектор-drawer, perf-фаза (`@rx.memo`/
-client-state/неконтролируемый композер — сначала сверка API reflex 0.12.0 с
-`llms.txt`), LISTEN/NOTIFY.
+client-state/неконтролируемый композер — сначала сверка API reflex 0.12.1 с
+`llms.txt`).
+
+LISTEN/NOTIFY: эмиссия сигналов и UI-слушатель (`runtime/pg_notify_listener.py`
++ `WakeBus` + polling fallback) реализованы; `LISTEN_NOTIFY_ENABLED=false` по
+умолчанию, включение — отдельное решение по production-замеру, а не
+автоматическое следствие реализации.
 
 ### Screening v1 (decision-model): решения и техдолг (реализация 2026-12-14, снимок cb6f173)
 
@@ -799,8 +845,9 @@ HITL (`app.decisions`, `application/approvals/dto.py::Decision`). План фа�
   Поэтому `on` включать нельзя до появления контракта (сверка 2026-12-15).
 - **Модель для целей.** `StartGoalUseCase` принимает только `goal_id`/`prompt`:
   цель всегда идёт на провайдера поставки, выбор модели из чата не
-  пробрасывается. Нужно решение: передавать `model`/`provider`/`run_secrets`
-  или явно запрещать пользовательскую модель для целей с сообщением.
+  пробрасывается. Нужно решение: передавать `model`/`provider` (сервер сам
+  снимает `secret_refs` владельца) или явно запрещать пользовательскую модель
+  для целей с сообщением.
 - **Типизированные ошибки провайдера.** SDK/HTTP по-прежнему сводятся к
   `llm_error`; кодов `provider_auth`/`provider_model_not_found`/
   `provider_rate_limited`/`provider_unreachable` нет. Нужна безопасная
@@ -809,9 +856,10 @@ HITL (`app.decisions`, `application/approvals/dto.py::Decision`). План фа�
   длину/обрезку (`_normalize_models`), а выбор запуска — регуляркой `_MODEL_ID`.
   Часть идентификаторов принимается в профиль и отклоняется при запуске; нужен
   общий доменный валидатор.
-- **Ключ LLM на HITL-resume.** Ключ живёт только в памяти сессии: после
-  рестарта UI/worker пользователь вводит его заново. Альтернатива — хранить в
-  защищённом виде до терминального статуса — продуктовое решение, не дефект.
+- **Ключ LLM на HITL-resume — закрыто Secret Vault.** Ключ пользовательского
+  провайдера хранится зашифрованным в `app.user_secrets`, а запуск/resume несёт
+  `app.run_inputs.secret_refs`; открытый остаток — внешний KMS/escrow KEK (см.
+  выше).
 - **Живой E2E провайдерного пути.** E2E использует fake worker; сценарий
   «добавить провайдера → ключ → модель → запуск → `app.runs.provider/model`»
   не покрыт и требует живого ключа.
@@ -1035,8 +1083,9 @@ Read-only отчёт `scripts/ops/phase4_triggers.py` / `make phase4-triggers`
 принимает внешние метрики (`--metrics`); команды, пороги и классификация —
 [deployment](../arch/deployment.md). На dev-БД и на synthetic prod-like замерах
 ни один триггер не сработал, поэтому партиционирование `app.run_events`,
-LISTEN/NOTIFY и внешний UI-state не включаются; production-значения — release
-gate, synthetic нельзя экстраполировать на месяц.
+включение LISTEN/NOTIFY (слушатель реализован, флаг по умолчанию `false`) и
+внешний UI-state не включаются; production-значения — release gate, synthetic
+нельзя экстраполировать на месяц.
 
 ### Зафиксированные решения (Q1–Q5)
 

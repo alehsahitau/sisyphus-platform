@@ -375,6 +375,20 @@ BEGIN
     WHERE r.run_id = d.run_id;
 
     GET DIAGNOSTICS v_deleted = ROW_COUNT;
+
+    -- История срабатываний триггеров живёт 180 дней независимо от наличия
+    -- запуска; счётчик функции остаётся числом удалённых запусков.
+    WITH doomed_runs AS (
+        SELECT trigger_run_id
+        FROM app.trigger_runs
+        WHERE created_at < (CURRENT_TIMESTAMP - p_older_than)
+        ORDER BY created_at
+        LIMIT p_limit
+    )
+    DELETE FROM app.trigger_runs tr
+    USING doomed_runs d
+    WHERE tr.trigger_run_id = d.trigger_run_id;
+
     RETURN v_deleted;
 END;
 $$;

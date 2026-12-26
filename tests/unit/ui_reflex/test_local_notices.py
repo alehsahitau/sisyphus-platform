@@ -96,6 +96,7 @@ def test_local_notice_keeps_tone_in_token_pair() -> None:
         (MemoryState, 'memory_notice_kind'),
         (McpState, 'mcp_notice_kind'),
         (LlmSettingsState, 'llm_notice_kind'),
+        (LlmSettingsState, 'app_providers_notice_kind'),
         (DocsState, 'docs_notice_kind'),
     ],
 )
@@ -178,8 +179,8 @@ async def test_mcp_added_and_failed_get_different_tones() -> None:
         return None
 
     # Arrange
-    success_view = SimpleNamespace(mcp_notice='', mcp_notice_kind='info', _mcp_tokens={})
-    failure_view = SimpleNamespace(mcp_notice='', mcp_notice_kind='info', _mcp_tokens={})
+    success_view = SimpleNamespace(mcp_notice='', mcp_notice_kind='info')
+    failure_view = SimpleNamespace(mcp_notice='', mcp_notice_kind='info')
 
     # Act
     await add_server(
@@ -439,6 +440,10 @@ class _LlmCatalog:
         del user_id
         return list(self._providers)
 
+    async def available_app_providers(self, *, user_id: str) -> list[Any]:
+        del user_id
+        return []
+
     def server_provider(self) -> Any:
         return None
 
@@ -455,9 +460,18 @@ class _LlmCatalog:
                 models=list(command.models),
                 enabled=True,
                 requires_api_key=True,
+                key_configured=False,
+                key_hint='',
             )
         )
         return SimpleNamespace(provider_id='prv-1')
+
+    async def save_key(self, *, user_id: str, provider_id: str, api_key: str) -> None:
+        del user_id, provider_id, api_key
+
+    async def clear_key(self, *, user_id: str, provider_id: str) -> bool:
+        del user_id, provider_id
+        return True
 
     async def set_enabled(self, command: Any) -> None:
         del command
@@ -709,19 +723,29 @@ async def test_settings_key_saved_and_probe_rejected_get_different_tones() -> No
             del user_id, provider_id
             return object()
 
-        async def probe(self, *, user_id: str, provider_id: str, api_key: str) -> tuple[bool | None, str]:
+        async def save_key(self, *, user_id: str, provider_id: str, api_key: str) -> None:
             del user_id, provider_id, api_key
+
+        async def probe(self, *, user_id: str, provider_id: str) -> tuple[bool | None, str]:
+            del user_id, provider_id
             return False, 'invalid_key'
 
     # Arrange
-    view = SimpleNamespace(llm_providers=[], llm_notice='', llm_notice_kind='info', llm_enabled=True, _llm_keys={})
+    view = SimpleNamespace(llm_providers=[], llm_notice='', llm_notice_kind='info', llm_enabled=True, locale='ru')
+    service = _LlmService()
 
     # Act
-    await settings_section.save_key(view, form_data={'provider_id': 'p1', 'api_key': 'sk-test'}, reload=_reload)
+    await settings_section.save_key(
+        view,
+        cast('Any', SimpleNamespace(user_llm_service=service)),
+        user_id=_USER,
+        form_data={'provider_id': 'p1', 'api_key': 'sk-test'},
+        reload=_reload,
+    )
     saved_kind = view.llm_notice_kind
     await settings_section.test_key(
         view,
-        cast('Any', SimpleNamespace(user_llm_service=_LlmService())),
+        cast('Any', SimpleNamespace(user_llm_service=service)),
         user_id=_USER,
         provider_id='p1',
     )
@@ -754,8 +778,8 @@ async def test_probe_reason_is_localized(
             del user_id, provider_id
             return object()
 
-        async def probe(self, *, user_id: str, provider_id: str, api_key: str) -> tuple[bool | None, str]:
-            del user_id, provider_id, api_key
+        async def probe(self, *, user_id: str, provider_id: str) -> tuple[bool | None, str]:
+            del user_id, provider_id
             return ok, reason
 
     view = SimpleNamespace(
@@ -763,7 +787,6 @@ async def test_probe_reason_is_localized(
         llm_notice='',
         llm_notice_kind='info',
         llm_enabled=True,
-        _llm_keys={'p1': 'sk-test'},
         locale=locale,
     )
 
@@ -810,6 +833,7 @@ def test_mcp_disabled_state_renders_notice_once() -> None:
         (_memory_content, 'memory_notice_kind'),
         (_mcp_content, 'mcp_notice_kind'),
         (_settings_content, 'llm_notice_kind'),
+        (_settings_content, 'app_providers_notice_kind'),
         (_docs_content, 'docs_notice_kind'),
     ],
 )

@@ -36,8 +36,8 @@ class _Discovery:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def list_tools(self, *, url: str, token: str | None) -> list[Any]:
-        del url, token
+    async def list_tools(self, *, url: str, token: object | None = None, allowed_hosts: object = ()) -> list[Any]:
+        del url, token, allowed_hosts
         self.calls += 1
         return []
 

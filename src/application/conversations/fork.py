@@ -62,7 +62,7 @@ def normalize_modes(modes: dict[str, str] | None) -> dict[str, str]:
 def fork_command_fingerprint(command: StartForkedTurnCommand, *, agent_id: str) -> str:
     """Вернуть SHA-256 структурной части команды ветвления.
 
-    `run_secrets` исключены как кратковременные ключи, а `user_id`/`user_role`
+    Ссылки секретов исключены как непрозрачные credential-ссылки, а `user_id`/`user_role`
     — как ACL. В идентичность входят источник, срез, разрешённый агент и
     параметры первого хода.
     """
