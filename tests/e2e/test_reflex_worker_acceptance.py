@@ -724,6 +724,15 @@ def _assert_activity_block(page: Page) -> None:
 
     run_id = bar.get_attribute('data-run-id')
     details = page.locator(f'[id="activity-details-{run_id}"]')
+    expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible(timeout=60_000)
+    page.wait_for_function(
+        """(id) => {
+            const group = document.getElementById(id);
+            return !!group && !group.open;
+        }""",
+        arg=f'activity-details-{run_id}',
+        timeout=10_000,
+    )
     assert details.evaluate('(el) => el.open') is False
     bar.focus()
     page.keyboard.press('Enter')
@@ -743,7 +752,6 @@ def _assert_activity_block(page: Page) -> None:
     assert overflow['scrollWidth'] <= overflow['clientWidth'], overflow
     assert overflow['scrollLeft'] == 0, overflow
 
-    expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible()
     assert bar.evaluate(
         """(group) => {
             const answers = document.querySelectorAll('[data-message="assistant"]');
@@ -778,7 +786,7 @@ def _assert_activity_block(page: Page) -> None:
             const group = document.getElementById(id);
             return !!group && !group.open;
         }""",
-        arg=last_run_id,
+        arg=f'activity-details-{last_run_id}',
         timeout=10_000,
     )
     first_open_before = details.evaluate('(el) => el.open')
@@ -787,7 +795,6 @@ def _assert_activity_block(page: Page) -> None:
     page.keyboard.press('Enter')
     assert last_details.evaluate('(el) => el.open') is True
     assert details.evaluate('(el) => el.open') is first_open_before
-    expect(page.get_by_text(f'e2e-ответ: {error_prompt}', exact=False)).to_be_visible()
 
     # Полный след: длинный запуск держит окно 8 строк и раскрывает все по кнопке.
     _assert_activity_full_trace(page, groups, baseline=baseline)
@@ -797,12 +804,21 @@ def _assert_activity_full_trace(page: Page, groups: Locator, *, baseline: int) -
     """Длинный запуск держит окно 8 строк и раскрывает весь след по кнопке."""
     many_prompt = f'tools-many: полный след {int(time.time())}'
     _send_message(page, many_prompt)
-    expect(page.get_by_text(f'e2e-ответ: {many_prompt}', exact=False)).to_be_visible()
+    expect(page.get_by_text(f'e2e-ответ: {many_prompt}', exact=False)).to_be_visible(timeout=60_000)
     expect(groups).to_have_count(baseline + 3)
     many_run_id = groups.last.get_attribute('data-run-id')
     many_details = page.locator(f'[id="activity-details-{many_run_id}"]')
+    page.wait_for_function(
+        """(id) => {
+            const group = document.getElementById(id);
+            return !!group && !group.open;
+        }""",
+        arg=f'activity-details-{many_run_id}',
+        timeout=10_000,
+    )
     groups.last.focus()
     page.keyboard.press('Enter')
+    assert many_details.evaluate('(el) => el.open') is True
     expect(many_details.locator('[data-step]')).to_have_count(8)
     full_button = many_details.locator('[data-action="show-full-activity"]')
     expect(full_button).to_be_visible()

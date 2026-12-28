@@ -590,6 +590,7 @@ def _steps_details(
     hidden_label: Any,
     details_id: Any,
     open_attr: Any,
+    react_key: str,
     state: Any = ChatState,
 ) -> rx.Component:
     """Нативный `<details>` группы шагов с фиксированным стартовым `open`."""
@@ -635,6 +636,7 @@ def _steps_details(
         aria_live='off',
         open=open_attr,
         id=details_id,
+        key=react_key,
         custom_attrs={'data-activity-group': 'true'},
         width='100%',
     )
@@ -684,6 +686,7 @@ def _steps_group(item: Any, *, state: Any = ChatState) -> rx.Component:
             hidden_label=hidden_label,
             details_id=details_id,
             open_attr=True,
+            react_key='live',
             state=state,
         ),
         _steps_details(
@@ -692,6 +695,7 @@ def _steps_group(item: Any, *, state: Any = ChatState) -> rx.Component:
             hidden_label=hidden_label,
             details_id=details_id,
             open_attr=_ACTIVITY_OPEN_DEFAULT,
+            react_key='done',
             state=state,
         ),
     )
