@@ -3,6 +3,61 @@
 Формат: записи о синках с живым Sisyphus и заметные изменения базы.
 Источник провенанса — [ADR-0001](docs/adr/0001-engine-extraction.md).
 
+## 2026-12-28 — Синк с Sisyphus `7d9ff73d..051bae45` (19 коммитов), релиз `0.2.0`
+
+- Версия платформы поднята до `0.2.0` (тег `v0.2.0`).
+- Движок синхронизирован со срезом
+  `7d9ff73dba0558b9f616c174641cdd2045b40497..051bae4503ab51624fdb4b5a52dcf6d3f8447073`
+  (PR #14, ветка `feat/new-sisyphus-capabilities`; дерево совпадает с
+  `origin/main` `fbb6e8bf10b1def9c3c6472e03584eeb18ec47dd`). Продуктовые
+  домены/экраны/тесты/доки источника (73 пути) не переносились; в
+  `sync_rules.toml` добавлены исключения, адаптации и термины лексикона
+  (`cv_fact`, `skill_evidence`, `resume_docked`, `resume_version`).
+- HITL 2.0: причина отказа `comment` доходит до модели (`Reject` message),
+  история решений и квитанции (`ListDecisionHistoryQuery`,
+  `GetProposalDecisionsQuery`), строгий `resume_payload` с проверкой
+  `failed(runtime_contract)` без side effect, inline-форма отказа в чате и
+  история решений в проверке/истории; миграция
+  `354_hitl_edited_after_text` (`edited_after_text` остаётся в DTO/схеме,
+  API отклоняет непустую правку `edited_after_text_not_allowed`, UI-формы
+  правки нет).
+- Citations (memory-only): `search_memory` — единственный allowlist-источник,
+  закрытый ref `memory:<path>@rev<N>`, owner-scoped резолвер и проверка с
+  общим кэшем/таймаутом, `GET /api/v1/citations/detail`, санитизация
+  excerpt/label, лимиты, Evidence Drawer и чипы; citations сохраняются в
+  `app.messages.metadata` (миграция `355_message_metadata`) текущей попытки
+  без наследования прошлых и без раскрытия в share-срезе.
+- UI/UX: rewrite последнего сообщения в новую ветку, per-chat черновики,
+  постоянная колонка истории (брейкпоинт 105em), очередь/steer-подсказки,
+  подробные квитанции решений, жалоба на проблему, humanized-подписи шагов
+  и полный журнал запуска, markdown-списки/таблицы/блоки кода, распил
+  маршрутов на `workspace/pages/*`; исправлена гонка переключения документов.
+- LISTEN/NOTIFY и производительность: кэш каналов/принудительная сверка,
+  `notify_runtime`/`pg_notify_listener`, probe `listen_notify_probe.py` и
+  фоновый слушатель `phase4_load_probe.py`; memory workspace читает активную
+  ревизию одним проходом без лишних S3/состояний, `count_pending` и
+  выборочный snapshot; батчевая проверка citations; распилы
+  `run_store_support.py` и `terminal_sequence.py`.
+- Безопасность: guarded sync/async HTTP-транспорты и redirect-SSRF для
+  пользовательских LLM, блокировка metadata/link-local даже при
+  `allow_private`, недоверенный `delegated_task` с `call_id`, admission-gate
+  speech, Secret Vault: минимум 12 символов и bounded display hint,
+  редактирование секретов, проверки redirect/auth query params.
+- Инфраструктура/DDL/E2E: prebuilt manifest свежести с lock и retry
+  (`runtime/prebuilt.py`, `run.py --build-only/--prebuilt`), `scripts/dev/e2e_db.py`
+  и `e2e_runner.py` (изолированная `sisyphus_e2e_*` со штатным release/drop,
+  `TARGET`), harness с session-lock, собственными PID и логами/артефактами
+  `.ui_tests`; обновлены Makefile, Dockerfile/.dockerignore, env-примеры,
+  CI-контракты и `reflex.lock` (10 CI jobs сохранены); миграции `354`/`355`
+  (356 `context_refs` исключена).
+- Документация: обновлены `AGENTS.md`, `README.md`, `THIRD_PARTY_NOTICES.md`,
+  `docs/user/**`, `docs/arch/**` (добавлен `src_application_citations.md`),
+  `docs/plans/*`, `docs/audit/*`, `scripts/README.md`; добавлен контракт
+  реестра документации `tests/contract/test_docs_registry.py`.
+- Исключено как продуктовое: W2 вакансии, резюме/профиль/исходы/развитие,
+  W4 артефакты, W5 `context_refs`/Docked Chat/anchors и миграция `356`,
+  продуктовые аудиты/исследования/доки.
+
 ## 2026-12-11 — Genesis: вынос движка из Sisyphus
 
 - База извлечена из `sisyphus@7db502093a25795eb3624a88c068d569ffa04711`

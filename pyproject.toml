@@ -1,6 +1,6 @@
 [project]
 name = "sisyphus-platform"
-version = "0.1.0"
+version = "0.2.0"
 description = "Agentic workspace на Reflex + DeepAgents: durable runs, HITL-подтверждения, память, цели и MCP"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
