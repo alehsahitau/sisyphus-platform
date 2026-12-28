@@ -57,6 +57,10 @@ forbidden_lexicon = [
   "profile-autonomy",
   "profile-skills",
   "workspace.profile.",
+  "cv_fact",
+  "skill_evidence",
+  "resume_docked",
+  "resume_version",
 ]
 
 [plan]
@@ -502,6 +506,224 @@ reason = "миграции удалённого домена источника"
 pattern = "db/migrations/220_object_storage/**"
 reason = "миграции удалённого домена источника"
 
+# PR #14: продуктовые экраны/сущности и привязанные к ним фичи источника.
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/vacancies.py"
+reason = "UI удалённого домена вакансий источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/sections/vacancies.py"
+reason = "UI удалённого домена вакансий источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/vacancies_state.py"
+reason = "UI удалённого домена вакансий источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/pages/vacancies.py"
+reason = "UI удалённого домена вакансий источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/pages/resume.py"
+reason = "UI удалённого домена резюме источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/resume_docked.py"
+reason = "UI удалённого домена резюме источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/components/resume_version.py"
+reason = "UI удалённого домена резюме источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/pages/outcomes.py"
+reason = "UI удалённого домена исходов источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/pages/development.py"
+reason = "UI удалённого домена развития источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/workspace/pages/profile.py"
+reason = "UI удалённого домена профиля источника"
+
+# W4/W5 артефакты резюме и Docked Chat привязаны к продуктовым сущностям.
+[[exclusions]]
+pattern = "src/application/artifacts.py"
+reason = "артефакты версий резюме удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/infrastructure/agent_runtime/artifact_events.py"
+reason = "события артефактов резюме удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/blocks/artifacts.py"
+reason = "UI артефактов резюме удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/chat/artifact_cards.py"
+reason = "UI артефактов резюме удалённого домена источника"
+
+[[exclusions]]
+pattern = "src/application/context_refs.py"
+reason = "контекст хода привязан к резюме/вакансиям/опыту источника"
+
+[[exclusions]]
+pattern = "src/application/conversations/anchors.py"
+reason = "anchor-разговоры Docked Chat привязаны к продуктовым сущностям"
+
+[[exclusions]]
+pattern = "src/infrastructure/persistence/runs/run_input_context.py"
+reason = "сериализация context_refs продуктовых сущностей источника"
+
+[[exclusions]]
+pattern = "src/infrastructure/agent_runtime/attached_context.py"
+reason = "attached_context привязан к context_refs продуктовых сущностей"
+
+[[exclusions]]
+pattern = "src/ui_reflex/chat/docked_state.py"
+reason = "Docked Chat привязан к экрану резюме источника"
+
+[[exclusions]]
+pattern = "src/ui_reflex/chat/components_docked.py"
+reason = "Docked Chat привязан к экрану резюме источника"
+
+[[exclusions]]
+pattern = "db/migrations/356_context_refs/**"
+reason = "миграция anchor-разговоров Docked Chat продуктового домена"
+
+[[exclusions]]
+pattern = "docs/audit/2026_12_full_project_audit.md"
+reason = "аудит-снимок исходного продукта с удалёнными экранами"
+
+[[exclusions]]
+pattern = "docs/audit/2026_12_operations_quality_audit.md"
+reason = "аудит-снимок исходного продукта с удалённым доменом"
+
+[[exclusions]]
+pattern = "docs/research/goal_loop_engineering.md"
+reason = "исследование продуктовых вакансий/резюме источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_vacancy_coverage_query.py"
+reason = "тесты удалённого домена вакансий источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_vacancies_components.py"
+reason = "UI-тесты удалённого домена вакансий источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_vacancies_state.py"
+reason = "UI-тесты удалённого домена вакансий источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_outcomes_section.py"
+reason = "UI-тесты удалённого домена исходов источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_w4_resume_version.py"
+reason = "UI-тесты версий резюме удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_ui_audit_resume.py"
+reason = "UI-тесты удалённого домена резюме источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_w4_artifacts_ui.py"
+reason = "UI-тесты артефактов резюме удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_w5_docked_chat.py"
+reason = "UI-тесты Docked Chat продуктивного экрана резюме"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_projection_artifact_refs.py"
+reason = "тесты проекции артефактов резюме"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_hitl_variant_approval.py"
+reason = "тесты HITL-правок вариантов резюме источника"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_artifacts.py"
+reason = "тесты артефактов резюме источника"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_worker_finalize_artifacts.py"
+reason = "тесты финализации артефактов резюме источника"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_accept_turn_context_refs.py"
+reason = "тесты context_refs продуктовых сущностей источника"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_context_refs.py"
+reason = "тесты context_refs продуктовых сущностей источника"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_context_refs_fit_context.py"
+reason = "тесты лимита attached_context продуктовых сущностей"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_conversation_anchors.py"
+reason = "тесты anchor-разговоров Docked Chat"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_worker_context_refs.py"
+reason = "тесты worker context_refs продуктовых сущностей"
+
+[[exclusions]]
+pattern = "tests/unit/infrastructure/test_attached_context.py"
+reason = "тесты attached_context продуктовых сущностей"
+
+[[exclusions]]
+pattern = "tests/unit/infrastructure/test_context_refs_migration.py"
+reason = "тесты миграции context_refs продуктовых сущностей"
+
+[[exclusions]]
+pattern = "tests/unit/infrastructure/test_conversation_anchors_postgres_sql.py"
+reason = "тесты SQL anchor-разговоров Docked Chat"
+
+[[exclusions]]
+pattern = "tests/unit/bootstrap/test_experience_tools.py"
+reason = "тесты инструментов опыта удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/unit/test_artifact_references.py"
+reason = "тесты ссылок на артефакты резюме источника"
+
+[[exclusions]]
+pattern = "tests/e2e/test_vacancies_ui.py"
+reason = "E2E удалённого домена вакансий источника"
+
+[[exclusions]]
+pattern = "tests/e2e/test_w4_artifacts_ui.py"
+reason = "E2E артефактов резюме удалённого домена источника"
+
+[[exclusions]]
+pattern = "tests/e2e/test_w5_docked_chat.py"
+reason = "E2E Docked Chat экрана резюме источника"
+
+[[exclusions]]
+pattern = "tests/e2e/test_cjm_smoke.py"
+reason = "продуктовый CJM-сценарий резюме/вакансий источника"
+
+[[exclusions]]
+pattern = "tests/contract/test_vacancy_coverage_surface.py"
+reason = "контракт поверхности вакансий удалённого домена"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_vacancy_coverage.py"
+reason = "интеграционные тесты вакансий удалённого домена"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_context_refs_anchors.py"
+reason = "интеграционные тесты context_refs/anchor продуктовых сущностей"
+
+[[exclusions]]
+pattern = "tests/integration/test_postgres_run_artifact_refs.py"
+reason = "интеграционные тесты артефактов резюме источника"
+
 [[renames]]
 source = "sisyphus-assistant"
 target = "assistant"
@@ -626,6 +848,102 @@ note = "исключить продуктовые таблицы; memory v1 уд
 [[adaptations]]
 pattern = "db/maintenance/**"
 note = "исключить продуктовые retention-зоны/вызовы, сохранить платформенные зоны"
+
+[[adaptations]]
+pattern = "src/application/citation*.py"
+note = "citations только для платформенного источника memory: без cv_fact/experience_episode/skill_evidence/vacancy_requirement/document; сохранить закрытый формат ref/status, owner-scoped резолвер памяти, digest/лимиты/санитизацию; убрать импорты excluded-доменов"
+
+[[adaptations]]
+pattern = "src/ui_reflex/api/**"
+note = "API citations memory-only: serialize_citation_detail/get_citation_detail не отдают и не хранят product-поля episode_id/evidence_id/document_id/snapshot_id/requirement_id; DTO/view не содержат artifact_refs/context_refs; HITL decision API не использует edited_after_text для UI (edited_after_text только generic DTO при необходимости, без CV-diff)"
+
+[[adaptations]]
+pattern = "tests/unit/ui_reflex/api/**"
+note = "API-тесты citations/HITL адаптировать к memory-only citations и платформенным proposal kinds без CV/резюме/вакансий; без проверок удалённых product-полей"
+
+[[adaptations]]
+pattern = "src/application/citations.py"
+note = "citation kinds платформы: memory; producer — только успешный search_memory; без продуктовых инструментов и kind_priority"
+
+[[adaptations]]
+pattern = "src/infrastructure/agent_runtime/executor.py"
+note = "оставить citation ledger для search_memory, message metadata и HITL resume; без artifact.reference, context_refs, attached_context"
+
+[[adaptations]]
+pattern = "src/infrastructure/agent_runtime/projection.py"
+note = "убрать artifact_refs/context_refs/attached_context; citations только memory"
+
+[[adaptations]]
+pattern = "src/application/runs/**"
+note = "оставить HITL decisions/resume_payload/edited metadata; без context_refs, artifact_refs и продуктовых агентов"
+
+[[adaptations]]
+pattern = "src/application/conversations/**"
+note = "metadata/citations для сообщений; без anchor-полей Docked Chat и context_refs"
+
+[[adaptations]]
+pattern = "src/ui_reflex/chat/**"
+note = "Docked Chat/artifact cards/context refs исключить; rewrite/drafts/approval forms/citations memory сохранить; примеры и тесты заменить платформенными сущностями"
+
+[[adaptations]]
+pattern = "src/ui_reflex/workspace/**"
+note = "только платформенные разделы today/chat/memory/mcp/review/goals/research/history/docs/settings; без resume/vacancies/outcomes/development/profile/CV"
+
+[[adaptations]]
+pattern = "config/i18n/*.toml"
+note = "RU/EN паритет, снапшот test_i18n; удалить ключи excluded-экранов и артефактов/context_refs/Docked Chat; оставить citations memory и HITL"
+
+[[adaptations]]
+pattern = "src/ui_reflex/workspace/state_helpers.py"
+note = "без загрузчиков profile/vacancies/resume; платформенные substates"
+
+[[adaptations]]
+pattern = "src/ui_reflex/workspace/navigation.py"
+note = "платформенный SECTION_REGISTRY; без resume/vacancies/outcomes/profile/development маршрутов"
+
+[[adaptations]]
+pattern = "tests/e2e/**"
+note = "перенести harness/prebuilt/session-lock/e2e_db/runner, сохранив платформенные E2E сценарии и адаптировав fake worker к платформенным событиям; продуктовые E2E и Docked/vacancies/artifacts исключены"
+
+[[adaptations]]
+pattern = "tests/integration/test_postgres_message_metadata.py"
+note = "metadata/citations только memory-kind; без продуктовых таблиц/агентов"
+
+[[adaptations]]
+pattern = "tests/integration/test_postgres_message_citations.py"
+note = "citations только memory-kind; без resume/vacancy/cv таблиц"
+
+[[adaptations]]
+pattern = "tests/integration/test_postgres_citations_hardening.py"
+note = "citations hardening только memory-kind; без experience/vacancy/cv"
+
+[[adaptations]]
+pattern = "tests/unit/application/test_citations.py"
+note = "unit-тесты citations только memory-kind и платформенного CitationResolver"
+
+[[adaptations]]
+pattern = "tests/unit/application/test_w6a_citations_hardening.py"
+note = "hardening citations только memory-kind: digest не нужен memory, owner A/B, санитизация, changed/unavailable, timeout/cache"
+
+[[adaptations]]
+pattern = "docs/arch/src_application_citations.md"
+note = "описать платформенный memory-kind citations без продуктовых видов"
+
+[[adaptations]]
+pattern = "README.md"
+note = "платформенное описание без карьерного домена"
+
+[[adaptations]]
+pattern = "docs/arch/src_ui_reflex.md"
+note = "платформенный UI: без resume/vacancies/outcomes/profile-экранов и Docked Chat; новые citations/HITL/rewrite/prebuilt описать для платформы"
+
+[[adaptations]]
+pattern = "docs/user/**"
+note = "платформенные пользовательские разделы: убрать вакансии/резюме; описать HITL-причины, citations из памяти, rewrite/drafts"
+
+[[adaptations]]
+pattern = "docs/arch/**"
+note = "убрать упоминания исключённых доменов/таблиц/агентов; описать адаптированные платформенные контракты"
 
 [[clusters]]
 key = "F"
