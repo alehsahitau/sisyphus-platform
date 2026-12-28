@@ -31,6 +31,7 @@ class ApprovalsStateView(Protocol):
     """Поля состояния, нужные решениям HITL."""
 
     notice: str
+    notice_kind: str
     section: str
     locale: str
 
@@ -65,6 +66,7 @@ async def decide(
     user_id: str,
     proposal_id: str,
     decision: str,
+    comment: str = '',
     after: Callable[[], Awaitable[None]],
     on_error: Callable[[Exception], None] | None = None,
 ) -> str | None:
@@ -76,6 +78,7 @@ async def decide(
     ждёт остальных решений или продолжение отклонено: карточки и причина
     остаются на экране чата, а не на странице, откуда кликнули.
 
+    `comment` — необязательная причина отказа; текст причины не логируется.
     `on_error` получает исходное исключение до его перевода в текст: экрану,
     который обязан погасить действия (конфликт версий), нужен машинный код, а
     не формулировка для пользователя.
@@ -85,19 +88,27 @@ async def decide(
             actor_user_id=user_id,
             proposal_id=proposal_id,
             decision=decision,
+            comment=comment,
         )
     except Exception as exc:  # noqa: BLE001 - граница адаптера: показать причину
         _log.error(
             'workspace: решение HITL не применено',
-            extra={'user_id': user_id, 'error_type': type(exc).__name__, 'proposal_id': proposal_id},
+            extra={
+                'user_id': user_id,
+                'error_type': type(exc).__name__,
+                'proposal_id': proposal_id,
+                'has_comment': bool(comment),
+            },
             exc_info=True,
         )
         view.notice = decision_error(exc, locale_of(view))
+        view.notice_kind = 'error'
         if on_error is not None:
             on_error(exc)
         await after()
         return None
 
+    view.notice_kind = 'info'
     view.notice = approval_status_text(
         str(getattr(result, 'status_message', '') or ''),
         getattr(result, 'status_params', None),
@@ -134,6 +145,7 @@ async def decide(
             exc_info=True,
         )
         view.notice = resolve('workspace.approvals.notice_resume_failed', locale_of(view))
+        view.notice_kind = 'error'
         return conversation_id
 
     return conversation_id

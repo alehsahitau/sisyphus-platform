@@ -1,8 +1,9 @@
 """Чистые правила ветвления разговора: снимок контекста, выдержка и fingerprint.
 
-Ветка хранит только нормализованные пары `(role, content)` до финального
-ответа источника: оговорки, рассуждения, инструменты, план и HITL-ссылки
-остаются у исходного разговора и в снимок не копируются.
+Ветка хранит только нормализованные пары `(role, content)`: при обычном
+ветвлении — по финальный ответ источника, при `rewrite_last` — строго до
+переписываемой реплики пользователя. Оговорки, рассуждения, инструменты, план и
+HITL-ссылки остаются у исходного разговора и в снимок не копируются.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
     from src.application.conversations.dto import MessageRecord
     from src.application.shared.dto import StartForkedTurnCommand
 
-#: Граница выдержки из финального ответа для карточки ветки.
+#: Граница выдержки карточки ветки: финальный ответ или старый текст пользователя.
 MAX_FORK_EXCERPT_CHARS = 280
 
 __all__ = [
@@ -30,7 +31,11 @@ __all__ = [
 
 
 def fork_source_excerpt(content: str) -> str:
-    """Сжать пробелы финального ответа и оставить первые `MAX_FORK_EXCERPT_CHARS`."""
+    """Сжать пробелы выдержки ветки и оставить первые `MAX_FORK_EXCERPT_CHARS`.
+
+    Выдержкой служит финальный ответ источника в обычном ветвлении либо старый
+    текст переписываемой реплики пользователя в режиме `rewrite_last`.
+    """
     collapsed = ' '.join(content.split())
     return collapsed[:MAX_FORK_EXCERPT_CHARS]
 
@@ -64,21 +69,26 @@ def fork_command_fingerprint(command: StartForkedTurnCommand, *, agent_id: str) 
 
     Ссылки секретов исключены как непрозрачные credential-ссылки, а `user_id`/`user_role`
     — как ACL. В идентичность входят источник, срез, разрешённый агент и
-    параметры первого хода.
+    параметры первого хода. Поле `rewrite_last` добавляется в canonical JSON
+    только для режима переписывания: fingerprint обычного fork совпадает с
+    ранее сохранённым.
     """
+    payload: dict[str, object] = {
+        'source_conversation_id': command.source_conversation_id,
+        'source_run_id': command.source_run_id,
+        'agent_id': agent_id,
+        'prompt': command.prompt.strip(),
+        'command': command.command or '',
+        'modes': normalize_modes(command.modes),
+        'chat_profile': command.chat_profile or '',
+        'session_agent_id': command.session_agent_id or '',
+        'execution_class': command.execution_class or '',
+        'phrase': command.phrase or '',
+    }
+    if command.rewrite_last:
+        payload['rewrite_last'] = True
     canonical = json.dumps(
-        {
-            'source_conversation_id': command.source_conversation_id,
-            'source_run_id': command.source_run_id,
-            'agent_id': agent_id,
-            'prompt': command.prompt.strip(),
-            'command': command.command or '',
-            'modes': normalize_modes(command.modes),
-            'chat_profile': command.chat_profile or '',
-            'session_agent_id': command.session_agent_id or '',
-            'execution_class': command.execution_class or '',
-            'phrase': command.phrase or '',
-        },
+        payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(',', ':'),

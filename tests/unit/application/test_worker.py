@@ -21,6 +21,7 @@ from tests.support.storage import (
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
 from src.application.approvals.dto import Decision, Proposal
+from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
 from src.application.errors import (
     FinalReplyWriteError,
     NotFoundError,
@@ -574,9 +575,9 @@ async def test_resume_emits_approval_resolved_with_decisions() -> None:
                 conversation_id=record.conversation_id,
                 user_id=_USER,
                 profile_id=_USER,
-                section='summary',
-                before_text='до',
-                after_text='после',
+                section='mcp_tool',
+                before_text='',
+                after_text='{"a": 1}',
                 rationale='r',
                 base_version=1,
                 proposal_hash=f'hash-{index}',
@@ -629,7 +630,7 @@ async def test_resume_emits_approval_resolved_with_decisions() -> None:
     # Act: worker захватывает resume и продолжает граф.
     await worker.tick()
 
-    # Assert: квитанция одна, без комментария и текстов CV, с решением по каждому id.
+    # Assert: квитанция одна, без комментария и правок, с решением по каждому id.
     journal = await coordinator.events_after(record.run_id)
     receipts = [event for event in journal if event.kind is EventKind.APPROVAL_RESOLVED]
     assert len(receipts) == 1
@@ -657,9 +658,9 @@ async def test_partial_batch_resume_does_not_emit_approval_resolved() -> None:
                 conversation_id=record.conversation_id,
                 user_id=_USER,
                 profile_id=_USER,
-                section='summary',
-                before_text='до',
-                after_text='после',
+                section='mcp_tool',
+                before_text='',
+                after_text='{"a": 1}',
                 rationale='r',
                 base_version=1,
                 proposal_hash=f'hash-{index}',
@@ -995,6 +996,7 @@ async def test_empty_steer_keeps_stream_and_clears_flag(
     assert executor.injected == []
     assert len(executor.requests) == 2
     assert executor.requests[-1].resume_from_checkpoint is True
+    assert executor.requests[-1].turn_prompt == 'Разбери задачу'
     assert await coordinator.is_steer_requested(record.run_id) is False
     stored = await coordinator.get(record.run_id)
     assert stored is not None
@@ -2719,3 +2721,132 @@ async def test_worker_propagates_gearshift_fields_to_stream_and_resume() -> None
     resume_request = resumer.requests[0]
     assert (resume_request.requested_model, resume_request.requested_reasoning) == ('auto', 'auto')
     assert resume_request.gearshift_gear == 'high'
+
+
+async def test_worker_passes_reject_message_to_resumer() -> None:
+    """Причина отклонения из resume_payload доходит до `Command(resume=...)`."""
+    # Arrange: пауза HITL с reject и комментарием.
+    coordinator, _runs, _events, _clock = _coordinator()
+    record = await _accepted(coordinator)
+    await coordinator.finish(record.run_id, status=RunStatus.AWAITING_DECISION)
+    await coordinator.requeue(
+        record.run_id,
+        decisions=[{'type': 'reject', 'message': 'Не подходит'}],
+    )
+    resumer = _Resumer([RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})])
+    worker = RunWorker(
+        runs=coordinator,
+        executor=_Executor([]),
+        resumer=resumer,
+        worker_id='worker-a',
+    )
+
+    # Act
+    await worker.tick()
+
+    # Assert
+    assert len(resumer.requests) == 1
+    assert resumer.requests[0].decisions == ({'type': 'reject', 'message': 'Не подходит'},)
+    finished = await coordinator.get(record.run_id)
+    assert finished is not None
+    assert finished.status is RunStatus.COMPLETED
+
+
+def test_resume_decisions_validates_contract_and_keeps_reject_message() -> None:
+    """Строгая проверка: только `type` и `message` у reject, без тихих пропусков."""
+    # Arrange / Act: валидные формы, включая approve без message и старый reject без message.
+    parsed = worker_execution._resume_decisions(
+        {
+            'decisions': [{'type': 'approve'}, {'type': 'reject', 'message': 'Не подходит'}],
+            'budget': {'usage': {'total_tokens': 1}, 'elapsed_sec': 1.0},
+        }
+    )
+    legacy = worker_execution._resume_decisions({'decisions': [{'type': 'reject'}]})
+
+    # Assert
+    assert parsed == ({'type': 'approve'}, {'type': 'reject', 'message': 'Не подходит'})
+    assert legacy == ({'type': 'reject'},)
+    invalid = (
+        ({'decisions': [{'type': 'approve', 'message': 'лишнее'}]}, 'decision_message_not_allowed'),
+        ({'decisions': [{'type': 'approve', 'extra': 1}]}, 'unknown_decision_field'),
+        ({'decisions': [{'type': 'reject', 'message': 1}]}, 'invalid_decision_message'),
+        (
+            {'decisions': [{'type': 'reject', 'message': 'x' * (MAX_DECISION_COMMENT_CHARS + 1)}]},
+            'decision_message_too_long',
+        ),
+        ({'decisions': [{'type': 'maybe'}]}, 'invalid_decision_type'),
+        ({'decisions': 'approve'}, 'invalid_decisions'),
+        ({'decisions': []}, 'decisions_empty'),
+        ({'decisions': [{'type': 'approve'}], 'extra': True}, 'unknown_payload_field'),
+        ({'decisions': [{'type': 'approve'}], 'budget': 'not-object'}, 'invalid_budget'),
+    )
+    for payload, reason in invalid:
+        with pytest.raises(worker_execution.ResumePayloadError) as raised:
+            worker_execution._resume_decisions(payload)
+        assert raised.value.reason == reason
+
+
+def test_checkpoint_resume_payload_requires_marker_and_known_fields() -> None:
+    """Checkpoint-resume проверяет маркер, бюджет и решения, не пропуская неизвестные поля."""
+    # Arrange / Act
+    worker_execution.checkpoint_resume_payload_valid(
+        {'checkpoint_resume': True, 'decisions': [{'type': 'approve'}], 'budget': {'elapsed_sec': 1.0}}
+    )
+
+    # Assert
+    invalid = (
+        ({'checkpoint_resume': 'yes'}, 'invalid_checkpoint_marker'),
+        ({'checkpoint_resume': True, 'extra': 1}, 'unknown_payload_field'),
+        ({'checkpoint_resume': True, 'decisions': 'approve'}, 'invalid_decisions'),
+    )
+    for payload, reason in invalid:
+        with pytest.raises(worker_execution.ResumePayloadError) as raised:
+            worker_execution.checkpoint_resume_payload_valid(payload)
+        assert raised.value.reason == reason
+
+
+async def test_worker_fails_invalid_resume_payload_without_side_effects() -> None:
+    """Повреждённый resume_payload закрывает запуск `runtime_contract` до вызова исполнителя."""
+    # Arrange
+    clear_log_context()
+    buf, _ = _capture_json_logs()
+    coordinator, _runs, _events, _clock = _coordinator()
+    record = await _accepted(coordinator)
+    claimed = await coordinator.claim(record.run_id, worker_id='worker-a')
+    assert claimed is not None
+    invalid = replace(
+        claimed,
+        resume_payload={'decisions': [{'type': 'approve', 'message': 'лишнее'}]},
+    )
+    resumer = _Resumer([RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})])
+    worker = RunWorker(
+        runs=coordinator,
+        executor=_Executor([]),
+        resumer=resumer,
+        worker_id='worker-a',
+        proposals=InMemoryProposalRepository(),
+    )
+
+    # Act
+    await worker.process(invalid)
+
+    # Assert: исполнитель не вызван, статус failed(runtime_contract), причины в логе.
+    assert resumer.requests == []
+    finished = await coordinator.get(record.run_id)
+    assert finished is not None
+    assert finished.status is RunStatus.FAILED
+    assert finished.error_code == 'runtime_contract'
+    journal = await coordinator.events_after(record.run_id)
+    assertions = [event for event in journal if event.kind is EventKind.APPROVAL_RESOLVED]
+    assert assertions == []
+    terminal = next(event for event in journal if event.kind is EventKind.RUN_TERMINAL)
+    assert terminal.payload['error']['code'] == 'runtime_contract'
+    record_log = next(
+        item
+        for item in _parse_json_lines(buf)
+        if item['message'] == 'resume_payload нарушает контракт: запуск не возобновлён'
+    )
+    assert record_log['level'] == 'WARNING'
+    assert record_log['run_id'] == record.run_id
+    assert record_log['code'] == 'runtime_contract'
+    assert record_log['reason'] == 'decision_message_not_allowed'

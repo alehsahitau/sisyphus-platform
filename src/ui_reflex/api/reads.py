@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING
 
 from starlette.responses import JSONResponse, Response
 
+from src.application.citations import MAX_CITATION_REF_CHARS
 from src.application.errors import InvalidCommandError
 from src.bootstrap import get_app_container
 from src.ui_reflex.api.auth import principal
 from src.ui_reflex.api.dto import (
+    serialize_citation_detail,
     serialize_conversation,
     serialize_conversation_fork,
     serialize_conversation_summary,
@@ -27,7 +29,12 @@ from src.ui_reflex.api.dto import (
     serialize_state,
 )
 from src.ui_reflex.api.errors import api_error_guard, application_error_response
-from src.ui_reflex.api.limits import DEFAULT_CONVERSATION_PAGE, DEFAULT_EVENT_PAGE, DEFAULT_RUN_PAGE
+from src.ui_reflex.api.limits import (
+    DEFAULT_CONVERSATION_PAGE,
+    DEFAULT_EVENT_PAGE,
+    DEFAULT_RUN_PAGE,
+    MAX_CITATION_KIND_CHARS,
+)
 from src.ui_reflex.api.view import build_view, capabilities_payload, etag_value, view_locale
 from src.ui_reflex.auth.http import error_response
 from src.ui_reflex.i18n import DEFAULT_LOCALE, translate_error
@@ -39,6 +46,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     'get_capabilities',
+    'get_citation_detail',
     'get_conversation_messages',
     'get_conversation_snapshot',
     'get_conversation_state',
@@ -101,6 +109,62 @@ async def get_capabilities(request: Request) -> Response:
     """`GET /capabilities`: версии, лимиты и фичи машинного контракта."""
     principal(request)
     return JSONResponse(capabilities_payload())
+
+
+def _citation_param(request: Request, name: str, *, limit: int) -> str:
+    """Прочитать обязательный query-параметр citation или отклонить форму.
+
+    Raises:
+        InvalidCommandError: Параметр отсутствует, передан повторно, пуст
+            либо длиннее `limit`.
+    """
+    values = request.query_params.getlist(name)
+    if not values:
+        raise InvalidCommandError(
+            f'Параметр {name} обязателен.',
+            details={'reason': 'missing_parameter', 'field': name},
+        )
+    if len(values) != 1:
+        raise InvalidCommandError(
+            f'Параметр {name} должен быть передан один раз.',
+            details={'reason': 'duplicate_parameter', 'field': name},
+        )
+    raw = values[0]
+    if len(raw) > limit:
+        raise InvalidCommandError(
+            f'Параметр {name} длиннее {limit} символов.',
+            details={'reason': 'parameter_too_long', 'field': name, 'limit': limit},
+        )
+    value = raw.strip()
+    if not value:
+        raise InvalidCommandError(
+            f'Параметр {name} не может быть пустым.',
+            details={'reason': 'empty_parameter', 'field': name},
+        )
+    return value
+
+
+@_read
+async def get_citation_detail(request: Request) -> Response:
+    """`GET /citations/detail`: owner-scoped детали источника citation.
+
+    Principal берётся только из проверенной сессии/Bearer; `user_id` и прочие
+    лишние query-параметры не читаются. Неизвестный, чужой или отсутствующий
+    источник возвращает `200 unavailable` через owner-scoped запрос, а не
+    `422`, чтобы не раскрывать существование записи.
+    """
+    actor = principal(request)
+    kind = _citation_param(request, 'kind', limit=MAX_CITATION_KIND_CHARS)
+    ref = _citation_param(request, 'ref', limit=MAX_CITATION_REF_CHARS)
+    detail = await get_app_container().get_citation_detail_query.execute(
+        user_id=actor.user_id,
+        kind=kind,
+        ref=ref,
+    )
+    return JSONResponse(
+        {'ok': True, 'citation': serialize_citation_detail(detail)},
+        headers={'Cache-Control': 'no-store'},
+    )
 
 
 @_read

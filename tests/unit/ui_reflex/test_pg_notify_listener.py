@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from reflex.istate.manager.memory import StateManagerMemory
 from reflex_base.session import SessionToken
 
 from src.infrastructure.config.listen_notify import ListenNotifyConfig
@@ -315,6 +316,25 @@ async def test_missing_secret_degrades_without_connect() -> None:
     assert notify_runtime.error_type() == 'missing_secret'
 
 
+async def test_explicit_empty_secret_overrides_env_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Явный пустой secret перекрывает APPLICATION_KEY — проба деградации не зависит от env."""
+    monkeypatch.setenv('APPLICATION_KEY', 'env-secret-for-test')
+    connector = _Connector([RuntimeError('не должно вызываться')])
+    listener = PgNotifyListener(
+        _app({}, {}),
+        config=_config(secret=''),
+        dsn=_DSN,
+        secret='',
+        connector=connector,
+    )
+
+    await listener.run()
+
+    assert connector.dsns == []
+    assert notify_runtime.status() == notify_runtime.STATUS_DEGRADED
+    assert notify_runtime.error_type() == 'missing_secret'
+
+
 async def test_connect_failure_retries_with_backoff_and_degrades(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -506,6 +526,197 @@ async def test_invalid_payload_is_ignored_and_listener_stays_alive() -> None:
         assert task.done() is False
     finally:
         await _cancel_task(task)
+
+
+async def test_dispatch_uses_cached_channel_without_repeated_state_lookups() -> None:
+    """Периодическая сверка и dispatch не перечитывают principal: канал берётся из кэша."""
+    app = _app({'tok-a': 'sid-a'}, {'tok-a': 'user-a'})
+    state_manager = app.state_manager
+    connection = _FakeConnection()
+    bus = WakeBus()
+    listener, _ = _listener(
+        app,
+        connection,
+        wake_bus=bus,
+        subscription_refresh_seconds=0.05,
+    )
+
+    task = asyncio.create_task(listener.run())
+    try:
+        channel_a = channel_for_user('user-a', _SECRET)
+        await _wait_until(lambda: f'LISTEN "{channel_a}"' in connection.texts)
+        assert state_manager.calls == ['tok-a']
+
+        await asyncio.sleep(0.12)
+        for index in range(3):
+            waiter = asyncio.create_task(bus.wait('tok-a', 1.0))
+            await asyncio.sleep(0)
+            connection.push(channel_a, encode_signal('run.status', entity_id=f'run-{index}'))
+            assert await asyncio.wait_for(waiter, 0.5) is True
+
+        assert state_manager.calls == ['tok-a']
+
+        notify_runtime.request_sync()
+        await _wait_until(lambda: len(state_manager.calls) == 2)
+        assert channel_for_user('user-a', _SECRET) == channel_a
+        assert [q for q in connection.texts if q.startswith('LISTEN')] == [f'LISTEN "{channel_a}"']
+        assert not any(q.startswith('UNLISTEN') for q in connection.texts)
+    finally:
+        await _cancel_task(task)
+
+
+async def test_new_token_is_resolved_on_reconcile_and_wakes() -> None:
+    """Новый активный токен добавляется в кэш один раз и получает пробуждение по своему каналу."""
+    tokens = {'tok-a': 'sid-a'}
+    principals = {'tok-a': 'user-a'}
+    app = _app(tokens, principals)
+    state_manager = app.state_manager
+    connection = _FakeConnection()
+    bus = WakeBus()
+    listener, _ = _listener(app, connection, wake_bus=bus)
+
+    task = asyncio.create_task(listener.run())
+    try:
+        channel_a = channel_for_user('user-a', _SECRET)
+        await _wait_until(lambda: f'LISTEN "{channel_a}"' in connection.texts)
+        tokens['tok-b'] = 'sid-b'
+        principals['tok-b'] = 'user-b'
+        channel_b = channel_for_user('user-b', _SECRET)
+        await _wait_until(lambda: f'LISTEN "{channel_b}"' in connection.texts)
+        assert state_manager.calls == ['tok-a', 'tok-b']
+
+        waiter_b = asyncio.create_task(bus.wait('tok-b', 1.0))
+        await asyncio.sleep(0)
+        connection.push(channel_b, encode_signal('run.status', entity_id='run-b'))
+        assert await asyncio.wait_for(waiter_b, 0.5) is True
+        assert state_manager.calls == ['tok-a', 'tok-b']
+    finally:
+        await _cancel_task(task)
+
+
+async def test_removed_token_leaves_cache_and_stops_receiving() -> None:
+    """Отключившийся токен удаляется из кэша, снимает LISTEN и не будится старым каналом."""
+    tokens = {'tok-a': 'sid-a', 'tok-b': 'sid-b'}
+    app = _app(tokens, {'tok-a': 'user-a', 'tok-b': 'user-b'})
+    state_manager = app.state_manager
+    connection = _FakeConnection()
+    bus = WakeBus()
+    listener, _ = _listener(app, connection, wake_bus=bus)
+
+    task = asyncio.create_task(listener.run())
+    try:
+        channel_a = channel_for_user('user-a', _SECRET)
+        channel_b = channel_for_user('user-b', _SECRET)
+        await _wait_until(
+            lambda: f'LISTEN "{channel_a}"' in connection.texts and f'LISTEN "{channel_b}"' in connection.texts
+        )
+        assert state_manager.calls == ['tok-a', 'tok-b']
+
+        tokens.pop('tok-b')
+        await _wait_until(lambda: f'UNLISTEN "{channel_b}"' in connection.texts)
+        assert state_manager.calls == ['tok-a', 'tok-b']
+
+        waiter_b = asyncio.create_task(bus.wait('tok-b', 0.05))
+        connection.push(channel_b, encode_signal('run.status', entity_id='run-b'))
+        assert await asyncio.wait_for(waiter_b, 0.5) is False
+
+        waiter_a = asyncio.create_task(bus.wait('tok-a', 1.0))
+        await asyncio.sleep(0)
+        connection.push(channel_a, encode_signal('run.status', entity_id='run-a'))
+        assert await asyncio.wait_for(waiter_a, 0.5) is True
+        assert state_manager.calls == ['tok-a', 'tok-b']
+    finally:
+        await _cancel_task(task)
+
+
+async def test_sync_request_revokes_principal_and_recalculates_cache() -> None:
+    """request_sync перечитывает principal: отозванный токен снимает канал и не будится."""
+    app = _app({'tok-a': 'sid-a'}, {'tok-a': 'user-a'})
+    state_manager = app.state_manager
+    connection = _FakeConnection()
+    bus = WakeBus()
+    listener, _ = _listener(app, connection, wake_bus=bus, subscription_refresh_seconds=5.0)
+
+    task = asyncio.create_task(listener.run())
+    try:
+        channel_a = channel_for_user('user-a', _SECRET)
+        await _wait_until(lambda: f'LISTEN "{channel_a}"' in connection.texts)
+        assert state_manager.calls == ['tok-a']
+
+        app.state_manager.principals['tok-a'] = ''
+        notify_runtime.request_sync()
+        await _wait_until(lambda: f'UNLISTEN "{channel_a}"' in connection.texts)
+        assert state_manager.calls == ['tok-a', 'tok-a']
+
+        waiter = asyncio.create_task(bus.wait('tok-a', 0.05))
+        connection.push(channel_a, encode_signal('run.status', entity_id='run-revoked'))
+        assert await asyncio.wait_for(waiter, 0.5) is False
+        assert state_manager.calls == ['tok-a', 'tok-a']
+    finally:
+        await _cancel_task(task)
+
+
+async def test_sync_request_interrupts_idle_wait_without_polling() -> None:
+    """request_sync будит ожидание notifies сразу, даже если idle-таймаут длинный."""
+    tokens = {'tok-a': 'sid-a'}
+    principals = {'tok-a': 'user-a'}
+    app = _app(tokens, principals)
+    connection = _FakeConnection(delay=5.0)
+    bus = WakeBus()
+    listener, _ = _listener(
+        app,
+        connection,
+        wake_bus=bus,
+        notify_timeout_seconds=5.0,
+        subscription_refresh_seconds=5.0,
+    )
+
+    task = asyncio.create_task(listener.run())
+    try:
+        channel_a = channel_for_user('user-a', _SECRET)
+        await _wait_until(lambda: f'LISTEN "{channel_a}"' in connection.texts)
+
+        tokens['tok-b'] = 'sid-b'
+        principals['tok-b'] = 'user-b'
+        channel_b = channel_for_user('user-b', _SECRET)
+        notify_runtime.request_sync()
+        await _wait_until(lambda: f'LISTEN "{channel_b}"' in connection.texts, wait_limit=1.5)
+    finally:
+        await _cancel_task(task)
+
+
+class _CountingMemoryStateManager(StateManagerMemory):
+    """StateManagerMemory со счётчиком get_state для проверки отсутствующих токенов."""
+
+    def __init__(self, principals: dict[str, Any]) -> None:
+        super().__init__(token_expiration=60, states=principals)
+        self.calls: list[str] = []
+
+    async def get_state(self, token: Any) -> Any:
+        self.calls.append(str(token.ident))
+        return await super().get_state(token)
+
+
+async def test_state_manager_memory_does_not_create_state_for_unknown_token() -> None:
+    """Токен без состояния в StateManagerMemory пропускается без get_state и без создания state."""
+    state_manager = _CountingMemoryStateManager({'tok-known': SimpleNamespace(user_id='user-a')})
+    app = SimpleNamespace(
+        event_namespace=SimpleNamespace(token_to_sid={'tok-known': 'sid-known', 'tok-unknown': 'sid-unknown'}),
+        state_manager=state_manager,
+        event_processor=_FakeProcessor(),
+    )
+    connection = _FakeConnection()
+    listener, _ = _listener(app, connection)
+
+    task = asyncio.create_task(listener.run())
+    try:
+        channel_a = channel_for_user('user-a', _SECRET)
+        await _wait_until(lambda: f'LISTEN "{channel_a}"' in connection.texts)
+        assert state_manager.calls == ['tok-known']
+        assert 'tok-unknown' not in state_manager.states
+    finally:
+        await _cancel_task(task)
+        await state_manager.close()
 
 
 async def test_connection_drop_clears_waiters_and_reconnects() -> None:

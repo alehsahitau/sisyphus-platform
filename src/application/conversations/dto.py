@@ -8,13 +8,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+from src.application.citations import citations_from_metadata
 
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from src.application.citations import Citation
     from src.application.events import RunStatus
 
 #: Роль автора сообщения. Другие роли в истории не хранятся.
@@ -141,6 +144,8 @@ class MessageRecord:
         caveat: Системная оговорка к ответу (`''`, если проверки выполнены).
         seq: Порядковый номер внутри разговора (выдаёт хранилище).
         created_at: Время записи.
+        metadata: Машинные метаданные сообщения (`citations`); без
+            пользовательского текста и PII.
     """
 
     conversation_id: str
@@ -151,6 +156,12 @@ class MessageRecord:
     caveat: str = ''
     seq: int = 0
     created_at: datetime | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def citations(self) -> tuple[Citation, ...]:
+        """Вернуть проверенные citations `metadata.citations` сообщения."""
+        return citations_from_metadata(self.metadata)
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,8 +186,12 @@ class ConversationForkView:
 
     Attributes:
         source_title: Заголовок исходного разговора на момент ветвления.
-        source_excerpt: Сжатый фрагмент финального ответа, от которого ветвятся.
-        message_count: Сколько сообщений исходного контекста перенесено в ветку.
+        source_excerpt: Выдержка для карточки: финальный ответ исходного запуска
+            в обычном ветвлении либо старый текст переписываемой реплики в
+            режиме `rewrite_last`.
+        message_count: Сколько сообщений исходного контекста перенесено в ветку:
+            по финальный ответ (включительно) либо строго до переписываемой
+            реплики пользователя.
         created_at: Время создания ветки.
     """
 
@@ -193,10 +208,14 @@ class ConversationForkRecord:
     Attributes:
         conversation_id: Новый разговор-ветка.
         source_conversation_id: Разговор-источник (только серверная сторона).
-        source_run_id: Запуск источника, чей финальный ответ стал срезом.
+        source_run_id: Запуск источника: в обычном ветвлении — чей финальный
+            ответ стал срезом; в `rewrite_last` — запуск переписываемой реплики
+            пользователя.
         source_title: Заголовок источника на момент ветвления.
-        source_excerpt: Первые ~280 символов ответа среза, пробелы сжаты.
-        context_messages: Нормализованный снимок `(role, content)` до среза.
+        source_excerpt: Первые ~280 символов выдержки с пробелами сжаты:
+            финальный ответ среза либо старый текст пользователя в `rewrite_last`.
+        context_messages: Нормализованный снимок `(role, content)`: по финальный
+            ответ включительно либо строго до переписываемой реплики пользователя.
         idempotency_key: Ключ повтора команды ветвления либо `None`.
         run_id: Запуск, созданный для первого хода ветки, если уже записан.
         created_at: Время создания записи.

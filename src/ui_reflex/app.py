@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 import reflex as rx
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
 from src.infrastructure.config.env import load_env_file
 
@@ -57,7 +57,6 @@ from src.ui_reflex.design.theme import (  # noqa: E402 - CSS-переменны�
 from src.ui_reflex.runtime.pg_notify_listener import (  # noqa: E402 - слушатель после загрузки `.env`
     build_pg_notify_listener,
 )
-from src.ui_reflex.workspace.components import workspace_page  # noqa: E402 - shell использует оба state
 from src.ui_reflex.workspace.navigation import (  # noqa: E402 - карта заголовков разделов
     CATCH_ALL_ROUTE,
     DEEPLINK_ROUTE_PATTERNS,
@@ -66,6 +65,26 @@ from src.ui_reflex.workspace.navigation import (  # noqa: E402 - карта за
     SECTION_ROUTES,
     SECTION_TITLES,
     SHARE_ROUTE_PATTERN,
+)
+from src.ui_reflex.workspace.pages.chat import (  # noqa: E402 - страницы после загрузки `.env`
+    chat_conversation_page,
+    chat_page,
+)
+from src.ui_reflex.workspace.pages.docs import docs_page  # noqa: E402 - страницы после загрузки `.env`
+from src.ui_reflex.workspace.pages.goals import goals_page  # noqa: E402 - страницы после загрузки `.env`
+from src.ui_reflex.workspace.pages.history import history_page  # noqa: E402 - страницы после загрузки `.env`
+from src.ui_reflex.workspace.pages.mcp import mcp_page  # noqa: E402 - страницы после загрузки `.env`
+from src.ui_reflex.workspace.pages.memory import memory_page  # noqa: E402 - страницы после загрузки `.env`
+from src.ui_reflex.workspace.pages.research import research_page  # noqa: E402 - страницы после загрузки `.env`
+from src.ui_reflex.workspace.pages.review import (  # noqa: E402 - страницы после загрузки `.env`
+    review_page,
+    review_proposal_page,
+)
+from src.ui_reflex.workspace.pages.settings import settings_page  # noqa: E402 - страницы после загрузки `.env`
+from src.ui_reflex.workspace.pages.today import (  # noqa: E402 - страницы после загрузки `.env`
+    catch_all_page,
+    root_page,
+    today_page,
 )
 from src.ui_reflex.workspace.state import WorkspaceState  # noqa: E402 - on_load рабочей области
 
@@ -243,6 +262,26 @@ _ROUTE_LOAD = [
     ActivityUiState.apply_default,
 ]
 
+#: Отдельная страница раздела: её модуль компилируется в свой route-чанк.
+_SECTION_PAGES: dict[str, Callable[[], rx.Component]] = {
+    'today': today_page,
+    'chat': chat_page,
+    'memory': memory_page,
+    'mcp': mcp_page,
+    'review': review_page,
+    'goals': goals_page,
+    'research': research_page,
+    'history': history_page,
+    'docs': docs_page,
+    'settings': settings_page,
+}
+
+#: Deep-link получает собственный callable в модуле своего раздела.
+_DEEPLINK_PAGES: dict[str, Callable[[], rx.Component]] = {
+    'chat': chat_conversation_page,
+    'review': review_proposal_page,
+}
+
 
 def _add_workspace_page(*, route: str, section: str) -> None:
     """Зарегистрировать маршрут workspace с заголовком и описанием раздела.
@@ -251,7 +290,7 @@ def _add_workspace_page(*, route: str, section: str) -> None:
     числе получателю ссылки.
     """
     app.add_page(
-        workspace_page,
+        _SECTION_PAGES[section],
         route=route,
         title=SECTION_TITLES[section],
         description=SECTION_DESCRIPTIONS[section],
@@ -289,7 +328,7 @@ for _section, _route in SECTION_ROUTES.items():
     _add_workspace_page(route=_route, section=_section)
 # Корень открывает «Сегодня», но живёт отдельным маршрутом от `/today`.
 app.add_page(
-    workspace_page,
+    root_page,
     route=ROOT_ROUTE,
     title=SECTION_TITLES['today'],
     description=SECTION_DESCRIPTIONS['today'],
@@ -307,7 +346,7 @@ app.add_page(
 # корень раздела не ставим, иначе адрес документа подменялся бы списком.
 for _section, _route in DEEPLINK_ROUTE_PATTERNS.items():
     app.add_page(
-        workspace_page,
+        _DEEPLINK_PAGES[_section],
         route=_route,
         title=SECTION_TITLES[_section],
         description=SECTION_DESCRIPTIONS[_section],
@@ -323,7 +362,7 @@ for _section, _route in DEEPLINK_ROUTE_PATTERNS.items():
     )
 # Неизвестный путь не отдаём 404: catch-all открывает «Сегодня» с объяснением.
 app.add_page(
-    workspace_page,
+    catch_all_page,
     route=CATCH_ALL_ROUTE,
     title=BRAND.name,
     description=BRAND.short_description,

@@ -27,6 +27,7 @@ from src.ui_reflex.projection.chat_common import (
 )
 from src.ui_reflex.projection.chat_format import (
     _ROW_STATUS_KEYS,
+    _action_kind,
     _action_label,
     _activity_summary,
     _announce_text,
@@ -37,6 +38,7 @@ from src.ui_reflex.projection.chat_format import (
     _outcome_detail,
     _outcome_row_status,
     _settle_detail,
+    _status_stage,
     _visible_rows,
 )
 
@@ -142,6 +144,7 @@ class _ChatActivityMixin:
                 'run_id': self.run_id,
                 **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
                 'tool': tool,
+                'kind': _action_kind(tool),
                 'label': _action_label(tool, 'running', self.locale, changes['server_label']),
                 'status': _ROW_RUNNING,
                 'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
@@ -238,6 +241,7 @@ class _ChatActivityMixin:
                 'run_id': self.run_id,
                 **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
                 'tool': tool,
+                'kind': _action_kind(tool),
                 'label': _action_label(tool, 'running', self.locale, server_label),
                 'status': _ROW_RUNNING,
                 'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
@@ -262,7 +266,14 @@ class _ChatActivityMixin:
         attempt = attempt or int(row['attempts'])
         row.update(
             {
-                'label': _action_label(tool, 'done' if status == _ROW_OK else 'failed', self.locale, server_label),
+                'label': _action_label(
+                    tool,
+                    _status_stage(status),
+                    self.locale,
+                    server_label,
+                    args_preview=row.get('args_preview', ''),
+                    result_preview=row.get('result_preview', ''),
+                ),
                 'status': status,
                 'status_label': _t(_ROW_STATUS_KEYS[status], self.locale),
                 'detail': _outcome_detail(outcome, error_code, self.locale),
@@ -307,6 +318,14 @@ class _ChatActivityMixin:
                 'preview_format': str(payload.get('preview_format') or 'text'),
             }
         )
+        row['label'] = _action_label(
+            str(row.get('tool') or ''),
+            _status_stage(str(row.get('status') or _ROW_RUNNING)),
+            self.locale,
+            str(row.get('server_label') or ''),
+            args_preview=row['args_preview'],
+            result_preview=row['result_preview'],
+        )
         self._refresh_activity()
 
     def _delegation_row(
@@ -347,6 +366,7 @@ class _ChatActivityMixin:
             'run_id': self.run_id,
             **_card_fields(is_subagent=True, subagent=str(payload.get('subagent') or ''), locale=self.locale),
             'tool': _DELEGATION_TOOL,
+            'kind': _action_kind(_DELEGATION_TOOL),
             'label': _action_label(_DELEGATION_TOOL, 'running', self.locale),
             'status': _ROW_RUNNING,
             'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),

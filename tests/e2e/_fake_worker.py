@@ -10,14 +10,17 @@ lease, пишет события в `app.run_events`, а UI читает жур�
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 from typing import TYPE_CHECKING
 
+from src.application.citation_refs import memory_citation_ref
 from src.application.events import EventKind, RunStatus, RuntimeEvent
 from src.application.runs.worker import RunWorker
 from src.bootstrap import bootstrap_app_container, setup_observability, shutdown_observability
 from src.infrastructure.config.env import load_env_file
+from src.infrastructure.persistence import PostgresRunMessageQueue
 from src.infrastructure.runtime import run_compatible
 
 if TYPE_CHECKING:
@@ -42,6 +45,37 @@ _HITL_PREFIX = 'hitl:'
 _FAIL_PREFIX = 'fail:'
 _FAIL_MESSAGE = 'E2E: провайдер недоступен.'
 
+#: Префикс деградации: терминальный `degraded` с машинной причиной и финальным
+#: ответом. Проверяет, что UI не улучшает `degraded` до `completed` и переживает reload.
+_DEGRADED_PREFIX = 'degraded:'
+_DEGRADED_REASON = 'token_budget'
+
+#: Префикс очереди/steer: долгий поток, в который E2E ставит сообщение и
+#: запрашивает немедленную доставку; FakeExecutor реализует `RunSteeringPort`.
+_STEER_QUEUE_PREFIX = 'steer_queue:'
+_STEER_SECONDS = float(os.getenv('SISYPHUS_E2E_STEER_SECONDS', '12'))
+_STEER_DELTA = 'e2e-steer: промежуточный ответ, работа ещё идёт; можно поставить сообщение в очередь. '
+_STEER_RESUMED_PREFIX = 'e2e-steer-ответ: '
+
+#: Префикс длинного треда: много дельт с паузой, чтобы E2E проверил ручную
+#: прокрутку вверх во время стрима и возврат к низу кнопкой.
+_LONG_THREAD_PREFIX = 'long_thread:'
+_LONG_CHUNKS = int(os.getenv('SISYPHUS_E2E_LONG_CHUNKS', '48'))
+_LONG_DELAY_SECONDS = float(os.getenv('SISYPHUS_E2E_LONG_DELAY_SECONDS', '0.18'))
+_LONG_CHUNK = (
+    'Потоковый ответ для проверки ручной прокрутки: строка {index} остаётся на месте, пока пользователь читает историю.'
+)
+_LONG_FINAL_PREFIX = 'e2e-long: завершено'
+
+#: Префикс сценария с несколькими инструментами и субагентом: проверяет
+#: группу шагов, карточку делегации и восстановление ленты после reload.
+_MULTI_TOOL_SUBAGENT_PREFIX = 'multi_tool_subagent:'
+_MULTI_TOOL_FINAL_PREFIX = 'e2e-subagent-ответ: '
+_MULTI_TOOL_SUBAGENT = 'reviewer'
+
+#: Префикс длинного следа: десять шагов, чтобы проверить раскрытие сверх лимита 8.
+_MANY_TOOLS_PREFIX = 'tools-many:'
+
 #: Префикс markdown-ответа: списки, таблица и fenced code для проверки rich-рендера.
 _MARKDOWN_PREFIX = 'markdown:'
 _MARKDOWN_ANSWER = (
@@ -60,6 +94,20 @@ _MARKDOWN_ANSWER = (
     '    return round(matched / total, 2)\n'
     '```\n'
 )
+
+#: Префикс ответа с citations памяти: все ссылки указывают на файлы памяти,
+#: а статус деталей сверяет owner-scoped резолвер по активной ревизии.
+_CITATION_PREFIX = 'citation:'
+_CITATION_FINAL = 'E2E: ответ с проверенными источниками.'
+_CITATION_PATH_ALPHA = 'notes/alpha.md'
+_CITATION_PATH_BETA = 'notes/beta.md'
+_CITATION_PATH_MISSING = 'notes/missing.md'
+_CITATION_PATH_FOREIGN = 'notes/foreign.md'
+_CITATION_REF_CONFIRMED = memory_citation_ref(_CITATION_PATH_ALPHA, 2)
+_CITATION_REF_CHANGED = memory_citation_ref(_CITATION_PATH_ALPHA, 1)
+_CITATION_REF_BETA = memory_citation_ref(_CITATION_PATH_BETA, 2)
+_CITATION_REF_MISSING = memory_citation_ref(_CITATION_PATH_MISSING, 1)
+_CITATION_REF_FOREIGN = memory_citation_ref(_CITATION_PATH_FOREIGN, 1)
 
 #: Нейтральное имя инструмента и аргументы: ProposalService создаёт
 #: `mcp_tool`-предложение без вложений, цитат и внешних зависимостей.
@@ -91,24 +139,73 @@ _CAPTURE_RESUME_REJECTED = 'Действие отклонено. Продолж�
 class FakeExecutor:
     """Сценарий успешного хода: дельты, финал и терминальный `completed`.
 
-    `slow:` держит запуск живым заданное время — на нём E2E проверяет reload
-    посреди исполнения и кооперативную отмену. `hitl:` создаёт durable-предложение
-    и переводит запуск в `awaiting_decision`: карточка и решение проверяются без
-    LLM, но через настоящую БД и worker-границу. Модель не вызывается.
+    Профили выбираются префиксом `prompt`, модель не вызывается:
+
+    - `slow:` — долгий `running` для reload и кооперативной отмены;
+    - `hitl:` — durable-предложение и пауза `awaiting_decision`;
+    - `fail:` — терминальный `failed` с безопасной причиной;
+    - `degraded:` — терминальный `degraded` с причиной `token_budget`;
+    - `steer_queue:` — долгий поток с очередью; `inject_messages` принимает
+      доставленные сообщения и второй `stream` завершает запуск с их текстом;
+    - `long_thread:` — длинный поток дельт для ручной прокрутки и кнопки «Вниз»;
+    - `multi_tool_subagent:` — несколько `tool.*` и `delegation.*` событий;
+    - `citation:` — ответ с citations файлов памяти;
+    - `tools-many:` — десять поисков памяти для свёрнутого окна и полного следа;
+    - `markdown:` — rich-markdown ответ: списки, таблица и fenced code;
+    - `tool:` / `tool-error:` и обычный текст — активность и успешный ход.
+
+    Модель не вызывается, все события проходят реальную границу worker/БД/журнала.
     """
 
     def __init__(self, *, proposals: ProposalService) -> None:
-        """Сохранить серверный сервис предложений для HITL-сценария."""
+        """Сохранить сервис предложений и буфер очереди для steer."""
         self._proposals = proposals
+        self._injected: dict[str, dict[str, str]] = {}
 
-    async def stream(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+    async def inject_messages(self, request: RunRequest, *, messages: tuple[tuple[str, str], ...]) -> int:
+        """Запомнить доставленные worker'ом сообщения очереди для продолжения хода."""
+        bucket = self._injected.setdefault(request.run_id, {})
+        added = 0
+        for message_id, text in messages:
+            if message_id not in bucket:
+                bucket[message_id] = text
+                added += 1
+        return added
+
+    async def stream(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:  # noqa: C901, PLR0911, PLR0912 - плоский диспетчер сценариев
         """Отдать события с небольшой паузой (UI должен увидеть поток)."""
         if _CAPTURE_UI:
             async for event in self._capture_events(request):
                 yield event
             return
+        if request.resume_from_checkpoint and not request.prompt:
+            injected = tuple(self._injected.pop(request.run_id, {}).values())
+            if injected:
+                async for event in self._steer_resumed_events(injected):
+                    yield event
+                return
         if request.prompt.startswith(_HITL_PREFIX):
             async for event in self._hitl_events(request):
+                yield event
+            return
+        if request.prompt.startswith(_STEER_QUEUE_PREFIX):
+            async for event in self._steer_queue_events(request):
+                yield event
+            return
+        if request.prompt.startswith(_LONG_THREAD_PREFIX):
+            async for event in self._long_thread_events(request):
+                yield event
+            return
+        if request.prompt.startswith(_MULTI_TOOL_SUBAGENT_PREFIX):
+            async for event in self._multi_tool_subagent_events(request):
+                yield event
+            return
+        if request.prompt.startswith(_CITATION_PREFIX):
+            async for event in self._citation_events():
+                yield event
+            return
+        if request.prompt.startswith(_MANY_TOOLS_PREFIX):
+            async for event in self._many_tools_events(request):
                 yield event
             return
         if request.prompt.startswith(_MARKDOWN_PREFIX):
@@ -130,6 +227,10 @@ class FakeExecutor:
                     'error': {'code': 'provider_unavailable', 'message': _FAIL_MESSAGE},
                 },
             )
+            return
+        if request.prompt.startswith(_DEGRADED_PREFIX):
+            async for event in self._degraded_events(request):
+                yield event
             return
         if request.prompt.startswith(('tool:', 'tool-error:')):
             failed = request.prompt.startswith('tool-error:')
@@ -186,6 +287,191 @@ class FakeExecutor:
         yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'e2e-'})
         await asyncio.sleep(0.05)
         yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'ответ'})
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'e2e-ответ: {request.prompt}'})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+    async def _degraded_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+        """Завершить ход с честной деградацией и машинной причиной."""
+        yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'e2e-degraded: '})
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'e2e-degraded-ответ: {request.prompt}'})
+        yield RuntimeEvent(
+            EventKind.RUN_TERMINAL,
+            {'status': RunStatus.DEGRADED.value, 'degraded_reason': _DEGRADED_REASON},
+        )
+
+    async def _steer_queue_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+        """Держать поток живым, пока тест ставит сообщение в очередь и просит доставку."""
+        yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': _STEER_DELTA})
+        await asyncio.sleep(_STEER_SECONDS)
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'e2e-ответ: {request.prompt}'})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+    async def _steer_resumed_events(self, texts: tuple[str, ...]) -> AsyncIterator[RuntimeEvent]:
+        """Продолжить запуск после `inject_messages` текстом доставленной очереди."""
+        text = f'{_STEER_RESUMED_PREFIX}{" | ".join(texts)}'
+        yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': text})
+        await asyncio.sleep(0.05)
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': text})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+    async def _long_thread_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+        """Стримить длинный ответ: лента переполняется, пока идёт поток."""
+        parts: list[str] = []
+        for index in range(1, _LONG_CHUNKS + 1):
+            chunk = f'{_LONG_CHUNK.format(index=index)}\n'
+            parts.append(chunk)
+            yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': chunk})
+            await asyncio.sleep(_LONG_DELAY_SECONDS)
+        yield RuntimeEvent(
+            EventKind.MESSAGE_FINAL,
+            {'text': f'{"".join(parts)}{_LONG_FINAL_PREFIX} ({request.prompt})'},
+        )
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+    async def _multi_tool_subagent_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+        """Собрать группу из двух инструментов и карточки субагента."""
+        steps = (
+            ('e2e-multi-tool-1', 'search_memory', 'memory', 'Найдено 2 подтверждённые записи.'),
+            ('e2e-multi-tool-2', 'web_search', 'web_search', 'Найдено 3 публичных источника.'),
+        )
+        for call_id, tool, affects, result_preview in steps:
+            yield RuntimeEvent(
+                EventKind.TOOL_START,
+                {
+                    'call_id': call_id,
+                    'tool': tool,
+                    'scope': 'root',
+                    'attempt': 1,
+                    'affects': affects,
+                    'server_label': '',
+                },
+            )
+            await asyncio.sleep(0.05)
+            yield RuntimeEvent(
+                EventKind.TOOL_RESULT,
+                {
+                    'call_id': call_id,
+                    'tool': tool,
+                    'scope': 'root',
+                    'attempt': 1,
+                    'outcome': 'ok',
+                    'duration_ms': 50,
+                    'error_code': '',
+                    'retry': 'none',
+                    'affects': affects,
+                    'server_label': '',
+                },
+            )
+            yield RuntimeEvent(
+                EventKind.TOOL_DETAIL,
+                {
+                    'call_id': call_id,
+                    'tool': tool,
+                    'args_preview': '{}',
+                    'result_preview': result_preview,
+                    'args_truncated': False,
+                    'result_truncated': False,
+                    'preview_format': 'text',
+                },
+            )
+        subagent_call = 'e2e-multi-subagent-1'
+        delegation = {'call_id': subagent_call, 'subagent': _MULTI_TOOL_SUBAGENT, 'scope': 'root'}
+        yield RuntimeEvent(EventKind.DELEGATION_START, delegation)
+        yield RuntimeEvent(
+            EventKind.DELEGATION_STATUS,
+            {'call_id': subagent_call, 'subagent': _MULTI_TOOL_SUBAGENT, 'status': 'running'},
+        )
+        yield RuntimeEvent(
+            EventKind.DELEGATION_REASONING,
+            {
+                'call_id': subagent_call,
+                'subagent': _MULTI_TOOL_SUBAGENT,
+                'text': 'Сверяю подтверждённые факты.',
+                'collapsed': True,
+            },
+        )
+        yield RuntimeEvent(
+            EventKind.DELEGATION_DELTA,
+            {'call_id': subagent_call, 'subagent': _MULTI_TOOL_SUBAGENT, 'text': 'Проверено: ', 'seq_in_agent': 0},
+        )
+        await asyncio.sleep(0.05)
+        yield RuntimeEvent(
+            EventKind.DELEGATION_DELTA,
+            {
+                'call_id': subagent_call,
+                'subagent': _MULTI_TOOL_SUBAGENT,
+                'text': 'два факта подтверждены.',
+                'seq_in_agent': 1,
+            },
+        )
+        yield RuntimeEvent(
+            EventKind.DELEGATION_STATUS,
+            {'call_id': subagent_call, 'subagent': _MULTI_TOOL_SUBAGENT, 'status': 'complete'},
+        )
+        yield RuntimeEvent(
+            EventKind.DELEGATION_RESULT,
+            {
+                'call_id': subagent_call,
+                'subagent': _MULTI_TOOL_SUBAGENT,
+                'scope': 'root',
+                'outcome': 'ok',
+                'duration_ms': 120,
+                'error_code': '',
+            },
+        )
+        yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': _MULTI_TOOL_FINAL_PREFIX})
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'{_MULTI_TOOL_FINAL_PREFIX}{request.prompt}'})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+    async def _citation_events(self) -> AsyncIterator[RuntimeEvent]:
+        """Вернуть ответ с citations файлов памяти для Evidence Drawer."""
+        yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'E2E: сверяю источники… '})
+        await asyncio.sleep(0.05)
+        citations = [
+            {'kind': 'memory', 'ref': _CITATION_REF_CONFIRMED, 'status': 'confirmed'},
+            {'kind': 'memory', 'ref': _CITATION_REF_BETA, 'status': 'confirmed'},
+            {'kind': 'memory', 'ref': _CITATION_REF_CHANGED, 'status': 'confirmed'},
+            {'kind': 'memory', 'ref': _CITATION_REF_MISSING, 'status': 'confirmed'},
+            {'kind': 'memory', 'ref': _CITATION_REF_FOREIGN, 'status': 'confirmed'},
+        ]
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _CITATION_FINAL, 'citations': citations})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
+    async def _many_tools_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+        """Десять поисков памяти: свёрнутое окно 8 строк и раскрытие полного следа."""
+        prefix = request.run_id[:8]
+        for index in range(10):
+            call_id = f'e2e-many-{prefix}-{index}'
+            yield RuntimeEvent(
+                EventKind.TOOL_START,
+                {'call_id': call_id, 'tool': 'search_memory', 'scope': 'root', 'attempt': 1, 'affects': 'memory'},
+            )
+            yield RuntimeEvent(
+                EventKind.TOOL_RESULT,
+                {
+                    'call_id': call_id,
+                    'tool': 'search_memory',
+                    'scope': 'root',
+                    'attempt': 1,
+                    'outcome': 'ok',
+                    'duration_ms': 10,
+                    'error_code': '',
+                    'retry': 'none',
+                    'affects': 'memory',
+                },
+            )
+            yield RuntimeEvent(
+                EventKind.TOOL_DETAIL,
+                {
+                    'call_id': call_id,
+                    'tool': 'search_memory',
+                    'args_preview': json.dumps({'query': f'запрос {index + 1}'}, ensure_ascii=False),
+                    'result_preview': f'Найдено записей: {index + 1}',
+                    'args_truncated': False,
+                    'result_truncated': False,
+                    'preview_format': 'json',
+                },
+            )
         yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'e2e-ответ: {request.prompt}'})
         yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
 
@@ -294,8 +580,6 @@ class FakeExecutor:
             action_index=0,
         )
         if proposal is None:
-            # Карточки нет — запуск не должен «висеть» в ожидании:
-            # честный типизированный сбой.
             yield RuntimeEvent(
                 EventKind.RUN_TERMINAL,
                 {
@@ -318,9 +602,10 @@ class FakeExecutor:
 class ScopedWorker(RunWorker):
     """Worker, который забирает только запуски E2E-пользователя.
 
-    Общая dev-БД может содержать чужие запуски; без фильтра фейковый исполнитель
-    «съел» бы их и записал фиктивный ответ в чужую историю. `reconcile_stale()`
-    тоже глобален, поэтому здесь он отключён: E2E не должен менять чужие runs.
+    Целевая БД может содержать чужие запуски (например, при ручной настройке
+    E2E на общую базу); без фильтра фейковый исполнитель «съел» бы их и записал
+    фиктивный ответ в чужую историю. `reconcile_stale()` тоже глобален, поэтому
+    здесь он отключён: E2E не должен менять чужие runs.
     """
 
     async def _reconcile_if_due(self) -> None:
@@ -350,9 +635,9 @@ class ScopedWorker(RunWorker):
 class FakeResumer:
     """Продолжение после HITL: финал по решениям без модели и сети.
 
-    Решение уже durable (`ResolveApprovalUseCase`), поэтому здесь важно только
-    провести журнал до терминала: без этого UI остался бы в `accepted` и не
-    показал, что запуск продолжился.
+    Решение уже durable, поэтому здесь важно только провести журнал до
+    терминала: без этого UI остался бы в `accepted` и не показал, что запуск
+    продолжился.
     """
 
     async def resume(self, request: ResumeRequest) -> AsyncIterator[RuntimeEvent]:
@@ -374,6 +659,8 @@ async def _main() -> int:
     # Без startup-maintenance: reconcile/TTL глобальны и не должны трогать чужие runs.
     container = await bootstrap_app_container()
     await setup_observability()
+    runtime = container.persistence_handle.postgres_runtime
+    run_messages = PostgresRunMessageQueue(pool=runtime.pool) if runtime is not None else None
     worker = ScopedWorker(
         runs=container.run_coordinator,
         executor=FakeExecutor(proposals=container.proposal_service),
@@ -382,6 +669,7 @@ async def _main() -> int:
         max_active_runs_per_user=container.run_execution_config.worker_max_active_runs_per_user,
         proposals=container.proposals,
         history=container.history,
+        run_messages=run_messages,
         poll_interval=0.2,
     )
     stop = asyncio.Event()

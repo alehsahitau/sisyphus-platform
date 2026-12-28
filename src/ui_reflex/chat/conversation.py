@@ -32,19 +32,25 @@ from src.ui_reflex.auth.routes import read_session_cookie
 from src.ui_reflex.auth.state import PrincipalState
 from src.ui_reflex.chat import (
     branch as chat_branch,
+    drafts as chat_drafts,
     feedback as chat_feedback,
     follow as chat_follow,
     fork_groups as chat_fork_groups,
     hitl as chat_hitl,
     models as chat_models,
     outbox as chat_outbox,
+    rewrite as chat_rewrite,
     steer_triage as chat_steer_triage,
     watch as chat_watch,
     watch_state as chat_watch_state,
 )
+from src.ui_reflex.chat.activity_state import ActivityTraceMixin, toggle_activity_trace
+from src.ui_reflex.chat.approval_forms import ApprovalFormsMixin
+from src.ui_reflex.chat.citation_state import CitationDrawerMixin
 from src.ui_reflex.chat.composer_actions import ComposerContextState
 from src.ui_reflex.chat.follow import BUSY_STATUSES
 from src.ui_reflex.chat.selection import ModelSelectionMixin
+from src.ui_reflex.chat.surface_hooks import SurfaceHooksMixin
 from src.ui_reflex.chat.watch_state import AttachOutcome, merge_history_rows
 from src.ui_reflex.chat.watcher import CONNECTED
 from src.ui_reflex.chat.wire import split_streaming_timeline, sync_text, sync_wire_timeline
@@ -79,27 +85,29 @@ _QUEUEABLE_STATUS_VALUES: frozenset[str] = frozenset(status.value for status in 
 
 
 class ConversationCore(
+    SurfaceHooksMixin,
+    ApprovalFormsMixin,
+    CitationDrawerMixin,
     chat_fork_groups.ForkGroupsMixin,
+    chat_rewrite.RewriteMixin,
     ModelSelectionMixin,
     ComposerContextState,
+    ActivityTraceMixin,
     rx.State,
     mixin=True,
 ):
     """Один диалог: проекция ленты, приём хода, HITL, очередь и отмена."""
 
-    @classmethod
-    def supports_fork(cls) -> bool:
-        """Умеет ли поверхность ответвлять диалог (виджет поддержки — нет)."""
-        return False
-
     #: Сообщения для оценок и очереди: backend-only, клиент рендерит `timeline`.
-    _messages: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
+    _messages: list[dict[str, Any]] = []  # noqa: RUF012 - backend-переменная
     #: Журнальные квитанции HITL: переживают ходы и пересобирают timeline.
     _receipts: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
     #: Сообщения, ждущие доставки в активный запуск (порядок очереди).
     outbox: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     #: Плоская лента сообщений и групп шагов: шаги идут перед ответом своего запуска.
     timeline: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    #: Черновики по разговорам: ключ — conversation_id, `'new'` — новый чат.
+    _drafts: dict[str, str] = {}  # noqa: RUF012 - backend-переменная
     #: Растущий текст потокового ответа: отдельно от ленты, чтобы не слать историю.
     streaming_text: str = ''
     #: Рассуждения потокового ответа: отдельно от ленты, полный текст — в проекции.
@@ -266,6 +274,21 @@ class ConversationCore(
         return resolve(key, self.locale)
 
     @rx.var
+    def outcome_run_id(self) -> str:
+        """`run_id` последнего показанного запуска для контекстных действий."""
+        if self._run_id:
+            return self._run_id
+        for item in reversed(self.timeline):
+            run_id = str(item.get('run_id') or '')
+            if run_id:
+                return run_id
+        for item in reversed(self._messages):
+            run_id = str(item.get('run_id') or '')
+            if run_id:
+                return run_id
+        return ''
+
+    @rx.var
     def status_label(self) -> str:
         """Человекочитаемый статус."""
         from src.ui_reflex.projection import run_status_label  # noqa: PLC0415 - проекция без цикла состояния
@@ -274,15 +297,23 @@ class ConversationCore(
 
     @rx.var
     def activity_hidden_label(self) -> str:
-        """Сколько строк сверх лимита: подпись на языке интерфейса."""
+        """Подпись раскрытия полного следа: сколько шагов всего."""
         if self.activity_hidden_count <= 0:
             return ''
-        return resolve('chat.activity.hidden', self.locale, count=self.activity_hidden_count)
+        total = len(self.activity) + self.activity_hidden_count
+        return resolve('chat.activity.hidden', self.locale, count=total)
+
+    @rx.event
+    async def toggle_activity_steps(self, run_id: str) -> Any:
+        """Раскрыть полный след шагов запуска или свернуть его."""
+        async for event in toggle_activity_trace(self, run_id):
+            yield event
 
     @rx.event
     def set_draft(self, value: str) -> None:
         """Обновить черновик (явный сеттер: в 0.11.0 неявных нет)."""
         self.draft = value
+        chat_drafts.store(self)
 
     @rx.event
     def dismiss_notice(self) -> None:
@@ -340,6 +371,9 @@ class ConversationCore(
             async for event in chat_branch.send_fork_prompt(self, container, prompt, user_id=user_id):
                 yield event
             return
+        if not await self._prepare_turn_conversation(container, user_id=user_id):
+            return
+        started_new_chat = not self._conversation_id
         self._ensure_conversation()
         if not self._pending_turn_key:
             # Параллельная доставка того же события получает тот же run: ключ
@@ -397,7 +431,9 @@ class ConversationCore(
         # Новый запуск этого клиента снова подтверждает наблюдение.
         self.connection_status = CONNECTED
         self._detached_notice = False
-        self.draft = ''
+        chat_drafts.clear_current(self)
+        if started_new_chat:
+            chat_drafts.clear_key(self, chat_drafts.DRAFT_NEW_KEY)
         await self._after_turn_accepted(container, user_id=user_id)
         _log.info('reflex: ход принят', extra={'run_id': record.run_id})
         yield type(self).follow_run
@@ -407,28 +443,13 @@ class ConversationCore(
             # запуска возвращает в ту же ленту, а не в пустой композер.
             yield redirect
 
-    async def _after_turn_accepted(self, container: Any, *, user_id: str) -> None:  # noqa: ARG002 - переопределяют наследники
-        """Хук после принятия хода; база ничего не догружает."""
-        return
-
-    def _post_turn_redirect(self, conversation_id: str) -> Any:  # noqa: ARG002 - переопределяют наследники
-        """Куда увести после хода; база не меняет адрес."""
-        return None
-
-    @rx.event
-    async def decide(self, proposal_id: str, decision: str) -> Any:
-        """Применить решение HITL и (когда batch решён) возобновить граф."""
-        if self.deciding:
-            # Повторный клик по карточке не должен отправлять второе решение.
-            return
-        self.deciding = True
-        try:
-            async for event in self._decide_impl(proposal_id, decision):
-                yield event
-        finally:
-            self.deciding = False
-
-    async def _decide_impl(self, proposal_id: str, decision: str) -> Any:
+    async def _decide_impl(
+        self,
+        proposal_id: str,
+        decision: str,
+        *,
+        comment: str = '',
+    ) -> Any:
         """Тело решения: вынесено, чтобы флаг `deciding` снимался всегда."""
         user_id = await self._principal()
         if user_id is None:
@@ -441,10 +462,13 @@ class ConversationCore(
             user_id=user_id,
             proposal_id=proposal_id,
             decision=decision,
+            comment=comment,
             locale=self.locale,
         )
         if result is None:
             return
+        self.record_approval_note(proposal_id, result)
+        self.clear_approval_forms()
         reply = approval_status_text(
             str(getattr(result, 'status_message', '') or ''),
             getattr(result, 'status_params', None),
@@ -672,6 +696,7 @@ class ConversationCore(
     def _reset_after_auth(self) -> None:
         """Сбросить проекцию и черновик без обращения к серверу."""
         self._reset_view()
+        self._drafts = {}
         self.locale = DEFAULT_LOCALE
         self.draft = ''
         self.model_options = []
@@ -844,6 +869,7 @@ class ConversationCore(
             cursor=self._cursor,
             run_id=self._run_id,
             assistant_index=self._assistant_index,
+            decision_notes={key: dict(value) for key, value in self._approval_notes.items()},
             logger=_log,
         )
 
@@ -870,8 +896,11 @@ class ConversationCore(
             self._activity_rows = [dict(item) for item in view._activity_rows]
         if view._activity_calls != self._activity_calls:
             self._activity_calls = {key: dict(value) for key, value in view._activity_calls.items()}
+        self.sync_activity_trace(view)
         self._cursor = view.cursor
         self._run_id = view.run_id
+        if view.decision_notes != self._approval_notes:
+            self._approval_notes = {key: dict(value) for key, value in view.decision_notes.items()}
         if is_terminal_run_status(view.status) and self.outbox:
             self.outbox = []
         self._assistant_index = view.assistant_index
@@ -889,6 +918,7 @@ class ConversationCore(
                 changed.append(name)
         if sync_wire_timeline(view, self):
             changed.append('timeline')
+        self.drop_resolved_approval_forms()
         if changed:
             _log.debug('reflex: состояние экрана обновлено', extra={'fields': changed})
         has_activity = bool(view.activity)
@@ -903,6 +933,7 @@ class ConversationCore(
 
     def _reset_view(self) -> None:
         """Очистить проекцию перед новым/загруженным разговором."""
+        chat_drafts.store(self)
         self._messages = []
         self._receipts = []
         self.timeline = []
@@ -910,9 +941,12 @@ class ConversationCore(
         self.streaming_reasoning = ''
         self.outbox = []
         self.approvals = []
+        self.reset_approval_forms()
+        self.reset_citation_drawer()
         self.steer_proposals = []
         self.steer_deciding = False
         chat_fork_groups.reset_fork_groups(self)
+        chat_rewrite.reset_rewrite(self)
         self.todos = []
         self.activity = []
         self.activity_groups = {}
@@ -921,6 +955,7 @@ class ConversationCore(
         self.activity_severity = 'idle'
         self.activity_announce = ''
         self.activity_hidden_count = 0
+        self.clear_activity_trace()
         self.has_activity = False
         self.answer_caveat = ''
         self._activity_rows = []
@@ -936,11 +971,7 @@ class ConversationCore(
         self._thread_id = ''
         self.selected_agent_id = ''
         chat_branch.clear_fork_draft(self)
-        self.branch_title = ''
-        self.branch_excerpt = ''
-        self.branch_count = 0
-        self.branch_created_at = ''
-        self.branch_created_at_iso = ''
+        chat_branch.clear_branch_card(self)
         self.reset_composer_context()
         self._principal_user_id = ''
         self._pending_turn_key = ''

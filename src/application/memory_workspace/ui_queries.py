@@ -230,7 +230,7 @@ class MemoryUiFacade:
                     )
                     for entry in ordered
                 )
-        inbox_count = len(await self._inbox.list_items(user_id)) if self._inbox is not None else 0
+        inbox_count = await self._inbox.count_pending(user_id) if self._inbox is not None else 0
         return MemoryOverview(
             enabled=True,
             curator_enabled=self._policy.curator_active,
@@ -257,7 +257,7 @@ class MemoryUiFacade:
         """
         service = self._require_enabled_service()
         normalized = self._normalize_path(path)
-        snapshot = await service.get_snapshot(user_id, revision)
+        snapshot = await service.get_snapshot(user_id, revision, paths=(normalized,))
         content = snapshot.files.get(normalized)
         if snapshot.revision is None or content is None:
             raise NotFoundError('Файл памяти не найден.')

@@ -36,6 +36,7 @@ from src.application.memory_workspace.ui_queries import (
 )
 from src.application.user_skills.dto import UserSkillFields
 from src.application.user_skills.service import UserSkillsService
+from src.domain.user_storage import memory_object_key
 from src.ui_reflex.projection import (
     memory_diff_rows,
     memory_file_row,
@@ -275,6 +276,55 @@ async def test_facade_controls_inbox_and_forget_all() -> None:
     assert len(skills) == 1
     assert saved.revision is not None
     assert content.objects  # скилл остался в хранилище после Forget All
+
+
+async def test_facade_overview_counts_pending_inbox_without_reading_content() -> None:
+    """Обзор получает счётчик pending из control plane и не читает тексты inbox из S3."""
+    # Arrange
+    facade, repository, content, policy = _real_facade()
+    inbox_service = MemoryInboxService(
+        repository=repository,
+        content=content,
+        policy=policy,
+        clock=lambda: _NOW,
+    )
+    first = await inbox_service.add_note(USER, 'Первая заметка')
+    second = await inbox_service.add_note(USER, 'Вторая заметка')
+    await inbox_service.mark_processed(USER, ids=[first.inbox_id], job_id=None)
+    content.read_calls.clear()
+
+    # Act
+    overview = await facade.overview(USER)
+    listed = await facade.list_inbox(USER)
+
+    # Assert
+    assert overview.inbox_count == 1
+    assert content.read_calls == [second.object_key]
+    assert [item.inbox_id for item in listed] == [str(second.inbox_id)]
+    assert listed[0].text == 'Вторая заметка'
+
+
+async def test_facade_read_file_reads_only_requested_key() -> None:
+    """Просмотр файла читает из S3 только запрошенный ключ ревизии."""
+    # Arrange
+    facade, _repository, content, _policy = _real_facade()
+    first = await facade.save_file(USER, path='MEMORY.md', content='Ядро', expected_revision=None)
+    saved = await facade.save_file(USER, path='notes/goals.md', content='Цели', expected_revision=first.revision)
+    content.read_calls.clear()
+
+    # Act
+    snapshot = await facade.read_file(USER, 'notes/goals.md')
+
+    # Assert
+    assert saved.revision is not None
+    assert snapshot.content == 'Цели'
+    assert snapshot.revision == saved.revision
+    assert content.read_calls == [memory_object_key(USER, saved.revision, 'notes/goals.md')]
+
+    content.read_calls.clear()
+    with pytest.raises(NotFoundError):
+        await facade.read_file(USER, 'notes/missing.md')
+    assert content.read_calls == []
 
 
 async def test_facade_skill_version_conflict_and_owner_isolation() -> None:

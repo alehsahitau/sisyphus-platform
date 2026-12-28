@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from src.application.approvals.dto import decision_resume_payload
 from src.application.errors import ForbiddenError, InvalidCommandError, NotFoundError
 from src.application.events import EventKind, RunStatus
 from src.application.runs.dto import ConversationRunState, ResumePlan, RunSnapshot, TerminalRun
@@ -307,7 +308,7 @@ class GetRunResumePlanQuery:
             decision = stored.get(proposal.proposal_id)
             if decision is None:
                 return None
-            decisions.append({'type': decision.decision})
+            decisions.append(decision_resume_payload(decision))
         return ResumePlan(run_id=run.run_id, conversation_id=run.conversation_id, decisions=tuple(decisions))
 
     async def execute_many(  # noqa: C901 - линейный батч-протокол планов продолжения
@@ -357,7 +358,7 @@ class GetRunResumePlanQuery:
                 if decision is None:
                     decisions = []
                     break
-                decisions.append({'type': decision.decision})
+                decisions.append(decision_resume_payload(decision))
             if decisions:
                 plans[run.run_id] = ResumePlan(
                     run_id=run.run_id,

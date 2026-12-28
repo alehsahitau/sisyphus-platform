@@ -16,9 +16,11 @@ import reflex as rx
 
 from src.ui_reflex.blocks.proposals import (
     action_row,
-    confirm_reject_button,
+    approval_consequence,
+    approval_reject_panel,
     decision_button,
     proposal_card,
+    secondary_decision_button,
     text_panel,
 )
 from src.ui_reflex.design.badges import status_badge
@@ -135,6 +137,11 @@ def _review_card(item: Any) -> rx.Component:
             align_items='stretch',
             width='100%',
         ),
+        approval_consequence(
+            item,
+            is_tool=item['kind'] == 'mcp_tool',
+            is_support=item['kind'] == 'support_issue',
+        ),
         spacing='4',
         style=surface_style(SURFACE_PANEL),
     )
@@ -172,15 +179,16 @@ def _review_card(item: Any) -> rx.Component:
                 icon='check',
                 attrs={'data-review-action': 'approve', 'data-proposal': item['proposal_id']},
             ),
-            confirm_reject_button(
-                t('workspace.review.reject'),
-                confirm_title=t('workspace.review.confirm_reject_title'),
-                confirm_text=t('workspace.review.confirm_reject_text'),
-                confirm_label=t('workspace.review.reject'),
-                on_confirm=WorkspaceState.decide_review(item['proposal_id'], 'reject'),
-                disabled=locked,
-                attrs={'data-review-action': 'reject', 'data-proposal': item['proposal_id']},
-                confirm_attrs={'data-review-action': 'reject-confirm'},
+            rx.cond(
+                RunsState.approval_reject_id == item['proposal_id'],
+                rx.fragment(),
+                secondary_decision_button(
+                    t('workspace.review.reject'),
+                    on_click=WorkspaceState.open_approval_reject(item['proposal_id']),
+                    disabled=locked,
+                    chrome='screen',
+                    attrs={'data-review-action': 'reject', 'data-proposal': item['proposal_id']},
+                ),
             ),
             rx.button(
                 t('workspace.review.back_to_chat'),
@@ -191,6 +199,23 @@ def _review_card(item: Any) -> rx.Component:
                 custom_attrs={'data-review-action': 'back-to-chat'},
             ),
             fill_width=True,
+        ),
+        rx.cond(
+            RunsState.approval_reject_id == item['proposal_id'],
+            approval_reject_panel(
+                item,
+                value=RunsState.approval_reject_comment,
+                error=RunsState.approval_reject_error,
+                on_change=WorkspaceState.set_approval_reject_comment,
+                on_confirm=WorkspaceState.submit_approval_reject(item['proposal_id']),
+                on_cancel=WorkspaceState.cancel_approval_reject,
+                disabled=locked,
+                confirm_label=t('workspace.review.reject'),
+                chrome='screen',
+                confirm_attrs={'data-review-action': 'reject-confirm', 'data-proposal': item['proposal_id']},
+                cancel_attrs={'data-review-action': 'reject-cancel', 'data-proposal': item['proposal_id']},
+            ),
+            rx.fragment(),
         ),
         rx.cond(conflict, _review_conflict(item)),
         spacing='4',
@@ -329,9 +354,31 @@ def _review_conflict(item: Any) -> rx.Component:
     return component
 
 
+def _review_reason(label: Any, value: Any) -> rx.Component:
+    """Причина отклонения в карточке решения: текст переносится, а не обрезается."""
+    component: rx.Component = rx.vstack(
+        rx.text(label, font_size=TYPE.meta, color=TOKENS.text_muted),
+        rx.text(
+            value,
+            font_size=TYPE.body_sm,
+            weight='medium',
+            color=TOKENS.text_primary,
+            white_space='normal',
+            overflow_wrap='anywhere',
+            width='100%',
+        ),
+        spacing='0',
+        align_items='start',
+        width='100%',
+        custom_attrs={'data-review-reason': 'true'},
+    )
+    return component
+
+
 def _review_resolved() -> rx.Component:
     """Уже принятое решение: статус из журнала, разговор и при необходимости resume."""
     decision = RunsState.review_decision
+    comment = decision.get('comment', '')
     component: rx.Component = rx.card(
         rx.vstack(
             rx.hstack(
@@ -351,6 +398,11 @@ def _review_resolved() -> rx.Component:
             ),
             _kv(t('workspace.review.decided_kind'), decision['kind_label']),
             _kv(t('workspace.review.decided_at'), decision['decided_at']),
+            rx.cond(
+                comment != '',
+                _review_reason(t('workspace.review.decided_reason_label'), comment),
+                rx.fragment(),
+            ),
             rx.hstack(
                 rx.cond(
                     decision['conversation_id'] != '',
@@ -429,6 +481,11 @@ def _review_content() -> rx.Component:
     component: rx.Component = rx.vstack(
         _review_head(),
         _notice(),
+        rx.cond(
+            RunsState.pending_limit_label != '',
+            rx.text(RunsState.pending_limit_label, font_size=TYPE.meta, color=TOKENS.text_muted),
+            rx.fragment(),
+        ),
         rx.cond(
             RunsState.has_review_items,
             rx.vstack(

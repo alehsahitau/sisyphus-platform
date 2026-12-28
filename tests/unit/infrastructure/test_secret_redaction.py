@@ -7,9 +7,12 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from src.agent_core.agents.middlewares.tool_error import format_safe_tool_error
 from src.application.events import EventKind, RuntimeEvent
 from src.application.secrets.run_context import current_run_secret_access, set_run_secret_access
+from src.domain.secrets_vault import MIN_SECRET_VALUE_CHARS
 from src.infrastructure.agent_runtime.executor_support import redacted_event, run_secret_scope
 from src.infrastructure.mcp.client import _bounded_structured, _sanitize_external_text
 from src.infrastructure.security.secret_redaction import (
@@ -26,6 +29,20 @@ from tests.support.secrets import build_test_secrets_service
 
 _SECRET = 'sk-boundary-secret-value'
 _OTHER = 'mcp-token-abcdef'
+
+
+@pytest.mark.parametrize('length', [1, 3, 4, 11, 12, 15, 20])
+def test_secret_redactor_threshold_matches_vault_minimum(length: int) -> None:
+    """Редактор отслеживает ровно те значения, которые Secret Vault принимает."""
+    value = ('abcdefghijklmnopqrstuvwxyz' * 2)[:length]
+    redactor = SecretRedactor([value])
+
+    if length < MIN_SECRET_VALUE_CHARS:
+        assert not redactor
+        assert redactor.redact(f'[{value}]') == f'[{value}]'
+    else:
+        assert redactor
+        assert redactor.redact(f'[{value}]') == f'[{REDACTED_SECRET}]'
 
 
 def test_secret_redactor_masks_known_values_and_nested_structures() -> None:

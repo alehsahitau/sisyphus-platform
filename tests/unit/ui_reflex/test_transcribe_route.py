@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -13,13 +14,14 @@ from httpx import ASGITransport, AsyncClient
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
 from src.application.errors import SpeechRejectedError, SpeechUnavailableError
+from src.application.speech.service import SpeechTranscriptionService, TranscriptionAdmissionGate
 from src.infrastructure.logging import clear_log_context
 from src.ui_reflex.auth import routes as auth_routes
 from src.ui_reflex.auth.routes import CSRF_HEADER, SESSION_COOKIE, auth_app
 from src.ui_reflex.i18n import CATALOGS
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Sequence
 
     from starlette.types import Message, Scope
 
@@ -38,8 +40,24 @@ def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('src.ui_reflex.runtime.framework_config._EFFECTIVE_ORIGINS', ('https://app.example',))
 
 
+@pytest.fixture(autouse=True)
+def _fresh_transcription_gate() -> None:
+    """Слоты распознавания живут на приложении: изолируем тесты друг от друга."""
+    auth_app.state.transcription_gate = TranscriptionAdmissionGate()
+
+
+class _ScriptedTranscriber:
+    """Транскрайбер-двойник: делегирует вызов переданной функции."""
+
+    def __init__(self, transcribe: Callable[..., str]) -> None:
+        self._transcribe = transcribe
+
+    def transcribe(self, audio: bytes, *, content_type: str) -> str:
+        return self._transcribe(audio, content_type=content_type)
+
+
 def _container(*, transcribe: Any, resolve: Any = None, max_audio_bytes: int = 1024) -> Any:
-    """Fake-контейнер: сессия и транскрайбер без PostgreSQL и модели."""
+    """Fake-контейнер: сессия и реальный сервис со слотом без PostgreSQL и модели."""
 
     async def _resolve(token: str) -> Any:
         del token
@@ -50,8 +68,8 @@ def _container(*, transcribe: Any, resolve: Any = None, max_audio_bytes: int = 1
 
     return SimpleNamespace(
         auth_service=SimpleNamespace(resolve=resolve or _resolve),
-        transcription_service=SimpleNamespace(
-            transcribe=transcribe,
+        transcription_service=SpeechTranscriptionService(
+            transcriber=_ScriptedTranscriber(transcribe),
             max_audio_bytes=max_audio_bytes,
         ),
     )
@@ -196,23 +214,13 @@ async def test_transcribe_uses_instance_status_even_for_known_code(monkeypatch: 
     assert response.json()['code'] == 'too_long'
 
 
-async def _post_transcribe_asgi(
+async def _post_transcribe_raw(
     *,
     chunks: Sequence[bytes],
-    declared_length: int | None,
-    monkeypatch: pytest.MonkeyPatch,
-    transcriber_calls: list[str],
+    declared_length: int | None = None,
+    receive_calls: list[int] | None = None,
 ) -> tuple[int, dict[str, str], dict[str, Any]]:
     """Выполнить POST `/api/transcribe` напрямую в ASGI с управляемым потоком."""
-
-    def _transcribe(*_: Any, **__: Any) -> str:
-        transcriber_calls.append('called')
-        return 'текст'
-
-    monkeypatch.setattr(
-        auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe, max_audio_bytes=16)
-    )
-
     raw_headers: list[tuple[bytes, bytes]] = [
         (b'origin', b'https://app.example'),
         (CSRF_HEADER.encode(), b'1'),
@@ -238,6 +246,8 @@ async def _post_transcribe_asgi(
     pending = list(chunks)
 
     async def _receive() -> Message:
+        if receive_calls is not None:
+            receive_calls.append(1)
         if not pending:
             return {'type': 'http.disconnect'}
         chunk = pending.pop(0)
@@ -253,6 +263,25 @@ async def _post_transcribe_asgi(
     body = b''.join(message.get('body', b'') for message in sent if message['type'] == 'http.response.body')
     headers = {name.decode('latin-1').lower(): value.decode('latin-1') for name, value in start.get('headers', [])}
     return int(start['status']), headers, json.loads(body)
+
+
+async def _post_transcribe_asgi(
+    *,
+    chunks: Sequence[bytes],
+    declared_length: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+    transcriber_calls: list[str],
+) -> tuple[int, dict[str, str], dict[str, Any]]:
+    """Выполнить POST `/api/transcribe` с подменённым контейнером."""
+
+    def _transcribe(*_: Any, **__: Any) -> str:
+        transcriber_calls.append('called')
+        return 'текст'
+
+    monkeypatch.setattr(
+        auth_routes, 'get_app_container', lambda: _container(transcribe=_transcribe, max_audio_bytes=16)
+    )
+    return await _post_transcribe_raw(chunks=chunks, declared_length=declared_length)
 
 
 @pytest.mark.parametrize(
@@ -343,3 +372,102 @@ async def test_transcribe_unexpected_error_returns_503_with_log(monkeypatch: pyt
     assert len(records) == 1
     assert records[0]['level'] == 'ERROR'
     assert records[0]['error_type'] == 'RuntimeError'
+
+
+async def test_transcribe_rejects_second_concurrent_request_before_reading_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Занятый слот даёт быстрый 429 с Retry-After; второе тело не читается."""
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    class _BlockingTranscriber:
+        def transcribe(self, audio: bytes, *, content_type: str) -> str:
+            del audio
+            calls.append(content_type)
+            started.set()
+            assert release.wait(timeout=5)
+            return 'готово'
+
+    service = SpeechTranscriptionService(transcriber=_BlockingTranscriber(), max_audio_bytes=1024)
+    gate = auth_app.state.transcription_gate
+    assert isinstance(gate, TranscriptionAdmissionGate)
+
+    async def _resolve(_token: str) -> Any:
+        return SimpleNamespace(user_id='user-1', locale='ru')
+
+    container = SimpleNamespace(
+        auth_service=SimpleNamespace(resolve=_resolve),
+        transcription_service=service,
+    )
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: container)
+
+    # Arrange: первый запрос уже читает тело и держит слот в инференсе.
+    first_task = asyncio.create_task(_post_transcribe_raw(chunks=[b'audio'], declared_length=5))
+    assert await asyncio.to_thread(started.wait, 2), 'первый запрос не дошёл до распознавания'
+
+    # Act: два запроса приходят, пока слот занят.
+    rejected_receives: list[list[int]] = [[], []]
+    rejected = await asyncio.gather(
+        _post_transcribe_raw(chunks=[b'x' * 16], declared_length=16, receive_calls=rejected_receives[0]),
+        _post_transcribe_raw(chunks=[b'y' * 16], declared_length=16, receive_calls=rejected_receives[1]),
+    )
+
+    # Assert: отказ до чтения тела, слот не освобождён отклонёнными запросами.
+    for status, headers, payload in rejected:
+        assert status == 429
+        assert payload == {
+            'ok': False,
+            'code': 'too_many_attempts',
+            'message': CATALOGS['en']['errors.too_many_attempts'],
+            'retry_after_seconds': gate.busy_retry_after_seconds,
+        }
+        assert headers['retry-after'] == str(gate.busy_retry_after_seconds)
+        assert headers['cache-control'] == 'no-store'
+        assert headers['connection'] == 'close'
+    assert rejected_receives == [[], []]
+    assert calls == ['audio/webm']
+    assert gate.active == 1
+
+    # Assert: после освобождения слота первый и следующий запросы проходят.
+    release.set()
+    first_status, _, first_payload = await asyncio.wait_for(first_task, timeout=5)
+    assert first_status == 200
+    assert first_payload == {'ok': True, 'text': 'готово'}
+    assert gate.active == 0
+
+    next_status, _, next_payload = await _post_transcribe_raw(chunks=[b'audio'], declared_length=5)
+    assert next_status == 200
+    assert next_payload == {'ok': True, 'text': 'готово'}
+    assert calls == ['audio/webm', 'audio/webm']
+
+
+async def test_transcribe_releases_slot_after_rejected_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отказ по размеру освобождает слот: следующий обычный запрос проходит."""
+
+    def _transcribe(audio: bytes, *, content_type: str) -> str:
+        del audio, content_type
+        return 'текст'
+
+    service = SpeechTranscriptionService(transcriber=_ScriptedTranscriber(_transcribe), max_audio_bytes=16)
+
+    async def _resolve(_token: str) -> Any:
+        return SimpleNamespace(user_id='user-1', locale='ru')
+
+    container = SimpleNamespace(
+        auth_service=SimpleNamespace(resolve=_resolve),
+        transcription_service=service,
+    )
+    monkeypatch.setattr(auth_routes, 'get_app_container', lambda: container)
+
+    rejected, _, rejected_payload = await _post_transcribe_raw(chunks=[b'x' * 32], declared_length=32)
+    accepted, _, accepted_payload = await _post_transcribe_raw(chunks=[b'audio'], declared_length=5)
+
+    assert rejected == 413
+    assert rejected_payload['code'] == 'too_large'
+    assert accepted == 200
+    assert accepted_payload == {'ok': True, 'text': 'текст'}
+    gate = auth_app.state.transcription_gate
+    assert isinstance(gate, TranscriptionAdmissionGate)
+    assert gate.active == 0

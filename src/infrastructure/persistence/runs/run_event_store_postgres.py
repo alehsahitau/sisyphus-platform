@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from src.infrastructure.persistence.runs.run_store_postgres import (
+from src.infrastructure.persistence.runs.run_store_support import (
     _json,
     _log,
     _to_event,
@@ -148,6 +148,29 @@ class PostgresRunEventStore:
                  LIMIT %s
                 """,
                 (run_id, after_seq, limit),
+            )
+            rows = await cur.fetchall()
+        return [_to_event(row) for row in rows]
+
+    async def events_by_kind(
+        self,
+        *,
+        run_id: str,
+        kind: EventKind,
+        after_seq: int = -1,
+        limit: int = 500,
+    ) -> list[RunEventRecord]:
+        """Вернуть события вида с `seq > after_seq` по возрастанию (bounded)."""
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT run_id, seq, event_id, kind, schema_version, payload
+                  FROM app.run_events
+                 WHERE run_id = %s AND kind = %s AND seq > %s
+                 ORDER BY seq
+                 LIMIT %s
+                """,
+                (run_id, str(kind), after_seq, limit),
             )
             rows = await cur.fetchall()
         return [_to_event(row) for row in rows]

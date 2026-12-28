@@ -533,6 +533,16 @@ class PostgresMemoryWorkspaceRepository:
                 )
             return [_to_inbox(row) for row in await cur.fetchall()]
 
+    async def count_pending_for_user(self, *, user_id: str) -> int:
+        """Посчитать pending-заметки владельца без чтения текста из S3."""
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT count(*) AS n FROM app.memory_inbox WHERE user_id = %s AND status = 'pending'",
+                (user_id,),
+            )
+            row = await cur.fetchone()
+            return int(row['n']) if row is not None else 0
+
     async def get_inbox_item(self, *, user_id: str, inbox_id: UUID) -> MemoryInboxItem | None:
         """Вернуть заметку владельца или `None`."""
         async with self._pool.connection() as conn, conn.cursor() as cur:

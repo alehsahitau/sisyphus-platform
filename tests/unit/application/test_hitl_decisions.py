@@ -297,7 +297,7 @@ async def test_batch_decisions_read_all_decisions_in_one_query(count: int) -> No
     result = await stack.resolve.execute(actor_user_id=_USER, proposal_id=proposal_ids[-1], decision='reject')
 
     # Assert: одно пакетное чтение; одиночное — только проверка самой карточки.
-    assert result.resume_decisions == ({'type': 'reject'},) * count
+    assert result.resume_decisions == ({'type': 'reject', 'message': ''},) * count
     assert counting.batch_calls == [proposal_ids]
     assert counting.single_calls == [proposal_ids[-1]]
 
@@ -315,3 +315,102 @@ async def test_get_decisions_returns_only_recorded_proposals() -> None:
     # Assert: ключи — только решённые; решение первой карточки доступно.
     assert set(decisions) == {proposal_ids[0]}
     assert decisions[proposal_ids[0]].decision == 'reject'
+
+
+async def test_batch_decisions_include_reject_message_only_for_reject() -> None:
+    """Reject несёт message из комментария, approve — без message."""
+    # Arrange
+    stack = await _stack()
+    first, second = await _propose_batch(stack, batch_id='batch-message', count=2)
+    await stack.resolve.execute(actor_user_id=_USER, proposal_id=first, decision='approve')
+
+    # Act
+    result = await stack.resolve.execute(
+        actor_user_id=_USER,
+        proposal_id=second,
+        decision='reject',
+        comment='Не подходит',
+    )
+
+    # Assert
+    assert result.resume_decisions == (
+        {'type': 'approve'},
+        {'type': 'reject', 'message': 'Не подходит'},
+    )
+
+
+@pytest.mark.parametrize(
+    ('decision', 'edited', 'reason'),
+    [
+        ('approve', 'Мой текст', 'edited_after_text_not_allowed'),
+        ('reject', 'Мой текст', 'edited_after_text_not_allowed'),
+        ('approve', '   ', 'edited_after_text_empty'),
+        ('reject', '   ', 'edited_after_text_not_allowed'),
+    ],
+)
+async def test_edited_text_is_rejected_for_platform_proposals(decision: str, edited: str, reason: str) -> None:
+    """Платформенные предложения не редактируются: правка отклоняется до записи решения."""
+    # Arrange
+    stack = await _stack()
+    proposal_id = await _propose(stack)
+
+    # Act
+    with pytest.raises(InvalidCommandError) as raised:
+        await stack.resolve.execute(
+            actor_user_id=_USER,
+            proposal_id=proposal_id,
+            decision=decision,
+            edited_after_text=edited,
+        )
+
+    # Assert
+    assert raised.value.details['reason'] == reason
+    assert await stack.proposals.get_decision(proposal_id) is None
+
+
+async def test_edited_text_non_string_is_rejected_before_transaction() -> None:
+    """Нестроковый edited_after_text — ошибка формы без решения и мутации."""
+    # Arrange
+    stack = await _stack()
+    proposal_id = await _propose(stack)
+
+    # Act
+    with pytest.raises(InvalidCommandError) as raised:
+        await stack.resolve.execute(
+            actor_user_id=_USER,
+            proposal_id=proposal_id,
+            decision='approve',
+            edited_after_text=1,  # ty: ignore[invalid-argument-type]
+        )
+
+    # Assert
+    assert raised.value.details['reason'] == 'invalid_field'
+    assert await stack.proposals.get_decision(proposal_id) is None
+
+
+async def test_repeat_with_different_edited_text_is_rejected_without_new_decision() -> None:
+    """Сохранённое решение с правкой не подменяется повтором с другим текстом."""
+    # Arrange
+    stack = await _stack()
+    proposal_id = await _propose(stack)
+    stored = Decision(
+        decision_id='dec-legacy',
+        proposal_id=proposal_id,
+        actor_id=_USER,
+        decision='approve',
+        comment='',
+        edited_after_text='Старый текст',
+        created_at=stack.clock(),
+    )
+    await stack.proposals.decide(decision=stored, now=stack.clock())
+
+    # Act
+    with pytest.raises(AlreadyResolvedError) as raised:
+        await stack.resolve.execute(actor_user_id=_USER, proposal_id=proposal_id, decision='approve')
+
+    # Assert
+    assert raised.value.details['reason'] == 'edited_after_text_mismatch'
+    decision = await stack.proposals.get_decision(proposal_id)
+    assert decision is not None
+    assert decision.decision_id == 'dec-legacy'
+    assert decision.edited_after_text == 'Старый текст'

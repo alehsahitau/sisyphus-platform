@@ -40,6 +40,10 @@ from src.application.errors import (
 )
 from src.application.identity.password_reset import safe_next_path
 from src.application.runs.policy import WORKER_LOCK_KEY
+from src.application.speech.service import (
+    DEFAULT_MAX_CONCURRENT_TRANSCRIPTIONS,
+    TranscriptionAdmissionGate,
+)
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger, log_context
 from src.ui_reflex.api.router import get_api_app
@@ -665,13 +669,26 @@ async def _read_audio_body(request: Request, limit: int) -> bytes:
     )
 
 
+def _transcription_gate(request: Request) -> TranscriptionAdmissionGate:
+    """Вернуть слот распознавания экземпляра приложения."""
+    gate = getattr(request.app.state, 'transcription_gate', None)
+    if isinstance(gate, TranscriptionAdmissionGate):
+        return gate
+    # Приложение собрано в обход `build_auth_app`: слот создаётся лениво один раз.
+    gate = TranscriptionAdmissionGate(max_concurrent=DEFAULT_MAX_CONCURRENT_TRANSCRIPTIONS)
+    request.app.state.transcription_gate = gate
+    return gate
+
+
 @csrf_protected
 async def _transcribe(request: Request) -> Response:  # noqa: PLR0911 - у каждого класса отказа свой HTTP-статус
     """Распознать голосовую запись владельца сессии и вернуть текст.
 
     Роут только читает запись и ничего не пишет: аудио живёт в памяти одного
     запроса, текст попадает в поле ввода и уходит агенту лишь после отправки.
-    Инференс блокирует поток, поэтому выполняется в рабочем потоке.
+    Инференс блокирует поток, поэтому выполняется в рабочем потоке. Занятый
+    слот распознавания отклоняет запрос до чтения тела, чтобы в памяти не
+    копились многомегабайтные буферы и потоки в очереди.
     """
     container = get_app_container()
     token = read_session_cookie(request.headers.get('cookie') or '')
@@ -684,62 +701,90 @@ async def _transcribe(request: Request) -> Response:  # noqa: PLR0911 - у ка�
         _log.warning('речь: запрос без действующей сессии')
         return localized_error_response(request.scope, 401, 'unauthenticated')
     locale = str(getattr(principal, 'locale', '') or '')
+    gate = _transcription_gate(request)
     with _auth_log_context(principal.user_id):
         transcriber = container.transcription_service
         limit = transcriber.max_audio_bytes
-        try:
-            audio = await _read_audio_body(request, limit)
-            text = await anyio.to_thread.run_sync(
-                functools.partial(transcriber.transcribe, audio, content_type=request.headers.get('content-type') or '')
-            )
-        except PayloadTooLargeError as exc:
+        if not gate.try_acquire():
+            retry_after = gate.busy_retry_after_seconds
             _log.warning(
-                'речь: запись превысила лимит',
+                'речь: распознавание уже выполняется',
                 extra={
-                    'code': 'too_large',
-                    'http_status': 413,
-                    'stage': exc.stage,
-                    'size_bytes': exc.size,
-                    'content_type': request.headers.get('content-type', ''),
+                    'code': 'too_many_attempts',
+                    'http_status': 429,
+                    'retry_after_seconds': retry_after,
                 },
             )
+            # Тело не прочитано: закрываем соединение, чтобы его байты не
+            # остались в keep-alive и не заняли память после отказа.
             return localized_error_response(
                 request.scope,
-                413,
-                'too_large',
+                429,
+                'too_many_attempts',
+                retry_after=retry_after,
                 connection_close=True,
                 principal_locale=locale,
             )
-        except SpeechUnavailableError:
-            _log.warning('речь: распознавание недоступно')
-            return localized_error_response(
-                request.scope,
-                503,
-                'speech_unavailable',
-                principal_locale=locale,
-            )
-        except SpeechRejectedError as exc:
-            # Статус отказа задаёт контракт исключения (IO-блок заполняет
-            # instance `http_status` по коду записи), локальной карты нет.
-            status = int(getattr(exc, 'http_status', 422))
-            _log.warning(
-                'речь: запись отклонена',
-                extra={'code': exc.code, 'content_type': request.headers.get('content-type', '')},
-            )
-            return localized_error_response(
-                request.scope,
-                status,
-                exc.code,
-                principal_locale=locale,
-            )
-        except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
-            _log.error('речь: распознавание не выполнено', extra={'error_type': type(exc).__name__}, exc_info=True)
-            return localized_error_response(
-                request.scope,
-                503,
-                'speech_unavailable',
-                principal_locale=locale,
-            )
+        try:
+            try:
+                audio = await _read_audio_body(request, limit)
+                text = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        transcriber.transcribe,
+                        audio,
+                        content_type=request.headers.get('content-type') or '',
+                    )
+                )
+            except PayloadTooLargeError as exc:
+                _log.warning(
+                    'речь: запись превысила лимит',
+                    extra={
+                        'code': 'too_large',
+                        'http_status': 413,
+                        'stage': exc.stage,
+                        'size_bytes': exc.size,
+                        'content_type': request.headers.get('content-type', ''),
+                    },
+                )
+                return localized_error_response(
+                    request.scope,
+                    413,
+                    'too_large',
+                    connection_close=True,
+                    principal_locale=locale,
+                )
+            except SpeechUnavailableError:
+                _log.warning('речь: распознавание недоступно')
+                return localized_error_response(
+                    request.scope,
+                    503,
+                    'speech_unavailable',
+                    principal_locale=locale,
+                )
+            except SpeechRejectedError as exc:
+                # Статус отказа задаёт контракт исключения (IO-блок заполняет
+                # instance `http_status` по коду записи), локальной карты нет.
+                status = int(getattr(exc, 'http_status', 422))
+                _log.warning(
+                    'речь: запись отклонена',
+                    extra={'code': exc.code, 'content_type': request.headers.get('content-type', '')},
+                )
+                return localized_error_response(
+                    request.scope,
+                    status,
+                    exc.code,
+                    principal_locale=locale,
+                )
+            except Exception as exc:  # noqa: BLE001 - граница HTTP-адаптера
+                _log.error('речь: распознавание не выполнено', extra={'error_type': type(exc).__name__}, exc_info=True)
+                return localized_error_response(
+                    request.scope,
+                    503,
+                    'speech_unavailable',
+                    principal_locale=locale,
+                )
+        finally:
+            gate.release()
     response = JSONResponse({'ok': True, 'text': text})
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -770,6 +815,7 @@ def build_auth_app(*, api_app: Starlette | None = None) -> Starlette:
             Route('/readyz', _readyz, methods=['GET']),
         ],
     )
+    app.state.transcription_gate = TranscriptionAdmissionGate(max_concurrent=DEFAULT_MAX_CONCURRENT_TRANSCRIPTIONS)
     # Единая таблица лимитов: JSON `/auth/*` читается заранее, `/_upload`
     # ограничивается транзитом до парсинга multipart.
     app.add_middleware(

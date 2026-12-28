@@ -35,6 +35,9 @@ _PROBE_TIMEOUT = 10.0
 #: С этого кода ответ считается ошибкой.
 _HTTP_ERROR = 400
 
+#: Редирект не выполняется guarded-клиентом; для probe это отказ, не успех.
+_HTTP_REDIRECT = 300
+
 #: Код «маршрут не реализован»: список моделей недоступен.
 _HTTP_NOT_FOUND = 404
 
@@ -63,6 +66,8 @@ def build_user_chat_model(provider: UserLLMProvider, *, model: str, api_key: str
         timeout=_REQUEST_TIMEOUT,
         max_retries=0,
         no_auth=not provider.compatibility.requires_api_key,
+        guard_http=True,
+        allow_private=provider.allow_private,
     )
 
 
@@ -81,9 +86,9 @@ def _validate_provider_endpoint(provider: UserLLMProvider) -> None:
     """Проверить base_url статически и по реальному DNS-резолву.
 
     `allow_private` — явное согласие пользователя на локальную модель:
-    для него запрет приватных адресов снят, но синтаксис URL всё равно
-    проверяется. Синхронный резолв нужен, потому что `build_user_chat_model`
-    вызывается из sync-контракта сборки графа.
+    private/loopback разрешены, но metadata и link-local проверяются и по DNS.
+    Синхронный резолв нужен, потому что `build_user_chat_model` вызывается из
+    sync-контракта сборки графа.
 
     Raises:
         ProviderConfigError: URL небезопасен, не резолвится или ведёт внутрь.
@@ -92,10 +97,8 @@ def _validate_provider_endpoint(provider: UserLLMProvider) -> None:
         validate_user_base_url(provider.base_url, allow_private=provider.allow_private)
     except ValueError as exc:
         raise ProviderConfigError(str(exc)) from exc
-    if provider.allow_private:
-        return
     try:
-        UrlGuard().ensure_public_host_sync(provider.base_url)
+        UrlGuard().ensure_provider_host_sync(provider.base_url, allow_private=provider.allow_private)
     except SourceUnavailableError as exc:
         _log.warning(
             'пользовательский провайдер отклонён сетевой политикой',
@@ -114,10 +117,8 @@ async def _probe_endpoint_allowed(provider: UserLLMProvider) -> bool:
             extra={'provider_id': provider.provider_id, 'reason': 'unsafe_url'},
         )
         return False
-    if provider.allow_private:
-        return True
     try:
-        await UrlGuard().ensure_public_host(provider.base_url)
+        await UrlGuard().ensure_provider_host(provider.base_url, allow_private=provider.allow_private)
     except SourceUnavailableError:
         _log.warning(
             'проверка пользовательского провайдера отклонена сетевой политикой',
@@ -175,7 +176,7 @@ async def probe_user_provider(  # noqa: C901, PLR0911 - у каждого кла
         return False, 'invalid_key'
     if response.status_code == _HTTP_NOT_FOUND:
         return None, 'models_unavailable'
-    if response.status_code >= _HTTP_ERROR:
+    if _HTTP_REDIRECT <= response.status_code < _HTTP_ERROR or response.status_code >= _HTTP_ERROR:
         return False, 'request_failed'
     return True, 'answered'
 
@@ -187,7 +188,7 @@ async def _probe_ollama(provider: UserLLMProvider) -> tuple[bool | None, str]:
             response = await client.get('/api/tags')
     except httpx.HTTPError:
         return False, 'connection_failed'
-    if response.status_code >= _HTTP_ERROR:
+    if response.status_code >= _HTTP_REDIRECT:
         return False, 'request_failed'
     return True, 'answered'
 

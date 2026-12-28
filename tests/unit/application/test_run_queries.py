@@ -536,6 +536,7 @@ async def _decided_batch(proposals: CountingProposalRepository, *, run_id: str) 
                 proposal_id=proposal_id,
                 actor_id='usr_1',
                 decision=decision_value,
+                comment='не подходит' if decision_value == 'reject' else '',
                 created_at=now,
             ),
             now=now,
@@ -565,7 +566,11 @@ async def test_resume_plan_reads_batch_decisions_in_one_query() -> None:
 
     # Assert: одно пакетное чтение, ни одного одиночного; порядок — `action_index`.
     assert plan is not None
-    assert plan.decisions == ({'type': 'approve'}, {'type': 'reject'}, {'type': 'approve'})
+    assert plan.decisions == (
+        {'type': 'approve'},
+        {'type': 'reject', 'message': 'не подходит'},
+        {'type': 'approve'},
+    )
     assert proposals.batch_calls == [['prop-batch-0', 'prop-batch-1', 'prop-batch-2']]
     assert proposals.single_calls == []
 
@@ -629,6 +634,7 @@ async def test_resume_plans_batch_reads_runs_proposals_and_decisions_once() -> N
                 proposal_id=proposal_id,
                 actor_id='usr_1',
                 decision=decision,
+                comment='причина B' if decision == 'reject' else '',
                 created_at=_now(),
             ),
             now=_now(),
@@ -643,8 +649,12 @@ async def test_resume_plans_batch_reads_runs_proposals_and_decisions_once() -> N
 
     # Assert: планы только своих awaiting-запусков, все чтения батчевые.
     assert set(plans) == {'run-a', 'run-b'}
-    assert plans['run-a'].decisions == ({'type': 'approve'}, {'type': 'reject'}, {'type': 'approve'})
-    assert plans['run-b'].decisions == ({'type': 'approve'}, {'type': 'reject'})
+    assert plans['run-a'].decisions == (
+        {'type': 'approve'},
+        {'type': 'reject', 'message': 'не подходит'},
+        {'type': 'approve'},
+    )
+    assert plans['run-b'].decisions == ({'type': 'approve'}, {'type': 'reject', 'message': 'причина B'})
     assert len(proposals.run_batch_calls) == 1
     assert set(proposals.run_batch_calls[0]) == {'run-a', 'run-b'}
     assert proposals.run_calls == []

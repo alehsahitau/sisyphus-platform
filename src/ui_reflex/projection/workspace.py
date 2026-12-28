@@ -26,7 +26,7 @@ from src.ui_reflex.projection.status import RUN_STATUS_TONES, run_status_label
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from src.application.approvals.dto import Proposal
+    from src.application.approvals.dto import Decision, Proposal
     from src.application.conversations.dto import ConversationShareRecord
     from src.application.memory_workspace.ui_queries import (
         MemoryFileMeta,
@@ -238,11 +238,22 @@ def _decision_kind_label(kind: str, locale: str) -> str:
     return resolve(kind_key, locale) if kind_key is not None else kind
 
 
-def decision_history_view(proposal: Proposal, *, locale: str = DEFAULT_LOCALE) -> dict[str, str]:
-    """Строка истории решений без доступа к чужим объектам."""
+def decision_history_view(
+    proposal: Proposal,
+    *,
+    decision: Decision | None = None,
+    locale: str = DEFAULT_LOCALE,
+) -> dict[str, str]:
+    """Строка истории решений владельца вместе с записанным решением.
+
+    `decision` приходит из owner-scoped запроса: чужие решения сюда не
+    попадают. Причина отказа показывается только владельцу, который уже
+    видит собственное предложение.
+    """
     evidence = proposal.evidence or {}
     kind = proposal_kind(proposal)
     status_key = _DECISION_STATUS_KEYS.get(proposal.status.value)
+    rejected = decision is not None and decision.decision == 'reject'
     return {
         'proposal_id': proposal.proposal_id,
         'kind': kind,
@@ -258,6 +269,10 @@ def decision_history_view(proposal: Proposal, *, locale: str = DEFAULT_LOCALE) -
         'decided_at': _format_moment(proposal.decided_at, locale),
         'decided_at_iso': iso_moment_value(proposal.decided_at),
         'is_pending': '1' if proposal.status.value == 'pending' else '0',
+        'decision': decision.decision if decision is not None else '',
+        'edited_by_user': '1' if decision is not None and decision.edited_by_user else '0',
+        'edited_after_text': decision.edited_after_text if decision is not None else '',
+        'comment': decision.comment if rejected and decision is not None else '',
     }
 
 

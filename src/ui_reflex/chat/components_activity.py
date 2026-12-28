@@ -13,6 +13,7 @@ from src.application.events import RunStatus
 from src.ui_reflex.chat.activity_state import activity_expanded_by_default
 from src.ui_reflex.chat.components_messages import _card_markdown
 from src.ui_reflex.chat.state import ChatState
+from src.ui_reflex.chat.support_state import SupportChatState
 from src.ui_reflex.chat.tool_preview import tool_preview_sections
 from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, MOTION, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.links import link_button
@@ -25,6 +26,35 @@ from src.ui_reflex.workspace.navigation import section_route
 _ACTIVITY_OPEN_DEFAULT = activity_expanded_by_default()
 
 
+def _report_problem_button(*, run_id: Any, status: Any, detail: Any) -> rx.Component:
+    """Действие «Сообщить о проблеме»: открывает поддержку с черновиком запуска.
+
+    Кнопка не отправляет обращение и не запускает ход: она подставляет в поле
+    поддержки только безопасные метаданные запуска, а основной чат остаётся
+    нетронутым.
+    """
+    label = t('chat.support.report_action')
+    component: rx.Component = rx.button(
+        rx.icon('life_buoy', size=ICONS.sm, flex_shrink='0'),
+        label,
+        type='button',
+        on_click=SupportChatState.report_problem(run_id, status, detail),
+        variant='ghost',
+        color_scheme='gray',
+        color=TOKENS.text_secondary,
+        size='1',
+        min_height=SIZES.touch_min,
+        padding_x=SPACE.gap_sm,
+        margin='0',
+        box_sizing='border-box',
+        flex_shrink='0',
+        aria_label=label,
+        custom_attrs={'data-action': 'report-problem', 'data-run-id': run_id},
+        _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
+    )
+    return component
+
+
 def _activity_icon(severity: Any) -> rx.Component:
     """Иконка тональности группы шагов: форма различает статусы без цвета."""
     component: rx.Component = rx.match(
@@ -33,16 +63,33 @@ def _activity_icon(severity: Any) -> rx.Component:
             'running',
             rx.box(
                 rx.spinner(size='1', class_name='activity-motion'),
-                rx.icon('circle-dot', size=ICONS.md, class_name='activity-static'),
+                rx.icon('circle-dot', size=ICONS.md, class_name='activity-static', aria_hidden='true'),
                 display='inline-flex',
                 align_items='center',
+                aria_hidden='true',
             ),
         ),
-        ('error', rx.icon('circle-alert', size=ICONS.md, color=TOKENS.danger_text)),
-        ('warn', rx.icon('triangle-alert', size=ICONS.md, color=TOKENS.warning_text)),
-        ('wait', rx.icon('hand', size=ICONS.md)),
-        ('unknown', rx.icon('circle-help', size=ICONS.md, color=TOKENS.text_muted)),
-        rx.icon('circle-check', size=ICONS.md, color=TOKENS.success_text),
+        ('error', rx.icon('circle-alert', size=ICONS.md, color=TOKENS.danger_text, aria_hidden='true')),
+        ('warn', rx.icon('triangle-alert', size=ICONS.md, color=TOKENS.warning_text, aria_hidden='true')),
+        ('wait', rx.icon('hand', size=ICONS.md, aria_hidden='true')),
+        ('unknown', rx.icon('circle-help', size=ICONS.md, color=TOKENS.text_muted, aria_hidden='true')),
+        rx.icon('circle-check', size=ICONS.md, color=TOKENS.success_text, aria_hidden='true'),
+    )
+    return component
+
+
+def _activity_kind_icon(item: Any) -> rx.Component:
+    """Декоративная иконка типа действия; статусная иконка остаётся отдельной."""
+    kind = item.get('kind', 'generic')
+    component: rx.Component = rx.match(
+        kind,
+        ('search', rx.icon('search', size=ICONS.sm, color=TOKENS.text_muted, aria_hidden='true', flex_shrink='0')),
+        ('memory', rx.icon('brain', size=ICONS.sm, color=TOKENS.text_muted, aria_hidden='true', flex_shrink='0')),
+        ('document', rx.icon('file-text', size=ICONS.sm, color=TOKENS.text_muted, aria_hidden='true', flex_shrink='0')),
+        ('web', rx.icon('globe', size=ICONS.sm, color=TOKENS.text_muted, aria_hidden='true', flex_shrink='0')),
+        ('mcp', rx.icon('plug', size=ICONS.sm, color=TOKENS.text_muted, aria_hidden='true', flex_shrink='0')),
+        ('subagent', rx.icon('bot', size=ICONS.sm, color=TOKENS.text_muted, aria_hidden='true', flex_shrink='0')),
+        rx.icon('wrench', size=ICONS.sm, color=TOKENS.text_muted, aria_hidden='true', flex_shrink='0'),
     )
     return component
 
@@ -132,25 +179,34 @@ def _activity_row(item: Any) -> rx.Component:
         rx.fragment(),
     )
     summary = rx.hstack(
+        _activity_kind_icon(item),
         rx.match(
             item['status'],
             (
                 'running',
                 rx.box(
                     rx.spinner(size='1', class_name='activity-motion'),
-                    rx.icon('circle-dot', size=ICONS.sm, class_name='activity-static'),
+                    rx.icon('circle-dot', size=ICONS.sm, class_name='activity-static', aria_hidden='true'),
                     display='inline-flex',
                     align_items='center',
+                    aria_hidden='true',
                 ),
             ),
-            ('ok', rx.icon('check', size=ICONS.sm)),
-            ('empty', rx.icon('circle-minus', size=ICONS.sm, color=TOKENS.text_muted)),
-            ('error', rx.icon('circle-alert', size=ICONS.sm, color=TOKENS.danger_text)),
-            ('cancelled', rx.icon('circle-stop', size=ICONS.sm)),
-            ('unknown', rx.icon('circle-help', size=ICONS.sm)),
-            rx.icon('circle', size=ICONS.sm),
+            ('ok', rx.icon('check', size=ICONS.sm, aria_hidden='true')),
+            ('empty', rx.icon('circle-minus', size=ICONS.sm, color=TOKENS.text_muted, aria_hidden='true')),
+            ('error', rx.icon('circle-alert', size=ICONS.sm, color=TOKENS.danger_text, aria_hidden='true')),
+            ('cancelled', rx.icon('circle-stop', size=ICONS.sm, aria_hidden='true')),
+            ('unknown', rx.icon('circle-help', size=ICONS.sm, aria_hidden='true')),
+            rx.icon('circle', size=ICONS.sm, aria_hidden='true'),
         ),
-        rx.text(item['label'], font_size=TYPE.body, flex='1', min_width='0', truncate=True),
+        rx.text(
+            item['label'],
+            font_size=TYPE.body,
+            flex='1',
+            min_width='0',
+            truncate=True,
+            title=item['label'],
+        ),
         status_note,
         rx.text(
             item['duration'],
@@ -219,16 +275,17 @@ def _subagent_badge(item: Any) -> rx.Component:
             'running',
             rx.box(
                 rx.spinner(size='1', class_name='activity-motion'),
-                rx.icon('circle-dot', size=ICONS.sm, class_name='activity-static'),
+                rx.icon('circle-dot', size=ICONS.sm, class_name='activity-static', aria_hidden='true'),
                 display='inline-flex',
                 align_items='center',
+                aria_hidden='true',
             ),
         ),
-        ('waiting', rx.icon('hand', size=ICONS.sm)),
-        ('complete', rx.icon('check', size=ICONS.sm, color=TOKENS.success_text)),
-        ('cancelled', rx.icon('circle-stop', size=ICONS.sm)),
-        ('error', rx.icon('circle-alert', size=ICONS.sm, color=TOKENS.danger_text)),
-        rx.icon('circle', size=ICONS.sm),
+        ('waiting', rx.icon('hand', size=ICONS.sm, aria_hidden='true')),
+        ('complete', rx.icon('check', size=ICONS.sm, color=TOKENS.success_text, aria_hidden='true')),
+        ('cancelled', rx.icon('circle-stop', size=ICONS.sm, aria_hidden='true')),
+        ('error', rx.icon('circle-alert', size=ICONS.sm, color=TOKENS.danger_text, aria_hidden='true')),
+        rx.icon('circle', size=ICONS.sm, aria_hidden='true'),
     )
     return component
 
@@ -248,6 +305,7 @@ def subagent_card(item: Any) -> rx.Component:
     component: rx.Component = rx.el.li(
         rx.vstack(
             rx.hstack(
+                _activity_kind_icon(item),
                 _subagent_badge(item),
                 rx.text(label, font_size=TYPE.body, weight='medium', flex='1', min_width='0', truncate=True),
                 rx.text(item['card_status_label'], font_size=TYPE.meta, color=TOKENS.text_muted, flex_shrink='0'),
@@ -321,13 +379,97 @@ def _activity_item(item: Any) -> rx.Component:
     return component
 
 
-def _activity_details(rows: Any, hidden_label: Any) -> rx.Component:
+def _activity_full_button(label: Any, run_id: Any, *, action: str, state: Any) -> rx.Component:
+    """Кнопка раскрытия/сворачивания полного следа; ghost внутри скролла — без margin."""
+    component: rx.Component = rx.button(
+        label,
+        type='button',
+        on_click=state.toggle_activity_steps(run_id),
+        variant='ghost',
+        color_scheme='gray',
+        color=TOKENS.text_secondary,
+        size='1',
+        margin='0',
+        padding_x=SPACE.gap_sm,
+        min_height=SIZES.touch_compact,
+        white_space='normal',
+        text_align='left',
+        max_width='100%',
+        custom_attrs={'data-action': action, 'data-run-id': run_id},
+        _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
+    )
+    return component
+
+
+def _activity_details(
+    rows: Any,
+    hidden_label: Any,
+    *,
+    item: Any,
+    state: Any = ChatState,
+) -> rx.Component:
     """Раскрытый список шагов группы: без рамки и без второго скролла.
 
     Прокрутка принадлежит транскрипту: собственный `overflow` у списка заставлял
     бы ленту и шаги прокручиваться независимо. Строки приходят параметром,
     потому что у каждого хода свой след, а не общий текущий список.
     """
+    run_id = item['run_id']
+    selected = state.activity_full_for == run_id
+    loading = selected & state.activity_full_loading
+    loaded = selected & state.activity_full_loaded
+    rows_ready = loaded & state.activity_full_has_rows
+    has_hidden = hidden_label != ''
+    show_expand = has_hidden & (~loading) & (~loaded)
+    controls = rx.cond(
+        has_hidden,
+        rx.vstack(
+            rx.cond(
+                loading,
+                rx.text(
+                    t('chat.activity.full_loading'),
+                    font_size=TYPE.meta,
+                    color=TOKENS.text_muted,
+                    role='status',
+                    aria_live='polite',
+                ),
+                rx.cond(
+                    show_expand,
+                    _activity_full_button(
+                        hidden_label,
+                        run_id,
+                        action='show-full-activity',
+                        state=state,
+                    ),
+                    rx.cond(
+                        rows_ready,
+                        _activity_full_button(
+                            t('chat.activity.full_hide'),
+                            run_id,
+                            action='collapse-activity-full',
+                            state=state,
+                        ),
+                        rx.fragment(),
+                    ),
+                ),
+            ),
+            rx.cond(
+                selected & (state.activity_full_notice != ''),
+                rx.text(
+                    state.activity_full_notice,
+                    font_size=TYPE.meta,
+                    color=TOKENS.text_muted,
+                    white_space='normal',
+                ),
+                rx.fragment(),
+            ),
+            spacing='1',
+            align_items='start',
+            width='100%',
+            padding_x='0.25em',
+        ),
+        rx.fragment(),
+    )
     component: rx.Component = rx.box(
         rx.el.ol(
             rx.foreach(rows, _activity_item),
@@ -336,10 +478,7 @@ def _activity_details(rows: Any, hidden_label: Any) -> rx.Component:
             margin='0',
             width='100%',
         ),
-        rx.cond(
-            hidden_label != '',
-            rx.text(hidden_label, font_size=TYPE.meta, color=TOKENS.text_muted, padding='0.25em'),
-        ),
+        controls,
         margin_left=SPACE.gap_md,
         padding_left=SPACE.gap_sm,
         border_left=f'{BORDERS.hairline} solid {TOKENS.border_default}',
@@ -434,6 +573,16 @@ def _live_run_row(item: Any) -> rx.Component:
     return component
 
 
+def _steps_summary_aria(item: Any) -> Any:
+    """Доступное имя сводки включает сам текст сводки, а не только роль."""
+    base: Any = t('chat.activity.aria')
+    summary = item.get('summary', '')
+    if isinstance(summary, str):
+        return base if not summary else base + f': {summary}'
+    summary_text: Any = summary.to(str)
+    return rx.cond(summary_text != '', base + ': ' + summary_text, base)
+
+
 def _steps_details(
     item: Any,
     *,
@@ -441,6 +590,7 @@ def _steps_details(
     hidden_label: Any,
     details_id: Any,
     open_attr: Any,
+    state: Any = ChatState,
 ) -> rx.Component:
     """Нативный `<details>` группы шагов с фиксированным стартовым `open`."""
     component: rx.Component = rx.el.details(
@@ -467,8 +617,8 @@ def _steps_details(
                 text_align='left',
                 title=item['summary'],
             ),
-            rx.icon('chevron-down', size=ICONS.md, flex_shrink='0', class_name='activity-chevron'),
-            aria_label=t('chat.activity.aria'),
+            rx.icon('chevron-down', size=ICONS.md, flex_shrink='0', class_name='activity-chevron', aria_hidden='true'),
+            aria_label=_steps_summary_aria(item),
             custom_attrs={'data-activity': 'true', 'data-run-id': item['run_id']},
             display='flex',
             align_items='center',
@@ -481,7 +631,7 @@ def _steps_details(
             border_radius=RADII.control,
             list_style='none',
         ),
-        _activity_details(rows, hidden_label),
+        _activity_details(rows, hidden_label, item=item, state=state),
         aria_live='off',
         open=open_attr,
         id=details_id,
@@ -521,21 +671,50 @@ def _steps_group(item: Any, *, state: Any = ChatState) -> rx.Component:
     # группа принадлежит ленте и должна быть свёрнута, даже если новый ход ещё
     # не начат. На паузе HITL шаги уступают место карточке решения.
     live = is_active & (state.status == RunStatus.RUNNING.value)
-    rows = rx.cond(is_active, state.activity, archived_rows)
-    hidden_label = rx.cond(is_active, state.activity_hidden_label, item['hidden_label'])
+    visible_rows = rx.cond(is_active, state.activity, archived_rows)
+    full_for = state.activity_full_for == item['run_id']
+    full_rows_ready = full_for & state.activity_full_loaded & state.activity_full_has_rows
+    rows = rx.cond(full_rows_ready, state.activity_full_rows, visible_rows)
+    hidden_label = item.get('hidden_label', '')
     details = rx.cond(
         live,
-        _steps_details(item, rows=rows, hidden_label=hidden_label, details_id=details_id, open_attr=True),
+        _steps_details(
+            item,
+            rows=rows,
+            hidden_label=hidden_label,
+            details_id=details_id,
+            open_attr=True,
+            state=state,
+        ),
         _steps_details(
             item,
             rows=rows,
             hidden_label=hidden_label,
             details_id=details_id,
             open_attr=_ACTIVITY_OPEN_DEFAULT,
+            state=state,
         ),
     )
+    report_button = _report_problem_button(
+        run_id=item['run_id'],
+        status=RunStatus.DEGRADED.value,
+        detail=item['summary'],
+    )
+    if isinstance(item, dict):
+        support_action: rx.Component = (
+            rx.hstack(rx.spacer(), report_button, width='100%')
+            if item.get('severity') == 'warn' and item.get('run_id')
+            else rx.fragment()
+        )
+    else:
+        support_action = rx.cond(
+            (item['severity'] == 'warn') & (item['run_id'] != ''),
+            rx.hstack(rx.spacer(), report_button, width='100%'),
+            rx.fragment(),
+        )
     component: rx.Component = rx.box(
         details,
+        support_action,
         rx.cond(
             state.answer_caveat != '',
             rx.text(
@@ -596,6 +775,15 @@ def _terminal_status_row(item: Any, *, state: Any = ChatState) -> rx.Component:
             if item.get('detail')
             else rx.fragment()
         )
+        report: rx.Component = (
+            _report_problem_button(
+                run_id=item.get('run_id', ''),
+                status='failed',
+                detail=item.get('detail') or '',
+            )
+            if failed and item.get('run_id')
+            else rx.fragment()
+        )
     else:
         icon = rx.match(
             item['status'],
@@ -610,6 +798,15 @@ def _terminal_status_row(item: Any, *, state: Any = ChatState) -> rx.Component:
                 font_size=TYPE.micro,
                 color=TOKENS.text_muted,
                 white_space='normal',
+            ),
+            rx.fragment(),
+        )
+        report = rx.cond(
+            item['status'] == 'failed',
+            _report_problem_button(
+                run_id=item['run_id'],
+                status=item['status'],
+                detail=item['detail'],
             ),
             rx.fragment(),
         )
@@ -639,6 +836,7 @@ def _terminal_status_row(item: Any, *, state: Any = ChatState) -> rx.Component:
             custom_attrs={'data-action': 'retry-turn'},
             _hover={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_primary},
         ),
+        report,
         rx.cond(
             item['status'] == 'failed',
             link_button(

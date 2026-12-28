@@ -9,8 +9,9 @@
     * `ListConversationSharesQuery` — состояние ссылок разговора для панели;
     * `GetSharedConversationQuery` — просмотр замороженного среза по токену.
 
-Ссылка не расширяет права: она только читает сообщения до `snapshot_seq`.
-Продолжить запуск или увидеть служебный журнал через неё нельзя.
+Ссылка не расширяет права: она только читает сообщения до `snapshot_seq`
+(роль, текст, оговорка). Продолжить запуск, изменить данные, увидеть служебный
+журнал или metadata сообщений (citations) через неё нельзя.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -382,9 +384,12 @@ class GetSharedConversationQuery:
             max_seq=share.snapshot_seq,
             limit=limit,
         )
+        # Share — публичная capability-ссылка: metadata сообщений (citations)
+        # не входит в срез и не раскрывает источники.
+        sanitized = tuple(replace(message, metadata={}) for message in messages)
         return SharedConversationPage(
             conversation_id=conversation.conversation_id,
             title=conversation.title,
-            messages=messages,
+            messages=sanitized,
             shared_at=share.created_at,
         )

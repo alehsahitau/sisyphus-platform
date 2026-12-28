@@ -157,9 +157,19 @@ async def _requeue(
     try:
         async for _ in stream:
             pass
-    except BusyError:
+    except BusyError as exc:
         status = await run_status_value(container, user_id=actor_user_id, run_id=run_id)
-        return {'requested': True, 'status': _resume_status_for_busy(status)}
+        resume_status = _resume_status_for_busy(status)
+        _log.warning(
+            'решение: продолжение не требуется',
+            extra={
+                'run_id': run_id,
+                'proposal_id': result.proposal.proposal_id,
+                'code': exc.code,
+                'resume_status': resume_status,
+            },
+        )
+        return {'requested': True, 'status': resume_status}
     except ApplicationError as exc:
         _log.warning(
             'решение: продолжение не поставлено',

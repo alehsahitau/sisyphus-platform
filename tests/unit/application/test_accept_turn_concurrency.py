@@ -22,6 +22,9 @@ from src.application.runs.turn import AcceptTurnUseCase
 from src.application.shared.dto import SubmitTurnCommand
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from typing import Any
+
     from src.application.conversations.dto import MessageRecord
     from src.application.conversations.ports import ConversationRepositoryPort
 
@@ -48,6 +51,7 @@ class _SlowCountingHistory(ConversationHistoryService):
         message_id: str | None = None,
         conversations: ConversationRepositoryPort | None = None,
         conversation_kind: str = 'chat',
+        metadata: Mapping[str, Any] | None = None,
     ) -> MessageRecord | None:
         """Записать ход, задержавшись между проверкой входа и его сохранением."""
         self.user_calls += 1
@@ -62,6 +66,7 @@ class _SlowCountingHistory(ConversationHistoryService):
             message_id=message_id,
             conversations=conversations,
             conversation_kind=conversation_kind,
+            metadata=metadata,
         )
 
 

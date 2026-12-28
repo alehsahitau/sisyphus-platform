@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
+from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
 from src.application.i18n import DEFAULT_LOCALE, known_keys, resolve
 
 if TYPE_CHECKING:
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     'ApprovalResult',
     'Decision',
+    'DecisionHistoryEntry',
     'DecisionValue',
     'OperationRecord',
     'OperationStatus',
@@ -29,6 +31,7 @@ __all__ = [
     'ProposalStatus',
     'ProposalStatusValue',
     'approval_status_text',
+    'decision_resume_payload',
 ]
 
 #: Решение человека по предложению.
@@ -171,6 +174,8 @@ class Decision:
         actor_id: Кто решил (проверенный principal-владелец предложения).
         decision: `approve` или `reject`.
         comment: Комментарий/причина отклонения.
+        edited_after_text: Итоговый текст секции, подтверждённый пользователем
+            вместо `Proposal.after_text`; пусто — approve без правки или reject.
         created_at: Время решения.
         actor_kind: `user` (решение человека) или `autonomy` (авто-резолв
             не-P0 decision model); по умолчанию `user`.
@@ -185,10 +190,29 @@ class Decision:
     actor_id: str
     decision: DecisionValue
     comment: str = ''
+    edited_after_text: str = ''
     created_at: datetime | None = None
     actor_kind: str = 'user'
     autonomy_mode: str | None = None
     autonomy_outcome: str | None = None
+
+    @property
+    def edited_by_user(self) -> bool:
+        """Применена ли правка с пользовательским текстом."""
+        return bool(self.edited_after_text)
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionHistoryEntry:
+    """Предложение владельца вместе с записанным решением (read-модель истории).
+
+    Attributes:
+        proposal: Предложение владельца.
+        decision: Записанное решение либо `None` для ещё не решённого предложения.
+    """
+
+    proposal: Proposal
+    decision: Decision | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +234,23 @@ class ApprovalResult:
     status_message: str
     resume_decisions: tuple[dict[str, str], ...]
     status_params: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def edited_by_user(self) -> bool:
+        """Применена ли правка с пользовательским текстом."""
+        return self.decision.edited_by_user
+
+
+def decision_resume_payload(decision: Decision) -> dict[str, str]:
+    """Собрать позиционное решение для `Command(resume=...)`.
+
+    Approve передаётся без `message`; причина отклонения из сохранённого
+    комментария передаётся модели только для `reject` и ограничена пределом
+    комментария, чтобы старые строки не ломали проверку resume.
+    """
+    if decision.decision == 'reject':
+        return {'type': 'reject', 'message': decision.comment[:MAX_DECISION_COMMENT_CHARS]}
+    return {'type': 'approve'}
 
 
 def approval_status_text(

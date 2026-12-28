@@ -13,6 +13,8 @@ from typing import Any
 
 import reflex as rx
 
+from src.ui_reflex.blocks.citations import citation_chips
+from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYOUT, RADII, SIZES, TYPE
 from src.ui_reflex.design.markdown import MARKDOWN_COMPONENT_MAP, MARKDOWN_STYLE
 from src.ui_reflex.design.tokens import TOKENS
@@ -61,6 +63,7 @@ def answer_action(
         # прокрутку ленты на узком экране.
         margin='0',
         flex_shrink='0',
+        _focus_visible=focus_outline(),
         custom_attrs=attrs,
     )
     component: rx.Component = rx.tooltip(button, content=label, side='bottom')
@@ -109,18 +112,29 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
     Args:
         item: Строка сообщения (`role`, `text`, `caveat`).
         **options: `feedback` — ряд оценок под ответом (`None` — страница только
-            для чтения); `attrs` — дополнительные `data-*` пузыря; `text` —
-            переопределение текста, когда потоковый ответ живёт отдельной
-            переменной состояния.
+            для чтения); `user_actions` — действие под репликой пользователя
+            (`None` — read-only/без действий); `attrs` — дополнительные `data-*`
+            пузыря; `text` — переопределение текста, когда потоковый ответ живёт
+            отдельной переменной состояния; `citation_open` — обработчик открытия
+            Evidence Drawer (`None` — чипы источников не строятся); `citation_expanded` —
+            реактивный признак открытой шторки именно этого источника.
 
     Returns:
         Разметка реплики с копией ответа и переданными действиями.
     """
     feedback = options.get('feedback')
+    user_actions = options.get('user_actions')
     attrs = options.get('attrs')
     text_override = options.get('text')
+    citation_open = options.get('citation_open')
+    citation_expanded = options.get('citation_expanded')
     text = item['text'] if text_override is None else text_override
     is_user = item['role'] == 'user'
+    citations_row: rx.Component = (
+        citation_chips(item, on_open=citation_open, expanded=citation_expanded)
+        if citation_open is not None
+        else rx.fragment()
+    )
     actions: list[Any] = [copy_button()]
     if feedback is not None:
         actions.append(feedback)
@@ -131,6 +145,24 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
         role_row = rx.fragment() if is_user else _assistant_role_row()
     else:
         role_row = rx.cond(is_user, rx.fragment(), _assistant_role_row())
+
+    def _user_action_row() -> rx.Component:
+        return rx.hstack(
+            user_actions,
+            spacing='1',
+            justify='end',
+            align='center',
+            wrap='nowrap',
+            width='100%',
+        )
+
+    user_row: list[Any] = []
+    if user_actions is not None:
+        if isinstance(item, dict):
+            if is_user:
+                user_row.append(_user_action_row())
+        else:
+            user_row.append(rx.cond(is_user, _user_action_row()))
     component: rx.Component = rx.box(
         rx.vstack(
             role_row,
@@ -159,6 +191,8 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
                 component_map=MARKDOWN_COMPONENT_MAP,
                 custom_attrs={'data-message-text': 'true'},
             ),
+            citations_row,
+            *user_row,
             rx.cond(
                 item['role'] == 'assistant',
                 rx.hstack(

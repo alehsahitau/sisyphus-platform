@@ -303,7 +303,10 @@ async def test_mixed_batch_human_resolution_returns_all_decisions_in_action_orde
         decision='reject',
         comment='Нужно обсудить',
     )
-    assert human_result.resume_decisions == ({'type': 'approve'}, {'type': 'reject'})
+    assert human_result.resume_decisions == (
+        {'type': 'approve'},
+        {'type': 'reject', 'message': 'Нужно обсудить'},
+    )
     tool_decision = await stack.proposals.get_decision('prop-tool')
     support_decision = await stack.proposals.get_decision('prop-support')
     assert tool_decision is not None
@@ -316,7 +319,10 @@ async def test_mixed_batch_human_resolution_returns_all_decisions_in_action_orde
         proposal_id='prop-tool',
         mode='unattended',
     )
-    assert repeated_auto.resume_decisions == ({'type': 'approve'}, {'type': 'reject'})
+    assert repeated_auto.resume_decisions == (
+        {'type': 'approve'},
+        {'type': 'reject', 'message': 'Нужно обсудить'},
+    )
     with pytest.raises(InvalidCommandError):
         await stack.resolve.execute_autonomy(actor_user_id=_USER, proposal_id='prop-support', mode='unattended')
 

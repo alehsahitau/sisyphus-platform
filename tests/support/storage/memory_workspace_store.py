@@ -38,9 +38,14 @@ class InMemoryMemoryContent:
         self.fail_read: Exception | None = None
         self.write_barrier: asyncio.Barrier | None = None
         self.write_hook: Callable[[str, str], Awaitable[None]] | None = None
+        self.read_hook: Callable[[str], Awaitable[None]] | None = None
         self.write_calls: list[str] = []
+        self.read_calls: list[str] = []
 
     async def read_content(self, key: str) -> str | None:
+        self.read_calls.append(key)
+        if self.read_hook is not None:
+            await self.read_hook(key)
         if self.fail_read is not None:
             raise self.fail_read
         return self.objects.get(key)
@@ -308,6 +313,9 @@ class InMemoryMemoryWorkspaceRepository:
         ]
         items.sort(key=lambda item: (item.created_at, str(item.inbox_id)))
         return items[: max(1, limit)]
+
+    async def count_pending_for_user(self, *, user_id: str) -> int:
+        return sum(1 for item in self.inbox.values() if item.user_id == user_id and item.status == 'pending')
 
     async def get_inbox_item(self, *, user_id: str, inbox_id: UUID) -> MemoryInboxItem | None:
         item = self.inbox.get(inbox_id)

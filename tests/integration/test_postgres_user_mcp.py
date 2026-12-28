@@ -122,7 +122,7 @@ def test_user_mcp_and_run_secrets_on_postgres(
                     user_id=user_id,
                     name='jobs',
                     url='https://mcp.example.com/mcp',
-                    token='not-stored',
+                    token='not-stored-token',
                 )
             )
             assert [tool.name for tool in server.tools] == ['list_jobs', 'delete_job']
@@ -249,7 +249,7 @@ def test_revoked_tool_is_denied_on_each_call_on_postgres(
                     user_id=user_id,
                     name='jobs',
                     url='https://mcp.example.com/mcp',
-                    token='not-stored',
+                    token='not-stored-token',
                 )
             )
             await service.set_tool_enabled(
@@ -265,7 +265,7 @@ def test_revoked_tool_is_denied_on_each_call_on_postgres(
                 user_id,
                 scope=SecretScope.USER_MCP,
                 binding_key=mcp_server_binding_key(server.server_id),
-                value='tok',
+                value='mcp-test-token',
                 allowed_hosts=('mcp.example.com',),
             )
             set_run_secret_access(

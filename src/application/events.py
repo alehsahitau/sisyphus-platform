@@ -108,10 +108,25 @@ class ReasoningDeltaPayload(TypedDict):
     text: str
 
 
+class CitationPayload(TypedDict):
+    """Поля одной citation сообщения: вид, канонический ref и операционный статус.
+
+    Это закрытый машинный контракт без пользовательского текста: `kind` и
+    `status` — из закрытых каталогов, `ref` — канонический локатор источника с
+    версией там, где она определена. Текст и цитата выдаются только
+    owner-scoped запросом деталей, а не событием и не metadata.
+    """
+
+    kind: str
+    ref: str
+    status: str
+
+
 class MessageFinalPayload(TypedDict):
-    """Поля `message.final`: финальный модельный текст ассистента."""
+    """Поля `message.final`: финальный модельный текст и проверенные citations."""
 
     text: str
+    citations: NotRequired[list[CitationPayload]]
 
 
 class TodosUpdatedPayload(TypedDict):
@@ -511,6 +526,7 @@ __all__ = [
     'ApprovalRequestedPayload',
     'ApprovalResolvedPayload',
     'ArtifactReferencePayload',
+    'CitationPayload',
     'EventEnvelope',
     'EventFactory',
     'EventKind',

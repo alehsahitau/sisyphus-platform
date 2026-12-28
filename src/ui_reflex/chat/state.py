@@ -22,7 +22,7 @@ Reuse-слой: `src.application` use cases и `src.bootstrap` container. UI н�
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import reflex as rx
 
@@ -36,12 +36,16 @@ from src.infrastructure.logging import get_logger
 from src.ui_reflex.chat import (
     agents as chat_agents,
     branch as chat_branch,
+    drafts as chat_drafts,
     feedback as chat_feedback,
     fork_groups as chat_fork_groups,
     models as chat_models,
+    wire as chat_wire,
 )
 from src.ui_reflex.chat.activity_state import ActivityUiState
+from src.ui_reflex.chat.approval_forms import decision_note
 from src.ui_reflex.chat.conversation import BUSY_STATUSES, FOLLOW_POLICY, ConversationCore
+from src.ui_reflex.chat.history_rows import history_message_row
 from src.ui_reflex.i18n import format_short_datetime, resolve, translate_error
 from src.ui_reflex.projection import (
     STOP_STATUSES,
@@ -156,6 +160,11 @@ class ChatState(ConversationCore, rx.State):
     @classmethod
     def supports_fork(cls) -> bool:
         """Основной чат умеет ответвлять диалог."""
+        return True
+
+    @classmethod
+    def supports_rewrite(cls) -> bool:
+        """Основной чат умеет переписывать последнюю реплику в новой ветке."""
         return True
 
     conversations: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
@@ -489,6 +498,9 @@ class ChatState(ConversationCore, rx.State):
             return None
         self._reset_view()
         self.active_conversation = ''
+        # Новый чат начинается с чистого поля: черновик слота `new` сбрасывается.
+        chat_drafts.clear_key(self, chat_drafts.DRAFT_NEW_KEY)
+        self.draft = ''
         if router_path(self.router) == CHAT_ROUTE:
             return None
         return rx.redirect(CHAT_ROUTE)
@@ -544,9 +556,12 @@ class ChatState(ConversationCore, rx.State):
         if target in {self._conversation_id, self.active_conversation}:
             self._reset_view()
             self.active_conversation = ''
+            chat_drafts.clear_key(self, target)
+            chat_drafts.restore(self, '')
             self._notify(resolve('chat.notice.conversation_deleted', self.locale), 'success')
             yield rx.redirect(CHAT_ROUTE, replace=True)
             return
+        chat_drafts.clear_key(self, target)
         self._notify(resolve('chat.notice.conversation_deleted', self.locale), 'success')
 
     @rx.event
@@ -561,9 +576,12 @@ class ChatState(ConversationCore, rx.State):
         if not target:
             return
         if target not in {self._conversation_id, self.active_conversation}:
+            chat_drafts.clear_key(self, target)
             return
         self._reset_view()
         self.active_conversation = ''
+        chat_drafts.clear_key(self, target)
+        chat_drafts.restore(self, '')
 
     @rx.event
     async def open_conversation(self, conversation_id: str) -> Any:
@@ -664,6 +682,47 @@ class ChatState(ConversationCore, rx.State):
         group, _receipts = await self._hydrate_last_turn(container, user_id=user_id, run_id=run_id)
         return group
 
+    async def _load_decision_notes(
+        self,
+        container: Any,
+        *,
+        user_id: str,
+        receipts: list[dict[str, str]],
+    ) -> dict[str, dict[str, str]]:
+        """Дочитать owner-scoped решения для квитанций последнего хода.
+
+        Запрос идёт только по `proposal_id` из журнальных квитанций и проверяет
+        владельца; причина отказа остаётся в решении, а не в событии
+        `approval.resolved`.
+        """
+        query = getattr(container, 'get_proposal_decisions_query', None)
+        if query is None or not receipts:
+            return {}
+        proposal_ids: list[str] = []
+        for receipt in receipts:
+            raw = str(receipt.get('proposal_ids') or '')
+            if not raw:
+                receipt_id = str(receipt.get('receipt_id') or '')
+                raw = receipt_id.split(':', 1)[1] if ':' in receipt_id else ''
+            proposal_ids.extend(part.strip() for part in raw.split(',') if part.strip())
+        unique_ids = tuple(dict.fromkeys(proposal_ids))
+        if not unique_ids:
+            return {}
+        try:
+            decisions = await query.execute(proposal_ids=unique_ids, actor_user_id=user_id)
+        except Exception as exc:  # noqa: BLE001 - квитанция не должна ломать открытие чата
+            _log.warning(
+                'reflex: решения для квитанций не прочитаны',
+                extra={'conversation_id': self._conversation_id, 'error_type': type(exc).__name__},
+            )
+            return {}
+        notes: dict[str, dict[str, str]] = {}
+        for proposal_id, decision in decisions.items():
+            note = decision_note(decision)
+            if note is not None:
+                notes[str(proposal_id)] = note
+        return notes
+
     async def _open_conversation(self, conversation_id: str, *, force: bool) -> Any:  # noqa: PLR0911, PLR0915 - линейные отказы
         """Загрузить разговор и, если есть активный run, начать его чтение."""
         if (self.status in BUSY_STATUSES and not force) or not conversation_id:
@@ -705,6 +764,7 @@ class ChatState(ConversationCore, rx.State):
         self._conversation_id = page.conversation.conversation_id
         self._thread_id = page.conversation.thread_id
         self.active_conversation = page.conversation.conversation_id
+        chat_drafts.restore(self, page.conversation.conversation_id)
         chat_branch.apply_page_branch(self, page)
         self.selected_agent_id = str(getattr(page.conversation, 'agent_id', '') or '')
         ratings = await chat_feedback.load_feedback(
@@ -712,16 +772,7 @@ class ChatState(ConversationCore, rx.State):
             user_id=user_id,
             conversation_id=page.conversation.conversation_id,
         )
-        self._messages = [
-            {
-                'role': item.role,
-                'text': item.content,
-                'caveat': item.caveat,
-                'run_id': item.run_id,
-                'rating': str(ratings.get(item.run_id, 0)),
-            }
-            for item in page.messages
-        ]
+        self._messages = [history_message_row(item, rating=str(ratings.get(item.run_id, 0))) for item in page.messages]
         await self._hydrate_message_outcomes(
             container,
             user_id=user_id,
@@ -739,6 +790,7 @@ class ChatState(ConversationCore, rx.State):
             user_id=user_id,
             run_id=_last_completed_run_id(page.messages, active_run_id=active_run_id),
         )
+        self._approval_notes = await self._load_decision_notes(container, user_id=user_id, receipts=receipts)
         # История приходит без журнала шагов: лента строится из сообщений, одной
         # восстановленной группы последнего хода и его квитанций HITL; старые
         # ходы — за «Историей».
@@ -746,6 +798,7 @@ class ChatState(ConversationCore, rx.State):
             messages=[dict(item) for item in self._messages],
             _archived_groups=[step_group] if step_group is not None else [],
             receipts=[dict(item) for item in receipts],
+            decision_notes={key: dict(value) for key, value in self._approval_notes.items()},
             locale=self.locale,
         )
         # `_sync` публикует карту раньше ленты: `timeline` ссылается на
@@ -753,7 +806,10 @@ class ChatState(ConversationCore, rx.State):
         self._step_groups = history_view.group_headers()
         self.activity_groups = history_view.group_rows()
         self._receipts = [dict(item) for item in history_view.receipts]
-        self.timeline = [dict(item) for item in history_view.timeline]
+        self.timeline = cast(
+            'list[dict[str, str]]',
+            chat_wire.normalize_timeline_citations([dict(item) for item in history_view.timeline]),
+        )
         if run_state is None:
             return
         if run_state.active is None:
@@ -808,8 +864,17 @@ class ChatState(ConversationCore, rx.State):
         return router_path(self.router) in {ROOT_ROUTE, section_route('today')}
 
     def _keeps_live_view(self, conversation_id: str) -> bool:
-        """Разговор уже открыт, и наблюдение за его запуском не завершено."""
-        return conversation_id == self.active_conversation and bool(self._run_id)
+        """Разговор уже открыт, и наблюдение за его запуском не завершено.
+
+        Пауза `awaiting_decision` и терминал — не живой поток: возврат в
+        разговор после решения в `/review` обязан перечитать журнал, иначе
+        квитанция и финальный ответ не восстановятся.
+        """
+        return (
+            conversation_id == self.active_conversation
+            and bool(self._run_id)
+            and self.status in {RunStatus.ACCEPTED.value, RunStatus.RUNNING.value}
+        )
 
     def _route_to_conversation(self, conversation_id: str, *, replace: bool = False) -> Any:
         """SPA-переход на адрес открытого разговора; `None` — переход не нужен.

@@ -51,7 +51,7 @@ async def test_local_and_test_start_without_kek_is_allowed() -> None:
             'usr_no_kek',
             scope='user_mcp',
             binding_key='mcp.srv-1',
-            value='token-value',
+            value='token-value-long',
             allowed_hosts=('mcp.example.com',),
         )
     await container.aclose()

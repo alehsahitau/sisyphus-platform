@@ -134,6 +134,8 @@ class StartForkedTurnCommand:
         idempotency_key: Ключ повтора ветвления (пустой — повтор не поддерживается).
         execution_class: Класс исполнения (`interactive`/`goal`/`watch`).
         phrase: Сопроводительная фраза UI; входит в идентичность команды.
+        rewrite_last: Переписать последнюю реплику пользователя: контекст ветки
+            берётся строго до неё, а `source_run_id` указывает её запуск.
 
     Секреты в команду не входят: приём сам снимает `secret_refs` владельца.
     """
@@ -150,6 +152,7 @@ class StartForkedTurnCommand:
     idempotency_key: str = ''
     execution_class: str = 'interactive'
     phrase: str = ''
+    rewrite_last: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +162,9 @@ class RunRequest:
     Attributes:
         agent_id: Разрешённый сервером агент (`AgentSpec.name`).
         prompt: Текст хода.
+        turn_prompt: Исходный текст текущего хода для границы citations на
+            resume/steer; на новом ходе совпадает с `prompt`, после checkpoint
+            без входа может быть пустым (границу держит маркер в checkpoint).
         user_id: Владелец запуска.
         conversation_id: Пользовательский разговор.
         thread_id: Контекст исполнения графа.
@@ -184,6 +190,7 @@ class RunRequest:
     conversation_id: str
     thread_id: str
     run_id: str = ''
+    turn_prompt: str = ''
     provider: str = ''
     model: str = ''
     reasoning: str = ''

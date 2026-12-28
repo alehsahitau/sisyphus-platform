@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from src.application.conversations.dto import FinalReply
+    from src.application.events import EventKind
     from src.application.runs.ports import RunEventStorePort, RunFinalizerPort, RunRepositoryPort
     from src.application.secrets.dto import RunSecretRef
 
@@ -260,7 +261,12 @@ class RunCoordinator:
         Returns:
             `True`, если вход вставлен; `False`, если он уже существует.
         """
-        return await self._runs.save_input(run_id=run_id, prompt=prompt, now=self._clock(), secret_refs=secret_refs)
+        return await self._runs.save_input(
+            run_id=run_id,
+            prompt=prompt,
+            now=self._clock(),
+            secret_refs=secret_refs,
+        )
 
     async def input_for(self, run_id: str) -> str | None:
         """Вернуть входной ход запуска либо `None`, если он недоступен."""
@@ -600,6 +606,22 @@ class RunCoordinator:
     async def events_after(self, run_id: str, *, after_seq: int = -1, limit: int = 500) -> list[RunEventRecord]:
         """Вернуть сохранённые события для replay/восстановления проекции."""
         return await self._events.list_after(run_id=run_id, after_seq=after_seq, limit=limit)
+
+    async def events_by_kind(
+        self,
+        run_id: str,
+        *,
+        kind: EventKind,
+        after_seq: int = -1,
+        limit: int = 500,
+    ) -> list[RunEventRecord]:
+        """Вернуть события одного вида для metadata ответа и восстановления."""
+        return await self._events.events_by_kind(
+            run_id=run_id,
+            kind=kind,
+            after_seq=after_seq,
+            limit=limit,
+        )
 
     async def list_awaiting_before(self, *, cutoff: datetime, limit: int) -> tuple[RunRecord, ...]:
         """Вернуть ожидающие решения запуски, не обновлявшиеся после `cutoff`."""

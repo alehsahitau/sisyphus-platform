@@ -41,8 +41,8 @@ _MOMENT = datetime(2026, 11, 14, 13, 30, tzinfo=UTC)
 #: канонический JSON (`sort_keys`, компактные разделители). Меняется только
 #: вместе с осознанной правкой текстов и новыми ключами раздела.
 _SNAPSHOT: dict[str, tuple[int, int, str]] = {
-    'ru': (1253, 105_428, 'e6afa37dbf0bb372f26a3e93716db15356e75554014523d684d84ff7a0fd0a50'),
-    'en': (1253, 75_858, 'a0527692e6fd1b509ccc3e2dbd3b0127173d5e6c6c4d11519c59bb231627b9d1'),
+    'ru': (1313, 110_682, 'a8ccbf127cd60437f693bfa52b08071ef8adc20f10e473aa278e9aae9021c94f'),
+    'en': (1313, 79_495, '7d820f50665a08cc0d3f1795df4008e02a599f4c138ec9f67227f4abfd35d63c'),
 }
 
 
@@ -79,6 +79,19 @@ def test_session_dto_defaults_to_default_locale() -> None:
 def test_catalogs_share_the_same_keys() -> None:
     """Обе локали описывают одинаковый набор ключей."""
     assert set(CATALOGS['ru']) == set(CATALOGS['en']) == KEYS
+
+
+def test_visible_texts_do_not_return_removed_domain_vocabulary() -> None:
+    """Экраны решений и citations не возвращают удалённую продуктовую лексику."""
+    forbidden = ('профил', 'косвенн')
+    forbidden_en = ('profile', 'indirect')
+    for locale, words in (('ru', forbidden), ('en', forbidden_en)):
+        for key, raw in CATALOGS[locale].items():
+            if not key.startswith(('today.', 'workspace.review.', 'workspace.mcp.', 'chat.citation.')):
+                continue
+            value = str(raw).lower()
+            for word in words:
+                assert word not in value, (locale, key, value)
 
 
 def test_catalog_snapshot_did_not_change() -> None:
@@ -222,8 +235,8 @@ def test_messages_is_a_bounded_json_primitive() -> None:
     """Словарь уходит в состояние сессии: только строки и разумный размер."""
     payload = json.dumps(CATALOGS['ru'], ensure_ascii=False).encode('utf-8')
     assert all(isinstance(key, str) and isinstance(value, str) for key, value in CATALOGS['ru'].items())
-    # Бюджет ограничивает объём состояния: 1253 ключа — это 107.9 КБ pretty-payload
-    # (105.4 КБ компактного JSON) при пороге 128 КБ. Когда запас кончится,
+    # Бюджет ограничивает объём состояния: 1312 ключей — это 113.3 КБ pretty-payload
+    # (110.7 КБ компактного JSON) при пороге 128 КБ. Когда запас кончится,
     # каталог делим на группы, а не поднимаем порог.
     assert len(payload) < 128_000, f'каталог вырос до {len(payload)} байт: делите на группы'
 

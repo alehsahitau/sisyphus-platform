@@ -52,6 +52,18 @@ class _TransactionBoundRunRepository:
         self._runs = runs
         self._conn = conn
 
+    async def lock_conversation_for_accept(self, *, user_id: str, conversation_id: str) -> None:
+        """Взять advisory-lock приёма на внешнем соединении в порядке user → conversation."""
+        await self._runs.lock_for_accept(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            conn=self._conn,
+        )
+
+    async def get_run(self, run_id: str) -> RunRecord | None:
+        """Прочитать запуск на соединении транзакции, не занимая второе из пула."""
+        return await self._runs.get(run_id, conn=self._conn)
+
     async def accept_with_input(
         self,
         *,

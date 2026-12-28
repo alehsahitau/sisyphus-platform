@@ -20,6 +20,7 @@ from src.ui_reflex.api.middleware import ApiResponseMiddleware, api_body_limit_p
 from src.ui_reflex.api.rate_limit import ApiRateLimitMiddleware, InMemoryApiRateLimiter
 from src.ui_reflex.api.reads import (
     get_capabilities,
+    get_citation_detail,
     get_conversation_messages,
     get_conversation_snapshot,
     get_conversation_state,
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 READ_ROUTES: tuple[Route, ...] = (
     Route('/capabilities', get_capabilities, methods=['GET']),
     Route('/me', get_me, methods=['GET']),
+    Route('/citations/detail', get_citation_detail, methods=['GET']),
     Route('/conversations', list_conversations, methods=['GET']),
     Route('/conversations/{conversation_id}/state', get_conversation_state, methods=['GET']),
     Route('/conversations/{conversation_id}/snapshot', get_conversation_snapshot, methods=['GET']),

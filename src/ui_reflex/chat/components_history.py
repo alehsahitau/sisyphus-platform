@@ -41,10 +41,12 @@ def _conversation_item(item: Any) -> rx.Component:
     return component
 
 
-def _history_list() -> rx.Component:
+def _history_list(*, with_title: bool = True) -> rx.Component:
     """Список сохранённых разговоров: общий для постоянной колонки и мобильной шторки."""
-    component: rx.Component = rx.vstack(
-        rx.text(t('chat.history_title'), font_size=TYPE.body, weight='bold', color=TOKENS.text_muted),
+    children: list[Any] = []
+    if with_title:
+        children.append(rx.text(t('chat.history_title'), font_size=TYPE.body, weight='bold', color=TOKENS.text_muted))
+    children.append(
         rx.cond(
             ChatState.has_conversations,
             rx.vstack(
@@ -53,7 +55,10 @@ def _history_list() -> rx.Component:
                 width='100%',
             ),
             rx.text(t('chat.history_empty'), font_size=TYPE.meta, color=TOKENS.text_subtle),
-        ),
+        )
+    )
+    component: rx.Component = rx.vstack(
+        *children,
         spacing='3',
         align_items='start',
         width='100%',
@@ -117,13 +122,19 @@ def _history_drawer() -> rx.Component:
         rx.drawer.portal(
             rx.drawer.content(
                 rx.vstack(
-                    rx.text(t('chat.history_chats'), font_size=TYPE.lead, weight='bold'),
+                    rx.drawer.title(
+                        t('chat.history_chats'),
+                        font_size=TYPE.lead,
+                        weight='bold',
+                    ),
                     rx.box(
-                        _history_list(),
+                        _history_list(with_title=False),
                         width='100%',
                         flex='1',
                         min_height='0',
                         overflow_y='auto',
+                        role='navigation',
+                        aria_label=t('chat.history_title'),
                     ),
                     height='100%',
                     width='100%',

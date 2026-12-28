@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from deepagents.backends.composite import CompositeBackend
 from deepagents.middleware.skills import SkillsMiddleware
 
+from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, SubAgentSpec
 from src.agent_core.registry import AgentRegistry
 from src.agent_core.registry.specs import (
     ASSISTANT_ID,
@@ -17,9 +19,10 @@ from src.agent_core.registry.specs import (
     SUPPORT_ASSISTANT_ID,
     SUPPORT_ASSISTANT_SPEC,
 )
-from src.agent_core.skills import build_agent_backend
+from src.agent_core.skills import PackagedSkillsBackend, build_agent_backend
 from src.application.mcp.service import UserMCPPolicy
 from src.application.memory_workspace.policy import FileMemoryPolicy
+from src.application.memory_workspace.service import MemoryWorkspaceService
 from src.application.user_skills import (
     UserSkillFields,
     UserSkillsService,
@@ -28,13 +31,14 @@ from src.application.user_skills import (
 )
 from src.bootstrap.agents.user_agents import UserAgentProvider
 from src.bootstrap.agents.user_skills import with_user_skills
+from src.domain.user_storage import user_input_prefix
+from src.infrastructure.storage.user_input_backend import InputFilesBackend
+from src.infrastructure.storage.user_memory_backend import UserMemoryBackend
 from src.infrastructure.storage.user_skills_backend import UserSkillsBackend
-from tests.support.storage.memory_workspace_store import InMemoryMemoryContent
+from tests.support.storage.memory_workspace_store import InMemoryMemoryContent, InMemoryMemoryWorkspaceRepository
 
 if TYPE_CHECKING:
     import pytest
-
-    from src.agent_core.agents.settings import AgentSpec
 
 
 class _DisabledMCP:
@@ -64,6 +68,31 @@ def _fields(name: str = 'План интервью') -> UserSkillFields:
         steps=('Собери требования задачи', 'Сопоставь с подтверждёнными фактами'),
         boundaries='Не придумывай факты и метрики.',
     )
+
+
+class _InMemoryObjects:
+    """Минимальное объектное хранилище для реального `InputFilesBackend`."""
+
+    def __init__(self, objects: dict[str, bytes]) -> None:
+        self.objects = dict(objects)
+
+    async def get(self, key: str) -> bytes | None:
+        return self.objects.get(key)
+
+    async def put(self, key: str, data: bytes, **_: Any) -> None:
+        self.objects[key] = data
+
+    async def delete(self, key: str) -> bool:
+        return self.objects.pop(key, None) is not None
+
+    async def delete_prefix(self, prefix: str) -> int:
+        keys = [key for key in self.objects if key.startswith(prefix)]
+        for key in keys:
+            del self.objects[key]
+        return len(keys)
+
+    async def exists(self, key: str) -> bool:
+        return key in self.objects
 
 
 async def _service() -> tuple[UserSkillsService, InMemoryMemoryContent]:
@@ -122,7 +151,8 @@ async def test_user_skills_capability_builds_per_user_handle_without_memory_or_m
     assert built
     assert handle.name == ASSISTANT_ID
     assert built[0].backend == ('skills-backend', 'u1')
-    assert all(sub.backend == ('skills-backend', 'u1') for sub in built[0].capabilities.subagents)
+    # Не-composite backend — fail-closed: саб-агенты сохраняют собственный backend.
+    assert all(sub.backend is None for sub in built[0].capabilities.subagents)
 
     async def _shared(name: str | None = None, **_kwargs: Any) -> Any:
         return ('shared', name)
@@ -168,13 +198,13 @@ async def test_only_subagents_with_capability_get_per_user_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Backend user skills не расширяет права саб-агента без capability."""
-    from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, SubAgentSpec  # noqa: PLC0415 - тестовая спека
-
     enabled_sub = SubAgentSpec(name='enabled_sub', description='x', system_prompt='x')
+    disabled_backend = object()
     disabled_sub = SubAgentSpec(
         name='disabled_sub',
         description='x',
         system_prompt='x',
+        backend=disabled_backend,
         capabilities=AgentCapabilities(user_skills=False, skills=()),
     )
     main = with_user_skills(
@@ -183,13 +213,6 @@ async def test_only_subagents_with_capability_get_per_user_backend(
             system_prompt='x',
             capabilities=AgentCapabilities(subagents=(enabled_sub, disabled_sub)),
         )
-    )
-    first, second_sub = main.capabilities.subagents
-    second_sub = second_sub.model_copy(
-        update={'capabilities': second_sub.capabilities.model_copy(update={'user_skills': False, 'skills': ()})}
-    )
-    main = main.model_copy(
-        update={'capabilities': main.capabilities.model_copy(update={'subagents': (first, second_sub)})}
     )
     provider, built = _provider(
         monkeypatch,
@@ -201,8 +224,8 @@ async def test_only_subagents_with_capability_get_per_user_backend(
 
     subs = {item.name: item for item in built[0].capabilities.subagents}
     assert built[0].backend == ('skills-backend', 'u1')
-    assert subs['enabled_sub'].backend == ('skills-backend', 'u1')
-    assert subs['disabled_sub'].backend is None
+    assert subs['enabled_sub'].backend is None
+    assert subs['disabled_sub'].backend is disabled_backend
 
 
 async def test_custom_skills_middleware_rebinds_to_per_user_backend(
@@ -237,3 +260,82 @@ async def test_custom_skills_middleware_rebinds_to_per_user_backend(
     assert update is not None
     assert any(item['name'] == slug for item in update['skills_metadata'])
     assert 'structured-plan' in {item['name'] for item in update['skills_metadata']}
+
+
+async def test_capable_subagent_with_own_composite_gets_only_user_skills_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Саб-агент с собственным CompositeBackend получает только `/skills/user/`."""
+    service, content = await _service()
+    memory_service = MemoryWorkspaceService(
+        repository=InMemoryMemoryWorkspaceRepository(),
+        content=content,
+        policy=FileMemoryPolicy(enabled=True),
+        clock=lambda: datetime(2026, 12, 21, 12, 0, tzinfo=UTC),
+    )
+    await memory_service.save_file(
+        user_id='u1',
+        path='MEMORY.md',
+        content='# Core\nPython role\n',
+        expected_revision=None,
+    )
+    objects_map = {f'{user_input_prefix("u1")}doc-1': 'Текст документа'.encode()}
+    objects = _InMemoryObjects(objects_map)
+
+    async def _list_keys(prefix: str) -> list[str]:
+        return sorted(key for key in objects_map if key.startswith(prefix))
+
+    per_user = build_agent_backend(
+        extra_routes={
+            '/memory/': UserMemoryBackend(service=memory_service, user_id='u1'),
+            '/input/': InputFilesBackend(objects=objects, user_id='u1', list_keys=_list_keys),
+            '/skills/user/': UserSkillsBackend(service=service, user_id='u1'),
+        },
+    )
+    product_route = PackagedSkillsBackend()
+    own_backend = build_agent_backend(
+        workspace_backend=PackagedSkillsBackend(),
+        extra_routes={'/product-memory/': product_route},
+    )
+    worker = SubAgentSpec(
+        name='worker',
+        description='Исполнитель с собственным backend.',
+        system_prompt='x',
+        backend=own_backend,
+    )
+    main = with_user_skills(
+        AgentSpec(
+            name=ASSISTANT_ID,
+            system_prompt='x',
+            capabilities=AgentCapabilities(subagents=(worker,)),
+        )
+    )
+    provider, built = _provider(monkeypatch, specs=[main], factory=lambda _uid: per_user)
+
+    await provider.resolve(ASSISTANT_ID, 'u1')
+
+    spec = built[0]
+    assert isinstance(spec.backend, CompositeBackend)
+    assert {'/memory/', '/input/', '/skills/user/'} <= set(spec.backend.routes)
+    assert (await spec.backend.aread('/memory/MEMORY.md')).file_data is not None
+    assert (await spec.backend.aread('/input/doc-1')).file_data is not None
+    sub = spec.capabilities.subagents[0]
+    sub_backend = sub.backend
+    assert isinstance(sub_backend, CompositeBackend)
+    assert sub_backend is not per_user
+    assert sub_backend.default is own_backend.default
+    assert sub_backend.routes['/skills/'] is own_backend.routes['/skills/']
+    assert sub_backend.routes['/product-memory/'] is product_route
+    assert '/skills/user/' in sub_backend.routes
+    assert '/memory/' not in sub_backend.routes
+    assert '/input/' not in sub_backend.routes
+
+    skill_page = await sub_backend.aread('/skills/user/plan-intervyu/SKILL.md')
+    assert skill_page.file_data is not None
+    assert '# План интервью' in skill_page.file_data['content']
+    assert (await sub_backend.aread('/memory/MEMORY.md')).error == 'file_not_found'
+    assert (await sub_backend.aread('/input/doc-1')).error == 'file_not_found'
+    sub_middleware = SkillsMiddleware(backend=sub_backend, sources=sub.capabilities.skills)
+    sub_update = await sub_middleware.abefore_agent(cast('Any', {'messages': []}), cast('Any', None), cast('Any', None))
+    assert sub_update is not None
+    assert any(item['name'] == 'plan-intervyu' for item in sub_update['skills_metadata'])

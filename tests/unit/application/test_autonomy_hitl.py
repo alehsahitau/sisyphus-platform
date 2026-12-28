@@ -377,7 +377,7 @@ async def test_mixed_batch_partially_decided_no_requeue_and_human_gets_full_batc
         decision='reject',
         comment='Не сейчас',
     )
-    assert result.resume_decisions == ({'type': 'approve'}, {'type': 'reject'})
+    assert result.resume_decisions == ({'type': 'approve'}, {'type': 'reject', 'message': 'Не сейчас'})
     assert await _decision_actor_kind(stack, 'prop-tool') == 'autonomy'
     assert await _decision_actor_kind(stack, 'prop-support') == 'user'
 

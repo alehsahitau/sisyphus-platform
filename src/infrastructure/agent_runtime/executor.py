@@ -26,7 +26,7 @@ from langgraph.types import Command
 from src.agent_core.agent_tracing import trace_context
 from src.agent_core.agents.delegation_events import bind_delegation_sink, reset_delegation_sink
 from src.agent_core.agents.middlewares.attempts import AttemptRecorder, bind_recorder, reset_recorder
-from src.agent_core.agents.middlewares.degraded import consume_degraded_reason, mark_degraded, reset_degraded
+from src.agent_core.agents.middlewares.degraded import mark_degraded, reset_degraded
 from src.agent_core.agents.middlewares.loop_guard import reset_loop_guard
 from src.agent_core.agents.settings import checkpoint_durability_of
 from src.agent_core.agents.subagents import bind_usage_ledger, reset_usage_ledger
@@ -34,7 +34,6 @@ from src.agent_core.mcp.run_context import run_credential_scope
 from src.application.events import (
     ApprovalRequestedPayload,
     EventKind,
-    MessageFinalPayload,
     RunStatus,
     RuntimeEvent,
 )
@@ -43,7 +42,9 @@ from src.application.tool_events import (
     delegation_reasoning_payload,
 )
 from src.infrastructure.agent_runtime.budget import _default_price_resolver
+from src.infrastructure.agent_runtime.citation_payloads import final_citations
 from src.infrastructure.agent_runtime.executor_support import (
+    gearshift_configurable,
     prompt_with_memory,
     redacted_event,
     resume_memory_message,
@@ -54,6 +55,7 @@ from src.infrastructure.agent_runtime.projection import (
     _DelegationStreamSink,
     _ProjectionAccumulator,
     _pump_graph_stream,
+    turn_marker_id,
 )
 from src.infrastructure.agent_runtime.stream_helpers import (
     _MODE_CHUNK_LEN,
@@ -62,17 +64,17 @@ from src.infrastructure.agent_runtime.stream_helpers import (
     _interrupt_actions,
     _interrupt_count,
     _set_span_error,
-    _set_span_metrics,
     _set_span_status,
     _split_stream_chunk,
     _terminal_failed_event,
 )
+from src.infrastructure.agent_runtime.terminal_sequence import terminal_sequence
 from src.infrastructure.agent_runtime.usage import UsageLedger
 from src.infrastructure.logging import get_logger, masked_error_detail
 from src.infrastructure.sandbox.context import workspace_scope
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.types import StreamMode
@@ -80,6 +82,7 @@ if TYPE_CHECKING:
     from src.agent_core.models.settings import ModelPricingSection
     from src.agent_core.registry import AgentRegistry
     from src.application.approvals.proposal_service import ProposalService
+    from src.application.citations import CitationVerifierPort
     from src.application.secrets.service import UserSecretsService
     from src.application.shared.dto import RunRequest
     from src.application.shared.ports import ResumeRequest
@@ -103,13 +106,29 @@ GRAPH_DRAINED_CODE = 'graph_drained'
 GRAPH_DRAINED_MESSAGE = 'Запуск прерван: исполнитель завершил граф без финального статуса.'
 
 
-def _gearshift_configurable(request: Any) -> dict[str, str]:
-    """Вернуть `configurable`-ключи CognitiveGearshift из запроса запуска."""
-    return {
-        'gearshift_requested_model': str(getattr(request, 'requested_model', '') or ''),
-        'gearshift_requested_reasoning': str(getattr(request, 'requested_reasoning', '') or ''),
-        'gearshift_gear': str(getattr(request, 'gearshift_gear', '') or ''),
-    }
+def _mark_turn_input(graph_input: Any, *, run_id: str) -> Any:
+    """Пометить стартовый `HumanMessage` хода серверным id из `run_id`.
+
+    Id переживает resume/steer/HITL в checkpoint и позволяет отличить текущий
+    ход от прошлых даже без финального AI и при повторе одинакового prompt.
+    Без `run_id` (совместимые прямые вызовы) вход не меняется.
+    """
+    marker = turn_marker_id(run_id)
+    if not marker:
+        return graph_input
+    if isinstance(graph_input, str):
+        return {'messages': [HumanMessage(content=graph_input, id=marker)]}
+    if isinstance(graph_input, Mapping):
+        messages = graph_input.get('messages')
+        if isinstance(messages, list) and messages:
+            updated = list(messages)
+            last = updated[-1]
+            if isinstance(last, HumanMessage):
+                updated[-1] = last.model_copy(update={'id': marker})
+            else:
+                updated[-1] = HumanMessage(content=str(getattr(last, 'content', last) or ''), id=marker)
+            return {**graph_input, 'messages': updated}
+    return graph_input
 
 
 class RegistryRunExecutor:
@@ -133,6 +152,7 @@ class RegistryRunExecutor:
         required_tools: frozenset[str] | None = None,
         side_effect_tools: frozenset[str] | None = None,
         secrets: UserSecretsService | None = None,
+        citation_verifier: CitationVerifierPort | None = None,
     ) -> None:
         """Собрать исполнитель.
 
@@ -154,6 +174,8 @@ class RegistryRunExecutor:
             secrets: Secret Vault service: по `request.secret_refs` привязывает
                 owner-scoped разрешение секретов на egress-границе запуска и
                 контекст редактирования известных значений.
+            citation_verifier: Owner-scoped проверка кандидатов citations для
+                `message.final.citations`; без неё citations не эмитятся.
 
         Raises:
             ValueError: Если `stream_modes` не содержит `'values'`.
@@ -172,6 +194,7 @@ class RegistryRunExecutor:
         self._required_tools = frozenset(required_tools or ())
         self._side_effect_tools = frozenset(side_effect_tools or ())
         self._secrets = secrets
+        self._citation_verifier = citation_verifier
 
     async def stream(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
         """Запустить агента и отдавать отредактированные события рантайма.
@@ -205,15 +228,20 @@ class RegistryRunExecutor:
             yield self._terminal_failed(exc)
             return
 
+        run_prompt = ''
+        turn_prompt = request.turn_prompt or request.prompt
         if request.resume_from_checkpoint:
             # Повтор прерванного запуска: состояние уже в checkpoint, новый
             # пользовательский ход не добавляется и memory-блок не дублируется.
             graph_input: Any = None
         else:
             prompt = await prompt_with_memory(self._memory_context_provider, request.prompt, request.user_id)
+            run_prompt = prompt
+            turn_prompt = request.prompt
             graph_input = await build_run_graph_input(
                 request, handle, prompt=prompt, fork_context_provider=self._fork_context_provider
             )
+            graph_input = _mark_turn_input(graph_input, run_id=request.run_id)
         durability = checkpoint_durability_of(handle)
         stream = handle.astream(
             graph_input,
@@ -225,7 +253,7 @@ class RegistryRunExecutor:
             stream_mode=list(self._stream_modes),
             reasoning=request.reasoning,
             metadata={'checkpoint_durability': durability},
-            config={'configurable': _gearshift_configurable(request)},
+            config={'configurable': gearshift_configurable(request)},
         )
         async for event in self._events_from_stream(
             stream,
@@ -241,6 +269,9 @@ class RegistryRunExecutor:
             max_wall_clock_sec=getattr(handle, 'max_wall_clock_sec', None),
             max_cost_usd=getattr(handle, 'max_cost_usd', None),
             hitl_tools=frozenset(getattr(handle, 'interrupt_on', ()) or ()),
+            prime_existing=bool(request.resume_from_checkpoint),
+            run_prompt=run_prompt,
+            turn_prompt=turn_prompt,
         ):
             yield event
 
@@ -335,7 +366,7 @@ class RegistryRunExecutor:
                 'run_id': request.run_id,
                 **({'goal_id': request.goal_id} if request.goal_id else {}),
                 **({'reasoning': request.reasoning} if request.reasoning else {}),
-                **_gearshift_configurable(request),
+                **gearshift_configurable(request),
             },
         }
         memory_message = await resume_memory_message(self._memory_context_provider, request.user_id)
@@ -375,6 +406,7 @@ class RegistryRunExecutor:
                 max_cost_usd=getattr(handle, 'max_cost_usd', None),
                 hitl_tools=frozenset(getattr(handle, 'interrupt_on', ()) or ()),
                 prime_existing=True,
+                turn_prompt=request.turn_prompt,
                 prior_usage=request.prior_usage,
                 elapsed_before_sec=request.elapsed_before_sec,
             ):
@@ -415,6 +447,8 @@ class RegistryRunExecutor:
         max_cost_usd: float | None = None,
         hitl_tools: frozenset[str] = frozenset(),
         prime_existing: bool = False,
+        run_prompt: str = '',
+        turn_prompt: str = '',
         prior_usage: Mapping[str, int | float] | None = None,
         elapsed_before_sec: float = 0.0,
         recursion_limit: int = 0,
@@ -431,6 +465,9 @@ class RegistryRunExecutor:
             required_tools=self._required_tools,
             side_effect_tools=self._side_effect_tools,
             prime_existing=prime_existing,
+            run_prompt=run_prompt,
+            turn_prompt=turn_prompt,
+            turn_marker=turn_marker_id(run_id),
             hitl_tools=hitl_tools,
             provider=provider,
             model_name=model_name,
@@ -551,11 +588,12 @@ class RegistryRunExecutor:
                 )
                 usage = self._usage_payload(accumulator, provider, model_name)
                 self._log_usage(run_id, agent_id, usage)
-                if accumulator.last_text or accumulator.streamed_text:
+                if (accumulator.last_text or accumulator.streamed_text).strip():
                     # Частичный ответ сохраняем честным `degraded`, а не теряем
                     # в `failed`: история пишется только для completed/degraded.
                     mark_degraded('step_budget')
-                    for event in self._terminal_sequence(
+                    citations = await final_citations(accumulator, self._citation_verifier, run_id, user_id)
+                    for event in terminal_sequence(
                         accumulator,
                         usage,
                         provider=provider,
@@ -563,6 +601,7 @@ class RegistryRunExecutor:
                         extra_caveat=_STEP_BUDGET_CAVEAT,
                         extra_payload={'diagnostics': diagnostics},
                         forced_degraded_reason='step_budget',
+                        citations=citations,
                     ):
                         yield event
                 else:
@@ -634,11 +673,17 @@ class RegistryRunExecutor:
             accumulator.apply_goal_predicate()
             usage = self._usage_payload(accumulator, provider, model_name)
             self._log_usage(run_id, agent_id, usage)
-            for event in self._terminal_sequence(
+            citations = (
+                await final_citations(accumulator, self._citation_verifier, run_id, user_id)
+                if (accumulator.last_text or accumulator.streamed_text).strip()
+                else ()
+            )
+            for event in terminal_sequence(
                 accumulator,
                 usage,
                 provider=provider,
                 model_name=model_name,
+                citations=citations,
             ):
                 yield event
         finally:
@@ -881,75 +926,6 @@ class RegistryRunExecutor:
             'использование токенов запуска',
             extra={'run_id': run_id, 'agent': agent_id, **usage},
         )
-
-    @staticmethod
-    def _terminal_sequence(
-        accumulator: _ProjectionAccumulator,
-        usage: dict[str, float | int] | None,
-        *,
-        provider: str = '',
-        model_name: str = '',
-        extra_caveat: str = '',
-        extra_payload: Mapping[str, Any] | None = None,
-        forced_degraded_reason: str | None = None,
-    ) -> list[RuntimeEvent]:
-        """Собрать финальный текст и терминальный статус (включая честный `degraded`).
-
-        Оба источника — только текст модели: `streamed_text` собирается из
-        AI-сообщений, поэтому вывод инструмента не может стать ответом при
-        деградации без финального AI-сообщения.
-        """
-        events: list[RuntimeEvent] = []
-        final_text = accumulator.last_text or accumulator.streamed_text
-        if final_text:
-            final: MessageFinalPayload = {'text': final_text}
-            events.append(RuntimeEvent(EventKind.MESSAGE_FINAL, dict(final)))
-        usage_payload: dict[str, Any] = {'usage': usage} if usage else {}
-        run_metrics: dict[str, int] = {
-            'tool_calls': accumulator.tool_call_count,
-            'tool_failures': accumulator.tool_failure_count,
-        }
-        if accumulator.first_token_sec is not None:
-            run_metrics['first_token_ms'] = int(accumulator.first_token_sec * 1000)
-        usage_payload['metrics'] = run_metrics
-        caveats = [text for text in (extra_caveat, accumulator.caveat_text()) if text]
-        if caveats:
-            usage_payload['answer_caveat'] = ' '.join(caveats)
-        if provider:
-            usage_payload['provider'] = provider
-        if model_name:
-            usage_payload['model'] = model_name
-        if extra_payload:
-            usage_payload.update(extra_payload)
-        degraded = consume_degraded_reason()
-        if forced_degraded_reason is not None:
-            # Срыв предохранителя шагов конкретнее ранее записанной причины:
-            # терминальный статус должен назвать именно её.
-            degraded = forced_degraded_reason
-        terminal_status = RunStatus.DEGRADED.value if degraded is not None else RunStatus.COMPLETED.value
-        _set_span_metrics(
-            usage,
-            provider=provider,
-            model_name=model_name,
-            degraded_reason=degraded,
-            run_metrics=run_metrics,
-            run_status=terminal_status,
-        )
-        if degraded is not None:
-            events.append(
-                RuntimeEvent(
-                    EventKind.RUN_TERMINAL,
-                    {'status': RunStatus.DEGRADED.value, 'degraded_reason': degraded, **usage_payload},
-                )
-            )
-        else:
-            events.append(
-                RuntimeEvent(
-                    EventKind.RUN_TERMINAL,
-                    {'status': RunStatus.COMPLETED.value, **usage_payload},
-                )
-            )
-        return events
 
     @staticmethod
     def _step_diagnostics(

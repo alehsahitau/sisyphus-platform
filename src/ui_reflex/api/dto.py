@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from src.application.approvals.dto import Proposal
+    from src.application.citations import CitationDetailView
     from src.application.conversations.dto import (
         ConversationForkView,
         ConversationRecord,
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     'iso_datetime',
+    'serialize_citation_detail',
     'serialize_conversation',
     'serialize_conversation_fork',
     'serialize_conversation_summary',
@@ -105,7 +107,7 @@ def serialize_event(record: RunEventRecord, *, conversation_id: str) -> dict[str
 
 def serialize_message(record: MessageRecord) -> dict[str, Any]:
     """Message-объект; `conversation_id` задаёт путь запроса, а не тело."""
-    return {
+    payload: dict[str, Any] = {
         'message_id': record.message_id,
         'run_id': record.run_id,
         'role': record.role,
@@ -113,6 +115,27 @@ def serialize_message(record: MessageRecord) -> dict[str, Any]:
         'caveat': record.caveat,
         'seq': record.seq,
         'created_at': iso_datetime(record.created_at),
+    }
+    citations = record.citations
+    if citations:
+        payload['citations'] = [citation.to_metadata() for citation in citations]
+    return payload
+
+
+def serialize_citation_detail(detail: CitationDetailView) -> dict[str, Any]:
+    """Закрытый DTO owner-scoped детали citation для Evidence Drawer.
+
+    Карточка источника памяти содержит только вид, ref, статус, подпись,
+    санитизированную выдержку и признак обрезки. Владелец, query и внутренние
+    объекты в DTO не попадают.
+    """
+    return {
+        'kind': detail.kind,
+        'ref': detail.ref,
+        'status': _value(detail.status),
+        'label': detail.label,
+        'excerpt': detail.excerpt,
+        'truncated': bool(detail.truncated),
     }
 
 

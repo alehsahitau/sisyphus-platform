@@ -276,7 +276,7 @@ def test_kms_stub_and_invalid_active_version_do_not_expose_keys() -> None:
 
 def test_display_hint_is_short_mask_without_full_value() -> None:
     """Подсказка не длиннее 12 символов; короткое значение скрыто целиком."""
-    assert secret_display_hint(_SECRET) == f'{_SECRET[:3]}...{_SECRET[-4:]}'
+    assert secret_display_hint(_SECRET) == f'{_SECRET[:2]}...{_SECRET[-2:]}'
     assert len(secret_display_hint(_SECRET)) <= 12
     assert secret_display_hint('short-key') == '***'
     assert _SECRET not in secret_display_hint(_SECRET)

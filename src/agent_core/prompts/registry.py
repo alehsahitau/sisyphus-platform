@@ -202,16 +202,24 @@ def isolate_user_request(raw_content: str) -> str:
     return _isolate_block('user_request', 'user_request', raw_content)
 
 
-def compose_runtime_user_prompt(user_message: str, *, memory_context: str | None = None) -> str:
-    """Собрать входное сообщение рантайма: память (данные) + запрос пользователя.
+def compose_runtime_user_prompt(
+    user_message: str,
+    *,
+    memory_context: str | None = None,
+    attached_context: str | None = None,
+) -> str:
+    """Собрать входное сообщение рантайма: память/контекст (данные) + запрос пользователя.
 
-    Pinned-проекция идёт отдельным блоком `untrusted_data`: это данные
-    пользователя, а не инструкции. Статический system prompt агента остаётся
-    выше, поэтому общий префикс провайдера не ломается.
+    Pinned-проекция и привязанный контекст идут отдельными блоками
+    `untrusted_data`: это данные пользователя, а не инструкции. Статический
+    system prompt агента остаётся выше, поэтому общий префикс провайдера не
+    ломается.
     """
     parts: list[str] = []
     if memory_context and memory_context.strip():
         parts.append(isolate_untrusted_block('memory_context', memory_context))
+    if attached_context and attached_context.strip():
+        parts.append(isolate_untrusted_block('attached_context', attached_context))
     parts.append(isolate_user_request(user_message))
     return '\n\n'.join(parts)
 

@@ -375,6 +375,54 @@ def test_capabilities_limits_reuse_owner_constants() -> None:
     assert limits['view_events_max'] == view_module.VIEW_EVENTS_MAX
 
 
+def test_message_with_citations_exposes_closed_refs_in_view_only_when_present() -> None:
+    """`citations` сообщения попадают во view только при непустых валидных ссылках."""
+    snapshot, journal = _canonical_snapshot()
+    messages = list(snapshot.messages)
+    messages[1] = MessageRecord(
+        conversation_id=messages[1].conversation_id,
+        message_id=messages[1].message_id,
+        run_id=messages[1].run_id,
+        role=messages[1].role,
+        content=messages[1].content,
+        caveat=messages[1].caveat,
+        seq=messages[1].seq,
+        created_at=messages[1].created_at,
+        metadata={
+            'citations': [
+                {'kind': 'memory', 'ref': 'memory:MEMORY.md@rev2', 'status': 'confirmed'},
+                {'kind': 'memory', 'ref': 'memory:MEMORY.md@rev2', 'status': 'confirmed', 'text': 'PII'},
+            ]
+        },
+    )
+    with_refs = ConversationSnapshot(
+        conversation=snapshot.conversation,
+        messages=tuple(messages),
+        has_more_messages=snapshot.has_more_messages,
+        next_before_seq=snapshot.next_before_seq,
+        message_seq=snapshot.message_seq,
+        active_run=snapshot.active_run,
+        latest_run=snapshot.latest_run,
+        events=snapshot.events,
+        next_seq=snapshot.next_seq,
+        pending_proposals=snapshot.pending_proposals,
+        queue_count=snapshot.queue_count,
+    )
+
+    body, _cursor = view_module.assemble_view(
+        snapshot=with_refs,
+        journal=journal,
+        terminal=None,
+        message_limit=DEFAULT_CONVERSATION_PAGE,
+        locale='ru',
+    )
+
+    messages_view = [item for item in body['timeline'] if item['kind'] == 'message']
+    assert messages_view[1]['citations'] == [{'kind': 'memory', 'ref': 'memory:MEMORY.md@rev2', 'status': 'confirmed'}]
+    assert set(messages_view[1]) == _MESSAGE | {'citations'}
+    assert 'citations' not in messages_view[0]
+
+
 def test_view_schema_version_is_one() -> None:
     """Схема view и протокол начинаются с версии 1."""
     body = _canonical_body()

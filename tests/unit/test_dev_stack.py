@@ -6,11 +6,12 @@ import socket
 import sys
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from scripts.dev import dev_stack
 
+from src.ui_reflex.runtime import prebuilt
 from src.ui_reflex.runtime.framework_config import DEFAULT_BACKEND_PORT
 
 _APP_DSN = 'postgresql+psycopg://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev'
@@ -171,6 +172,13 @@ def test_worker_and_ui_commands_are_uv_modules() -> None:
     assert 'src.ui_reflex.run' in dev_stack.ui_command()
 
 
+def test_ui_commands_use_prebuilt_and_build_only() -> None:
+    """Стек запускает UI в prebuilt-режиме, а сборка идёт отдельной командой."""
+    assert dev_stack.ui_command()[-1] == '--prebuilt'
+    assert dev_stack.ui_build_command()[-1] == '--build-only'
+    assert dev_stack.ui_build_command()[:-1] == dev_stack.ui_command()[:-1]
+
+
 def test_check_mode_reports_isolation(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """`--check` проверяет изоляцию и не запускает контейнеры."""
     monkeypatch.delenv('PHOENIX_SQL_DATABASE_URL', raising=False)
@@ -303,16 +311,6 @@ def test_port_busy_detects_listener() -> None:
         server.close()
 
 
-def test_ui_build_failed_detects_prerender_crash(tmp_path: Path) -> None:
-    """Признак сбоя сборки — prerender-ошибка, а не любой ранний выход."""
-    log = tmp_path / 'ui.log'
-    log.write_text('error: Prerender: Request failed for /: connect ECONNRESET', encoding='utf-8')
-    assert dev_stack._ui_build_failed(log)
-
-    log.write_text('Address already in use', encoding='utf-8')
-    assert not dev_stack._ui_build_failed(log)
-
-
 def test_ui_build_failure_is_retried_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Флейк сборки фронтенда не валит весь стек: один повтор сохраняет первый лог."""
     starts: list[str] = []
@@ -339,6 +337,7 @@ def test_ui_build_failure_is_retried_once(monkeypatch: pytest.MonkeyPatch, tmp_p
             raise RuntimeError('Процесс «UI» завершился при старте')
 
     monkeypatch.setattr(dev_stack, '_assert_ui_port_free', lambda: None)
+    monkeypatch.setattr(dev_stack, '_ensure_ui_build', lambda *, with_s3: False)
     monkeypatch.setattr(dev_stack, '_Background', _FakeUi)
     monkeypatch.setattr(dev_stack, '_wait_ui', _wait)
 
@@ -374,6 +373,7 @@ def test_ui_start_failure_without_build_crash_is_not_retried(
         raise RuntimeError('Процесс «UI» завершился при старте')
 
     monkeypatch.setattr(dev_stack, '_assert_ui_port_free', lambda: None)
+    monkeypatch.setattr(dev_stack, '_ensure_ui_build', lambda *, with_s3: False)
     monkeypatch.setattr(dev_stack, '_Background', _FakeUi)
     monkeypatch.setattr(dev_stack, '_wait_ui', _wait)
 
@@ -597,27 +597,6 @@ def test_shared_log_appends_attempts_with_header(monkeypatch: pytest.MonkeyPatch
             attempt.stop()
 
 
-def test_build_failure_check_ignores_previous_attempt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Сбой сборки UI определяется по логу своей попытки, а не по общей истории."""
-    monkeypatch.setattr(dev_stack, 'LOGS_DIR', tmp_path)
-    attempts: list[dev_stack._Background] = []
-    try:
-        # Arrange: первая попытка падает на prerender, вторая стартует штатно.
-        failed = dev_stack._Background('ui', _print_command('error: Prerender: Request failed for /'))
-        attempts.append(failed)
-        failed.finish_log()
-        healthy = dev_stack._Background('ui', _print_command('UI: http://127.0.0.1:8913/'))
-        attempts.append(healthy)
-        healthy.finish_log()
-
-        # Act / Assert
-        assert dev_stack._ui_build_failed(failed.log_path)
-        assert not dev_stack._ui_build_failed(healthy.log_path)
-    finally:
-        for attempt in attempts:
-            attempt.stop()
-
-
 def test_phoenix_config_uses_configured_endpoint_and_port(monkeypatch: pytest.MonkeyPatch) -> None:
     """Health/base URL берутся из neutral-конфига, а не из зашитого 127.0.0.1:6006."""
     monkeypatch.setenv('PHOENIX_COLLECTOR_ENDPOINT', 'http://phoenix.local:7123')
@@ -743,3 +722,210 @@ def test_launch_waits_and_prints_configured_phoenix_endpoint(
     output = capsys.readouterr().out
     assert 'Phoenix: http://phoenix.local:7123' in output
     assert seen == ['http://phoenix.local:7123/healthz']
+
+
+def test_ensure_ui_build_reuses_fresh_build(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Свежий manifest — сборка не запускается."""
+    monkeypatch.setattr(prebuilt, 'is_prebuilt_fresh', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(prebuilt, 'read_manifest', lambda _root: {'fingerprint': 'fresh'})
+    monkeypatch.setattr(
+        dev_stack,
+        '_run_ui_build_once',
+        lambda *_args, **_kwargs: pytest.fail('сборка не должна запускаться для свежего manifest'),
+    )
+
+    assert dev_stack._ensure_ui_build(with_s3=False) is False
+    assert 'переиспользую' in capsys.readouterr().out
+
+
+def test_ensure_ui_build_builds_stale_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Устаревшая сборка собирается один раз и проверяется после сборки."""
+    monkeypatch.setattr(dev_stack, 'LOGS_DIR', tmp_path)
+    monkeypatch.setenv('SISYPHUS_UI_REBUILD', '1')
+    fresh_calls: list[dict[str, Any]] = []
+
+    def _fresh(_root: Path, **kwargs: Any) -> bool:
+        fresh_calls.append(kwargs)
+        return kwargs.get('respect_force') is False
+
+    builds: list[Path] = []
+
+    def _build(log_path: Path, *, with_s3: bool) -> int:
+        del with_s3
+        builds.append(log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('build ok\n', encoding='utf-8')
+        return 0
+
+    monkeypatch.setattr(prebuilt, 'is_prebuilt_fresh', _fresh)
+    monkeypatch.setattr(prebuilt, 'read_manifest', lambda _root: {'fingerprint': 'fresh'})
+    monkeypatch.setattr(dev_stack, '_run_ui_build_once', _build)
+
+    assert dev_stack._ensure_ui_build(with_s3=True) is True
+    assert len(builds) == 1
+    assert builds[0].parent == tmp_path
+    assert len(fresh_calls) == 2
+    assert fresh_calls[1]['respect_force'] is False
+    assert fresh_calls[0]['environ']['REFLEX_BACKEND_PORT'] == str(DEFAULT_BACKEND_PORT)
+    assert fresh_calls[0]['environ']['SISYPHUS_UI_REBUILD'] == '1'
+
+
+def test_ensure_ui_build_retries_prerender_econnreset_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Известный prerender ECONNRESET даёт ровно один повтор с логом первой попытки."""
+    monkeypatch.setattr(dev_stack, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(prebuilt, 'is_prebuilt_fresh', lambda _root, **kwargs: kwargs.get('respect_force') is False)
+    monkeypatch.setattr(prebuilt, 'read_manifest', lambda _root: {'fingerprint': 'fresh'})
+    builds: list[Path] = []
+
+    def _build(log_path: Path, *, with_s3: bool) -> int:
+        del with_s3
+        builds.append(log_path)
+        if len(builds) == 1:
+            log_path.write_text('Prerender: Request failed for /: connect ECONNRESET\n', encoding='utf-8')
+            return 1
+        log_path.write_text('build ok\n', encoding='utf-8')
+        return 0
+
+    monkeypatch.setattr(dev_stack, '_run_ui_build_once', _build)
+
+    assert dev_stack._ensure_ui_build(with_s3=False) is True
+    assert len(builds) == 2
+    assert (tmp_path / f'{builds[0].stem}.build-failure.log').exists()
+    assert 'ECONNRESET' in capsys.readouterr().err
+
+
+def test_ensure_ui_build_does_not_retry_other_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Иная ошибка сборки не повторяется."""
+    monkeypatch.setattr(dev_stack, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(prebuilt, 'is_prebuilt_fresh', lambda *_args, **_kwargs: False)
+    builds: list[Path] = []
+
+    def _build(log_path: Path, *, with_s3: bool) -> int:
+        del with_s3
+        builds.append(log_path)
+        log_path.write_text('Failed to build the frontend\n', encoding='utf-8')
+        return 1
+
+    monkeypatch.setattr(dev_stack, '_run_ui_build_once', _build)
+
+    with pytest.raises(RuntimeError, match='сборка UI'):
+        dev_stack._ensure_ui_build(with_s3=False)
+
+    assert len(builds) == 1
+
+
+def test_ensure_ui_build_stops_after_second_econnreset(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Повторный ECONNRESET не запускает бесконечную серию сборок."""
+    monkeypatch.setattr(dev_stack, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(prebuilt, 'is_prebuilt_fresh', lambda *_args, **_kwargs: False)
+    builds: list[Path] = []
+
+    def _build(log_path: Path, *, with_s3: bool) -> int:
+        del with_s3
+        builds.append(log_path)
+        log_path.write_text('Prerender: Request failed for /: connect ECONNRESET\n', encoding='utf-8')
+        return 1
+
+    monkeypatch.setattr(dev_stack, '_run_ui_build_once', _build)
+
+    with pytest.raises(RuntimeError, match='сборка UI'):
+        dev_stack._ensure_ui_build(with_s3=False)
+
+    assert len(builds) == 2
+
+
+def test_ensure_ui_build_requires_matching_manifest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Успешный код сборки без свежего manifest — ошибка запуска."""
+    monkeypatch.setattr(dev_stack, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(prebuilt, 'is_prebuilt_fresh', lambda *_args, **_kwargs: False)
+
+    def _build(log_path: Path, *, with_s3: bool) -> int:
+        del with_s3
+        log_path.write_text('build ok\n', encoding='utf-8')
+        return 0
+
+    monkeypatch.setattr(dev_stack, '_run_ui_build_once', _build)
+
+    with pytest.raises(RuntimeError, match='manifest'):
+        dev_stack._ensure_ui_build(with_s3=False)
+
+
+def test_ui_build_failure_without_econnreset_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Постоянная ошибка сборки в логе UI не получает лишний прогон."""
+    starts: list[str] = []
+
+    class _FakeUi:
+        def __init__(self, name: str, _command: object, **_kwargs: object) -> None:
+            self.name = name
+            self.log_path = tmp_path / f'{name}.log'
+            self.log_path.write_text(
+                'Creating Production Build failed\nSyntaxError: invalid syntax\n',
+                encoding='utf-8',
+            )
+            self.process = types.SimpleNamespace(poll=lambda: 1)
+            starts.append(name)
+
+        def stop(self) -> None:
+            pass
+
+    def _wait(_ui: object, *, timeout: float) -> None:
+        del timeout
+        raise RuntimeError('Процесс «UI» завершился при старте')
+
+    monkeypatch.setattr(dev_stack, '_assert_ui_port_free', lambda: None)
+    monkeypatch.setattr(dev_stack, '_ensure_ui_build', lambda *, with_s3: False)
+    monkeypatch.setattr(dev_stack, '_Background', _FakeUi)
+    monkeypatch.setattr(dev_stack, '_wait_ui', _wait)
+
+    with pytest.raises(RuntimeError, match='завершился при старте'):
+        dev_stack._launch_ui(timeout=1.0, background=[], with_s3=True)
+
+    assert starts == ['ui']
+
+
+def test_launch_ui_checks_port_ensures_build_and_strips_force(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Порядок запуска UI: порт → ensure-build → prebuilt-процесс без force."""
+    events: list[str] = []
+    captured: dict[str, Any] = {}
+
+    class _FakeUi:
+        def __init__(self, name: str, command: object, **kwargs: object) -> None:
+            self.name = name
+            self.process = types.SimpleNamespace(poll=lambda: None)
+            self.log_path = tmp_path / 'ui.log'
+            captured['command'] = command
+            captured['kwargs'] = kwargs
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(dev_stack, '_assert_ui_port_free', lambda: events.append('port'))
+    monkeypatch.setattr(dev_stack, '_ensure_ui_build', lambda *, with_s3: events.append('build') or False)
+    monkeypatch.setattr(dev_stack, '_Background', _FakeUi)
+    monkeypatch.setattr(dev_stack, '_wait_ui', lambda _ui, *, timeout: events.append('wait'))
+
+    dev_stack._launch_ui(timeout=1.0, background=[], with_s3=True)
+
+    assert events == ['port', 'build', 'wait']
+    command = cast('tuple[str, ...]', captured['command'])
+    assert command[-1] == '--prebuilt'
+    overrides = cast('dict[str, str]', captured['kwargs']['env_overrides'])
+    assert overrides == dict.fromkeys(prebuilt.REBUILD_ENV_VARS, '')

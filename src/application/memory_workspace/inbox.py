@@ -134,6 +134,11 @@ class MemoryInboxService:
             result.append(replace(item, text=text, content_missing=False))
         return result
 
+    async def count_pending(self, user_id: str) -> int:
+        """Вернуть число pending-заметок владельца без чтения их текста из S3."""
+        user_id = require_memory_user(user_id)
+        return await self._repository.count_pending_for_user(user_id=user_id)
+
     async def discard(self, user_id: str, inbox_id: UUID | str) -> MemoryInboxItem:
         """Отклонить pending-заметку владельца, удалить объект best-effort."""
         user_id = require_memory_user(user_id)

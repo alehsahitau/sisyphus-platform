@@ -20,6 +20,7 @@ logs/**
 .web
 .bun
 node_modules
+reflex.lock/node_modules
 .states
 uploaded_files
 spikes

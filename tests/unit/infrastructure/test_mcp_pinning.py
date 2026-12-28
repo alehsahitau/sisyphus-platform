@@ -566,7 +566,7 @@ async def test_user_mcp_tool_uses_pinned_public_address(
 
     monkeypatch.setattr(mcp_client_module, '_build_pinned_http_client', _spy_builder)
     store = MCPSecretFixture()
-    await store.set(user_id='usr_pin', run_id='run_pin', server_id='srv_pin', token='user-token')
+    await store.set(user_id='usr_pin', run_id='run_pin', server_id='srv_pin', token='user-token-value')
     tool_domain = UserMCPTool(
         server_id='srv_pin',
         user_id='usr_pin',
@@ -601,7 +601,7 @@ async def test_user_mcp_tool_uses_pinned_public_address(
     assert dns_calls == ['mcp.example']
     assert len(builds) == 1
     assert builds[0]['pins'] == {'mcp.example': ('93.184.216.34',)}
-    assert builds[0]['headers'] == {'Authorization': 'Bearer user-token'}
+    assert builds[0]['headers'] == {'Authorization': 'Bearer user-token-value'}
     assert captured['stream_closed'] is True
 
 

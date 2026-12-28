@@ -37,13 +37,27 @@ async def refresh_documents(view: DocsView, service: UserDocsService) -> None:
     set_section_notice(view, 'docs', '' if view.docs else resolve('workspace.docs.notice_unavailable', locale_of(view)))
 
 
-async def open_document(view: DocsView, service: UserDocsService, path: str) -> None:
+def _selection_token(view: object) -> int:
+    """Версия выбора документа: старый ответ чтения не применяется к новому."""
+    return int(getattr(view, '_selection_seq', 0))
+
+
+async def open_document(
+    view: DocsView,
+    service: UserDocsService,
+    path: str,
+    *,
+    selection: int | None = None,
+) -> None:
     """Открыть документ реестра по относительному пути.
 
     Путь не доверенный: сервис не выпускает за пределы каталога справки
-    и не читает не-markdown файлы.
+    и не читает не-markdown файлы. Если за время чтения пользователь выбрал
+    другое действие (`selection` устарел), поздний результат отбрасывается.
     """
     document = await asyncio.to_thread(service.read_document, path)
+    if selection is not None and selection != _selection_token(view):
+        return
     if document is None:
         view.docs_selected = ''
         view.docs_title = ''

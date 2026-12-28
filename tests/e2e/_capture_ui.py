@@ -20,7 +20,7 @@ from typing import Any
 
 from playwright.sync_api import Page, expect, sync_playwright
 
-from tests.e2e import test_reflex_worker_acceptance as e2e
+from tests.e2e import _harness, test_reflex_worker_acceptance as e2e
 
 OUT = Path(os.environ.get('SISYPHUS_UI_AUDIT_OUT', '.ui_tests'))
 
@@ -141,6 +141,7 @@ def _capture_chat_states(page: Page) -> str:  # noqa: PLR0915 - линейный
     # Карточку надо закрыть решением: при `awaiting_decision` очередь хода не
     # принимается, и следующие сценарии упёрлись бы в паузу, а не в запуск.
     dock.get_by_role('button', name='Отклонить', exact=True).click()
+    dock.locator('[data-approval-action="reject-confirm"]').click()
     expect(page.get_by_text('Действие отклонено. Продолжаю работу.', exact=True)).to_be_visible(timeout=60_000)
     _wait_turn_done(page)
     _shot(page, 'chat_hitl_resolved')
@@ -393,6 +394,10 @@ def _write_geometry(entries: list[dict[str, Any]]) -> None:
 
 def main() -> None:
     """Снять все экраны, замеры и погасить стек."""
+    try:
+        _harness.require_e2e_plain_dsn()
+    except (_harness.e2e_db.E2EDatabaseConfigError, RuntimeError) as exc:
+        raise SystemExit(f'capture-ui: {exc}') from None
     OUT.mkdir(parents=True, exist_ok=True)
     e2e._cleanup_database()
     # Медленный запуск живёт минуту: кадр `running` в чате и истории должен
@@ -401,30 +406,26 @@ def main() -> None:
     previous_capture = os.environ.get('SISYPHUS_E2E_CAPTURE_UI')
     os.environ['SISYPHUS_E2E_SLOW_SECONDS'] = '60'
     os.environ['SISYPHUS_E2E_CAPTURE_UI'] = '1'
-    server = worker = None
+    db_name = _harness.database_name(e2e._plain_dsn())
     try:
-        server = e2e._start_ui_server()
-        e2e._drain_output(server, log_path=e2e._SERVER_LOG_PATH)
-        e2e._wait_http_ready(server)
-        worker = e2e._spawn('tests.e2e._fake_worker')
-        e2e._wait_worker_ready(worker)
-        with sync_playwright() as playwright:
-            browser, _context, page, _errors = e2e._open_page(playwright)
+        with _harness.session_lock(port=_harness.DEFAULT_PORT, db_name=db_name):
+            e2e._cleanup_database()
             try:
-                _capture_login(page)
-                e2e._login(page)
-                _capture_sections(page)
-                conversation_id = _capture_chat_states(page)
-                _capture_chat_dark_portals(page)
-                _capture_history_states(page)
-                _write_geometry(_capture_widths(page, conversation_id))
+                with (
+                    _harness.stack_processes(),
+                    sync_playwright() as playwright,
+                    _harness.open_page(playwright, nodeid='capture-ui') as (_browser, _context, page, _errors),
+                ):
+                    _capture_login(page)
+                    e2e._login(page)
+                    _capture_sections(page)
+                    conversation_id = _capture_chat_states(page)
+                    _capture_chat_dark_portals(page)
+                    _capture_history_states(page)
+                    _write_geometry(_capture_widths(page, conversation_id))
             finally:
-                browser.close()
+                e2e._cleanup_database()
     finally:
-        e2e._stop(worker)
-        e2e._stop(server)
-        e2e._kill_port_listener()
-        e2e._cleanup_database()
         if previous_slow is None:
             os.environ.pop('SISYPHUS_E2E_SLOW_SECONDS', None)
         else:

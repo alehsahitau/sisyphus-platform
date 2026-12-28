@@ -31,6 +31,8 @@ class DocsState(rx.State):
     docs_body: str = ''
     docs_notice: str = ''
     docs_notice_kind: str = 'info'
+    #: Номер выбора документа: поздний ответ чтения сверяется с ним и отбрасывается.
+    _selection_seq: int = 0
 
     @rx.var
     def has_docs(self) -> bool:
@@ -42,6 +44,10 @@ class DocsState(rx.State):
         """Выбран ли документ реестра для просмотра."""
         return bool(self.docs_selected)
 
+    def selection_token(self) -> int:
+        """Текущая версия выбора: маршрут сверяет её после ожидания каталога."""
+        return self._selection_seq
+
     async def load_documents(self) -> None:
         """Перечитать навигацию по справке без блокировки event loop."""
         await refresh_documents(self, get_app_container().user_docs_service)
@@ -49,10 +55,13 @@ class DocsState(rx.State):
     @rx.event
     async def open_doc(self, path: str) -> None:
         """Открыть документ реестра по относительному пути."""
-        await open_document(self, get_app_container().user_docs_service, path)
+        self._selection_seq += 1
+        selection = self._selection_seq
+        await open_document(self, get_app_container().user_docs_service, path, selection=selection)
 
     def clear_document(self) -> None:
-        """Сбросить выбранный документ без event-обёртки."""
+        """Сбросить выбранный документ и отменить незавершённое чтение."""
+        self._selection_seq += 1
         close_document(self)
 
     @rx.event
@@ -62,6 +71,7 @@ class DocsState(rx.State):
 
     def reset_content(self) -> None:
         """Убрать справку при смене/утрате principal."""
+        self._selection_seq += 1
         self.locale = DEFAULT_LOCALE
         self.docs = []
         self.docs_selected = ''

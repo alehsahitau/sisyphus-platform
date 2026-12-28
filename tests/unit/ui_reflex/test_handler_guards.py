@@ -71,10 +71,16 @@ _CHAT_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('dismiss_fork_proposal', ('group-1',)),
     ('open_fork_branch', ('group-1', 'branch-1')),
     ('poll_fork_groups', ()),
+    ('open_citation', ('memory', 'memory:MEMORY.md@rev1')),
+    ('retry_citation', ()),
+    ('submit_rewrite', ()),
 ]
 
 _SUPPORT_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('start_support', ()),
+    ('report_problem', ('run-1', 'failed', 'detail')),
+    ('open_citation', ('memory', 'memory:MEMORY.md@rev1')),
+    ('retry_citation', ()),
 ]
 
 _COMPOSER_CASES: list[tuple[str, tuple[Any, ...]]] = [
@@ -176,6 +182,7 @@ _WORKSPACE_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('on_load_route', ()),
     ('decide', ('prop-1', 'approve')),
     ('decide_review', ('prop-1', 'approve')),
+    ('submit_approval_reject', ('prop-1',)),
     ('reload_review', ()),
     ('set_locale', ('en',)),
     ('set_palette', ('light',)),
@@ -208,9 +215,11 @@ _CASE_GROUPS: tuple[tuple[type[rx.State], list[tuple[str, tuple[Any, ...]]]], ..
 _CONTAINER_MODULES: tuple[str, ...] = (
     'src.bootstrap',
     'src.ui_reflex.auth.state',
+    'src.ui_reflex.chat.citation_state',
     'src.ui_reflex.chat.composer_actions',
     'src.ui_reflex.chat.conversation',
     'src.ui_reflex.chat.follow',
+    'src.ui_reflex.chat.rewrite',
     'src.ui_reflex.chat.share_state',
     'src.ui_reflex.chat.state',
     'src.ui_reflex.chat.support_state',

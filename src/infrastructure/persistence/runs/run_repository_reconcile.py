@@ -20,7 +20,7 @@ from src.infrastructure.persistence.runs.message_redaction import (
     REDACTED_CONTENT,
 )
 from src.infrastructure.persistence.runs.run_metrics_sql import upsert_run_metrics
-from src.infrastructure.persistence.runs.run_store_postgres import (
+from src.infrastructure.persistence.runs.run_store_support import (
     _TERMINAL_STATUSES,
     _json,
     _log,

@@ -14,8 +14,14 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from src.application.approvals.dto import ApprovalResult, Decision, Proposal, ProposalStatus
-from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
+from src.application.approvals.dto import (
+    ApprovalResult,
+    Decision,
+    Proposal,
+    ProposalStatus,
+    decision_resume_payload,
+)
+from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS, MAX_PATCH_CHARS
 from src.application.approvals.proposal_service import (
     SUPPORT_ISSUE_SECTION,
     is_side_effect_proposal,
@@ -85,6 +91,7 @@ class ResolveApprovalUseCase:
         proposal_id: str,
         decision: str,
         comment: str = '',
+        edited_after_text: str = '',
     ) -> ApprovalResult:
         """Применить решение пользователя.
 
@@ -93,6 +100,8 @@ class ResolveApprovalUseCase:
             proposal_id: Предложение.
             decision: `approve` или `reject`.
             comment: Причина отклонения (для журнала решений).
+            edited_after_text: Пользовательский текст правки; платформенные
+                предложения не редактируются, поэтому непустое значение отклоняется.
 
         Returns:
             `ApprovalResult`; `resume_decisions` пуст, пока не решены все предложения batch'а.
@@ -101,9 +110,11 @@ class ResolveApprovalUseCase:
         само действие выполняется при продолжении запуска после resume.
 
         Raises:
-            InvalidCommandError: Некорректное решение.
+            InvalidCommandError: Некорректное решение или пользовательская правка
+                недопустима для этого вида предложения.
             ForbiddenError: Решение принимает не владелец предложения.
-            AlreadyResolvedError: Предложение уже решено/истекло, запуск не ждёт решения.
+            AlreadyResolvedError: Предложение уже решено/истекло, запуск не ждёт решения
+                или сохранённый текст правки отличается от переданного.
         """
         if decision not in {'approve', 'reject'}:
             raise InvalidCommandError('Решение должно быть approve или reject.', details={'decision': decision})
@@ -112,6 +123,7 @@ class ResolveApprovalUseCase:
                 f'Комментарий длиннее {MAX_DECISION_COMMENT_CHARS} символов.',
                 details={'reason': 'comment_too_long', 'limit': MAX_DECISION_COMMENT_CHARS},
             )
+        edited = _normalize_edited_after_text(decision=decision, raw=edited_after_text)
 
         async with self._uow.begin(proposal_id=proposal_id) as context:
             return await self._resolve_locked(
@@ -119,6 +131,7 @@ class ResolveApprovalUseCase:
                 actor_user_id=actor_user_id,
                 decision=decision,
                 comment=comment,
+                edited_after_text=edited,
             )
 
     async def execute_autonomy(
@@ -280,6 +293,7 @@ class ResolveApprovalUseCase:
         actor_user_id: str,
         decision: str,
         comment: str,
+        edited_after_text: str,
     ) -> ApprovalResult:
         """Выполнить решение внутри уже открытой транзакции."""
         proposal = context.proposal
@@ -297,11 +311,18 @@ class ResolveApprovalUseCase:
 
         existing = await context.proposals.get_decision(proposal.proposal_id)
         if existing is not None:
+            _require_same_edited_text(existing, edited_after_text, proposal)
             _log.debug(
                 'решение уже записано, возвращён сохранённый результат',
                 extra={'proposal_id': proposal.proposal_id, 'decision': existing.decision},
             )
             return await self._existing_result(proposal, existing, context.proposals)
+
+        if edited_after_text:
+            raise InvalidCommandError(
+                'Пользовательская правка недопустима для этого вида предложения.',
+                details={'proposal_id': proposal.proposal_id, 'reason': 'edited_after_text_not_allowed'},
+            )
 
         self._require_pending(proposal)
         self._require_awaiting_decision(proposal, context.run_status)
@@ -314,6 +335,7 @@ class ResolveApprovalUseCase:
             actor_id=actor_user_id,
             decision='approve' if decision == 'approve' else 'reject',
             comment=comment,
+            edited_after_text=edited_after_text,
             created_at=now,
             actor_kind='user',
         )
@@ -325,6 +347,7 @@ class ResolveApprovalUseCase:
             # Конкурентное решение: если оно совпадает — идемпотентный ответ, иначе конфликт.
             concurrent = await context.proposals.get_decision(proposal.proposal_id)
             if concurrent is not None:
+                _require_same_edited_text(concurrent, recorded.edited_after_text, proposal)
                 return await self._existing_result(proposal, concurrent, context.proposals)
             raise AlreadyResolvedError(
                 'Предложение уже обработано.',
@@ -340,6 +363,7 @@ class ResolveApprovalUseCase:
                 'decision': recorded.decision,
                 'section': updated.section,
                 'applied': applied,
+                'edited_by_user': bool(recorded.edited_after_text),
             },
         )
         resume_decisions = await self._batch_decisions(updated, context.proposals)
@@ -400,6 +424,7 @@ class ResolveApprovalUseCase:
         stored = await proposals.get_decision(proposal.proposal_id)
         if stored is None or stored.decision_id == recorded.decision_id:
             return None
+        _require_same_edited_text(stored, recorded.edited_after_text, proposal)
         updated = await proposals.get(proposal.proposal_id) or proposal
         return await self._existing_result(updated, stored, proposals)
 
@@ -421,7 +446,7 @@ class ResolveApprovalUseCase:
             decision = stored.get(item.proposal_id)
             if decision is None:
                 return ()
-            decisions.append({'type': decision.decision})
+            decisions.append(decision_resume_payload(decision))
         return tuple(decisions)
 
     async def _existing_result(
@@ -441,6 +466,53 @@ class ResolveApprovalUseCase:
             status_message=status_message,
             resume_decisions=resume_decisions,
             status_params={},
+        )
+
+
+def _normalize_edited_after_text(*, decision: str, raw: object) -> str:
+    """Проверить пользовательский текст правки до входа в транзакцию."""
+    if raw is None:
+        return ''
+    if not isinstance(raw, str):
+        raise InvalidCommandError(
+            'Поле edited_after_text должно быть строкой.',
+            details={'reason': 'invalid_field', 'field': 'edited_after_text'},
+        )
+    if raw == '':
+        return ''
+    if decision != 'approve':
+        raise InvalidCommandError(
+            'Пользовательская правка допустима только при подтверждении.',
+            details={'reason': 'edited_after_text_not_allowed', 'field': 'edited_after_text'},
+        )
+    value = raw.strip()
+    if not value:
+        raise InvalidCommandError(
+            'Текст правки не может быть пустым.',
+            details={'reason': 'edited_after_text_empty', 'field': 'edited_after_text'},
+        )
+    if len(value) > MAX_PATCH_CHARS:
+        raise InvalidCommandError(
+            f'Текст правки длиннее {MAX_PATCH_CHARS} символов.',
+            details={'reason': 'edited_after_text_too_long', 'limit': MAX_PATCH_CHARS},
+        )
+    return value
+
+
+def _require_same_edited_text(existing: Decision, edited_after_text: str, proposal: Proposal) -> None:
+    """Повтор решения идемпотентен только для того же пользовательского текста."""
+    if existing.edited_after_text != edited_after_text:
+        _log.warning(
+            'решение HITL отклонено: текст правки отличается от сохранённого',
+            extra={
+                'proposal_id': proposal.proposal_id,
+                'run_id': proposal.run_id,
+                'reason': 'edited_after_text_mismatch',
+            },
+        )
+        raise AlreadyResolvedError(
+            'Предложение уже решено с другим текстом правки.',
+            details={'proposal_id': proposal.proposal_id, 'reason': 'edited_after_text_mismatch'},
         )
 
 

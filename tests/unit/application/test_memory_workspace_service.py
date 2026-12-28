@@ -491,6 +491,20 @@ async def test_forget_all_reports_s3_failure_and_repeats_cleanup() -> None:
     assert content.objects == {}
 
 
+async def test_get_snapshot_paths_reads_only_requested_file() -> None:
+    """Фильтр `paths` читает из S3 только запрошенный файл ревизии."""
+    service, _repository, content, _clock = _service()
+    await service.save_file(user_id='u1', path='MEMORY.md', content='core', expected_revision=None)
+    await service.save_file(user_id='u1', path='notes.md', content='note', expected_revision=1)
+    content.read_calls.clear()
+
+    snapshot = await service.get_snapshot('u1', paths=('notes.md',))
+
+    assert snapshot.revision == 2
+    assert snapshot.files == {'notes.md': 'note'}
+    assert content.read_calls == [memory_object_key('u1', 2, 'notes.md')]
+
+
 async def test_get_snapshot_missing_active_content_is_storage_error() -> None:
     """Потерянный объект активной ревизии — SourceUnavailableError, не пустой файл."""
     service, _repository, content, _clock = _service()

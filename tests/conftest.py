@@ -74,7 +74,9 @@ _GATES: tuple[tuple[str, Any, str], ...] = (
         _require_ui,
         (
             'UI acceptance required: {nodeid} пропущен. '
-            'Поднимите PostgreSQL, установите Chromium, освободите порт 8913 и повторите; '
+            'Задайте изолированную E2E-БД (SISYPHUS_E2E_DATABASE_URL или SISYPHUS_E2E_ADMIN_URL '
+            'через `make.exe test-ui`/`scripts.dev.e2e_runner`), установите Chromium, '
+            'освободите порт 8913 и повторите; fallback на dev-БД запрещён, '
             'skip браузерной приёмки запрещён для release-gate.'
         ),
     ),

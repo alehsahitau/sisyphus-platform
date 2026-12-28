@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any
 
@@ -11,6 +12,7 @@ import reflex as rx
 from src.ui_reflex.blocks.chat import message_bubble
 from src.ui_reflex.chat.components import (
     _ACTIVITY_OPEN_DEFAULT,
+    _activity_row,
     _approval_card,
     _approval_receipt,
     _live_run_row,
@@ -19,6 +21,7 @@ from src.ui_reflex.chat.components import (
     _terminal_status_row,
     _timeline_item,
 )
+from src.ui_reflex.chat.components_activity import _activity_full_button
 from src.ui_reflex.chat.state import ChatState
 
 _UNICODE_ESCAPE = re.compile(r'\\u([0-9a-fA-F]{4})')
@@ -321,3 +324,78 @@ def test_terminal_status_actions_use_touch_targets() -> None:
     assert '"data-action":"open-model-settings"' in markup
     assert '/profile/settings' in markup
     assert markup.count('["minHeight"] : "44px"') >= 2
+
+
+@pytest.mark.parametrize('as_var', [False, True])
+def test_steps_summary_accessible_name_includes_summary(as_var: bool) -> None:
+    """`aria-label` сводки не перекрывает её текст, а заключает его."""
+    item: Any = rx.Var.create(_steps_item('0')) if as_var else _steps_item('0')
+
+    markup = _markup(_steps_group(item))
+    aria_lines = [line for line in markup.split('\n') if '"aria-label":' in line]
+
+    assert aria_lines
+    assert any('chat.activity.aria' in line and 'Выполнено 2 действия' in line for line in aria_lines)
+
+
+def test_activity_row_has_decorative_kind_icon_and_label_title() -> None:
+    """Тип действия — декоративная иконка рядом со статусом; полная подпись в title."""
+    label = 'Искал в памяти: „очень длинный подтверждённый запрос“'
+    item = {
+        'row_id': 'c1',
+        'run_id': 'run-1',
+        'tool': 'search_memory',
+        'kind': 'memory',
+        'label': label,
+        'status': 'ok',
+        'status_label': 'готово',
+        'detail': '',
+        'duration': '0,4 с',
+        'attempts': '1',
+        'attempts_label': '',
+        'scope': 'root',
+        'affects': 'memory',
+        'args_preview': '',
+        'result_preview': '',
+        'args_truncated': '0',
+        'result_truncated': '0',
+    }
+
+    markup = _markup(_activity_row(item))
+
+    assert f'title:"{label}"' in markup
+    for icon in (
+        'LucideSearch',
+        'LucideBrain',
+        'LucideFileText',
+        'LucideGlobe',
+        'LucidePlug',
+        'LucideBot',
+        'LucideWrench',
+    ):
+        assert icon in markup, icon
+    # Иконки декоративны и не заменяют статусную иконку и текстовый статус.
+    assert '"aria-hidden":"true"' in markup
+    assert 'LucideCheck' in markup
+    assert 'готово' in markup
+
+
+def test_steps_group_renders_full_trace_button_and_states() -> None:
+    """Скрытые шаги раскрываются кнопкой с ленивой загрузкой и честными состояниями."""
+    item = {**_steps_item('0'), 'hidden_label': 'Показать все шаги (10)', 'severity': 'ok'}
+
+    markup = _markup(_steps_group(item, state=ChatState))
+
+    assert '"data-action":"show-full-activity"' in markup
+    assert '"data-action":"collapse-activity-full"' in markup
+    assert 'Показать все шаги (10)' in markup
+    assert 'chat.activity.full_hide' in markup
+    assert 'chat.activity.full_loading' in markup
+    assert 'activity_full_notice' in markup
+    assert 'activity_full_loaded' in markup
+    assert 'activity_full_rows' in markup
+    # Ghost-кнопка внутри скроллера без margin='0' создаёт горизонтальный скролл.
+    assert "margin='0'" in inspect.getsource(_activity_full_button)
+    # Кнопка не заменяет нативный details и существующие селекторы шагов.
+    assert 'activity-details-run-steps' in markup
+    assert '"data-activity":"true"' in markup

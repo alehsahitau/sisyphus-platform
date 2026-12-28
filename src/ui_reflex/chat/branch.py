@@ -18,6 +18,7 @@ import reflex as rx
 
 from src.application.errors import ApplicationError
 from src.infrastructure.logging import get_logger
+from src.ui_reflex.chat import drafts as chat_drafts
 from src.ui_reflex.chat.follow import BUSY_STATUSES
 from src.ui_reflex.chat.watcher import CONNECTED
 from src.ui_reflex.design.layout import BORDERS, ICONS, RADII, SPACE, TYPE
@@ -32,6 +33,7 @@ __all__ = [
     'branch_fields',
     'build_forked_turn_command',
     'carry_fork_draft',
+    'clear_branch_card',
     'clear_fork_draft',
     'send_fork_prompt',
     'start_fork',
@@ -69,7 +71,13 @@ def branch_fields(fork: Any, *, locale: str = 'ru') -> dict[str, Any]:
     excerpt = str(_field(fork, 'source_excerpt', '') or '').strip()
     try:
         count = int(_field(fork, 'message_count', 0) or 0)
-    except TypeError, ValueError:
+    except (TypeError, ValueError) as exc:
+        # Счётчик — витринное поле: битое значение не ломает карточку, а само
+        # значение может содержать пользовательские данные — логируем только тип.
+        _log.debug(
+            'ветка: число сообщений не прочитано',
+            extra={'field': 'message_count', 'error_type': type(exc).__name__},
+        )
         count = 0
     created = _field(fork, 'created_at', None)
     iso = ''
@@ -91,6 +99,15 @@ def apply_page_branch(state: Any, page: Any) -> None:
     fields = branch_fields(getattr(page, 'fork', None), locale=_locale(state))
     for name, value in fields.items():
         setattr(state, name, value)
+
+
+def clear_branch_card(state: Any) -> None:
+    """Очистить карточку открытой ветки при сбросе диалога."""
+    state.branch_title = ''
+    state.branch_excerpt = ''
+    state.branch_count = 0
+    state.branch_created_at = ''
+    state.branch_created_at_iso = ''
 
 
 def clear_fork_draft(state: Any) -> None:
@@ -226,7 +243,7 @@ async def start_fork(state: Any, run_id: str) -> Any:  # noqa: PLR0911 - лин�
     state.model_manual = True if selected_model else model_manual
     state.selected_reasoning = selected_reasoning
     state.selected_agent_id = selected_agent_id
-    state.draft = ''
+    chat_drafts.clear_current(state)
     state.source_conversation_id = source_conversation_id
     state.source_run_id = target_run
     state.source_title = source_title
@@ -569,7 +586,8 @@ async def send_fork_prompt(state: Any, container: Any, prompt: str, *, user_id: 
     # Новый запуск этого клиента снова подтверждает наблюдение.
     state.connection_status = CONNECTED
     state._detached_notice = False
-    state.draft = ''
+    chat_drafts.clear_current(state)
+    chat_drafts.clear_key(state, chat_drafts.DRAFT_NEW_KEY)
     await state._after_turn_accepted(container, user_id=user_id)
     _log.info(
         'reflex: ответвление принято',

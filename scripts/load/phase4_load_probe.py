@@ -3,7 +3,10 @@
 Это синтетический pre-production сигнал: клиенты берут соединение из общего
 `AsyncConnectionPool` и выполняют тот же bounded-запрос `app.run_events`, что и
 UI. В production метрика пула закрывается `get_stats()` общего пула приложения;
-probe нужен, чтобы проверить пороги до production.
+probe нужен, чтобы проверить пороги до production. При `LISTEN_NOTIFY_ENABLED=true`
+на время замера дополнительно поднимается UI-слушатель с
+`--listener-subscriptions` подписками, чтобы сравнить baseline и enabled с
+одинаковыми параметрами; блок `listener` в отчёте фиксирует его статус.
 
     PHASE4_DATABASE_URL=postgresql://... \
         uv run python scripts/load/phase4_load_probe.py --clients 40 --seconds 5 --target-qps 1200
@@ -78,6 +81,26 @@ async def _run(args: argparse.Namespace) -> dict[str, object]:
     dsn = os.getenv(_DSN_ENV, '').strip()
     if not dsn:
         raise RuntimeError(f'задайте {_DSN_ENV}')
+    from scripts.load.listen_notify_probe import (  # noqa: PLC0415 - тяжёлый runtime слушателя нужен только enabled-замеру
+        ProbeListenerSession,
+        load_probe_config,
+    )
+
+    notify_config = load_probe_config()
+    listener_session: ProbeListenerSession | None = None
+    listener_report: dict[str, object] = {
+        'enabled': False,
+        'subscriptions': args.listener_subscriptions,
+        'active': False,
+        'subscribed_channels': 0,
+        'reconciles': 0,
+    }
+    if notify_config.enabled:
+        listener_session = ProbeListenerSession(
+            dsn=dsn,
+            config=notify_config,
+            subscriptions=args.listener_subscriptions,
+        )
     pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
         conninfo=dsn,
         min_size=args.pool_size,
@@ -85,14 +108,18 @@ async def _run(args: argparse.Namespace) -> dict[str, object]:
         open=False,
         kwargs={'autocommit': True, 'row_factory': dict_row},
     )
-    await pool.open(wait=True)
-    deadline = time.monotonic() + args.seconds
-    interval = max(0.0, args.clients / max(args.target_qps, 1.0))
-    waits: list[float] = []
-    queries: list[float] = []
-    counters = {'queries': 0, 'errors': 0}
-    started = time.monotonic()
+    pool_opened = False
     try:
+        if listener_session is not None:
+            await listener_session.start(wait_limit=max(5.0, float(args.listener_subscriptions) * 0.2))
+        await pool.open(wait=True)
+        pool_opened = True
+        deadline = time.monotonic() + args.seconds
+        interval = max(0.0, args.clients / max(args.target_qps, 1.0))
+        waits: list[float] = []
+        queries: list[float] = []
+        counters = {'queries': 0, 'errors': 0}
+        started = time.monotonic()
         await asyncio.gather(
             *(
                 _client(
@@ -109,8 +136,21 @@ async def _run(args: argparse.Namespace) -> dict[str, object]:
         )
         elapsed = max(time.monotonic() - started, 1e-9)
         stats = pool.get_stats()
+        if listener_session is not None:
+            listener_stats = listener_session.stats()
+            listener_report = {
+                'enabled': True,
+                'subscriptions': args.listener_subscriptions,
+                'active': listener_stats['status'] == 'active',
+                'subscribed_channels': listener_stats['subscribed_channels'],
+                'reconciles': listener_stats['reconciles'],
+                'secret_source': notify_config.secret_source,
+            }
     finally:
-        await pool.close()
+        if pool_opened:
+            await pool.close()
+        if listener_session is not None:
+            await listener_session.stop()
     qps = counters['queries'] / elapsed
     wait_summary = _summary(waits)
     return {
@@ -124,6 +164,7 @@ async def _run(args: argparse.Namespace) -> dict[str, object]:
         'errors': counters['errors'],
         'thresholds': {'polling_qps': POLLING_QPS_LIMIT, 'pool_wait_p95_ms': POOL_WAIT_P95_LIMIT_MS},
         'pool_stats': stats,
+        'listener': listener_report,
         'generated_at': datetime.now(tz=UTC).isoformat(),
     }
 
@@ -150,10 +191,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--target-qps', type=float, default=1200.0)
     parser.add_argument('--pool-size', type=int, default=10)
     parser.add_argument('--run-id', default='phase4-probe')
+    parser.add_argument('--listener-subscriptions', type=int, default=50)
     parser.add_argument('--metrics-out', type=Path, default=None, help='куда записать phase4-совместимые метрики')
     args = parser.parse_args(argv)
-    if args.clients <= 0 or args.seconds <= 0 or args.pool_size <= 0 or args.target_qps <= 0:
-        parser.error('clients/seconds/pool-size/target-qps должны быть положительными')
+    if (
+        args.clients <= 0
+        or args.seconds <= 0
+        or args.pool_size <= 0
+        or args.target_qps <= 0
+        or args.listener_subscriptions <= 0
+    ):
+        parser.error('clients/seconds/pool-size/target-qps/listener-subscriptions должны быть положительными')
     return args
 
 

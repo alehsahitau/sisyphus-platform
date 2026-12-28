@@ -301,6 +301,17 @@ def test_unreachable_module_is_flagged_with_dynamic_hint(tmp_path: Path) -> None
     assert hints['src.dyn.loader'] is True
 
 
+def test_repository_src_has_no_import_time_cycles() -> None:
+    """Реальное дерево `src` не содержит циклов уровня модуля (lazy/tc допустимы)."""
+    report = structure.build_report(
+        structure.REPO_ROOT / 'src',
+        entrypoints=structure.DEFAULT_ENTRYPOINTS,
+    )
+
+    import_time = [cycle.members for cycle in report.cycles if cycle.verdict == structure.IMPORT_TIME]
+    assert not import_time, f'Import-time циклы в src: {import_time}'
+
+
 def test_output_is_deterministic_and_json_serializable(tmp_path: Path) -> None:
     """Повторный расчёт даёт тот же markdown, а JSON разбирается стандартной библиотекой."""
     # Arrange

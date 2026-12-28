@@ -301,9 +301,9 @@ class PostgresConversationReadModel:
         """Вернуть последние `limit` сообщений (курсор в начало разговора)."""
         cur = await conn.execute(
             """
-            SELECT conversation_id, message_id, run_id, role, content, caveat, seq, created_at
+            SELECT conversation_id, message_id, run_id, role, content, caveat, metadata, seq, created_at
               FROM (
-                  SELECT conversation_id, message_id, run_id, role, content, caveat, seq, created_at
+                  SELECT conversation_id, message_id, run_id, role, content, caveat, metadata, seq, created_at
                     FROM app.messages
                    WHERE conversation_id = %s AND seq < %s
                    ORDER BY seq DESC

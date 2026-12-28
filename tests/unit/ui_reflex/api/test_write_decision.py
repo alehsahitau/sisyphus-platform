@@ -145,6 +145,36 @@ async def test_decision_marks_terminal_run_as_not_needed(make_client, auth_heade
     assert response.json()['run_status'] == 'completed'
 
 
+async def test_decision_busy_requeue_logs_warning(
+    make_client,
+    auth_headers,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Занятый requeue — ожидаемый отказ: WARNING с идентификаторами и без стектрейса."""
+    # Arrange
+    resolve = KeywordUseCase(result=approval_result(resume_decisions=({'type': 'approve'},)))
+    resume = ResumeUseCase(error=BusyError('Запуск уже не ждёт решения.'))
+    snapshot = SnapshotQuery(status=RunStatus.RUNNING)
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger='src.ui_reflex.api.writes.decisions'):
+        async with make_client(_container(resolve=resolve, resume=resume, snapshot=snapshot)) as client:
+            response = await client.post(_path(), json={'decision': 'approve'}, headers=auth_headers)
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json()['resume'] == {'requested': True, 'status': 'already_requested'}
+    records = [record for record in caplog.records if record.message == 'решение: продолжение не требуется']
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.WARNING
+    assert getattr(record, 'run_id', None) == RUN
+    assert getattr(record, 'proposal_id', None) == PROPOSAL_ID
+    assert getattr(record, 'code', None) == 'busy'
+    assert getattr(record, 'resume_status', None) == 'already_requested'
+    assert record.exc_info is None
+
+
 async def test_decision_persists_when_requeue_fails(
     make_client,
     auth_headers,
@@ -191,7 +221,7 @@ async def test_decision_resume_without_batch_is_not_needed(make_client, auth_hea
 async def test_decision_foreign_proposal_is_uniform_not_found(make_client, auth_headers) -> None:
     """Чужое предложение неотличимо от отсутствующего: 404 без деталей владельца."""
     # Arrange
-    resolve = KeywordUseCase(error=ForbiddenError('Решение по предложению может принять только владелец профиля.'))
+    resolve = KeywordUseCase(error=ForbiddenError('Решение по предложению может принять только владелец предложения.'))
 
     # Act
     async with make_client(_container(resolve=resolve)) as client:
@@ -207,7 +237,7 @@ async def test_decision_foreign_proposal_is_uniform_not_found(make_client, auth_
     [
         (NotFoundError('Предложение не найдено.'), 404, 'not_found'),
         (InvalidCommandError('Секция неизвестна.'), 422, 'invalid_command'),
-        (VersionConflictError('Профиль изменился.'), 409, 'version_conflict'),
+        (VersionConflictError('Исходные данные изменились.'), 409, 'version_conflict'),
     ],
 )
 async def test_decision_maps_application_errors(
@@ -286,3 +316,58 @@ async def test_decision_passes_comment_and_principal(make_client, auth_headers) 
     assert call['decision'] == 'reject'
     assert call['comment'] == 'нет оснований'
     assert response.json()['run_id'] == RUN
+
+
+async def test_decision_plain_approve_returns_no_edit_fields(make_client, auth_headers) -> None:
+    """Платформенное подтверждение не редактирует содержимое и не отдаёт поля правки."""
+    # Arrange
+    resolve = KeywordUseCase(result=approval_result())
+
+    # Act
+    async with make_client(_container(resolve=resolve)) as client:
+        response = await client.post(_path(), json={'decision': 'approve'}, headers=auth_headers)
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 200
+    assert 'edited_by_user' not in body
+    assert 'edited_after_text' not in body
+
+
+async def test_decision_rejects_edited_after_text_field(make_client, auth_headers) -> None:
+    """Пользовательская правка не принимается: платформенные предложения не редактируются."""
+    # Arrange
+    resolve = KeywordUseCase(result=approval_result())
+
+    # Act
+    async with make_client(_container(resolve=resolve)) as client:
+        response = await client.post(
+            _path(),
+            json={'decision': 'approve', 'edited_after_text': 'Мой текст'},
+            headers=auth_headers,
+        )
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 422
+    assert body['params']['reason'] == 'unsupported_field'
+    assert resolve.calls == []
+
+
+async def test_decision_rejects_unknown_payload_field(make_client, auth_headers) -> None:
+    """Allowlist полей решения не расширяется молча."""
+    # Arrange
+    resolve = KeywordUseCase(result=approval_result())
+
+    # Act
+    async with make_client(_container(resolve=resolve)) as client:
+        response = await client.post(
+            _path(),
+            json={'decision': 'approve', 'unexpected': 'x'},
+            headers=auth_headers,
+        )
+
+    # Assert
+    assert response.status_code == 422
+    assert response.json()['params']['reason'] == 'unsupported_field'
+    assert resolve.calls == []

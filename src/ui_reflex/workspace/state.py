@@ -15,11 +15,17 @@ from typing import Any
 
 import reflex as rx
 
+from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
 from src.application.errors import ApplicationError, BusyError
 from src.application.identity.user_locale import DEFAULT_LOCALE, SUPPORTED_LOCALES
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.auth.state import PrincipalState
+from src.ui_reflex.blocks.proposals import (
+    approval_reject_close_script,
+    approval_reject_open_script,
+    validate_decision_comment,
+)
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.chat.support_state import SupportChatState
 from src.ui_reflex.i18n import resolve, translate_error
@@ -103,16 +109,25 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
         if runs is not None:
             runs.review_proposal_id = self._route_proposal_id() if self.section == 'review' else ''
             runs.review_conflict = ''
+            runs.clear_approval_forms()
         async for _ in self._primary_load():
             yield
         # Повторный клик по «Документация» уже на этом разделе обрабатывает
         # toggle_docs (возврат к оглавлению); не открываем первый документ заново.
-        if self.section == 'docs' and previous != 'docs':
+        if self.section == 'docs':
             docs = await self._docs_state()
-            if docs is not None:
+            entered = previous != 'docs'
+            if docs is not None and entered:
                 docs.clear_document()
+            token = docs.selection_token() if docs is not None else 0
             await self._refresh_docs()
-            if docs is not None and docs.docs and not docs.docs_selected:
+            if (
+                docs is not None
+                and entered
+                and docs.docs
+                and not docs.docs_selected
+                and docs.selection_token() == token
+            ):
                 await docs.open_doc(docs.docs[0]['path'])
 
     async def _on_load_impl(self) -> None:
@@ -156,14 +171,25 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
             return None
         previous = self.section
         self.section = section
-        if previous != section:
+        entered = previous != section
+        if entered:
+            runs = await self._runs_state()
+            if runs is not None:
+                runs.clear_approval_forms()
             await self._clear_departed_section_notice(previous)
         self._notify('', 'info')
         self.mobile_menu_open = False
         if section == 'docs':
-            await self._refresh_docs()
             docs = await self._docs_state()
-            if docs is not None and docs.docs and not docs.docs_selected:
+            token = docs.selection_token() if docs is not None else 0
+            await self._refresh_docs()
+            if (
+                docs is not None
+                and entered
+                and docs.docs
+                and not docs.docs_selected
+                and docs.selection_token() == token
+            ):
                 await docs.open_doc(docs.docs[0]['path'])
         await self._load_section(get_app_container(), user_id=user_id)
         await self._load_notifications_state(get_app_container(), user_id=user_id)
@@ -198,10 +224,10 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
 
     @rx.event
     async def toggle_docs(self) -> None:
-        """Повторный клик по «Документация» возвращает к оглавлению."""
+        """Повторный клик по «Документация» возвращает к оглавлению и отменяет незавершённый выбор."""
         self.mobile_menu_open = False
         docs = await self._docs_state()
-        if self.section == 'docs' and docs is not None and docs.docs_selected:
+        if self.section == 'docs' and docs is not None:
             docs.clear_document()
 
     @rx.event
@@ -388,7 +414,15 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
             if runs is not None:
                 runs.deciding = False
 
-    async def _decide_impl(self, proposal_id: str, decision: str, runs: RunsState | None) -> Any:
+    async def _decide_impl(
+        self,
+        proposal_id: str,
+        decision: str,
+        runs: RunsState | None,
+        *,
+        comment: str = '',
+        stay_on_review: bool = False,
+    ) -> Any:
         """Тело решения: вынесено, чтобы флаг `deciding` снимался всегда."""
         user_id = await self._principal_or_notify()
         if user_id is None:
@@ -400,9 +434,17 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
             user_id=user_id,
             proposal_id=proposal_id,
             decision=decision,
+            comment=comment,
             after=lambda: self._load_after_decision(container, user_id=user_id),
             on_error=lambda exc: self._note_review_error(runs, proposal_id, exc),
         )
+        if conversation_id and runs is not None:
+            runs.clear_approval_forms()
+        if stay_on_review:
+            # Общий сценарий оставляет пользователя в чате; на проверке раздел
+            # возвращается, иначе при том же URL рендерился бы чат.
+            self.section = 'review'
+            return
         if conversation_id:
             self.section = 'chat'
             yield ChatState.open_conversation_force(conversation_id)
@@ -423,25 +465,76 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
         if runs is not None:
             runs.deciding = True
         try:
-            user_id = await self._principal_or_notify()
-            if user_id is None:
-                return
-            container = get_app_container()
-            await approvals_section.decide(
-                self,
-                container,
-                user_id=user_id,
-                proposal_id=proposal_id,
-                decision=decision,
-                after=lambda: self._load_after_decision(container, user_id=user_id),
-                on_error=lambda exc: self._note_review_error(runs, proposal_id, exc),
-            )
-            # Общий сценарий оставляет пользователя в чате; на проверке раздел
-            # возвращается, иначе при том же URL рендерился бы чат.
-            self.section = 'review'
+            async for _ in self._decide_impl(proposal_id, decision, runs, stay_on_review=True):
+                pass
         finally:
             if runs is not None:
                 runs.deciding = False
+
+    @staticmethod
+    def _pending_item(runs: RunsState, proposal_id: str) -> dict[str, str] | None:
+        """Найти карточку ожидающего решения в загруженной очереди владельца."""
+        for item in runs.pending:
+            if str(item.get('proposal_id') or '') == proposal_id:
+                return item
+        return None
+
+    @rx.event
+    async def open_approval_reject(self, proposal_id: str) -> Any:
+        """Раскрыть подтверждение отказа с необязательной причиной."""
+        runs = await self._runs_state()
+        if runs is None or runs.deciding or not proposal_id:
+            return None
+        runs.approval_reject_id = proposal_id
+        runs.approval_reject_comment = ''
+        runs.approval_reject_error = ''
+        return approval_reject_open_script(proposal_id)
+
+    @rx.event
+    async def set_approval_reject_comment(self, value: str) -> None:
+        """Обновить причину отказа и снять прошлую ошибку поля."""
+        runs = await self._runs_state()
+        if runs is None:
+            return
+        runs.approval_reject_comment = value
+        if runs.approval_reject_error:
+            runs.approval_reject_error = ''
+
+    @rx.event
+    async def cancel_approval_reject(self) -> Any:
+        """Закрыть подтверждение отказа без решения и вернуть фокус на триггер."""
+        runs = await self._runs_state()
+        if runs is None:
+            return None
+        proposal_id = runs.approval_reject_id
+        runs.approval_reject_id = ''
+        runs.approval_reject_comment = ''
+        runs.approval_reject_error = ''
+        return approval_reject_close_script(proposal_id)
+
+    @rx.event
+    async def submit_approval_reject(self, proposal_id: str) -> Any:
+        """Проверить необязательную причину и отправить reject."""
+        runs = await self._runs_state()
+        if runs is None or runs.deciding or not proposal_id or proposal_id != runs.approval_reject_id:
+            return
+        cleaned, error_key = validate_decision_comment(runs.approval_reject_comment)
+        if error_key:
+            runs.approval_reject_error = resolve(error_key, self.locale, limit=MAX_DECISION_COMMENT_CHARS)
+            return
+        runs.approval_reject_error = ''
+        runs.deciding = True
+        try:
+            async for event in self._decide_impl(
+                proposal_id,
+                'reject',
+                runs,
+                comment=cleaned,
+                stay_on_review=self.section == 'review',
+            ):
+                yield event
+        finally:
+            runs.deciding = False
 
     @rx.event
     async def reload_review(self) -> None:
@@ -452,6 +545,7 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
         runs = await self._runs_state()
         if runs is not None:
             runs.review_conflict = ''
+            runs.clear_approval_forms()
         self._notify('', 'info')
         await self._load_section(get_app_container(), user_id=user_id)
 

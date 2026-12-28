@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from src.application.events import RunStatus
 from src.infrastructure.persistence.runs.run_input_refs import refs_from_json, refs_to_json
-from src.infrastructure.persistence.runs.run_store_postgres import (
+from src.infrastructure.persistence.runs.run_store_support import (
     _ACTIVE_STATUSES,
     _COLUMNS,
     _RUN_COLUMNS_R,
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime
 
+    from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
     from src.application.runs.dto import RunEventRecord, RunRecord, RunSnapshot
@@ -31,10 +32,20 @@ class _RunReadMixin:
     if TYPE_CHECKING:
         _pool: AsyncConnectionPool[Any]
 
-    async def get(self, run_id: str) -> RunRecord | None:
-        """Вернуть запуск по идентификатору."""
-        async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(f'SELECT {_COLUMNS} FROM app.runs WHERE run_id = %s', (run_id,))
+    async def get(self, run_id: str, *, conn: AsyncConnection[Any] | None = None) -> RunRecord | None:
+        """Вернуть запуск по идентификатору.
+
+        С `conn` чтение идёт в открытой транзакции (без второго соединения
+        пула); без `conn` — на собственном соединении пула.
+        """
+        sql = f'SELECT {_COLUMNS} FROM app.runs WHERE run_id = %s'
+        if conn is not None:
+            async with conn.cursor() as cur:
+                await cur.execute(sql, (run_id,))
+                row = await cur.fetchone()
+            return _to_record(row) if row is not None else None
+        async with self._pool.connection() as own, own.cursor() as cur:
+            await cur.execute(sql, (run_id,))
             row = await cur.fetchone()
         return _to_record(row) if row is not None else None
 

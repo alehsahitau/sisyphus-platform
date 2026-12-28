@@ -111,7 +111,7 @@ async def test_reject_tool_proposal_resumes_with_reject() -> None:
     result = await resolve.execute(actor_user_id=_USER, proposal_id=proposal_id, decision='reject')
 
     assert result.applied is False
-    assert result.resume_decisions == ({'type': 'reject'},)
+    assert result.resume_decisions == ({'type': 'reject', 'message': ''},)
     assert journal._operations == {}
 
 

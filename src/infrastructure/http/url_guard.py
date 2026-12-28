@@ -19,7 +19,13 @@ from typing import TYPE_CHECKING
 from urllib.parse import SplitResult, urlsplit
 
 from src.application.errors import SourceUnavailableError
-from src.domain.net_policy import is_forbidden_host, is_forbidden_ip, parse_host_ip
+from src.domain.net_policy import (
+    is_always_forbidden_ip,
+    is_forbidden_host,
+    is_forbidden_ip,
+    is_forbidden_target,
+    parse_host_ip,
+)
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -41,6 +47,9 @@ _VERIFIED_TTL_SEC = 30.0
 #: Верхняя граница числа хостов в кэше: TTL сам по себе не удерживает размер
 #: словаря на долгоживущем экземпляре.
 _VERIFIED_MAX_ENTRIES = 1024
+
+#: Единый текст отказа по внутреннему/служебному адресу.
+_FORBIDDEN_ADDRESS_MESSAGE = 'Приватные, loopback и link-local адреса запрещены.'
 
 
 class _TextExtractor(HTMLParser):
@@ -135,7 +144,7 @@ class UrlGuard:
             return
         if is_forbidden_ip(parsed):
             _log.warning('SSRF-гард отклонил приватный IP', extra={'reason': 'private_ip', 'host': host})
-            raise SourceUnavailableError('Приватные, loopback и link-local адреса запрещены.')
+            raise SourceUnavailableError(_FORBIDDEN_ADDRESS_MESSAGE)
 
     async def resolve_public_hosts(self, url: str) -> tuple[str, ...]:
         """Вернуть IP-адреса хоста для закрепления соединения за проверенным DNS.
@@ -188,6 +197,47 @@ class UrlGuard:
         if not host or self._is_exempt(parts, host):
             return
         self._resolve_host_sync(host, require_public=True)
+
+    async def ensure_provider_host(self, url: str, *, allow_private: bool) -> None:
+        """Проверить хост пользовательского провайдера по сетевой политике.
+
+        Для `allow_private=True` private/loopback разрешены, но metadata и
+        link-local адреса отклоняются и по DNS, чтобы флаг не открывал их
+        через доменное имя.
+
+        Raises:
+            SourceUnavailableError: Если хост не резолвится или запрещён.
+        """
+        _, host = self._parts_for_resolution(url)
+        self._ensure_provider_host_static(host, allow_private=allow_private)
+        if parse_host_ip(host) is not None:
+            return
+        if host:
+            await self._resolve_host(host, require_public=not allow_private)
+
+    def ensure_provider_host_sync(self, url: str, *, allow_private: bool) -> None:
+        """Синхронная DNS-проверка пользовательского провайдера.
+
+        Raises:
+            SourceUnavailableError: Если хост не резолвится или запрещён.
+        """
+        _, host = self._parts_for_resolution(url)
+        self._ensure_provider_host_static(host, allow_private=allow_private)
+        if parse_host_ip(host) is not None or not host:
+            return
+        self._resolve_host_sync(host, require_public=not allow_private)
+
+    def _ensure_provider_host_static(self, host: str, *, allow_private: bool) -> None:
+        """Отклонить запрещённый хост/литерал до DNS-резолва."""
+        if not host:
+            _log.warning('SSRF-гард отклонил URL без хоста', extra={'reason': 'no_host'})
+            raise SourceUnavailableError('URL без хоста.')
+        if is_forbidden_target(host, allow_private=allow_private):
+            _log.warning(
+                'SSRF-гард отклонил внутренний адрес провайдера',
+                extra={'reason': 'forbidden_host', 'host': host},
+            )
+            raise SourceUnavailableError(_FORBIDDEN_ADDRESS_MESSAGE)
 
     def _validated_parts(self, url: str) -> tuple[SplitResult, str]:
         """Проверить статические правила URL и вернуть его части с хостом."""
@@ -288,12 +338,12 @@ class UrlGuard:
             except ValueError as exc:
                 _log.warning('SSRF-гард: некорректный IP', extra={'reason': 'bad_ip', 'host': host})
                 raise SourceUnavailableError('Некорректный IP-адрес хоста.') from exc
-            if require_public and is_forbidden_ip(parsed):
+            if is_always_forbidden_ip(parsed) or (require_public and is_forbidden_ip(parsed)):
                 _log.warning(
                     'SSRF-гард отклонил приватный адрес хоста',
                     extra={'reason': 'private_ip', 'host': host},
                 )
-                raise SourceUnavailableError('Приватные, loopback и link-local адреса запрещены.')
+                raise SourceUnavailableError(_FORBIDDEN_ADDRESS_MESSAGE)
             normalized = str(parsed)
             if normalized not in seen:
                 seen.add(normalized)

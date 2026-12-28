@@ -47,7 +47,7 @@ _USER = 'usr_revoke'
 _AGENT = ASSISTANT_SPEC.name
 _PROVIDER = 'opencode'
 _MODEL = 'glm-5.3'
-_KEY = 'sk-test'
+_KEY = 'sk-test-secret-key'
 
 
 class _MCPCatalog:

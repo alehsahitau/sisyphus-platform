@@ -111,6 +111,9 @@ class ResumeRequest:
         thread_id: Контекст исполнения графа (checkpointer).
         conversation_id: Пользовательский разговор.
         decisions: Решения HITL для `Command(resume=...)`.
+        turn_prompt: Исходный текст текущего хода из `app.run_inputs` для границы
+            citations на resume; пусто, если вход уже удалён (границу держит
+            серверный маркер сообщения в checkpoint).
         prior_usage: Накопленный usage предыдущих сегментов (не сбрасывать бюджет).
         elapsed_before_sec: Длительность предыдущих сегментов для wall-clock бюджета.
         provider: Выбранный провайдер (из записи запуска).
@@ -131,6 +134,7 @@ class ResumeRequest:
     thread_id: str
     conversation_id: str
     decisions: tuple[dict[str, str], ...]
+    turn_prompt: str = ''
     prior_usage: Mapping[str, int | float] | None = None
     elapsed_before_sec: float = 0.0
     provider: str = ''

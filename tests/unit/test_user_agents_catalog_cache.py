@@ -176,7 +176,7 @@ async def test_cache_hit_still_checks_revoked_user_provider(monkeypatch: pytest.
         _USER,
         scope=SecretScope.LLM_PROVIDER,
         binding_key=llm_provider_binding_key('opencode'),
-        value='sk-test',
+        value='sk-test-secret-key',
         allowed_hosts=('opencode.ai',),
     )
     provider = UserAgentProvider(

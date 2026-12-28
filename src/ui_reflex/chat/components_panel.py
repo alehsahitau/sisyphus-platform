@@ -8,18 +8,22 @@ import reflex as rx
 
 # Композер живёт в отдельном модуле: `_submit_slot` остаётся реэкспортом для
 # прежней точки импорта тестов, обратной зависимости от ленты нет.
+from src.application.events import RunStatus
 from src.ui_reflex.chat.branch import branch_card
 from src.ui_reflex.chat.components_activity import (
     _activity_announcer,
     _live_run_row,
+    _report_problem_button,
     _steps_group,
     _steps_group_style,
     _terminal_status_row,
 )
 from src.ui_reflex.chat.components_approvals import _approval_receipt, _approvals_dock
+from src.ui_reflex.chat.components_citations import citation_drawer
 from src.ui_reflex.chat.components_fork_groups import _fork_groups_dock
 from src.ui_reflex.chat.components_history import _history_drawer, _history_sidebar
 from src.ui_reflex.chat.components_messages import _message_bubble
+from src.ui_reflex.chat.components_rewrite import rewrite_dialog
 from src.ui_reflex.chat.components_steer_triage import _steer_proposals_dock
 from src.ui_reflex.chat.composer import composer_card
 from src.ui_reflex.chat.state import ChatState
@@ -80,35 +84,21 @@ def _timeline_item(item: Any, *, state: Any = ChatState) -> rx.Component:
             body = _message_bubble(item, state=state)
             key = item.get('index', '')
     else:
-        body = rx.cond(
-            item['kind'] == 'steps',
-            _steps_group(item, state=state),
-            rx.cond(
-                item['kind'] == 'live',
-                _live_run_row(item),
-                rx.cond(
-                    item['kind'] == 'receipt',
-                    _approval_receipt(item),
-                    rx.cond(
-                        item['kind'] == 'status',
-                        _terminal_status_row(item, state=state),
-                        _message_bubble(item, state=state),
-                    ),
-                ),
-            ),
+        body = rx.match(
+            item['kind'],
+            ('steps', _steps_group(item, state=state)),
+            ('live', _live_run_row(item)),
+            ('receipt', _approval_receipt(item)),
+            ('status', _terminal_status_row(item, state=state)),
+            _message_bubble(item, state=state),
         )
-        key = rx.cond(
-            item['kind'] == 'steps',
-            item['run_id'],
-            rx.cond(
-                item['kind'] == 'live',
-                'live:' + item['run_id'],
-                rx.cond(
-                    item['kind'] == 'receipt',
-                    item['receipt_id'],
-                    rx.cond(item['kind'] == 'status', item['index'] + ':status', item['index']),
-                ),
-            ),
+        key = rx.match(
+            item['kind'],
+            ('steps', item['run_id']),
+            ('live', 'live:' + item['run_id']),
+            ('receipt', item['receipt_id']),
+            ('status', item['index'] + ':status'),
+            item['index'],
         )
     component: rx.Component = rx.box(body, key=key, width='100%')
     return component
@@ -540,6 +530,24 @@ def _chat_panel() -> rx.Component:
             _panel_notice(ChatState),
         ),
         rx.cond(
+            (ChatState.status == RunStatus.DEGRADED.value)
+            & (ChatState.has_activity == False)  # noqa: E712 - Var-сравнение
+            & (ChatState.outcome_run_id != ''),
+            rx.hstack(
+                rx.spacer(),
+                _report_problem_button(
+                    run_id=ChatState.outcome_run_id,
+                    status=RunStatus.DEGRADED.value,
+                    detail=ChatState.notice,
+                ),
+                width='100%',
+                spacing='2',
+                align='center',
+                wrap='wrap',
+            ),
+            rx.fragment(),
+        ),
+        rx.cond(
             ChatState.show_share_panel,
             rx.box(
                 rx.vstack(
@@ -610,6 +618,8 @@ def _chat_panel() -> rx.Component:
             ),
         ),
         rx.cond(ChatState.is_welcome, _welcome_stage(), _working_stage()),
+        citation_drawer(ChatState, surface='main'),
+        rewrite_dialog(),
         direction='column',
         align='stretch',
         spacing='3',

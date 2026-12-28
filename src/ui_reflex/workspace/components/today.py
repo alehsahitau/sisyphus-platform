@@ -14,9 +14,12 @@ import reflex as rx
 
 from src.ui_reflex.blocks.proposals import (
     action_row,
+    approval_consequence,
+    approval_reject_panel,
     decision_button,
     proposal_card,
     review_link,
+    secondary_decision_button,
     text_panel,
     value_badge,
 )
@@ -192,14 +195,103 @@ def _continue_row(
     return component
 
 
+def _pending_object(item: Any) -> Any:
+    """Объект предложения: внешний инструмент или обращение в поддержку."""
+    return rx.cond(
+        item['kind'] == 'mcp_tool',
+        rx.cond(item['tool'] != '', item['tool'], item['kind_label']),
+        rx.cond(
+            item['kind'] == 'support_issue',
+            rx.cond(item['issue_title'] != '', item['issue_title'], item['kind_label']),
+            item['kind_label'],
+        ),
+    )
+
+
 def _pending_row(item: Any) -> rx.Component:
-    """Ожидающее решение: вид предложения и честная подпись, без diff в строке."""
-    component: rx.Component = _continue_row(
-        icon='file-pen-line',
-        title=item['kind_label'],
-        hint=t('today.continue_proposal'),
+    """Ожидающее решение: вид, объект, основание, время и переход в проверку.
+
+    Строка остаётся компактной: diff и полный текст живут на `/review/<id>`,
+    а здесь видны объект, краткое основание и источник, чтобы решение можно
+    было отличить от соседних без открытия каждого предложения.
+    """
+    main_link: rx.Component = rx.link(
+        rx.hstack(
+            icon_tile('file-pen-line'),
+            rx.vstack(
+                rx.hstack(
+                    status_badge(item['kind_label'], 'neutral', size='1'),
+                    rx.text(
+                        _pending_object(item),
+                        font_size=TYPE.body_sm,
+                        weight='bold',
+                        color=TOKENS.text_primary,
+                        truncate=True,
+                        min_width='0',
+                    ),
+                    rx.cond(
+                        item['origin_subagent'] != '',
+                        value_badge('today.subagent_badge', item['origin_subagent'], tone='accent'),
+                        rx.fragment(),
+                    ),
+                    spacing='2',
+                    align='center',
+                    wrap='wrap',
+                    width='100%',
+                ),
+                rx.text(
+                    item['rationale'],
+                    font_size=TYPE.meta,
+                    color=TOKENS.text_muted,
+                    white_space='normal',
+                    overflow_wrap='anywhere',
+                    width='100%',
+                ),
+                spacing='1',
+                align_items='start',
+                flex='1',
+                min_width='0',
+            ),
+            timestamp(item['created_at_iso'], locale_var=WorkspaceState.locale, emphasis='subtle'),
+            rx.icon('arrow-right', size=ICONS.md, color=TOKENS.text_muted, flex_shrink='0'),
+            spacing='3',
+            align='center',
+            width='100%',
+            min_width='0',
+        ),
         href=review_route(item['proposal_id']),
-        key='proposal',
+        underline='none',
+        title=t('today.continue_proposal'),
+        width='100%',
+        min_width='0',
+        flex='1',
+        custom_attrs={
+            'data-continue': 'proposal',
+            'data-proposal': item['proposal_id'],
+            'data-pending-kind': item['kind'],
+        },
+    )
+    component: rx.Component = rx.hstack(
+        main_link,
+        rx.cond(
+            item['conversation_id'] != '',
+            icon_link(
+                'message_circle',
+                href=conversation_route(item['conversation_id']),
+                label_key='today.open_chat',
+                size='sm',
+                color=TOKENS.text_muted,
+                data_action='open-source-chat',
+                custom_attrs={'data-pending-conversation': item['conversation_id']},
+            ),
+            rx.fragment(),
+        ),
+        spacing='2',
+        align='center',
+        width='100%',
+        padding_y=SPACE.gap_md,
+        border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        key=item['proposal_id'],
     )
     return component
 
@@ -231,7 +323,21 @@ def _continue_block() -> rx.Component:
         ),
         rx.cond(
             RunsState.has_pending,
-            rx.vstack(rx.foreach(RunsState.pending, _pending_row), spacing='0', width='100%'),
+            rx.vstack(
+                rx.foreach(RunsState.pending, _pending_row),
+                rx.cond(
+                    RunsState.pending_limit_label != '',
+                    rx.text(
+                        RunsState.pending_limit_label,
+                        font_size=TYPE.meta,
+                        color=TOKENS.text_muted,
+                        white_space='normal',
+                    ),
+                    rx.fragment(),
+                ),
+                spacing='0',
+                width='100%',
+            ),
             _empty_or_skeleton(
                 _empty_state(
                     t('today.queue_empty_title'),
@@ -404,12 +510,18 @@ def _queue_card(item: Any) -> rx.Component:
             on_click=WorkspaceState.decide(item['proposal_id'], 'approve'),
             disabled=RunsState.deciding,
             tone='approve',
+            attrs={'data-approval-action': 'approve', 'data-proposal': item['proposal_id']},
         ),
-        decision_button(
-            t('today.reject'),
-            on_click=WorkspaceState.decide(item['proposal_id'], 'reject'),
-            disabled=RunsState.deciding,
-            tone='reject',
+        rx.cond(
+            RunsState.approval_reject_id == item['proposal_id'],
+            rx.fragment(),
+            secondary_decision_button(
+                t('today.reject'),
+                on_click=WorkspaceState.open_approval_reject(item['proposal_id']),
+                disabled=RunsState.deciding,
+                chrome='screen',
+                attrs={'data-approval-action': 'reject', 'data-proposal': item['proposal_id']},
+            ),
         ),
         rx.spacer(),
         _open_review_action(item),
@@ -421,7 +533,25 @@ def _queue_card(item: Any) -> rx.Component:
         rx.text(item['rationale'], font_size=TYPE.body, color=TOKENS.text_secondary),
         body,
         labels,
+        approval_consequence(item, is_tool=is_tool, is_support=is_support),
         actions,
+        rx.cond(
+            RunsState.approval_reject_id == item['proposal_id'],
+            approval_reject_panel(
+                item,
+                value=RunsState.approval_reject_comment,
+                error=RunsState.approval_reject_error,
+                on_change=WorkspaceState.set_approval_reject_comment,
+                on_confirm=WorkspaceState.submit_approval_reject(item['proposal_id']),
+                on_cancel=WorkspaceState.cancel_approval_reject,
+                disabled=RunsState.deciding,
+                confirm_label=t('today.reject'),
+                chrome='screen',
+                confirm_attrs={'data-approval-action': 'reject-confirm', 'data-proposal': item['proposal_id']},
+                cancel_attrs={'data-approval-action': 'reject-cancel', 'data-proposal': item['proposal_id']},
+            ),
+            rx.fragment(),
+        ),
         spacing='3',
         attrs={'data-proposal': item['proposal_id']},
     )

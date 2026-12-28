@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import psycopg
 from psycopg import sql
+from reflex.istate.manager.memory import StateManagerMemory
 from reflex_base.event import Event
 from reflex_base.session import SessionToken
 from reflex_base.state.token import BaseStateToken
@@ -58,7 +59,9 @@ WORKER_LOCK_DSN_ENV = 'SISYPHUS_WORKER_LOCK_DSN'
 #: Пачка сигналов одной сессии склеивается, чтобы не будить состояние на каждый
 #: `pg_notify` из батча дельт.
 DEFAULT_DEBOUNCE_SECONDS = 0.075
-DEFAULT_NOTIFY_TIMEOUT_SECONDS = 0.075
+#: В простое `notifies()` ждёт сокет с этим таймаутом: сам `NOTIFY` будит
+#: `add_reader` сразу, а таймаут лишь ограничивает холостые пробуждения.
+DEFAULT_NOTIFY_TIMEOUT_SECONDS = 1.0
 DEFAULT_SUBSCRIPTION_REFRESH_SECONDS = 1.0
 DEFAULT_RECONNECT_BASE_SECONDS = 1.0
 DEFAULT_RECONNECT_MAX_SECONDS = 30.0
@@ -151,6 +154,7 @@ class PgNotifyListener:
         *,
         config: ListenNotifyConfig,
         dsn: str | None = None,
+        secret: str | None = None,
         wake_bus: WakeBus | None = None,
         connector: Callable[[str], Awaitable[Any]] | None = None,
         debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
@@ -159,11 +163,15 @@ class PgNotifyListener:
         reconnect_base_seconds: float = DEFAULT_RECONNECT_BASE_SECONDS,
         reconnect_max_seconds: float = DEFAULT_RECONNECT_MAX_SECONDS,
     ) -> None:
-        """Запомнить приложение, конфиг и тайминги; соединение откроется в `run`."""
+        """Запомнить приложение, конфиг и тайминги; соединение откроется в `run`.
+
+        Явный `secret` перекрывает `config.resolved_secret()` — для тестов и
+        замера деградации без зависимости от env стенда.
+        """
         self._app = app
         self._config = config
         self._reconcile_seconds = float(config.reconcile_interval_seconds)
-        self._secret = config.resolved_secret()
+        self._secret = config.resolved_secret() if secret is None else str(secret).strip()
         self._dsn = resolve_listen_dsn() if dsn is None else str(dsn or '').strip()
         self._wake_bus = get_wake_bus() if wake_bus is None else wake_bus
         self._connector = connector or _connect_direct
@@ -174,6 +182,8 @@ class PgNotifyListener:
         self._reconnect_max = max(self._reconnect_base, float(reconnect_max_seconds))
         self._subscribed: set[str] = set()
         self._known_tokens: set[str] = set()
+        self._token_channels: dict[str, str] = {}
+        self._force_refresh = False
         self._connected = False
 
     async def run(self) -> None:
@@ -220,21 +230,35 @@ class PgNotifyListener:
         connection = await self._connector(self._dsn)
         self._connected = True
         try:
-            await self._reconcile_subscriptions(connection)
+            await self._refresh_subscriptions(connection, force_refresh=True)
             notify_runtime.set_active(self._reconcile_seconds)
             _log.info('listen-notify: слушатель активен', extra={'channels': len(self._subscribed)})
             loop = asyncio.get_running_loop()
             last_reconcile = loop.time()
             while True:
-                if notify_runtime.consume_sync_request() or loop.time() - last_reconcile >= self._subscription_refresh:
-                    await self._reconcile_subscriptions(connection)
+                sync_requested = notify_runtime.consume_sync_request()
+                if sync_requested or loop.time() - last_reconcile >= self._subscription_refresh:
+                    await self._refresh_subscriptions(connection, force_refresh=sync_requested)
                     last_reconcile = loop.time()
-                notifications = await self._collect_notifications(connection)
+                notifications = await self._collect_notifications(connection, sync_event=notify_runtime.sync_event())
+                if notify_runtime.consume_sync_request():
+                    # Смена principal/revocation должна пересчитать каналы до dispatch
+                    # уже собранной пачки, а не оставить её на старом кэше.
+                    await self._refresh_subscriptions(connection, force_refresh=True)
+                    last_reconcile = loop.time()
                 if notifications:
                     await self._dispatch(notifications)
         finally:
             self._subscribed.clear()
             await self._close(connection)
+
+    async def _refresh_subscriptions(self, connection: Any, *, force_refresh: bool) -> None:
+        """Вызвать сверку через переопределяемый хук с режимом сброса кэша."""
+        self._force_refresh = force_refresh
+        try:
+            await self._reconcile_subscriptions(connection)
+        finally:
+            self._force_refresh = False
 
     async def _close(self, connection: Any) -> None:
         """Закрыть соединение, не маскируя исходную ошибку/отмену."""
@@ -248,38 +272,142 @@ class PgNotifyListener:
         except Exception as exc:  # noqa: BLE001 - закрытие не должно скрывать причину выхода
             _log.debug('listen-notify: соединение не закрыто', extra={'error_type': type(exc).__name__})
 
-    async def _collect_notifications(self, connection: Any) -> list[Any]:
+    async def _collect_notifications(
+        self,
+        connection: Any,
+        *,
+        sync_event: asyncio.Event | None = None,
+    ) -> list[Any]:
         """Собрать пачку уведомлений и подождать debounce после первого.
 
-        Генератор `notifies()` дочитывается до конца: досрочный `break` в
-        psycopg теряет остаток пакета, пришедшего одним пакетом с первым
-        `NOTIFY`. После первого сигнала окно debounce фиксируется, а следующие
-        вызовы ждут только остаток окна.
+        В простое сокет ждёт до `notify_timeout` (не дальше `subscription_refresh`),
+        а `NOTIFY` и `sync_event` прерывают ожидание сразу. После первого сигнала
+        окно debounce фиксируется, и поток `notifies()` закрывается по его
+        границе; поток дочитывается до конца, чтобы не потерять остаток пакета.
         """
         batch: list[Any] = []
         loop = asyncio.get_running_loop()
         deadline: float | None = None
+        idle_timeout = min(self._notify_timeout, self._subscription_refresh)
         while True:
-            timeout = self._notify_timeout if not batch else max(0.0, (deadline or loop.time()) - loop.time())
-            if batch and timeout <= 0:
-                break
+            if deadline is None:
+                timeout = idle_timeout
+            else:
+                timeout = deadline - loop.time()
+                if timeout <= 0:
+                    break
             stream = connection.notifies(timeout=timeout)
-            got = False
             try:
-                async for note in stream:
-                    got = True
-                    batch.append(note)
-                    if deadline is None:
-                        deadline = loop.time() + self._debounce_seconds
+                notes, interrupted, deadline = await self._collect_from_stream(
+                    stream,
+                    timeout,
+                    deadline,
+                    sync_event,
+                )
             finally:
-                aclose = getattr(stream, 'aclose', None)
-                if aclose is not None:
-                    await aclose()
-            if not batch or not got:
+                await self._close_stream(stream)
+            batch.extend(notes)
+            if interrupted or not notes:
                 break
             if deadline is not None and loop.time() >= deadline:
                 break
         return batch
+
+    async def _collect_from_stream(
+        self,
+        stream: Any,
+        wait_seconds: float,
+        deadline: float | None,
+        sync_event: asyncio.Event | None,
+    ) -> tuple[list[Any], bool, float | None]:
+        """Прочитать поток `notifies()` до его конца, debounce-границы или sync-сигнала."""
+        notes: list[Any] = []
+        iterator = stream.__aiter__()
+        loop = asyncio.get_running_loop()
+        while True:
+            if deadline is None:
+                note, sync_woke = await self._next_note(iterator, wait_seconds, sync_event)
+                if sync_woke:
+                    return notes, True, deadline
+            else:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                note, _ = await self._next_note(iterator, remaining, None)
+            if note is None:
+                break
+            notes.append(note)
+            if deadline is None:
+                deadline = loop.time() + self._debounce_seconds
+        return notes, False, deadline
+
+    async def _next_note(
+        self,
+        iterator: Any,
+        wait_seconds: float,
+        sync_event: asyncio.Event | None,
+    ) -> tuple[Any | None, bool]:
+        """Дождаться следующего уведомления или sync-сигнала.
+
+        Returns:
+            `(note, False)` для уведомления, `(None, False)` по концу потока или
+            таймауту, `(None, True)` при пробуждении `sync_event`.
+        """
+        anext_task = asyncio.ensure_future(iterator.__anext__())
+        sync_task: asyncio.Task[Any] | None = None
+        waiters: set[asyncio.Task[Any]] = {anext_task}
+        if sync_event is not None:
+            sync_task = asyncio.ensure_future(sync_event.wait())
+            waiters.add(sync_task)
+        try:
+            done, _ = await asyncio.wait(
+                waiters,
+                timeout=max(0.0, wait_seconds),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if anext_task in done:
+                try:
+                    return anext_task.result(), False
+                except StopAsyncIteration:  # observability noqa L3: штатное завершение потока notifies
+                    return None, False
+            if sync_task is not None and sync_task in done:
+                await self._cancel_task(anext_task)
+                return None, True
+            await self._cancel_task(anext_task)
+            if sync_task is not None:
+                await self._cancel_task(sync_task)
+            return None, False
+        finally:
+            cancelled: asyncio.CancelledError | None = None
+            for cleanup_task in (sync_task, anext_task):
+                if cleanup_task is None or cleanup_task.done():
+                    continue
+                try:
+                    await self._cancel_task(cleanup_task)
+                except asyncio.CancelledError as exc:  # observability noqa L3: отмена cleanup не маскирует исход
+                    cancelled = exc
+            if cancelled is not None:
+                raise cancelled
+
+    async def _cancel_task(self, task: asyncio.Task[Any]) -> None:
+        """Отменить дочернюю задачу, не глотая отмену текущей задачи."""
+        if task.done():
+            return
+        current = asyncio.current_task()
+        cancels_before = current.cancelling() if current is not None else 0
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:  # observability noqa L3: ожидаемая отмена дочерней задачи
+            if current is not None and current.cancelling() != cancels_before:
+                raise
+        except StopAsyncIteration:  # observability noqa L3: поток notifies уже завершён
+            return
+
+    async def _close_stream(self, stream: Any) -> None:
+        aclose = getattr(stream, 'aclose', None)
+        if aclose is not None:
+            await aclose()
 
     async def _dispatch(self, notifications: Sequence[Any]) -> None:
         """Разложить пачку по каналам и разбудить только совпавшие токены."""
@@ -293,11 +421,15 @@ class PgNotifyListener:
             by_channel.setdefault(channel, set()).add(signal.kind)
         if not by_channel:
             return
-        channels = await self._channels_for_tokens(self._active_tokens())
-        if not channels:
+        targets: dict[str, list[str]] = {}
+        for token in self._active_tokens():
+            channel = self._token_channels.get(token)
+            if channel:
+                targets.setdefault(channel, []).append(token)
+        if not targets:
             return
         for channel, kinds in by_channel.items():
-            matched = [token for token, token_channel in channels.items() if token_channel == channel]
+            matched = targets.get(channel)
             if not matched:
                 continue
             events = tuple(sorted({name for kind in kinds for name in wake_event_names(kind)}))
@@ -334,14 +466,40 @@ class PgNotifyListener:
         """Синхронизировать `LISTEN`/`UNLISTEN` с активными пользователями."""
         tokens = self._active_tokens()
         token_set = set(tokens)
-        active = await self._channels_for_tokens(tokens)
         stale = self._known_tokens - token_set
         if stale:
             for token in tuple(stale):
                 self._wake_bus.clear(token)
         self._known_tokens = token_set
+        await self._sync_channel_cache(tokens, token_set, stale)
+        await self._apply_listen_state(connection, set(self._token_channels.values()))
 
-        desired = set(active.values())
+    async def _sync_channel_cache(
+        self,
+        tokens: Sequence[str],
+        token_set: set[str],
+        stale: set[str],
+    ) -> None:
+        """Обновить кэш `token -> channel`: новые токены и сброс при `request_sync`."""
+        previous_channels = dict(self._token_channels)
+        if self._force_refresh:
+            self._token_channels.clear()
+        else:
+            for token in tuple(self._token_channels):
+                if token not in token_set:
+                    self._token_channels.pop(token, None)
+        new_tokens = [token for token in tokens if token not in self._token_channels]
+        if new_tokens:
+            self._token_channels.update(await self._channels_for_tokens(new_tokens))
+        for token, previous in previous_channels.items():
+            if token in stale:
+                continue
+            if self._token_channels.get(token) == previous:
+                continue
+            self._wake_bus.clear(token)
+
+    async def _apply_listen_state(self, connection: Any, desired: set[str]) -> None:
+        """Привести `LISTEN`/`UNLISTEN` соединения к множеству нужных каналов."""
         for channel in sorted(self._subscribed - desired):
             await connection.execute(sql.SQL('UNLISTEN {}').format(sql.Identifier(channel)))
             self._subscribed.discard(channel)
@@ -350,7 +508,7 @@ class PgNotifyListener:
             self._subscribed.add(channel)
 
     async def _channels_for_tokens(self, tokens: Sequence[str]) -> dict[str, str]:
-        """Сопоставить активные client token с HMAC-каналами их principal."""
+        """Сопоставить client token с HMAC-каналами их principal."""
         result: dict[str, str] = {}
         for token in tokens:
             try:
@@ -373,6 +531,9 @@ class PgNotifyListener:
         if state_manager is None:
             return ''
         token_obj = BaseStateToken(ident=token, cls=PrincipalState)
+        if isinstance(state_manager, StateManagerMemory) and token_obj.cache_key not in state_manager.states:
+            # Не создаём пустое Reflex-состояние для токена, которого ещё нет в state manager.
+            return ''
         state = state_manager.get_state(token_obj)
         if inspect.isawaitable(state):
             state = await state
@@ -408,6 +569,7 @@ class PgNotifyListener:
         for token in tuple(self._known_tokens):
             self._wake_bus.clear(token)
         self._known_tokens.clear()
+        self._token_channels.clear()
 
 
 def build_pg_notify_listener(

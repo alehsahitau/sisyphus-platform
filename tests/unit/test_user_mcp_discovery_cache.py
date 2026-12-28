@@ -102,7 +102,7 @@ async def test_second_call_reuses_discovery_within_ttl(monkeypatch: pytest.Monke
     # Arrange
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     store = MCPSecretFixture()
-    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='secret')
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='mcp-secret-token')
     tool = build_user_mcp_tools(exposed=_exposed(), secrets=store.service)[0]
 
     # Act
@@ -122,17 +122,17 @@ async def test_token_change_invalidates_discovery_key(monkeypatch: pytest.Monkey
     # Arrange
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     store = MCPSecretFixture()
-    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='first')
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='first-mcp-token')
     tool = build_user_mcp_tools(exposed=_exposed(), secrets=store.service)[0]
     await tool.ainvoke({'limit': 1})
 
     # Act
-    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='second')
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='second-mcp-token')
     await tool.ainvoke({'limit': 1})
 
     # Assert
     assert _FakeManager.list_calls == 2
-    assert [instance.token for instance in _FakeManager.instances] == ['first', 'second']
+    assert [instance.token for instance in _FakeManager.instances] == ['first-mcp-token', 'second-mcp-token']
 
 
 async def test_call_failure_closes_manager_and_drops_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -140,7 +140,7 @@ async def test_call_failure_closes_manager_and_drops_discovery(monkeypatch: pyte
     # Arrange
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FakeManager)
     store = MCPSecretFixture()
-    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='secret')
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='mcp-secret-token')
     tool = build_user_mcp_tools(exposed=_exposed(), secrets=store.service)[0]
     await tool.ainvoke({'limit': 1})
     _FakeManager.fail_call = True

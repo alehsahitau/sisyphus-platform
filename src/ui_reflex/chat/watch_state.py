@@ -14,6 +14,7 @@ from src.application.events import RunStatus
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.chat import feedback as chat_feedback, fork_groups as chat_fork_groups, hitl as chat_hitl
 from src.ui_reflex.chat.follow import BUSY_STATUSES
+from src.ui_reflex.chat.history_rows import history_message_row
 from src.ui_reflex.chat.watcher import CONNECTED
 from src.ui_reflex.i18n import resolve
 from src.ui_reflex.projection import approval_view, terminal_restore_notice
@@ -43,9 +44,9 @@ AttachOutcome = Literal['stale', 'skip', 'replay', 'resume']
 
 
 def merge_history_rows(
-    page_rows: list[dict[str, str]],
-    local: Sequence[Mapping[str, str]],
-) -> list[dict[str, str]]:
+    page_rows: list[dict[str, Any]],
+    local: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
     """Дописать к странице истории локальные ответы, которых в ней нет.
 
     История не содержит незавершённый ответ ассистента, а при сбое записи
@@ -113,16 +114,7 @@ async def reload_history_messages(state: Any, container: Any, *, user_id: str) -
         user_id=user_id,
         conversation_id=conversation_id,
     )
-    page_rows = [
-        {
-            'role': item.role,
-            'text': item.content,
-            'caveat': item.caveat,
-            'run_id': item.run_id,
-            'rating': str(ratings.get(item.run_id, 0)),
-        }
-        for item in page.messages
-    ]
+    page_rows = [history_message_row(item, rating=str(ratings.get(item.run_id, 0))) for item in page.messages]
     # Исходы ходов (отмена/ошибка) не хранятся в app.messages: переносим их из
     # уже показанной ленты, чтобы перечитывание истории не теряло строку статуса.
     local_outcomes = {

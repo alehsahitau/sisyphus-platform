@@ -38,6 +38,7 @@ class _DecideView:
 
     def __init__(self, *, section: str) -> None:
         self.notice = ''
+        self.notice_kind = 'info'
         self.section = section
         self.locale = 'ru'
 

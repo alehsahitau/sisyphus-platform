@@ -39,7 +39,9 @@ if TYPE_CHECKING:
     from src.application.approvals.ports import ProposalRepositoryPort, WriteOperationJournalPort
     from src.application.approvals.proposal_service import ProposalService
     from src.application.approvals.queries import (
+        GetProposalDecisionsQuery,
         GetProposalsQuery,
+        ListDecisionHistoryQuery,
         ListPendingProposalsQuery,
         ListProposalHistoryQuery,
     )
@@ -47,6 +49,7 @@ if TYPE_CHECKING:
     from src.application.approvals.resume_run import ResumeRunUseCase
     from src.application.autonomy.hitl import AutonomyHitlService
     from src.application.autonomy.settings import GetAutonomySettingsQuery, SetAutonomyModeUseCase
+    from src.application.citations import GetCitationDetailQuery
     from src.application.conversations.deletion import DeleteConversationUseCase
     from src.application.conversations.feedback import (
         ListMessageFeedbackQuery,
@@ -200,6 +203,7 @@ _REQUIRED_FIELDS: frozenset[str] = frozenset(
         'get_conversation_messages_query',
         'get_conversation_state_query',
         'get_conversation_snapshot_query',
+        'get_citation_detail_query',
         'get_run_query',
         'proposals',
         'proposal_service',
@@ -268,9 +272,12 @@ class AppContainer:
         get_active_run_query: Активный запуск разговора (`GetActiveRunQuery`).
         get_conversation_run_query: Состояние запуска разговора для восстановления экрана чата (`GetConversationRunQuery`).
         get_proposals_query: Карточки HITL по id с проверкой владельца (`GetProposalsQuery`).
+        get_proposal_decisions_query: Решения по предложениям владельца (`GetProposalDecisionsQuery`).
         list_pending_proposals_query: Очередь решений владельца (`ListPendingProposalsQuery`).
+        list_decision_history_query: История предложений с решениями владельца (`ListDecisionHistoryQuery`).
         list_runs_query: История запусков пользователя (`ListRunsQuery`).
         get_run_query: Один запуск владельца с единым 404 (`GetRunQuery`).
+        get_citation_detail_query: Owner-scoped детали источника citation (`GetCitationDetailQuery`).
         user_docs_service: Прикладной каталог справки с кэшем по версии дерева (`UserDocsService`).
         conversations: Хранилище истории разговоров из storage-bundle.
         history: Запись истории разговора (`ConversationHistoryService`).
@@ -305,6 +312,7 @@ class AppContainer:
 
     registry: AgentRegistry
     user_repo: IdentityUserRepositoryPort
+    get_citation_detail_query: GetCitationDetailQuery
     memory_store: DeclarativeMemoryStorePort
     auth_service: SessionAuthPort
     #: Проверка CLI-токена (Bearer `/api/v1`); используется только ASGI-barrier'ом.
@@ -331,7 +339,9 @@ class AppContainer:
     get_active_run_query: GetActiveRunQuery
     get_conversation_run_query: GetConversationRunQuery
     get_proposals_query: GetProposalsQuery
+    get_proposal_decisions_query: GetProposalDecisionsQuery
     list_pending_proposals_query: ListPendingProposalsQuery
+    list_decision_history_query: ListDecisionHistoryQuery
     list_proposal_history_query: ListProposalHistoryQuery
     get_autonomy_settings_query: GetAutonomySettingsQuery
     set_autonomy_mode_use_case: SetAutonomyModeUseCase

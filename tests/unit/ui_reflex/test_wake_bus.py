@@ -113,6 +113,24 @@ async def test_zero_timeout_consumes_pending_only() -> None:
     assert [first, second] == [False, True]
 
 
+async def test_notify_runtime_sync_event_wakes_waiter_and_clears_on_consume() -> None:
+    """request_sync будит ожидающий listener, а consume сбрасывает флаг и событие."""
+    notify_runtime.reset()
+    try:
+        event = notify_runtime.sync_event()
+        waiter = asyncio.create_task(event.wait())
+        await asyncio.sleep(0)
+
+        notify_runtime.request_sync()
+
+        assert await asyncio.wait_for(waiter, 0.5) is True
+        assert notify_runtime.consume_sync_request() is True
+        assert event.is_set() is False
+        assert notify_runtime.consume_sync_request() is False
+    finally:
+        notify_runtime.reset()
+
+
 def test_notify_runtime_status_transitions_and_poll_state() -> None:
     """Runtime публикует active/degraded/disabled и интервал для state-разметки."""
     notify_runtime.reset()

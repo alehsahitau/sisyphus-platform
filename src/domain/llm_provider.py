@@ -7,7 +7,8 @@
 Инварианты:
     * база — `http`/`https` без `userinfo` и fragment;
     * по умолчанию запрещены локальные, приватные и metadata-адреса (SSRF);
-      пользователь может осознанно разрешить приватную сеть для локальной модели;
+      пользователь может осознанно разрешить приватную сеть для локальной модели,
+      но metadata/link-local остаются запрещены всегда;
     * совместимость — закрытый набор протоколов, а не свободная строка.
 """
 
@@ -19,7 +20,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from src.domain.net_policy import MAX_URL_CHARS, is_forbidden_host, is_forbidden_ip, parse_host_ip
+from src.domain.net_policy import MAX_URL_CHARS, is_forbidden_target, is_metadata_host
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -132,6 +133,10 @@ def validate_provider_id(raw: str) -> str:
 def validate_user_base_url(raw: str, *, allow_private: bool = False) -> str:
     """Проверить URL провайдера с учётом разрешения приватной сети.
 
+    `allow_private` снимает запрет private/loopback, но metadata-хосты,
+    link-local и metadata-сети (`fd00:ec2::254`, встроенные IPv4-формы)
+    запрещаются при любом значении флага.
+
     Raises:
         ValueError: URL небезопасен или некорректен.
     """
@@ -150,21 +155,20 @@ def validate_user_base_url(raw: str, *, allow_private: bool = False) -> str:
     host = (parts.hostname or '').strip().rstrip('.').lower()
     if not host:
         raise ValueError('URL провайдера должен содержать хост.')
-    if not allow_private and _forbidden_host(host):
+    if _forbidden_host(host, allow_private=allow_private):
+        if allow_private or is_metadata_host(host):
+            raise ValueError('Metadata и link-local адреса запрещены всегда.')
         raise ValueError('Локальные и приватные адреса запрещены без явного разрешения.')
     return value
 
 
-def _forbidden_host(host: str) -> bool:
+def _forbidden_host(host: str, *, allow_private: bool = False) -> bool:
     """Проверить хост на локальные, приватные и metadata-адреса.
 
     Имя нормализуется здесь, а не только у вызывающего: `127.0.0.1.`,
     `localhost.`, `127.1` и `0x7f000001` — тот же внутренний адрес, но
     стандартный `ipaddress` их не принимает, поэтому разбор идёт через общую
-    `parse_host_ip` и общий `is_forbidden_ip` (NAT64/встроенный IPv4 тоже).
+    `parse_host_ip` и общий `is_forbidden_target` (NAT64/встроенный IPv4 тоже).
     """
     normalized = host.rstrip('.')
-    if is_forbidden_host(normalized):
-        return True
-    address = parse_host_ip(normalized)
-    return address is not None and is_forbidden_ip(address)
+    return is_forbidden_target(normalized, allow_private=allow_private)

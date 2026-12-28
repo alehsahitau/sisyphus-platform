@@ -15,7 +15,9 @@ from src.agent_core.models.settings import LLMConfig
 from src.agent_core.registry import AgentRegistry, default_registry, register_default_specs
 from src.application.approvals.proposal_service import ProposalService
 from src.application.approvals.queries import (
+    GetProposalDecisionsQuery,
     GetProposalsQuery,
+    ListDecisionHistoryQuery,
     ListPendingProposalsQuery,
     ListProposalHistoryQuery,
 )
@@ -24,6 +26,7 @@ from src.application.autonomy.settings import (
     SetAutonomyModeUseCase,
     UserAutonomySettingsService,
 )
+from src.application.citations import GetCitationDetailQuery, OwnerScopedCitationResolver
 from src.application.conversations.deletion import DeleteConversationUseCase
 from src.application.conversations.feedback import (
     ListMessageFeedbackQuery,
@@ -377,6 +380,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
     conversation_shares = storage.shares
     message_feedback = storage.feedback
     history = ConversationHistoryService(conversations=conversations)
+    citation_resolver = OwnerScopedCitationResolver(file_memory=memory_workspace_service)
     run_repository = storage.runs
     run_events = storage.run_events
     finalizer = storage.finalizer
@@ -468,6 +472,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
             fork_advisor=fork_advisor,
             fork_adjudicator=fork_adjudicator,
             speculative_fork_enabled=speculative_fork_enabled,
+            citation_verifier=citation_resolver,
         )
     )
     start_goal_use_case = StartGoalUseCase(
@@ -552,10 +557,13 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         get_active_run_query=run_stack.get_active_run_query,
         get_conversation_run_query=run_stack.get_conversation_run_query,
         get_proposals_query=GetProposalsQuery(proposals=proposals),
+        get_proposal_decisions_query=GetProposalDecisionsQuery(proposals=proposals),
         list_pending_proposals_query=ListPendingProposalsQuery(proposals=proposals),
+        list_decision_history_query=ListDecisionHistoryQuery(proposals=proposals),
         list_proposal_history_query=ListProposalHistoryQuery(proposals=proposals),
         list_runs_query=ListRunsQuery(runs=run_stack.run_repository),
         get_run_query=GetRunQuery(runs=run_stack.run_repository),
+        get_citation_detail_query=GetCitationDetailQuery(resolver=citation_resolver),
         user_docs_service=user_docs_service,
         conversations=conversations,
         history=history,

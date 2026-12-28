@@ -18,7 +18,14 @@ from typing import TYPE_CHECKING, Any
 
 from src.agent_core.agents.middlewares.degraded import mark_degraded
 from src.agent_core.harness import THINK_TOOL_NAME
+from src.agent_core.prompts import isolate_user_request
 from src.agent_core.state_projection import extract_latest_ai_text, extract_todos_from_state
+from src.application.citations import (
+    CITATION_KIND_PRIORITY,
+    MAX_CITATION_CANDIDATES,
+    CitationCandidate,
+    citation_candidates_from_tool_result,
+)
 from src.application.events import (
     EventKind,
     MessageDeltaPayload,
@@ -26,6 +33,7 @@ from src.application.events import (
     RuntimeEvent,
     TodosUpdatedPayload,
 )
+from src.application.shared.envelope import ENVELOPE_KEYS, ERROR_ENVELOPE_KEYS
 from src.application.tool_events import (
     MAX_RESULT_PREVIEW,
     ToolOutcome,
@@ -76,6 +84,14 @@ _DETAIL_EXCLUDED_TOOLS: frozenset[str] = frozenset({'task', 'write_todos', 'thin
 #: Терминальные коды ошибок инструмента, при которых run нельзя считать `completed`.
 _TERMINAL_GOAL_CODES: frozenset[str] = frozenset({'unknown_outcome', 'version_conflict', 'forbidden'})
 
+#: Закрытый набор ключей ACI-envelope: лишние поля в результате инструмента
+#: не дают кандидатов citations.
+_ALLOWED_ENVELOPE_KEYS: frozenset[str] = frozenset((*ENVELOPE_KEYS, *ERROR_ENVELOPE_KEYS))
+
+#: Префикс серверного id стартового `HumanMessage` хода (строится из `run_id`
+#: и переживает resume/steer/HITL в checkpoint).
+TURN_MARKER_PREFIX = 'sisyphus:turn:'
+
 
 @dataclass(slots=True)
 class _ProjectionAccumulator:
@@ -96,6 +112,9 @@ class _ProjectionAccumulator:
     required_tools: frozenset[str] = frozenset()
     side_effect_tools: frozenset[str] = frozenset()
     prime_existing: bool = False
+    run_prompt: str = ''
+    turn_prompt: str = ''
+    turn_marker: str = ''
     hitl_tools: frozenset[str] = frozenset()
     provider: str = ''
     model_name: str = ''
@@ -117,6 +136,9 @@ class _ProjectionAccumulator:
     _think_emitted: dict[str, str] = field(default_factory=dict, init=False)
     _generated_call_open: bool = field(default=False, init=False)
     _generated_call_text: str = field(default='', init=False)
+    _citation_candidates: list[CitationCandidate] = field(default_factory=list, init=False)
+    _citation_candidate_keys: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _skipped_tool_messages: set[tuple[str, str]] = field(default_factory=set, init=False)
 
     def events_for(self, mode: str | None, payload: Any) -> list[RuntimeEvent]:
         """Превратить один чанк стрима в ноль или более событий."""
@@ -311,9 +333,27 @@ class _ProjectionAccumulator:
             return None
         try:
             parsed = json.loads(content)
-        except TypeError, ValueError:
+        except (TypeError, ValueError) as exc:
+            # Не-JSON контент инструмента штатен, поэтому только DEBUG:
+            # WARNING шумел бы на обычных текстовых результатах.
+            _log.debug(
+                'проекция: контент инструмента не JSON',
+                extra={
+                    'error_type': type(exc).__name__,
+                    'message_type': str(getattr(message, 'type', '') or ''),
+                    'tool': str(getattr(message, 'name', '') or ''),
+                },
+            )
             return None
         return parsed if isinstance(parsed, Mapping) else None
+
+    @staticmethod
+    def _candidate_envelope(message: Any) -> Mapping[str, Any] | None:
+        """Вернуть envelope только с закрытым набором полей ACI-контракта."""
+        envelope = _ProjectionAccumulator._envelope(message)
+        if envelope is None or not set(envelope) <= _ALLOWED_ENVELOPE_KEYS:
+            return None
+        return envelope
 
     @staticmethod
     def _tool_status(message: Any) -> tuple[str, str]:
@@ -390,11 +430,26 @@ class _ProjectionAccumulator:
 
         Событие начала берётся из `tool_calls` модели, завершения — из `ToolMessage`.
         Сопоставление идёт по `call_id`, поэтому параллельные вызовы одного
-        инструмента не склеиваются.
+        инструмента не склеиваются. `ToolMessage` без зарегистрированного в
+        `_started_tools` вызова или с чужим `name` — подделка: tool-события,
+        кандидаты citations и оговорки из неё не появляются.
+        Сообщения до границы текущего запуска — история прошлых ходов в
+        checkpoint — не эмитят события и не дают citations повторно.
         """
         events: list[RuntimeEvent] = []
-        for message in _payload_messages(payload):
+        messages = _payload_messages(payload)
+        start = _current_run_start_index(
+            messages,
+            run_prompt=self.run_prompt,
+            turn_prompt=self.turn_prompt,
+            turn_marker=self.turn_marker,
+        )
+        for index, message in enumerate(messages):
+            if index < start:
+                continue
             for call in getattr(message, 'tool_calls', None) or ():
+                if not isinstance(call, Mapping):
+                    continue
                 call_id = str(call.get('id') or '')
                 name = str(call.get('name') or '')
                 args = call.get('args')
@@ -429,11 +484,18 @@ class _ProjectionAccumulator:
             if getattr(message, 'type', None) != 'tool':
                 continue
             call_id = str(getattr(message, 'tool_call_id', '') or '')
+            if not call_id or call_id in self._finished_tools:
+                continue
+            registered = self._started_tools.get(call_id)
+            if registered is None:
+                self._skip_tool_message(call_id, 'unregistered_call_id')
+                continue
+            started_name, started_at = registered
             name = str(getattr(message, 'name', '') or '')
-            if not call_id or call_id in self._finished_tools or (not name and call_id not in self._started_tools):
+            if name and name != started_name:
+                self._skip_tool_message(call_id, 'name_mismatch')
                 continue
             self._finished_tools.add(call_id)
-            started_name, started_at = self._started_tools.get(call_id, (name or 'unknown_tool', perf_counter()))
             duration_ms = int((perf_counter() - started_at) * 1000)
             if call_id in self._delegations:
                 status, code = self._tool_status(message)
@@ -463,7 +525,7 @@ class _ProjectionAccumulator:
                 )
                 self._delegation_inflight.discard(call_id)
                 continue
-            tool = started_name or name
+            tool = started_name
             if tool in _INTERNAL_TOOLS or tool == THINK_TOOL_NAME:
                 continue
             status, code = self._tool_status(message)
@@ -484,7 +546,53 @@ class _ProjectionAccumulator:
             detail = self._tool_detail_event(tool, call_id, message)
             if detail is not None:
                 events.append(detail)
+            if outcome == 'ok':
+                envelope = self._candidate_envelope(message)
+                for citation_candidate in citation_candidates_from_tool_result(tool=tool, envelope=envelope):
+                    self._queue_citation_candidate(citation_candidate)
         return events
+
+    def _skip_tool_message(self, call_id: str, reason: str) -> None:
+        """Отклонить неподтверждённый `ToolMessage`, не раскрывая его данные в логе.
+
+        Повторные снимки checkpoint содержат то же сообщение снова; дедупликация
+        по digest id не даёт превратить один поддельный результат в поток
+        предупреждений. В лог идут только причина и факт пропуска.
+        """
+        digest = hashlib.sha256(call_id.encode('utf-8', 'replace')).hexdigest()[:16]
+        key = (digest, reason)
+        if key in self._skipped_tool_messages:
+            return
+        self._skipped_tool_messages.add(key)
+        _log.warning('tool-сообщение пропущено', extra={'reason': reason})
+
+    def _queue_citation_candidate(self, candidate: CitationCandidate) -> None:
+        """Запомнить кандидата citation; слабые виды вытесняются последними."""
+        key = (candidate.kind, candidate.ref)
+        if key in self._citation_candidate_keys:
+            return
+        if len(self._citation_candidates) >= MAX_CITATION_CANDIDATES:
+            priority = CITATION_KIND_PRIORITY.get(candidate.kind, len(CITATION_KIND_PRIORITY))
+            weakest_index = max(
+                range(len(self._citation_candidates)),
+                key=lambda index: CITATION_KIND_PRIORITY.get(
+                    self._citation_candidates[index].kind, len(CITATION_KIND_PRIORITY)
+                ),
+            )
+            weakest = self._citation_candidates[weakest_index]
+            weakest_priority = CITATION_KIND_PRIORITY.get(weakest.kind, len(CITATION_KIND_PRIORITY))
+            if priority >= weakest_priority:
+                return
+            self._citation_candidate_keys.discard((weakest.kind, weakest.ref))
+            self._citation_candidates.pop(weakest_index)
+        self._citation_candidate_keys.add(key)
+        self._citation_candidates.append(candidate)
+
+    def take_citation_candidates(self) -> tuple[CitationCandidate, ...]:
+        """Забрать кандидатов citations после успешных allowlist-результатов."""
+        candidates = tuple(self._citation_candidates)
+        self._citation_candidates.clear()
+        return candidates
 
     def _think_reasoning_event(self, call_id: str, args: Any) -> RuntimeEvent | None:
         """Собрать `reasoning.delta` из заметки `think`, отдавая только прирост.
@@ -527,7 +635,13 @@ class _ProjectionAccumulator:
         try:
             args_text = json.dumps(masker.mask_any(args), ensure_ascii=False, default=str, indent=2, sort_keys=True)
             preview_format = 'json'
-        except TypeError, ValueError:
+        except (TypeError, ValueError) as exc:
+            # Текстовый fallback сохраняет превью, поэтому это диагностика,
+            # а не ошибка сценария; исходные аргументы в лог не попадают.
+            _log.debug(
+                'проекция: аргументы инструмента не сериализуются в JSON',
+                extra={'tool': tool, 'error_type': type(exc).__name__},
+            )
             args_text = masker.mask(str(args))
             preview_format = 'text'
         return RuntimeEvent(
@@ -541,11 +655,29 @@ class _ProjectionAccumulator:
             ),
         )
 
-    def _prime(self, payload: Any) -> None:
-        """Запомнить историю вызовов без эмиссии событий."""
+    def _prime(self, payload: Any) -> None:  # noqa: C901, PLR0912 - линейный разбор истории checkpoint с границей запуска
+        """Запомнить историю вызовов без эмиссии событий.
+
+        Учитывается только текущий запуск/сегмент: сообщения до серверной
+        границы хода (`turn_marker`/`run_prompt`/`turn_prompt`) не попадают ни
+        в счётчики, ни в оговорки, ни в кандидаты citations. `ToolMessage`
+        принимается только для зарегистрированного в `_started_tools` вызова
+        с совпадающим именем — подделка не восстанавливает события и ссылки.
+        """
         self._primed = True
-        for message in _payload_messages(payload):
+        messages = _payload_messages(payload)
+        citation_start = _current_run_start_index(
+            messages,
+            run_prompt=self.run_prompt,
+            turn_prompt=self.turn_prompt,
+            turn_marker=self.turn_marker,
+        )
+        for index, message in enumerate(messages):
+            if index < citation_start:
+                continue
             for call in getattr(message, 'tool_calls', None) or ():
+                if not isinstance(call, Mapping):
+                    continue
                 call_id = str(call.get('id') or '')
                 name = str(call.get('name') or '')
                 if name == THINK_TOOL_NAME:
@@ -562,14 +694,27 @@ class _ProjectionAccumulator:
             if getattr(message, 'type', None) != 'tool':
                 continue
             call_id = str(getattr(message, 'tool_call_id', '') or '')
-            if not call_id:
+            if not call_id or call_id in self._finished_tools:
+                continue
+            registered = self._started_tools.get(call_id)
+            if registered is None:
+                self._skip_tool_message(call_id, 'unregistered_call_id')
+                continue
+            name, _started_at = registered
+            message_name = str(getattr(message, 'name', '') or '')
+            if message_name and message_name != name:
+                self._skip_tool_message(call_id, 'name_mismatch')
                 continue
             self._finished_tools.add(call_id)
             status, code = self._tool_status(message)
             outcome = _tool_outcome(status, code)
-            name = self._started_tools.get(call_id, (str(getattr(message, 'name', '') or ''), 0.0))[0]
             affects = '' if call_id in self._delegations else tool_affects(name)
             self._caveat_items.append((outcome, affects))
+            if outcome == 'ok':
+                for candidate in citation_candidates_from_tool_result(
+                    tool=name, envelope=self._candidate_envelope(message)
+                ):
+                    self._queue_citation_candidate(candidate)
 
     def note_attempts(self, records: Any) -> None:
         """Запомнить максимальный номер попытки для каждого вызова."""
@@ -648,6 +793,106 @@ class _ProjectionAccumulator:
             },
         )
         return True
+
+
+def _message_type(message: Any) -> str:
+    """Тип сообщения LangChain/совместимого объекта."""
+    return str(getattr(message, 'type', None) or '')
+
+
+def _is_human_message(message: Any) -> bool:
+    """Является ли сообщение пользовательским ходом."""
+    return _message_type(message) in {'human', 'HumanMessage'}
+
+
+def _is_final_ai_message(message: Any) -> bool:
+    """Завершённый ответ ассистента: AI-сообщение без вызова инструментов."""
+    return _message_type(message) in {'ai', 'AIMessage'} and not getattr(message, 'tool_calls', None)
+
+
+def _message_text(message: Any) -> str:
+    """Текст сообщения (строка или текстовые блоки) для сверки prompt."""
+    content = getattr(message, 'content', '')
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, Mapping) and block.get('type') in {None, 'text'}:
+                parts.append(str(block.get('text', '')))
+        return ''.join(parts)
+    return ''
+
+
+def turn_marker_id(run_id: str) -> str:
+    """Вернуть серверный id стартового сообщения хода запуска (пусто без `run_id`)."""
+    value = str(run_id or '').strip()
+    return f'{TURN_MARKER_PREFIX}{value}' if value else ''
+
+
+def _message_has_wrapped_turn_prompt(message: Any, wrapped_prompt: str) -> bool:
+    """Содержит ли сообщение серверную обёртку исходного хода запуска."""
+    text = _message_text(message)
+    return text == wrapped_prompt or text.endswith(f'\n\n{wrapped_prompt}')
+
+
+def _message_matches_turn_prompt(message: Any, turn_prompt: str) -> bool:
+    """Совпадает ли текст сообщения с исходным ходом запуска (raw или обёрнутым)."""
+    text = _message_text(message)
+    if text == turn_prompt or text == turn_prompt.strip():
+        return True
+    return _message_has_wrapped_turn_prompt(message, isolate_user_request(turn_prompt))
+
+
+def _current_run_start_index(  # noqa: C901, PLR0912 - явный порядок приоритета границ хода
+    messages: Sequence[Any],
+    *,
+    run_prompt: str = '',
+    turn_prompt: str = '',
+    turn_marker: str = '',
+) -> int:
+    """Индекс первого сообщения текущего запуска в снимке `messages`.
+
+    Границы в порядке силы:
+        1. серверный маркер `HumanMessage.id` (`sisyphus:turn:<run_id>`),
+           который переживает checkpoint-resume, HITL и steer без опоры на
+           текст или наличие финального AI;
+        2. собранный executor prompt (`run_prompt`) нового хода;
+        3. исходный prompt запуска из `app.run_inputs` (`turn_prompt`) для
+           старых checkpoint без маркера;
+        4. legacy-эвристика «финальный AI + следующий Human»: последний
+           завершённый ответ ассистента отделяет прошлый ход.
+
+    Финальный AI текущего запуска в конце снимка границу не двигает, поэтому
+    tool-результаты текущего хода не теряются.
+    """
+    if turn_marker:
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if _is_human_message(message) and getattr(message, 'id', None) == turn_marker:
+                return index
+    if run_prompt:
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if _is_human_message(message) and _message_text(message) == run_prompt:
+                return index
+    if turn_prompt:
+        wrapped = isolate_user_request(turn_prompt)
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if _is_human_message(message) and _message_has_wrapped_turn_prompt(message, wrapped):
+                return index
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if _is_human_message(message) and _message_matches_turn_prompt(message, turn_prompt):
+                return index
+    start = 0
+    for index, message in enumerate(messages[:-1]):
+        if _is_final_ai_message(message) and _is_human_message(messages[index + 1]):
+            start = index + 1
+    return start
 
 
 def _text_continues(previous: str, current: str) -> bool:

@@ -17,9 +17,11 @@ import reflex as rx
 
 from src.application.support.constants import SUPPORT_AGENT_ID
 from src.bootstrap import get_app_container
-from src.ui_reflex.chat import models as chat_models
+from src.ui_reflex.chat import drafts as chat_drafts, models as chat_models
 from src.ui_reflex.chat.conversation import BUSY_STATUSES, ConversationCore
 from src.ui_reflex.i18n import resolve
+from src.ui_reflex.projection import run_status_label
+from src.ui_reflex.workspace.navigation import router_path
 
 __all__ = ['SupportChatState']
 
@@ -34,6 +36,39 @@ def _focus_support_widget() -> Any:
     return rx.call_script(
         "requestAnimationFrame(() => document.querySelector('[data-support-widget] [data-support-close]')?.focus())"
     )
+
+
+def _focus_support_composer() -> Any:
+    """Перевести фокус в поле поддержки с уже подставленным черновиком."""
+    return rx.call_script(
+        'requestAnimationFrame(() => {'
+        "const input = document.querySelector('[data-support-widget] [data-chat-input]');"
+        "(input || document.querySelector('[data-support-widget] [data-support-close]'))?.focus();"
+        '})'
+    )
+
+
+def _problem_draft(*, run_id: str, status: str, detail: str, route: str, locale: str) -> str:
+    """Собрать безопасный черновик обращения: только метаданные запуска.
+
+    Текст не содержит сообщений пользователя и секретов; причина приходит
+    уже локализованной подписью каталога, а маршрут — путём текущей страницы.
+    """
+    lines = [resolve('chat.support.report_intro', locale)]
+    if run_id:
+        lines.append(
+            resolve(
+                'chat.support.report_run',
+                locale,
+                run_id=run_id,
+                status=run_status_label(status, locale) if status else '',
+            )
+        )
+    if detail.strip():
+        lines.append(resolve('chat.support.report_detail', locale, detail=detail.strip()))
+    if route:
+        lines.append(resolve('chat.support.report_route', locale, route=route))
+    return '\n'.join(lines)
 
 
 class SupportChatState(ConversationCore, rx.State):
@@ -78,6 +113,39 @@ class SupportChatState(ConversationCore, rx.State):
         # поэтому фокус не восстанавливается сам; лаунчер появляется в том же
         # дельта-обновлении, поэтому кадр ожидания.
         return rx.call_script("requestAnimationFrame(() => document.querySelector('[data-support-launcher]')?.focus())")
+
+    @rx.event
+    async def report_problem(self, run_id: str, status: str = '', detail: str = '') -> Any:
+        """Открыть поддержку с готовым черновиком по упавшему запуску.
+
+        Запуск не стартует и сообщение не отправляется: текст остаётся в поле
+        ввода поддержки. Занятый support-запуск не сбрасывается — причина
+        показывается тем же notice, что и у обычного входа в поддержку.
+        """
+        if self.status in BUSY_STATUSES:
+            self._notify(resolve('chat.notice.support_busy', self.locale), 'info')
+            return None
+        if not self._conversation_id:
+            self._reset_view()
+            self.selected_agent_id = SUPPORT_AGENT_ID
+            self.support_widget_open = True
+            user_id = await self._principal()
+            if user_id is not None:
+                self._principal_user_id = user_id
+                await chat_models.load_model_options(self, get_app_container(), user_id=user_id, locale=self.locale)
+        else:
+            self.support_widget_open = True
+        router = getattr(self, 'router', None)
+        route = router_path(router) if router is not None else ''
+        self.draft = _problem_draft(
+            run_id=str(run_id or '').strip(),
+            status=str(status or ''),
+            detail=str(detail or ''),
+            route=route,
+            locale=self.locale,
+        )
+        chat_drafts.store(self)
+        return _focus_support_composer()
 
     def _reset_after_auth(self) -> None:
         """Сбросить диалог поддержки и закрыть окно при смене пользователя."""

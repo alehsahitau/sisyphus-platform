@@ -1,7 +1,8 @@
 """Все HTTP-клиенты runtime создаются фабрикой `src.infrastructure.http`.
 
-Исключения — сам владелец фабрики и синхронные benchmark-утилиты devtools,
-которые не обслуживают пользовательские запросы и не читают секреты стенда.
+Исключения — сам владелец фабрики, владелец guarded-транспортов HTTP-слоя и
+синхронные benchmark-утилиты devtools, которые не обслуживают пользовательские
+запросы и не читают секреты стенда.
 Новый прямой `httpx.AsyncClient`/`httpx.Client`/`RetryTransport` вне списка
 означает обход общей политики ретраев, TLS, пула и `trust_env=False`.
 """
@@ -21,6 +22,7 @@ _DIRECT_CLIENT = re.compile(
 #: Разрешённые владельцы: путь от корня → причина исключения.
 _ALLOWED: dict[str, str] = {
     'src/infrastructure/http/http_factory.py': 'единственный владелец фабрик HTTP-клиентов и RetryTransport',
+    'src/infrastructure/http/transport_guard.py': 'владелец guarded-транспортов HTTP-слоя, проверяющих адрес каждого запроса',
     'devtools/bench/fetchers.py': 'синхронный benchmark-загрузчик оператора вне runtime, без пользовательских секретов',
     'devtools/bench/phoenix_api.py': 'минимальный синхронный benchmark-клиент Phoenix вне runtime',
 }

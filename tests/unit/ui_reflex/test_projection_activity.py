@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 from src.application.events import EventKind, RunStatus
@@ -831,3 +832,167 @@ def test_approval_scope_reports_multiple_actions_without_masking_kind() -> None:
 
     assert scope == frozenset({'tool', 'support'})
     assert 'нескольких действий' in notice
+
+
+def _detail_payload(
+    *,
+    call_id: str = 'c1',
+    tool: str = 'search_memory',
+    args_preview: str = '',
+    result_preview: str = '',
+    preview_format: str = 'json',
+) -> dict[str, object]:
+    """Payload `tool.detail` с маскированными превью."""
+    return {
+        'call_id': call_id,
+        'tool': tool,
+        'args_preview': args_preview,
+        'result_preview': result_preview,
+        'args_truncated': False,
+        'result_truncated': False,
+        'preview_format': preview_format,
+    }
+
+
+def _detail_view(
+    tool: str,
+    args_preview: str,
+    *,
+    locale: str = 'ru',
+    result_preview: str = '',
+    outcome: str = 'ok',
+    preview_format: str = 'json',
+) -> ChatView:
+    """Собрать строку действия с `tool.detail` в выбранной локали."""
+    view = ChatView(locale=locale)
+    view.start_turn('проверь', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1', tool)),
+            (EventKind.TOOL_RESULT, _result('c1', tool, outcome=outcome)),
+            (
+                EventKind.TOOL_DETAIL,
+                _detail_payload(
+                    tool=tool, args_preview=args_preview, result_preview=result_preview, preview_format=preview_format
+                ),
+            ),
+        ],
+    )
+    return view
+
+
+def test_step_label_uses_masked_detail_query_in_both_locales() -> None:
+    """Подпись шага — «действие + объект» из аргументов, на обоих языках."""
+    ru = _detail_view('search_memory', '{\n  "limit": 5,\n  "query": "подтверждённые факты"\n}')
+    en = _detail_view(
+        'search_memory',
+        '{"query": "confirmed facts"}',
+        locale='en',
+    )
+
+    assert ru.activity[0]['label'] == 'Искал в памяти: „подтверждённые факты“'
+    assert ru.activity[0]['kind'] == 'memory'
+    assert en.activity[0]['label'] == 'Searched memory: “confirmed facts”'
+    assert en.activity[0]['kind'] == 'memory'
+
+
+def test_step_labels_for_web_search_and_public_document() -> None:
+    """Веб-поиск и открытие страницы получают человеческие заголовки."""
+    web = _detail_view('search_public_web', '{"query": "Python memory"}')
+    document = _detail_view(
+        'fetch_public_document',
+        '{"url": "https://Example.COM/docs/secret-42?token=hidden", "purpose": "docs"}',
+    )
+
+    assert web.activity[0]['label'] == 'Искал в интернете: „Python memory“'
+    assert web.activity[0]['kind'] == 'search'
+    assert document.activity[0]['label'] == 'Открыл страницу: example.com'
+    assert 'secret-42' not in document.activity[0]['label']
+    assert 'token' not in document.activity[0]['label']
+    assert document.activity[0]['kind'] == 'web'
+
+
+def test_read_document_label_skips_raw_ids() -> None:
+    """Документ подписан общим действием, а сырой идентификатор не попадает в заголовок."""
+    document = _detail_view('read_document', '{"document_id": "doc-secret-456"}')
+
+    assert document.activity[0]['label'] == 'Действие выполнено'
+    assert 'doc-secret-456' not in document.activity[0]['label']
+    assert document.activity[0]['kind'] == 'document'
+
+
+def test_step_label_falls_back_on_missing_broken_json_and_unknown_tool() -> None:
+    """Нет/битые аргументы и неизвестный инструмент дают прежнюю локализованную подпись."""
+    missing = ChatView(locale='ru')
+    missing.start_turn('проверь', run_id='run-1')
+    _apply_all(
+        missing,
+        [
+            (EventKind.TOOL_START, _start('c1', 'search_memory')),
+            (EventKind.TOOL_RESULT, _result('c1', 'search_memory')),
+        ],
+    )
+    broken = _detail_view('search_memory', '{"query": "broken', preview_format='json')
+    numeric = _detail_view('search_memory', '{"query": 42}')
+    unknown = _detail_view('mystery_tool', '{"query": "x"}')
+
+    assert missing.activity[0]['label'] == 'Поиск в памяти завершён'
+    assert missing.activity[0]['kind'] == 'memory'
+    assert broken.activity[0]['label'] == 'Поиск в памяти завершён'
+    assert numeric.activity[0]['label'] == 'Поиск в памяти завершён'
+    assert unknown.activity[0]['label'] == 'Действие выполнено'
+    assert unknown.activity[0]['kind'] == 'generic'
+    assert 'mystery_tool' not in unknown.activity[0]['label']
+
+
+def test_step_label_truncates_long_query_and_drops_line_breaks() -> None:
+    """Длинный запрос обрезается с многоточием и не переносится в заголовок строки."""
+    long_query = 'подтверждённые факты\n' + 'очень длинный запрос ' * 12
+    view = _detail_view('search_memory', '{"query": ' + json.dumps(long_query) + '}')
+
+    label = view.activity[0]['label']
+    assert label.startswith('Искал в памяти: „подтверждённые факты')
+    assert label.endswith('…“')
+    assert '\n' not in label
+    assert len(label) <= len('Искал в памяти: „“') + 65
+
+
+def test_empty_and_cancelled_outcomes_do_not_use_failed_wording() -> None:
+    """`empty` и `cancelled` не получают формулировку «Не удалось …»."""
+    empty = _detail_view('search_public_web', '{}', outcome='empty')
+    cancelled = _detail_view('search_public_web', '{}', outcome='cancelled')
+    unknown = _detail_view('search_public_web', '{}', outcome='unknown')
+
+    assert empty.activity[0]['label'] == 'Поиск выполнен'
+    assert 'Не удалось' not in empty.activity[0]['label']
+    assert cancelled.activity[0]['label'] == 'Действие прервано'
+    assert 'Не удалось' not in cancelled.activity[0]['label']
+    assert unknown.activity[0]['label'] == 'Результат действия неизвестен'
+    assert 'Не удалось' not in unknown.activity[0]['label']
+
+
+def test_row_kinds_cover_mcp_subagent_and_generic() -> None:
+    """Стабильный `kind` строки покрывает категории действия."""
+    mcp = _detail_view('mcp__github__search_issues', '{}')
+    generic = _detail_view('custom_tool', '{}')
+    delegation = ChatView(locale='ru')
+    delegation.start_turn('проверь', run_id='run-1')
+    delegation.apply(seq=0, kind=EventKind.DELEGATION_START, payload=_delegation_start())
+
+    assert mcp.activity[0]['kind'] == 'mcp'
+    assert generic.activity[0]['kind'] == 'generic'
+    assert delegation.activity[0]['kind'] == 'subagent'
+
+
+def test_hidden_label_becomes_full_trace_action() -> None:
+    """Скрытые строки не дают тупиковый текст: подпись зовёт раскрыть все шаги."""
+    view = ChatView(locale='ru')
+    view.start_turn('много', run_id='run-1')
+    for index in range(10):
+        call_id = f'c{index}'
+        view.apply(seq=index, kind=EventKind.TOOL_START, payload=_start(call_id, 'search_memory'))
+        view.apply(seq=100 + index, kind=EventKind.TOOL_RESULT, payload=_result(call_id, 'search_memory'))
+
+    assert view.activity_hidden_count == 2
+    assert view._hidden_label() == 'Показать все шаги (10)'

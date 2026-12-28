@@ -95,7 +95,7 @@ async def test_llm_key_saved_in_vault_probed_cleared_and_revoked_on_delete() -> 
     await service.save_key(user_id=_USER, provider_id='p1', api_key=_LLM_KEY)
     listed = await service.list_providers(user_id=_USER)
     assert listed[0].key_configured is True
-    assert listed[0].key_hint == 'sk-...3456'
+    assert listed[0].key_hint == 'sk...56'
     assert _LLM_KEY not in repr(listed[0])
 
     ok, reason = await service.probe(user_id=_USER, provider_id='p1')

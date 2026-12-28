@@ -82,7 +82,7 @@ def _exposed(*, risk: MCPToolRisk) -> list[ExposedMCPTool]:
 async def test_write_transport_failure_is_unknown_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
     """Разрыв соединения на write-вызове не доказывает отсутствие side effect."""
     store = MCPSecretFixture()
-    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='mcp-test-token')
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FailingCallManager)
     audit = InMemoryMCPAuditRepository()
     tool = build_user_mcp_tools(
@@ -104,7 +104,7 @@ async def test_write_transport_failure_is_unknown_outcome(monkeypatch: pytest.Mo
 async def test_read_transport_failure_stays_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     """Read-вызов безопасно повторить: side effect отсутствует по семантике."""
     store = MCPSecretFixture()
-    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='mcp-test-token')
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FailingCallManager)
     tool = build_user_mcp_tools(exposed=_exposed(risk=MCPToolRisk.READ), secrets=store.service)[0]
 
@@ -118,7 +118,7 @@ async def test_read_transport_failure_stays_retryable(monkeypatch: pytest.Monkey
 async def test_close_failure_does_not_discard_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ошибка `aclose()` не заменяет успешный результат и не мешает аудиту."""
     store = MCPSecretFixture()
-    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='mcp-test-token')
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _FailingCloseManager)
     audit = InMemoryMCPAuditRepository()
     tool = build_user_mcp_tools(
@@ -239,7 +239,7 @@ async def test_normalized_mcp_errors_preserve_write_safety(
     """Типизированные ошибки SDK дают точный код; write unknown_outcome только после старта."""
     # Arrange
     store = MCPSecretFixture()
-    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='tok')
+    await store.set(user_id=_USER, run_id=_RUN, server_id=_SERVER, token='mcp-test-token')
     monkeypatch.setattr('src.bootstrap.tools.user_mcp_tools.MCPClientManager', _manager_raising(error))
     audit = InMemoryMCPAuditRepository()
     tool = build_user_mcp_tools(exposed=_exposed(risk=risk), secrets=store.service, audit=audit)[0]

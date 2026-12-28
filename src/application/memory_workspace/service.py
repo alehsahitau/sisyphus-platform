@@ -20,6 +20,7 @@ from src.application.errors import (
     VersionConflictError,
 )
 from src.application.memory_workspace.dto import (
+    ActiveMemoryReading,
     CoreMemory,
     CoreMemoryStatus,
     MemoryForgetResult,
@@ -29,6 +30,7 @@ from src.application.memory_workspace.dto import (
 )
 from src.application.memory_workspace.policy import require_memory_user
 from src.domain.memory_workspace import (
+    CORE_MEMORY_FILENAME,
     MemoryAuthor,
     MemoryPathError,
     build_manifest,
@@ -45,11 +47,12 @@ from src.domain.user_storage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from uuid import UUID
 
     from src.application.memory_workspace.policy import FileMemoryPolicy
     from src.application.memory_workspace.ports import MemoryContentPort, MemoryWorkspaceRepositoryPort
+    from src.domain.memory_workspace import MemoryManifestEntry
 
 __all__ = ['MemoryWorkspaceService']
 
@@ -78,8 +81,14 @@ class MemoryWorkspaceService:
         user_id = require_memory_user(user_id)
         return await self._repository.ensure_state(user_id=user_id, now=self._now())
 
-    async def get_snapshot(self, user_id: str, revision: int | None = None) -> MemorySnapshot:
-        """Вернуть активную или указанную ревизию с текстами файлов из S3."""
+    async def get_snapshot(
+        self,
+        user_id: str,
+        revision: int | None = None,
+        *,
+        paths: Collection[str] | None = None,
+    ) -> MemorySnapshot:
+        """Вернуть активную или указанную ревизию; `paths` ограничивает чтение файлов."""
         user_id = require_memory_user(user_id)
         state = await self.get_state(user_id)
         target = state.active_revision if revision is None else revision
@@ -97,7 +106,11 @@ class MemoryWorkspaceService:
         info = await self._repository.get_revision(user_id=user_id, revision_id=target)
         if info is None:
             raise NotFoundError('Ревизия памяти не найдена.')
-        files = await self._read_revision_files(user_id=user_id, info=info)
+        entries: tuple[MemoryManifestEntry, ...] | None = None
+        if paths is not None:
+            selected = frozenset(paths)
+            entries = tuple(entry for entry in info.files if entry.path in selected)
+        files = await self._read_revision_files(user_id=user_id, info=info, entries=entries)
         return MemorySnapshot(
             user_id=user_id,
             revision=info.revision_id,
@@ -423,12 +436,7 @@ class MemoryWorkspaceService:
                 degradation_status=CoreMemoryStatus.OK,
             )
         if state.read_paused:
-            return CoreMemory(
-                user_id=user_id,
-                active_revision=state.active_revision,
-                text='',
-                degradation_status=CoreMemoryStatus.READ_PAUSED,
-            )
+            return self._paused_core(user_id=user_id, active_revision=state.active_revision)
         if state.active_revision is None:
             return CoreMemory(
                 user_id=user_id,
@@ -441,18 +449,11 @@ class MemoryWorkspaceService:
             info = await self._repository.get_revision(user_id=user_id, revision_id=revision)
             if info is None:
                 raise LookupError('активная ревизия отсутствует')
-            core_entry = next((entry for entry in info.files if is_core_memory_path(entry.path)), None)
-            if core_entry is None:
-                return CoreMemory(
-                    user_id=user_id,
-                    active_revision=revision,
-                    text='',
-                    degradation_status=CoreMemoryStatus.OK,
-                )
-            content = self._require_content()
-            text = await content.read_content(memory_object_key(user_id, revision, core_entry.path))
-            if text is None:
-                raise LookupError('объект MEMORY.md отсутствует')
+            core, _raw_text = await self._read_core_for_revision(
+                user_id=user_id,
+                revision=revision,
+                info=info,
+            )
         except Exception as exc:  # noqa: BLE001 - runtime-чтение деградирует, а не роняет ход
             _log.error(
                 'ядро файловой памяти недоступно',
@@ -465,13 +466,152 @@ class MemoryWorkspaceService:
                 text='',
                 degradation_status=CoreMemoryStatus.UNAVAILABLE,
             )
-        truncated = len(text) > self._policy.core_max_chars
+        try:
+            state_after = await self._repository.get_state(user_id=user_id)
+        except Exception as exc:  # noqa: BLE001 - runtime-чтение деградирует, а не роняет ход
+            _log.error(
+                'состояние файловой памяти недоступно после чтения ядра',
+                extra={'user_id': user_id, 'revision_id': revision, 'error_type': type(exc).__name__},
+                exc_info=True,
+            )
+            return CoreMemory(
+                user_id=user_id,
+                active_revision=revision,
+                text='',
+                degradation_status=CoreMemoryStatus.UNAVAILABLE,
+            )
+        if state_after is not None and state_after.read_paused:
+            return self._paused_core(user_id=user_id, active_revision=revision)
+        return core
+
+    @staticmethod
+    def _paused_core(*, user_id: str, active_revision: int | None) -> CoreMemory:
+        """Вернуть пустое ядро для паузы чтения, не раскрывая прочитанный текст."""
         return CoreMemory(
             user_id=user_id,
-            active_revision=revision,
-            text=text[: self._policy.core_max_chars] if truncated else text,
-            degradation_status=CoreMemoryStatus.OK,
-            truncated=truncated,
+            active_revision=active_revision,
+            text='',
+            degradation_status=CoreMemoryStatus.READ_PAUSED,
+        )
+
+    async def get_active_reading(self, user_id: str) -> ActiveMemoryReading:  # noqa: C901, PLR0911 - явные статусы чтения
+        """Прочитать ядро и снимок активной ревизии за один проход state/revision.
+
+        После чтения файлов пауза чтения перепроверяется по состоянию
+        пользователя, чтобы не отдать содержимое, прочитанное до паузы.
+        """
+        user_id = require_memory_user(user_id)
+        if not self._policy.enabled:
+            return ActiveMemoryReading(
+                status=CoreMemoryStatus.DISABLED,
+                core=CoreMemory(
+                    user_id=user_id,
+                    active_revision=None,
+                    text='',
+                    degradation_status=CoreMemoryStatus.DISABLED,
+                ),
+            )
+        try:
+            state = await self._repository.get_state(user_id=user_id)
+        except Exception as exc:  # noqa: BLE001 - runtime-чтение деградирует, а не роняет ход
+            _log.error(
+                'состояние файловой памяти недоступно',
+                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+                exc_info=True,
+            )
+            return ActiveMemoryReading(
+                status=CoreMemoryStatus.UNAVAILABLE,
+                core=CoreMemory(
+                    user_id=user_id,
+                    active_revision=None,
+                    text='',
+                    degradation_status=CoreMemoryStatus.UNAVAILABLE,
+                ),
+            )
+        if state is None:
+            return self._empty_reading(user_id=user_id, memory_epoch=0)
+        if state.read_paused:
+            return ActiveMemoryReading(
+                status=CoreMemoryStatus.READ_PAUSED,
+                core=self._paused_core(user_id=user_id, active_revision=state.active_revision),
+            )
+        if state.active_revision is None:
+            return self._empty_reading(user_id=user_id, memory_epoch=state.memory_epoch)
+        revision = state.active_revision
+        try:
+            info = await self._repository.get_revision(user_id=user_id, revision_id=revision)
+            if info is None:
+                raise LookupError('активная ревизия отсутствует')
+            core, core_text = await self._read_core_for_revision(
+                user_id=user_id,
+                revision=revision,
+                info=info,
+            )
+        except Exception as exc:  # noqa: BLE001 - runtime-чтение деградирует, а не роняет ход
+            _log.error(
+                'ядро файловой памяти недоступно',
+                extra={'user_id': user_id, 'revision_id': revision, 'error_type': type(exc).__name__},
+                exc_info=True,
+            )
+            return ActiveMemoryReading(
+                status=CoreMemoryStatus.UNAVAILABLE,
+                core=CoreMemory(
+                    user_id=user_id,
+                    active_revision=revision,
+                    text='',
+                    degradation_status=CoreMemoryStatus.UNAVAILABLE,
+                ),
+            )
+        try:
+            self._require_content()
+            files: dict[str, str] = {}
+            if core_text is not None:
+                files[CORE_MEMORY_FILENAME] = core_text
+            remaining = tuple(entry for entry in info.files if not is_core_memory_path(entry.path))
+            if remaining:
+                files.update(await self._read_revision_files(user_id=user_id, info=info, entries=remaining))
+            snapshot = MemorySnapshot(
+                user_id=user_id,
+                revision=revision,
+                files=files,
+                author=info.author,
+                created_at=info.created_at,
+                memory_epoch=state.memory_epoch,
+            )
+            state_after = await self._repository.get_state(user_id=user_id)
+        except Exception as exc:  # noqa: BLE001 - runtime-чтение деградирует, а не роняет ход
+            _log.error(
+                'активная ревизия файловой памяти недоступна',
+                extra={'user_id': user_id, 'error_type': type(exc).__name__},
+                exc_info=True,
+            )
+            return ActiveMemoryReading(status=CoreMemoryStatus.UNAVAILABLE, core=core)
+        if state_after is not None and state_after.read_paused:
+            return ActiveMemoryReading(
+                status=CoreMemoryStatus.READ_PAUSED,
+                core=self._paused_core(user_id=user_id, active_revision=revision),
+            )
+        return ActiveMemoryReading(status=CoreMemoryStatus.OK, core=core, snapshot=snapshot)
+
+    @staticmethod
+    def _empty_reading(*, user_id: str, memory_epoch: int) -> ActiveMemoryReading:
+        """Пустая активная ревизия: ядро и снимок без обращения к S3."""
+        return ActiveMemoryReading(
+            status=CoreMemoryStatus.OK,
+            core=CoreMemory(
+                user_id=user_id,
+                active_revision=None,
+                text='',
+                degradation_status=CoreMemoryStatus.OK,
+            ),
+            snapshot=MemorySnapshot(
+                user_id=user_id,
+                revision=None,
+                files={},
+                author=None,
+                created_at=None,
+                memory_epoch=memory_epoch,
+            ),
         )
 
     async def set_controls(
@@ -599,11 +739,52 @@ class MemoryWorkspaceService:
             raise NotFoundError('Активная ревизия памяти не найдена.')
         return await self._read_revision_files(user_id=user_id, info=info)
 
-    async def _read_revision_files(self, *, user_id: str, info: MemoryRevisionInfo) -> dict[str, str]:
-        """Прочитать все файлы ревизии из S3; ошибки хранилища типизированы."""
+    async def _read_core_for_revision(
+        self,
+        *,
+        user_id: str,
+        revision: int,
+        info: MemoryRevisionInfo,
+    ) -> tuple[CoreMemory, str | None]:
+        """Прочитать `MEMORY.md` ревизии; вернуть ядро и сырой текст для снимка."""
+        core_entry = next((entry for entry in info.files if is_core_memory_path(entry.path)), None)
+        if core_entry is None:
+            return (
+                CoreMemory(
+                    user_id=user_id,
+                    active_revision=revision,
+                    text='',
+                    degradation_status=CoreMemoryStatus.OK,
+                ),
+                None,
+            )
+        content = self._require_content()
+        text = await content.read_content(memory_object_key(user_id, revision, core_entry.path))
+        if text is None:
+            raise LookupError('объект MEMORY.md отсутствует')
+        truncated = len(text) > self._policy.core_max_chars
+        return (
+            CoreMemory(
+                user_id=user_id,
+                active_revision=revision,
+                text=text[: self._policy.core_max_chars] if truncated else text,
+                degradation_status=CoreMemoryStatus.OK,
+                truncated=truncated,
+            ),
+            text,
+        )
+
+    async def _read_revision_files(
+        self,
+        *,
+        user_id: str,
+        info: MemoryRevisionInfo,
+        entries: Sequence[MemoryManifestEntry] | None = None,
+    ) -> dict[str, str]:
+        """Прочитать файлы ревизии из S3 (или выбранные `entries`); ошибки типизированы."""
         content = self._require_content()
         files: dict[str, str] = {}
-        for entry in info.files:
+        for entry in info.files if entries is None else entries:
             key = memory_object_key(user_id, info.revision_id, entry.path)
             try:
                 text = await content.read_content(key)

@@ -22,16 +22,19 @@ from src.application.conversations.fork import (
 from src.application.conversations.history import ConversationHistoryService
 from src.application.errors import (
     ApplicationError,
+    BusyError,
     ForbiddenError,
     IdempotencyConflictError,
     InvalidCommandError,
     NotFoundError,
     RunExecutionUnavailableError,
     TurnAcceptWriteError,
+    VersionConflictError,
     translate_selection_error,
 )
 from src.application.events import RunStatus
 from src.application.runs.gearshift import GearshiftApplication, apply_gearshift
+from src.application.runs.policy import ACTIVE_RUN_STATUSES
 from src.application.runs.turn import MAX_TURN_PROMPT_CHARS, AcceptTurnUseCase, validate_reasoning_for_selection
 from src.application.shared.dto import SelectionRequest, SelectionResult, StartForkedTurnCommand
 
@@ -99,7 +102,9 @@ class StartForkedTurnUseCase:
 
     Ветка создаётся lazily на первом ходе. Идентификатор нового разговора и
     `thread_id` генерирует сервер; клиент передаёт только исходный разговор и
-    запуск, чей финальный ответ служит срезом.
+    запуск. Обычный режим берёт срез после финального ответа `source_run_id`,
+    режим `rewrite_last` — контекст до последней реплики пользователя и её
+    старый текст как выдержку.
     """
 
     def __init__(  # noqa: PLR0913 - зависимости сценария передаются явно
@@ -263,6 +268,8 @@ class StartForkedTurnUseCase:
             NotFoundError: Исходный разговор/ответ не найден либо ветка удалена.
             ForbiddenError: Исходный разговор или агент недоступны роли.
             IdempotencyConflictError: Тот же ключ ветвления связан с другой командой.
+            BusyError: Разговор занят активным запуском, целью или веткой.
+            VersionConflictError: Последняя реплика пользователя уже изменилась.
             TurnAcceptWriteError: Транзакция приёма откатилась.
         """
         if self._execution_mode != 'worker':
@@ -357,6 +364,7 @@ class StartForkedTurnUseCase:
                     )
                     source, cutoff, context_messages = await self._read_source_snapshot(
                         conversations=conversations,
+                        runs=tx.runs,
                         command=command,
                     )
                     stored, created = await tx.runs.accept_with_input(
@@ -445,13 +453,13 @@ class StartForkedTurnUseCase:
                 details={'source_conversation_id': source_conversation_id},
             ) from exc
 
-    async def _read_source_snapshot(
+    async def _owned_source(
         self,
         *,
         conversations: ConversationRepositoryPort,
         command: StartForkedTurnCommand,
-    ) -> tuple[ConversationRecord, MessageRecord, tuple[tuple[str, str], ...]]:
-        """Проверить владельца источника и собрать снимок до финального ответа."""
+    ) -> ConversationRecord:
+        """Вернуть исходный разговор, проверив его существование и владельца."""
         source_conversation_id = command.source_conversation_id
         source = await conversations.get(source_conversation_id)
         if source is None:
@@ -465,17 +473,99 @@ class StartForkedTurnUseCase:
                 extra={'user_id': command.user_id, 'conversation_id': source_conversation_id},
             )
             raise ForbiddenError('Исходный разговор принадлежит другому пользователю.')
-        cutoff = await conversations.get_message_by_run(command.source_run_id, role='assistant')
-        if cutoff is None or cutoff.conversation_id != source_conversation_id:
+        return source
+
+    async def _read_source_snapshot(
+        self,
+        *,
+        conversations: ConversationRepositoryPort,
+        runs: TurnAcceptRunsPort,
+        command: StartForkedTurnCommand,
+    ) -> tuple[ConversationRecord, MessageRecord, tuple[tuple[str, str], ...]]:
+        """Проверить владельца источника и собрать снимок до финального ответа."""
+        source = await self._owned_source(conversations=conversations, command=command)
+        if not command.rewrite_last:
+            cutoff = await conversations.get_message_by_run(command.source_run_id, role='assistant')
+            if cutoff is None or cutoff.conversation_id != source.conversation_id:
+                raise NotFoundError(
+                    'Финальный ответ исходного запуска не найден.',
+                    details={
+                        'source_conversation_id': command.source_conversation_id,
+                        'source_run_id': command.source_run_id,
+                    },
+                )
+            messages = await conversations.list_messages_up_to(command.source_conversation_id, max_seq=cutoff.seq)
+            return source, cutoff, normalize_fork_context(messages)
+        await runs.lock_conversation_for_accept(
+            user_id=command.user_id,
+            conversation_id=source.conversation_id,
+        )
+        # Конкурентный ход в источник мог закоммититься между проверкой
+        # владельца и взятием lock: владелец и снимок перечитываются под lock.
+        source = await self._owned_source(conversations=conversations, command=command)
+        return await self._read_rewrite_snapshot(
+            conversations=conversations,
+            runs=runs,
+            source=source,
+            command=command,
+        )
+
+    async def _read_rewrite_snapshot(
+        self,
+        *,
+        conversations: ConversationRepositoryPort,
+        runs: TurnAcceptRunsPort,
+        source: ConversationRecord,
+        command: StartForkedTurnCommand,
+    ) -> tuple[ConversationRecord, MessageRecord, tuple[tuple[str, str], ...]]:
+        """Проверить цель rewriting и собрать контекст строго до последней реплики пользователя."""
+        source_conversation_id = command.source_conversation_id
+        recent = await conversations.list_messages(source_conversation_id, limit=2)
+        last_user_index = next(
+            (index for index in range(len(recent) - 1, -1, -1) if recent[index].role == 'user'),
+            None,
+        )
+        if last_user_index is None:
             raise NotFoundError(
-                'Финальный ответ исходного запуска не найден.',
-                details={
-                    'source_conversation_id': source_conversation_id,
-                    'source_run_id': command.source_run_id,
-                },
+                'Последняя реплика пользователя не найдена.',
+                details={'source_conversation_id': source_conversation_id},
             )
-        messages = await conversations.list_messages_up_to(source_conversation_id, max_seq=cutoff.seq)
-        return source, cutoff, normalize_fork_context(messages)
+        last_user = recent[last_user_index]
+        for following in recent[last_user_index + 1 :]:
+            if following.role != 'assistant' or following.run_id != last_user.run_id:
+                raise InvalidCommandError(
+                    'Переписать можно только последнюю реплику пользователя.',
+                    details={'reason': 'rewrite_not_last', 'source_conversation_id': source_conversation_id},
+                )
+        if last_user.run_id != command.source_run_id:
+            raise VersionConflictError(
+                'Последняя реплика пользователя уже изменилась: обновите разговор.',
+                details={'reason': 'rewrite_stale_target', 'source_conversation_id': source_conversation_id},
+            )
+        user_messages = await conversations.list_user_messages_for_run(last_user.run_id)
+        if len(user_messages) != 1:
+            raise InvalidCommandError(
+                'Нельзя переписать реплику запуска с несколькими сообщениями пользователя.',
+                details={'reason': 'rewrite_ambiguous', 'source_conversation_id': source_conversation_id},
+            )
+        run = await runs.get_run(last_user.run_id)
+        if run is None or run.conversation_id != source_conversation_id or run.user_id != command.user_id:
+            raise NotFoundError(
+                'Исходный запуск не найден.',
+                details={'source_conversation_id': source_conversation_id, 'source_run_id': last_user.run_id},
+            )
+        if run.status in ACTIVE_RUN_STATUSES:
+            raise BusyError(
+                'Разговор ещё выполняется: дождитесь завершения ответа.',
+                details={'reason': 'rewrite_busy', 'source_run_id': last_user.run_id},
+            )
+        if command.prompt.strip() == last_user.content.strip():
+            raise InvalidCommandError(
+                'Текст сообщения не изменился.',
+                details={'reason': 'rewrite_unchanged', 'source_run_id': last_user.run_id},
+            )
+        messages = await conversations.list_messages_up_to(source_conversation_id, max_seq=last_user.seq - 1)
+        return source, last_user, normalize_fork_context(messages)
 
     async def _replay_existing(
         self,

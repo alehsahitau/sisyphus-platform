@@ -463,6 +463,9 @@ async def test_workspace_on_load_route_opens_first_doc(monkeypatch: pytest.Monke
         def clear_document(self) -> None:
             self.docs_selected = ''
 
+        def selection_token(self) -> int:
+            return 0
+
         async def load_documents(self) -> None:
             return None
 
@@ -506,6 +509,9 @@ async def test_workspace_on_load_route_keeps_docs_toc_after_repeat_click(monkeyp
 
         def clear_document(self) -> None:
             self.docs_selected = ''
+
+        def selection_token(self) -> int:
+            return 0
 
         async def load_documents(self) -> None:
             return None

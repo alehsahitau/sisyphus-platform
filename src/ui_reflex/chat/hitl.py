@@ -57,12 +57,14 @@ async def apply_decision(
     user_id: str,
     proposal_id: str,
     decision: str,
+    comment: str = '',
     locale: str = DEFAULT_LOCALE,
 ) -> ApprovalResult | None:
     """Записать решение по предложению; `None` — отказ уже показан в `notice`.
 
     Владелец предложения и допустимость решения проверяются use case'ом:
-    клиентский `proposal_id` недоверенный.
+    клиентский `proposal_id` недоверенный. Причина отказа не логируется:
+    в лог идут только булевы признаки и машинный код ошибки.
     """
     try:
         return cast(
@@ -71,6 +73,7 @@ async def apply_decision(
                 actor_user_id=user_id,
                 proposal_id=proposal_id,
                 decision=decision,
+                comment=comment,
             ),
         )
     except ApplicationError as exc:
@@ -82,6 +85,7 @@ async def apply_decision(
                 'decision': decision,
                 'code': exc.code,
                 'error_type': type(exc).__name__,
+                'has_comment': bool(comment),
             },
         )
         view.notice = translate_error(exc.code, locale, message=exc.message)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+import pytest
 from reflex.istate.data import RouterData
 
 from src.application.conversations.dto import (
@@ -17,15 +19,12 @@ from src.application.conversations.dto import (
 from src.application.errors import ForbiddenError
 from src.application.events import RunStatus
 from src.application.runs.dto import ConversationRunState
-from src.ui_reflex.chat.branch import branch_card, build_forked_turn_command
+from src.ui_reflex.chat.branch import branch_card, branch_fields, build_forked_turn_command
 from src.ui_reflex.chat.components import _transcript, _welcome_area, _welcome_stage
 from src.ui_reflex.chat.components_messages import _feedback_row
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.chat.support_state import SupportChatState
 from src.ui_reflex.i18n import CATALOGS, format_short_datetime
-
-if TYPE_CHECKING:
-    import pytest
 
 _UNICODE_ESCAPE = re.compile(r'\\u([0-9a-fA-F]{4})')
 _USER = 'usr_1'
@@ -250,6 +249,39 @@ async def test_start_fork_requires_session_skips_busy_and_unknown_run(
     assert result is None
     assert missing.has_fork_draft is False
     assert missing.notice == CATALOGS['ru']['chat.notice.conversation_unavailable']
+
+
+@pytest.mark.parametrize(
+    ('bad_count', 'error_type'),
+    [('SENTINEL-NOT-A-NUMBER', 'ValueError'), (object(), 'TypeError')],
+)
+def test_branch_fields_falls_back_on_invalid_message_count(
+    bad_count: object,
+    error_type: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Битый `message_count` не ломает карточку: 0 и DEBUG без исходного значения."""
+    # Arrange
+    fork = SimpleNamespace(
+        source_title='Тема',
+        source_excerpt='Ответ',
+        message_count=bad_count,
+        created_at=None,
+    )
+
+    # Act
+    with caplog.at_level(logging.DEBUG, logger='src.ui_reflex.chat.branch'):
+        fields = branch_fields(fork)
+
+    # Assert
+    assert fields['branch_count'] == 0
+    records = [record for record in caplog.records if record.message == 'ветка: число сообщений не прочитано']
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.DEBUG
+    assert getattr(record, 'field', None) == 'message_count'
+    assert getattr(record, 'error_type', None) == error_type
+    assert 'SENTINEL-NOT-A-NUMBER' not in caplog.text
 
 
 def test_reset_view_clears_fork_draft_and_branch_card() -> None:

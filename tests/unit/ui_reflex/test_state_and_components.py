@@ -1023,7 +1023,16 @@ def test_chat_panel_owns_scroll_and_keeps_dom_contract() -> None:
     # Поле ввода и док живут в общем композере: дубля textarea в ленте нет.
     for marker in ('data-composer-dock', 'data-chat-input'):
         assert marker in composer_source
-    assert 'rx.text_area(' not in chat_source
+    rewrite_source = (root / 'src' / 'ui_reflex' / 'chat' / 'components_rewrite.py').read_text(encoding='utf-8')
+    panel_sections = '\n'.join(
+        path.read_text(encoding='utf-8')
+        for path in sorted((root / 'src' / 'ui_reflex' / 'chat').glob('components*.py'))
+        if path.name != 'components_rewrite.py'
+    )
+    assert 'rx.text_area(' not in panel_sections
+    # Модальный диалог rewrite владеет своим полем, но не композером.
+    assert 'rx.text_area(' in rewrite_source
+    assert 'data-chat-input' not in rewrite_source
     assert 'data-workspace-scroll' in shell_source
     # Высота ленты больше не фиксирована, а дублирующий заголовок убран.
     assert 'messages_height' not in chat_source

@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from src.application.citations import citations_from_metadata
 from src.application.errors import InvalidCommandError
 from src.application.runs.queue import MAX_QUEUED_MESSAGE_CHARS, MAX_QUEUED_MESSAGES
 from src.application.runs.turn import MAX_TURN_PROMPT_CHARS
@@ -509,12 +510,13 @@ def _timeline(
     return items
 
 
-def _message_dto(item: Mapping[str, str], *, messages: Sequence[MessageRecord]) -> dict[str, Any]:
+def _message_dto(item: Mapping[str, Any], *, messages: Sequence[MessageRecord]) -> dict[str, Any]:
     """Сообщение ленты: `message_id` и `seq` есть только у сохранённой истории.
 
     `index` — позиция строки в `ChatView.messages`: история копируется один в
     один, а переигрывание только дописывает синтезированный ответ в конец,
     поэтому индекс сопоставляется с сохранённой записью без второй карты.
+    `citations` добавляются только при непустом проверенном списке.
     """
     index = _to_int(item.get('index'))
     record = messages[index] if 0 <= index < len(messages) else None
@@ -522,7 +524,7 @@ def _message_dto(item: Mapping[str, str], *, messages: Sequence[MessageRecord]) 
         key = _message_key(record.run_id, record.role, record.message_id)
     else:
         key = _message_key(item['run_id'], item['role'], '')
-    return {
+    payload: dict[str, Any] = {
         'kind': 'message',
         'key': key,
         'message_id': record.message_id if record is not None else None,
@@ -534,6 +536,12 @@ def _message_dto(item: Mapping[str, str], *, messages: Sequence[MessageRecord]) 
         'streaming': item['streaming'] == '1',
         'created_at': iso_datetime(record.created_at) if record is not None else None,
     }
+    citations = record.citations if record is not None else ()
+    if not citations:
+        citations = citations_from_metadata({'citations': item.get('citations')})
+    if citations:
+        payload['citations'] = [citation.to_metadata() for citation in citations]
+    return payload
 
 
 def _activity_dto(view: ChatView, *, run_id: str) -> dict[str, Any]:
@@ -683,15 +691,19 @@ def _message_key(run_id: str, role: str, message_id: str) -> str:
     return f'msg:{message_id}'
 
 
-def _reducer_message(message: MessageRecord) -> dict[str, str]:
+def _reducer_message(message: MessageRecord) -> dict[str, Any]:
     """Строка сообщения в форме `ChatView.messages`."""
-    return {
+    row: dict[str, Any] = {
         'role': message.role,
         'text': message.content,
         'caveat': message.caveat,
         'run_id': message.run_id,
         'rating': '0',
     }
+    citations = message.citations
+    if citations:
+        row['citations'] = [citation.to_metadata() for citation in citations]
+    return row
 
 
 def _reducer_card(proposal: Proposal, *, locale: str) -> dict[str, str]:

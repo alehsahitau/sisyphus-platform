@@ -14,7 +14,13 @@ from pathlib import Path
 
 import pytest
 
-from src.application.events import PAYLOAD_TYPES, EventKind, payload_type_for
+from src.application.events import (
+    PAYLOAD_TYPES,
+    CitationPayload,
+    EventKind,
+    MessageFinalPayload,
+    payload_type_for,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PROJECTION_ROOT = _REPO_ROOT / 'src/ui_reflex/projection'
@@ -200,6 +206,13 @@ def test_reserved_kinds_have_empty_payload_schema() -> None:
     """Зарезервированное событие не получает полей до реализации."""
     assert _PAYLOAD_FIELDS['ArtifactReferencePayload'] == frozenset()
     assert PAYLOAD_TYPES[EventKind.ARTIFACT_REFERENCE].__name__ == 'ArtifactReferencePayload'
+
+
+def test_citation_payload_has_closed_contract_fields() -> None:
+    """Citations — только kind/ref/status, прикреплённые к `message.final`."""
+    assert set(CitationPayload.__annotations__) == {'kind', 'ref', 'status'}
+    assert set(MessageFinalPayload.__annotations__) == {'text', 'citations'}
+    assert PAYLOAD_TYPES[EventKind.MESSAGE_FINAL].__name__ == 'MessageFinalPayload'
 
 
 def test_approval_resolved_payload_has_receipt_fields() -> None:

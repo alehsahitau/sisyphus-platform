@@ -97,6 +97,22 @@ def test_message_bubble_appends_passed_feedback_row() -> None:
     assert 'data-answer-action' in rendered
 
 
+def test_message_bubble_renders_user_actions_only_inside_user_replica() -> None:
+    """Действие пользователя показывается у его реплики и скрыто у ответа/read-only."""
+    # Arrange
+    action = rx.button('Переписать', custom_attrs={'data-answer-action': 'rewrite'})
+
+    # Act
+    user = _markup(message_bubble({'role': 'user', 'text': 'вопрос'}, user_actions=action))
+    assistant = _markup(message_bubble({'role': 'assistant', 'text': 'ответ'}, user_actions=action))
+    readonly = _markup(message_bubble({'role': 'user', 'text': 'вопрос'}))
+
+    # Assert
+    assert '"data-answer-action":"rewrite"' in user
+    assert 'rewrite' not in assistant
+    assert 'rewrite' not in readonly
+
+
 def test_conversation_row_keeps_each_screen_contract() -> None:
     """Сайдбар чата и «История» делят разметку, но сохраняют свои `data-*`."""
     # Act

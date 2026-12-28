@@ -155,6 +155,7 @@ def test_single_rejected_receipt_has_no_counter() -> None:
         'run_id': 'run-1',
         'index': '',
         'label': 'Решение: отклонено',
+        'detail': '',
         'tone': 'rejected',
     }
 
@@ -248,6 +249,7 @@ def test_approval_receipts_from_events_restore_journal_rows() -> None:
             'agent_id': 'assistant',
             'approved': '1',
             'rejected': '0',
+            'proposal_ids': 'prop-1',
         }
     ]
 

@@ -138,6 +138,22 @@ async def test_discard_is_owner_only_and_deletes_object() -> None:
     assert await service.list_items(user_id='u1') == []
 
 
+async def test_count_pending_is_owner_scoped_and_does_not_read_text() -> None:
+    """Счётчик pending считает только владельца и не читает тексты заметок из S3."""
+    service, repository, content = _service()
+    first = await service.add_note(user_id='u1', text='one')
+    second = await service.add_note(user_id='u1', text='two')
+    await service.add_note(user_id='u2', text='other')
+    await service.mark_processed(user_id='u1', ids=[first.inbox_id], job_id=None)
+    content.read_calls.clear()
+
+    assert await service.count_pending('u1') == 1
+    assert await service.count_pending('u2') == 1
+    assert await service.count_pending('u3') == 0
+    assert content.read_calls == []
+    assert repository.inbox[second.inbox_id].status == 'pending'
+
+
 async def test_mark_processed_is_owner_scoped_and_keeps_text() -> None:
     """mark_processed меняет только pending-заметки владельца и не удаляет S3-текст."""
     service, repository, content = _service()

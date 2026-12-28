@@ -45,7 +45,8 @@ _PROPOSAL_COLUMNS = (
 )
 
 _DECISION_COLUMNS = (
-    'decision_id, proposal_id, actor_id, decision, comment, created_at, actor_kind, autonomy_mode, autonomy_outcome'
+    'decision_id, proposal_id, actor_id, decision, comment, edited_after_text, created_at, '
+    'actor_kind, autonomy_mode, autonomy_outcome'
 )
 
 
@@ -101,6 +102,7 @@ def _to_decision(row: Mapping[str, Any]) -> Decision:
         actor_id=str(row['actor_id']),
         decision=cast('DecisionValue', str(row['decision'])),
         comment=str(row['comment'] or ''),
+        edited_after_text=str(row.get('edited_after_text') or ''),
         created_at=row['created_at'],
         actor_kind=str(row.get('actor_kind') or 'user'),
         autonomy_mode=row.get('autonomy_mode'),
@@ -604,7 +606,7 @@ class PostgresProposalRepository(_PoolBound):
             await cur.execute(
                 f"""
                 INSERT INTO app.decisions ({_DECISION_COLUMNS})
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (proposal_id) DO NOTHING
                 """,
                 (
@@ -613,6 +615,7 @@ class PostgresProposalRepository(_PoolBound):
                     decision.actor_id,
                     decision.decision,
                     decision.comment,
+                    decision.edited_after_text,
                     decision.created_at,
                     decision.actor_kind,
                     decision.autonomy_mode,

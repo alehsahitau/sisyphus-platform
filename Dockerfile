@@ -97,6 +97,9 @@ RUN apt-get update \
 COPY --chown=app:app assets ./assets
 COPY --chown=app:app docs/user ./docs/user
 COPY --chown=app:app rxconfig.py ./
+# Канонический lock фронтенда: без него `reflex compile` берёт шаблон Reflex
+# и обходит overrides из `reflex.lock/package.json`.
+COPY --chown=app:app reflex.lock ./reflex.lock
 # Компиляция под тем же пользователем: Bun ставится в его HOME.
 USER app
 RUN reflex compile

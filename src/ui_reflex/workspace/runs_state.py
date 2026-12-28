@@ -83,6 +83,10 @@ class RunsState(rx.State):
     decisions: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     #: Идёт применение решения: повторный клик игнорируется, кнопки блокируются.
     deciding: bool = False
+    #: Inline-форма отказа HITL с необязательной причиной.
+    approval_reject_id: str = ''
+    approval_reject_comment: str = ''
+    approval_reject_error: str = ''
     run_activity: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     run_activity_for: str = ''
     has_run_activity: bool = False
@@ -146,6 +150,18 @@ class RunsState(rx.State):
     def pending_count(self) -> int:
         """Счётчик очереди: число в карточке не должно зависеть от рендера списка."""
         return len(self.pending)
+
+    @rx.var
+    def pending_truncated(self) -> bool:
+        """Очередь упёрлась в окно чтения: это честный предел, а не вся очередь."""
+        return len(self.pending) >= QUEUE_LIMIT
+
+    @rx.var
+    def pending_limit_label(self) -> str:
+        """Подпись предела очереди: показывается только при упоре в окно."""
+        if len(self.pending) < QUEUE_LIMIT:
+            return ''
+        return resolve('today.queue_limit', self.locale, count=len(self.pending))
 
     @rx.var
     def active_runs_count(self) -> int:
@@ -315,7 +331,14 @@ class RunsState(rx.State):
         self.conversations_limit = CONVERSATION_LIMIT
         self.decisions = []
         self.deciding = False
+        self.clear_approval_forms()
         self._clear_run_activity()
+
+    def clear_approval_forms(self) -> None:
+        """Закрыть inline-форму отказа HITL и забыть её черновик."""
+        self.approval_reject_id = ''
+        self.approval_reject_comment = ''
+        self.approval_reject_error = ''
 
     async def _load_pending_data(self, container: Any, *, user_id: str, notify: Callable[[str, str], None]) -> None:
         await load_pending(self, container, user_id=user_id, limit=QUEUE_LIMIT, notify=notify)

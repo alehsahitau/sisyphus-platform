@@ -75,6 +75,8 @@ def test_require_ui_turns_e2e_skip_into_failure(pytester: pytest.Pytester) -> No
 
     assert result.ret != 0
     result.stdout.fnmatch_lines(['*UI acceptance required*'])
+    assert 'SISYPHUS_E2E_DATABASE_URL' in result.stdout.str()
+    assert 'SISYPHUS_E2E_ADMIN_URL' in result.stdout.str()
 
 
 def test_require_db_does_not_fail_e2e_skip(pytester: pytest.Pytester) -> None:

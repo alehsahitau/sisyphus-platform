@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from src.application.events import EventKind
 from src.infrastructure.agent_runtime.projection import _ProjectionAccumulator
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    import pytest
 
 
 def _call(call_id: str, name: str, args: dict[str, object] | None = None) -> dict[str, object]:
@@ -129,3 +132,62 @@ def test_tool_detail_keeps_result_preview_for_success() -> None:
 
     assert detail is not None
     assert detail['result_preview'] == 'Найдено 2 записи'
+
+
+def test_tool_envelope_parse_failure_logs_debug_without_payload(caplog: pytest.LogCaptureFixture) -> None:
+    """Не-JSON результат — штатный fallback: DEBUG с типом ошибки без содержимого."""
+    # Arrange
+    acc = _ProjectionAccumulator()
+    acc.events_for('values', _call('c1', 'web_search'))
+
+    # Act
+    with caplog.at_level(logging.DEBUG, logger='src.infrastructure.agent_runtime.executor'):
+        events = acc.events_for(
+            'values',
+            _tool_message('c1', 'web_search', 'SENTINEL-PLAIN-RESULT a@b.com'),
+        )
+
+    # Assert
+    assert any(event.kind is EventKind.TOOL_RESULT for event in events)
+    records = [record for record in caplog.records if record.message == 'проекция: контент инструмента не JSON']
+    assert records
+    assert all(record.levelno == logging.DEBUG for record in records)
+    assert getattr(records[0], 'error_type', None) == 'JSONDecodeError'
+    assert getattr(records[0], 'message_type', None) == 'tool'
+    assert getattr(records[0], 'tool', None) == 'web_search'
+    assert 'SENTINEL-PLAIN-RESULT' not in caplog.text
+    assert 'a@b.com' not in caplog.text
+
+
+def test_tool_detail_falls_back_to_text_for_non_json_args(caplog: pytest.LogCaptureFixture) -> None:
+    """Несериализуемые аргументы дают текстовое превью и DEBUG без самих аргументов."""
+    # Arrange
+    acc = _ProjectionAccumulator()
+    acc._tool_args['c1'] = cast('dict[str, Any]', {('tuple-key',): 'SENTINEL-ARG-VALUE'})
+    message = SimpleNamespace(
+        type='tool',
+        tool_call_id='c1',
+        name='web_search',
+        content='{"status": "ok"}',
+        status='success',
+    )
+
+    # Act
+    with caplog.at_level(logging.DEBUG, logger='src.infrastructure.agent_runtime.executor'):
+        event = acc._tool_detail_event('web_search', 'c1', message)
+    detail = dict(event.payload) if event is not None else None
+
+    # Assert
+    assert detail is not None
+    assert detail['preview_format'] == 'text'
+    assert 'SENTINEL-ARG-VALUE' in str(detail['args_preview'])
+    records = [
+        record
+        for record in caplog.records
+        if record.message == 'проекция: аргументы инструмента не сериализуются в JSON'
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.DEBUG
+    assert getattr(records[0], 'tool', None) == 'web_search'
+    assert getattr(records[0], 'error_type', None) == 'TypeError'
+    assert 'SENTINEL-ARG-VALUE' not in caplog.text

@@ -6,8 +6,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
+from typing import Any
+from urllib.parse import urlsplit
 
+from src.application.citations import citations_from_metadata
 from src.application.events import RunStatus, RunTerminalPayload
 from src.application.i18n import DEFAULT_LOCALE, LOCALES
 from src.application.tool_events import (
@@ -47,6 +51,117 @@ from src.ui_reflex.projection.chat_common import (
 #: Английская локаль — вторая в реестре; только она пишет дробь точкой.
 _EN_LOCALE = LOCALES[1]
 
+#: Предел объекта в человеческом заголовке шага: строка не превращается в абзац.
+_STEP_OBJECT_MAX = 64
+
+#: Инструменты, у которых объект из аргументов даёт осмысленный заголовок шага.
+_STEP_DONE_WITH_TOOLS: frozenset[str] = frozenset(
+    {
+        'search_memory',
+        'search_public_web',
+        'fetch_public_document',
+    }
+)
+
+#: Категория действия строки → иконка типа действия в интерфейсе.
+_TOOL_KINDS: dict[str, str] = {
+    'search_memory': 'memory',
+    'propose_memory_note': 'memory',
+    'search_public_web': 'search',
+    'read_document': 'document',
+    'fetch_public_document': 'web',
+}
+
+
+def _action_kind(tool: str) -> str:
+    """Стабильная категория шага для иконки и фильтрации."""
+    if tool == _DELEGATION_TOOL:
+        return 'subagent'
+    if tool.startswith('mcp__'):
+        return 'mcp'
+    return _TOOL_KINDS.get(tool, 'generic')
+
+
+def _status_stage(status: str) -> str:
+    """Стадия подписи по статусу строки; пустой результат — не ошибка."""
+    if status in {_ROW_OK, _ROW_EMPTY}:
+        return 'done'
+    if status == _ROW_ERROR:
+        return 'failed'
+    if status == _ROW_CANCELLED:
+        return 'cancelled'
+    if status == _ROW_UNKNOWN:
+        return 'unknown'
+    return 'running'
+
+
+def _parse_step_json(raw: str) -> Mapping[str, Any] | None:
+    """Разобрать JSON-объект превью; битый или обрезанный текст — `None`."""
+    text = str(raw or '').strip()
+    if not text.startswith('{'):
+        return None
+    try:
+        parsed = json.loads(text)
+    except TypeError, ValueError:
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _clean_step_text(raw: object) -> str:
+    """Однострочный объект заголовка с пределом длины."""
+    if not isinstance(raw, str):
+        return ''
+    text = ' '.join(raw.split()).strip()
+    if not text:
+        return ''
+    if len(text) > _STEP_OBJECT_MAX:
+        return text[: _STEP_OBJECT_MAX - 1].rstrip() + '…'
+    return text
+
+
+def _public_host(raw: object) -> str:
+    """Только хост URL: путь, query, логин и порт в заголовок не попадают."""
+    if not isinstance(raw, str):
+        return ''
+    try:
+        parsed = urlsplit(raw.strip())
+    except ValueError:
+        return ''
+    if parsed.scheme.lower() not in {'http', 'https'}:
+        return ''
+    host = (parsed.hostname or '').strip().rstrip('.').lower()
+    if not host or len(host) > _STEP_OBJECT_MAX:
+        return ''
+    if any(char.isspace() for char in host) or any(char in host for char in '/\\@?#'):
+        return ''
+    return host
+
+
+def _step_object(tool: str, args_preview: str, result_preview: str = '') -> tuple[str, str] | None:
+    """Извлечь безопасный объект шага из уже маскированных превью."""
+    if tool not in _STEP_DONE_WITH_TOOLS:
+        return None
+    payload = _parse_step_json(args_preview)
+    if payload is None:
+        payload = _parse_step_json(result_preview)
+    if payload is None:
+        return None
+    if tool in {'search_memory', 'search_public_web'}:
+        query = _clean_step_text(payload.get('query'))
+        return ('quoted', query) if query else None
+    host = _public_host(payload.get('url'))
+    return ('plain', host) if host else None
+
+
+def _format_step_object(step_object: tuple[str, str] | None, locale: str) -> str:
+    """Оформить объект заголовка по локали: кавычки для текста, хост без них."""
+    if step_object is None:
+        return ''
+    kind, value = step_object
+    if kind == 'quoted':
+        return _t('chat.activity.quoted_object', locale, value=value)
+    return value
+
 
 def _receipt_tone(approved: int, rejected: int) -> str:
     """Тон строки-квитанции: подтверждение, отказ или смешанный batch."""
@@ -57,7 +172,39 @@ def _receipt_tone(approved: int, rejected: int) -> str:
     return 'mixed'
 
 
-def _receipt_item(receipt: Mapping[str, str], locale: str) -> dict[str, str]:
+def _receipt_proposal_ids(receipt: Mapping[str, str]) -> list[str]:
+    """Идентификаторы предложений batch'а из квитанции или её составного id."""
+    raw = str(receipt.get('proposal_ids') or '')
+    if not raw:
+        receipt_id = str(receipt.get('receipt_id') or '')
+        raw = receipt_id.split(':', 1)[1] if ':' in receipt_id else ''
+    return [item.strip() for item in raw.split(',') if item.strip()]
+
+
+def _receipt_detail(
+    receipt: Mapping[str, str],
+    locale: str,
+    notes: Mapping[str, Mapping[str, str]] | None,
+) -> str:
+    """Подробность квитанции: причина отказа из owner-scoped решений."""
+    if not notes:
+        return ''
+    comments: list[str] = []
+    for proposal_id in _receipt_proposal_ids(receipt):
+        note = notes.get(proposal_id) or {}
+        comment = str(note.get('comment') or '').strip()
+        if comment:
+            comments.append(comment)
+    if not comments:
+        return ''
+    return _t('chat.approval.journal_receipt_reject_reason', locale, comment='; '.join(comments))
+
+
+def _receipt_item(
+    receipt: Mapping[str, str],
+    locale: str,
+    notes: Mapping[str, Mapping[str, str]] | None = None,
+) -> dict[str, str]:
     """Реактивный элемент ленты для журнальной квитанции решения HITL."""
     approved = _safe_int(receipt.get('approved'))
     rejected = _safe_int(receipt.get('rejected'))
@@ -77,6 +224,7 @@ def _receipt_item(receipt: Mapping[str, str], locale: str) -> dict[str, str]:
         'run_id': str(receipt.get('run_id') or ''),
         'index': '',
         'label': label,
+        'detail': _receipt_detail(receipt, locale, notes),
         'tone': _receipt_tone(approved, rejected),
     }
 
@@ -164,13 +312,13 @@ def _outcome_layout(
 
 def _message_item(
     index: int,
-    message: Mapping[str, str],
+    message: Mapping[str, Any],
     *,
     streaming: bool = False,
     reasoning: str = '',
     reasoning_collapsed: bool = True,
     outcome: str = '',
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Элемент ленты для сообщения: поля пузыря переносятся без потерь.
 
     `streaming` — признак текущего потока: `'1'` только у ответа, который ещё
@@ -178,8 +326,9 @@ def _message_item(
     `reasoning` — рассуждения хода, `reasoning_collapsed` — раскрыт ли блок.
     `outcome` — терминальный исход запуска из реплики пользователя того же
     `run_id`: несостоявшийся ответ не показывает оценки и повтор.
+    `citations` добавляются только при непустых проверенных ссылках.
     """
-    return {
+    item: dict[str, Any] = {
         'kind': _TIMELINE_MESSAGE,
         'index': str(index),
         'run_id': str(message.get('run_id') or ''),
@@ -192,6 +341,10 @@ def _message_item(
         'reasoning_collapsed': '1' if reasoning_collapsed else '0',
         'outcome': outcome,
     }
+    citations = citations_from_metadata({'citations': message.get('citations')})
+    if citations:
+        item['citations'] = [citation.to_metadata() for citation in citations]
+    return item
 
 
 _ROW_STATUS_KEYS: dict[str, str] = {
@@ -205,11 +358,66 @@ _ROW_STATUS_KEYS: dict[str, str] = {
 }
 
 
-def _action_label(tool: str, stage: str, locale: str, server_label: str = '') -> str:
-    """Подпись действия: субагент, MCP-инструмент или обычный инструмент."""
+def _delegation_label(stage: str, locale: str) -> str:
+    """Подпись шага субагента: завершение, выполнение или сбой."""
+    if stage == 'running':
+        return _t(f'{_DELEGATION_KEY_PREFIX}.running', locale)
+    if stage == 'done':
+        return _t(f'{_DELEGATION_KEY_PREFIX}.done', locale)
+    return _t(f'{_DELEGATION_KEY_PREFIX}.failed', locale)
+
+
+def _mcp_label(stage: str, locale: str, server_label: str) -> str:
+    """Подпись MCP-вызова: сервер вместо сырого имени инструмента."""
+    if stage == 'cancelled':
+        return _t('chat.activity.action_interrupted', locale)
+    if stage == 'unknown':
+        return _t('chat.activity.action_unknown', locale)
+    effective = 'running' if stage == 'running' else 'done' if stage == 'done' else 'failed'
+    label = server_label or _t(f'{_MCP_KEY_PREFIX}.external', locale)
+    return _t(f'{_MCP_KEY_PREFIX}.{effective}', locale, label=label)
+
+
+def _tool_step_label(
+    tool: str,
+    stage: str,
+    locale: str,
+    server_label: str,
+    args_preview: str,
+    result_preview: str,
+) -> str:
+    """Заголовок обычного инструмента: объект из detail или локализованный fallback."""
+    if stage == 'running':
+        return _tool_phrase(tool, 'running', locale, server_label)
+    formatted = _format_step_object(_step_object(tool, args_preview, result_preview), locale)
+    has_object = bool(formatted) and tool in _STEP_DONE_WITH_TOOLS
+    if stage == 'failed':
+        base = _tool_phrase(tool, 'failed', locale, server_label)
+        return _t('chat.activity.failed_with', locale, label=base, object=formatted) if formatted else base
+    if stage in {'cancelled', 'unknown'}:
+        key = 'chat.activity.action_interrupted' if stage == 'cancelled' else 'chat.activity.action_unknown'
+        return _t(key, locale)
+    if has_object:
+        prefix = _TOOL_KEY_PREFIX.get(tool, _GENERIC_KEY_PREFIX)
+        return _t(f'{prefix}.done_with', locale, object=formatted)
+    return _tool_phrase(tool, 'done', locale, server_label)
+
+
+def _action_label(
+    tool: str,
+    stage: str,
+    locale: str,
+    server_label: str = '',
+    *,
+    args_preview: str = '',
+    result_preview: str = '',
+) -> str:
+    """Подпись действия: субагент, MCP, человеческий заголовок или fallback."""
     if tool == _DELEGATION_TOOL:
-        return _t(f'{_DELEGATION_KEY_PREFIX}.{stage}', locale)
-    return _tool_phrase(tool, stage, locale, server_label)
+        return _delegation_label(stage, locale)
+    if tool.startswith('mcp__'):
+        return _mcp_label(stage, locale, server_label)
+    return _tool_step_label(tool, stage, locale, server_label, args_preview, result_preview)
 
 
 def _tool_phrase(tool: str, stage: str, locale: str, server_label: str = '') -> str:

@@ -113,7 +113,7 @@ async def test_add_server_discovers_tools_as_pending() -> None:
     service = _service(discovery)
 
     view = await service.add_server(
-        AddUserMCPServerCommand(user_id=_USER, name='jobs', url='https://mcp.example.com/mcp', token='secret')
+        AddUserMCPServerCommand(user_id=_USER, name='jobs', url='https://mcp.example.com/mcp', token='mcp-test-token')
     )
 
     assert [tool.name for tool in view.tools] == ['list_jobs', 'delete_job', 'custom_action']
@@ -122,7 +122,7 @@ async def test_add_server_discovers_tools_as_pending() -> None:
     called_url, called_token = discovery.calls[0]
     assert called_url == 'https://mcp.example.com/mcp'
     assert called_token is not None
-    assert called_token.reveal() == 'secret'
+    assert called_token.reveal() == 'mcp-test-token'
     assert await service.exposed_tools(_USER) == []
 
 

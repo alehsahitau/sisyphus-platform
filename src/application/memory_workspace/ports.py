@@ -174,6 +174,10 @@ class MemoryInboxRepositoryPort(Protocol):
         """Вернуть метаданные заметок владельца (без текста)."""
         ...
 
+    async def count_pending_for_user(self, *, user_id: str) -> int:
+        """Вернуть число pending-заметок владельца без чтения их текста."""
+        ...
+
     async def get_inbox_item(self, *, user_id: str, inbox_id: UUID) -> MemoryInboxItem | None:
         """Вернуть заметку владельца; чужая — `None`."""
         ...

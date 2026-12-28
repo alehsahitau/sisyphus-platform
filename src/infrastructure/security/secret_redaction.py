@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from src.domain.secrets_vault import MIN_SECRET_VALUE_CHARS
+
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
 
@@ -38,9 +40,9 @@ __all__ = [
 #: Замена найденного значения секрета.
 REDACTED_SECRET = '[REDACTED_SECRET]'  # noqa: S105 - маркер маски, не пароль
 
-#: Минимальная длина значения, которое имеет смысл отслеживать (короче —
-#: слишком много ложных совпадений в обычном тексте).
-_MIN_SECRET_CHARS = 4
+#: Минимальная длина значения согласована с Secret Vault: каждый допустимый
+#: секрет обязан редактироваться, а короткие строки дают ложные совпадения.
+_MIN_SECRET_CHARS = MIN_SECRET_VALUE_CHARS
 
 #: Предел рекурсии при редактировании JSON-подобных структур.
 _MAX_REDACTION_DEPTH = 12

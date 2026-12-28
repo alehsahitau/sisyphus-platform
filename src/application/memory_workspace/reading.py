@@ -1,9 +1,10 @@
 """Gated-чтение активной файловой памяти для backend, промпта и инструментов.
 
 `MemoryWorkspaceService.get_snapshot` не проверяет мастер-флаг и паузу чтения,
-поэтому доступ к содержимому идёт только через `get_core` и повторную проверку
-`read_paused` после чтения. Ошибки S3/PostgreSQL не выходят наружу: вызывающий
-получает статус `unavailable` и логируется только тип ошибки без текста файлов.
+поэтому доступ к содержимому идёт только через `get_active_reading` и повторную
+проверку `read_paused` после чтения. Ошибки S3/PostgreSQL не выходят наружу:
+вызывающий получает статус `unavailable`, логируется только тип ошибки без
+текста файлов.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from src.application.memory_workspace.dto import CoreMemory, CoreMemoryStatus, MemorySnapshot
+from src.application.memory_workspace.dto import ActiveMemoryReading, CoreMemory, CoreMemoryStatus, MemorySnapshot
 
 if TYPE_CHECKING:
     from src.application.memory_workspace.service import MemoryWorkspaceService
@@ -88,13 +89,8 @@ async def _safe_core(service: MemoryWorkspaceService, user_id: str) -> CoreMemor
         )
 
 
-async def load_active_memory(service: MemoryWorkspaceService, user_id: str) -> ActiveMemory:
-    """Вернуть активный снимок только при разрешённом чтении.
-
-    Мастер-флаг, `read_paused`, отсутствие ядра и ошибки S3/БД возвращают
-    статус без содержимого. Пауза чтения перепроверяется после чтения снимка:
-    содержимое, прочитанное до паузы, не отдаётся вызывающему.
-    """
+async def _load_active_memory_fallback(service: MemoryWorkspaceService, user_id: str) -> ActiveMemory:
+    """Совместимый путь для минимальных реализаций без `get_active_reading`."""
     core = await _safe_core(service, user_id)
     if core.degradation_status is not CoreMemoryStatus.OK:
         return ActiveMemory(status=core.degradation_status, core=core)
@@ -109,8 +105,47 @@ async def load_active_memory(service: MemoryWorkspaceService, user_id: str) -> A
         )
         return ActiveMemory(status=CoreMemoryStatus.UNAVAILABLE, core=core)
     if state.read_paused:
-        return ActiveMemory(status=CoreMemoryStatus.READ_PAUSED, core=core)
+        return ActiveMemory(
+            status=CoreMemoryStatus.READ_PAUSED,
+            core=CoreMemory(
+                user_id=user_id,
+                active_revision=core.active_revision,
+                text='',
+                degradation_status=CoreMemoryStatus.READ_PAUSED,
+            ),
+        )
     return ActiveMemory(status=CoreMemoryStatus.OK, snapshot=snapshot, core=core)
+
+
+async def load_active_memory(service: MemoryWorkspaceService, user_id: str) -> ActiveMemory:
+    """Вернуть активный снимок только при разрешённом чтении.
+
+    Мастер-флаг, `read_paused`, отсутствие ядра и ошибки S3/БД возвращают
+    статус без содержимого. Состояние и ревизия читаются один проход;
+    `read_paused` после чтения снимка перепроверяется внутри
+    `get_active_reading`, чтобы не отдать содержимое, прочитанное до паузы.
+    """
+    reader = getattr(service, 'get_active_reading', None)
+    if reader is None:
+        return await _load_active_memory_fallback(service, user_id)
+    try:
+        reading: ActiveMemoryReading = await reader(user_id)
+    except Exception as exc:  # noqa: BLE001 - runtime-чтение деградирует, а не роняет ход
+        _log.error(
+            'ядро файловой памяти недоступно',
+            extra={'user_id': user_id, 'error_type': type(exc).__name__},
+            exc_info=True,
+        )
+        return ActiveMemory(
+            status=CoreMemoryStatus.UNAVAILABLE,
+            core=CoreMemory(
+                user_id=user_id,
+                active_revision=None,
+                text='',
+                degradation_status=CoreMemoryStatus.UNAVAILABLE,
+            ),
+        )
+    return ActiveMemory(status=reading.status, snapshot=reading.snapshot, core=reading.core)
 
 
 def search_snapshot(

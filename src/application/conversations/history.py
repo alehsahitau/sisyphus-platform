@@ -38,6 +38,13 @@ __all__ = ['ConversationHistoryService', 'conversation_title']
 _log = logging.getLogger(__name__)
 
 
+def _normalize_message_metadata(metadata: object) -> dict[str, Any]:
+    """Оставить JSON-объект метаданных сообщения; невалидное значение — пустой объект."""
+    if not isinstance(metadata, Mapping):
+        return {}
+    return {str(key): value for key, value in metadata.items() if isinstance(key, str)}
+
+
 def conversation_title(text: str) -> str:
     """Собрать заголовок разговора из первого хода (одна строка, обрезка)."""
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), '')
@@ -77,6 +84,7 @@ class ConversationHistoryService:
         message_id: str | None = None,
         conversations: ConversationRepositoryPort | None = None,
         conversation_kind: str = CONVERSATION_KIND_CHAT,
+        metadata: Mapping[str, Any] | None = None,
     ) -> MessageRecord | None:
         """Записать ход пользователя (заголовок разговора берётся из него).
 
@@ -93,6 +101,7 @@ class ConversationHistoryService:
             conversations: Транзакционно-связанное хранилище; подменяет
                 `self._conversations`, чтобы приём писал в свою транзакцию.
             conversation_kind: Вид создаваемого разговора (`chat`/`research`).
+            metadata: Машинные метаданные сообщения (`citations`).
 
         Returns:
             Сохранённое сообщение либо `None`, если такая пара уже записана.
@@ -112,6 +121,7 @@ class ConversationHistoryService:
             message_id=message_id,
             conversations=conversations,
             conversation_kind=conversation_kind,
+            metadata=metadata,
         )
 
     async def message_for_run(
@@ -133,7 +143,7 @@ class ConversationHistoryService:
         """
         return await self._conversations.list_user_messages_for_run(run_id)
 
-    async def record_assistant_message(
+    async def record_assistant_message(  # noqa: PLR0913 - явные поля записи ответа
         self,
         *,
         conversation_id: str,
@@ -144,6 +154,7 @@ class ConversationHistoryService:
         content: str,
         caveat: str = '',
         conversation_kind: str = CONVERSATION_KIND_CHAT,
+        metadata: Mapping[str, Any] | None = None,
     ) -> MessageRecord | None:
         """Записать финальный ответ ассистента.
 
@@ -156,6 +167,7 @@ class ConversationHistoryService:
             content: Текст ответа.
             caveat: Системная оговорка к ответу.
             conversation_kind: Вид разговора (`chat`/`research`), если он создаётся.
+            metadata: Машинные метаданные сообщения (`citations`).
 
         Returns:
             Сохранённое сообщение либо `None`, если пара уже записана или текст пуст.
@@ -173,6 +185,7 @@ class ConversationHistoryService:
             content=text,
             caveat=caveat,
             conversation_kind=conversation_kind,
+            metadata=metadata,
         )
 
     async def record_final_reply(
@@ -185,6 +198,7 @@ class ConversationHistoryService:
         run_id: str,
         payload: Any,
         conversation_kind: str = CONVERSATION_KIND_CHAT,
+        metadata: Mapping[str, Any] | None = None,
     ) -> bool:
         """Записать финальный ответ; `False`, если историю сохранить не удалось.
 
@@ -211,6 +225,7 @@ class ConversationHistoryService:
                 content=text,
                 caveat=str(payload.get('answer_caveat') or ''),
                 conversation_kind=conversation_kind,
+                metadata=metadata,
             )
         except Exception as exc:  # noqa: BLE001 - вызывающая сторона выберет degraded
             _log.error(
@@ -236,6 +251,7 @@ class ConversationHistoryService:
         message_id: str | None = None,
         conversations: ConversationRepositoryPort | None = None,
         conversation_kind: str = CONVERSATION_KIND_CHAT,
+        metadata: Mapping[str, Any] | None = None,
     ) -> MessageRecord | None:
         """Создать/обновить разговор и вставить сообщение (дедуп по `run_id`+`role`)."""
         target = conversations or self._conversations
@@ -262,6 +278,7 @@ class ConversationHistoryService:
                 content=content,
                 caveat=caveat,
                 created_at=now,
+                metadata=_normalize_message_metadata(metadata),
             ),
             now=now,
         )

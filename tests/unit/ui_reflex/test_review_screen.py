@@ -451,9 +451,9 @@ def test_review_card_marks_proposal_and_actions() -> None:
     assert '"data-proposal":"p1"' in markup
     assert '"data-review-action":"approve"' in markup
     assert '"data-review-action":"reject"' in markup
-    # Отклонение идёт через диалог подтверждения, а не одним кликом.
+    # Отклонение раскрывает inline-подтверждение с причиной, а не решает одним кликом.
     assert '"data-review-action":"reject-confirm"' in markup
-    assert 'AlertDialog' in markup
+    assert '"data-approval-reject":"true"' in markup
     # Возврат в переписку не блокируется решением.
     assert '"data-review-action":"back-to-chat"' in markup
 

@@ -22,7 +22,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from langchain_core.messages import AIMessageChunk, HumanMessage
-from langchain_core.runnables import RunnableLambda
+from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphBubbleUp, GraphRecursionError
@@ -41,7 +41,7 @@ from src.agent_core.harness.middleware import StreamingReasoningFilter, sanitize
 from src.agent_core.harness.profiles import resolve_harness_section, resolve_think_settings
 from src.agent_core.harness.reasoning import MODEL_REASONING_CAPABILITY_KEY, serialize_reasoning_capability
 from src.agent_core.models import get_chat_model
-from src.agent_core.prompts import default_prompt_registry
+from src.agent_core.prompts import default_prompt_registry, isolate_untrusted_block
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
@@ -49,7 +49,6 @@ if TYPE_CHECKING:
 
     from deepagents.middleware.subagents import CompiledSubAgent, SubAgent
     from langchain_core.language_models import BaseChatModel
-    from langchain_core.runnables import RunnableConfig
 
     from src.agent_core.agents.factory import AgentHandle
     from src.agent_core.agents.settings import AgentRuntimeConfig, SubAgentSpec
@@ -870,9 +869,16 @@ async def _build_subagent_tool(
         **runtime_state_kwargs(runtime_state),
     )
 
-    async def delegate(task: str) -> str:
+    async def delegate(task: str, runnable_config: RunnableConfig) -> str:
         """Выполнить подзадачу силами саб-агента."""
-        return await _run_subagent(handle, spec=spec, config=config, task=task, depth=depth)
+        return await _run_subagent(
+            handle,
+            spec=spec,
+            config=config,
+            task=task,
+            depth=depth,
+            call_id=_tool_call_id_from_config(runnable_config),
+        )
 
     return StructuredTool.from_function(
         coroutine=delegate,
@@ -882,6 +888,16 @@ async def _build_subagent_tool(
     )
 
 
+def _tool_call_id_from_config(config: Mapping[str, Any] | None) -> str:
+    """Вернуть id вызова инструмента из metadata родительского `RunnableConfig`."""
+    if not isinstance(config, Mapping):
+        return ''
+    metadata = config.get('metadata')
+    if not isinstance(metadata, Mapping):
+        return ''
+    return str(metadata.get('lc_tool_call_id') or '')
+
+
 async def _run_subagent(
     handle: AgentHandle,
     *,
@@ -889,8 +905,14 @@ async def _run_subagent(
     config: AgentRuntimeConfig,
     task: str,
     depth: int,
+    call_id: str = '',
 ) -> str:
-    """Запустить саб-агента и вернуть текст его ответа."""
+    """Запустить саб-агента и вернуть текст его ответа.
+
+    Задача передаётся как недоверенный блок: родительская модель может включить
+    в неё пользовательский текст (документы, память), который не должен
+    становиться инструкцией субагенту.
+    """
     tag = config.delegation.tag
     merged_cfg, sub_meta, sub_tags = _build_subagent_run_config(
         handle,
@@ -899,6 +921,7 @@ async def _run_subagent(
         tag=tag,
         depth=depth,
     )
+    task_content = isolate_untrusted_block('delegated_task', task)
     with trace_context(
         metadata=sub_meta,
         tags=sub_tags,
@@ -908,7 +931,7 @@ async def _run_subagent(
         _log.info('делегирование задачи саб-агенту', extra={'subagent': spec.name, 'depth': depth + 1})
         try:
             state = await handle.graph.ainvoke(
-                {'messages': [HumanMessage(content=task)]},
+                {'messages': [HumanMessage(content=task_content)]},
                 config=merged_cfg,
                 durability=checkpoint_durability_of(handle),
             )
@@ -920,7 +943,9 @@ async def _run_subagent(
             # прерывания сообщаем отдельно: executor проставит его в proposal.
             sink = current_delegation_sink()
             if sink is not None:
-                sink.emit('delegation.interrupt', {'subagent': spec.name})
+                resolved_call_id = call_id or sink.begin(spec.name) or ''
+                if resolved_call_id:
+                    sink.emit('delegation.interrupt', {'call_id': resolved_call_id, 'subagent': spec.name})
             raise
         except Exception as exc:
             elapsed = round((perf_counter() - started) * 1000, 2)

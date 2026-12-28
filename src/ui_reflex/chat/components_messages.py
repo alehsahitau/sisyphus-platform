@@ -9,6 +9,7 @@ import reflex as rx
 # Композер живёт в отдельном модуле: `_submit_slot` остаётся реэкспортом для
 # прежней точки импорта тестов, обратной зависимости от ленты нет.
 from src.ui_reflex.blocks.chat import answer_action, copy_button, message_bubble
+from src.ui_reflex.chat.rewrite import supports_rewrite_surface
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.design.layout import BORDERS, CARD_LINE_HEIGHT, TYPE
 from src.ui_reflex.design.markdown import MARKDOWN_COMPONENT_MAP, MARKDOWN_STYLE
@@ -92,6 +93,33 @@ def _feedback_row(item: Any, *, state: Any = ChatState) -> rx.Component:
     return component
 
 
+def _rewrite_row(item: Any, *, state: Any = ChatState) -> rx.Component | None:
+    """Действие переписывания последней реплики пользователя основного чата.
+
+    Кнопка доступна только у последней user-реплики, когда её запуск терминален
+    и в разговоре нет очереди/активных карточек; read-only просмотр и поддержка
+    получают `None` и не строят действие вовсе.
+    """
+    if not supports_rewrite_surface(state):
+        return None
+    open_rewrite = getattr(state, 'open_rewrite', None)
+    if open_rewrite is None:
+        return None
+    run_id = item.get('run_id', '')
+    visible = (item.get('role', '') == 'user') & (run_id != '') & (run_id == state.rewriteable_run_id)
+    component: rx.Component = rx.cond(
+        visible,
+        answer_action(
+            'pencil',
+            label=t('chat.rewrite.action'),
+            on_click=open_rewrite(run_id),
+            attrs={'data-answer-action': 'rewrite'},
+        ),
+        rx.fragment(),
+    )
+    return component
+
+
 def _message_bubble(item: Any, *, state: Any = ChatState) -> rx.Component:
     """Реплика ленты с действиями чата: разметка живёт в `blocks.chat`.
 
@@ -102,8 +130,29 @@ def _message_bubble(item: Any, *, state: Any = ChatState) -> rx.Component:
     репликой отдельным сворачиваемым блоком.
     """
     attrs = {'data-streaming': rx.cond(item.get('streaming', '') == '1', 'true', 'false')}
+    citation_open = getattr(state, 'open_citation', None)
+    citation_expanded = (
+        rx.cond(
+            state.citation_drawer_open
+            & (state.citation_kind == item.get('kind', ''))
+            & (state.citation_ref == item.get('ref', '')),
+            'true',
+            'false',
+        )
+        if citation_open is not None
+        else None
+    )
+    rewrite_row = _rewrite_row(item, state=state)
     if isinstance(item, dict):
-        bubble: rx.Component = message_bubble(item, feedback=_feedback_row(item, state=state), attrs=attrs)
+        user_actions = rewrite_row if item.get('role') == 'user' else None
+        bubble: rx.Component = message_bubble(
+            item,
+            feedback=_feedback_row(item, state=state),
+            user_actions=user_actions,
+            attrs=attrs,
+            citation_open=citation_open,
+            citation_expanded=citation_expanded,
+        )
         if not item.get('reasoning'):
             return bubble
         component: rx.Component = _with_reasoning(item, bubble)
@@ -117,10 +166,26 @@ def _message_bubble(item: Any, *, state: Any = ChatState) -> rx.Component:
         reasoning != '',
         _with_reasoning(
             item,
-            message_bubble(item, feedback=_feedback_row(item, state=state), attrs=attrs, text=text),
+            message_bubble(
+                item,
+                feedback=_feedback_row(item, state=state),
+                user_actions=rewrite_row,
+                attrs=attrs,
+                text=text,
+                citation_open=citation_open,
+                citation_expanded=citation_expanded,
+            ),
             reasoning=reasoning,
         ),
-        message_bubble(item, feedback=_feedback_row(item, state=state), attrs=attrs, text=text),
+        message_bubble(
+            item,
+            feedback=_feedback_row(item, state=state),
+            user_actions=rewrite_row,
+            attrs=attrs,
+            text=text,
+            citation_open=citation_open,
+            citation_expanded=citation_expanded,
+        ),
     )
 
 

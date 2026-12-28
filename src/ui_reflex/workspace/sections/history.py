@@ -96,6 +96,9 @@ class HistoryStateView(Protocol):
     runs_limit: int
     conversations_limit: int
     locale: str
+    approval_reject_id: str
+    approval_reject_comment: str
+    approval_reject_error: str
 
 
 async def load_pending(
@@ -118,6 +121,11 @@ async def load_pending(
         view.pending = []
         return
     view.pending = [proposal_queue_view(proposal, locale=view.locale) for proposal in proposals]
+    active_ids = {item['proposal_id'] for item in view.pending}
+    if view.approval_reject_id and view.approval_reject_id not in active_ids:
+        view.approval_reject_id = ''
+        view.approval_reject_comment = ''
+        view.approval_reject_error = ''
 
 
 async def load_runs(
@@ -241,9 +249,9 @@ async def load_conversations(
 
 
 async def load_decisions(view: HistoryStateView, container: AppContainer, *, user_id: str, limit: int) -> None:
-    """Прочитать историю решений владельца."""
+    """Прочитать историю решений владельца вместе с записанными решениями."""
     try:
-        proposals = await container.list_proposal_history_query.execute(user_id=user_id, limit=limit)
+        entries = await container.list_decision_history_query.execute(user_id=user_id, limit=limit)
     except Exception as exc:  # noqa: BLE001 - история не должна ломать workspace
         _log.warning(
             'workspace: история решений не прочитана',
@@ -251,4 +259,6 @@ async def load_decisions(view: HistoryStateView, container: AppContainer, *, use
         )
         view.decisions = []
         return
-    view.decisions = [decision_history_view(item, locale=view.locale) for item in proposals]
+    view.decisions = [
+        decision_history_view(entry.proposal, decision=entry.decision, locale=view.locale) for entry in entries
+    ]

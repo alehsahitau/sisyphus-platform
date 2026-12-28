@@ -12,8 +12,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
+
+from psycopg.types.json import Jsonb
 
 from src.application.conversations.dto import (
     CONVERSATION_KIND_CHAT,
@@ -41,10 +44,17 @@ if TYPE_CHECKING:
 _CONVERSATION_COLUMNS = (
     'conversation_id, user_id, thread_id, agent_id, title, conversation_kind, created_at, updated_at'
 )
-_MESSAGE_COLUMNS = 'conversation_id, message_id, run_id, role, content, caveat, seq, created_at'
+_MESSAGE_COLUMNS = 'conversation_id, message_id, run_id, role, content, caveat, metadata, seq, created_at'
 
 #: Значения активных статусов для `= ANY(...)`: тот же набор, что у run-core.
 _ACTIVE_RUN_STATUS_VALUES: tuple[str, ...] = tuple(status.value for status in ACTIVE_RUN_STATUSES)
+
+
+def _normalize_metadata(metadata: object) -> dict[str, Any]:
+    """Оставить JSON-объект метаданных сообщения; невалидное значение — пустой объект."""
+    if not isinstance(metadata, Mapping):
+        return {}
+    return {str(key): value for key, value in metadata.items() if isinstance(key, str)}
 
 
 def _conversation(row: dict[str, Any]) -> ConversationRecord:
@@ -72,6 +82,7 @@ def _message(row: dict[str, Any]) -> MessageRecord:
         caveat=str(row.get('caveat') or ''),
         seq=int(row['seq']),
         created_at=row.get('created_at'),
+        metadata=_normalize_metadata(row.get('metadata')),
     )
 
 
@@ -158,8 +169,8 @@ class PostgresConversationRepository(_ConversationForkMixin):
     async def append(self, message: MessageRecord, *, now: datetime) -> MessageRecord | None:
         """Добавить сообщение; `None`, если `message_id` уже записан."""
         sql = f"""
-            INSERT INTO app.messages (conversation_id, message_id, run_id, role, content, caveat, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO app.messages (conversation_id, message_id, run_id, role, content, caveat, metadata, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT DO NOTHING
             RETURNING {_MESSAGE_COLUMNS}
         """  # noqa: S608 - подставляется только константа списка колонок
@@ -170,6 +181,7 @@ class PostgresConversationRepository(_ConversationForkMixin):
             message.role,
             message.content,
             message.caveat,
+            Jsonb(_normalize_metadata(message.metadata)),
             message.created_at or now,
         )
         async with self._connection() as conn, conn.cursor() as cur:

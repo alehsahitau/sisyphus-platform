@@ -20,9 +20,10 @@ import pytest
 from src.application.approvals.dto import Proposal
 from src.application.approvals.resolve_approval import ResolveApprovalUseCase
 from src.application.approvals.resume_run import ResumeCommand, ResumeRunUseCase
-from src.application.errors import AlreadyResolvedError, BusyError
+from src.application.errors import AlreadyResolvedError, BusyError, InvalidCommandError
 from src.application.events import RunStatus
 from src.application.runs.coordinator import RunCoordinator
+from src.application.runs.queries import GetRunResumePlanQuery
 from src.infrastructure.persistence import (
     PostgresProposalDecisionUnitOfWork,
     PostgresProposalRepository,
@@ -588,3 +589,114 @@ def test_decision_survives_requeue_failure(
     assert decision == 'approve'
     assert proposal_status == 'approved'
     assert stored_proposal_id == proposal_id
+
+
+def test_reject_comment_reaches_resume_plan_and_payload_on_postgres(
+    run_namespace: Any,
+    asyncpg_connect: Any,
+    pg_pool_factory: Any,
+    cleanup_registry: Any,
+    selector_run: Any,
+) -> None:
+    """Причина отклонения сохраняется в ResumePlan и resume_payload без мутации данных."""
+    ns = run_namespace
+    run_id = ns.run('uow-reject-message')
+    conversation = ns.conversation('hitl-reject-message')
+    user_id = ns.user('hitl-reject-message')
+    proposal_id = f'{ns.name("prop")}-reject-message'
+
+    async def _scenario() -> tuple[bool, tuple[dict[str, str], ...], dict[str, Any] | None, str]:
+        await _seed_run(asyncpg_connect, run_id=run_id, conversation=conversation, user_id=user_id)
+        _register_cleanup(cleanup_registry, ns)
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            proposals, resolve = _open(pool, user_id=user_id)
+            await proposals.create(
+                replace(
+                    _proposal(proposal_id=proposal_id, run_id=run_id, conversation=conversation, user_id=user_id),
+                    batch_id=ns.name('batch'),
+                )
+            )
+            result = await resolve.execute(
+                actor_user_id=user_id,
+                proposal_id=proposal_id,
+                decision='reject',
+                comment='Не подходит',
+            )
+            runs = PostgresRunRepository(pool=pool)
+            plan = await GetRunResumePlanQuery(runs=runs, proposals=proposals).execute(
+                run_id=run_id,
+                actor_user_id=user_id,
+            )
+            assert plan is not None
+            coordinator = _coordinator(pool)
+            await _drain(
+                ResumeRunUseCase(runs=coordinator).execute(
+                    ResumeCommand(
+                        actor_user_id=user_id,
+                        run_id=run_id,
+                        decisions=result.resume_decisions,
+                    )
+                )
+            )
+            stored = await coordinator.get(run_id)
+            assert stored is not None
+            return (
+                result.resume_decisions == ({'type': 'reject', 'message': 'Не подходит'},),
+                plan.decisions,
+                stored.resume_payload,
+                stored.status.value,
+            )
+        finally:
+            await pool.close()
+
+    decisions_match, plan_decisions, payload, status = selector_run(_scenario())
+
+    assert decisions_match is True
+    assert plan_decisions == ({'type': 'reject', 'message': 'Не подходит'},)
+    assert payload == {'decisions': [{'type': 'reject', 'message': 'Не подходит'}]}
+    assert status == 'accepted'
+
+
+def test_edited_text_is_rejected_before_decision_on_postgres(
+    run_namespace: Any,
+    asyncpg_connect: Any,
+    pg_pool_factory: Any,
+    cleanup_registry: Any,
+    selector_run: Any,
+) -> None:
+    """Пользовательская правка не принимается для платформенных предложений и не пишется в БД."""
+    ns = run_namespace
+    run_id = ns.run('uow-edited-reject')
+    conversation = ns.conversation('hitl-edited-reject')
+    user_id = ns.user('hitl-edited-reject')
+    proposal_id = f'{ns.name("prop")}-edited-reject'
+
+    async def _scenario() -> tuple[str, bool]:
+        await _seed_run(asyncpg_connect, run_id=run_id, conversation=conversation, user_id=user_id)
+        _register_cleanup(cleanup_registry, ns)
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            proposals, resolve = _open(pool, user_id=user_id)
+            await proposals.create(
+                _proposal(proposal_id=proposal_id, run_id=run_id, conversation=conversation, user_id=user_id)
+            )
+            reason = ''
+            try:
+                await resolve.execute(
+                    actor_user_id=user_id,
+                    proposal_id=proposal_id,
+                    decision='approve',
+                    edited_after_text='Текст правки',
+                )
+            except InvalidCommandError as exc:
+                reason = str(exc.details.get('reason') or '')
+            decision = await proposals.get_decision(proposal_id)
+            return reason, decision is None
+        finally:
+            await pool.close()
+
+    reason, no_decision = selector_run(_scenario())
+
+    assert reason == 'edited_after_text_not_allowed'
+    assert no_decision is True

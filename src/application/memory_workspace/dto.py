@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from src.domain.memory_workspace import MemoryManifestEntry
 
 __all__ = [
+    'ActiveMemoryReading',
     'CoreMemory',
     'CoreMemoryStatus',
     'CurationCommitKind',
@@ -96,6 +97,15 @@ class CoreMemory:
     text: str
     degradation_status: CoreMemoryStatus
     truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveMemoryReading:
+    """Итог однократного gated-чтения активной ревизии для runtime."""
+
+    status: CoreMemoryStatus
+    core: CoreMemory
+    snapshot: MemorySnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)

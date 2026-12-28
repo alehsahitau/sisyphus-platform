@@ -259,6 +259,14 @@ class InMemoryRunRepository:
                     self._secret_refs[run.run_id] = tuple(secret_refs)
             return run, True
 
+    async def lock_conversation_for_accept(self, *, user_id: str, conversation_id: str) -> None:
+        """Сериализацию обеспечивает транзакция `InMemoryTurnAcceptUnitOfWork`."""
+        del user_id, conversation_id
+
+    async def get_run(self, run_id: str) -> RunRecord | None:
+        """Вернуть запуск в рамках транзакции приёма (in-memory не делит соединения)."""
+        return await self.get(run_id)
+
     async def get(self, run_id: str) -> RunRecord | None:
         """Вернуть запуск по идентификатору."""
         return self._runs.get(run_id)
@@ -911,6 +919,25 @@ class InMemoryRunEventStore:
             (record for (rid, _seq), record in self._events.items() if rid == run_id), key=lambda r: r.seq
         )
         return [record for record in matching if record.seq > after_seq][:limit]
+
+    async def events_by_kind(
+        self,
+        *,
+        run_id: str,
+        kind: EventKind,
+        after_seq: int = -1,
+        limit: int = 500,
+    ) -> list[RunEventRecord]:
+        """Вернуть события вида с `seq > after_seq` по возрастанию, не больше `limit`."""
+        matching = sorted(
+            (
+                record
+                for (rid, _seq), record in self._events.items()
+                if rid == run_id and record.kind is kind and record.seq > after_seq
+            ),
+            key=lambda record: record.seq,
+        )
+        return matching[:limit]
 
     async def last_seq(self, run_id: str) -> int:
         """Вернуть максимальный сохранённый `seq` запуска (`-1`, если событий нет)."""

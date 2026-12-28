@@ -28,9 +28,25 @@ if TYPE_CHECKING:
     from src.application.secrets.dto import RunSecretRef
     from src.application.secrets.service import UserSecretsService
 
-__all__ = ['prompt_with_memory', 'redacted_event', 'resume_memory_message', 'run_secret_scope']
+__all__ = [
+    'gearshift_configurable',
+    'prompt_with_memory',
+    'redacted_event',
+    'resume_memory_message',
+    'run_secret_scope',
+]
 
 _log = get_logger(__name__)
+
+
+def gearshift_configurable(request: Any) -> dict[str, str]:
+    """Вернуть `configurable`-ключи CognitiveGearshift из запроса запуска."""
+    return {
+        'gearshift_requested_model': str(getattr(request, 'requested_model', '') or ''),
+        'gearshift_requested_reasoning': str(getattr(request, 'requested_reasoning', '') or ''),
+        'gearshift_gear': str(getattr(request, 'gearshift_gear', '') or ''),
+    }
+
 
 _RESUME_MEMORY_REVOKED = (
     'Память на момент возобновления отключена пользователем (read_paused). '

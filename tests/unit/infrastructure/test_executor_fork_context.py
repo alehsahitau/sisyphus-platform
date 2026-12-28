@@ -13,6 +13,7 @@ from src.application.events import EventKind, RunStatus
 from src.application.shared.dto import RunRequest
 from src.application.shared.ports import ResumeRequest
 from src.infrastructure.agent_runtime import RegistryRunExecutor
+from src.infrastructure.agent_runtime.projection import turn_marker_id
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -141,8 +142,10 @@ async def test_fork_context_is_not_seeded_when_checkpoint_has_messages() -> None
 
     # Assert
     payload = handle.kwargs['prompt']
-    assert isinstance(payload, str)
-    assert 'Новый вопрос' in payload
+    assert isinstance(payload, dict)
+    message = payload['messages'][-1]
+    assert message.id == turn_marker_id('run-fork')
+    assert 'Новый вопрос' in message.content
     assert [len(state.values['messages'])] == [1]
 
 
@@ -161,7 +164,9 @@ async def test_fork_context_provider_failure_falls_back_to_plain_prompt(
         events = await _collect_stream(_executor(handle, fork_context_provider=_broken))
 
     # Assert
-    assert isinstance(handle.kwargs['prompt'], str)
+    payload = handle.kwargs['prompt']
+    assert isinstance(payload, dict)
+    assert payload['messages'][-1].id == turn_marker_id('run-fork')
     assert events[-1].payload['status'] == RunStatus.COMPLETED.value
     records = [
         record for record in caplog.records if record.name == 'sisyphus.infrastructure.agent_runtime.fork_context'
@@ -182,7 +187,9 @@ async def test_checkpoint_check_failure_falls_back_to_plain_prompt(caplog: pytes
         events = await _collect_stream(_executor(handle, fork_context_provider=_fork_context))
 
     # Assert
-    assert isinstance(handle.kwargs['prompt'], str)
+    payload = handle.kwargs['prompt']
+    assert isinstance(payload, dict)
+    assert payload['messages'][-1].id == turn_marker_id('run-fork')
     assert events[-1].payload['status'] == RunStatus.COMPLETED.value
     records = [
         record for record in caplog.records if record.name == 'sisyphus.infrastructure.agent_runtime.fork_context'

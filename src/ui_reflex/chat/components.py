@@ -44,6 +44,7 @@ from src.ui_reflex.chat.components_messages import (
     _feedback_row,
     _message_bubble,
     _reasoning_block,
+    _rewrite_row,
     _with_reasoning,
 )
 from src.ui_reflex.chat.components_panel import (
@@ -65,6 +66,7 @@ from src.ui_reflex.chat.components_panel import (
     _welcome_stage,
     chat_view,
 )
+from src.ui_reflex.chat.components_rewrite import rewrite_dialog
 from src.ui_reflex.chat.components_steer_triage import (
     _steer_proposal_card,
     _steer_proposals_dock,
@@ -108,6 +110,7 @@ __all__ = [
     '_panel_header',
     '_panel_notice',
     '_reasoning_block',
+    '_rewrite_row',
     '_scroll_to_bottom_button',
     '_share_link_row',
     '_share_notice',
@@ -125,6 +128,7 @@ __all__ = [
     '_welcome_stage',
     '_with_reasoning',
     'chat_view',
+    'rewrite_dialog',
     'subagent_card',
     'support_launcher',
     'support_widget',

@@ -168,8 +168,8 @@ class _BubbleSubagentGraph:
         raise self.error
 
 
-async def test_tool_subagent_interrupt_reports_origin_without_call_id() -> None:
-    """Инструмент `task_<name>` сообщает владельца прерывания до всплытия `GraphBubbleUp`."""
+async def test_tool_subagent_interrupt_reports_origin_with_call_id() -> None:
+    """Инструмент `task_<name>` сообщает владельца прерывания и `call_id` до всплытия `GraphBubbleUp`."""
     graph = _BubbleSubagentGraph(GraphBubbleUp())
     handle = SimpleNamespace(graph=graph, base_metadata={})
     spec = SubAgentSpec(name='reviewer', description='Проверяет правку документа', system_prompt='Ты ревьюер.')
@@ -182,7 +182,7 @@ async def test_tool_subagent_interrupt_reports_origin_without_call_id() -> None:
     finally:
         reset_delegation_sink(token)
 
-    assert sink.events == [('delegation.interrupt', {'subagent': 'reviewer'})]
+    assert sink.events == [('delegation.interrupt', {'call_id': 'call-reviewer', 'subagent': 'reviewer'})]
 
 
 async def test_stream_subagent_error_emits_error_status() -> None:

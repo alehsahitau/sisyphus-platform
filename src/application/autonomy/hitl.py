@@ -17,7 +17,7 @@ import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from src.application.approvals.dto import ProposalStatus
+from src.application.approvals.dto import ProposalStatus, decision_resume_payload
 from src.application.approvals.proposal_service import proposal_kind
 from src.application.autonomy.dto import (
     AutonomyDecision,
@@ -182,7 +182,7 @@ class AutonomyHitlService:
             decision = stored.get(item.proposal_id)
             if decision is None:
                 return False
-            decisions.append({'type': decision.decision})
+            decisions.append(decision_resume_payload(decision))
         current = await self._runs.get(run.run_id)
         if current is None or current.status is not RunStatus.AWAITING_DECISION:
             return False

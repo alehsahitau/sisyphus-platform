@@ -9,7 +9,11 @@ import asyncpg
 import pytest
 
 from src.application.approvals.dto import Decision, DecisionValue, Proposal
-from src.application.approvals.queries import ListPendingProposalsQuery
+from src.application.approvals.queries import (
+    GetProposalDecisionsQuery,
+    ListDecisionHistoryQuery,
+    ListPendingProposalsQuery,
+)
 from src.application.errors import InvalidCommandError
 from src.application.events import RunStatus
 from src.application.runs.dto import RunRecord
@@ -152,6 +156,99 @@ def test_pending_queue_is_scoped_ordered_and_bounded_on_postgres(
 
     assert all_pending == [ns.name('p-old'), ns.name('p-new')]
     assert limited == [ns.name('p-old')]
+
+
+def test_decision_history_is_owner_scoped_with_edit_and_reject_reason_on_postgres(
+    run_namespace: Any,
+    pg_pool_factory: Any,
+    cleanup_registry: Any,
+    selector_run: Any,
+) -> None:
+    """История и квитанции читают решения только владельца, сохраняя правку и причину."""
+    ns = run_namespace
+    owner = ns.user('workspace-decisions-owner')
+    other = ns.user('workspace-decisions-other')
+    prefix = ns.name('')
+    _register_cleanup(cleanup_registry, prefix)
+    run_id = ns.run('decisions')
+
+    async def _scenario() -> dict[str, Any]:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            runs = PostgresRunRepository(pool=pool)
+            proposals = PostgresProposalRepository(pool=pool)
+            await runs.create(_run(run_id, user_id=owner))
+            edited_id = ns.name('p-edited')
+            rejected_id = ns.name('p-rejected')
+            foreign_id = ns.name('p-foreign')
+            await proposals.create(_proposal(edited_id, run_id=run_id, user_id=owner, status_hash='h1'))
+            await proposals.create(
+                _proposal(
+                    rejected_id,
+                    run_id=run_id,
+                    user_id=owner,
+                    status_hash='h2',
+                    created_at=_NOW + timedelta(minutes=1),
+                )
+            )
+            await proposals.create(_proposal(foreign_id, run_id=run_id, user_id=other, status_hash='h3'))
+            await proposals.decide(
+                decision=Decision(
+                    decision_id=f'd-{edited_id}',
+                    proposal_id=edited_id,
+                    actor_id=owner,
+                    decision='approve',
+                    edited_after_text='Текст пользователя',
+                    created_at=_NOW,
+                ),
+                now=_NOW,
+            )
+            await proposals.decide(
+                decision=Decision(
+                    decision_id=f'd-{rejected_id}',
+                    proposal_id=rejected_id,
+                    actor_id=owner,
+                    decision='reject',
+                    comment='Не подтверждено',
+                    created_at=_NOW,
+                ),
+                now=_NOW,
+            )
+            await proposals.decide(
+                decision=Decision(
+                    decision_id=f'd-{foreign_id}',
+                    proposal_id=foreign_id,
+                    actor_id=other,
+                    decision='approve',
+                    edited_after_text='Чужой текст',
+                    created_at=_NOW,
+                ),
+                now=_NOW,
+            )
+            history = await ListDecisionHistoryQuery(proposals=proposals).execute(user_id=owner)
+            decisions = await GetProposalDecisionsQuery(proposals=proposals).execute(
+                proposal_ids=(edited_id, rejected_id, foreign_id),
+                actor_user_id=owner,
+            )
+            return {
+                'history': [(entry.proposal.proposal_id, entry.decision) for entry in history],
+                'decisions': decisions,
+            }
+        finally:
+            await pool.close()
+
+    result = selector_run(_scenario())
+    history = result['history']
+    decisions = result['decisions']
+
+    assert [proposal_id for proposal_id, _ in history] == [ns.name('p-rejected'), ns.name('p-edited')]
+    assert history[0][1] is not None
+    assert history[0][1].comment == 'Не подтверждено'
+    assert history[1][1] is not None
+    assert history[1][1].edited_after_text == 'Текст пользователя'
+    assert set(decisions) == {ns.name('p-edited'), ns.name('p-rejected')}
+    assert decisions[ns.name('p-edited')].edited_after_text == 'Текст пользователя'
+    assert decisions[ns.name('p-rejected')].comment == 'Не подтверждено'
 
 
 def test_run_history_is_scoped_and_ordered_on_postgres(
@@ -303,10 +400,10 @@ def test_resume_plan_selects_only_finished_current_batch_on_postgres(
 
     result = selector_run(_scenario())
 
-    assert result['ordered'] == ({'type': 'approve'}, {'type': 'reject'})
+    assert result['ordered'] == ({'type': 'approve'}, {'type': 'reject', 'message': ''})
     assert result['incomplete'] is None
     assert result['non_waiting'] is None
-    assert result['latest'] == ({'type': 'reject'},)
+    assert result['latest'] == ({'type': 'reject', 'message': ''},)
     assert result['ambiguous'] is None
 
 

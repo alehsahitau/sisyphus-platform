@@ -10,8 +10,11 @@
       собирается через этот разделитель и не должен допускать склейку границ;
     * `allowed_hosts` — нормализованные имена хостов без схемы, порта, пути,
       userinfo и wildcard, не больше 20 значений;
+    * значение секрета не короче `MIN_SECRET_VALUE_CHARS`: короткие строки
+      нельзя надёжно редактировать в тексте и они дают ложные совпадения;
     * подсказка отображения (`display_hint`) не длиннее 12 символов и для
-      коротких значений равна `***`, чтобы не раскрывать секрет.
+      значений короче `MIN_DISPLAY_HINT_SECRET_LEN` равна `***`, а длиннее
+      показывает не больше четверти значения, чтобы не раскрывать секрет.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ __all__ = [
     'MAX_SECRET_VALUE_CHARS',
     'MAX_USER_ID_CHARS',
     'MIN_DISPLAY_HINT_SECRET_LEN',
+    'MIN_SECRET_VALUE_CHARS',
     'SecretRef',
     'SecretScope',
     'SecretVaultDecryptError',
@@ -61,6 +65,10 @@ MAX_SECRET_ID_CHARS = 64
 #: Максимальная длина ключа привязки внутри области.
 MAX_BINDING_KEY_CHARS = 64
 
+#: Минимальная длина значения секрета: короче нельзя надёжно редактировать
+#: в тексте и отличать от обычных слов при маскировании.
+MIN_SECRET_VALUE_CHARS = 12
+
 #: Максимальная длина значения секрета в символах (PEM-ключи тоже помещаются).
 MAX_SECRET_VALUE_CHARS = 8192
 
@@ -74,14 +82,15 @@ MAX_HOST_CHARS = 253
 _MAX_HOST_LABEL_CHARS = 63
 
 #: Минимальная длина значения, для которого показывается маска префикса/суффикса.
-MIN_DISPLAY_HINT_SECRET_LEN = 12
+MIN_DISPLAY_HINT_SECRET_LEN = 16
 
 #: Маска короткого значения: не раскрывает ни одного символа.
 DISPLAY_HINT_MASK = '***'
 
-#: Префикс и суффикс маски; вместе с `...` дают 10 символов (<= 12).
-_HINT_PREFIX_CHARS = 3
-_HINT_SUFFIX_CHARS = 4
+#: Префикс и суффикс маски; вместе с `...` дают 7 символов (<= 12), а на
+#: минимальной длине показа раскрывают не больше четверти секрета.
+_HINT_PREFIX_CHARS = 2
+_HINT_SUFFIX_CHARS = 2
 
 _USER_ID_PATTERN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@-]*$')
 _SECRET_ID_PATTERN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
@@ -207,8 +216,9 @@ def normalize_secret_value(value: str) -> str:
     интеграций и PEM-документы допустимы.
 
     Raises:
-        SecretVaultValidationError: Значение не строка, пустое, слишком длинное
-            или содержит NUL.
+        SecretVaultValidationError: Значение не строка, короче
+            `MIN_SECRET_VALUE_CHARS`, длиннее `MAX_SECRET_VALUE_CHARS` или
+            содержит NUL.
     """
     if not isinstance(value, str):
         raise SecretVaultValidationError('Значение секрета должно быть строкой.')
@@ -217,6 +227,8 @@ def normalize_secret_value(value: str) -> str:
     cleaned = value.strip()
     if not cleaned:
         raise SecretVaultValidationError('Значение секрета не может быть пустым.')
+    if len(cleaned) < MIN_SECRET_VALUE_CHARS:
+        raise SecretVaultValidationError(f'Значение секрета короче {MIN_SECRET_VALUE_CHARS} символов.')
     if len(cleaned) > MAX_SECRET_VALUE_CHARS:
         raise SecretVaultValidationError(f'Значение секрета длиннее {MAX_SECRET_VALUE_CHARS} символов.')
     if '\x00' in cleaned:
@@ -292,9 +304,10 @@ def secret_aad(user_id: str, scope: SecretScope | str, binding_key: str, secret_
 def secret_display_hint(value: str) -> str:
     """Маска для списка: не длиннее 12 символов, короткие — `***`.
 
-    Длинное значение показывает первые 3 и последние 4 символа; это помогает
-    узнать сохранённый ключ, не раскрывая его целиком. Короткое значение
-    маскируется полностью, чтобы не показывать большую его долю.
+    Значение короче `MIN_DISPLAY_HINT_SECRET_LEN` маскируется полностью, чтобы
+    не показывать большую его долю. Длинное значение показывает первые 2 и
+    последние 2 символа: это помогает узнать сохранённый ключ, не раскрывая
+    его целиком.
     """
     if len(value) < MIN_DISPLAY_HINT_SECRET_LEN:
         return DISPLAY_HINT_MASK

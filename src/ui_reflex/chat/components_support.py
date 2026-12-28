@@ -7,6 +7,7 @@ import reflex as rx
 # Композер живёт в отдельном модуле: `_submit_slot` остаётся реэкспортом для
 # прежней точки импорта тестов, обратной зависимости от ленты нет.
 from src.ui_reflex.chat.components_approvals import _approvals_dock
+from src.ui_reflex.chat.components_citations import citation_drawer
 from src.ui_reflex.chat.components_panel import _panel_notice, _transcript, _welcome_area
 from src.ui_reflex.chat.composer import composer_card
 from src.ui_reflex.chat.support_state import SupportChatState
@@ -92,6 +93,7 @@ def support_widget() -> rx.Component:
                 ),
                 rx.cond(SupportChatState.has_approvals, _approvals_dock(SupportChatState)),
                 composer_card(dock=True, state=SupportChatState, compact=True),
+                citation_drawer(SupportChatState, surface='support'),
                 spacing='2',
                 height='100%',
                 width='100%',

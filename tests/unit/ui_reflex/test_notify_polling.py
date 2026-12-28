@@ -337,3 +337,50 @@ async def test_watcher_waits_reconcile_while_follower_holds_journal() -> None:
 
     assert outcome.reason == 'conversation_deleted'
     assert port.sleeps == [12.0]
+
+
+async def test_follower_default_reconcile_uses_notify_runtime_state() -> None:
+    """Без подмены callable follower читает активный reconcile из notify_runtime."""
+    notify_runtime.set_active(12.0)
+    port = _FollowerPort(
+        [_snapshot(RunStatus.RUNNING), _snapshot(RunStatus.COMPLETED)],
+        stopped=[False, True],
+    )
+
+    await _follower(port).run()
+
+    assert port.sleeps == [12.0]
+
+
+@pytest.mark.parametrize('mode', ['degraded', 'disabled'])
+async def test_follower_default_reconcile_falls_back_when_not_active(mode: str) -> None:
+    """При degraded/disabled тот же follower возвращается к активному polling 0.12 с."""
+    if mode == 'degraded':
+        notify_runtime.set_degraded(12.0, error_type='OSError')
+    else:
+        notify_runtime.set_disabled()
+    port = _FollowerPort(
+        [_snapshot(RunStatus.RUNNING), _snapshot(RunStatus.COMPLETED)],
+        stopped=[False, True],
+    )
+
+    await _follower(port).run()
+
+    assert port.sleeps == [0.12]
+
+
+async def test_watcher_default_reconcile_uses_notify_runtime_state() -> None:
+    """Watcher по умолчанию берёт reconcile из notify_runtime, а disabled — базовый 1.0 с."""
+    notify_runtime.set_active(12.0)
+    active_port = _WatchPort([_watch_snapshot(), _watch_snapshot(deleted=True)])
+
+    active_outcome = await _watcher(active_port).run()
+
+    assert active_outcome.reason == 'conversation_deleted'
+    assert active_port.sleeps == [12.0]
+
+    notify_runtime.set_disabled()
+    disabled_port = _WatchPort([_watch_snapshot(), _watch_snapshot(deleted=True)])
+    disabled_outcome = await _watcher(disabled_port).run()
+    assert disabled_outcome.reason == 'conversation_deleted'
+    assert disabled_port.sleeps == [1.0]

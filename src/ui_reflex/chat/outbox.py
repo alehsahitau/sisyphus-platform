@@ -13,6 +13,7 @@ from uuid import uuid4
 from src.application.errors import ApplicationError
 from src.application.runs.queue import EnqueueRunMessageCommand, RequestSteerCommand
 from src.infrastructure.logging import get_logger
+from src.ui_reflex.chat import drafts as chat_drafts
 from src.ui_reflex.chat.steer_triage import add_proposal
 from src.ui_reflex.chat.wire import sync_wire_timeline
 from src.ui_reflex.i18n import resolve, translate_error
@@ -108,7 +109,7 @@ async def enqueue(
             state._notify(resolve('chat.notice.send_failed', state.locale), 'error')
             return
         add_proposal(state, proposal, locale=state.locale)
-        state.draft = ''
+        chat_drafts.clear_current(state)
         state._notify(resolve('chat.notice.steer_branch_proposed', state.locale), 'info')
         return
     message = getattr(result, 'queued', None)
@@ -116,7 +117,7 @@ async def enqueue(
         state._notify(resolve('chat.notice.send_failed', state.locale), 'error')
         return
     apply_queued_message(state, message, run_id)
-    state.draft = ''
+    chat_drafts.clear_current(state)
     state._notify(resolve('chat.notice.queued', state.locale), 'info')
 
 

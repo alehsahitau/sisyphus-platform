@@ -10,10 +10,12 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 import reflex as rx
 
+from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
 from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.dialogs import confirm_dialog
 from src.ui_reflex.design.layout import BORDERS, CARD_LINE_HEIGHT, ICONS, RADII, SIZES, SPACE, TYPE
@@ -25,18 +27,290 @@ from src.ui_reflex.workspace.navigation import review_route
 
 __all__ = [
     'action_row',
+    'approval_consequence',
+    'approval_reject_close_script',
+    'approval_reject_open_script',
+    'approval_reject_panel',
     'confirm_reject_button',
     'decision_button',
     'diff_block',
     'diff_grid',
     'diff_side',
     'diff_spans',
+    'fill_template',
     'plain_diff_columns',
     'proposal_card',
     'review_link',
+    'secondary_decision_button',
     'text_panel',
+    'validate_decision_comment',
     'value_badge',
 ]
+
+
+def fill_template(template: Any, **values: Any) -> Any:
+    """Подставить значения в реактивный шаблон каталога через `replaceAll`.
+
+    Поле карточки из состояния приходит с типом-объединением, поэтому перед
+    подстановкой его нужно сузить до строки: иначе `replace` выбирает ветку
+    массива и падает на сборке.
+    """
+    text: Any = template
+    for name, value in values.items():
+        replacement: Any = value.to(str) if isinstance(value, rx.Var) else str(value)
+        text = text.replace('{' + name + '}', replacement)
+    return text
+
+
+def validate_decision_comment(raw: str) -> tuple[str, str]:
+    """Проверить причину отклонения: она необязательна, но ограничена лимитом.
+
+    Returns:
+        Пару «очищенный комментарий, ключ ошибки»; пустой комментарий допустим.
+    """
+    value = str(raw or '').strip()
+    if len(value) > MAX_DECISION_COMMENT_CHARS:
+        return '', 'chat.approval.reject_too_long'
+    return value, ''
+
+
+def approval_reject_open_script(proposal_id: str) -> Any:
+    """Перевести фокус в поле причины открытой inline-формы отказа."""
+    if not proposal_id:
+        return None
+    pid = json.dumps(str(proposal_id))
+    return rx.call_script(
+        'setTimeout(() => {'
+        f'const pid = {pid};'
+        'const panel = Array.from(document.querySelectorAll(\'[data-approval-reject="true"]\'))'
+        ".find((node) => node.getAttribute('data-proposal') === pid);"
+        "panel?.querySelector('[data-approval-reject-input]')?.focus();"
+        '}, 0)'
+    )
+
+
+def approval_reject_close_script(proposal_id: str) -> Any:
+    """Вернуть фокус на кнопку «Отклонить» после закрытия формы."""
+    if not proposal_id:
+        return None
+    pid = json.dumps(str(proposal_id))
+    return rx.call_script(
+        'setTimeout(() => {'
+        f'const pid = {pid};'
+        'const trigger = Array.from(document.querySelectorAll('
+        '\'[data-approval-action="reject"], [data-review-action="reject"]\'))'
+        ".find((node) => node.getAttribute('data-proposal') === pid);"
+        'trigger?.focus();'
+        '}, 0)'
+    )
+
+
+def approval_consequence(item: Any, *, is_tool: Any, is_support: Any) -> rx.Component:
+    """Последствие подтверждения: что изменится или не изменится после решения."""
+    tool_text = fill_template(
+        t('chat.approval.consequence.mcp_tool'),
+        tool=item.get('tool', ''),
+    )
+    support_text = fill_template(
+        t('chat.approval.consequence.support_issue'),
+        issue_title=item.get('issue_title', ''),
+        issue_repo=item.get('issue_repo', ''),
+    )
+    return rx.cond(
+        is_support | is_tool,
+        rx.box(
+            rx.text(
+                rx.cond(is_support, support_text, tool_text),
+                font_size=TYPE.meta,
+                color=TOKENS.text_secondary,
+                white_space='normal',
+            ),
+            padding=f'{SPACE.gap_xs} {SPACE.gap_sm}',
+            background=TOKENS.surface_muted_bg,
+            border_radius=RADII.control,
+            width='100%',
+            custom_attrs={'data-approval-consequence': 'true', 'data-approval-kind': item['kind']},
+        ),
+        rx.fragment(),
+    )
+
+
+def secondary_decision_button(
+    label: Any,
+    *,
+    on_click: Any,
+    disabled: Any = False,
+    chrome: Literal['dock', 'screen', 'plain'] = 'plain',
+    attrs: dict[str, Any] | None = None,
+) -> rx.Component:
+    """Вторичная кнопка решения: нейтральная, с пресс-таргетом 44 px.
+
+    Args:
+        label: Видимая подпись (обычно `t(...)`).
+        on_click: Обработчик; владелец — адаптер экрана.
+        disabled: Признак занятого решения.
+        chrome: Геометрия площадки (`dock` добавляет размер дока).
+        attrs: Дополнительные `data-*` кнопки.
+
+    Returns:
+        Outline-кнопка без акцента, чтобы не конкурировать с primary-решением.
+    """
+    props: dict[str, Any] = {
+        'on_click': on_click,
+        'variant': 'outline',
+        'color_scheme': 'gray',
+        'disabled': disabled,
+        'min_height': SIZES.touch_min,
+        'margin': '0',
+    }
+    if chrome == 'dock':
+        props['size'] = '2'
+        props['padding_x'] = SPACE.gap_md
+        props['border_radius'] = RADII.control
+    if attrs is not None:
+        props['custom_attrs'] = attrs
+    component: rx.Component = rx.button(label, **props)
+    return component
+
+
+def _approval_form_shell(
+    *children: Any,
+    kind_attr: str,
+    proposal_id: Any,
+) -> rx.Component:
+    """Общая рамка inline-формы решения: поле, пояснение, ошибка и кнопки."""
+    component: rx.Component = rx.box(
+        rx.vstack(*children, spacing='2', align_items='start', width='100%'),
+        padding=SPACE.gap_md,
+        background=TOKENS.notice_soft_bg,
+        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        border_radius=RADII.control,
+        width='100%',
+        min_width='0',
+        custom_attrs={kind_attr: 'true', 'data-proposal': proposal_id},
+    )
+    return component
+
+
+def _approval_form_error(error: Any, *, error_id: Any) -> rx.Component:
+    """Ошибка валидации формы рядом с полем: связана с действием и не пропадает."""
+    component: rx.Component = rx.cond(
+        error != '',
+        rx.text(
+            error,
+            id=error_id,
+            role='alert',
+            aria_live='assertive',
+            font_size=TYPE.meta,
+            color=TOKENS.danger_text,
+            white_space='normal',
+            overflow_wrap='anywhere',
+            width='100%',
+        ),
+        rx.fragment(),
+    )
+    return component
+
+
+def _approval_form_buttons(
+    *,
+    confirm_label: Any,
+    confirm_tone: Literal['approve', 'reject'],
+    on_confirm: Any,
+    on_cancel: Any,
+    disabled: Any,
+    chrome: Literal['dock', 'screen', 'plain'],
+    confirm_attrs: dict[str, Any] | None,
+    cancel_attrs: dict[str, Any] | None,
+) -> rx.Component:
+    """Ряд кнопок формы: подтверждение и явная отмена."""
+    cancel: rx.Component = rx.button(
+        t('common.cancel'),
+        on_click=on_cancel,
+        variant='ghost',
+        color_scheme='gray',
+        disabled=disabled,
+        min_height=SIZES.touch_min,
+        margin='0',
+        custom_attrs=cancel_attrs or {},
+    )
+    component: rx.Component = action_row(
+        decision_button(
+            confirm_label,
+            on_click=on_confirm,
+            disabled=disabled,
+            tone=confirm_tone,
+            chrome=chrome,
+            attrs=confirm_attrs,
+        ),
+        cancel,
+        fill_width=True,
+    )
+    return component
+
+
+def approval_reject_panel(  # noqa: PLR0913 - данные и обработчики формы приходят параметрами
+    item: Any,
+    *,
+    value: Any,
+    error: Any,
+    on_change: Any,
+    on_confirm: Any,
+    on_cancel: Any,
+    disabled: Any,
+    confirm_label: Any,
+    chrome: Literal['dock', 'screen', 'plain'] = 'screen',
+    confirm_attrs: dict[str, Any] | None = None,
+    cancel_attrs: dict[str, Any] | None = None,
+) -> rx.Component:
+    """Inline-подтверждение отказа с необязательной причиной для ассистента.
+
+    Причина ограничена `MAX_DECISION_COMMENT_CHARS`; пустое поле допустимо.
+    """
+    field_id: Any = f'approval-reject-{item["proposal_id"]}'
+    hint_id: Any = f'{field_id}-hint'
+    error_id: Any = f'{field_id}-error'
+    hint: Any = fill_template(t('chat.approval.reject_hint'), limit=MAX_DECISION_COMMENT_CHARS)
+    label: rx.Component = rx.el.label(
+        t('chat.approval.reject_label'),
+        html_for=field_id,
+        font_size=TYPE.meta,
+        weight='medium',
+        color=TOKENS.text_secondary,
+    )
+    field: rx.Component = rx.text_area(
+        id=field_id,
+        value=value,
+        on_change=on_change,
+        disabled=disabled,
+        min_height='4rem',
+        width='100%',
+        custom_attrs={
+            'aria-describedby': f'{hint_id} {error_id}',
+            'aria-invalid': rx.cond(error != '', 'true', 'false'),
+            'data-approval-reject-input': 'true',
+        },
+    )
+    component: rx.Component = _approval_form_shell(
+        rx.text(t('chat.approval.reject_title'), font_size=TYPE.body_sm, weight='bold', color=TOKENS.text_primary),
+        label,
+        field,
+        rx.text(hint, id=hint_id, font_size=TYPE.meta, color=TOKENS.text_secondary, white_space='normal'),
+        _approval_form_error(error, error_id=error_id),
+        _approval_form_buttons(
+            confirm_label=confirm_label,
+            confirm_tone='reject',
+            on_confirm=on_confirm,
+            on_cancel=on_cancel,
+            disabled=disabled,
+            chrome=chrome,
+            confirm_attrs=confirm_attrs,
+            cancel_attrs=cancel_attrs,
+        ),
+        kind_attr='data-approval-reject',
+        proposal_id=item['proposal_id'],
+    )
+    return component
 
 
 def value_badge(label_key: str, value: Any, *, tone: str = 'neutral') -> rx.Component:

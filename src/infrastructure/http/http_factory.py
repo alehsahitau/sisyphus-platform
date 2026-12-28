@@ -24,12 +24,21 @@ from src.infrastructure.http.settings import (
     RETRY_EXCEPTIONS,
     HttpConfig,
 )
+from src.infrastructure.http.transport_guard import (
+    GuardedHttpx2AsyncClient,
+    GuardedHttpx2AsyncTransport,
+    GuardedHttpx2Client,
+    GuardedHttpx2Transport,
+    GuardedHttpxAsyncTransport,
+    GuardedHttpxSyncTransport,
+)
 
 if TYPE_CHECKING:
     import ssl
     from collections.abc import Iterable, Mapping
     from typing import Any
 
+    import httpx2
     from httpx import AsyncBaseTransport, AsyncClient, BaseTransport, Client, Limits, Timeout
 
 type TimeoutTypes = float | tuple[float | None, float | None, float | None, float | None] | Timeout | None
@@ -392,3 +401,105 @@ def create_guarded_client(
         limits=limits,
         transport=transport,
     )
+
+
+def create_guarded_transport(
+    *,
+    allow_private: bool = False,
+    verify: bool | str | ssl.SSLContext = True,
+    limits: Limits | None = None,
+) -> BaseTransport:
+    """Создать синхронный guarded-транспорт для классического httpx."""
+    return GuardedHttpxSyncTransport(allow_private=allow_private, verify=verify, limits=limits)
+
+
+def create_guarded_async_transport(
+    *,
+    allow_private: bool = False,
+    verify: bool | str | ssl.SSLContext = True,
+    limits: Limits | None = None,
+) -> AsyncBaseTransport:
+    """Создать асинхронный guarded-транспорт для классического httpx."""
+    return GuardedHttpxAsyncTransport(allow_private=allow_private, verify=verify, limits=limits)
+
+
+def create_guarded_httpx2_transport(
+    *,
+    allow_private: bool = False,
+    verify: bool | str | ssl.SSLContext = True,
+    limits: httpx2.Limits | None = None,
+) -> httpx2.BaseTransport:
+    """Создать синхронный guarded-транспорт для httpx2 (SDK OpenAI/Anthropic)."""
+    return GuardedHttpx2Transport(allow_private=allow_private, verify=verify, limits=limits)
+
+
+def create_guarded_httpx2_async_transport(
+    *,
+    allow_private: bool = False,
+    verify: bool | str | ssl.SSLContext = True,
+    limits: httpx2.Limits | None = None,
+) -> httpx2.AsyncBaseTransport:
+    """Создать асинхронный guarded-транспорт для httpx2."""
+    return GuardedHttpx2AsyncTransport(allow_private=allow_private, verify=verify, limits=limits)
+
+
+def create_guarded_httpx2_client(
+    *,
+    base_url: str = '',
+    timeout: float | None = None,
+    headers: Mapping[str, str] | None = None,
+    verify: bool | str | ssl.SSLContext = True,
+    limits: httpx2.Limits | None = None,
+    allow_private: bool = False,
+    transport: httpx2.BaseTransport | None = None,
+) -> httpx2.Client:
+    """Создать guarded-клиент httpx2 без redirect'ов и proxy-env."""
+    resolved_timeout = DEFAULT_TIMEOUT_SEC if timeout is None else timeout
+    _validate_single_shot_timeout(resolved_timeout)
+    resolved_transport = (
+        transport
+        if transport is not None
+        else create_guarded_httpx2_transport(allow_private=allow_private, verify=verify, limits=limits)
+    )
+    client_kwargs: dict[str, Any] = {
+        'base_url': base_url,
+        'timeout': resolved_timeout,
+        'transport': resolved_transport,
+        'headers': dict(headers) if headers else None,
+        'trust_env': False,
+        'follow_redirects': False,
+    }
+    if limits is not None:
+        client_kwargs['limits'] = limits
+    return GuardedHttpx2Client(**client_kwargs)
+
+
+def create_guarded_httpx2_async_client(
+    *,
+    base_url: str = '',
+    timeout: float | None = None,
+    headers: Mapping[str, str] | None = None,
+    verify: bool | str | ssl.SSLContext = True,
+    limits: httpx2.Limits | None = None,
+    allow_private: bool = False,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> httpx2.AsyncClient:
+    """Создать асинхронный guarded-клиент httpx2 без redirect'ов и proxy-env."""
+    resolved_timeout = DEFAULT_TIMEOUT_SEC if timeout is None else timeout
+    _validate_single_shot_timeout(resolved_timeout)
+    resolved_transport = (
+        transport
+        if transport is not None
+        else create_guarded_httpx2_async_transport(allow_private=allow_private, verify=verify, limits=limits)
+    )
+    client_kwargs: dict[str, Any] = {
+        'base_url': base_url,
+        'timeout': resolved_timeout,
+        'transport': resolved_transport,
+        'headers': dict(headers) if headers else None,
+        'trust_env': False,
+        'follow_redirects': False,
+    }
+    if limits is not None:
+        client_kwargs['limits'] = limits
+    return GuardedHttpx2AsyncClient(**client_kwargs)

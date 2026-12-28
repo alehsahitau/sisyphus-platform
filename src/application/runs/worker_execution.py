@@ -22,7 +22,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from src.application.errors import CONTROL_FLOW_EXCEPTIONS, ApplicationError
-from src.application.events import EventFactory, EventKind, RunStatus
+from src.application.events import RUNTIME_CONTRACT_CODE, EventFactory, EventKind, RunStatus
 from src.application.runs.budget import resume_budget
 from src.application.runs.dto import RunEventRecord, RunLease
 from src.application.runs.policy import (
@@ -32,19 +32,26 @@ from src.application.runs.policy import (
     terminal_payload,
 )
 from src.application.runs.queue import MAX_QUEUED_MESSAGES
+from src.application.runs.resume_payload import (
+    ResumePayloadError,
+    checkpoint_resume_payload_valid,
+    resume_decisions,
+)
+from src.application.runs.worker_context import load_run_secret_refs
+from src.application.runs.worker_finalize import load_turn_prompt, parse_final_citations
 from src.application.shared.dto import RunRequest
 from src.application.shared.ports import ResumeRequest, RunSteeringPort
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
     from typing import Any
 
     from src.application.approvals.ports import ProposalRepositoryPort
+    from src.application.citations import Citation
     from src.application.events import EventEnvelope, RuntimeEvent
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
     from src.application.runs.ports import RunMessageQueuePort
-    from src.application.secrets.dto import RunSecretRef
     from src.application.shared.ports import RunExecutorPort, RunResumerPort
 
 _log = logging.getLogger(__name__)
@@ -162,15 +169,18 @@ def _log_stop(run_id: str, reason: _StopReason) -> None:
 
 
 def _resume_decisions(payload: dict[str, Any] | None) -> tuple[dict[str, str], ...]:
-    """Достать решения HITL из `resume_payload` (недоверенных данных там нет)."""
-    raw = (payload or {}).get('decisions')
-    if not isinstance(raw, list):
-        return ()
-    decisions: list[dict[str, str]] = []
-    for item in raw:
-        if isinstance(item, dict) and item.get('type') in {'approve', 'reject'}:
-            decisions.append({'type': str(item['type'])})
-    return tuple(decisions)
+    """Проверить контракт `resume_payload` и вернуть решения HITL."""
+    return resume_decisions(payload)
+
+
+def _validated_resume_payload(payload: dict[str, Any] | None) -> tuple[bool, tuple[dict[str, str], ...]]:
+    """Определить ветку resume и проверить payload до записи событий и вызова исполнителя."""
+    if payload is None:
+        return False, ()
+    if bool(payload.get(CHECKPOINT_RESUME_MARKER)):
+        checkpoint_resume_payload_valid(payload)
+        return True, ()
+    return False, _resume_decisions(payload)
 
 
 class _DeltaBuffer:
@@ -282,6 +292,8 @@ class WorkerExecutionMixin:
         record: RunRecord,
         factory: EventFactory,
         terminal: dict[str, Any],
+        *,
+        citations: Sequence[Citation] = (),
     ) -> None:
         """Зафиксировать терминальный статус (реализация — в `WorkerFinalizeMixin`)."""
         raise NotImplementedError
@@ -290,7 +302,7 @@ class WorkerExecutionMixin:
         """Завершить запуск типизированной ошибкой (реализация — в `WorkerFinalizeMixin`)."""
         raise NotImplementedError
 
-    async def process(  # noqa: C901, PLR0915 - диспетчер checkpoint/HITL/input
+    async def process(  # noqa: C901, PLR0912, PLR0915 - диспетчер checkpoint/HITL/input
         self, record: RunRecord, *, stop: asyncio.Event | None = None
     ) -> None:
         """Исполнить (или возобновить) один захваченный запуск.
@@ -347,11 +359,25 @@ class WorkerExecutionMixin:
         heartbeat = asyncio.create_task(
             self._heartbeat_loop(run_id, record.user_id, record.attempt, lost, cancelled, deleted, steer)
         )
-        secret_refs = await self._load_secret_refs(record)
+        secret_refs = await load_run_secret_refs(self._runs, record)
         request: RunRequest | None = None
         try:
-            checkpoint_resume = bool((record.resume_payload or {}).get(CHECKPOINT_RESUME_MARKER))
+            try:
+                checkpoint_resume, resume_decisions_value = _validated_resume_payload(record.resume_payload)
+            except ResumePayloadError as exc:
+                _log.warning(
+                    'resume_payload нарушает контракт: запуск не возобновлён',
+                    extra={
+                        'run_id': run_id,
+                        'code': RUNTIME_CONTRACT_CODE,
+                        'reason': exc.reason,
+                        'status': RunStatus.FAILED.value,
+                    },
+                )
+                await self._finish_failed(record, factory, RUNTIME_CONTRACT_CODE, exc.message)
+                return
             if checkpoint_resume:
+                turn_prompt = await load_turn_prompt(self._runs, run_id)
                 await self._record(
                     factory.emit(EventKind.RUN_STATUS, {'status': RunStatus.RUNNING.value, 'resumed': True}),
                     lease=self._lease(record),
@@ -364,6 +390,7 @@ class WorkerExecutionMixin:
                     conversation_id=record.conversation_id,
                     thread_id=record.thread_id,
                     run_id=run_id,
+                    turn_prompt=turn_prompt,
                     provider=record.provider,
                     model=record.model,
                     reasoning=record.reasoning,
@@ -377,6 +404,7 @@ class WorkerExecutionMixin:
                 )
                 stream = self._executor.stream(request)
             elif record.resume_payload is not None:
+                turn_prompt = await load_turn_prompt(self._runs, run_id)
                 await self._record(
                     factory.emit(EventKind.RUN_STATUS, {'status': RunStatus.RUNNING.value, 'resumed': True}),
                     lease=self._lease(record),
@@ -393,6 +421,7 @@ class WorkerExecutionMixin:
                     conversation_id=record.conversation_id,
                     thread_id=record.thread_id,
                     run_id=run_id,
+                    turn_prompt=turn_prompt,
                     provider=record.provider,
                     model=record.model,
                     reasoning=record.reasoning,
@@ -411,7 +440,8 @@ class WorkerExecutionMixin:
                         user_id=record.user_id,
                         thread_id=record.thread_id,
                         conversation_id=record.conversation_id,
-                        decisions=_resume_decisions(record.resume_payload),
+                        decisions=resume_decisions_value,
+                        turn_prompt=turn_prompt,
                         prior_usage=prior_usage,
                         elapsed_before_sec=elapsed_before,
                         provider=record.provider,
@@ -449,6 +479,7 @@ class WorkerExecutionMixin:
                     conversation_id=record.conversation_id,
                     thread_id=record.thread_id,
                     run_id=run_id,
+                    turn_prompt=prompt,
                     provider=record.provider,
                     model=record.model,
                     reasoning=record.reasoning,
@@ -645,6 +676,7 @@ class WorkerExecutionMixin:
         """
         terminal: dict[str, Any] | None = None
         final_text = ''
+        final_citations: tuple[Citation, ...] = ()
         deltas = _DeltaBuffer(
             factory=factory,
             threshold=self._delta_flush_chars,
@@ -759,6 +791,7 @@ class WorkerExecutionMixin:
                 await deltas.flush()
                 if event.kind is EventKind.MESSAGE_FINAL:
                     final_text = str(event.payload.get('text') or '')
+                    final_citations = parse_final_citations(record.run_id, event)
                 if event.kind is EventKind.TOOL_START:
                     tool_inflight += 1
                 elif event.kind in {EventKind.TOOL_RESULT, EventKind.TOOL_ERROR}:
@@ -803,7 +836,7 @@ class WorkerExecutionMixin:
             return None
         if final_text:
             terminal.setdefault('final_text', final_text)
-        await self._finish(record, factory, terminal)
+        await self._finish(record, factory, terminal, citations=final_citations)
         return None
 
     async def _record_approval_resolved(self, record: RunRecord, factory: EventFactory) -> None:
@@ -883,22 +916,6 @@ class WorkerExecutionMixin:
             event.kind is EventKind.APPROVAL_RESOLVED and list(event.payload.get('proposal_ids') or []) == proposal_ids
             for event in events
         )
-
-    async def _load_secret_refs(self, record: RunRecord) -> tuple[RunSecretRef, ...]:
-        """Прочитать непрозрачные ссылки Secret Vault запуска без значений.
-
-        Ссылки остаются в `app.run_inputs` до терминала (они не секретны) и
-        передаются исполнителю, который разрешает значение на egress-границе
-        через Vault с проверкой владельца и отзыва.
-        """
-        try:
-            return await self._runs.secret_refs_for(record.run_id)
-        except Exception as exc:  # noqa: BLE001 - сбой чтения ссылок не должен блокировать запуск
-            _log.warning(
-                'не удалось прочитать ссылки секретов запуска',
-                extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
-            )
-            return ()
 
     def _lease(self, record: RunRecord) -> RunLease:
         """Собрать право записи текущей попытки запуска."""

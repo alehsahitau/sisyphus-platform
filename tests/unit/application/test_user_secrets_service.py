@@ -183,7 +183,7 @@ async def test_save_returns_metadata_without_plaintext_or_ciphertext() -> None:
     assert metadata.scope is SecretScope.LLM_PROVIDER
     assert metadata.binding_key == 'openai'
     assert metadata.allowed_hosts == ('api.openai.com', 'gateway.openai.com')
-    assert metadata.display_hint == 'sk-...3456'
+    assert metadata.display_hint == 'sk...56'
     assert len(metadata.display_hint) <= 12
     assert not hasattr(metadata, 'sealed')
     assert not hasattr(metadata, 'value')
@@ -348,7 +348,7 @@ async def test_save_accepts_secret_str_and_trims_only_edges() -> None:
     # Assert
     resolved = await bundle.service.resolve_secret('user-a', metadata.secret_id)
     assert resolved.reveal() == 'key with inner spaces'
-    assert metadata.display_hint == 'key...aces'
+    assert metadata.display_hint == 'ke...es'
 
 
 async def test_save_normalizes_binding_and_rejects_conflicting_secret_id() -> None:
@@ -399,6 +399,8 @@ async def test_save_race_rewraps_under_winner_secret_id() -> None:
         {'binding_key': 'bad:binding'},
         {'binding_key': ''},
         {'value': '   '},
+        {'value': 'short-key'},
+        {'value': 'x' * 11},
         {'value': 'has\x00nul'},
         {'value': 'x' * (MAX_SECRET_VALUE_CHARS + 1)},
         {'value': object()},

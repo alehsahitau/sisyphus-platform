@@ -55,7 +55,7 @@ STAND_WORKERS ?= 1
 
 DB_MGR = $(SH) scripts/db/db_manager.sh
 
-.PHONY: help build up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import sync-status sync-plan sync-snapshot sync-briefs sync-verify sync-record sync-mirror sync-domain-trace sync-db-check sync-late-commits sync-gates
+.PHONY: help build up stand stand-build stand-down stand-logs stand-status check-fast check-all check-db hooks-install hooks-check audit audit-deps audit-deps-all audit-osv audit-sbom audit-perf audit-mutation audit-list audit-clean phase4-triggers env env-prod deps worker task-worker memory-worker reflex-compile ui-build reflex-run lan-run db-up db-setup db-init db-migrate db-cron db-cleanup db-status db-verify db-reset db-release db-backup db-backup-prune db-restore db-restore-drill db-checkpoint-metrics db-health dev lint fmt typecheck test test-ui playwright-install check policy-check down logs clean clean-volumes phoenix-up phoenix-down phoenix-logs coverage coverage-db audit audit-all sbom mutation perf agent-doctor agent-check agent-diagnose model-capabilities agent-toolkit-check agent-mcp agent-ui-status agent-ui-release sandbox-up sandbox-prune bench-pull bench-report bench-ui bench-dev-ui bench-phoenix-sync bench-phoenix-datasets bench-phoenix-experiments bench-phoenix-import sync-status sync-plan sync-snapshot sync-briefs sync-verify sync-record sync-mirror sync-domain-trace sync-db-check sync-late-commits sync-gates
 
 help:
 	@echo Available targets:
@@ -83,13 +83,14 @@ help:
 	@echo   worker             durable run worker (UI принудительно worker-режим)
 	@echo   task-worker        unified run + memory worker (флаг SISYPHUS_UNIFIED_TASK_WORKER)
 	@echo   memory-worker      отдельный extraction worker (durable memory jobs)
-	@echo   reflex-compile     compile Reflex UI (src/ui_reflex)
+	@echo   reflex-compile     compile Reflex UI (Python compile; Vite bundle не собирает)
+	@echo   ui-build           полная prod-сборка фронтенда + manifest (.web/.sisyphus-ui-build.json)
 	@echo   reflex-run         run Reflex UI in prod mode on :8913
 	@echo   lint               ruff check
 	@echo   fmt                ruff format
 	@echo   typecheck          ty static type check
 	@echo   test               run pytest suite
-	@echo   test-ui            run Playwright E2E acceptance tests for Reflex UI (TARGET=nodeid|-k expr для точечного прогона)
+	@echo   test-ui            run Playwright E2E (isolated DB via SISYPHUS_E2E_DATABASE_URL or SISYPHUS_E2E_ADMIN_URL; TARGET=nodeid or "-k expr" for one scenario)
 	@echo   playwright-install install Chromium browser for Playwright E2E tests
 	@echo   check              ruff check + format --check + ty + semantic noise + domain trace + observability lint + noqa policy + pytest + coverage
 	@echo   policy-check       политика подавлений PLC0415/S608 и размера модулей (scripts/quality/{ruff_policy,module_size}.py)
@@ -255,6 +256,12 @@ memory-worker:
 reflex-compile:
 	$(UV) run reflex compile
 
+# `reflex-compile` делает только Python-компиляцию страниц/состояний, а
+# `ui-build` собирает Vite-бандл (`--build-only`) и пишет manifest свежести;
+# `make up`/E2E переиспользуют свежую сборку и пересобирают только устаревшую.
+ui-build:
+	$(UV) run python -m src.ui_reflex.run --build-only
+
 reflex-run:
 	$(UV) run python -m src.ui_reflex.run
 
@@ -284,13 +291,17 @@ test:
 	$(UV) run pytest
 
 # TARGET=nodeid или "-k выражение" — точечный прогон E2E без browser-unit.
-# Готовый `.web/build/client` (свежий относительно фронтенда) переиспользуется
-# автоматически через `src.ui_reflex.run --prebuilt`; SISYPHUS_E2E_REBUILD=1
-# заставляет полную пересборку.
-test-ui:
-	$(UV) run pytest tests/e2e --require-ui $(TARGET)
+# Целевая БД задаётся изолированно через `SISYPHUS_E2E_DATABASE_URL` или
+# `SISYPHUS_E2E_ADMIN_URL` (runner создаёт временную sisyphus_e2e_* с release);
+# fallback на dev-БД запрещён. Готовый `.web/build/client` переиспользуется
+# через manifest `--prebuilt`; SISYPHUS_E2E_REBUILD=1 форсирует пересборку.
 ifeq ($(strip $(TARGET)),)
+test-ui:
+	$(UV) run python -m scripts.dev.e2e_runner
 	$(UV) run pytest tests/unit -m browser --require-ui
+else
+test-ui:
+	$(UV) run python -m scripts.dev.e2e_runner --target "$(TARGET)"
 endif
 
 playwright-install:

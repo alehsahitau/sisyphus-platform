@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Final
 
 __all__ = [
@@ -28,6 +29,7 @@ __all__ = [
     'set_degraded',
     'set_disabled',
     'status',
+    'sync_event',
     'sync_poll_state',
 ]
 
@@ -42,6 +44,8 @@ _STATUS = STATUS_DISABLED
 _RECONCILE_SECONDS = DEFAULT_RECONCILE_SECONDS
 _ERROR_TYPE = ''
 _SYNC_REQUESTED = False
+_SYNC_EVENT: asyncio.Event | None = None
+_SYNC_EVENT_LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def status() -> str:
@@ -80,6 +84,8 @@ def set_disabled() -> None:
     _STATUS = STATUS_DISABLED
     _ERROR_TYPE = ''
     _SYNC_REQUESTED = False
+    if _SYNC_EVENT is not None:
+        _SYNC_EVENT.clear()
 
 
 def set_active(interval_seconds: float) -> None:
@@ -98,10 +104,22 @@ def set_degraded(interval_seconds: float, *, error_type: str = '') -> None:
     _ERROR_TYPE = str(error_type or '')
 
 
+def sync_event() -> asyncio.Event:
+    """Event внеочередной сверки для текущего event loop слушателя."""
+    global _SYNC_EVENT, _SYNC_EVENT_LOOP  # noqa: PLW0603 - процессный флаг кооперации задач
+    loop = asyncio.get_running_loop()
+    if _SYNC_EVENT is None or _SYNC_EVENT_LOOP is not loop:
+        _SYNC_EVENT = asyncio.Event()
+        _SYNC_EVENT_LOOP = loop
+    return _SYNC_EVENT
+
+
 def request_sync() -> None:
     """Попросить слушатель перечислить активные токены вне очереди."""
     global _SYNC_REQUESTED  # noqa: PLW0603 - процессный флаг кооперации задач
     _SYNC_REQUESTED = True
+    if _SYNC_EVENT is not None:
+        _SYNC_EVENT.set()
 
 
 def consume_sync_request() -> bool:
@@ -109,6 +127,8 @@ def consume_sync_request() -> bool:
     global _SYNC_REQUESTED  # noqa: PLW0603 - процессный флаг кооперации задач
     requested = _SYNC_REQUESTED
     _SYNC_REQUESTED = False
+    if _SYNC_EVENT is not None:
+        _SYNC_EVENT.clear()
     return requested
 
 
@@ -121,10 +141,13 @@ def sync_poll_state(view: Any) -> None:
 def reset() -> None:
     """Сбросить процессное состояние (изоляция тестов и перезапуск)."""
     global _STATUS, _RECONCILE_SECONDS, _ERROR_TYPE, _SYNC_REQUESTED  # noqa: PLW0603 - процессный статус
+    global _SYNC_EVENT, _SYNC_EVENT_LOOP  # noqa: PLW0603 - процессный флаг кооперации задач
     _STATUS = STATUS_DISABLED
     _RECONCILE_SECONDS = DEFAULT_RECONCILE_SECONDS
     _ERROR_TYPE = ''
     _SYNC_REQUESTED = False
+    _SYNC_EVENT = None
+    _SYNC_EVENT_LOOP = None
 
 
 def _validated_interval(value: float) -> float:

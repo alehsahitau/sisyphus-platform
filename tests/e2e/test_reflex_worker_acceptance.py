@@ -6,9 +6,11 @@
     3. финал и история (`app.messages`) доступны после перезагрузки страницы.
 
 Модель не вызывается: worker заменён детерминированным `FakeExecutor`.
-Тест пропускается без Docker/PostgreSQL/миграций, при живом чужом lease или занятом
-порте 8913. Простаивающий `make worker` детектируется не полностью: если он уже
-запущен, E2E может конкурировать за запуск — перед прогоном убедитесь, что worker один.
+Тест пропускается без Docker/PostgreSQL/миграций, при живом чужом lease,
+занятом порте 8913 или живом session-lock `.ui_tests/e2e.lock`; стек и
+диагностика принадлежат `tests/e2e/_harness.py`. Простаивающий `make worker`
+детектируется не полностью: если он уже запущен, E2E может конкурировать за
+запуск — перед прогоном убедитесь, что worker один.
 """
 
 from __future__ import annotations
@@ -17,18 +19,10 @@ import asyncio
 import contextlib
 import itertools
 import json
-import os
-import queue
 import re
-import shutil
-import signal
-import socket
-import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import Future
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -43,42 +37,32 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
-from src.ui_reflex.run import PREBUILT_INDEX, prebuilt_ready
+from tests.e2e import _harness
 from tests.support.visual_baseline import assert_screenshot, assert_screenshots_differ
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine, Iterator
+    import subprocess
+    from collections.abc import Coroutine, Generator
 
     from playwright.sync_api import BrowserContext
 
 pytestmark = pytest.mark.e2e
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_BASE_URL = 'http://localhost:8913'
-_E2E_USER = 'e2e-reflex-user'
-_E2E_USERNAME = 'e2e'
-_E2E_PASSWORD = 'e2e-pass'  # noqa: S105 - тестовый пароль
+_PROJECT_ROOT = _harness.PROJECT_ROOT
+_BASE_URL = _harness.BASE_URL
+_E2E_USER = _harness.E2E_USER
+_E2E_USERNAME = _harness.E2E_USERNAME
+_E2E_PASSWORD = _harness.E2E_PASSWORD
 #: Холодная prod-компиляция на NTFS занимает ~100 с; бюджет покрывает её,
 #: иначе гейт падает не по коду, а по времени сборки фронтенда.
-_SERVER_STARTUP_TIMEOUT_SEC = 300.0
-
-#: Каталог диагностики E2E (`*.log`, скриншоты и тексты упавших сценариев).
-_UI_TESTS_DIR = _PROJECT_ROOT / '.ui_tests'
-_SERVER_LOG_PATH = _UI_TESTS_DIR / 'e2e-server.log'
-_FAILURES_DIR = _UI_TESTS_DIR / 'failures'
-
-#: Входы production-сборки фронтенда: если они не новее бандла, `--prebuilt`
-#: безопасен; изменение любого файла возвращает полную сборку.
-_PREBUILT_WATCH_DIRS = ('src/ui_reflex', 'assets')
-_PREBUILT_WATCH_FILES = ('rxconfig.py', 'config/ui.toml')
-_DEFAULT_DSN = 'postgresql+asyncpg://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev'
+_SERVER_STARTUP_TIMEOUT_SEC = _harness.SERVER_STARTUP_TIMEOUT_SEC
 
 #: Вход идёт через HTTP-роут и reload: даём больше времени, чем обычной навигации.
 _LOGIN_TIMEOUT_MS = 60_000
 
 #: Проверка и инструментация Phoenix + холодные импорты LangChain на NTFS: 30 с
 #: мало, worker должен иметь тот же запас, что и Reflex-сервер.
-_WORKER_STARTUP_TIMEOUT_SEC = 120.0
+_WORKER_STARTUP_TIMEOUT_SEC = _harness.WORKER_STARTUP_TIMEOUT_SEC
 
 #: `rx.text_area(value=..., on_change=...)` — это `DebounceInput` с таймаутом
 #: 300 мс: состояние получает ввод только после паузы. Ждём этот интервал.
@@ -99,30 +83,41 @@ _FOREIGN_REVIEW_USER = 'e2e-foreign-review-user'
 _FOREIGN_REVIEW_AFTER = '{"query": "чужой запрос, который нельзя показывать"}'
 _FOREIGN_REVIEW_RATIONALE = 'чужое основание'
 
-
-def _dotenv_dsn() -> str:
-    """DSN из dotenv-файлов стенда: `environment/`, иначе legacy корневой `.env`.
-
-    E2E проверяет ту же БД, что и приложение: путь берётся у общего загрузчика,
-    а не из захардкоженного корневого файла.
-    """
-    from src.infrastructure.config.env import resolve_env_files  # noqa: PLC0415 - тяжёлый импорт не нужен модулю на уровне импорта
-    from src.infrastructure.config.secrets import decrypt_value  # noqa: PLC0415 - нужен только при чтении файла
-
-    for path in reversed(resolve_env_files()):
-        for line in path.read_text(encoding='utf-8', errors='ignore').splitlines():
-            name, separator, value = line.partition('=')
-            if separator and name.strip() == 'DATABASE_URL':
-                # Значение в файле может быть зашифровано (`enc:`): DSN нужен
-                # открытым, иначе asyncpg не разберёт строку.
-                return decrypt_value(value.strip().strip('"').strip("'"), name='DATABASE_URL')
-    return ''
+#: Удаление данных E2E-пользователя: сначала зависимые таблицы без каскада,
+#: затем runs/conversations и отдельные контуры памяти и настроек.
+_CLEANUP_USER_DELETES: tuple[str, ...] = (
+    'DELETE FROM app.user_llm_providers WHERE user_id = $1',
+    'DELETE FROM app.user_secrets WHERE user_id = $1',
+    'DELETE FROM app.user_autonomy_settings WHERE user_id = $1',
+    'DELETE FROM app.user_triggers WHERE user_id = $1',
+    'DELETE FROM app.message_feedback WHERE user_id = $1',
+    'DELETE FROM app.conversation_shares WHERE owner_user_id = $1',
+    'DELETE FROM app.notifications WHERE user_id = $1',
+    'DELETE FROM app.research_tasks WHERE user_id = $1',
+    'DELETE FROM app.goals WHERE user_id = $1',
+    'DELETE FROM app.skill_proposals WHERE user_id = $1',
+    'DELETE FROM app.skill_curation_jobs WHERE user_id = $1',
+    'DELETE FROM app.skill_curator_state WHERE user_id = $1',
+    'DELETE FROM app.steer_branch_proposals WHERE user_id = $1',
+    'DELETE FROM app.fork_groups WHERE user_id = $1',
+    'DELETE FROM app.mcp_call_events WHERE user_id = $1',
+    'DELETE FROM app.mcp_servers WHERE user_id = $1',
+    'DELETE FROM app.web_search_usage WHERE user_id = $1',
+    # Решения каскадны от proposals, отдельного user_id у них нет.
+    'DELETE FROM app.proposals WHERE user_id = $1',
+    'DELETE FROM app.runs WHERE user_id = $1',
+    'DELETE FROM app.conversations WHERE user_id = $1',
+    'DELETE FROM app.memory_curation_jobs WHERE user_id = $1',
+    'DELETE FROM app.memory_inbox WHERE user_id = $1',
+    'DELETE FROM app.memory_workspace_events WHERE user_id = $1',
+    'DELETE FROM app.memory_workspace_revisions WHERE user_id = $1',
+    'DELETE FROM app.memory_workspace_state WHERE user_id = $1',
+)
 
 
 def _plain_dsn() -> str:
-    """DSN без SQLAlchemy-драйвера."""
-    dsn = os.getenv('DATABASE_URL', '').strip() or _dotenv_dsn() or _DEFAULT_DSN
-    return dsn.replace('postgresql+asyncpg://', 'postgresql://').replace('postgresql+psycopg://', 'postgresql://')
+    """Нормализованный DSN целевой E2E-БД без fallback на dev/dotenv."""
+    return _harness.require_e2e_plain_dsn()
 
 
 def _run[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -182,34 +177,22 @@ def _foreign_worker_active() -> bool:
 
 
 def _cleanup_database() -> None:
-    """Удалить запуски, историю, память и профиль E2E-пользователя."""
+    """Удалить запуски, историю, память, цели и настройки E2E-пользователя в target-БД."""
 
     async def _clean() -> None:
         connection = await asyncpg.connect(dsn=_plain_dsn(), timeout=3.0)
         try:
-            await connection.execute('DELETE FROM app.sessions WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.message_feedback WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.user_llm_providers WHERE user_id = $1', _E2E_USER)
-            await connection.execute(
-                'DELETE FROM app.conversation_shares WHERE owner_user_id = $1',
-                _E2E_USER,
-            )
-            # Решения каскадны от proposals, отдельного user_id у них нет.
-            await connection.execute('DELETE FROM app.proposals WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.runs WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.conversations WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.memory_curation_jobs WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.memory_inbox WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.memory_workspace_events WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.memory_workspace_revisions WHERE user_id = $1', _E2E_USER)
-            await connection.execute('DELETE FROM app.memory_workspace_state WHERE user_id = $1', _E2E_USER)
-            # Настройки пользователя переживают сессии: без сброса палитра/локаль
-            # предыдущего теста меняют следующий сценарий и visual-эталон.
-            await connection.execute(
-                'UPDATE app.users SET palette = NULL, locale = $2 WHERE user_id = $1',
-                _E2E_USER,
-                'ru',
-            )
+            # Одна транзакция: сбой посреди DELETE не оставляет полусостояние.
+            async with connection.transaction():
+                await connection.execute('DELETE FROM app.sessions WHERE user_id = $1', _E2E_USER)
+                # Профиль влияет на палитру и welcome-компоновку: возвращаем поставку.
+                await connection.execute(
+                    'UPDATE app.users SET palette = NULL, locale = $2 WHERE user_id = $1',
+                    _E2E_USER,
+                    'ru',
+                )
+                for statement in _CLEANUP_USER_DELETES:
+                    await connection.execute(statement, _E2E_USER)
         finally:
             await connection.close()
 
@@ -341,7 +324,7 @@ def _latest_decision() -> dict[str, str]:
         try:
             row = await connection.fetchrow(
                 """
-                SELECT d.decision_id, d.proposal_id, d.actor_id, d.decision
+                SELECT d.decision_id, d.proposal_id, d.actor_id, d.decision, d.comment, d.edited_after_text
                 FROM app.decisions d
                 JOIN app.proposals p ON p.proposal_id = d.proposal_id
                 WHERE p.user_id = $1
@@ -454,332 +437,21 @@ def _proposal_decisions(proposal_id: str) -> int:
     return cast('int', _run_separate_loop(_fetch))
 
 
-def _port_busy(port: int) -> bool:
-    """Проверить, занят ли порт (не трогаем чужой сервер)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        return sock.connect_ex(('127.0.0.1', port)) == 0
+open_page = _harness.open_page
+open_two_pages = _harness.open_two_pages
 
 
-def _env() -> dict[str, str]:
-    """Окружение дочерних процессов: worker-режим и отдельный principal."""
-    return {
-        **os.environ,
-        'SISYPHUS_RUN_EXECUTION_MODE': 'worker',
-        # Короткий lease ускоряет кооперативную отмену: worker проверяет флаг
-        # отмены на каждом heartbeat (lease/3), а не ждёт 10 секунд.
-        'SISYPHUS_WORKER_LEASE_SECONDS': '6',
-        # Файловая память в E2E не активна: честный disabled-экран не требует S3.
-        'FILE_MEMORY_ENABLED': 'false',
-        'SISYPHUS_REFLEX_USER_ID': _E2E_USER,
-        'SISYPHUS_BOOTSTRAP_USERNAME': _E2E_USERNAME,
-        'SISYPHUS_BOOTSTRAP_PASSWORD': _E2E_PASSWORD,
-        'SISYPHUS_BOOTSTRAP_USER_ID': _E2E_USER,
-        'PYTHONIOENCODING': 'utf-8',
-        'PYTHONUNBUFFERED': '1',
-    }
+def _open_chat(page: Page) -> None:
+    """Перейти в «Чат» и дождаться монтирования панели чата, а не старого композера."""
+    _nav(page, 'chat').click()
+    expect(page).to_have_url(f'{_BASE_URL}/chat')
+    expect(page.locator('[data-chat-panel] [data-chat-input]')).to_be_visible()
 
 
-def _spawn(module: str, *args: str) -> subprocess.Popen[str]:
-    """Запустить модуль отдельным процессом с общим окружением."""
-    return subprocess.Popen(  # noqa: S603 - модуль задаёт сам тест, ввод пользователя не участвует
-        [sys.executable, '-m', module, *args],
-        cwd=_PROJECT_ROOT,
-        env=_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        start_new_session=os.name != 'nt',
-    )
-
-
-_SERVER_LOG: list[str] = []
-
-
-def _frontend_newer_than_bundle() -> bool:
-    """Есть ли входы фронтенда новее production-бандла (нужна пересборка)."""
-    index = _PROJECT_ROOT / PREBUILT_INDEX
-    bundle_mtime = index.stat().st_mtime
-    watched: list[Path] = [
-        _PROJECT_ROOT / relative for relative in _PREBUILT_WATCH_FILES if (_PROJECT_ROOT / relative).is_file()
-    ]
-    for relative in _PREBUILT_WATCH_DIRS:
-        root = _PROJECT_ROOT / relative
-        if root.is_dir():
-            watched.extend(path for path in root.rglob('*') if path.is_file() and '__pycache__' not in path.parts)
-    return any(path.stat().st_mtime > bundle_mtime for path in watched)
-
-
-def _use_prebuilt_frontend() -> bool:
-    """Можно ли поднять E2E на готовом бандле без повторного build."""
-    if os.getenv('SISYPHUS_E2E_REBUILD', '').strip().lower() in {'1', 'true', 'yes'}:
-        return False
-    if not prebuilt_ready(_PROJECT_ROOT):
-        return False
-    return not _frontend_newer_than_bundle()
-
-
-def _drain_output(
-    proc: subprocess.Popen[str],
-    *,
-    sink: list[str] | None = None,
-    log_path: Path | None = None,
-) -> None:
-    """Читать stdout процесса в фоне, чтобы pipe не заполнился и не блокировал сервер."""
-    if proc.stdout is None:
-        return
-    stream = proc.stdout
-    target = sink if sink is not None else _SERVER_LOG
-    if sink is None:
-        target.clear()
-    destination = log_path if log_path is not None else (_SERVER_LOG_PATH if sink is None else None)
-    handle = None
-    if destination is not None:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        handle = destination.open('w', encoding='utf-8', errors='replace')
-
-    def _reader() -> None:
-        try:
-            for line in stream:
-                target.append(line)
-                if len(target) > 2000:
-                    del target[:1000]
-                if handle is not None:
-                    handle.write(line)
-                    handle.flush()
-        finally:
-            if handle is not None:
-                handle.write(
-                    f'\n[e2e] stdout closed at {time.strftime("%Y-%m-%d %H:%M:%S")} returncode={proc.poll()}\n'
-                )
-                handle.close()
-
-    threading.Thread(target=_reader, daemon=True).start()
-
-
-def _save_failure_artifacts(pages: list[Page], errors: list[list[str]]) -> None:
-    """Сохранить скриншот, URL и console-ошибки страниц упавшего сценария."""
-    current = os.environ.get('PYTEST_CURRENT_TEST', 'unknown').split(' (', 1)[0]
-    safe = re.sub(r'[^A-Za-z0-9_.-]+', '_', current.rsplit('::', 1)[-1])[:120] or 'test'
-    _FAILURES_DIR.mkdir(parents=True, exist_ok=True)
-    exc_type, exc, _tb = sys.exc_info()
-    header = [
-        f'test: {current}',
-        f'error: {exc_type.__name__ if exc_type else "none"}: {exc}' if exc else 'error: unknown',
-        f'server_log: {_SERVER_LOG_PATH}',
-        '',
-    ]
-    for index, (page, sink) in enumerate(zip(pages, errors, strict=False)):
-        suffix = f'-{index + 1}' if len(pages) > 1 else ''
-        shot = _FAILURES_DIR / f'{safe}{suffix}.png'
-        with contextlib.suppress(Exception):
-            page.screenshot(path=str(shot), full_page=False, animations='disabled')
-        lines = [*header, f'page: {index + 1}']
-        with contextlib.suppress(Exception):
-            lines.append(f'url: {page.url}')
-        with contextlib.suppress(Exception):
-            lines.append(f'title: {page.title()}')
-        lines.append(f'screenshot: {shot}')
-        lines.append('console_errors:')
-        lines.extend(f'  - {item}' for item in sink)
-        (_FAILURES_DIR / f'{safe}{suffix}.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-
-
-def _close_browser(browser: Any, pages: list[Page], errors: list[list[str]]) -> None:
-    """Закрыть браузер; при активном исключении снять артефакты падения."""
-    try:
-        if sys.exc_info()[0] is not None:
-            with contextlib.suppress(Exception):
-                _save_failure_artifacts(pages, errors)
-    finally:
-        with contextlib.suppress(Exception):
-            browser.close()
-
-
-class _BrowserHandle:
-    """Прокси браузера: `close()` в `finally` сохраняет артефакты при падении теста."""
-
-    def __init__(self, browser: Any, pages: list[Page], errors: list[list[str]]) -> None:
-        self._browser = browser
-        self._pages = pages
-        self._errors = errors
-
-    def close(self) -> None:
-        _close_browser(self._browser, self._pages, self._errors)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._browser, name)
-
-
-def _wait_http_ready(proc: subprocess.Popen[str]) -> None:
-    """Дождаться готовности Reflex-сервера или упасть с его логом."""
-    deadline = time.monotonic() + _SERVER_STARTUP_TIMEOUT_SEC
-    with httpx.Client(timeout=2.0, follow_redirects=True) as client:
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                output = ''.join(_SERVER_LOG[-200:])
-                raise AssertionError(f'Reflex-сервер завершился (лог: {_SERVER_LOG_PATH}): {output[-2000:]}')
-            try:
-                if client.get(_BASE_URL).status_code == 200:
-                    return
-            except httpx.HTTPError:
-                pass
-            time.sleep(0.5)
-    output = ''.join(_SERVER_LOG[-200:])
-    raise AssertionError(
-        f'Reflex-сервер не поднялся за {_SERVER_STARTUP_TIMEOUT_SEC:.0f} с (лог: {_SERVER_LOG_PATH}): {output[-2000:]}'
-    )
-
-
-def _wait_worker_ready(proc: subprocess.Popen[str]) -> None:
-    """Дождаться строки о запуске worker'а (лог читается фоновым потоком)."""
-    lines: queue.Queue[str] = queue.Queue()
-    collected: list[str] = []
-
-    def _drain() -> None:
-        if proc.stdout is None:
-            return
-        for line in proc.stdout:
-            lines.put(line)
-
-    threading.Thread(target=_drain, daemon=True).start()
-    deadline = time.monotonic() + _WORKER_STARTUP_TIMEOUT_SEC
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            while not lines.empty():
-                collected.append(lines.get_nowait())
-            raise AssertionError(f'E2E worker завершился: {"".join(collected)[-2000:]}')
-        try:
-            line = lines.get(timeout=0.5)
-        except queue.Empty:
-            continue
-        collected.append(line)
-        if 'durable worker' in line:
-            return
-    raise AssertionError(f'E2E worker не стартовал: {"".join(collected)[-2000:]}')
-
-
-def _kill_port_listener() -> None:
-    """Добить осиротевший uvicorn на порту E2E-стенда.
-
-    `taskkill /T` не всегда успевает за ребёнком `reflex run`: процесс может
-    пережить родителя и занять порт. Порт проверяется до старта, поэтому любой
-    слушатель после teardown — наш.
-    """
-    if os.name != 'nt':
-        return
-    netstat = shutil.which('netstat') or 'netstat'
-    # Вывод `netstat` — в консольной кодировке Windows, а не в UTF-8: без явной
-    # пары `encoding`/`errors` чтение потока падает в фоновом reader-потоке, и
-    # `stdout` приходит пустым — осиротевший uvicorn остался бы на порту.
-    listing = subprocess.run(  # noqa: S603 - фиксированные аргументы
-        [netstat, '-ano'],
-        capture_output=True,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        check=False,
-    ).stdout
-    for line in listing.splitlines():
-        parts = line.split()
-        if len(parts) < 5 or not parts[1].endswith(':8913') or parts[3] != 'LISTENING':
-            continue
-        with contextlib.suppress(OSError):
-            taskkill = shutil.which('taskkill') or 'taskkill'
-            subprocess.run(  # noqa: S603 - pid из системного netstat
-                [taskkill, '/F', '/PID', parts[4]],
-                capture_output=True,
-                check=False,
-            )
-
-
-def _signal_process_group(pid: int, *, hard: bool = False) -> None:
-    """Послать сигнал группе процессов; на Windows групп нет.
-
-    Имена резолвятся `getattr`: typeshed объявляет `os.killpg` и
-    `signal.SIGKILL` только для POSIX. Прямое обращение требует подавления
-    `attr-defined`, а линтер Linux-гейта считает его неиспользуемым.
-    """
-    killpg = getattr(os, 'killpg', None)
-    getpgid = getattr(os, 'getpgid', None)
-    sig = getattr(signal, 'SIGKILL' if hard else 'SIGTERM', None)
-    if killpg is None or getpgid is None or sig is None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        killpg(getpgid(pid), sig)
-
-
-def _stop(proc: subprocess.Popen[str] | None) -> None:
-    """Остановить процесс вместе с дочерними (`reflex run` порождает uvicorn)."""
-    if proc is None or proc.poll() is not None:
-        return
-    if os.name == 'nt':
-        # `python -m src.ui_reflex.run` — обёртка над `reflex run`: terminate убил бы
-        # только её, оставив uvicorn держать порт 8913.
-        subprocess.run(  # noqa: S603 - pid получен от собственного процесса
-            ['taskkill', '/F', '/T', '/PID', str(proc.pid)],  # noqa: S607 - системная утилита Windows
-            capture_output=True,
-            check=False,
-        )
-    else:
-        _signal_process_group(proc.pid)
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        if os.name != 'nt':
-            _signal_process_group(proc.pid, hard=True)
-        proc.kill()
-        proc.wait(timeout=10)
-
-
-def _start_ui_server() -> subprocess.Popen[str]:
-    """Поднять UI: готовый бандл (`--prebuilt`), если он свежий, иначе полный `reflex run`."""
-    if _use_prebuilt_frontend():
-        return _spawn('src.ui_reflex.run', '--prebuilt')
-    return _spawn('src.ui_reflex.run')
-
-
-@pytest.fixture(scope='session')
-def stack() -> Iterator[subprocess.Popen[str]]:
-    """Поднять Reflex-сервер и fake worker один раз на сессию; убрать за собой.
-
-    Сервер и worker не зависят от данных конкретного сценария, поэтому
-    перезапускать их на каждый тест — это 13 одинаковых стартов (больше десяти
-    минут прогона). Изоляция обеспечивается `reset_data`: он чистит строки
-    E2E-пользователя перед каждым тестом, а браузерный контекст создаётся
-    заново.
-    """
-    if not _schema_ready():
-        pytest.skip('PostgreSQL/миграции истории недоступны (нужен make db-setup)')
-    if _foreign_worker_active():
-        pytest.skip('Активен другой durable worker: остановите его, чтобы E2E не конкурировал')
-    if _port_busy(8913):
-        pytest.skip('Порт 8913 занят: остановите запущенный Reflex и повторите')
-
-    _cleanup_database()
-    server: subprocess.Popen[str] | None = None
-    worker: subprocess.Popen[str] | None = None
-    try:
-        server = _start_ui_server()
-        _drain_output(server, log_path=_SERVER_LOG_PATH)
-        _wait_http_ready(server)
-        worker = _spawn('tests.e2e._fake_worker')
-        _wait_worker_ready(worker)
-        yield worker
-    finally:
-        _stop(worker)
-        _stop(server)
-        # Осиротевший backend занял бы порт для следующего прогона.
-        _kill_port_listener()
-        _cleanup_database()
-
-
-@pytest.fixture(autouse=True)
-def reset_data(stack: subprocess.Popen[str]) -> None:
-    """Очистить данные E2E-пользователя перед сценарием, не перезапуская стек."""
-    del stack
-    _cleanup_database()
+def _wait_turn_done(page: Page) -> None:
+    """Дождаться терминального завершения хода: слот снова показывает отправку."""
+    expect(page.locator('[data-composer-dock] [data-action="send"]')).to_be_visible(timeout=60_000)
+    expect(page.locator('[data-status-badge]')).not_to_contain_text('выполняется')
 
 
 def _composer(page: Page) -> Locator:
@@ -1058,8 +730,8 @@ def _assert_activity_block(page: Page) -> None:
     assert details.evaluate('(el) => el.open') is True
     # Раскрытие показывает именно шаги: строка адресуема `data-step`.
     expect(details.locator('[data-step]')).to_have_count(1)
-    expect(details.get_by_text('Поиск в памяти завершён', exact=False).first).to_be_visible()
-    details.get_by_text('Поиск в памяти завершён', exact=False).first.click()
+    expect(details.get_by_text('Искал в памяти: „проверка действий“', exact=False).first).to_be_visible()
+    details.get_by_text('Искал в памяти: „проверка действий“', exact=False).first.click()
     expect(details.get_by_text('проверка действий', exact=False).first).to_be_visible()
     expect(details.get_by_text('Найдено 2 подтверждённые записи.', exact=False).first).to_be_visible()
     overflow = page.evaluate(
@@ -1087,7 +759,8 @@ def _assert_activity_block(page: Page) -> None:
         }"""
     ), 'вопрос пользователя должен стоять до шагов'
 
-    _send_message(page, f'tool-error: проверка ошибки {int(time.time())}')
+    error_prompt = f'tool-error: проверка ошибки {int(time.time())}'
+    _send_message(page, error_prompt)
     # Новый ход не закрывает прошлую группу: шаги первого хода остаются на месте.
     expect(groups).to_have_count(baseline + 2)
     first_run_id = groups.nth(baseline).get_attribute('data-run-id')
@@ -1105,6 +778,30 @@ def _assert_activity_block(page: Page) -> None:
     page.keyboard.press('Enter')
     assert last_details.evaluate('(el) => el.open') is True
     assert details.evaluate('(el) => el.open') is first_open_before
+    expect(page.get_by_text(f'e2e-ответ: {error_prompt}', exact=False)).to_be_visible()
+
+    # Полный след: длинный запуск держит окно 8 строк и раскрывает все по кнопке.
+    _assert_activity_full_trace(page, groups, baseline=baseline)
+
+
+def _assert_activity_full_trace(page: Page, groups: Locator, *, baseline: int) -> None:
+    """Длинный запуск держит окно 8 строк и раскрывает весь след по кнопке."""
+    many_prompt = f'tools-many: полный след {int(time.time())}'
+    _send_message(page, many_prompt)
+    expect(page.get_by_text(f'e2e-ответ: {many_prompt}', exact=False)).to_be_visible()
+    expect(groups).to_have_count(baseline + 3)
+    many_run_id = groups.last.get_attribute('data-run-id')
+    many_details = page.locator(f'[id="activity-details-{many_run_id}"]')
+    groups.last.focus()
+    page.keyboard.press('Enter')
+    expect(many_details.locator('[data-step]')).to_have_count(8)
+    full_button = many_details.locator('[data-action="show-full-activity"]')
+    expect(full_button).to_be_visible()
+    expect(full_button).to_contain_text('Показать все шаги (10)')
+    full_button.click()
+    expect(many_details.locator('[data-step]')).to_have_count(10, timeout=20_000)
+    expect(many_details.get_by_text('Искал в памяти: „запрос 1“', exact=False).first).to_be_visible()
+    expect(many_details.locator('[data-action="collapse-activity-full"]')).to_be_visible()
 
 
 def _nav(page: Page, section: str) -> Locator:
@@ -1313,8 +1010,9 @@ def _assert_chat_deep_link(page: Page, *, prompt: str, answer: str) -> None:
     conversation_id = _current_conversation_id(page)
     assert conversation_id
     page.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
-    expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
-    expect(page.get_by_text(answer, exact=False)).to_be_visible()
+    transcript = page.locator('[data-transcript="true"]')
+    expect(transcript.get_by_text(prompt, exact=True).first).to_be_visible()
+    expect(transcript.get_by_text(answer, exact=False)).to_be_visible()
 
     page.goto(f'{_BASE_URL}/chat/unknown-conversation', wait_until='domcontentloaded')
     expect(page).to_have_url(f'{_BASE_URL}/history')
@@ -1754,6 +1452,17 @@ def _assert_hitl_decision(page: Page, *, decision: str) -> None:
     action_button = card.get_by_role('button', name=action, exact=True)
     _assert_approval_geometry(card, action_button)
     action_button.click()
+    if not approved:
+        # HITL 2.0: отклонение раскрывает inline-подтверждение с необязательной
+        # причиной; само решение записывается только подтверждающей кнопкой.
+        panel = card.locator('[data-approval-reject="true"]')
+        expect(panel).to_be_visible()
+        confirm = panel.locator('[data-approval-action="reject-confirm"]')
+        expect(confirm).to_be_visible()
+        confirm_box = confirm.bounding_box()
+        assert confirm_box is not None
+        assert confirm_box['height'] >= 44, confirm_box
+        confirm.click()
 
     # Решение показывается квитанцией в ленте и продолжением запуска, а не
     # дублирующим верхним баннером (особенно зелёным при отказе).
@@ -1849,40 +1558,6 @@ def _assert_chat_welcome_visual_modes(page: Page) -> None:
     _assert_color_mode(page, 'light')
 
 
-def _open_two_pages(playwright: Any) -> tuple[Any, Page, Page, list[str], list[str]]:
-    """Открыть два независимых контекста: сессии и вкладки не делят состояние."""
-    browser = playwright.chromium.launch()
-    pages: list[Page] = []
-    errors: list[list[str]] = []
-    for _ in range(2):
-        context = browser.new_context()
-        page = context.new_page()
-        page.set_default_timeout(45_000)
-        console_errors: list[str] = []
-        page.on(
-            'console',
-            lambda message, sink=console_errors: sink.append(message.text) if message.type == 'error' else None,
-        )
-        page.on('pageerror', lambda error, sink=console_errors: sink.append(str(error)))
-        pages.append(page)
-        errors.append(console_errors)
-    guarded = _BrowserHandle(browser, pages, errors)
-    return guarded, pages[0], pages[1], errors[0], errors[1]
-
-
-def _open_page(playwright: Any) -> tuple[Any, Any, Any, list[str]]:
-    """Открыть браузер, контекст и страницу с журналом console/page errors."""
-    browser = playwright.chromium.launch()
-    context = browser.new_context()
-    page = context.new_page()
-    page.set_default_timeout(45_000)
-    console_errors: list[str] = []
-    page.on('console', lambda message: console_errors.append(message.text) if message.type == 'error' else None)
-    page.on('pageerror', lambda error: console_errors.append(str(error)))
-    guarded = _BrowserHandle(browser, [page], [console_errors])
-    return guarded, context, page, console_errors
-
-
 @pytest.mark.visual
 def test_visual_baselines_light_and_dark(stack: subprocess.Popen[str]) -> None:
     """Скриншоты входа и welcome-чата в обеих темах против записанных baseline.
@@ -1892,35 +1567,27 @@ def test_visual_baselines_light_and_dark(stack: subprocess.Popen[str]) -> None:
     функциональные проверки входа и навигации.
     """
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _assert_login_visual_modes(page)
-            _login(page)
-            _assert_chat_welcome_visual_modes(page)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _assert_login_visual_modes(page)
+        _login(page)
+        _assert_chat_welcome_visual_modes(page)
+        assert not console_errors, console_errors[:5]
 
 
 def test_login_theme_shortcuts_and_navigation(stack: subprocess.Popen[str]) -> None:
     """Вход, семантические токены, горячие клавиши, deep links и навигация."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_tokens_resolved(page)
-            _assert_shortcuts(page)
-            _assert_nav_geometry(page)
-            _assert_section_deep_links(page)
-            _assert_navigation_links(page)
-            _assert_mobile_navigation(page)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_tokens_resolved(page)
+        _assert_shortcuts(page)
+        _assert_nav_geometry(page)
+        _assert_section_deep_links(page)
+        _assert_navigation_links(page)
+        _assert_mobile_navigation(page)
+        assert not console_errors, console_errors[:5]
 
 
 def test_worker_mode_streams_answer_and_restores_history(stack: subprocess.Popen[str]) -> None:
@@ -1929,33 +1596,33 @@ def test_worker_mode_streams_answer_and_restores_history(stack: subprocess.Popen
     prompt = f'tool: Покажи профиль e2e-worker-{int(time.time())}'
     answer = f'e2e-ответ: {prompt}'
 
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            _assert_composer_enter_semantics(page)
-            _send_message(page, prompt)
-            expect(page.get_by_text(answer, exact=False)).to_be_visible()
-            expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        _assert_composer_enter_semantics(page)
+        _wait_turn_done(page)
+        _send_message(page, prompt)
+        expect(page.get_by_text(answer, exact=False)).to_be_visible()
+        _wait_turn_done(page)
+        transcript = page.locator('[data-transcript="true"]')
+        expect(transcript.get_by_text(prompt, exact=True).first).to_be_visible()
 
-            page.reload(wait_until='domcontentloaded')
-            _nav(page, 'chat').click()
-            expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
-            _transcript(page).get_by_text(prompt, exact=True).first.click()
-            expect(_transcript(page).get_by_text(prompt, exact=True).first).to_be_visible()
-            expect(page.get_by_text(answer, exact=False)).to_be_visible()
-            # Шаги последнего завершённого хода восстанавливаются из журнала
-            # после reload, а не исчезают вместе с live-проекцией.
-            expect(page.locator('[data-transcript] [data-activity="true"]')).to_have_count(1)
+        page.reload(wait_until='domcontentloaded')
+        _nav(page, 'chat').click()
+        transcript = page.locator('[data-transcript="true"]')
+        expect(transcript.get_by_text(prompt, exact=True).first).to_be_visible()
+        transcript.get_by_text(prompt, exact=True).first.click()
+        expect(transcript.get_by_text(prompt, exact=True).first).to_be_visible()
+        expect(page.get_by_text(answer, exact=False)).to_be_visible()
+        # Шаги последнего завершённого хода восстанавливаются из журнала
+        # после reload, а не исчезают вместе с live-проекцией.
+        expect(page.locator('[data-transcript] [data-activity="true"]')).to_have_count(1)
 
-            _assert_feedback(page)
-            _assert_chat_composer_pinned(page)
-            _assert_activity_block(page)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        _assert_feedback(page)
+        _assert_chat_composer_pinned(page)
+        _assert_activity_block(page)
+        assert not console_errors, console_errors[:5]
 
 
 def test_share_capability_and_chat_deep_link(stack: subprocess.Popen[str]) -> None:
@@ -1964,20 +1631,112 @@ def test_share_capability_and_chat_deep_link(stack: subprocess.Popen[str]) -> No
     prompt = f'Поделись разговором e2e-share-{int(time.time())}'
     answer = f'e2e-ответ: {prompt}'
 
-    with sync_playwright() as playwright:
-        browser, context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            _send_message(page, prompt)
-            expect(page.get_by_text(answer, exact=False)).to_be_visible()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        _send_message(page, prompt)
+        expect(page.get_by_text(answer, exact=False)).to_be_visible()
 
-            _assert_share_flow(page, context, prompt=prompt, answer=answer)
-            _assert_chat_deep_link(page, prompt=prompt, answer=answer)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        _assert_share_flow(page, context, prompt=prompt, answer=answer)
+        _assert_chat_deep_link(page, prompt=prompt, answer=answer)
+        assert not console_errors, console_errors[:5]
+
+
+def test_rewrite_last_message_creates_branch_and_preserves_original(  # noqa: PLR0915 - линейный e2e-сценарий
+    stack: subprocess.Popen[str],
+) -> None:
+    """Rewrite последней реплики открывает новую ветку; исходный разговор остаётся в истории."""
+    del stack
+    first_prompt = f'первый вопрос e2e-rewrite-{int(time.time())}'
+    prompt = f'второй вопрос e2e-rewrite-{int(time.time())}'
+    new_text = f'исправленный вопрос e2e-rewrite-{int(time.time())}'
+
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        _send_message(page, first_prompt)
+        expect(page.get_by_text(f'e2e-ответ: {first_prompt}', exact=False)).to_be_visible()
+        _send_message(page, prompt)
+        expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible()
+        expect(page).to_have_url(re.compile(rf'{re.escape(_BASE_URL)}/chat/[0-9a-f]{{32}}'))
+        original_url = page.url
+
+        rewrite = page.locator('[data-answer-action="rewrite"]')
+        expect(rewrite).to_have_count(1)
+        rewrite.click()
+        dialog = page.locator('[data-rewrite-dialog="true"]')
+        expect(dialog).to_be_visible()
+        page.keyboard.press('Escape')
+        expect(dialog).to_have_count(0)
+        page.wait_for_function(
+            "() => document.activeElement?.getAttribute('data-answer-action') === 'rewrite'",
+            timeout=5_000,
+        )
+        rewrite.click()
+        expect(dialog).to_be_visible()
+        expect(dialog.get_by_text('Создаётся новая ветка', exact=False)).to_be_visible()
+        rewrite_input = page.locator('[data-rewrite-input="true"]')
+        expect(rewrite_input).to_have_value(prompt)
+        rewrite_input.fill(new_text)
+        page.wait_for_timeout(_COMPOSER_DEBOUNCE_MS + 100)
+        expect(rewrite_input).to_have_value(new_text)
+        submit = page.locator('[data-rewrite-action="submit"]')
+        expect(submit).to_be_enabled()
+        submit.click()
+
+        expect(page.get_by_text(f'e2e-ответ: {new_text}', exact=False)).to_be_visible(timeout=60_000)
+        expect(page).to_have_url(re.compile(rf'{re.escape(_BASE_URL)}/chat/[0-9a-f]{{32}}'))
+        assert page.url != original_url
+        card = page.locator('[data-branch-card="true"]')
+        expect(card).to_be_visible()
+        expect(card).to_contain_text(prompt, timeout=10_000)
+        transcript = _transcript(page)
+        user_messages = transcript.locator('[data-message="user"]')
+        assistant_messages = transcript.locator('[data-message="assistant"]')
+        expect(user_messages).to_have_count(1)
+        expect(user_messages.get_by_text(new_text, exact=True)).to_be_visible()
+        expect(user_messages.get_by_text(first_prompt, exact=True)).to_have_count(0)
+        expect(assistant_messages.get_by_text(f'e2e-ответ: {first_prompt}', exact=False)).to_have_count(0)
+        expect(assistant_messages.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_have_count(0)
+        branch_url = page.url
+
+        page.reload(wait_until='domcontentloaded')
+        expect(page).to_have_url(branch_url)
+        branch_card = page.locator('[data-branch-card="true"]')
+        expect(branch_card).to_be_visible()
+        expect(branch_card).to_contain_text(prompt, timeout=10_000)
+        expect(branch_card.get_by_text('2 сообщ.', exact=False)).to_be_visible()
+        branch_transcript = _transcript(page)
+        expect(branch_transcript.get_by_text(new_text, exact=True).first).to_be_visible()
+        expect(branch_transcript.get_by_text(f'e2e-ответ: {new_text}', exact=False)).to_be_visible()
+
+        page.goto(original_url, wait_until='domcontentloaded')
+        original_transcript = _transcript(page)
+        expect(original_transcript.get_by_text(first_prompt, exact=True).first).to_be_visible()
+        expect(original_transcript.get_by_text(prompt, exact=True).first).to_be_visible()
+        expect(original_transcript.get_by_text(f'e2e-ответ: {first_prompt}', exact=False)).to_be_visible()
+        expect(original_transcript.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible()
+        expect(original_transcript.get_by_text(new_text, exact=True)).to_have_count(0)
+        assert not console_errors, console_errors[:5]
+
+
+def test_rewrite_action_hides_while_run_is_active(stack: subprocess.Popen[str]) -> None:
+    """Во время активного запуска кнопки переписывания нет."""
+    del stack
+    prompt = f'slow: e2e-rewrite-active-{int(time.time())}'
+
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        _send_message(page, prompt)
+        expect(page.get_by_text('работа ещё идёт', exact=False)).to_be_visible()
+        expect(page.locator('[data-answer-action="rewrite"]')).to_have_count(0)
+        _cancel_run(page).click()
+        expect(page.locator('[data-terminal-status="cancelled"]').first).to_be_visible(timeout=30_000)
+        assert not console_errors, console_errors[:5]
 
 
 def _live_marker(page: Page) -> None:
@@ -1997,19 +1756,24 @@ def _login_both(pages: tuple[Page, Page]) -> None:
         _login(page)
 
 
-def _open_live_pair(playwright: Any, *, prompt: str) -> tuple[Any, Page, Page, list[str], list[str], str]:
+@contextlib.contextmanager
+def _open_live_pair(
+    playwright: Any,
+    *,
+    prompt: str,
+) -> Generator[tuple[Any, Page, Page, list[str], list[str], str]]:
     """Приготовить два окна: B создаёт разговор, A открывает его по URL."""
-    browser, page_b, page_a, errors_b, errors_a = _open_two_pages(playwright)
-    _login_both((page_b, page_a))
-    _nav(page_b, 'chat').click()
-    _send_message(page_b, prompt)
-    expect(page_b.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible(timeout=60_000)
-    conversation_id = _current_conversation_id(page_b)
-    assert conversation_id, 'разговор не закреплён в URL'
-    page_a.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
-    expect(_transcript(page_a).get_by_text(prompt, exact=True).first).to_be_visible(timeout=60_000)
-    _live_marker(page_a)
-    return browser, page_b, page_a, errors_b, errors_a, conversation_id
+    with open_two_pages(playwright) as (browser, page_b, page_a, errors_b, errors_a):
+        _login_both((page_b, page_a))
+        _nav(page_b, 'chat').click()
+        _send_message(page_b, prompt)
+        expect(page_b.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible(timeout=60_000)
+        conversation_id = _current_conversation_id(page_b)
+        assert conversation_id, 'разговор не закреплён в URL'
+        page_a.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
+        expect(_transcript(page_a).get_by_text(prompt, exact=True).first).to_be_visible(timeout=60_000)
+        _live_marker(page_a)
+        yield browser, page_b, page_a, errors_b, errors_a, conversation_id
 
 
 def test_second_window_turn_and_answer_appear_without_reload(stack: subprocess.Popen[str]) -> None:
@@ -2023,19 +1787,19 @@ def test_second_window_turn_and_answer_appear_without_reload(stack: subprocess.P
     second = f'e2e-live-second-{int(time.time())}'
     answer = f'e2e-ответ: {second}'
 
-    with sync_playwright() as playwright:
-        browser, page_b, page_a, errors_b, errors_a, _conversation_id = _open_live_pair(playwright, prompt=first)
-        try:
-            _send_message(page_b, second)
+    with (
+        sync_playwright() as playwright,
+        _open_live_pair(playwright, prompt=first) as (_browser, page_b, page_a, errors_b, errors_a, _conversation_id),
+    ):
+        _send_message(page_b, second)
 
-            expect(_transcript(page_a).get_by_text(second, exact=True).first).to_be_visible(timeout=60_000)
-            expect(page_a.get_by_text(answer, exact=False)).to_be_visible(timeout=60_000)
-            _assert_no_reload(page_a)
-            expect(page_a.locator('[data-connection-badge]')).to_have_count(0)
-            assert not errors_a, errors_a[:5]
-            assert not errors_b, errors_b[:5]
-        finally:
-            browser.close()
+        transcript = page_a.locator('[data-transcript="true"]')
+        expect(transcript.get_by_text(second, exact=True).first).to_be_visible(timeout=60_000)
+        expect(transcript.get_by_text(answer, exact=False)).to_be_visible(timeout=60_000)
+        _assert_no_reload(page_a)
+        expect(page_a.locator('[data-connection-badge]')).to_have_count(0)
+        assert not errors_a, errors_a[:5]
+        assert not errors_b, errors_b[:5]
 
 
 def test_second_window_streams_slow_run_without_reload(stack: subprocess.Popen[str]) -> None:
@@ -2048,21 +1812,20 @@ def test_second_window_streams_slow_run_without_reload(stack: subprocess.Popen[s
     prompt = f'slow: второй клиент {int(time.time())}'
     answer = f'e2e-ответ: {prompt}'
 
-    with sync_playwright() as playwright:
-        browser, page_b, page_a, errors_b, errors_a, _conversation_id = _open_live_pair(
+    with (
+        sync_playwright() as playwright,
+        _open_live_pair(
             playwright,
             prompt=f'e2e-live-base-{int(time.time())}',
-        )
-        try:
-            _send_message(page_b, prompt)
+        ) as (_browser, page_b, page_a, errors_b, errors_a, _conversation_id),
+    ):
+        _send_message(page_b, prompt)
 
-            expect(page_a.get_by_text('e2e-медленный ответ', exact=False)).to_be_visible(timeout=60_000)
-            expect(page_a.get_by_text(answer, exact=False)).to_be_visible(timeout=90_000)
-            _assert_no_reload(page_a)
-            assert not errors_a, errors_a[:5]
-            assert not errors_b, errors_b[:5]
-        finally:
-            browser.close()
+        expect(page_a.get_by_text('e2e-медленный ответ', exact=False)).to_be_visible(timeout=60_000)
+        expect(page_a.get_by_text(answer, exact=False)).to_be_visible(timeout=90_000)
+        _assert_no_reload(page_a)
+        assert not errors_a, errors_a[:5]
+        assert not errors_b, errors_b[:5]
 
 
 def test_second_window_approve_updates_first_window_card(stack: subprocess.Popen[str]) -> None:
@@ -2074,39 +1837,35 @@ def test_second_window_approve_updates_first_window_card(stack: subprocess.Popen
     del stack
     prompt = f'hitl: синхронизация карточки {int(time.time() * 1000)}'
 
-    with sync_playwright() as playwright:
-        browser, page_b, page_a, errors_b, errors_a = _open_two_pages(playwright)
-        try:
-            _login_both((page_b, page_a))
-            _nav(page_b, 'chat').click()
-            _send_message(page_b, prompt)
-            expect(page_b.get_by_text('Требуется подтверждение', exact=True)).to_be_visible(timeout=60_000)
-            conversation_id = _current_conversation_id(page_b)
-            assert conversation_id, 'разговор не закреплён в URL'
+    with sync_playwright() as playwright, open_two_pages(playwright) as (_browser, page_b, page_a, errors_b, errors_a):
+        _login_both((page_b, page_a))
+        _nav(page_b, 'chat').click()
+        _send_message(page_b, prompt)
+        expect(page_b.get_by_text('Требуется подтверждение', exact=True)).to_be_visible(timeout=60_000)
+        conversation_id = _current_conversation_id(page_b)
+        assert conversation_id, 'разговор не закреплён в URL'
 
-            page_a.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
-            dock = page_a.locator('[data-approvals="true"]')
-            expect(dock).to_be_visible(timeout=60_000)
-            expect(dock.get_by_text(_HITL_TOOL, exact=False).first).to_be_visible()
-            expect(dock.get_by_text(_HITL_ARG_VALUE, exact=False)).to_be_visible()
-            _live_marker(page_a)
+        page_a.goto(f'{_BASE_URL}/chat/{conversation_id}', wait_until='domcontentloaded')
+        dock = page_a.locator('[data-approvals="true"]')
+        expect(dock).to_be_visible(timeout=60_000)
+        expect(dock.get_by_text(_HITL_TOOL, exact=False).first).to_be_visible()
+        expect(dock.get_by_text(_HITL_ARG_VALUE, exact=False)).to_be_visible()
+        _live_marker(page_a)
 
-            page_b.locator('[data-approvals="true"]').get_by_role('button', name='Подтвердить', exact=True).click()
+        page_b.locator('[data-approvals="true"]').get_by_role('button', name='Подтвердить', exact=True).click()
 
-            expect(dock).to_have_count(0, timeout=60_000)
-            expect(
-                page_a.get_by_text('e2e-hitl: продолжение завершено: approve', exact=True),
-            ).to_be_visible(timeout=60_000)
-            expect(page_a.locator('[data-status-badge]').get_by_text('завершён', exact=True)).to_be_visible()
-            _assert_no_reload(page_a)
+        expect(dock).to_have_count(0, timeout=60_000)
+        expect(
+            page_a.get_by_text('e2e-hitl: продолжение завершено: approve', exact=True),
+        ).to_be_visible(timeout=60_000)
+        expect(page_a.locator('[data-status-badge]').get_by_text('завершён', exact=True)).to_be_visible()
+        _assert_no_reload(page_a)
 
-            proposal = _latest_proposal()
-            assert proposal, 'предложение HITL не сохранилось'
-            assert _proposal_status_by_id(proposal['proposal_id']) == 'approved'
-            assert not errors_a, errors_a[:5]
-            assert not errors_b, errors_b[:5]
-        finally:
-            browser.close()
+        proposal = _latest_proposal()
+        assert proposal, 'предложение HITL не сохранилось'
+        assert _proposal_status_by_id(proposal['proposal_id']) == 'approved'
+        assert not errors_a, errors_a[:5]
+        assert not errors_b, errors_b[:5]
 
 
 _SOCKET_URL = 'ws://localhost:8913/_event/?EIO=4&transport=websocket'
@@ -2207,49 +1966,41 @@ def test_socket_handshake_rejects_foreign_origin(stack: subprocess.Popen[str]) -
 def test_welcome_scenario_starter_fills_draft_without_switching_agent(stack: subprocess.Popen[str]) -> None:
     """Карточка-сценарий заполняет черновик промптом и не переключает агента."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            page.locator('[data-action="new-chat"]').click()
-            expect(page.locator('[data-mode="welcome"]')).to_be_visible()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        page.locator('[data-action="new-chat"]').click()
+        expect(page.locator('[data-mode="welcome"]')).to_be_visible()
 
-            expect(page.locator('[data-agent-switcher]')).to_be_visible()
-            expect(page.locator('[data-agent-pill]')).to_have_count(2)
-            support_pill = page.locator('[data-agent-pill="support_assistant"]')
-            support_pill.click()
-            expect(support_pill).to_have_attribute('aria-pressed', 'true')
+        expect(page.locator('[data-agent-switcher]')).to_be_visible()
+        expect(page.locator('[data-agent-pill]')).to_have_count(2)
+        support_pill = page.locator('[data-agent-pill="support_assistant"]')
+        support_pill.click()
+        expect(support_pill).to_have_attribute('aria-pressed', 'true')
 
-            starter = page.locator('[data-starter-scenario="plan"]')
-            expect(starter).to_be_visible()
-            starter.click()
-            field = _composer(page)
-            expect(field).to_have_value(
-                'Помоги разобраться с задачей: собери контекст, составь план и предложи первые шаги.'
-            )
-            expect(support_pill).to_have_attribute('aria-pressed', 'true')
-            expect(page.locator('[data-agent-pill="assistant"]')).to_have_attribute('aria-pressed', 'false')
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        starter = page.locator('[data-starter-scenario="plan"]')
+        expect(starter).to_be_visible()
+        starter.click()
+        field = _composer(page)
+        expect(field).to_have_value(
+            'Помоги разобраться с задачей: собери контекст, составь план и предложи первые шаги.'
+        )
+        expect(support_pill).to_have_attribute('aria-pressed', 'true')
+        expect(page.locator('[data-agent-pill="assistant"]')).to_have_attribute('aria-pressed', 'false')
+        assert not console_errors, console_errors[:5]
 
 
 def test_sections_smoke_mobile_layout_and_shortcuts(stack: subprocess.Popen[str]) -> None:
     """Memory/MCP/Settings/Docs smoke, 390 px без overflow, Alt+3 без reload."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_sections_smoke(page)
-            _assert_shortcut_keeps_draft(page)
-            _assert_mobile_layout(page)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_sections_smoke(page)
+        _assert_shortcut_keeps_draft(page)
+        _assert_mobile_layout(page)
+        assert not console_errors, console_errors[:5]
 
 
 def test_live_run_reload_restores_stream(stack: subprocess.Popen[str]) -> None:
@@ -2258,15 +2009,11 @@ def test_live_run_reload_restores_stream(stack: subprocess.Popen[str]) -> None:
     prompt = f'slow: reload во время запуска {int(time.time())}'
     answer = f'e2e-ответ: {prompt}'
 
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_live_run_reload(page, prompt=prompt, answer=answer)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_live_run_reload(page, prompt=prompt, answer=answer)
+        assert not console_errors, console_errors[:5]
 
 
 def test_cancel_slow_run_unblocks_composer(stack: subprocess.Popen[str]) -> None:
@@ -2274,114 +2021,86 @@ def test_cancel_slow_run_unblocks_composer(stack: subprocess.Popen[str]) -> None
     del stack
     prompt = f'slow: отмена запуска {int(time.time())}'
 
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_cancel_slow_run(page, prompt=prompt)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_cancel_slow_run(page, prompt=prompt)
+        assert not console_errors, console_errors[:5]
 
 
 def test_settings_and_profile_fit_product_column(stack: subprocess.Popen[str]) -> None:
     """Настройки и профиль не обрезаются на 1024–1600: колонка ≤ продуктовой оси."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_sections_fit_product_column(page)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_sections_fit_product_column(page)
+        assert not console_errors, console_errors[:5]
 
 
 def test_failed_run_restores_status_after_reload(stack: subprocess.Popen[str]) -> None:
     """Reload упавшего запуска показывает «ошибка» и причину, а не «готов»."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_terminal_status_survives_reload(
-                page,
-                prompt=f'fail: проверка восстановления {int(time.time())}',
-                badge='ошибка',
-                notice='Провайдер модели недоступен. Проверьте ключ и модель в настройках или выберите другую модель.',
-            )
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_terminal_status_survives_reload(
+            page,
+            prompt=f'fail: проверка восстановления {int(time.time())}',
+            badge='ошибка',
+            notice='Провайдер модели недоступен. Проверьте ключ и модель в настройках или выберите другую модель.',
+        )
+        assert not console_errors, console_errors[:5]
 
 
 def test_cancelled_run_restores_status_after_reload(stack: subprocess.Popen[str]) -> None:
     """Reload отменённого запуска показывает «отменён» и причину отмены."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_terminal_status_survives_reload(
-                page,
-                prompt=f'slow: отмена перед reload {int(time.time())}',
-                badge='отменён',
-                notice='Запуск отменён',
-                cancel=True,
-            )
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_terminal_status_survives_reload(
+            page,
+            prompt=f'slow: отмена перед reload {int(time.time())}',
+            badge='отменён',
+            notice='Запуск отменён',
+            cancel=True,
+        )
+        assert not console_errors, console_errors[:5]
 
 
 def test_memory_disabled_state_is_honest_without_v1_flow(stack: subprocess.Popen[str]) -> None:
     """Без FILE_MEMORY_ENABLED раздел памяти показывает disabled-состояние, без v1-кандидатов."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'memory').click()
-            _assert_memory_headline(page)
-            expect(page.locator('[data-memory-disabled="true"]')).to_be_visible()
-            expect(page.get_by_text('Память выключена', exact=True)).to_be_visible()
-            expect(page.locator('[data-memory-tab="files"]')).to_have_count(0)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'memory').click()
+        _assert_memory_headline(page)
+        expect(page.locator('[data-memory-disabled="true"]')).to_be_visible()
+        expect(page.get_by_text('Память выключена', exact=True)).to_be_visible()
+        expect(page.locator('[data-memory-tab="files"]')).to_have_count(0)
+        assert not console_errors, console_errors[:5]
 
 
 def test_hitl_approve_confirms_external_call(stack: subprocess.Popen[str]) -> None:
     """Подтверждение вызова: карточка уходит, запуск продолжен worker'ом."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_hitl_decision(page, decision='approve')
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_hitl_decision(page, decision='approve')
+        assert not console_errors, console_errors[:5]
 
 
 def test_hitl_reject_keeps_external_call_unapproved(stack: subprocess.Popen[str]) -> None:
     """Отклонение вызова: карточка уходит, запуск продолжен worker'ом."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_hitl_decision(page, decision='reject')
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_hitl_decision(page, decision='reject')
+        assert not console_errors, console_errors[:5]
 
 
 def test_review_deep_link_approves_with_honest_status(stack: subprocess.Popen[str]) -> None:
@@ -2392,71 +2111,66 @@ def test_review_deep_link_approves_with_honest_status(stack: subprocess.Popen[st
     истории и отдельный путь в разговор; повторный заход даёт то же состояние.
     """
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            _send_message(page, f'hitl: внешний вызов {int(time.time() * 1000)}')
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        _send_message(page, f'hitl: внешний вызов {int(time.time() * 1000)}')
 
-            expect(page.get_by_text('Требуется подтверждение', exact=True)).to_be_visible(timeout=60_000)
-            dock = page.locator('[data-approvals="true"]')
-            review_link = dock.locator('[data-action="open-review"]')
-            expect(review_link).to_be_visible()
-            proposal_id = review_link.get_attribute('data-proposal')
-            assert proposal_id, 'карточка чата не указала предложение'
+        expect(page.get_by_text('Требуется подтверждение', exact=True)).to_be_visible(timeout=60_000)
+        dock = page.locator('[data-approvals="true"]')
+        review_link = dock.locator('[data-action="open-review"]')
+        expect(review_link).to_be_visible()
+        proposal_id = review_link.get_attribute('data-proposal')
+        assert proposal_id, 'карточка чата не указала предложение'
 
-            review_link.click()
-            expect(page).to_have_url(f'{_BASE_URL}/review/{proposal_id}', timeout=30_000)
-            review = page.locator(f'[data-review="{proposal_id}"]')
-            expect(review).to_be_visible(timeout=30_000)
-            expect(review.get_by_text(_HITL_ARG_VALUE, exact=False)).to_be_visible()
-            expect(page.get_by_text('Область изменения', exact=True)).to_be_visible()
-            # До решения предложение остаётся ожидающим.
-            assert _latest_proposal()['status'] == 'pending'
+        review_link.click()
+        expect(page).to_have_url(f'{_BASE_URL}/review/{proposal_id}', timeout=30_000)
+        review = page.locator(f'[data-review="{proposal_id}"]')
+        expect(review).to_be_visible(timeout=30_000)
+        expect(review.get_by_text(_HITL_ARG_VALUE, exact=False)).to_be_visible()
+        expect(page.get_by_text('Область изменения', exact=True)).to_be_visible()
+        # До решения предложение остаётся ожидающим.
+        assert _latest_proposal()['status'] == 'pending'
 
-            # Deep link переживает перезагрузку: адрес, а не память страницы.
-            page.reload(wait_until='domcontentloaded')
-            review = page.locator(f'[data-review="{proposal_id}"]')
-            expect(review).to_be_visible(timeout=60_000)
+        # Deep link переживает перезагрузку: адрес, а не память страницы.
+        page.reload(wait_until='domcontentloaded')
+        review = page.locator(f'[data-review="{proposal_id}"]')
+        expect(review).to_be_visible(timeout=60_000)
 
-            review.locator('[data-review-action="approve"]').click()
-            decided = page.locator(f'[data-review-decided="{proposal_id}"]')
-            expect(decided).to_be_visible(timeout=60_000)
-            expect(page.get_by_text('Вызов внешнего инструмента подтверждён.', exact=False)).to_be_visible()
-            expect(page.get_by_text('Решение уже принято', exact=True)).to_be_visible()
-            expect(decided.get_by_text('подтверждено', exact=True)).to_be_visible()
-            # Решение не уводит с проверки: уход в разговор — отдельное действие.
-            expect(page).to_have_url(f'{_BASE_URL}/review/{proposal_id}')
+        review.locator('[data-review-action="approve"]').click()
+        decided = page.locator(f'[data-review-decided="{proposal_id}"]')
+        expect(decided).to_be_visible(timeout=60_000)
+        expect(page.get_by_text('Вызов внешнего инструмента подтверждён.', exact=False)).to_be_visible()
+        expect(page.get_by_text('Решение уже принято', exact=True)).to_be_visible()
+        expect(decided.get_by_text('подтверждено', exact=True)).to_be_visible()
+        # Решение не уводит с проверки: уход в разговор — отдельное действие.
+        expect(page).to_have_url(f'{_BASE_URL}/review/{proposal_id}')
 
-            proposal = _latest_proposal()
-            assert proposal['proposal_id'] == proposal_id, proposal
-            assert proposal['status'] == 'approved', proposal
-            recorded = _latest_decision()
-            assert recorded['proposal_id'] == proposal_id, recorded
-            assert recorded['decision'] == 'approve', recorded
+        proposal = _latest_proposal()
+        assert proposal['proposal_id'] == proposal_id, proposal
+        assert proposal['status'] == 'approved', proposal
+        recorded = _latest_decision()
+        assert recorded['proposal_id'] == proposal_id, recorded
+        assert recorded['decision'] == 'approve', recorded
 
-            # «Открыть разговор» — ссылка, оформленная как кнопка: внутри
-            # `rx.link` не бывает второй кнопки, иначе получаются два tab-stop.
-            page.get_by_role('link', name='Открыть разговор', exact=True).click()
-            page.wait_for_url(re.compile(rf'/chat/{re.escape(proposal["conversation_id"])}'), timeout=30_000)
+        # «Открыть разговор» — ссылка, оформленная как кнопка: внутри
+        # `rx.link` не бывает второй кнопки, иначе получаются два tab-stop.
+        page.get_by_role('link', name='Открыть разговор', exact=True).click()
+        page.wait_for_url(re.compile(rf'/chat/{re.escape(proposal["conversation_id"])}'), timeout=30_000)
 
-            # Повторный заход по тому же адресу — тот же честный статус.
-            page.goto(f'{_BASE_URL}/review/{proposal_id}', wait_until='domcontentloaded')
-            expect(page.locator(f'[data-review-decided="{proposal_id}"]')).to_be_visible(timeout=60_000)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        # Повторный заход по тому же адресу — тот же честный статус.
+        page.goto(f'{_BASE_URL}/review/{proposal_id}', wait_until='domcontentloaded')
+        expect(page.locator(f'[data-review-decided="{proposal_id}"]')).to_be_visible(timeout=60_000)
+        assert not console_errors, console_errors[:5]
 
 
 def test_review_foreign_proposal_id_is_refused_without_leak(stack: subprocess.Popen[str]) -> None:
     """Чужой `proposal_id` даёт тот же отказ, что несуществующий, и БД не меняется."""
     del stack
     proposal_id, run_id = _seed_foreign_pending_proposal()
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
+    try:
+        with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
             page.goto(_BASE_URL, wait_until='domcontentloaded')
             _login(page)
             page.goto(f'{_BASE_URL}/review/{proposal_id}', wait_until='domcontentloaded')
@@ -2468,78 +2182,66 @@ def test_review_foreign_proposal_id_is_refused_without_leak(stack: subprocess.Po
             assert _proposal_status_by_id(proposal_id) == 'pending'
             assert _proposal_decisions(proposal_id) == 0
             assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
-            _delete_foreign_proposal(proposal_id, run_id)
+    finally:
+        _delete_foreign_proposal(proposal_id, run_id)
 
 
 def test_mcp_and_settings_smoke_without_connectors(stack: subprocess.Popen[str]) -> None:
     """Подключения и настройки открываются без реального MCP; тема и профиль целы."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_mcp_and_settings_smoke(page)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_mcp_and_settings_smoke(page)
+        assert not console_errors, console_errors[:5]
 
 
 def test_settings_language_switch_present_only_there(stack: subprocess.Popen[str]) -> None:
     """Переключатель языка есть в настройках и не дублируется на профиле и в чате."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _assert_language_switch_only_in_settings(page)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_language_switch_only_in_settings(page)
+        assert not console_errors, console_errors[:5]
 
 
 def test_delete_conversation_from_history_removes_it(stack: subprocess.Popen[str]) -> None:
     """Удаление чата из истории: подтверждение, исчезновение строки, чистая лента."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            _send_message(page, f'удалить меня {int(time.time())}')
-            # История открывается триггером; строку ищем в шторке, потому что
-            # на широком экране та же строка есть в постоянной колонке.
-            page.locator('[data-history-trigger]').click()
-            drawer = page.locator('[data-chat-history]')
-            conversation = drawer.locator('[data-conversation]').first
-            expect(conversation).to_be_visible(timeout=20_000)
-            conversation_id = conversation.get_attribute('data-conversation')
-            assert conversation_id, 'строка истории должна нести data-conversation'
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        prompt = f'удалить меня {int(time.time())}'
+        _send_message(page, prompt)
+        expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible(timeout=60_000)
+        # История открывается триггером; строку ищем в шторке, потому что
+        # на широком экране та же строка есть в постоянной колонке.
+        page.locator('[data-history-trigger]').click()
+        drawer = page.locator('[data-chat-history]')
+        conversation = drawer.locator('[data-conversation]').first
+        expect(conversation).to_be_visible(timeout=20_000)
+        conversation_id = conversation.get_attribute('data-conversation')
+        assert conversation_id, 'строка истории должна нести data-conversation'
 
-            drawer.locator(f'[data-conversation-delete="{conversation_id}"]').click()
-            confirm = page.locator(f'[data-conversation-delete-confirm="{conversation_id}"]')
-            expect(confirm).to_be_visible()
-            confirm.click()
+        drawer.locator(f'[data-conversation-delete="{conversation_id}"]').click()
+        confirm = page.locator(f'[data-conversation-delete-confirm="{conversation_id}"]')
+        expect(confirm).to_be_visible()
+        confirm.click()
 
-            expect(page.locator(f'[data-conversation="{conversation_id}"]')).to_have_count(0, timeout=20_000)
-            # Открытая лента тоже очищается: удалённый чат не остаётся на экране.
-            expect(page.get_by_text('Чем помочь сегодня?', exact=False)).to_be_visible(timeout=20_000)
-            page.reload(wait_until='domcontentloaded')
-            expect(page.locator(f'[data-conversation="{conversation_id}"]')).to_have_count(0, timeout=20_000)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        expect(page.locator(f'[data-conversation="{conversation_id}"]')).to_have_count(0, timeout=20_000)
+        # Открытая лента тоже очищается: удалённый чат не остаётся на экране.
+        expect(page.get_by_text('Чем помочь сегодня?', exact=False)).to_be_visible(timeout=20_000)
+        page.reload(wait_until='domcontentloaded')
+        expect(page.locator(f'[data-conversation="{conversation_id}"]')).to_have_count(0, timeout=20_000)
+        assert not console_errors, console_errors[:5]
 
 
 def test_settings_palette_switch_applies_and_survives_reload(stack: subprocess.Popen[str]) -> None:
     """Схема оформления переключается в настройках и хранится в профиле, не в браузере."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
         try:
             page.goto(_BASE_URL, wait_until='domcontentloaded')
             _login(page)
@@ -2571,7 +2273,6 @@ def test_settings_palette_switch_applies_and_survives_reload(stack: subprocess.P
                 expect(coral).to_be_visible(timeout=10_000)
                 coral.click()
                 expect(page.locator('html')).to_have_attribute('data-sis-palette', 'coral', timeout=20_000)
-            browser.close()
 
 
 #: Акценты схемы graphite: светлый и тёмный. Первый кадр обязан быть одним из
@@ -2618,53 +2319,44 @@ def test_palette_hint_paints_the_first_frame_without_hydration(stack: subprocess
     # Arrange: JS-бандл не грузим, поэтому остаётся только серверный кадр.
     del stack
     _prerendered_html('/docs')
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        context = browser.new_context()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, context, page, _console_errors):
         context.route('**/assets/*.js', lambda route: route.abort())
         context.add_init_script("localStorage.setItem('sis-palette', 'graphite')")
-        page = context.new_page()
-        try:
-            # Act
-            page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
 
-            # Assert
-            expect(page.locator('html')).to_have_attribute('data-sis-palette', 'graphite')
-            accent = page.evaluate(
-                "getComputedStyle(document.documentElement).getPropertyValue('--sis-accent-solid').trim().toLowerCase()"
-            )
-            assert accent in _GRAPHITE_ACCENTS, accent
-            assert page.locator('#auth-field-username').count() == 0
-            expect(page.locator('[data-boot="true"]')).to_have_count(1)
-            # Boot-кадр без `data-palette` не записал схему поставки в подсказку.
-            assert page.evaluate("localStorage.getItem('sis-palette')") == 'graphite'
-        finally:
-            browser.close()
+        # Act
+        page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
+
+        # Assert
+        expect(page.locator('html')).to_have_attribute('data-sis-palette', 'graphite')
+        accent = page.evaluate(
+            "getComputedStyle(document.documentElement).getPropertyValue('--sis-accent-solid').trim().toLowerCase()"
+        )
+        assert accent in _GRAPHITE_ACCENTS, accent
+        assert page.locator('#auth-field-username').count() == 0
+        expect(page.locator('[data-boot="true"]')).to_have_count(1)
+        # Boot-кадр без `data-palette` не записал схему поставки в подсказку.
+        assert page.evaluate("localStorage.getItem('sis-palette')") == 'graphite'
 
 
 def test_theme_buttons_expose_active_mode(stack: subprocess.Popen[str]) -> None:
     """После выбора темы активная кнопка помечена, а не все выглядят одинаково."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'settings').click()
-            dark = page.locator('[data-theme-option="dark"]')
-            expect(dark).to_be_visible(timeout=20_000)
-            dark.click()
-            expect(dark).to_have_attribute('aria-pressed', 'true')
-            expect(page.locator('[data-theme-option="light"]')).to_have_attribute('aria-pressed', 'false')
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'settings').click()
+        dark = page.locator('[data-theme-option="dark"]')
+        expect(dark).to_be_visible(timeout=20_000)
+        dark.click()
+        expect(dark).to_have_attribute('aria-pressed', 'true')
+        expect(page.locator('[data-theme-option="light"]')).to_have_attribute('aria-pressed', 'false')
 
-            page.goto(f'{_BASE_URL}/profile/settings', wait_until='domcontentloaded')
-            profile_dark = page.locator('[data-theme-option="dark"]')
-            expect(profile_dark).to_be_visible(timeout=20_000)
-            expect(profile_dark).to_have_attribute('aria-pressed', 'true')
-            expect(profile_dark).to_have_attribute('data-active', 'true')
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        page.goto(f'{_BASE_URL}/profile/settings', wait_until='domcontentloaded')
+        profile_dark = page.locator('[data-theme-option="dark"]')
+        expect(profile_dark).to_be_visible(timeout=20_000)
+        expect(profile_dark).to_have_attribute('aria-pressed', 'true')
+        expect(profile_dark).to_have_attribute('data-active', 'true')
+        assert not console_errors, console_errors[:5]
 
 
 def _composer_metrics(page: Page) -> dict[str, Any]:
@@ -2729,54 +2421,50 @@ def _composer_scroll_state(page: Page) -> tuple[bool, bool]:
 def test_composer_autogrows_to_limit_then_scrolls(stack: subprocess.Popen[str]) -> None:
     """Поле растёт само до предела строк, шестая строка включает прокрутку."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            field = _composer(page)
-            expect(field).to_be_visible(timeout=20_000)
-            expect(field).to_have_attribute('data-composer-max-rows', '5')
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        field = _composer(page)
+        expect(field).to_be_visible(timeout=20_000)
+        expect(field).to_have_attribute('data-composer-max-rows', '5')
 
-            empty = _composer_metrics(page)
-            # Ручной resize снят: тянуть за угол больше нечего.
-            assert empty['resize'] == 'none', empty
-            # Подсказка берёт роль `text_placeholder`, а не Radix-серый: AA 4.5:1.
-            assert empty['placeholderContrast'] >= 4.5, empty
+        empty = _composer_metrics(page)
+        # Ручной resize снят: тянуть за угол больше нечего.
+        assert empty['resize'] == 'none', empty
+        # Подсказка берёт роль `text_placeholder`, а не Radix-серый: AA 4.5:1.
+        assert empty['placeholderContrast'] >= 4.5, empty
 
-            five = '\n'.join(f'строка {index}' for index in range(1, 6))
-            _fill_composer(page, five)
-            page.wait_for_function('(el) => el.clientHeight > 44', arg=field.element_handle())
-            five_rows = _composer_metrics(page)
-            assert five_rows['height'] > empty['height'], (empty, five_rows)
-            assert five_rows['scrollHeight'] <= five_rows['clientHeight'] + 1, five_rows
-            assert five_rows['overflowY'] == 'hidden', five_rows
-            assert five_rows['offsetWidth'] == five_rows['clientWidth'], five_rows
+        five = '\n'.join(f'строка {index}' for index in range(1, 6))
+        _fill_composer(page, five)
+        page.wait_for_function('(el) => el.clientHeight > 44', arg=field.element_handle())
+        five_rows = _composer_metrics(page)
+        assert five_rows['height'] > empty['height'], (empty, five_rows)
+        assert five_rows['scrollHeight'] <= five_rows['clientHeight'] + 1, five_rows
+        assert five_rows['overflowY'] == 'hidden', five_rows
+        assert five_rows['offsetWidth'] == five_rows['clientWidth'], five_rows
 
-            six = f'{five}\nстрока 6'
-            _fill_composer(page, six)
-            page.wait_for_function("() => document.querySelector('[data-chat-input]').style.overflowY === 'auto'")
-            six_rows = _composer_metrics(page)
-            assert six_rows['scrollHeight'] > six_rows['clientHeight'], six_rows
-            # Предел — пять строк: шестая листается внутри, а не растит поле.
-            assert abs(six_rows['height'] - five_rows['height']) <= 1, (five_rows, six_rows)
-            # Полоса стилизована в CSS: overlay-скроллбар headless не занимает
-            # место, поэтому проверяется правило и сама прокрутка, а не ширина.
-            assert _composer_scroll_state(page) == (True, True)
+        six = f'{five}\nстрока 6'
+        _fill_composer(page, six)
+        page.wait_for_function("() => document.querySelector('[data-chat-input]').style.overflowY === 'auto'")
+        six_rows = _composer_metrics(page)
+        assert six_rows['scrollHeight'] > six_rows['clientHeight'], six_rows
+        # Предел — пять строк: шестая листается внутри, а не растит поле.
+        assert abs(six_rows['height'] - five_rows['height']) <= 1, (five_rows, six_rows)
+        # Полоса стилизована в CSS: overlay-скроллбар headless не занимает
+        # место, поэтому проверяется правило и сама прокрутка, а не ширина.
+        assert _composer_scroll_state(page) == (True, True)
 
-            longer = '\n'.join(f'строка {index}' for index in range(1, 12))
-            _fill_composer(page, longer)
-            page.wait_for_timeout(_COMPOSER_DEBOUNCE_MS + 100)
-            assert abs(_composer_metrics(page)['height'] - five_rows['height']) <= 1
+        longer = '\n'.join(f'строка {index}' for index in range(1, 12))
+        _fill_composer(page, longer)
+        page.wait_for_timeout(_COMPOSER_DEBOUNCE_MS + 100)
+        assert abs(_composer_metrics(page)['height'] - five_rows['height']) <= 1
 
-            # Отправка очищает черновик: поле снова одной строкой.
-            _send_message(page, 'проверка авто-роста поля')
-            expect(field).to_have_value('')
-            page.wait_for_function('(el) => el.getBoundingClientRect().height <= 44', arg=field.element_handle())
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        # Отправка очищает черновик: поле снова одной строкой.
+        _send_message(page, 'проверка авто-роста поля')
+        expect(field).to_have_value('')
+        page.wait_for_function('(el) => el.getBoundingClientRect().height <= 44', arg=field.element_handle())
+        assert not console_errors, console_errors[:5]
 
 
 def _composer_control(page: Page, selector: str) -> dict[str, float]:
@@ -2804,243 +2492,221 @@ def _composer_control(page: Page, selector: str) -> dict[str, float]:
 def test_composer_controls_sit_in_one_row_below_the_field(stack: subprocess.Popen[str]) -> None:
     """Скрепка, контекст, параметры и микрофон — под полем; микрофон левее отправки."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.set_viewport_size({'width': 1440, 'height': 900})
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            expect(page).to_have_url(f'{_BASE_URL}/chat')
-            # Ряд действий проверяется в доке ленты: композер «Сегодня» живёт в
-            # потоке страницы и может быть ещё не разложен в момент замера.
-            expect(page.locator('[data-composer-dock]')).to_be_visible(timeout=20_000)
-            field = _composer(page)
-            expect(field).to_be_visible(timeout=20_000)
-            page.wait_for_function(
-                "() => document.querySelector('[data-chat-input]').getBoundingClientRect().height > 0"
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.set_viewport_size({'width': 1440, 'height': 900})
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        expect(page).to_have_url(f'{_BASE_URL}/chat')
+        # Ряд действий проверяется в доке ленты: композер «Сегодня» живёт в
+        # потоке страницы и может быть ещё не разложен в момент замера.
+        expect(page.locator('[data-composer-dock]')).to_be_visible(timeout=20_000)
+        field = _composer(page)
+        expect(field).to_be_visible(timeout=20_000)
+        page.wait_for_function("() => document.querySelector('[data-chat-input]').getBoundingClientRect().height > 0")
+
+        field_box = field.bounding_box()
+        controls = {
+            name: _composer_control(page, selector)
+            for name, selector in (
+                ('attach', '[data-composer-action="attach"]'),
+                ('context', '[data-composer-context="true"]'),
+                ('settings', '[data-composer-settings="true"]'),
+                ('mic', '[data-composer-action="mic"]'),
+                ('send', '[data-action="send"]'),
             )
+        }
+        # Ряд действий начинается ниже поля: поле занимает всю ширину карточки.
+        assert field_box is not None
+        assert min(item['top'] for item in controls.values()) >= field_box['y'] + field_box['height'] - 1, controls
+        # Один ряд: центры кнопок на одной горизонтали.
+        centers = [item['center_y'] for item in controls.values()]
+        assert max(centers) - min(centers) <= 2, controls
+        # Микрофон левее отправки, но правее параметров.
+        assert controls['mic']['right'] <= controls['send']['x'] + 1
+        assert controls['settings']['right'] <= controls['mic']['x'] + 1
 
-            field_box = field.bounding_box()
-            controls = {
-                name: _composer_control(page, selector)
-                for name, selector in (
-                    ('attach', '[data-composer-action="attach"]'),
-                    ('context', '[data-composer-context="true"]'),
-                    ('settings', '[data-composer-settings="true"]'),
-                    ('mic', '[data-composer-action="mic"]'),
-                    ('send', '[data-action="send"]'),
-                )
-            }
-            # Ряд действий начинается ниже поля: поле занимает всю ширину карточки.
-            assert field_box is not None
-            assert min(item['top'] for item in controls.values()) >= field_box['y'] + field_box['height'] - 1, controls
-            # Один ряд: центры кнопок на одной горизонтали.
-            centers = [item['center_y'] for item in controls.values()]
-            assert max(centers) - min(centers) <= 2, controls
-            # Микрофон левее отправки, но правее параметров.
-            assert controls['mic']['right'] <= controls['send']['x'] + 1
-            assert controls['settings']['right'] <= controls['mic']['x'] + 1
-
-            # На узком экране ряд не переносится: отправка остаётся крайней
-            # справа, микрофон — левее неё, а подписи чипов уступают место.
-            page.set_viewport_size({'width': 390, 'height': 844})
-            page.wait_for_timeout(400)
-            narrow = {
-                name: _composer_control(page, selector)
-                for name, selector in (
-                    ('attach', '[data-composer-action="attach"]'),
-                    ('context', '[data-composer-context="true"]'),
-                    ('settings', '[data-composer-settings="true"]'),
-                    ('mic', '[data-composer-action="mic"]'),
-                    ('send', '[data-action="send"]'),
-                )
-            }
-            narrow_centers = [item['center_y'] for item in narrow.values()]
-            assert max(narrow_centers) - min(narrow_centers) <= 2, narrow
-            assert narrow['mic']['right'] <= narrow['send']['x'] + 1, narrow
-            assert narrow['send']['right'] <= 390 + 1, narrow
-
-            # Горизонтальной прокрутки быть не должно ни у документа, ни у
-            # ленты: иначе на телефоне главное действие уезжает из вида.
-            overflow = page.evaluate(
-                """() => {
-                    const doc = document.documentElement;
-                    const transcript = document.querySelector('[data-transcript="true"]');
-                    return {
-                        doc: [doc.scrollWidth, doc.clientWidth],
-                        transcript: transcript ? [transcript.scrollWidth, transcript.clientWidth] : null,
-                    };
-                }"""
+        # На узком экране ряд не переносится: отправка остаётся крайней
+        # справа, микрофон — левее неё, а подписи чипов уступают место.
+        page.set_viewport_size({'width': 390, 'height': 844})
+        page.wait_for_timeout(400)
+        narrow = {
+            name: _composer_control(page, selector)
+            for name, selector in (
+                ('attach', '[data-composer-action="attach"]'),
+                ('context', '[data-composer-context="true"]'),
+                ('settings', '[data-composer-settings="true"]'),
+                ('mic', '[data-composer-action="mic"]'),
+                ('send', '[data-action="send"]'),
             )
-            assert overflow['doc'][0] <= overflow['doc'][1], overflow
-            if overflow['transcript'] is not None:
-                assert overflow['transcript'][0] <= overflow['transcript'][1], overflow
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        }
+        narrow_centers = [item['center_y'] for item in narrow.values()]
+        assert max(narrow_centers) - min(narrow_centers) <= 2, narrow
+        assert narrow['mic']['right'] <= narrow['send']['x'] + 1, narrow
+        assert narrow['send']['right'] <= 390 + 1, narrow
+
+        # Горизонтальной прокрутки быть не должно ни у документа, ни у
+        # ленты: иначе на телефоне главное действие уезжает из вида.
+        overflow = page.evaluate(
+            """() => {
+                const doc = document.documentElement;
+                const transcript = document.querySelector('[data-transcript="true"]');
+                return {
+                    doc: [doc.scrollWidth, doc.clientWidth],
+                    transcript: transcript ? [transcript.scrollWidth, transcript.clientWidth] : null,
+                };
+            }"""
+        )
+        assert overflow['doc'][0] <= overflow['doc'][1], overflow
+        if overflow['transcript'] is not None:
+            assert overflow['transcript'][0] <= overflow['transcript'][1], overflow
+        assert not console_errors, console_errors[:5]
 
 
 def test_chat_field_has_no_focus_ring(stack: subprocess.Popen[str]) -> None:
     """Фокус в поле не рисует рамку: границу держит карточка композера."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            field = _composer(page)
-            expect(field).to_be_visible(timeout=20_000)
-            field.click()
-            # Проверяем и само поле, и Radix-обёртку: кольцо рисует именно она.
-            outline = page.evaluate(
-                """() => {
-                    const field = document.querySelector('[data-chat-input]');
-                    const root = field.closest('.rt-TextAreaRoot') || field;
-                    const read = (node) => {
-                        const style = getComputedStyle(node);
-                        return [style.outlineStyle, style.outlineWidth, style.boxShadow];
-                    };
-                    return [read(field), read(root)];
-                }"""
-            )
-            for outline_style, _outline_width, box_shadow in outline:
-                # `outline-style: none` уже означает «рамки нет»: ширина по
-                # умолчанию остаётся 3px и в расчёт не идёт.
-                assert outline_style in {'none', ''}, outline
-                assert 'rgb' not in box_shadow or 'inset' in box_shadow, outline
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        field = _composer(page)
+        expect(field).to_be_visible(timeout=20_000)
+        field.click()
+        # Проверяем и само поле, и Radix-обёртку: кольцо рисует именно она.
+        outline = page.evaluate(
+            """() => {
+                const field = document.querySelector('[data-chat-input]');
+                const root = field.closest('.rt-TextAreaRoot') || field;
+                const read = (node) => {
+                    const style = getComputedStyle(node);
+                    return [style.outlineStyle, style.outlineWidth, style.boxShadow];
+                };
+                return [read(field), read(root)];
+            }"""
+        )
+        for outline_style, _outline_width, box_shadow in outline:
+            # `outline-style: none` уже означает «рамки нет»: ширина по
+            # умолчанию остаётся 3px и в расчёт не идёт.
+            assert outline_style in {'none', ''}, outline
+            assert 'rgb' not in box_shadow or 'inset' in box_shadow, outline
+        assert not console_errors, console_errors[:5]
 
 
 def test_mic_action_is_enabled_and_labelled(stack: subprocess.Popen[str]) -> None:
     """Микрофон доступен и несёт подписи для браузерного скрипта."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            _nav(page, 'chat').click()
-            mic = page.locator('[data-composer-action="mic"]')
-            expect(mic).to_be_visible(timeout=20_000)
-            expect(mic).to_have_attribute('aria-disabled', 'false')
-            expect(mic).to_have_attribute('data-mic-stop-label', 'Остановить запись и распознать')
-            assert page.locator('[data-mic-status="true"]').count() == 1
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _nav(page, 'chat').click()
+        mic = page.locator('[data-composer-action="mic"]')
+        expect(mic).to_be_visible(timeout=20_000)
+        expect(mic).to_have_attribute('aria-disabled', 'false')
+        expect(mic).to_have_attribute('data-mic-stop-label', 'Остановить запись и распознать')
+        assert page.locator('[data-mic-status="true"]').count() == 1
+        assert not console_errors, console_errors[:5]
 
 
 def test_transcript_has_no_horizontal_scroll_on_mobile(stack: subprocess.Popen[str]) -> None:
     """Лента на 390 не прокручивается вбок: действия ответа не шире колонки."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            page.set_viewport_size({'width': 390, 'height': 844})
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
-            expect(page.locator('[data-composer-card]')).to_be_visible(timeout=20_000)
-            _send_message(page, 'проверка прокрутки на телефоне')
-            expect(page.get_by_text('e2e-ответ:', exact=False)).to_be_visible(timeout=30_000)
-            page.wait_for_timeout(400)
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.set_viewport_size({'width': 390, 'height': 844})
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
+        expect(page.locator('[data-composer-card]')).to_be_visible(timeout=20_000)
+        _send_message(page, 'проверка прокрутки на телефоне')
+        expect(page.get_by_text('e2e-ответ:', exact=False)).to_be_visible(timeout=30_000)
+        page.wait_for_timeout(400)
 
-            widths = page.evaluate(
-                """() => {
-                    const doc = document.documentElement;
-                    const box = document.querySelector('[data-transcript="true"]');
-                    const limit = box ? box.getBoundingClientRect().right : 0;
-                    const wide = box
-                        ? Array.from(box.querySelectorAll('*')).filter(
-                              (el) => el.getBoundingClientRect().right - limit > 1,
-                          ).length
-                        : 0;
-                    return {
-                        doc: [doc.scrollWidth, doc.clientWidth],
-                        transcript: box ? [box.scrollWidth, box.clientWidth] : null,
-                        wide,
-                    };
-                }"""
-            )
-            assert widths['doc'][0] <= widths['doc'][1], widths
-            assert widths['transcript'] is not None, widths
-            assert widths['transcript'][0] <= widths['transcript'][1], widths
-            assert widths['wide'] == 0, widths
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        widths = page.evaluate(
+            """() => {
+                const doc = document.documentElement;
+                const box = document.querySelector('[data-transcript="true"]');
+                const limit = box ? box.getBoundingClientRect().right : 0;
+                const wide = box
+                    ? Array.from(box.querySelectorAll('*')).filter(
+                          (el) => el.getBoundingClientRect().right - limit > 1,
+                      ).length
+                    : 0;
+                return {
+                    doc: [doc.scrollWidth, doc.clientWidth],
+                    transcript: box ? [box.scrollWidth, box.clientWidth] : null,
+                    wide,
+                };
+            }"""
+        )
+        assert widths['doc'][0] <= widths['doc'][1], widths
+        assert widths['transcript'] is not None, widths
+        assert widths['transcript'][0] <= widths['transcript'][1], widths
+        assert widths['wide'] == 0, widths
+        assert not console_errors, console_errors[:5]
 
 
 def test_markdown_lists_table_and_code_render_with_copy(stack: subprocess.Popen[str]) -> None:
     """Markdown-ответ: видимые маркеры, шапка таблицы и копирование кода."""
     del stack
-    with sync_playwright() as playwright:
-        browser, context, page, console_errors = _open_page(playwright)
-        try:
-            # Arrange
-            context.grant_permissions(['clipboard-read', 'clipboard-write'], origin=_BASE_URL)
-            page.set_viewport_size({'width': 1440, 'height': 900})
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
-            expect(page.locator('[data-composer-card]')).to_be_visible(timeout=20_000)
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, context, page, console_errors):
+        # Arrange
+        context.grant_permissions(['clipboard-read', 'clipboard-write'], origin=_BASE_URL)
+        page.set_viewport_size({'width': 1440, 'height': 900})
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
+        expect(page.locator('[data-composer-card]')).to_be_visible(timeout=20_000)
 
-            # Act
-            _send_message(page, 'markdown: проверка rich-ответа')
-            expect(page.get_by_text('Проверка закрывает', exact=False)).to_be_visible(timeout=30_000)
-            page.wait_for_timeout(300)
+        # Act
+        _send_message(page, 'markdown: проверка rich-ответа')
+        expect(page.get_by_text('Проверка закрывает', exact=False)).to_be_visible(timeout=30_000)
+        page.wait_for_timeout(300)
 
-            # Assert: маркеры списков, шапка таблицы и кнопка копирования кода.
-            styles = page.evaluate(
-                """() => {
-                    const root = document.querySelector('[data-message="assistant"] [data-message-text="true"]');
-                    const ul = root?.querySelector('ul');
-                    const ol = root?.querySelector('ol');
-                    const th = root?.querySelector('th');
-                    const code = root?.querySelector('[data-code-block="true"]');
-                    const copy = code?.querySelector('[data-code-copy="true"]');
-                    return {
-                        ul: ul ? getComputedStyle(ul).listStyleType : '',
-                        ol: ol ? getComputedStyle(ol).listStyleType : '',
-                        th: th ? getComputedStyle(th).backgroundColor : '',
-                        code: Boolean(code),
-                        copyLabel: copy ? copy.getAttribute('aria-label') : '',
-                    };
-                }"""
-            )
-            assert styles['ul'] == 'disc', styles
-            assert styles['ol'] == 'decimal', styles
-            assert styles['th'] not in {'', 'rgba(0, 0, 0, 0)', 'transparent'}, styles
-            assert styles['code'] is True, styles
-            assert styles['copyLabel'], styles
+        # Assert: маркеры списков, шапка таблицы и кнопка копирования кода.
+        styles = page.evaluate(
+            """() => {
+                const root = document.querySelector('[data-message="assistant"] [data-message-text="true"]');
+                const ul = root?.querySelector('ul');
+                const ol = root?.querySelector('ol');
+                const th = root?.querySelector('th');
+                const code = root?.querySelector('[data-code-block="true"]');
+                const copy = code?.querySelector('[data-code-copy="true"]');
+                return {
+                    ul: ul ? getComputedStyle(ul).listStyleType : '',
+                    ol: ol ? getComputedStyle(ol).listStyleType : '',
+                    th: th ? getComputedStyle(th).backgroundColor : '',
+                    code: Boolean(code),
+                    copyLabel: copy ? copy.getAttribute('aria-label') : '',
+                };
+            }"""
+        )
+        assert styles['ul'] == 'disc', styles
+        assert styles['ol'] == 'decimal', styles
+        assert styles['th'] not in {'', 'rgba(0, 0, 0, 0)', 'transparent'}, styles
+        assert styles['code'] is True, styles
+        assert styles['copyLabel'], styles
 
-            page.locator('[data-code-copy="true"]').click()
-            copied = page.evaluate('() => navigator.clipboard.readText()')
-            assert 'def match_score' in copied, copied
+        page.locator('[data-code-copy="true"]').click()
+        copied = page.evaluate('() => navigator.clipboard.readText()')
+        assert 'def match_score' in copied, copied
 
-            # На 390 rich-ответ не создаёт горизонтальный скролл ленты.
-            page.set_viewport_size({'width': 390, 'height': 844})
-            page.wait_for_timeout(400)
-            overflow = page.evaluate(
-                """() => {
-                    const doc = document.documentElement;
-                    const transcript = document.querySelector('[data-transcript="true"]');
-                    return {
-                        doc: [doc.scrollWidth, doc.clientWidth],
-                        transcript: transcript ? [transcript.scrollWidth, transcript.clientWidth] : null,
-                    };
-                }"""
-            )
-            assert overflow['doc'][0] <= overflow['doc'][1], overflow
-            assert overflow['transcript'] is not None, overflow
-            assert overflow['transcript'][0] <= overflow['transcript'][1], overflow
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        # На 390 rich-ответ не создаёт горизонтальный скролл ленты.
+        page.set_viewport_size({'width': 390, 'height': 844})
+        page.wait_for_timeout(400)
+        overflow = page.evaluate(
+            """() => {
+                const doc = document.documentElement;
+                const transcript = document.querySelector('[data-transcript="true"]');
+                return {
+                    doc: [doc.scrollWidth, doc.clientWidth],
+                    transcript: transcript ? [transcript.scrollWidth, transcript.clientWidth] : null,
+                };
+            }"""
+        )
+        assert overflow['doc'][0] <= overflow['doc'][1], overflow
+        assert overflow['transcript'] is not None, overflow
+        assert overflow['transcript'][0] <= overflow['transcript'][1], overflow
+        assert not console_errors, console_errors[:5]
 
 
 def _latest_run_conversation() -> str:
@@ -3081,55 +2747,51 @@ def _conversation_agent_ids(conversation_id: str) -> list[str]:
 def test_support_widget_keeps_support_agent_across_turns(stack: subprocess.Popen[str]) -> None:
     """Плавающий виджет поддержки открывается кнопкой и удерживает агента между ходами."""
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            # Arrange: вход и круглая кнопка помощи в правом нижнем углу.
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            launcher = page.locator('[data-support-launcher]')
-            expect(launcher).to_be_visible(timeout=20_000)
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        # Arrange: вход и круглая кнопка помощи в правом нижнем углу.
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        launcher = page.locator('[data-support-launcher]')
+        expect(launcher).to_be_visible(timeout=20_000)
 
-            # Act: открыть виджет и отправить первый ход.
-            launcher.click()
-            widget = page.locator('[data-support-widget]')
-            expect(widget).to_be_visible()
-            expect(widget.get_by_text('Помощь по продукту', exact=True)).to_be_visible()
-            first = f'поддержка {int(time.time())}'
-            _send_support_message(page, first)
-            expect(widget.get_by_text(f'e2e-ответ: {first}', exact=False)).to_be_visible(timeout=60_000)
-            conversation_id = _latest_run_conversation()
-            assert len(conversation_id) == 32, conversation_id
+        # Act: открыть виджет и отправить первый ход.
+        launcher.click()
+        widget = page.locator('[data-support-widget]')
+        expect(widget).to_be_visible()
+        expect(widget.get_by_text('Помощь по продукту', exact=True)).to_be_visible()
+        first = f'поддержка {int(time.time())}'
+        _send_support_message(page, first)
+        expect(widget.get_by_text(f'e2e-ответ: {first}', exact=False)).to_be_visible(timeout=60_000)
+        conversation_id = _latest_run_conversation()
+        assert len(conversation_id) == 32, conversation_id
 
-            # Assert: первый запуск закреплён за support-агентом.
-            assert _conversation_agent_ids(conversation_id) == ['support_assistant']
+        # Assert: первый запуск закреплён за support-агентом.
+        assert _conversation_agent_ids(conversation_id) == ['support_assistant']
 
-            # Act: второй ход в том же разговоре.
-            second = f'уточнение {int(time.time())}'
-            _send_support_message(page, second)
-            expect(widget.get_by_text(f'e2e-ответ: {second}', exact=False)).to_be_visible(timeout=60_000)
+        # Act: второй ход в том же разговоре.
+        second = f'уточнение {int(time.time())}'
+        _send_support_message(page, second)
+        expect(widget.get_by_text(f'e2e-ответ: {second}', exact=False)).to_be_visible(timeout=60_000)
 
-            # Assert: агент не переключился на дефолтного.
-            assert _conversation_agent_ids(conversation_id) == ['support_assistant', 'support_assistant']
+        # Assert: агент не переключился на дефолтного.
+        assert _conversation_agent_ids(conversation_id) == ['support_assistant', 'support_assistant']
 
-            # Act + Assert: закрытие виджета возвращает кнопку, разговор сохранён.
-            widget.locator('[data-support-close]').click()
-            expect(widget).to_be_hidden()
-            expect(launcher).to_be_visible()
+        # Act + Assert: закрытие виджета возвращает кнопку, разговор сохранён.
+        widget.locator('[data-support-close]').click()
+        expect(widget).to_be_hidden()
+        expect(launcher).to_be_visible()
 
-            # Act + Assert: на мобильном вход живёт в drawer и открывает тот же виджет.
-            page.set_viewport_size({'width': 390, 'height': 820})
-            page.reload(wait_until='domcontentloaded')
-            expect(launcher).to_be_hidden()
-            page.locator('[data-mobile-menu]').click()
-            drawer = page.locator('[data-mobile-nav]')
-            expect(drawer).to_be_visible()
-            drawer.locator('[data-nav="support"]').click()
-            expect(drawer).to_be_hidden()
-            expect(page.locator('[data-support-widget]')).to_be_visible()
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        # Act + Assert: на мобильном вход живёт в drawer и открывает тот же виджет.
+        page.set_viewport_size({'width': 390, 'height': 820})
+        page.reload(wait_until='domcontentloaded')
+        expect(launcher).to_be_hidden()
+        page.locator('[data-mobile-menu]').click()
+        drawer = page.locator('[data-mobile-nav]')
+        expect(drawer).to_be_visible()
+        drawer.locator('[data-nav="support"]').click()
+        expect(drawer).to_be_hidden()
+        expect(page.locator('[data-support-widget]')).to_be_visible()
+        assert not console_errors, console_errors[:5]
 
 
 def _element_rect(page: Page, selector: str) -> dict[str, float]:
@@ -3153,66 +2815,62 @@ def test_support_widget_does_not_mirror_into_main_chat(stack: subprocess.Popen[s
     центральную ленту.
     """
     del stack
-    with sync_playwright() as playwright:
-        browser, _context, page, console_errors = _open_page(playwright)
-        try:
-            # Arrange: основной чат и черновик основного разговора.
-            page.goto(_BASE_URL, wait_until='domcontentloaded')
-            _login(page)
-            page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
-            center_field = page.locator('[data-chat-panel] [data-chat-input]')
-            expect(center_field).to_be_visible(timeout=20_000)
-            draft = f'черновик основного чата {int(time.time())}'
-            _fill_composer(page, draft)
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        # Arrange: основной чат и черновик основного разговора.
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
+        center_field = page.locator('[data-chat-panel] [data-chat-input]')
+        expect(center_field).to_be_visible(timeout=20_000)
+        draft = f'черновик основного чата {int(time.time())}'
+        _fill_composer(page, draft)
 
-            # Act: открыть поддержку круглой кнопкой из раздела «Чат».
-            page.locator('[data-support-launcher]').click()
-            widget = page.locator('[data-support-widget]')
-            expect(widget).to_be_visible()
-            # Лаунчер при открытии исчезает: фокус переходит в виджет.
-            expect(widget.locator('[data-support-close]')).to_be_focused()
-            widget_field = widget.locator('[data-chat-input]')
+        # Act: открыть поддержку круглой кнопкой из раздела «Чат».
+        page.locator('[data-support-launcher]').click()
+        widget = page.locator('[data-support-widget]')
+        expect(widget).to_be_visible()
+        # Лаунчер при открытии исчезает: фокус переходит в виджет.
+        expect(widget.locator('[data-support-close]')).to_be_focused()
+        widget_field = widget.locator('[data-chat-input]')
 
-            # Assert: у виджета свой пустой черновик, центральный ввод сохранён.
-            expect(widget_field).to_have_value('')
-            expect(center_field).to_have_value(draft)
+        # Assert: у виджета свой пустой черновик, центральный ввод сохранён.
+        expect(widget_field).to_have_value('')
+        expect(center_field).to_have_value(draft)
 
-            # Assert: компактный ряд действий помещается в 420 px — отправка не срезана.
-            widget_rect = _element_rect(page, '[data-support-widget]')
-            send_rect = _element_rect(page, '[data-support-widget] [data-action="send"]')
-            assert send_rect['right'] <= widget_rect['right'] + 0.5, (send_rect, widget_rect)
+        # Assert: компактный ряд действий помещается в 420 px — отправка не срезана.
+        widget_rect = _element_rect(page, '[data-support-widget]')
+        send_rect = _element_rect(page, '[data-support-widget] [data-action="send"]')
+        assert send_rect['right'] <= widget_rect['right'] + 0.5, (send_rect, widget_rect)
 
-            # Act: отправить ход из виджета.
-            support_text = f'поддержка {int(time.time())}'
-            _send_support_message(page, support_text)
-            expect(widget.get_by_text(f'e2e-ответ: {support_text}', exact=False)).to_be_visible(timeout=60_000)
+        # Act: отправить ход из виджета.
+        support_text = f'поддержка {int(time.time())}'
+        _send_support_message(page, support_text)
+        expect(widget.get_by_text(f'e2e-ответ: {support_text}', exact=False)).to_be_visible(timeout=60_000)
 
-            # Assert: ответ поддержки не появился в центральной ленте, черновик цел.
-            expect(center_field).to_have_value(draft)
-            expect(page.locator('[data-chat-panel]').get_by_text(support_text, exact=False)).to_have_count(0)
+        # Assert: ответ поддержки не появился в центральной ленте, черновик цел.
+        expect(center_field).to_have_value(draft)
+        expect(page.locator('[data-chat-panel]').get_by_text(support_text, exact=False)).to_have_count(0)
 
-            # Act + Assert: закрытие возвращает лаунчер, основной чат не тронут.
-            widget.locator('[data-support-close]').click()
-            expect(widget).to_be_hidden()
-            expect(page.locator('[data-support-launcher]')).to_be_visible()
-            # Фокус возвращается на вход, а не теряется в начале документа.
-            expect(page.locator('[data-support-launcher]')).to_be_focused()
-            expect(center_field).to_have_value(draft)
+        # Act + Assert: закрытие возвращает лаунчер, основной чат не тронут.
+        widget.locator('[data-support-close]').click()
+        expect(widget).to_be_hidden()
+        expect(page.locator('[data-support-launcher]')).to_be_visible()
+        # Фокус возвращается на вход, а не теряется в начале документа.
+        expect(page.locator('[data-support-launcher]')).to_be_focused()
+        expect(center_field).to_have_value(draft)
 
-            # Act + Assert: шторка инспектора не пересекает шапку и поле ввода.
-            page.set_viewport_size({'width': 1100, 'height': 820})
-            page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
-            expect(page.locator('[data-composer-card]')).to_be_visible(timeout=20_000)
-            page.locator('[data-inspector-trigger]').click()
-            content = page.locator('[data-inspector-content]')
-            expect(content).to_be_visible()
-            # Шторка въезжает анимацией: замер после её завершения.
-            page.wait_for_timeout(400)
-            header = _element_rect(page, '[data-header]')
-            drawer = _element_rect(page, '[data-inspector-content]')
-            composer = _element_rect(page, '[data-composer-card][data-composer-dock]')
-            assert drawer['top'] >= header['bottom'] - 0.5, (drawer, header)
-            assert drawer['bottom'] <= composer['top'] - 0.5, (drawer, composer)
-            assert not console_errors, console_errors[:5]
-        finally:
-            browser.close()
+        # Act + Assert: шторка инспектора не пересекает шапку и поле ввода.
+        page.set_viewport_size({'width': 1100, 'height': 820})
+        page.goto(f'{_BASE_URL}/chat', wait_until='domcontentloaded')
+        expect(page.locator('[data-composer-card]')).to_be_visible(timeout=20_000)
+        page.locator('[data-inspector-trigger]').click()
+        content = page.locator('[data-inspector-content]')
+        expect(content).to_be_visible()
+        # Шторка въезжает анимацией: замер после её завершения.
+        page.wait_for_timeout(400)
+        header = _element_rect(page, '[data-header]')
+        drawer = _element_rect(page, '[data-inspector-content]')
+        composer = _element_rect(page, '[data-composer-card][data-composer-dock]')
+        assert drawer['top'] >= header['bottom'] - 0.5, (drawer, header)
+        assert drawer['bottom'] <= composer['top'] - 0.5, (drawer, composer)
+        assert not console_errors, console_errors[:5]

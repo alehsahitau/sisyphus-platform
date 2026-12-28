@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 from pydantic import SecretStr
 
 from src.agent_core.models.errors import ProviderConfigError, ProviderNotInstalledError
+from src.infrastructure.http import http_factory
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
@@ -66,6 +67,8 @@ def build_protocol_chat_model(  # noqa: PLR0913 - явный набор гран
     params: Mapping[str, Any] | None = None,
     extra: Mapping[str, Any] | None = None,
     no_auth: bool = False,
+    guard_http: bool = False,
+    allow_private: bool = False,
 ) -> BaseChatModel:
     """Собрать SDK-клиент чат-модели выбранного протокола.
 
@@ -81,6 +84,10 @@ def build_protocol_chat_model(  # noqa: PLR0913 - явный набор гран
         params: SDK-специфичные kwargs без перекрытия управляемых аргументов.
         extra: Уже переведённые аргументы профиля (temperature, num_ctx, ...).
         no_auth: Соединение явно без ключа; SDK допускает placeholder.
+        guard_http: Создать guarded-клиенты/транспорты для реальных вызовов:
+            без redirect'ов, proxy-env и с проверкой адреса каждого запроса.
+        allow_private: Разрешить guarded-транспорту private/loopback (локальная
+            модель); metadata и link-local остаются запрещены.
 
     Returns:
         Экземпляр `BaseChatModel` выбранного протокола.
@@ -105,6 +112,8 @@ def build_protocol_chat_model(  # noqa: PLR0913 - явный набор гран
             timeout=timeout,
             headers=headers,
             kwargs=merged,
+            guard_http=guard_http,
+            allow_private=allow_private,
         )
     if protocol_value is ChatProtocol.ANTHROPIC:
         return _build_anthropic(
@@ -115,6 +124,8 @@ def build_protocol_chat_model(  # noqa: PLR0913 - явный набор гран
             max_retries=max_retries,
             headers=headers,
             kwargs=merged,
+            guard_http=guard_http,
+            allow_private=allow_private,
         )
     if protocol_value is ChatProtocol.OPENAI_RESPONSES:
         merged.setdefault('use_responses_api', True)
@@ -128,6 +139,8 @@ def build_protocol_chat_model(  # noqa: PLR0913 - явный набор гран
         max_retries=max_retries,
         headers=headers,
         kwargs=merged,
+        guard_http=guard_http,
+        allow_private=allow_private,
     )
 
 
@@ -162,7 +175,30 @@ def _with_common(
     return {key: value for key, value in kwargs.items() if value is not None}
 
 
-def _build_openai(
+def _guarded_httpx2_clients(*, timeout: float, allow_private: bool) -> dict[str, Any]:
+    """Собрать пару guarded-клиентов httpx2 для SDK OpenAI/Anthropic."""
+    return {
+        'http_client': http_factory.create_guarded_httpx2_client(timeout=timeout, allow_private=allow_private),
+        'http_async_client': http_factory.create_guarded_httpx2_async_client(
+            timeout=timeout,
+            allow_private=allow_private,
+        ),
+    }
+
+
+def _apply_guarded_httpx2_clients(
+    common: dict[str, Any],
+    *,
+    guard_http: bool,
+    allow_private: bool,
+    timeout: float,
+) -> None:
+    """Подключить guarded-клиенты поверх собранных аргументов модели."""
+    if guard_http:
+        common.update(_guarded_httpx2_clients(timeout=timeout, allow_private=allow_private))
+
+
+def _build_openai(  # noqa: PLR0913 - параметры зеркалят общий factory протокола
     *,
     model: str,
     base_url: str,
@@ -171,6 +207,8 @@ def _build_openai(
     max_retries: int,
     headers: Mapping[str, str] | None,
     kwargs: dict[str, Any],
+    guard_http: bool,
+    allow_private: bool,
 ) -> BaseChatModel:
     """Собрать `ChatOpenAI` для chat/completions или responses."""
     try:
@@ -188,6 +226,7 @@ def _build_openai(
     if headers:
         common['default_headers'] = dict(headers)
     common.update(kwargs)
+    _apply_guarded_httpx2_clients(common, guard_http=guard_http, allow_private=allow_private, timeout=timeout)
     return cast(
         'BaseChatModel',
         ChatOpenAI(
@@ -201,7 +240,7 @@ def _build_openai(
     )
 
 
-def _build_anthropic(
+def _build_anthropic(  # noqa: PLR0913 - параметры зеркалят общий factory протокола
     *,
     model: str,
     base_url: str,
@@ -210,6 +249,8 @@ def _build_anthropic(
     max_retries: int,
     headers: Mapping[str, str] | None,
     kwargs: dict[str, Any],
+    guard_http: bool,
+    allow_private: bool,
 ) -> BaseChatModel:
     """Собрать нативный клиент Anthropic."""
     try:
@@ -227,6 +268,7 @@ def _build_anthropic(
     if headers:
         common['default_headers'] = dict(headers)
     common.update(kwargs)
+    _apply_guarded_httpx2_clients(common, guard_http=guard_http, allow_private=allow_private, timeout=timeout)
     return cast(
         'BaseChatModel',
         ChatAnthropic(
@@ -247,26 +289,53 @@ def _build_ollama(
     timeout: float,
     headers: Mapping[str, str] | None,
     kwargs: dict[str, Any],
+    guard_http: bool,
+    allow_private: bool,
 ) -> BaseChatModel:
     """Собрать `ChatOllama`; таймаут уходит в httpx `client_kwargs`."""
     try:
         from langchain_ollama import ChatOllama  # noqa: PLC0415 - ленивый импорт интеграции
     except ImportError as exc:
         raise ProviderNotInstalledError('langchain-ollama', ChatProtocol.OLLAMA.value) from exc
+    client_kwargs: dict[str, Any] = {'timeout': timeout}
+    if guard_http:
+        # Ollama SDK сам создаёт httpx-клиенты; флаги и guarded-транспорт
+        # передаются ему через kwargs, чтобы redirect/proxy-env были запрещены.
+        client_kwargs.update({'follow_redirects': False, 'trust_env': False})
     common: dict[str, Any] = {
         'model': model,
-        'client_kwargs': {'timeout': timeout},
+        'client_kwargs': client_kwargs,
     }
+    if guard_http:
+        common['sync_client_kwargs'] = {
+            'transport': http_factory.create_guarded_transport(allow_private=allow_private),
+        }
+        common['async_client_kwargs'] = {
+            'transport': http_factory.create_guarded_async_transport(allow_private=allow_private),
+        }
     if base_url.strip():
         common['base_url'] = base_url.strip()
     if headers:
         common['default_headers'] = dict(headers)
-    # Явные kwargs профиля (num_ctx, temperature, ...) перекрывают общий таймаут,
-    # но `client_kwargs` профиля сохраняется и дополняется timeout.
+    _merge_ollama_kwargs(common, kwargs, timeout=timeout, guard_http=guard_http)
+    return cast('BaseChatModel', ChatOllama(**common))
+
+
+def _merge_ollama_kwargs(
+    common: dict[str, Any],
+    kwargs: Mapping[str, Any],
+    *,
+    timeout: float,
+    guard_http: bool,
+) -> None:
+    """Слить `client_kwargs`/`sync_client_kwargs` профиля, сохраняя guarded-флаги."""
     for key, value in kwargs.items():
         if key == 'client_kwargs' and isinstance(value, Mapping):
             merged_client = {'timeout': timeout, **value}
+            if guard_http:
+                merged_client.update({'follow_redirects': False, 'trust_env': False})
             common['client_kwargs'] = merged_client
+        elif guard_http and key in {'sync_client_kwargs', 'async_client_kwargs'} and isinstance(value, Mapping):
+            common[key] = {**value, 'transport': common[key]['transport']}
         elif value is not None:
             common[key] = value
-    return cast('BaseChatModel', ChatOllama(**common))

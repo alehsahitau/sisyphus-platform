@@ -17,7 +17,13 @@ if TYPE_CHECKING:
 
     from src.ui_reflex.projection import ChatView
 
-__all__ = ['SCALAR_FIELDS', 'split_streaming_timeline', 'sync_text', 'sync_wire_timeline']
+__all__ = [
+    'SCALAR_FIELDS',
+    'normalize_timeline_citations',
+    'split_streaming_timeline',
+    'sync_text',
+    'sync_wire_timeline',
+]
 
 #: Скалярные поля проекции, публикуемые без пересылки списков.
 SCALAR_FIELDS: tuple[str, ...] = (
@@ -33,9 +39,28 @@ SCALAR_FIELDS: tuple[str, ...] = (
 )
 
 
+def normalize_timeline_citations(timeline: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Добавить пустой список citations ответам без источников для reactive-цикла.
+
+    Проекция и view оставляют поле необязательным; в состоянии UI ключ должен
+    существовать у каждого ответа ассистента, иначе `rx.foreach` по нему
+    компилируется в чтение отсутствующего свойства.
+    """
+    items: list[dict[str, Any]] = []
+    for item in timeline:
+        if item.get('kind') == 'message' and item.get('role') == 'assistant':
+            raw = item.get('citations')
+            citations = [dict(entry) for entry in raw if isinstance(entry, dict)] if isinstance(raw, list) else []
+            if item.get('citations') != citations:
+                items.append({**item, 'citations': citations})
+                continue
+        items.append(item)
+    return items
+
+
 def split_streaming_timeline(
-    timeline: Sequence[dict[str, str]],
-) -> tuple[list[dict[str, str]], str, str]:
+    timeline: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str, str]:
     """Вынести растущие текст и рассуждения потокового ответа из ленты.
 
     Полный `text` и `reasoning` в проекции и серверном view сохраняются:
@@ -57,6 +82,7 @@ def split_streaming_timeline(
 def sync_wire_timeline(view: ChatView, state: Any) -> bool:
     """Опубликовать ленту и потоковые скаляры; `True`, если что-то изменилось."""
     timeline, streaming_text, streaming_reasoning = split_streaming_timeline(view.timeline)
+    timeline = normalize_timeline_citations(timeline)
     changed = False
     if streaming_text != state.streaming_text:
         state.streaming_text = streaming_text

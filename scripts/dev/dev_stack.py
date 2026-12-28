@@ -34,6 +34,7 @@ from scripts._bootstrap import REPO_ROOT as ROOT
 from src.infrastructure.config.app_config import clear_config_cache
 from src.infrastructure.observability import resolve_observability_config_from_mapping
 from src.infrastructure.sandbox.settings import SandboxConfig
+from src.ui_reflex.runtime import prebuilt
 from src.ui_reflex.runtime.framework_config import DEFAULT_BACKEND_PORT
 
 if TYPE_CHECKING:
@@ -52,6 +53,7 @@ __all__ = [
     'memory_worker_command',
     'observability_config',
     'phoenix_config',
+    'ui_build_command',
     'ui_command',
     'worker_already_running',
     'worker_command',
@@ -117,9 +119,8 @@ _POSTGRES_PREFIXES = ('postgres://', 'postgresql://', 'postgresql+asyncpg://', '
 _WSL_DISTRO_ENV = 'SISYPHUS_WSL_DISTRO'
 _DEFAULT_WSL_DISTRO = 'Ubuntu'
 
-#: Маркеры падения сборки фронтенда в логе UI. `reflex run --env prod` собирает
-#: фронтенд при каждом старте, поэтому сбой prerender выглядит как падение UI.
-_BUILD_FAILURE_MARKERS = ('Creating Production Build failed', 'Prerender: Request failed')
+#: Предел ожидания полной prod-сборки фронтенда (холодная сборка на NTFS ~150 с).
+_UI_BUILD_TIMEOUT = 600.0
 
 #: Признаки живого инстанса на той же БД: группа совпадает, когда в логе есть все
 #: её подстроки. Одного `advisory lock` мало — успешный захват пишет ту же фразу.
@@ -295,8 +296,13 @@ def memory_worker_command() -> tuple[str, ...]:
 
 
 def ui_command() -> tuple[str, ...]:
-    """Команда запуска Reflex UI (прод-сборка, порт `DEFAULT_BACKEND_PORT`)."""
-    return ('uv', 'run', 'python', '-m', 'src.ui_reflex.run')
+    """Команда запуска Reflex UI в prebuilt-режиме (порт `DEFAULT_BACKEND_PORT`)."""
+    return ('uv', 'run', 'python', '-m', 'src.ui_reflex.run', '--prebuilt')
+
+
+def ui_build_command() -> tuple[str, ...]:
+    """Команда полной prod-сборки фронтенда с manifest свежести."""
+    return ('uv', 'run', 'python', '-m', 'src.ui_reflex.run', '--build-only')
 
 
 def _http_ready(url: str, *, timeout: float = 2.0) -> bool:
@@ -319,22 +325,95 @@ def _port_busy(host: str, port: int, *, timeout: float = 0.5) -> bool:
 
 
 def _assert_ui_port_free() -> None:
-    """Не начинать сборку, если порт занят прежним UI.
+    """Не начинать сборку или запуск UI, если порт занят прежним UI.
 
-    `reflex run --env prod` сначала собирает фронтенд и только потом падает на
-    bind: без проверки оператор ждёт полную сборку и видит непонятную ошибку.
+    Без проверки оператор ждёт полную prod-сборку, а потом получает ошибку bind.
     """
     if _port_busy(_UI_HOST, _UI_PORT):
         raise RuntimeError(f'порт {_UI_PORT} занят: остановите прежний UI или освободите порт')
 
 
-def _ui_build_failed(log_path: Path) -> bool:
-    """Отличить падение сборки фронтенда от других причин завершения UI."""
+def _prerender_econnreset(log_path: Path) -> bool:
+    """Отличить известный prerender ECONNRESET от прочих сбоев сборки."""
+    return prebuilt.is_prerender_econnreset_log(log_path)
+
+
+def _append_ui_build_tail(log_path: Path) -> None:
+    """Дописать лог попытки сборки в общий `logs/ui-build.log`."""
+    tail = LOGS_DIR / 'ui-build.log'
+    with log_path.open('rb') as source, tail.open('ab') as target:
+        shutil.copyfileobj(source, target)
+
+
+def _run_ui_build_once(log_path: Path, *, with_s3: bool) -> int:
+    """Выполнить сборку фронтенда, записав её вывод в лог попытки."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.strftime('%Y-%m-%d %H:%M:%S')
+    command = ui_build_command()
+    log_path.write_text(
+        f'=== сборка UI {started}: {" ".join(command)} ===\n',
+        encoding='utf-8',
+        newline='\n',
+    )
     try:
-        text = log_path.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        return False
-    return any(marker in text for marker in _BUILD_FAILURE_MARKERS)
+        with log_path.open('ab') as log:
+            completed = subprocess.run(  # noqa: S603 - команды фиксированы скриптом
+                command,
+                cwd=ROOT,
+                env=_child_env(with_s3=with_s3),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=_UI_BUILD_TIMEOUT,
+            )
+    except subprocess.TimeoutExpired:
+        with log_path.open('ab') as log:
+            log.write(f'\n[ERROR] сборка UI не уложилась в {_UI_BUILD_TIMEOUT:.0f}s\n'.encode())
+        _append_ui_build_tail(log_path)
+        return 124
+    _append_ui_build_tail(log_path)
+    return completed.returncode
+
+
+def _ensure_ui_build(*, with_s3: bool = True) -> bool:
+    """Собрать prod-фронтенд, если manifest отсутствует или устарел.
+
+    Args:
+        with_s3: Передавать ли S3-окружение сборочному процессу.
+
+    Returns:
+        `True`, если сборка выполнялась; `False` при переиспользовании.
+
+    Raises:
+        RuntimeError: Сборка завершилась ошибкой или не записала manifest.
+    """
+    build_env = prebuilt.context_env(DEFAULT_BACKEND_PORT, os.environ)
+
+    def _run_attempt(log_path: Path | None) -> int:
+        if log_path is None:
+            raise RuntimeError('не задан путь лога сборки UI')
+        return _run_ui_build_once(log_path, with_s3=with_s3)
+
+    try:
+        result = prebuilt.ensure_build(
+            ROOT,
+            runner=_run_attempt,
+            environ=build_env,
+            new_log_path=lambda: _attempt_log_path('ui-build'),
+            on_reuse=lambda: print('UI: prod-сборка актуальна, переиспользую', flush=True),
+            on_attempt=lambda log_path: print(
+                f'UI: собираю prod-фронтенд, лог: {log_path}',
+                flush=True,
+            ),
+            on_retry=lambda failed_log: print(
+                f'UI: prerender оборвал соединение (ECONNRESET), повтор сборки; лог первой попытки: {failed_log}',
+                file=sys.stderr,
+                flush=True,
+            ),
+        )
+    except prebuilt.PrebuiltBuildError as exc:
+        raise RuntimeError(str(exc)) from None
+    return result.built
 
 
 def worker_already_running(log_path: Path) -> bool:
@@ -483,6 +562,7 @@ class _Background:
         *,
         ready_line: str = WORKER_READY_LINE,
         with_s3: bool = True,
+        env_overrides: Mapping[str, str] | None = None,
     ) -> None:
         """Запустить процесс и начать писать его вывод в лог попытки и общий хвост."""
         LOGS_DIR.mkdir(exist_ok=True)
@@ -496,6 +576,8 @@ class _Background:
         self._tail = self._tail_path.open('a', encoding='utf-8')
         self.ready = threading.Event()
         env = _child_env(with_s3=with_s3)
+        if env_overrides:
+            env.update(env_overrides)
         self.process = subprocess.Popen(  # noqa: S603 - команды фиксированы скриптом
             list(command),
             cwd=ROOT,
@@ -620,16 +702,18 @@ def _wait_ui(ui: _Background, *, timeout: float) -> None:
 
 
 def _launch_ui(*, timeout: float, background: list[_Background], with_s3: bool) -> None:
-    """Запустить UI, повторив один раз падение сборки фронтенда.
+    """Запустить UI в prebuilt-режиме, дособрав фронтенд при необходимости.
 
-    `reflex run --env prod` собирает фронтенд при каждом старте. Prerender на
-    Windows иногда рвёт соединение с собственным preview-сервером (`ECONNRESET`),
-    и тогда падает весь стек, хотя повторная сборка проходит. Повторяем только
-    этот класс сбоя, а лог первой попытки сохраняем отдельно, чтобы причина не
-    потерялась.
+    Перед стартом порт проверяется, затем manifest сверяется со входами и
+    устаревшая сборка выполняется один раз (повтор prerender ECONNRESET живёт
+    на шаге сборки). UI-процесс получает prebuilt-режим без флагов force,
+    чтобы не запустить вторую сборку; один повтор в его логе допускается только
+    для известного prerender ECONNRESET из fallback-пути.
     """
     _assert_ui_port_free()
-    ui = _Background('ui', ui_command(), with_s3=with_s3)
+    _ensure_ui_build(with_s3=with_s3)
+    ui_env = dict.fromkeys(prebuilt.REBUILD_ENV_VARS, '')
+    ui = _Background('ui', ui_command(), with_s3=with_s3, env_overrides=ui_env)
     background.append(ui)
     try:
         _wait_ui(ui, timeout=timeout)
@@ -637,7 +721,7 @@ def _launch_ui(*, timeout: float, background: list[_Background], with_s3: bool) 
         if ui.process.poll() is None:
             raise
         ui.stop()
-        if not _ui_build_failed(ui.log_path):
+        if not _prerender_econnreset(ui.log_path):
             raise
         failed_log = ui.log_path.with_name(f'{ui.log_path.stem}.build-failure.log')
         ui.log_path.replace(failed_log)
@@ -647,7 +731,7 @@ def _launch_ui(*, timeout: float, background: list[_Background], with_s3: bool) 
             file=sys.stderr,
             flush=True,
         )
-        ui = _Background('ui', ui_command(), with_s3=with_s3)
+        ui = _Background('ui', ui_command(), with_s3=with_s3, env_overrides=ui_env)
         background.append(ui)
         _wait_ui(ui, timeout=timeout)
     print(f'UI: {UI_URL}', flush=True)

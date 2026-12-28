@@ -17,7 +17,7 @@ from src.application.errors import (
 from src.application.events import RunStatus
 from src.application.runs.policy import BUSY_CONVERSATION_MESSAGE
 from src.infrastructure.persistence.runs.run_input_refs import refs_to_json
-from src.infrastructure.persistence.runs.run_store_postgres import (
+from src.infrastructure.persistence.runs.run_store_support import (
     _COLUMNS,
     _to_record,
 )
@@ -111,6 +111,31 @@ class _RunAcceptMixin:
             if existing is None:  # pragma: no cover - конфликт по run_id без ключа
                 raise InvalidCommandError('Запуск с таким идентификатором уже существует.')
             return _to_record(existing)
+
+    async def lock_for_accept(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        conn: AsyncConnection[Any] | None = None,
+    ) -> None:
+        """Взять advisory-lock приёма (`user_id` → `conversation_id`).
+
+        С `conn` блокировка удерживается до конца его транзакции; без `conn`
+        метод открывает собственную транзакцию и снимает блокировку при выходе.
+        """
+        if conn is not None:
+            async with conn.cursor() as cur:
+                await self._acquire_accept_locks(cur, user_id=user_id, conversation_id=conversation_id)
+            return
+        async with self._pool.connection() as own, own.transaction(), own.cursor() as cur:
+            await self._acquire_accept_locks(cur, user_id=user_id, conversation_id=conversation_id)
+
+    @staticmethod
+    async def _acquire_accept_locks(cur: Any, *, user_id: str, conversation_id: str) -> None:
+        """Взять оба advisory-lock приёма в едином порядке `user_id` → `conversation_id`."""
+        await cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (user_id,))
+        await cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (conversation_id,))
 
     async def _ensure_no_running_goal(self, cur: Any, run: RunRecord) -> None:
         """Отказать, если разговор занят чужой исполняющейся целью.
@@ -275,8 +300,11 @@ class _RunAcceptMixin:
             run.trace_parent,
         )
         async with conn.transaction(), conn.cursor() as cur:
-            await cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (run.user_id,))
-            await cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (run.conversation_id,))
+            await self._acquire_accept_locks(
+                cur,
+                user_id=run.user_id,
+                conversation_id=run.conversation_id,
+            )
             await self._ensure_no_running_goal(cur, run)
             await self._ensure_not_deleted(cur, user_id=run.user_id, conversation_id=run.conversation_id)
             await cur.execute(sql, params)

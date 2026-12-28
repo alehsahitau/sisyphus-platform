@@ -96,6 +96,7 @@ def approval_result(
     resume_decisions: tuple[dict[str, str], ...] = (),
     applied: bool = True,
     proposal_status: ProposalStatus = ProposalStatus.APPROVED,
+    edited_after_text: str = '',
 ) -> ApprovalResult:
     """Сохранённое решение по предложению."""
     proposal = Proposal(
@@ -122,6 +123,7 @@ def approval_result(
             proposal_id=PROPOSAL_ID,
             actor_id=OWNER,
             decision=decision,  # ty: ignore[invalid-argument-type]  # тест выбирает одно из двух допустимых значений
+            edited_after_text=edited_after_text,
             created_at=NOW,
         ),
         applied=applied,

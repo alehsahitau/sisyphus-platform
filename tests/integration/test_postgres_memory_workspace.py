@@ -415,6 +415,50 @@ def test_inbox_operations_are_owner_scoped(
     assert note_a_id != note_b_id
 
 
+def test_inbox_pending_count_is_owner_scoped(
+    run_namespace: Any,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """Счётчик pending считает только владельца и не зависит от статусов processed/discarded."""
+    user_a = run_namespace.user('count-a')
+    user_b = run_namespace.user('count-b')
+
+    async def _scenario() -> tuple[Any, ...]:
+        pool = await pg_pool_factory(max_size=2)
+        try:
+            if not await _migration_ready(pool):
+                return ()
+            await _seed_user(pool, user_a)
+            await _seed_user(pool, user_b)
+            _register_cleanup(cleanup_registry, [user_a, user_b])
+            content = _Content()
+            _workspace, inbox, repository = _services(pool, content)
+            first_a = await inbox.add_note(user_id=user_a, text='a-one')
+            second_a = await inbox.add_note(user_id=user_a, text='a-two')
+            await inbox.add_note(user_id=user_b, text='b-one')
+            await inbox.mark_processed(user_id=user_a, ids=[first_a.inbox_id], job_id=None)
+            await inbox.discard(user_id=user_a, inbox_id=second_a.inbox_id)
+            count_a = await repository.count_pending_for_user(user_id=user_a)
+            count_b = await repository.count_pending_for_user(user_id=user_b)
+            count_other = await repository.count_pending_for_user(user_id=f'{user_a}-missing')
+            service_count_b = await inbox.count_pending(user_id=user_b)
+            return count_a, count_b, count_other, service_count_b
+        finally:
+            await pool.close()
+
+    outcome = selector_run(_scenario())
+    if not outcome:
+        pytest.skip('миграция 310_memory_workspace не применена')
+    count_a, count_b, count_other, service_count_b = outcome
+
+    assert count_a == 0
+    assert count_b == 1
+    assert count_other == 0
+    assert service_count_b == 1
+
+
 def test_run_selection_includes_user_without_state_and_respects_pause(
     run_namespace: Any,
     pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],

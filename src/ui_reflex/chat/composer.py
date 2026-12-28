@@ -535,6 +535,7 @@ def _send_button(*, state: Any = ChatState) -> rx.Component:
     в DOM выключенной, чтобы форма и e2e видели один и тот же слот действия.
     """
     label = rx.cond(state.can_queue, t('chat.queue'), t('chat.send'))
+    hint = rx.cond(state.can_queue, t('chat.queue_hint'), label)
     component: rx.Component = rx.tooltip(
         rx.button(
             rx.icon('arrow-up', size=ICONS.lg),
@@ -556,7 +557,7 @@ def _send_button(*, state: Any = ChatState) -> rx.Component:
             ),
             _disabled={'background': TOKENS.surface_muted_bg, 'color': TOKENS.text_muted},
         ),
-        content=label,
+        content=hint,
         side='top',
     )
     return component
@@ -590,7 +591,7 @@ def _submit_slot(*, state: Any = ChatState) -> rx.Component:
             padding='0',
             flex_shrink='0',
         ),
-        content=t('chat.stop'),
+        content=t('chat.stop_hint'),
         side='top',
     )
     component: rx.Component = rx.cond(
@@ -688,6 +689,7 @@ def _outbox(*, state: Any = ChatState) -> rx.Component:
                     variant='soft',
                     color_scheme='gray',
                     on_click=state.deliver_queued_now,
+                    title=t('chat.outbox.send_now_hint'),
                     custom_attrs={'data-action': 'send-now'},
                 ),
                 rx.text(

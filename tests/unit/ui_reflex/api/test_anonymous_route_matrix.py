@@ -46,6 +46,7 @@ def test_route_matrix_is_not_empty_and_covers_writes() -> None:
     expected = {
         '/me',
         '/capabilities',
+        '/citations/detail',
         '/conversations',
         '/conversations/sample/state',
         '/conversations/sample/snapshot',

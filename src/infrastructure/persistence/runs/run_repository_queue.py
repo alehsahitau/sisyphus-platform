@@ -10,7 +10,7 @@ from src.infrastructure.persistence.runs.message_redaction import (
     REDACT_TERMINAL_MESSAGES_SQL,
     REDACTED_CONTENT,
 )
-from src.infrastructure.persistence.runs.run_store_postgres import (
+from src.infrastructure.persistence.runs.run_store_support import (
     _COLUMNS,
     _RELEASE_LEASE_STATUSES,
     _TERMINAL_STATUSES,

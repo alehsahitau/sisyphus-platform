@@ -8,6 +8,8 @@ import reflex as rx
 
 from src.ui_reflex.blocks.proposals import (
     action_row,
+    approval_consequence,
+    approval_reject_panel,
     decision_button,
     diff_block,
     proposal_card,
@@ -24,50 +26,6 @@ from src.ui_reflex.i18n import t
 from src.ui_reflex.workspace.navigation import section_route
 
 __all__ = ['_approval_card', '_approval_receipt', '_approvals_dock']
-
-
-def _fill_template(template: Any, **values: Any) -> Any:
-    """Подставить значения в реактивный шаблон каталога через `replaceAll`.
-
-    Поле карточки из состояния приходит с типом-объединением, поэтому перед
-    подстановкой его нужно сузить до строки: иначе `replace` выбирает ветку
-    массива и падает на сборке.
-    """
-    text: Any = template
-    for name, value in values.items():
-        replacement: Any = value.to(str) if isinstance(value, rx.Var) else value
-        text = text.replace('{' + name + '}', replacement)
-    return text
-
-
-def _approval_consequence(item: Any, *, is_tool: Any, is_support: Any) -> rx.Component:
-    """Последствие подтверждения: что изменится или не изменится после решения."""
-    tool_text = _fill_template(
-        t('chat.approval.consequence.mcp_tool'),
-        tool=item.get('tool', ''),
-    )
-    support_text = _fill_template(
-        t('chat.approval.consequence.support_issue'),
-        issue_title=item.get('issue_title', ''),
-        issue_repo=item.get('issue_repo', ''),
-    )
-    return rx.cond(
-        is_support | is_tool,
-        rx.box(
-            rx.text(
-                rx.cond(is_support, support_text, tool_text),
-                font_size=TYPE.meta,
-                color=TOKENS.text_secondary,
-                white_space='normal',
-            ),
-            padding=f'{SPACE.gap_xs} {SPACE.gap_sm}',
-            background=TOKENS.surface_muted_bg,
-            border_radius=RADII.control,
-            width='100%',
-            custom_attrs={'data-approval-consequence': 'true', 'data-approval-kind': item['kind']},
-        ),
-        rx.fragment(),
-    )
 
 
 def _support_body(item: Any) -> rx.Component:
@@ -195,13 +153,19 @@ def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
             disabled=state.deciding,
             tone='approve',
             chrome='dock',
+            attrs={'data-approval-action': 'approve', 'data-proposal': item['proposal_id']},
         ),
-        decision_button(
-            t('chat.approval.reject'),
-            on_click=state.decide(item['proposal_id'], 'reject'),
-            disabled=state.deciding,
-            tone='reject',
-            chrome='dock',
+        rx.cond(
+            state.approval_reject_id == item['proposal_id'],
+            rx.fragment(),
+            decision_button(
+                t('chat.approval.reject'),
+                on_click=state.open_approval_reject(item['proposal_id']),
+                disabled=state.deciding,
+                tone='reject',
+                chrome='dock',
+                attrs={'data-approval-action': 'reject', 'data-proposal': item['proposal_id']},
+            ),
         ),
         review_link(item, label_key='chat.approval.review', variant='ghost', size='md'),
     )
@@ -209,8 +173,25 @@ def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
         header,
         rx.text(item['rationale'], font_size=TYPE.body, color=TOKENS.text_secondary),
         body,
-        _approval_consequence(item, is_tool=is_tool, is_support=is_support),
+        approval_consequence(item, is_tool=is_tool, is_support=is_support),
         actions,
+        rx.cond(
+            state.approval_reject_id == item['proposal_id'],
+            approval_reject_panel(
+                item,
+                value=state.approval_reject_comment,
+                error=state.approval_reject_error,
+                on_change=state.set_approval_reject_comment,
+                on_confirm=state.submit_approval_reject(item['proposal_id']),
+                on_cancel=state.cancel_approval_reject,
+                disabled=state.deciding,
+                confirm_label=t('chat.approval.reject'),
+                chrome='dock',
+                confirm_attrs={'data-approval-action': 'reject-confirm', 'data-proposal': item['proposal_id']},
+                cancel_attrs={'data-approval-action': 'reject-cancel', 'data-proposal': item['proposal_id']},
+            ),
+            rx.fragment(),
+        ),
         # Пока решение пишется, все карточки неактивны: подпись объясняет
         # паузу, а не оставляет кнопки «сломанными».
         rx.cond(
@@ -242,15 +223,33 @@ def _approval_receipt(item: Any) -> rx.Component:
             rx.icon('circle-help', size=ICONS.md, color=TOKENS.text_secondary, flex_shrink='0'),
         ),
     )
+    detail = item.get('detail', '')
     component: rx.Component = rx.hstack(
         icon,
-        rx.text(
-            item['label'],
-            font_size=TYPE.meta,
-            color=color,
+        rx.vstack(
+            rx.text(
+                item['label'],
+                font_size=TYPE.meta,
+                color=color,
+                min_width='0',
+                white_space='normal',
+                overflow_wrap='anywhere',
+            ),
+            rx.cond(
+                detail != '',
+                rx.text(
+                    detail,
+                    font_size=TYPE.micro,
+                    color=TOKENS.text_secondary,
+                    min_width='0',
+                    white_space='normal',
+                    overflow_wrap='anywhere',
+                ),
+                rx.fragment(),
+            ),
+            spacing='0',
+            align_items='start',
             min_width='0',
-            white_space='normal',
-            overflow_wrap='anywhere',
         ),
         rx.spacer(),
         link_button(

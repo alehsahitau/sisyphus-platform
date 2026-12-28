@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import replace
 from time import perf_counter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -27,7 +28,7 @@ from src.application.shared.dto import RunRequest
 from src.application.shared.ports import ResumeRequest
 from src.infrastructure.agent_runtime import RegistryRunExecutor
 from src.infrastructure.agent_runtime.file_memory_context import FileMemoryContext
-from src.infrastructure.agent_runtime.projection import _ProjectionAccumulator, _pump_graph_stream
+from src.infrastructure.agent_runtime.projection import _ProjectionAccumulator, _pump_graph_stream, turn_marker_id
 from src.infrastructure.logging import clear_log_context
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
@@ -657,6 +658,23 @@ async def test_stream_wraps_user_prompt_in_request_block() -> None:
     assert prompt.startswith('<user_request trust_level="user_request">')
     assert prompt.endswith('</user_request>')
     assert 'Разбери задачу' in prompt
+
+
+async def test_stream_marks_turn_message_with_server_run_marker() -> None:
+    """Стартовый HumanMessage хода получает серверный id из run_id для границы citations."""
+    handle = _FakeHandle([])
+    request = replace(_REQUEST, run_id='run-turn-marker')
+
+    events = [event async for event in _executor(handle).stream(request)]
+
+    assert events
+    payload = handle.kwargs['prompt']
+    assert isinstance(payload, dict)
+    messages = payload['messages']
+    assert len(messages) == 1
+    assert isinstance(messages[0], HumanMessage)
+    assert messages[0].id == turn_marker_id('run-turn-marker')
+    assert '<user_request' in messages[0].content
 
 
 async def test_stream_escapes_injected_closing_tag() -> None:

@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from src.application.approvals.ports import ProposalDecisionUnitOfWorkPort, ProposalRepositoryPort
     from src.application.approvals.proposal_service import ProposalService
     from src.application.autonomy.ports import AutonomyGatePort, UserAutonomySettingsRepositoryPort
+    from src.application.citations import CitationVerifierPort
     from src.application.conversations.history import ConversationHistoryService
     from src.application.conversations.ports import ConversationRepositoryPort
     from src.application.identity.ports import AccountDataPort
@@ -127,6 +128,7 @@ class RunStackDeps:
     fork_advisor: ForkAdvisorPort | None = None
     fork_adjudicator: BranchAdjudicatorPort | None = None
     speculative_fork_enabled: bool = False
+    citation_verifier: CitationVerifierPort | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +184,7 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         required_tools=frozenset(name for name, kind in TOOL_CRITICALITY.items() if kind == 'required'),
         side_effect_tools=side_effect_tool_names(),
         secrets=deps.secrets,
+        citation_verifier=deps.citation_verifier,
     )
     accept = AcceptTurnUseCase(
         selection=deps.selection,

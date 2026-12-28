@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
+from src.application.citations import citations_from_payloads
 from src.application.events import (
     ApprovalRequestedPayload,
     ApprovalResolvedPayload,
@@ -102,13 +103,16 @@ class ChatView(_ChatActivityMixin):
         subagent_cards: Карточки субагентов, собранные из строк действий.
         timeline: Плоская лента сообщений, групп шагов и квитанций HITL.
         receipts: Журнальные квитанции решений HITL (`approved`/`rejected` по batch'у).
+        decision_notes: Owner-scoped подробности решений по `proposal_id`:
+            причина отклонения для квитанций.
         locale: Язык интерфейса аккаунта для серверных текстов проекции.
     """
 
-    messages: list[dict[str, str]] = field(default_factory=list)
+    messages: list[dict[str, Any]] = field(default_factory=list)
     approvals: list[dict[str, str]] = field(default_factory=list)
     todos: list[dict[str, str]] = field(default_factory=list)
     receipts: list[dict[str, str]] = field(default_factory=list)
+    decision_notes: dict[str, dict[str, str]] = field(default_factory=dict)
     status: str = 'idle'
     notice: str = ''
     notice_kind: str = 'info'
@@ -145,7 +149,7 @@ class ChatView(_ChatActivityMixin):
         return self.activity
 
     @property
-    def timeline(self) -> list[dict[str, str]]:
+    def timeline(self) -> list[dict[str, Any]]:
         """Плоская лента разговора: сообщения, группы шагов и квитанции HITL.
 
         Каждый ход несёт собственную группу шагов и журнальные квитанции
@@ -156,12 +160,14 @@ class ChatView(_ChatActivityMixin):
         anchors = _assistant_anchors(self.messages)
         answer_indexes = _last_answer_indexes(self.messages)
         end = len(self.messages)
-        slots: dict[int, list[dict[str, str]]] = {}
+        slots: dict[int, list[dict[str, Any]]] = {}
         for group in self._group_headers():
             slots.setdefault(anchors.get(group['run_id'], end), []).append(group)
-        receipts: dict[int, list[dict[str, str]]] = {}
+        receipts: dict[int, list[dict[str, Any]]] = {}
         for receipt in self.receipts:
-            receipts.setdefault(anchors.get(receipt['run_id'], end), []).append(_receipt_item(receipt, self.locale))
+            receipts.setdefault(anchors.get(receipt['run_id'], end), []).append(
+                _receipt_item(receipt, self.locale, self.decision_notes)
+            )
         archived_reasoning = {
             str(group.get('run_id') or ''): str(group.get('reasoning') or '')
             for group in self._archived_groups
@@ -170,7 +176,7 @@ class ChatView(_ChatActivityMixin):
         outcomes, status_by_index = _outcome_layout(self.messages, answer_indexes, self.locale)
         live = self._live_item()
         live_at = anchors.get(self.run_id, end) if live is not None else -1
-        items: list[dict[str, str]] = []
+        items: list[dict[str, Any]] = []
         for index, message in enumerate(self.messages):
             items.extend(slots.pop(index, []))
             items.extend(receipts.pop(index, []))
@@ -221,7 +227,7 @@ class ChatView(_ChatActivityMixin):
                 message['terminal_detail'] = detail
                 return
 
-    def _streams(self, message: Mapping[str, str]) -> bool:
+    def _streams(self, message: Mapping[str, Any]) -> bool:
         """Дописывается ли сейчас именно это сообщение.
 
         Признак живёт на конкретном пузыре, а не на всём экране: сглаживать
@@ -230,10 +236,10 @@ class ChatView(_ChatActivityMixin):
         возобновлённого запуска его сохраняет, потому что снова получает
         дельты.
         """
-        return (
-            message.get('role') == 'assistant'
-            and bool(self.run_id)
-            and message.get('run_id') == self.run_id
+        return bool(
+            str(message.get('role') or '') == 'assistant'
+            and self.run_id
+            and str(message.get('run_id') or '') == self.run_id
             and not self.is_stopped
         )
 
@@ -289,10 +295,10 @@ class ChatView(_ChatActivityMixin):
         }
 
     def _hidden_label(self) -> str:
-        """Подпись о скрытых сверх лимита строках группы."""
+        """Подпись о скрытых строках группы: действие раскрытия, а не тупик."""
         if self.activity_hidden_count <= 0:
             return ''
-        return _t('chat.activity.hidden', self.locale, count=self.activity_hidden_count)
+        return _t('chat.activity.hidden', self.locale, count=len(self._activity_rows))
 
     def _group_header(self, group: Mapping[str, Any]) -> dict[str, str]:
         """Поля группы для клиента: строки передаются отдельной картой."""
@@ -508,8 +514,15 @@ class ChatView(_ChatActivityMixin):
         self._append_reasoning(str(payload.get('text') or ''))
 
     def _final(self, payload: MessageFinalPayload) -> None:
-        """Заменить текст ответа финальным."""
-        self._set_text(str(payload.get('text') or ''))
+        """Заменить текст ответа финальным и прикрепить проверенные citations."""
+        text = str(payload.get('text') or '')
+        citations = citations_from_payloads(payload.get('citations'))
+        if not text:
+            return
+        self._set_text(text)
+        if citations:
+            message = self.messages[self._assistant_slot()]
+            message['citations'] = [citation.to_metadata() for citation in citations]
 
     def _set_todos(self, payload: TodosUpdatedPayload) -> None:
         """Заменить план задачи (снимок приходит целиком, а не дельтой)."""
@@ -542,7 +555,9 @@ class ChatView(_ChatActivityMixin):
         существующее сообщение того же запуска переиспользуется.
         """
         if 0 <= self.assistant_index < len(self.messages):
-            return self.assistant_index
+            message = self.messages[self.assistant_index]
+            if message.get('role') == 'assistant' and message.get('run_id') == self.run_id:
+                return self.assistant_index
         for index, message in enumerate(self.messages):
             if message.get('role') == 'assistant' and message.get('run_id') == self.run_id:
                 self.assistant_index = index
@@ -650,6 +665,7 @@ class ChatView(_ChatActivityMixin):
                     'agent_id': str(payload.get('agent_id') or ''),
                     'approved': str(approved),
                     'rejected': str(rejected),
+                    'proposal_ids': ','.join(proposal_ids),
                 }
             )
         self._refresh_activity()
@@ -750,16 +766,20 @@ def run_activity_view(
     *,
     locale: str = DEFAULT_LOCALE,
     logger: ReducerLogger | None = None,
+    all_rows: bool = False,
 ) -> list[dict[str, str]]:
     """Собрать строки действий по журналу запуска.
 
     Журнал хранит только безопасные payload, поэтому лента в «Истории»
     строится по тем же правилам, что и live-блок в чате, включая карточки
-    субагентов (`delegation.*`). `logger=None` — stdlib-дефолт пакета;
-    сервер передаёт прикладной логгер.
+    субагентов (`delegation.*`). По умолчанию возвращается видимое окно
+    `ACTIVITY_LIMIT`; `all_rows=True` отдаёт полный список для раскрытия шагов.
+    `logger=None` — stdlib-дефолт пакета; сервер передаёт прикладной логгер.
     """
     view = ChatView(locale=locale, logger=_activity_logger(logger))
     _replay_activity(view, events)
+    if all_rows:
+        return [dict(row) for row in view._activity_rows]
     return view.activity
 
 

@@ -16,10 +16,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from src.application.citations import citations_from_message_final, message_metadata_with_citations
 from src.application.conversations.dto import (
     CONVERSATION_KIND_CHAT,
     CONVERSATION_KIND_RESEARCH,
@@ -46,12 +48,14 @@ from src.application.runs.policy import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Sequence
     from typing import Any
 
     from src.application.approvals.ports import ProposalRepositoryPort
     from src.application.autonomy.hitl import AutonomyHitlService
+    from src.application.citations import Citation
     from src.application.conversations.history import ConversationHistoryService
+    from src.application.events import RuntimeEvent
     from src.application.identity.ports import DeletionTombstonePort
     from src.application.runs.coordinator import RunCoordinator
     from src.application.runs.dto import RunRecord
@@ -63,11 +67,52 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 
+def _normalize_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Оставить JSON-объект метаданных сообщения; невалидное значение — пустой объект."""
+    if not isinstance(metadata, Mapping):
+        return {}
+    return {str(key): value for key, value in metadata.items() if isinstance(key, str)}
+
+
 def _queue_wait_ms(record: RunRecord) -> int:
     """Вернуть ожидание в очереди от приёма до фактического старта."""
     if record.created_at is None or record.started_at is None:
         return 0
     return max(0, int((record.started_at - record.created_at).total_seconds() * 1000))
+
+
+async def load_turn_prompt(runs: RunCoordinator, run_id: str) -> str:
+    """Прочитать исходный prompt запуска для границы citations на resume.
+
+    После reconcile checkpoint-resume вход уже удалён — тогда границу держит
+    серверный маркер сообщения в checkpoint. Сбой чтения не отменяет resume
+    и логируется без текста хода.
+    """
+    try:
+        prompt = await runs.input_for(run_id)
+    except Exception as exc:  # noqa: BLE001 - вспомогательная граница не должна отменять resume
+        _log.warning(
+            'не удалось прочитать исходный ход запуска',
+            extra={'run_id': run_id, 'error_type': type(exc).__name__},
+        )
+        return ''
+    return prompt if isinstance(prompt, str) else ''
+
+
+def parse_final_citations(run_id: str, event: RuntimeEvent) -> tuple[Citation, ...]:
+    """Разобрать citations текущего `message.final` без порчи финального ответа.
+
+    Сбой разбора не должен терять текст и metadata ответа: citations
+    опускаются целиком, а лог не содержит payload/ref/PII.
+    """
+    try:
+        return citations_from_message_final(event.payload)
+    except Exception as exc:  # noqa: BLE001 - битые citations не отменяют финальный ответ
+        _log.warning(
+            'citations финального сообщения не разобраны',
+            extra={'run_id': run_id, 'error_type': type(exc).__name__},
+        )
+        return ()
 
 
 class WorkerFinalizeMixin:
@@ -171,7 +216,12 @@ class WorkerFinalizeMixin:
         )
 
     @staticmethod
-    def _final_reply(record: RunRecord, terminal: dict[str, Any]) -> FinalReply | None:
+    def _final_reply(
+        record: RunRecord,
+        terminal: dict[str, Any],
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> FinalReply | None:
         """Собрать финальный ответ для атомарной записи вместе с terminal run."""
         text = str(terminal.get('final_text') or '').strip()
         if not text:
@@ -197,8 +247,39 @@ class WorkerFinalizeMixin:
                 content=text,
                 caveat=str(terminal.get('answer_caveat') or ''),
                 created_at=now,
+                metadata=_normalize_metadata(metadata),
             ),
         )
+
+    async def _final_reply_metadata(
+        self,
+        record: RunRecord,
+        terminal: Mapping[str, Any],
+        *,
+        citations: Sequence[Citation] = (),
+    ) -> dict[str, Any]:
+        """Собрать metadata финального ответа: citations потока.
+
+        Citations приходят из последнего `message.final` текущей попытки/потока;
+        журнал запуска не сканируется, поэтому старые попытки и прошлые ходы не
+        приклеиваются к новому ответу. Пишутся только для непустого ответа
+        `completed`/`degraded`; сбой citations опускает их целиком, а финальный
+        ответ сохраняется.
+        """
+        status = str(terminal.get('status') or '')
+        if status not in {RunStatus.COMPLETED.value, RunStatus.DEGRADED.value}:
+            return {}
+        if not str(terminal.get('final_text') or '').strip():
+            return {}
+        metadata: dict[str, Any] = {}
+        try:
+            metadata.update(message_metadata_with_citations(citations))
+        except Exception as exc:  # noqa: BLE001 - metadata citations не должны ломать финал
+            _log.warning(
+                'citations ответа не записаны в metadata',
+                extra={'run_id': record.run_id, 'error_type': type(exc).__name__},
+            )
+        return metadata
 
     def _current_trace_id(self, record: RunRecord) -> str | None:
         """Прочитать trace_id активного спана запуска, не ломая финал при сбое."""
@@ -320,6 +401,7 @@ class WorkerFinalizeMixin:
         attempted_status: RunStatus,
         event_seq: int,
         trace_id: str | None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> tuple[RunStatus, dict[str, Any]]:
         """Зафиксировать терминал без атомарной истории и попробовать её отдельно.
 
@@ -368,6 +450,7 @@ class WorkerFinalizeMixin:
                 conversation_kind=(
                     CONVERSATION_KIND_RESEARCH if record.execution_class == 'research' else CONVERSATION_KIND_CHAT
                 ),
+                metadata=metadata,
             )
         except Exception as exc:  # noqa: BLE001 - терминал уже зафиксирован
             _log.warning(
@@ -384,8 +467,14 @@ class WorkerFinalizeMixin:
         record: RunRecord,
         factory: EventFactory,
         terminal: dict[str, Any],
+        *,
+        citations: Sequence[Citation] = (),
     ) -> None:
-        """Записать терминальное событие и применить статус запуска."""
+        """Записать терминальное событие и применить статус запуска.
+
+        `citations` — уже разобранные citations последнего `message.final`
+        текущего потока попытки; другие попытки не подмешиваются.
+        """
         trace_id = self._current_trace_id(record)
         status = normalize_run_status(
             terminal.get('status'),
@@ -397,8 +486,12 @@ class WorkerFinalizeMixin:
             # уводил бы оператора к ложному источнику сбоя.
             terminal['error'] = {'code': RUNTIME_CONTRACT_CODE, 'message': INTERNAL_ERROR_MESSAGE}
         terminal['status'] = status.value
+        terminal_status = is_terminal_run_status(status)
+        reply_metadata = (
+            await self._final_reply_metadata(record, terminal, citations=citations) if terminal_status else {}
+        )
         atomic_reply = self._runs.supports_atomic_final_reply
-        if is_terminal_run_status(status) and self._history is not None and not atomic_reply:
+        if terminal_status and self._history is not None and not atomic_reply:
             history_ok = await self._history.record_final_reply(
                 conversation_id=record.conversation_id,
                 user_id=record.user_id,
@@ -409,13 +502,18 @@ class WorkerFinalizeMixin:
                 conversation_kind=(
                     CONVERSATION_KIND_RESEARCH if record.execution_class == 'research' else CONVERSATION_KIND_CHAT
                 ),
+                metadata=reply_metadata,
             )
             if not history_ok and status is RunStatus.COMPLETED:
                 # Не выдаём completed, если ответ не восстановить после reload.
                 status = RunStatus.DEGRADED
                 terminal['status'] = status.value
                 terminal.setdefault('degraded_reason', 'history_write_failed')
-        final_reply = self._final_reply(record, terminal) if atomic_reply and is_terminal_run_status(status) else None
+        final_reply = (
+            self._final_reply(record, terminal, metadata=reply_metadata)
+            if atomic_reply and is_terminal_run_status(status)
+            else None
+        )
         envelope = factory.emit(EventKind.RUN_TERMINAL, terminal)
         terminal_status = is_terminal_run_status(status)
         metrics = (
@@ -480,6 +578,7 @@ class WorkerFinalizeMixin:
                         attempted_status=status,
                         event_seq=event.seq,
                         trace_id=trace_id,
+                        metadata=reply_metadata,
                     )
                     finalized = True
         except Exception as exc:  # noqa: BLE001 - второй run.terminal писать нельзя

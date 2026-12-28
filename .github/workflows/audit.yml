@@ -33,6 +33,7 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
       - name: Lint and format
@@ -68,6 +69,7 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: '3.14.10'
       - run: uv sync --locked
       - name: ty check
@@ -85,6 +87,7 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: '3.14.10'
       - name: Toolkit gate
         run: make agent-toolkit-check
@@ -106,11 +109,13 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
       - name: Coverage gate
         run: >
           uv run pytest tests/unit tests/contract -q -m "not browser"
+          --durations=50
           --cov=src --cov-branch
           --cov-report=term:skip-covered
           --cov-report=xml:coverage.xml
@@ -158,6 +163,7 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: '3.14.10'
       - run: uv sync --locked
       - name: Install psql client
@@ -199,6 +205,7 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: '3.14.10'
       - run: uv sync --locked
       - name: Install psql client
@@ -252,6 +259,7 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: '3.14.10'
       - run: uv sync --locked
       # psql на хосте нужен только для CREATE/DROP DATABASE: версия не важна,
@@ -324,7 +332,8 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     env:
-      DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+      # E2E идёт в отдельную БД job'а, а не в dev-БД сервиса.
+      SISYPHUS_E2E_DATABASE_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_e2e
     steps:
       # SHA-256 репозиторий: actions/checkout (v4 и v5) не умеет fetch-by-OID
       # в sha256-репо, поэтому дерево забирает ручной shallow clone.
@@ -333,13 +342,23 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: '3.14.10'
       - run: uv sync --locked
       - name: Install psql client
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-client
-      - name: Serialized release (ledger + LangGraph setup)
+      - name: Create isolated E2E database
+        env:
+          PG_ADMIN_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+        run: |
+          psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE sisyphus_e2e OWNER sisyphus_user"
+      - name: Release isolated E2E database
+        env:
+          DATABASE_URL: ${{ env.SISYPHUS_E2E_DATABASE_URL }}
+          PERSISTENCE_DSN: ${{ env.SISYPHUS_E2E_DATABASE_URL }}
         run: uv run python scripts/db/db_release.py
       - name: Cache Playwright browsers
         uses: actions/cache@v4
@@ -350,18 +369,29 @@ jobs:
             ${{ runner.os }}-playwright-
       - name: Install Chromium
         run: uv run playwright install --with-deps chromium
-      # Холодный первый старт `reflex run --env prod` иногда отдаёт
-      # SPA-fallback вместо пререндера (канон — AGENTS.md): прогреваем сборку.
-      - name: Warm frontend build
-        run: uv run reflex compile
+      # Полная prod-сборка фронтенда с manifest свежести: E2E запускается в
+      # `--prebuilt` и не платит холодную сборку внутри каждого процесса.
+      - name: Build UI bundle
+        run: uv run python -m src.ui_reflex.run --build-only
       # `-m "not visual"`: пиксельные baseline сняты на Windows-хосте разработчика;
       # рендер шрифтов раннера даёт >0.2% расхождения при том же UI
       # (контракт теста допускает исключение visual-среза). Visual-гейт
       # остаётся в локальном `make test-ui` на хосте, где baseline записан.
       - name: Browser acceptance
-        run: uv run pytest tests/e2e -q --require-ui -m "not visual"
+        run: >
+          uv run pytest tests/e2e -q --require-ui -m "not visual"
+          --durations=50 --junitxml=browser-acceptance-junit.xml
       - name: Chromium-dependent unit adapters
-        run: uv run pytest tests/unit -m browser -q --require-ui
+        run: uv run pytest tests/unit -m browser -q --require-ui --durations=50
+      - name: Drop isolated E2E database
+        if: always()
+        env:
+          PG_ADMIN_URL: postgresql://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev
+        run: |
+          psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 \
+            -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'sisyphus_e2e' AND pid <> pg_backend_pid()"
+          psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS sisyphus_e2e WITH (FORCE)"
       - name: Upload browser logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -370,6 +400,7 @@ jobs:
           path: |
             logs/
             .ui_tests/
+            browser-acceptance-junit.xml
           if-no-files-found: ignore
           retention-days: 14
 
@@ -386,6 +417,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: '3.14.10'
 
       - name: Install dependencies
@@ -431,6 +463,7 @@ jobs:
         run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
       - uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: '3.14.10'
       - run: uv sync --locked
       - name: Install psql client

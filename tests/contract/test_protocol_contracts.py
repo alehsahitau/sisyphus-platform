@@ -36,6 +36,7 @@ _NON_PORT_PROTOCOLS: dict[str, str] = {
     'WatchPort': 'внутренний view-протокол наблюдения за разговором',
     # Структурные view/callback-контракты вне портов жизненного цикла.
     'AgentSpecView': 'структурное view-представление спецификации агента',
+    '_CitationAccumulator': 'внутренний helper-контракт накопителя проекции для проверки citations',
     'DecisionModelGuard': 'локальный структурный контракт guard decision models для middleware',
     'DelegationEventSink': 'callback-приёмник событий делегирования ядра',
     'ReasoningCapabilityLike': 'структурное view capability для проверки уровня reasoning в application',

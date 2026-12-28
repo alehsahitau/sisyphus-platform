@@ -54,6 +54,18 @@ class TurnAcceptContext:
 class TurnAcceptRunsPort(Protocol):
     """Минимум run-хранилища, нужный транзакции приёма."""
 
+    async def lock_conversation_for_accept(self, *, user_id: str, conversation_id: str) -> None:
+        """Взять transaction-level advisory-lock приёма в порядке `user_id` → `conversation_id`.
+
+        Тот же ключ и порядок, что у `accept_with_input`: блокировка удерживается
+        до конца транзакции приёма и сериализует конкурентный ход в разговор.
+        """
+        ...
+
+    async def get_run(self, run_id: str) -> RunRecord | None:
+        """Вернуть запуск, прочитанный на соединении транзакции приёма."""
+        ...
+
     async def accept_with_input(
         self,
         *,
@@ -571,6 +583,21 @@ class RunEventStorePort(Protocol):
 
     async def list_after(self, *, run_id: str, after_seq: int = -1, limit: int = 500) -> list[RunEventRecord]:
         """Вернуть события с `seq > after_seq` в порядке возрастания (bounded)."""
+        ...
+
+    async def events_by_kind(
+        self,
+        *,
+        run_id: str,
+        kind: EventKind,
+        after_seq: int = -1,
+        limit: int = 500,
+    ) -> list[RunEventRecord]:
+        """Вернуть события указанного вида с `seq > after_seq` по возрастанию (bounded).
+
+        Отбор по виду идёт в SQL через индекс `(run_id, kind, seq)`, поэтому
+        чтение метаданных не сканирует весь журнал длинного запуска.
+        """
         ...
 
     async def last_seq(self, run_id: str) -> int:

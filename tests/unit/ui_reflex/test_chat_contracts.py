@@ -16,6 +16,7 @@ from src.ui_reflex.chat.components import _STATUS_KEYS
 from src.ui_reflex.chat.conversation import _QUEUEABLE_STATUS_VALUES, ConversationCore
 from src.ui_reflex.chat.follow import BUSY_STATUSES
 from src.ui_reflex.chat.state import ChatState
+from src.ui_reflex.chat.support_state import SupportChatState
 from src.ui_reflex.chat.wire import SCALAR_FIELDS
 from src.ui_reflex.projection import RUN_STATUS_KEYS, STOP_STATUSES, ChatView
 from src.ui_reflex.projection.status import _RUN_STATUS_KEYS
@@ -75,8 +76,16 @@ def _filled_view() -> ChatView:
         'approvals': [{'proposal_id': 'p1', 'kind': 'support_issue'}],
         'todos': [{'content': 'шаг', 'status': 'pending'}],
         'receipts': [
-            {'receipt_id': 'r1:p1', 'run_id': 'r1', 'agent_id': 'a', 'approved': '1', 'rejected': '0'},
+            {
+                'receipt_id': 'r1:p1',
+                'run_id': 'r1',
+                'agent_id': 'a',
+                'approved': '0',
+                'rejected': '1',
+                'proposal_ids': 'p1',
+            },
         ],
+        'decision_notes': {'p1': {'comment': 'не подтверждено'}},
         'status': RunStatus.RUNNING.value,
         'notice': 'заметка',
         'notice_kind': 'success',
@@ -159,3 +168,21 @@ def test_scalar_fields_exist_on_chat_view() -> None:
 def test_conversation_module_exposes_ui_sets() -> None:
     """ConversationCore реэкспортирует тот же набор busy-статусов."""
     assert conversation_module.BUSY_STATUSES is BUSY_STATUSES
+
+
+def test_rewrite_state_is_json_primitives_and_only_main_chat_supports_it() -> None:
+    """Rewrite хранит только JSON-примитивы; поддержка его не предлагает."""
+    assert ChatState.supports_rewrite() is True
+    assert SupportChatState.supports_rewrite() is False
+    state = _chat()
+    for name in (
+        'rewrite_open',
+        'rewrite_target_run_id',
+        'rewrite_source_text',
+        'rewrite_draft',
+        'rewrite_error',
+        'rewrite_submitting',
+        '_rewrite_pending_key',
+    ):
+        value = getattr(state, name)
+        assert isinstance(value, (str, bool)), (name, type(value))
