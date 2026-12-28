@@ -20,6 +20,16 @@ CI — 10 job-ов; внедрены `module_size` (порог 1000 строк, 
 сливается в `finalize`. Открытые пункты — по коду на дату сверки и в
 [plan](../plans/plan.md).
 
+> **Актуализация 2026-12-28 (HEAD `e5eb185`).** Документ — исторический срез
+> 2026-12-19; явно устаревшие факты исправлены/помечены по месту: все 10 CI-jobs
+> (`gate`, `ty`, `devtools-agent`, `coverage`, `db-gate`, `coverage-db`,
+> `restore-drill`, `browser-acceptance`, `schema`, `audit`) идут на 3.14.10;
+> type-check — `ty==1.5.0` blocking full-scope (`src tests scripts devtools/audit
+> devtools/sync` и `devtools/agent` отдельным проектом), `mypy` в проекте
+> отсутствует. Prebuilt-фронтенд с manifest используется `make up`/E2E
+> (`--prebuilt`); Docker/`make reflex-run` остаются на legacy
+> `reflex run --env prod` — backend-only prebuilt-образ остаётся backlog.
+
 ## 1. Итог
 
 Проект архитектурно здоровее, чем выглядит по размеру: слои разделены, contract
@@ -100,8 +110,8 @@ P1-находок нет. P2 — структурные и эксплуатац�
 | P2 | `compose.prod-like.yml:53-354` | `restart` только у S3; postgres, pgbouncer, UI, workers, phoenix, nginx без политики | Стенд не переживает reboot/crash | `restart: unless-stopped` для долгоживущих |
 | P2 | `.github/workflows/audit.yml` (все job) | Нет `concurrency`; Playwright-кеш не настроен. Кеш uv при этом включён по умолчанию (`setup-uv@v5`, GitHub-hosted) — замечание GLM про `enable-cache` снимается | Параллельные пуши дублируют полный прогон; Chromium качается заново | `concurrency` + кеш `~/.cache/ms-playwright` |
 | P2 | `compose.prod-like.yml:84-99,191,217` | У pgbouncer нет healthcheck; UI/workers зависят `service_started` | Гонка старта: приложение подключается до готовности пулера | TCP-healthcheck + `service_healthy` |
-| P3 | `Dockerfile:87-110` | UI-образ содержит Node/npm/Bun, а prod-процесс пересобирает frontend при старте | Рестарт UI — минута; лишние сотни MB | Предсборка `reflex export` + backend-only запуск (проверить 0.11.0) |
-| P3 | `pyproject.toml:107,125` | mypy и ty нацелены на Python 3.12, runtime — 3.14.10 | Осознанный dual-support до cutover: 3.14 проверяется тестами и CI-ногой, 3.12 остаётся совместимостью | Пересмотреть на cutover `requires-python >=3.14` |
+| P3 | `Dockerfile` (UI-stage) | Node/npm/Bun остаются в UI-образе; prod-процесс пересобирает frontend при старте (`make up`/E2E уже на `--prebuilt`) | Рестарт UI — минута; лишние сотни MB | Предсборка `reflex export` + backend-only запуск (Docker — backlog) |
+| P3 | `pyproject.toml` | Закрыто на 2026-12-28: mypy в проекте отсутствует; type-check — `ty==1.5.0` blocking full-scope (`python-version = "3.14"`), runtime и все CI-jobs (включая `devtools-agent`) на 3.14.10 | Расхождение dual-support устранено | Отдельного действия не требуется |
 | P3 | `pyproject.toml:38,40` | `pyasn1`, `pydantic-core` — прямые deps без импортов в `src`/`scripts` | `pyasn1` закрывает 4 CVE транзитивной зависимости, `pydantic-core` — floor из CVE-волны | Оставить; при обновлении pydantic сверить floor |
 | P3 | `Makefile:385-386` | `make clean` делает `compose down -v`, то есть удаляет volumes БД | Имя обещает очистку артефактов, а не данных | Переименовать/guard |
 | P3 | `Makefile:243-251,276-284` | mypy-команда продублирована в `typecheck` и `check`; `typecheck-ty` нет в `.PHONY` | Рассинхрон при правке | Зависимость `check: typecheck`; `.PHONY` |
@@ -139,6 +149,13 @@ P1-находок нет. P2 — структурные и эксплуатац�
 - Параллельный workstream в рабочем дереве не аудировался и не трогался.
 - Оценки выигрыша (время CI, размер образа, QPS polling) — порядковые, без
   замеров на стенде.
+- Сверка среза 2026-12-19 (историческое свидетельство): `pytest tests/unit
+  tests/contract` — 5034 passed, 6 skipped + 2 падения вне среза
+  (`test_layer_matrix_*`); строка про `mypy` — ошибка исторического среза
+  (в проекте type-check — `ty==1.5.0` blocking full-scope); `semantic_noise.py`
+  — 0 ошибок; `observability_lint.py` — 0/67/43; integration-наборы только
+  `--collect-only` (3 collected); полный `make check`/coverage/DB/E2E не
+  запускались.
 
 ## 6. Закрыто в S-срезе (2026-12-06)
 
@@ -181,4 +198,4 @@ P1-находок нет. P2 — структурные и эксплуатац�
   переведены на новые states.
 
 Осталось: остальные substates `WorkspaceState`, split `assembly`,
-предсборка UI-фронтенда.
+предсборка UI-образа для Docker (`make up`/E2E уже на `--prebuilt`).

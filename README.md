@@ -22,10 +22,10 @@ durable-запуски в отдельном worker, а любые значим�
 исполняет его переживаемым запуском и останавливается там, где нужно решение
 человека. Центральная идея — не переписка, а контролируемое действие:
 
-- **Подтверждение вместо автономии.** Запись в память, обращение в поддержку
-  или вызов внешнего инструмента приходят как предложение «было → стало» и
-  применяются только после решения пользователя. Рутину (план, промежуточные
-  шаги) агент ведёт сам.
+- **Подтверждение вместо автономии.** Обращение в поддержку или вызов внешнего
+  инструмента приходят как предложение с аргументами/текстом, основанием и
+  последствием и применяются только после решения пользователя. Рутину (план,
+  промежуточные шаги) агент ведёт сам.
 - **Durable-исполнение.** Запуск живёт в PostgreSQL: lease, журнал событий и
   финал переживают рестарт worker; честные статусы вместо «починилось само».
 - **Честная неопределённость.** Отсутствие данных — не доказательство
@@ -41,8 +41,9 @@ durable-запуски в отдельном worker, а любые значим�
 | Workspace: «Сегодня», чат, история, цели, исследования, память, подключения | ✅ |
 | Уведомления владельца и поддержка: справка, диагностика запуска | ✅ |
 | Голосовой ввод: локальный STT на CPU, без внешнего сервиса | ✅ |
-| Чат с восстановлением после reload, остановка запуска, оценки ответа, рассуждения и live-sync | ✅ |
-| HITL: proposal → diff → approve/reject → durable resume и квитанция `approval.resolved` | ✅ |
+| Чат с восстановлением после reload, остановка запуска, оценки ответа, рассуждения, live-sync, черновики по разговорам и переписывание реплики в новую ветку | ✅ |
+| HITL: proposal → diff → approve/reject (с необязательной причиной) → durable resume, история решений и квитанция `approval.resolved` | ✅ |
+| Citations ответа из памяти и Evidence Drawer (`GET /api/v1/citations/detail`) | ✅ |
 | Durable runs: lease, журнал событий, отмена, переживает рестарт | ✅ |
 | Цели: делегированный результат с бюджетом, шагами и проверкой готовности | ✅ |
 | Фоновые исследования: карточка 1:1 с durable-запуском и системный `research_assistant` | ✅ |
@@ -89,8 +90,17 @@ UI). Откройте <http://localhost:8913>; bootstrap-пользовател�
 ```sh
 make.exe check     # ruff, format, ty, policy-линты, unit+contract, coverage ≥ 75%
 make.exe check-db  # integration на живом PostgreSQL, skip = fail
-make.exe test-ui   # Playwright E2E + Chromium-тесты; нужны PostgreSQL и Chromium
+make.exe ui-build  # полная prod-сборка фронтенда + manifest свежести
+make.exe test-ui   # Playwright E2E + Chromium-тесты; изолированная E2E-БД и Chromium
 ```
+
+`make.exe test-ui` не использует dev-БД: нужен `SISYPHUS_E2E_DATABASE_URL`
+(готовая отдельная БД) или `SISYPHUS_E2E_ADMIN_URL` (runner создаст и удалит
+`sisyphus_e2e_<pid>_<hex>`, применив release); точечно —
+`make.exe test-ui TARGET=tests/e2e/test_x.py::test_y`. `make up` и E2E
+переиспользуют свежую prebuilt-сборку по manifest `.web/.sisyphus-ui-build.json`
+(force — `SISYPHUS_UI_REBUILD=1`/`SISYPHUS_E2E_REBUILD=1`), а
+`make.exe reflex-compile` делает только Python-компиляцию.
 
 Перед пушем — `make.exe check-all` (check → check-db → test-ui).
 CI повторяет это job'ами `gate` и `coverage` (Python 3.14.10),
@@ -160,9 +170,10 @@ src/
 
 ## Данные и приватность
 
-- Два слоя PostgreSQL: прикладной `app.*` (runs, conversations, proposals,
-  control plane памяти, mcp, goals, notifications, research_tasks, api_tokens,
-  users) и LangGraph в схеме `langgraph`; пул `psycopg` общий. Контент файловой
+- Два слоя PostgreSQL: прикладной `app.*` (runs, conversations, messages с
+  `metadata.citations`, proposals/decisions с причиной отказа, control plane
+  памяти, mcp, goals, notifications, research_tasks, api_tokens, users) и
+  LangGraph в схеме `langgraph`; пул `psycopg` общий. Контент файловой
   памяти, inbox, skills и исходные файлы пользователя лежат в приватном S3;
   PostgreSQL хранит только метаданные. Каталог таблиц с владельцем, PII,
   retention и путём удаления — `db/catalog.toml`, эксплуатация — `db/AGENTS.md`.
@@ -175,7 +186,15 @@ src/
 - Секреты и PII маскируются до записи в лог (`mask=true` по умолчанию). В спанах
   маскирование атрибутов включает production-профиль (`tracing.prod.toml`), а
   тексты промптов и ответов пишет только локальный: `capture_content=true` в
-  `config/tracing.toml`, `false` в prod-оверлее.
+  `config/tracing.toml`, `false` в prod-оверлее. Значения Secret Vault — не
+  короче 12 символов; `display_hint` показывает 2+2 только для значений ≥16.
+  Citations и причина отклонения в `app.decisions` не раскрываются в share;
+  пользовательские LLM-запросы идут через guarded HTTP-транспорт (metadata/
+  link-local запрещены всегда).
+- `LISTEN/NOTIFY`: в поставке включён (`LISTEN_NOTIFY_ENABLED=true` в
+  `environment/.env.local.sample`/`.env.prod`) после локального замера, с
+  polling fallback; class default остаётся `false`, в `prod` нужен секрет
+  канала, без DSN слушателя — `degraded` и polling.
 - S3 — приватное хранилище контента памяти, inbox, skills и исходных файлов
   пользователя (TTL 3 дня, fail-closed): без него S3-операции честно отказывают,
   а не подменяются БД.

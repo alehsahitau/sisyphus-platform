@@ -71,7 +71,7 @@
 | `run.status` | `RunStatusPayload` |
 | `message.delta` | `MessageDeltaPayload` |
 | `reasoning.delta` | `ReasoningDeltaPayload` |
-| `message.final` | `MessageFinalPayload` |
+| `message.final` | `MessageFinalPayload` (`text`, `citations?: list[CitationPayload]`) |
 | `tool.start` | `ToolStartPayload` |
 | `tool.result`, `tool.error` | `ToolResultPayload` |
 | `tool.detail` | `ToolDetailPayload` |
@@ -112,6 +112,37 @@
 (`AIMessage`/`AIMessageChunk`), а вывод инструмента остаётся в
 `tool.result`/`tool.detail`. По той же причине деградация без модельного
 текста не подставляет вывод инструмента в `final_text`.
+
+`message.final` может нести необязательный `citations: list[CitationPayload]`
+— проверенные сервером ссылки на источники ответа. `CitationPayload` закрыт
+полями `kind`, `ref`, `status`: платформенный `kind` один — `memory`, `ref` —
+канонический локатор `memory:<path>@rev<N>`, `status` — операционная категория
+`confirmed` без процентов уверенности. Текста источника и PII в
+событии нет: детали выдаёт owner-scoped `GetCitationDetailQuery` (формула и
+статусы — [src_application_citations](../arch/src_application_citations.md)).
+Producer — `RegistryRunExecutor`: run-scoped ledger собирает кандидатов только
+из структурированных успешных результатов allowlist-инструмента
+`search_memory`, а не из текста или аргументов модели; owner-scoped резолвер
+перепроверяет владельца, существование и актуальную ревизию памяти. Батч
+проверки ограничен 32 кандидатами и общим таймаутом
+`CITATION_VERIFY_TIMEOUT_SECONDS = 5.0`: таймаут или исключение любого
+кандидата отменяет весь батч (частичные citations не публикуются, финальный
+ответ сохраняется). Дубликаты `(kind, ref)` схлопываются, на сообщение — не
+больше 8 citations. Citations не эмитятся для неуспешных/пустых ответов и без
+подключённого резолвера; при HITL-resume кандидаты текущего запуска
+восстанавливаются из checkpoint без дублей и без citations прошлых ходов.
+Граница хода — серверный id стартового `HumanMessage`
+(`sisyphus:turn:<run_id>`), исходный `turn_prompt` из `app.run_inputs`
+(fallback для старых checkpoint) и legacy-эвристика; resume после
+failed/degraded/cancel без финального AI, повтор prompt и очередь старые
+tool-результаты не захватывают. `ToolMessage` без зарегистрированного
+`ai.tool_calls` вызова или с чужим `name` не даёт ни citations, ни
+tool-событий (`WARNING` без payload/ref/PII). Citations — статус источника, не
+полнота ответа: `degraded` с непустым текстом их сохраняет; пустой/пробельный
+ответ, ошибка и HITL-пауза — нет. Worker сохраняет citations из последнего
+`message.final` текущей попытки/потока в `app.messages.metadata.citations`,
+поэтому после reload UI восстанавливает ссылки ответа; `/share/<token>`
+sources не раскрывает.
 
 `message.delta` закрывается по порогу символов или по интервалу ожидания, а
 на остановке (cancel/steer/shutdown) worker дописывает хвост буфера; потеря
@@ -209,8 +240,10 @@ resume могут остаться без превью.
 ### `approval.resolved`
 
 `proposal_ids` (в порядке `action_index` batch'а), `decisions` — отображение
-`proposal_id → approve|reject`, `agent_id`. Комментарий пользователя и
-пользовательские тексты в событие не попадают: квитанция — телеметрия решений. Producer —
+`proposal_id → approve|reject`, `agent_id`. Комментарий пользователя (причина
+отклонения) и пользовательские тексты в событие не попадают: квитанция —
+телеметрия решений; причину отказа и отметку пользовательской правки UI читает
+owner-scoped `GetProposalDecisionsQuery` из `app.decisions`. Producer —
 `RunWorker` в момент resume: он легитимно владеет lease нового claim, а
 частично решённый batch не резюмится, поэтому квитанция не появляется до
 полного решения. UI-проекция чата показывает по событию компактную строку в
@@ -260,7 +293,9 @@ resume могут остаться без превью.
 
 - Событие начала инструмента берётся из `tool_calls` модели, завершение — из
   `ToolMessage`; пара склеивается по `call_id`, параллельные вызовы одного
-  инструмента не схлопываются.
+  инструмента не схлопываются. `ToolMessage` без зарегистрированного в
+  `_started_tools` вызова или с чужим `name` пропускается: tool-события и
+  кандидаты не эмитятся, лог не содержит payload/ref/PII.
 - Внутренние инструменты рантайма (`write_todos`, `think`) не выдаются за
   действия: у плана собственное событие `todos.updated`, а заметка `think`
   уходит в `reasoning.delta`. Вызов субагента —
@@ -280,6 +315,10 @@ resume могут остаться без превью.
 - `approval.requested` эмитится до `run.terminal{awaiting_decision}`;
   `approval.resolved` эмитит worker на resume после полного решения batch'а,
   через тот же журнальный порт и под своим lease.
+- `message.final.citations` прикрепляются только к непустому финальному ответу
+  после owner-scoped проверки кандидатов ledger'а; `degraded` с непустым
+  текстом citations сохраняет, пустой/пробельный ответ, ошибка и HITL-пауза
+  citations не публикуют.
 
 ## Тесты
 
@@ -313,4 +352,18 @@ resume могут остаться без превью.
 - `tests/unit/application/test_worker.py::test_resume_emits_approval_resolved_with_decisions` —
   квитанция `approval.resolved` в журнале после полного решения batch'а;
 - `tests/unit/ui_reflex/test_projection.py::test_approval_resolved_renders_receipt_and_clears_cards` —
-  строка-квитанция в `ChatView.timeline`.
+  строка-квитанция в `ChatView.timeline`;
+- `tests/unit/test_citation_ledger.py` — producer в executor (только успешные
+  результаты `search_memory`, forged ToolMessage/non-JSON/лишние поля, граница
+  хода по маркеру/`turn_prompt`, resume после хода без финального AI,
+  HITL-resume без дублей и прошлых ходов, degraded) и `metadata.citations`
+  текущей попытки worker'ом;
+- `tests/unit/ui_reflex/test_projection_citations.py` — привязка citations к
+  сообщению, восстановление из истории и wire-DTO;
+- `tests/unit/ui_reflex/test_share_citations.py` — share-срез не раскрывает
+  citations;
+- `tests/contract/test_view_wire.py`, `tests/contract/test_citation_surface.py`
+  — citations в view только при непустом списке и owner-scoped query на
+  container-surface;
+- `tests/integration/test_postgres_message_citations.py` — атомарная запись
+  `metadata.citations` и owner-scoped детали на PostgreSQL.

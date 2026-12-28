@@ -135,7 +135,8 @@
   на пустых опросах неактивного запуска; stall-notice через 60 с; общий timeout
   30 мин. После failed/cancelled карточки и `run_id` очищаются.
 - Windows: `src/ui_reflex/run.py` принудительно включает Uvicorn +
-  `SelectorEventLoop`; Granian/Proactor с async `psycopg` несовместим.
+  `SelectorEventLoop` (legacy и `--prebuilt` используют одну фабрику цикла);
+  Granian/Proactor с async `psycopg` несовместим.
 - `rx.moment`: `locale` **только литералом** в каждой ветке `rx.cond` —
   динамический `Var` тянет `moment/min/locales` (все локали) в бандл; пояс
   времени — `utc=True`, `tz='UTC'` тянет `moment-timezone`. Компонент общий:
@@ -279,11 +280,33 @@
 - Пока активный запуск `accepted`/`running` не имеет строк активности,
   `ChatView.timeline` отдаёт элемент `kind='live'` с той же карточкой и
   спиннером; при появлении строк `live` исчезает, группа шагов занимает место.
-- Группа шагов — нативный `<details>`; авто-раскрытие только при
+- Подпись шага — человеческий заголовок «действие + объект»: `tool.detail`
+  уточняет `label` по уже маскированным `args_preview` (запрос поиска и памяти,
+  хост публичной страницы); нет объекта, битый JSON или неизвестный инструмент —
+  прежняя локализованная подпись. Сырые ID, JSON и path/query URL в свёрнутую
+  строку не попадают; текст остаётся недоверенным и рендерится только текстом.
+  У строки есть стабильный `kind` (`search`, `memory`, `document`, `web`,
+  `render`, `mcp`, `subagent`, `generic`), в UI рядом со статусной иконкой
+  стоит декоративная Lucide-иконка типа действия (`aria-hidden`), а полная
+  подпись — в `title`. `empty`/`cancelled`/`unknown` не получают формулировку
+  сбоя.
+- Группа шагов — нативный `<details>`; доступное имя `summary` включает саму
+  сводку, а не только роль «Действия агента». Авто-раскрытие только при
   `item['active'] == '1'` и `status == RUNNING`, после терминала и на паузе HITL
   действует настройка раскрытия. Обе ветки `rx.cond` несут константный `open`
   (`True` / `_ACTIVITY_OPEN_DEFAULT`): связанный с состоянием `open` React
   переписывал бы после клика пользователя.
+- Свёрнутая группа показывает первые 8 строк (приоритет — проблемы и
+  ожидание); остальные раскрываются кнопкой «Показать все шаги (N)» из
+  `hidden_label` (не тупиковый текст). Состояние полного следа —
+  `ActivityTraceMixin` в `ConversationCore` (общий для чата и поддержки):
+  текущий запуск читается из backend-only `_activity_rows`, архивный или
+  восстановленный — лениво через `GetRunSnapshotQuery` постранично с
+  `actor_user_id` (ACL владельца) и `run_activity_view(all_rows=True)`; в
+  публичном состоянии не больше 200 строк и 10 страниц, loading/ошибка/
+  частичное чтение/лимит показываются честным notice, `_reset_view` очищает
+  поля. Селекторы `[data-activity="true"]`, `data-step` и
+  `activity-details-<run_id>` сохранены.
 - Плавающая кнопка «Вниз» живёт в общем relative-контейнере с `_transcript`
   (flex-колонка, `flex='1'`, `min_height='0'`), а не отсчитывается от
   `--sis-composer-offset`: селектор
@@ -298,9 +321,20 @@
 - HITL: `approval_view` отдаёт `diff_before`/`diff_after` (`equal/delete/insert`),
   карточка рисует пословный inline-diff, последствие
   (`data-approval-consequence`), кнопки 44 px и ссылку `/review/<id>` `size='md'`.
-  Квитанция — чип с иконкой тона: одиночное решение без счётчика, batch — со
-  счётчиками, справа ссылка «История» (`/history`); при полном batch верхний
-  баннер очищается, при неполном остаётся info-подсказка.
+  `ApprovalFormsMixin` (`chat/approval_forms.py`) ведёт состояние формы причины
+  отказа (`MAX_DECISION_COMMENT_CHARS` из `application`), а общие формы
+  `blocks/proposals.py::approval_reject_panel` используют чат, «Сегодня» и
+  «Проверка». «Отклонить» раскрывает поле необязательной причины и подтверждение;
+  `comment` уходит только с `reject`, локальные ошибки поля показываются рядом,
+  `AlreadyResolved`/`version_conflict` — тоном `error` без потери карточки и
+  повторной мутации. Платформенные виды предложений (`mcp_tool`,
+  `support_issue`) пользовательскую правку текста не принимают и не показывают
+  UI-формы правки. Квитанция — чип с иконкой тона: одиночное решение без
+  счётчика, batch — со счётчиками; `detail` квитанции показывает причину отказа
+  по owner-scoped чтению решений (`GetProposalDecisionsQuery`; комментарий в
+  событие `approval.resolved` не попадает). Справа ссылка «История»
+  (`/history`); при полном batch верхний баннер очищается, при неполном остаётся
+  info-подсказка.
 - Карточка в доке HITL (`max_height=40vh`, `overflow_y='auto'`) обязана иметь
   `flex_shrink='0'`: Radix Card с `overflow:hidden` как flex-элемент иначе
   сжимается и обрезает нижний ряд кнопок, хотя сам `button` остаётся 44 px.
@@ -310,6 +344,57 @@
   три вкладки «План / Действия / Параметры», активная по умолчанию «Действия»;
   контекст (`context_ref`) показывает чип «Контекст» композера, а не вкладка
   инспектора.
+- Citations: `message.final.citations` и `metadata.citations` переносятся в
+  `ChatView.messages`/`timeline` и сообщение wire/view-DTO полем `citations`
+  только при непустом проверенном списке (закрытые `kind/ref/status`; платформа
+  принимает только `memory`). `blocks/citations.py` рисует чипы с текстовой
+  подписью вида/статуса, `aria-label`, `data-citation-chip` и
+  `data-citation-kind/ref/status`, без горизонтального переполнения; share-
+  реплика обработчик открытия не передаёт, поэтому чипов и шторки там нет.
+  `CitationDrawerMixin` (`chat/citation_state.py`) хранит только JSON-примитивы
+  и transient excerpt/label (очищаются при закрытии/сбросе/смене пользователя,
+  не пишутся в localStorage), лениво читает `get_citation_detail_query`, отсекает
+  устаревший ответ номером запроса, логирует только `kind`/`error_type` без ref
+  и текста; `changed`/`unavailable` всегда оставляют excerpt пустым.
+  `chat/components_citations.py::citation_drawer` — одна controlled Radix-шторка
+  на поверхность (загрузка, ошибка с повтором, три статуса, plain-text
+  excerpt, закрытие по Escape/вне/кнопке с возвратом фокуса на чип, постоянная
+  оговорка о статусе источника). Share-страница шторку не монтирует.
+- Переписывание последней реплики: `chat/rewrite.py` (`RewriteMixin`) и
+  `chat/components_rewrite.py`. Кнопка `data-answer-action="rewrite"` есть только
+  у последней user-реплики основного чата при терминальном статусе, `connected`,
+  без outbox/approvals и ровно одной user-реплике у её run; в поддержке,
+  read-only share и во время активного запуска её нет. `RewriteMixin.rewriteable_run_id`
+  — `@rx.var(deps=[...])`, потому что helper вне getter не виден автоанализу
+  Reflex. Диалог `data-rewrite-dialog` с полем `data-rewrite-input` монтируется
+  один раз в `_chat_panel`, явно говорит о последствии «новая ветка, прежний
+  ответ остаётся в истории». Submit шлёт `StartForkedTurnCommand(rewrite_last=True)`
+  в `start_forked_turn_use_case`, переносит метаданные ветки (тема, выдержка —
+  старый текст; счётчик контекста приходит с `page.fork`) и уводит
+  `conversation_route(new_id)`; исходный разговор не меняется.
+- Черновики по разговорам (`chat/drafts.py`): у каждого разговора свой черновик
+  поля ввода в состоянии сессии; переключение разделов/разговоров не переносит
+  текст в чужой чат, отправка очищает черновик своего разговора, удаление
+  разговора убирает и его черновик, «Новый чат» начинает с чистого поля.
+
+## Сборка фронтенда
+
+- `make.exe ui-build` — полная prod-сборка Vite и manifest свежести
+  `.web/.sisyphus-ui-build.json` (`python -m src.ui_reflex.run --build-only`);
+  `make.exe reflex-compile` — только Python-компиляция, бандл не собирает.
+- `make up`/E2E перед стартом UI сверяют manifest: свежая сборка
+  переиспользуется, устаревшая собирается один раз (file lock
+  `.web/.sisyphus-ui-build.lock`). Force — `SISYPHUS_UI_REBUILD=1` /
+  `SISYPHUS_E2E_REBUILD=1`; через WSL передавай `cmd.exe /c "set ...&&"`.
+- Backend-правки (`src/application`, `src/domain`, `src/infrastructure` кроме
+  UI-конфига), tests и docs сборку не инвалидируют; входы перечислены в
+  `runtime/prebuilt.py` (`config/ui.toml`, `config/i18n/*.toml`,
+  `src/infrastructure/config/ui.py`, `rxconfig.py`, `src/ui_reflex/**`,
+  `assets/**`, lockfiles и версия Reflex).
+- `make reflex-run` и Docker остаются на legacy `reflex run --env prod`;
+  `python -m src.ui_reflex.run --prebuilt` запускает Uvicorn-фабрику
+  `reflex.utils.exec:_backend_app` в том же процессе из готового бандла, а при
+  отсутствии/устаревании manifest сначала пересобирает фронтенд.
 
 ## Приёмка
 
@@ -338,8 +423,22 @@
   `cmd.exe /c "set SISYPHUS_UPDATE_VISUALS=1&& uv run pytest ..."`.
 - `SISYPHUS_TEST_DATABASE_URL` тоже передаётся через `cmd.exe /c "set ...&&"`,
   иначе `check-db` честно откажется запускать integration.
-- Перед prod — `make.exe reflex-compile`; изменения UI дополнительно
-  проверяй `make.exe test-ui` (PostgreSQL + Chromium).
+- **E2E-диагностика, TARGET и изолированная БД.** Логи стека и
+  failure-артефакты лежат в `.ui_tests/` (`e2e-server.log`, `e2e-worker.log`,
+  `failures/<nodeid-slug>/` со скриншотом и `meta.json` без
+  cookies/токенов/DSN); `make up`/`dev_stack.py` пишут в `logs/`. Session-lock
+  `.ui_tests/e2e.lock` не даёт двум прогонам делить порт 8913; чужой слушатель
+  порта не убивается — занятый порт или живой lock дают понятный
+  отказ/пропуск. Точечный прогон:
+  `make.exe test-ui TARGET=tests/e2e/test_x.py::test_y` (или `TARGET="-k expr"`);
+  без `TARGET` запуск полный. E2E не ходит в `sisyphus_dev`: нужен
+  `SISYPHUS_E2E_DATABASE_URL` (готовая отдельная БД) или
+  `SISYPHUS_E2E_ADMIN_URL` — runner создаст `sisyphus_e2e_<pid>_<hex>`,
+  применит release и удалит её; без env pytest пропускает E2E (с
+  `--require-ui` — падает) с инструкцией, fallback на dev/dotenv запрещён.
+- Перед prod — `make.exe ui-build` (полная prod-сборка + manifest; E2E сам
+  пересобирает устаревший manifest); изменения UI дополнительно проверяй
+  `make.exe test-ui` (PostgreSQL + Chromium).
 - E2E-контракт (независимые сценарии, без `networkidle`, классификация
   Origin-отказа) — корневой `AGENTS.md` (§6) и
   `tests/e2e/test_reflex_worker_acceptance.py`.

@@ -31,8 +31,9 @@ skills/
    системный промпт получает секцию-каталог (name + description + путь);
    модель читает тело по требованию через `read_file` (progressive
    disclosure, формат Agent Skills: frontmatter `name`/`description`).
-4. Субагенты скиллов не наследуют и источников не получают — их контракт
-   целиком в системном промпте.
+4. Субагенты продуктовых источников не наследуют — пользовательский
+   `/skills/user/` подключается отдельным контуром
+   (`with_user_skills`/`with_user_skills_backend`, см. ниже).
 
 ## Раскрытие инструментов по скиллу
 
@@ -84,8 +85,18 @@ bundle агента и упоминание каждого имени в тел�
   read-only backend поверх `UserSkillsService`; он привязан к проверенному
   `user_id` и отдаёт только `/<slug>/SKILL.md`, собранный сервером. Запись,
   правка, удаление и upload отклоняются; чужие ключи недоступны.
-  `with_user_skills_backend` прописывает per-user backend только спекам и
-  саб-агентам с `capabilities.user_skills`.
+- `with_user_skills_backend` корневой спеке с `capabilities.user_skills` отдаёт
+  полный per-user `CompositeBackend` (`/memory/`, `/input/`, `/skills/user/`).
+  Саб-агент с capability сохраняет собственный backend (`default`, `/skills/`,
+  `/product-memory/`) и получает только overlay-маршрут `/skills/user/` из
+  per-user backend; `/memory/` и `/input/` саб-агентам не передаются, рекурсия
+  по вложенным саб-агентам сохраняется. Если собственный backend саб-агента
+  равен `None` и маршрут `/skills/user/` есть, строится минимальный безопасный
+  `CompositeBackend` (`StateBackend` + только `/skills/user/`, без `/memory/`,
+  `/input/`, `/skills/` и полного per-user backend). Не-composite non-None
+  backend саб-агента (включая test doubles) и не-composite переданный per-user
+  backend дают fail-closed: саб-агент сохраняет исходный backend. Саб-агенты
+  без capability не меняются.
 - Скиллы создаются/удаляются только пользователем через UI/сервис; лимит — 50
   скиллов, slug — `a-z0-9-` (≤64), продуктовые имена зарезервированы.
   Изменения подхватываются со следующего запуска агента; при выключенных
@@ -183,11 +194,12 @@ SkillCuratorDecision`), не входит в `DEFAULT_PRODUCT_SPECS`; ACL обы
 - `tests/unit/application/test_user_skills.py` — форма, рендер/разбор,
   slug/резерв/лимиты, секреты, CRUD и `expected_revision`.
 - `tests/unit/bootstrap/test_user_skills_wiring.py` —
-  `with_user_skills`/`with_user_skills_backend`, reserved-имена, сборка стека.
+  `with_user_skills`/`with_user_skills_backend` (overlay `/skills/user/` без
+  `/memory/`/`/input/`, fail-closed), reserved-имена, сборка стека.
 - `tests/unit/infrastructure/test_user_skills_backend.py` — read-only backend
   `/skills/user/`, изоляция владельца, ошибки путей.
 - `tests/unit/test_user_agents_user_skills.py` — user skills в per-user графе
-  и саб-агентах.
+  и саб-агентах (overlay только поверх собственного backend).
 - `tests/unit/agent_core/test_skill_curator_agent.py`,
   `tests/unit/infrastructure/test_skill_curator_adapter.py` — контракт
   `extra=forbid`, эфемерная спека/ACL, промпт и изоляция входа.

@@ -9,12 +9,22 @@
 `approvals/resume_run.py`, `approvals/queries.py`; пакет не реэкспортирует
 модули (`approvals/__init__.py` пуст), импорт идёт напрямую по модулю.
 
+UI-чтения решений owner-scoped: `ListDecisionHistoryQuery` отдаёт пары
+«предложение владельца — решение» (`DecisionHistoryEntry`) для истории и
+экрана проверки, `GetProposalDecisionsQuery` — решения по принадлежащим
+владельцу `proposal_id` для квитанций чата после reload. Чужие предложения и
+решения в ответ не попадают; комментарий остаётся в `app.decisions` и не
+копируется в события `approval.resolved` и share-срез.
+
 ## Зачем
 
 Два требования: (1) не повторять write side effects при ретраях/возобновлениях;
 (2) подтверждение человека привязано к сохранённому действию, а не к payload
-клиента. Клиент присылает только `proposal_id` и `approve|reject`; `before`,
-`after`, `base_version` берутся из БД.
+клиента. Клиент присылает `proposal_id`, `approve|reject` и необязательный
+`comment`; `before`, `after`, `base_version` берутся из БД. Поле
+`edited_after_text` остаётся в DTO и схеме для совместимости типизированных
+правок, но платформенные виды предложений его не принимают (непустое значение
+отклоняется `edited_after_text_not_allowed`), а UI-формы правки текста нет.
 
 ## Поток
 
@@ -25,16 +35,18 @@
    │       app.proposals: pending, статус run → awaiting_decision
    │       вид предложения (kind): mcp_tool | support_issue
    │
-UI: карточка (proposal_id) → approval_decide {proposal_id, decision}
+UI: карточка (proposal_id) → ChatState.decide / WorkspaceState.decide_review
+   (или POST /api/v1/proposals/{id}/decision) с {proposal_id, decision, comment?}
    │
    ├─ ResolveApprovalUseCase (UoW: lock proposal+run, одна транзакция)
    │     owner + pending + not expired + run=awaiting_decision
    │     side-effect kinds проверяются по SIDE_EFFECT_KINDS;
-   │       decision → app.decisions + app.proposals (та же транзакция)
+   │       decision (+ comment) → app.decisions + app.proposals (та же транзакция)
    │
    └─ ResumeRunUseCase
          Command(resume={'decisions': [...]}) → executor.resume
          события продолжают seq, run → completed/degraded/failed
+         reject несёт message из Decision.comment; worker строго проверяет resume_payload
          tool читает committed-решение и возвращает результат модели
 ```
 
@@ -88,9 +100,13 @@ batch `ResumeRunUseCase`/`AutonomyHitlService` вызывают `requeue`, и к
 
 ## Инварианты
 
-1. **Клиент не авторитет.** В payload только `proposal_id` и решение.
-2. **Одно решение на предложение** (`UNIQUE (proposal_id)`); повторный клик
-   идемпотентен.
+1. **Клиент не авторитет.** В payload только `proposal_id`, решение и
+   необязательный `comment`; содержимое правки и владелец проверяются сервером.
+2. **Одно решение на предложение** (`UNIQUE (proposal_id)`); повторный клик с
+   тем же решением и тем же `edited_after_text` идемпотентен. Другой текст
+   правки или противоположное решение при уже принятом — `already_resolved`
+   (409) без второй мутации; API для противоположного решения сохраняет ответ
+   с текущим состоянием.
 3. **Одна мутация на proposal** (`operation_id = proposal:<id>`): повторный
    approve/resume возвращает сохранённый результат.
 4. **Конфликт содержимого** → `version_conflict`, мутации нет, proposal остаётся
@@ -112,6 +128,17 @@ batch `ResumeRunUseCase`/`AutonomyHitlService` вызывают `requeue`, и к
 11. **Replay до `before`-проверки:** если операция уже `committed` (падение между
     мутацией и решением), повтор возвращает её результат, а не падает на
     изменившемся `before`.
+12. **Причина reject доходит до модели.** `_batch_decisions`, `ResumePlan`
+    (`queries.py`) и `_resume_decisions` переносят `Decision.comment` в
+    `{'type': 'reject', 'message': comment}` (в пределах
+    `MAX_DECISION_COMMENT_CHARS`); approve `message` не получает. Worker строго
+    проверяет `resume_payload`: только известные top-level-поля и поля решения,
+    правильные типы и длина; нарушение даёт `failed(runtime_contract)` до
+    вызова исполнителя и без side effect.
+13. **`comment` ограничен и хранится в решении.** Длина комментария —
+    ≤ `MAX_DECISION_COMMENT_CHARS` (2000), иначе `InvalidCommandError`
+    (`comment_too_long`); комментарий остаётся в `app.decisions` и не пишется
+    в `approval.resolved`.
 
 ## Схема БД
 
@@ -119,11 +146,12 @@ batch `ResumeRunUseCase`/`AutonomyHitlService` вызывают `requeue`, и к
 |---|---|
 | `app.operations` | PK `operation_id`; UNIQUE `(run_id, tool_name, payload_hash)`; `pending/committed/failed/unknown` |
 | `app.proposals` | PK `proposal_id`; UNIQUE `(run_id, proposal_hash)`; `base_version`, `batch_id`, `action_index`, `origin_subagent`, `evidence` JSONB; `pending/approved/rejected/expired/superseded` |
-| `app.decisions` | UNIQUE `proposal_id`; `approve|reject`; актор, время, `actor_kind` (`user`/`autonomy`), `autonomy_mode` (`high`/`unattended`) и `autonomy_outcome` (`silent_execute`) для автономных решений |
+| `app.decisions` | UNIQUE `proposal_id`; `approve|reject`; `comment`, `edited_after_text` (пусто при approve без правки и reject), актор, время, `actor_kind` (`user`/`autonomy`), `autonomy_mode` (`high`/`unattended`) и `autonomy_outcome` (`silent_execute`) для автономных решений; CHECK запрещает непустой `edited_after_text` у reject |
 
 Миграции: `db/migrations/020_hitl/010_hitl_and_operations.sql`,
 `020_proposal_batch.sql`, `030_proposal_batch_key.sql`,
-`040_proposal_evidence.sql`, `170_hitl_origin/010_proposal_origin.sql` —
+`040_proposal_evidence.sql`, `170_hitl_origin/010_proposal_origin.sql`,
+`354_hitl_edited_after_text/010_decision_edited_after_text.sql` —
 применяются сортировкой путей (glob), без ручного списка в
 `scripts/db/db_manager.sh`.
 
@@ -133,6 +161,10 @@ write-инструмента субагента; пустое значение �
 
 ## Границы
 
+- HITL-resume — продолжение того же запуска и хода: серверный маркер стартового
+  `HumanMessage` и `turn_prompt` сохраняют границу citations, кандидаты до паузы
+  восстанавливаются без дублей, прошлые ходы и попытки не наследуются
+  ([citations](./src_application_citations.md)).
 - Resume ставится в очередь (`requeue` + `resume_payload`), исполняет worker
   ([runs](./src_application_runs.md)); в процессе UI граф не исполняется.
 - `expired`/`superseded` предусмотрены схемой; TTL реализован в
@@ -148,12 +180,22 @@ write-инструмента субагента; пустое значение �
 
 - `tests/unit/application/test_hitl_decisions.py` — run не в `awaiting_decision`,
   TTL, гонка approve/reject, replay committed-операции,
-  типизированные `unknown_outcome`/`operation_in_progress`;
+  типизированные `unknown_outcome`/`operation_in_progress`, reject `message`
+  в batch-решениях, лимит и нормализация `comment`, отказ непустого
+  `edited_after_text` для платформенных видов;
+- `tests/unit/application/test_worker.py` — строгая проверка `resume_payload`
+  (`message` reject, approve без `message`, неизвестные поля/типы) и
+  `failed(runtime_contract)` без вызова исполнителя;
+- `tests/unit/ui_reflex/api/test_write_decision.py` — allowlist `comment`,
+  422/409 и проброс в сценарий;
+- `tests/unit/infrastructure/test_hitl_edited_after_text_migration.py` — порядок
+  миграции `354`, колонка/CHECK/комментарий;
 - `tests/unit/application/test_operations.py` — идемпотентность журнала,
   `pending`, `failed`;
 - `tests/unit/test_run_executor.py` — interrupt создаёт proposal с серверным `before`;
 - `tests/integration/test_postgres_hitl_uow.py` — атомарный approve, откат при
-  `version_conflict`, отказ при неверном статусе run;
+  `version_conflict`, отказ при неверном статусе run, причина reject в
+  `ResumePlan`/`resume_payload`;
 - `tests/unit/infrastructure/test_observability_trace_attributes.py` — HITL-логи
   с `run_id`/`user_id`/`conversation_id`;
 - `tests/unit/application/test_resolve_approval_autonomy.py` — автономные

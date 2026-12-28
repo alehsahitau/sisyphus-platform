@@ -1,7 +1,10 @@
 # Уведомления в шапке: UX-контракт
 
 > Статус: read-model, PostgreSQL-таблица, retention, флаг и колокольчик
-> реализованы; производитель `goal.ready` появился вместе с целями.
+> реализованы. Производители: `goal.ready` (цели), `memory.updated` (активация
+> ревизии памяти), `skill.proposal_ready`/`skill.auto_applied` (куратор
+> скиллов), `trigger.awaiting_decision`/`trigger.paused_failures`/
+> `trigger.budget_exhausted` (планировщик триггеров); `watch.*` ждут подписок.
 > История решения о канале и его границах — в git.
 > Вход: `docs/reference/agentic_ux.md`, `docs/reference/events.md`,
 > `src/ui_reflex/AGENTS.md`, `config/i18n/{ru,en}.toml`.

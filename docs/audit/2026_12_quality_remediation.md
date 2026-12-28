@@ -1,5 +1,12 @@
 # Remediation аудита качества 2026-12
 
+> **Актуализация 2026-12-28 (HEAD `e5eb185`).** Документ фиксирует
+> исторические волны 1–3 и срезы 2026-12-19; текущие факты уточнены по месту:
+> все CI-jobs на 3.14.10, type-check — `ty==1.5.0` blocking full-scope, `mypy`
+> в проекте отсутствует, `reflex.lock` — `react-router@8.5.5`/
+> `@react-router/*@8.5.5` и `ws@8.23.0`. Prebuilt-фронтенд используется
+> `make up`/E2E, Docker остаётся legacy (backend-only образ — backlog).
+
 Волна 1 (2026-12-07) аудита качества исходного продукта (срезы trust и
 operations хранятся в его истории). Статус «закрыт» — только при
 regression-тесте, падающем без фикса; все ссылки — по символам,
@@ -90,8 +97,13 @@ i18n по `locale`; C-14 — `docs/reference/events.md` перечисляет �
 по сверке с кодом 2026-12-15 (принятое исключение без regression-теста),
 C-12/C-14 проверены. Открыты только
 owner-решения — разделы 7/9 срезов: consent-контур, PII-шифрование, OSV-акцепт
-react-router, visual-baselines CI, предсборка UI-образа, retention отозванных
-shares, клиентская телеметрия. Сверка 2026-12-21: `push:main` добавлен в CI
-(`.github/workflows/audit.yml`); Python 3.14.10-only, `ty` strict, `module_size`,
-миграции `271`–`273`, maintenance checksum-ledger и `retention_lag` закрыты
-синком `977243c..6b9693e7 + 32b27719` (детали — `CHANGELOG.md`).
+react-router, visual-baselines CI, prebuilt runtime для Docker (backend-only образ
+без пересборки frontend при старте; `make up`/E2E уже используют `--prebuilt` с
+manifest), retention отозванных shares, клиентская телеметрия. Сверка
+2026-12-21: `push:main` добавлен в CI (`.github/workflows/audit.yml`); Python
+3.14.10-only, `ty` strict, `module_size`, миграции `271`–`273`, maintenance
+checksum-ledger и `retention_lag` закрыты синком `977243c..6b9693e7 + 32b27719`
+(детали — `CHANGELOG.md`). На 2026-12-28 `reflex.lock` обновлён до
+`react-router`/`@react-router/*` 8.5.5 и `ws` 8.23.0, `parse5` 8.1.1;
+`minimatch` остаётся принятым ограничением (`OSV_IGNORED:
+GHSA-c859-jr93-m5j4`).

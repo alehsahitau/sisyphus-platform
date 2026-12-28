@@ -2,7 +2,8 @@
 
 Индекс срезов. Документы описывают состояние на дату снимка и дату последней
 сверки; закрытые циклы удаляются, их выводы переносятся в профильные документы
-и [plan](../plans/plan.md). Сверка индекса и статусов: 2026-12-21.
+и [plan](../plans/plan.md). Сверка индекса и статусов: 2026-12-28 (HEAD
+`e5eb185`).
 
 ## Текущие срезы
 
@@ -10,9 +11,10 @@
   run: трейсы, метрики, корреляция логов, silent-ветви, SLO-пробелы; статусы
   исправлений и остаток — в [observability_remediation](observability_remediation.md).
 - [2026_12_project_architecture_review](2026_12_project_architecture_review.md) —
-  архитектура, большие файлы, clean-architecture, CI/Docker и оптимизация;
-  распилы `WorkspaceState`/UI/`run_repository_postgres`, 3.14-only CI и
-  `module_size` (1000 строк) выполнены после снимка.
+  исторический обзор архитектуры, больших файлов, clean-architecture, CI/Docker
+  и оптимизации (факты на 2026-12-19, актуальные уточнения внесены по месту:
+  prebuilt manifest, 10 CI jobs на 3.14.10, `ty` strict, распилы и
+  `module_size`).
 
 ## Статусы исправлений
 

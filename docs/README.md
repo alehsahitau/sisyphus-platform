@@ -5,7 +5,7 @@
 [README](../README.md); правила разработки, инварианты и гейты — в
 [AGENTS.md](../AGENTS.md) и локальных `AGENTS.md` каталогов.
 
-> Актуализировано: 2026-12-26.
+> Актуализировано: 2026-12-28 (HEAD `e5eb185`).
 
 ## С чего начать
 
@@ -30,6 +30,12 @@
 | Терминальный клиент (CLI/TUI) | [sisyphus-cli](https://github.com/alehsahitau/sisyphus-cli) (отдельный репозиторий) → [view-API](arch/src_ui_reflex.md) |
 | UI: устройство адаптера | [src_ui_reflex](arch/src_ui_reflex.md) + `src/ui_reflex/AGENTS.md` |
 | Спроектировать или изменить UX/UI | [agentic_ux](reference/agentic_ux.md) — состояния операции, HITL, evidence, a11y и performance |
+| Citations и Evidence Drawer | [src_application_citations](arch/src_application_citations.md) → [src_ui_reflex](arch/src_ui_reflex.md) (раздел «Citations в UI и Evidence Drawer») |
+| HITL: причина отказа, история решений, квитанции | [src_application_hitl](arch/src_application_hitl.md) → [src_application_runs](arch/src_application_runs.md) → [events](reference/events.md) |
+| Уведомления владельца | [src_application_notifications](arch/src_application_notifications.md) → [notifications](plans/notifications.md) |
+| Триггеры и LISTEN/NOTIFY | [src_application_triggers](arch/src_application_triggers.md) → [src_ui_reflex](arch/src_ui_reflex.md) → [config](arch/config.md) |
+| Prebuilt-фронтенд и manifest | [src_ui_reflex](arch/src_ui_reflex.md) (раздел «Запуск») → `src/ui_reflex/AGENTS.md` → `scripts/README.md` |
+| E2E в изолированной БД | [deployment](arch/deployment.md) (раздел «E2E-приёмка») → `scripts/README.md` (`dev/e2e_db.py`, `dev/e2e_runner.py`) → `src/ui_reflex/AGENTS.md` |
 | Безопасность и приватность | [security](arch/security.md) → [src_agent_core_mcp](arch/src_agent_core_mcp.md) → [src_application_user_mcp](arch/src_application_user_mcp.md) |
 | Деплой и эксплуатация | [deployment](arch/deployment.md) → [devtools_audit](arch/devtools_audit.md) → [plan](plans/plan.md) |
 | Повторяющийся синк Sisyphus | [devtools_sync](arch/devtools_sync.md) → [CHANGELOG](../CHANGELOG.md) |
@@ -45,7 +51,7 @@
 | Папка | Что внутри | Уровень |
 |---|---|---|
 | `docs/arch/` | Как слой устроен и почему: контракты, инварианты, границы | пакет/папка |
-| `docs/reference/` | Канонические сквозные контракты (события): producer, consumer, payload, статус | контракт |
+| `docs/reference/` | Сквозные контракты и справочники: каталог событий (producer, consumer, payload, статус) и модель пользовательской операции (agentic UX) | контракт |
 | `docs/plans/` | Единый план: открытые задачи, долги, тестовый контур, операции и чек-листы | задача |
 | `docs/audit/` | Срезы аудитов с доказательствами и отдельные remediation-статусы | срез |
 | `docs/user/` | Пользовательская документация: что видно в интерфейсе и как этим пользоваться | раздел UI |
@@ -71,7 +77,7 @@ UI — только Reflex (`src/ui_reflex`).
 
 Пользовательская справка — поставка внутри образа UI. Её карта разделов живёт в
 [user/README](user/README.md): там порядок экранов, описания `01-start` …
-`13-troubleshooting`, FAQ и словарь. Здесь файлы не дублируются, чтобы описания
+`15-research`, FAQ и словарь. Здесь файлы не дублируются, чтобы описания
 не разошлись с картой.
 
 ## reference
@@ -101,6 +107,7 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_agent_core_mcp](arch/src_agent_core_mcp.md) — MCP-клиент (stdio/HTTP), default-deny и remote opt-in.
 - [src_application_user_mcp](arch/src_application_user_mcp.md) — пользовательские HTTP MCP: каталог, гранты, ключ, HITL.
 - [src_application](arch/src_application.md) — конверт событий, `EventKind`, `RunStatus`, ошибки.
+- [src_application_citations](arch/src_application_citations.md) — citations ответа (memory-only): контракт, run-scoped ledger, owner-scoped детали и санитизация.
 - [src_application_support](arch/src_application_support.md) — поддержка: справка, диагностика запуска, read-only границы.
 - [src_application_notifications](arch/src_application_notifications.md) — уведомления владельца: виды, порт, флаг, retention.
 - [src_application_goals](arch/src_application_goals.md) — цели: статусы, артефакт, бюджет, хранение.
@@ -142,7 +149,7 @@ UI — только Reflex (`src/ui_reflex`).
 
 - [plan](plans/plan.md) — единственный источник открытых задач, долгов и операционных заметок.
 - [goal_contract](plans/goal_contract.md) — спека `AgentGoal`: домен, выпуск, прогресс, `goal.ready` и экран реализованы; открыты фоновая проверка доступа, `paused(profile_changed)`, хук `artifact_removed`, отдельное удаление цели, e2e и вопрос `goals_enabled`.
-- [notifications](plans/notifications.md) — уведомления в шапке: колокольчик, счётчик, список и read-model реализованы (unit/integration); открыты e2e-приёмка на стенде, UX-NOTIF-010 (удаление артефакта) и проверки RU/EN/375px/a11y.
+- [notifications](plans/notifications.md) — уведомления в шапке: колокольчик, счётчик, список, read-model и производители (`goal.ready`, `memory.updated`, `skill.*`, `trigger.*`) реализованы; открыты e2e-приёмка на стенде, UX-NOTIF-010 (удаление артефакта) и проверки RU/EN/375px/a11y.
 - [adr_db_001](plans/adr_db_001.md) — ADR по архитектуре PostgreSQL: нагрузка, фазы, риски.
 - [adr_pii_encryption](plans/adr_pii_encryption.md) — ADR по PII at rest: threat model, слои, ключи.
 

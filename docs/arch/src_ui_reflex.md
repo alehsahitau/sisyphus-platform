@@ -8,7 +8,7 @@
 ```text
 src/ui_reflex/
 ├── app.py                 # rx.App (html_lang, global style токенов), страницы и on_load
-├── run.py                 # запуск prod с REFLEX_USE_GRANIAN=false и UVICORN_LOOP
+├── run.py                 # legacy/--prebuilt запуск, --build-only prod-сборка + manifest
 ├── auth/                  # HTTP-граница сессии и серверный principal
 │   ├── routes.py          # ASGI-роуты `/auth/*`: HttpOnly-cookie, CSRF, `build_auth_app`
 │   ├── body_limit.py      # политика pre-read JSON-тела `/auth/*` (32 КиБ)
@@ -33,6 +33,7 @@ src/ui_reflex/
 │   ├── framework_config.py    # CORS-allowlist и effective-проверка
 │   ├── body_limit.py      # BodyLimitMiddleware/BodyLimitPolicy: единая таблица лимитов тела
 │   ├── loop.py            # SelectorEventLoop Uvicorn: восстановление self-pipe на Windows
+│   ├── prebuilt.py        # content-fingerprint manifest и file lock prod-сборки
 │   ├── static_cache.py    # Cache-Control для `/assets`, HTML, `/_upload`, `/share`, `/auth`
 │   ├── upload_guard.py    # политика лимита тела `/_upload` до парсинга multipart
 │   ├── wake_bus.py        # процессный WakeBus: signal/wait/clear по client_token
@@ -40,6 +41,14 @@ src/ui_reflex/
 │   └── pg_notify_listener.py # прямой LISTEN/NOTIFY: HMAC-каналы, debounce и fan-out
 ├── chat/                  # чат и просмотр по ссылке
 │   ├── conversation.py    # ConversationCore (mixin): accept/poll/HITL/cancel/очередь одного диалога
+│   ├── surface_hooks.py   # SurfaceHooksMixin: capability-флаги и хуки хода поверхности диалога
+│   ├── approval_forms.py  # ApprovalFormsMixin: причина отказа и состояние форм HITL
+│   ├── citation_state.py  # CitationDrawerMixin: ленивая загрузка деталей citation и transient-поля шторки
+│   ├── components_citations.py # Evidence Drawer: controlled Radix-шторка одной поверхности чата
+│   ├── components_rewrite.py # диалог переписывания последней реплики
+│   ├── drafts.py          # черновики композера по разговорам (JSON-карта в состоянии сессии)
+│   ├── rewrite.py         # RewriteMixin: доступность и отправка StartForkedTurnCommand(rewrite_last=True)
+│   ├── history_rows.py    # строки истории/сообщений с citations после reload
 │   ├── state.py           # ChatState: маршрут, история, ссылки и каталог моделей основного чата
 │   ├── support_state.py   # SupportChatState: диалог поддержки и признак открытого виджета
 │   ├── activity_state.py  # ActivityUiState: локальное раскрытие блока действий
@@ -84,6 +93,7 @@ src/ui_reflex/
 │   ├── support.py         # общий principal/locale-helper для workspace-стейтов
 │   ├── confirmation.py    # единое подтверждающее слово разрушающих действий
 │   ├── navigation.py      # единый реестр разделов, производные карты, route builders и разбор URL
+│   ├── pages/             # page-callable на раздел: route-level split Vite-чанков без общего workspace_page
 │   ├── components/        # UI-слой: строители компонентов по разделам
 │   │   ├── __init__.py    # реэкспорт строителей компонентов workspace
 │   │   ├── helpers.py     # уведомление, пустое состояние, строка «параметр — значение»
@@ -96,7 +106,7 @@ src/ui_reflex/
 │   │   ├── inspector.py   # правая панель чата: план, действия, параметры
 │   │   ├── goals.py       # «Цели»: карточка цели, статус, бюджет, решение
 │   │   ├── research.py    # «Исследования»: фоновые задачи, статус и результат
-│   │   ├── review.py      # «Проверка»: diff, область изменения и решение
+│   │   ├── review.py      # «Проверка»: объект, основание, область действия и решение
 │   │   ├── notifications.py # колокольчик и список уведомлений
 │   │   ├── memory.py      # «Память»: управление, вкладки, файлы/редактор, inbox, куратор
 │   │   ├── memory_history.py # история ревизий, diff и подтверждение отката
@@ -133,8 +143,9 @@ src/ui_reflex/
 │       └── settings.py    # каталог и мутации LLM-провайдеров без ключей
 ├── blocks/                # композиции, общие для двух экранов
 │   ├── chat.py            # реплика ленты и действия ответа без `ChatState`
+│   ├── citations.py       # чипы источников ответа и подписи статусов без импорта состояний
 │   ├── conversations.py   # строка разговора: сайдбар чата и «История»
-│   ├── proposals.py       # HITL/proposal-карточки: тело по виду, diff, действия, ссылка на проверку
+│   ├── proposals.py       # HITL/proposal-карточки: diff, формы причины отказа, действия, ссылка на проверку
 │   └── starters.py        # плитка-сценарий: кнопка подсказки на стартовом экране чата
 ├── components/            # общие компоненты
 │   └── time.py            # iso_moment/timestamp/absolute_title: ISO → момент клиента
@@ -239,13 +250,29 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   `api.errors.request_locale`, поэтому отказ формы, сценария и cookie-барьера
   тоже локализован. `ForbiddenError` в read-слое отображается в тот же
   `404 not_found`, что и отсутствие ресурса.
-- **Read-эндпоинты:** `/capabilities`, `/me`, `/conversations`,
-  `/conversations/{id}/state`, `/conversations/{id}/snapshot`,
-  `/conversations/{id}/messages`, `/conversations/{id}/view`, `/runs`,
-  `/runs/{id}`, `/runs/{id}/events`. State/snapshot/messages приходят из
-  `GetConversationStateQuery`/`GetConversationSnapshotQuery`/
-  `GetConversationMessagesQuery`; комментарии к read-модели —
-  [src_application_conversations](src_application_conversations.md).
+- **Read-эндпоинты:** `/capabilities`, `/me`, `/citations/detail`,
+  `/conversations`, `/conversations/{id}/state`,
+  `/conversations/{id}/snapshot`, `/conversations/{id}/messages`,
+  `/conversations/{id}/view`, `/runs`, `/runs/{id}`, `/runs/{id}/events`.
+  State/snapshot/messages приходят из `GetConversationStateQuery`/
+  `GetConversationSnapshotQuery`/`GetConversationMessagesQuery`; комментарии к
+  read-модели — [src_application_conversations](src_application_conversations.md).
+- **Детали citation (`GET /citations/detail?kind=&ref=`):** owner-scoped
+  карточка источника для Evidence Drawer через `GetCitationDetailQuery`
+  (container-surface `get_citation_detail_query`). Principal берётся только из
+  проверенной сессии/Bearer; `user_id` и прочие лишние query-параметры не
+  читаются. `kind` и `ref` обязательны, непусты после trim и ограничены по
+  длине (`kind` до 64, `ref` до `MAX_CITATION_REF_CHARS`); отсутствие,
+  пустота, повтор или превышение — `422 invalid_command` с `params.reason`
+  (`missing_parameter`/`empty_parameter`/`duplicate_parameter`/
+  `parameter_too_long`) и `field`. Валидные по форме параметры с чужим,
+  отсутствующим или неизвестным источником отвечают `200` с единым
+  `unavailable` без label/excerpt — не `422`/`404`; семантика статусов и refs —
+  [src_application_citations](src_application_citations.md). Ответ — закрытый
+  DTO `{'ok': true, 'citation': {...}}`: `kind` (платформа принимает `memory`),
+  `ref`, `status` (`confirmed|changed|unavailable`), `label`, `excerpt`,
+  `truncated`. `Cache-Control: no-store` действует на всех ветках, включая
+  `401`/`422`; ref, excerpt и query не логируются.
 - **View-модель (`GET /conversations/{id}/view`):** сервер отдаёт готовое к
   отображению состояние — история страницей, группа шагов, HITL-карточки с
   готовым diff и подписями, план, очередь и статус запуска. `view_cursor` —
@@ -259,8 +286,9 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   без идентификаторов исходного разговора и запуска.
 - **Capabilities (`GET /capabilities`):** `protocol_version` и
   `view_schema_version` (клиент сверяет точным равенством), локали, лимиты
-  (импортируются у владельцев значений) и фичи. `locale` не читается: это
-  машинный контракт, а не пользовательский текст.
+  (импортируются у владельцев значений; HITL 2.0 публикует
+  `decision_comment_chars`) и фичи. `locale` не читается: это машинный контракт,
+  а не пользовательский текст.
 - **Внутреннее для CLI:** `GET /runs/{id}/events` — диагностический журнал для
   существующих клиентов; новый тонкий клиент его не вызывает, а view не является
   event-контрактом.
@@ -380,12 +408,20 @@ case через `workspace/confirmation.py` (без учёта регистра 
   ответа. `copy_button` — общее действие ответа.
 - `blocks/proposals.py` — базовый каркас HITL/proposal-карточек: `diff_side`/
   `diff_grid`/`diff_block` (стороны «Было/Стало»), `action_row`/`decision_button`/
-  `confirm_reject_button` (действия решения), `review_link` (переход в
-  `/review/<id>`), `text_panel`, `value_badge` и `proposal_card` (общая рамка).
-  Состояния и `data-*`-контракты экранов остаются в адаптерах
-  `chat/components_approvals.py`, `today.py`, `review.py`. Новый вид HITL
-  композится из этих примитивов; вторая копия разметки карточки запрещена.
-  Проверяет `test_blocks_proposals_surfaces.py`.
+  `confirm_reject_button` (действия решения), `approval_reject_panel` (общая
+  inline-форма причины отказа с валидацией `MAX_DECISION_COMMENT_CHARS` из
+  `application`), `review_link` (переход в `/review/<id>`), `text_panel`,
+  `value_badge` и `proposal_card` (общая рамка). Состояния и `data-*`-контракты
+  экранов остаются в адаптерах `chat/components_approvals.py`, `today.py`,
+  `review.py`. Новый вид HITL композится из этих примитивов; вторая копия
+  разметки карточки запрещена. Проверяет `test_blocks_proposals_surfaces.py`.
+- `blocks/citations.py` — чипы источников ответа без импорта состояний: вид и
+  статус подписаны текстом (не только цветом), есть `aria-label` и
+  `data-citation-chip`/`data-citation-kind`/`data-citation-ref`/
+  `data-citation-status`, перенос строк и `min-width: 0` без горизонтального
+  переполнения. Блок строится только у ответа ассистента с непустыми
+  `citations` и переданным обработчиком открытия; share-реплика обработчик не
+  передаёт, поэтому чипов и шторки там нет.
 
 ## Поверхности и скелетоны
 
@@ -454,6 +490,23 @@ mixin нет; поля и обработчики копируются насле
   (`model_options`, `selected_model`, уровни, `source_*`/`branch_*`), вынесенный
   из `conversation.py`; поля остаются JSON-примитивами; выбор модели и
   загрузка каталога сбрасывают несовместимый reasoning в `auto`;
+- `chat/surface_hooks.py` — `SurfaceHooksMixin` с базовыми ответами поверхностей
+  (`supports_fork`, `supports_rewrite`, хуки `_after_turn_accepted`,
+  `_post_turn_redirect`, `_prepare_turn_conversation`), вынесенный из
+  `conversation.py` ради лимита размера модуля; наследники переопределяют только
+  то, что умеют;
+- `chat/approval_forms.py` — `ApprovalFormsMixin`: состояние inline-формы
+  причины отказа (`comment`, лимит `MAX_DECISION_COMMENT_CHARS`), локальные
+  ошибки полей и очистка после решения; платформенные виды предложений правку
+  текста не принимают;
+- `chat/citation_state.py` + `chat/components_citations.py` — Evidence Drawer
+  (см. раздел «Citations в UI и Evidence Drawer»);
+- `chat/drafts.py` — JSON-карта черновиков композера по разговорам; в браузер
+  уходит только активный черновик, остальные тексты остаются backend-only;
+- `chat/rewrite.py` + `chat/components_rewrite.py` — диалог переписывания
+  последней реплики, доступность и `StartForkedTurnCommand(rewrite_last=True)`;
+- `chat/history_rows.py` — восстановление `citations` из `metadata.citations`
+  при перечитывании истории;
 - `chat/branch.py` — черновик ответвления, карточка ветки, `start_fork`,
   `send_fork_prompt` и `build_forked_turn_command`: до первого `send` серверная
   запись не создаётся; новый `conversation_id`/`thread_id` возвращает
@@ -499,6 +552,67 @@ drawer открывают `support_widget` (`SupportChatState.start_support`) с
 Если список разговоров прочитать не удалось, заголовок остаётся от прошлого
 успешного чтения и может отстать от фактического разговора.
 
+## Citations в UI и Evidence Drawer
+
+- `message.final.citations` и `metadata.citations` переносятся в
+  `ChatView.messages`/`timeline` и сообщение wire/view-DTO полем `citations`
+  только при непустом проверенном списке (`chat/history_rows.py` и
+  `projection/chat_format.py` восстанавливают их после reload). Поля те же
+  закрытые `kind/ref/status`; платформенный источник один — `memory`, UI не
+  читает текст источника из события.
+- `chat/wire.py::normalize_timeline_citations` добавляет пустой список
+  `citations` ответам ассистента при публикации ленты в состоянии, не меняя
+  необязательный контракт проекции и view.
+- `blocks/citations.py` — чипы без импорта состояний (см. «Общие блоки»).
+- `chat/citation_state.py::CitationDrawerMixin` наследуется
+  `ConversationCore`, у каждого экземпляра диалога (чат, поддержка) свои поля и
+  выбранный источник. Состояние хранит только JSON-примитивы; excerpt и label
+  живут в памяти сессии, очищаются при закрытии, сбросе разговора и смене
+  пользователя (`_reset_view`) и не пишутся в localStorage. `open_citation`
+  проверяет закрытый вид и канонический ref до обращения к principal, лениво
+  читает `get_citation_detail_query.execute(user_id=..., kind=..., ref=...)`
+  через container-surface и отсекает устаревший ответ номером запроса; ошибка
+  загрузки показывается с повтором, лог содержит только `kind` и `error_type`
+  без ref и excerpt. Статус `changed`/`unavailable` (и неизвестный) всегда
+  оставляет excerpt пустым, чтобы новый текст источника не выдавался за старую
+  цитату.
+- `chat/components_citations.py::citation_drawer` монтирует одну controlled
+  Radix-шторку справа на поверхность (`rx.drawer.root` с `open` и
+  `on_open_change`, overlay `LAYERS.drawer`, portal/content, close с
+  `aria-label`, фокус в шторку при открытии и возврат на чип при
+  Escape/клике вне/кнопке). Состояния: загрузка, ошибка с кнопкой «Повторить»,
+  `confirmed`, `changed`, `unavailable`. Excerpt рисуется только
+  обычным `rx.text` с пометкой о сокращении; вид, статус и пояснение
+  человекочитаемы, внизу постоянная оговорка, что статус описывает источник, а
+  не истинность утверждения; сырой ref в шторке не выводится. Share-страница
+  шторку не монтирует.
+
+## Переписывание реплики, черновики и HITL-причины
+
+- `chat/rewrite.py` (`RewriteMixin`) + `chat/components_rewrite.py`: кнопка
+  `data-answer-action="rewrite"` есть только у последней user-реплики основного
+  чата при терминальном статусе, `connected`, без outbox/approvals и ровно
+  одной user-реплике у её run; в поддержке, read-only share и во время
+  активного запуска её нет. `RewriteMixin.rewriteable_run_id` — `@rx.var` с
+  явным `deps=[...]` на поля helper'а `eligible_rewrite_run_id` (см. план,
+  Framework-долг). Диалог `data-rewrite-dialog` с полем `data-rewrite-input`
+  монтируется один раз в `_chat_panel`, сообщает последствие «новая ветка,
+  прежний ответ остаётся в истории». Submit шлёт
+  `StartForkedTurnCommand(rewrite_last=True)`, переносит метаданные ветки (тема,
+  выдержка — старый текст; счётчик контекста приходит с `page.fork`) и уводит
+  `conversation_route(new_id)`; исходный разговор не меняется.
+- Черновики по разговорам (`chat/drafts.py`): при переключении разговоров и
+  разделов активный черновик сохраняется/восстанавливается по ключу разговора,
+  отправка очищает черновик своего разговора, удаление разговора убирает
+  черновик, «Новый чат» начинает с чистого поля.
+- HITL-формы (`chat/approval_forms.py` + `blocks/proposals.py`): «Отклонить»
+  раскрывает поле необязательной причины (`MAX_DECISION_COMMENT_CHARS`), `comment`
+  уходит только с `reject`; локальные ошибки поля показываются рядом,
+  `AlreadyResolved`/`version_conflict` — тоном `error` без потери карточки и
+  повторной мутации. Квитанция (`approval.resolved`) показывает причину отказа
+  по owner-scoped `GetProposalDecisionsQuery` (комментарий в событие не
+  копируется); share-срез metadata решений не раскрывает.
+
 ## Раздел «Подключения» (MCP)
 
 Пользователь добавляет HTTP MCP-сервер и подтверждает инструменты поштучно.
@@ -514,7 +628,8 @@ drawer открывают `support_widget` (`SupportChatState.start_support`) с
 
 - **Слушатель (`runtime/pg_notify_listener.py`)** регистрируется в `app.py`
   через `app.register_lifespan_task(_notify_lifespan)` после
-  `_bootstrap_lifespan`. При `LISTEN_NOTIFY_ENABLED=false` — no-op. Включённый
+  `_bootstrap_lifespan`. При `LISTEN_NOTIFY_ENABLED=false` (class default;
+  в поставке включено, см. ниже) — no-op. Включённый
   слушатель открывает **прямое** `psycopg.AsyncConnection.connect(...)`
   (`autocommit=True`, `prepare_threshold=None`, не pool и не PgBouncer) по
   `SISYPHUS_LISTEN_DSN`, fallback `SISYPHUS_WORKER_LOCK_DSN`. Нет DSN/секрета
@@ -557,6 +672,19 @@ drawer открывают `support_widget` (`SupportChatState.start_support`) с
   переводит polling-триггеры разделов на reconcile-интервал (`notify_active` /
   `notify_poll_ms` в состояниях), а `assets/visible-poll.js` остаётся
   fallback-механизмом и перечитывает интервал при смене ветки/атрибута.
+- **Включение и замер W7.** В поставке `LISTEN_NOTIFY_ENABLED=true` в
+  `environment/.env.local.sample` и `environment/.env.prod`; class default
+  `ListenNotifyConfig.enabled=false` остаётся страховкой. Для `active` нужны
+  секрет (`LISTEN_NOTIFY_SECRET` или `APPLICATION_KEY`/`REFLEX_SECRET_KEY`; в
+  `prod` без секрета старт отвергается) и прямой DSN слушателя
+  (`SISYPHUS_LISTEN_DSN` или `SISYPHUS_WORKER_LOCK_DSN`); без DSN — честный
+  `degraded` и polling fallback. Локальный замер 2026-12-27 на временном клоне
+  dev-БД (удалён после): `scripts/load/phase4_load_probe.py` (10 clients / 3 s /
+  600 target-qps / pool 5) и `listen_notify_probe.py` (50 подписок × 10 раундов)
+  показали отсутствие деградации QPS/pool wait и пробуждения без missed;
+  критерий `notify→wake p95 <= 1000 мс` при 50 подписках — локальный тестовый,
+  не production-порог. Полные команды и параметры — [plan](../plans/plan.md);
+  production-подтверждение по-прежнему требует production-метрик.
 
 ## Что реализовано
 
@@ -996,8 +1124,10 @@ shell, типографики markdown и имени бренда. Владел�
 - Вне конфигурации осознанно: event handlers, статусы/переходы run, права
   доступа, тексты кнопок и бизнес-правила.
 
-Изменения темы/токенов — build-time: нужен `make.exe reflex-compile` и
-перезапуск UI; `BaseAppConfig.reload()` пересобирает Python-кэш, но не frontend.
+Изменения темы/токенов — build-time: нужен `make.exe ui-build` (или auto
+ensure в `make up`/E2E) и перезапуск UI; `reflex-compile` делает только
+Python-компиляцию, а `BaseAppConfig.reload()` пересобирает Python-кэш, но не
+frontend.
 
 ### Схемы оформления и выбор пользователя
 
@@ -1884,12 +2014,46 @@ reverse proxy не сжимает повторно (`gzip off`) и включа�
 
 ```sh
 uv.exe sync --locked
-make.exe reflex-compile       # обязательна перед prod
+make.exe ui-build             # полная prod-сборка фронтенда + manifest свежести
 
 make.exe worker               # исполняет
 make.exe memory-worker        # куратор файловой памяти (opt-in, отдельный процесс)
-make.exe reflex-run           # http://localhost:8913, только принимает
+make.exe reflex-run           # http://localhost:8913 (legacy `reflex run --env prod`)
 ```
+
+`make.exe ui-build` запускает `python -m src.ui_reflex.run --build-only`: в
+run-context (`__REFLEX_COMPILE_CONTEXT=run`, `REFLEX_ENV_MODE=prod`) выполняет
+`_compile_app()` и `build.setup_frontend_prod(Path.cwd())`, затем атомарно
+пишет `.web/.sisyphus-ui-build.json` с LF. Manifest хранит content-fingerprint
+явных frontend-входов: `src/ui_reflex/**`, `assets/**`, `rxconfig.py`,
+`config/ui.toml`, `config/i18n/*.toml`, `src/infrastructure/config/ui.py`,
+`pyproject.toml`, `uv.lock`, `reflex.lock/package.json` и
+`reflex.lock/bun.lock`, версию Reflex и build-влияющие env/порты
+(`REFLEX_*_PORT`, `REFLEX_ENV_MODE`, `REFLEX_API_URL`, Vite-флаги,
+`SISYPHUS_UI_*`/`SISYPHUS_I18N_*`). Backend-код (`src/application`,
+`src/domain`, `src/infrastructure` кроме UI-конфига), tests и docs в
+fingerprint не входят; mtime не используется.
+
+`make.exe reflex-compile` остаётся Python-компиляцией (`reflex compile`) и
+Vite-бандл не собирает. `make.exe reflex-run` и Docker-образ по умолчанию
+сохраняют legacy `reflex run --env prod` (frontend пересобирается при старте;
+prebuilt-режим в Docker отдельно не проверялся и остаётся backlog).
+`python -m src.ui_reflex.run --prebuilt` проверяет свежесть manifest и
+запускает Uvicorn-фабрику `reflex.utils.exec:_backend_app` в том же процессе с
+SelectorEventLoop (`__REFLEX_SKIP_COMPILE=true`,
+`__REFLEX_MOUNT_FRONTEND_COMPILED_APP=true`, `__REFLEX_COMPILE_CONTEXT=run`,
+`REFLEX_ENV_MODE=prod`, оба `REFLEX_*_PORT` равны `DEFAULT_BACKEND_PORT`,
+`REFLEX_USE_GRANIAN=false`); отсутствующая или устаревшая сборка сначала
+собирается полной prod-сборкой, stale-бандл не обслуживается. `make up` и E2E
+перед стартом UI сверяют manifest и запускают UI в `--prebuilt`: свежая сборка
+переиспользуется, устаревшая собирается один раз (file lock
+`.web/.sisyphus-ui-build.lock` сериализует сборщиков); `SISYPHUS_UI_REBUILD=1`
+и `SISYPHUS_E2E_REBUILD=1` форсируют пересборку. `run.py`, `dev_stack.py` и
+E2E-стенд используют общий `prebuilt.ensure_build`: stale-сборка выполняется с
+одним retry на известный prerender `ECONNRESET`, после сборки обязательна
+проверка свежего manifest. Стадия `ui` Dockerfile копирует `reflex.lock` до
+`reflex compile`, поэтому сборка образа использует закреплённые
+`package.json`/`bun.lock` и `overrides`.
 
 `reflex.lock/` хранит канонические `package.json`/`bun.lock` фронтенда: без него
 чистый checkout ставит версии из шаблона Reflex и сборка расходится между
@@ -1911,7 +2075,8 @@ override сохранён), `katex` 0.18.11 и `parse5` 8.1.1 (CVE-2026-133245; 
 `app.py` при импорте выставляет `SISYPHUS_RUN_EXECUTION_MODE=worker` и читает
 dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` был бы доступен
 только при явном экспорте; `make env` создаёт `environment/.env.local`). `run.py`
-задаёт только loop/launcher для prod-режима. Если PostgreSQL недоступен и режим
+задаёт loop/launcher для legacy prod-режима, а `--build-only`/`--prebuilt` —
+полную сборку и запуск из готового бандла. Если PostgreSQL недоступен и режим
 понижен, UI показывает явное сообщение, а не исполняет граф.
 
 Тег модели стенда задаётся `LLM_OLLAMA__MODEL` в `environment/.env.local`;
@@ -1963,9 +2128,10 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 - **Windows/psycopg:** `make reflex-run` идёт через `src.ui_reflex.run`, который
   принудительно использует Uvicorn и фабрику `src/ui_reflex/runtime/loop.py`:
   на Windows это `RecoveringSelectorEventLoop` (пересоздаёт self-pipe после
-  EOF/сброса), на остальных платформах — `SelectorEventLoop`; Granian/Proactor
-  с async `psycopg` несовместим. Браузерный рендер Playwright работает в своём
-  выделенном browser loop и от цикла Uvicorn не зависит.
+  EOF/сброса), на остальных платформах — `SelectorEventLoop`; `--prebuilt`
+  передаёт ту же фабрику в Uvicorn в том же процессе; Granian/Proactor с async
+  `psycopg` несовместим. Браузерный рендер Playwright работает в своём выделенном
+  browser loop и от цикла Uvicorn не зависит.
 - **Маршрут `/_upload` монтируется Reflex:** buffered upload не пишет в
   `rx.get_upload_dir()`, но endpoint существует; приложение ограничивает тело,
   а на reverse proxy его нужно дополнительно закрыть/ограничить.
@@ -1989,6 +2155,21 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
   отказ и выключенный шаринг, абсолютный URL ссылки;
 - `tests/unit/ui_reflex/test_share_anonymous_access.py` — просмотр по ссылке не
   читает сессию: capability-токена достаточно;
+- `tests/unit/ui_reflex/test_share_citations.py` — share-срез не раскрывает
+  citations/metadata;
+- `tests/unit/ui_reflex/test_projection_citations.py`,
+  `test_w6_citations_ui.py`, `api/test_read_citations.py` — citations в view и
+  истории, чипы, Evidence Drawer (loading/ошибка/3 статуса/focus/Escape) и
+  HTTP-контракт `GET /api/v1/citations/detail`;
+- `tests/unit/ui_reflex/test_rewrite_ui.py` — доступность rewrite
+  (`deps` computed var), диалог, `rewrite_last`, отказы и сохранение черновика;
+- `tests/unit/ui_reflex/test_prebuilt.py`, `test_run.py` — fingerprint/manifest
+  сборки (fresh/missing/stale, backend-only reuse, env/порт/версия, force-флаги,
+  LF и lock), CLI `--build-only`/`--prebuilt`, фабрика цикла Uvicorn;
+- `tests/contract/test_reflex_prebuilt_contract.py`,
+  `test_markdown_component_map_contract.py`, `test_chat_surface_structure.py`,
+  `test_citation_surface.py` — prebuilt-контракт, статичность component_map,
+  поверхности/колонка истории и citations surface;
 - `tests/unit/ui_reflex/test_feedback_ui.py` — восстановление оценок после reload,
   переключение и снятие лайка;
 - `tests/integration/test_postgres_shares.py` — хеш, заморозка, отзыв и каскад;
@@ -2012,19 +2193,43 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
   истёкших сессий;
 - `tests/contract/test_clean_architecture_contracts.py` — `reflex` только в
   `src/ui_reflex`;
-- `reflex compile` — проверка сборки;
+- `make ui-build` — полная prod-сборка фронтенда + manifest; `reflex compile` —
+  только Python-компиляция;
 - `tests/e2e/test_reflex_worker_acceptance.py` — отдельный worker-процесс с
   детерминированным исполнителем: login → routes /docs,/research →
   «Сегодня» → «Документация» (чтение страницы и переход по
   ссылке оглавления) → «Чат» → submit → lease → журнал → дельты/финал → reload →
   история → лайк ответа → шаринг (read-only вкладка, истечение и продление,
-  отзыв ссылки). Пропуск без PostgreSQL/миграций, при чужом worker'е или занятом
-  порте 8913; `make test-ui` передаёт `--require-ui`, где skip = fail.
-  При свежем `.web/build/client/index.html` стек стартует через
-  `src.ui_reflex.run --prebuilt` (без повторного production build),
-  `SISYPHUS_E2E_REBUILD=1` форсирует сборку, `make test-ui TARGET=...` сужает
-  прогон. Лог сервера пишется в `.ui_tests/e2e-server.log`, а упавшие сценарии
-  сохраняют скриншот/URL/console-ошибки в `.ui_tests/failures/`.
+  отзыв ссылки). Пропуск без изолированной E2E-БД, PostgreSQL/миграций, при
+  чужом worker'е или занятом порте 8913; `make test-ui` передаёт `--require-ui`,
+  где skip = fail. Стек стартует через `prebuilt.ensure_build` и
+  `src.ui_reflex.run --prebuilt` (manifest свежести; stale/отсутствующая сборка
+  собирается один раз), `SISYPHUS_E2E_REBUILD=1` форсирует сборку,
+  `make test-ui TARGET=...` сужает прогон.
+- `tests/e2e/_harness.py` — lifecycle E2E-стека и диагностика: session-lock
+  `.ui_tests/e2e.lock` (PID/start-time/boot-id/host/port/DB; атомарное создание,
+  stale только при доказанной смерти владельца с защитой от PID reuse, живой
+  чужой lock не удаляется), остановка только своего дерева без kill по порту;
+  серверный/worker-логи `.ui_tests/e2e-server.log` и `e2e-worker.log`
+  (построчный flush, ограниченный хвост/размер); `open_page`/`open_two_pages`
+  сохраняют при исключении `.ui_tests/failures/<nodeid-slug>/screenshot*.png` и
+  `meta.json` (nodeid, URL/title, console/pageerror, ошибка, время; без
+  cookies/токенов/DSN) и очищают только свой каталог на успехе.
+  `pytest_terminal_summary` печатает `.ui_tests/`, артефакты и хвосты логов;
+  CI `browser-acceptance` загружает `.ui_tests/` и `logs/` с `if: always()`.
+- **Изолированная E2E-БД.** `tests/e2e/conftest.py` требует
+  `SISYPHUS_E2E_DATABASE_URL` либо запуск через `scripts/dev/e2e_runner.py`
+  (`scripts/dev/e2e_db.py`). Runner по `SISYPHUS_E2E_ADMIN_URL` создаёт
+  уникальную `sisyphus_e2e_<pid>_<hex>`, применяет `scripts/db/db_release.py` и
+  удаляет её в `finally` (`DROP DATABASE ... WITH (FORCE)`); ошибка cleanup не
+  маскирует код pytest. Guard отвергает `sisyphus_dev`, совпадение с dev DSN и
+  admin=dev; без обоих env pytest пропускает E2E с инструкцией (под
+  `--require-ui` skip → fail). Дочерние UI/worker получают очищенное окружение
+  только с target DSN (`scrub_db_env` через `_harness.child_env`): admin DSN,
+  DB/DSN-ключи и `POSTGRES_*` из dotenv не наследуются. CI
+  `browser-acceptance` создаёт, релизит и удаляет отдельную `sisyphus_e2e`.
+  Локально (WSL → Windows): `cmd.exe /c "set SISYPHUS_E2E_ADMIN_URL=<admin-dsn>&&
+  make.exe test-ui"` или `SISYPHUS_E2E_DATABASE_URL=<dsn>` на готовую БД.
 
 ## Deep links: URL как адресуемое состояние
 
@@ -2042,6 +2247,8 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 | `/goals` | «Цели» | рабочий раздел: список, создание, запуск и решение; в рейле — группа «Дальнейшее» |
 | `/research` | «Исследования» | фоновые задачи: список, запуск, статус и результат; в рейле — группа «Дальнейшее» |
 | `/history` | «История» | список разговоров |
+| `/docs` | «Документация» | справка пользователя из `docs/user/` |
+| `/profile/settings` | «Настройки» | внешний вид, язык, провайдеры, токены, данные |
 | `/review` | «Проверка» | скрытый раздел: вся очередь решений владельца |
 | `/review/<proposal_id>` | проверка одного предложения | `proposal_id` читается только из очереди владельца; чужой не отличается от несуществующего |
 | `/chat` | «Чат» | пустой композер, если разговор ещё не выбран |
@@ -2063,29 +2270,35 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 (`pending`), поэтому `proposal_id` из URL не расширяет доступ: он только сужает
 уже полученный список. Без идентификатора показывается вся очередь.
 
-Состав экрана: шапка с предметом решения, карточка «объект → раздел» с diff
-«Было/Стало» на ролях `diff_removed_*`/`diff_added_*` (направление правки, не
-`danger`/`success`), основание под diff, предупреждение о личном вкладе и
-действия. Справа — колонка 285 px с областью изменения (объект, раздел,
-внешняя передача, «Запись на сервер: после подтверждения») и напоминанием
-«Предложение ещё не факт». Сужаются колонки по `lg`, на мобильном остаётся
-одна.
+Состав экрана: шапка с предметом решения, карточка с объектом действия
+(`_object_label`: имя инструмента или заголовок обращения), бейджем вида и
+репозитория обращения, телом (`_action_body`: аргументы вызова или текст и
+метки обращения), основанием, последствием подтверждения (`approval_consequence`)
+и предупреждением «Проверка перед записью». Справа — колонка 285 px с областью
+действия (объект, внешняя передача, «Запись на сервер: после подтверждения») и
+напоминанием «Предложение ещё не факт». Колонки сужаются по `lg`, на мобильном
+остаётся одна.
 
-Действия: «Применить правку»/«Подтвердить вызов» — `WorkspaceState.decide_review`
-(тот же `approvals_section.decide`, что у очереди «Сегодня»); «Не применять» —
-он же с `reject`, но только после диалога подтверждения; «В диалог» открывает
-разговор и не блокируется. Решение durable: экран не меняет данные сам, а
-вызывает существующий use case. В отличие от очереди «Сегодня», экран проверки
-после решения не уводит в чат: он перечитывает очередь и историю и показывает
-статус с отдельным путём в разговор, поэтому результат действия виден там, где
-оно принято.
+Действия: «Подтвердить вызов»/«Отправить в GitHub» — `WorkspaceState.decide_review`
+(тот же `approvals_section.decide`, что у очереди «Сегодня»); «Не применять»
+раскрывает inline-подтверждение с необязательной причиной (`comment`, лимит
+`MAX_DECISION_COMMENT_CHARS`) и отправляет `reject`; «В диалог» открывает
+разговор и не блокируется. Формы общие с чатом (`blocks/proposals.py`),
+состояние формы — в `RunsState` (`approval_reject_*`). Решение durable: экран не
+меняет данные сам, а вызывает существующий use case. В отличие от очереди
+«Сегодня», экран проверки после решения не уводит в чат: он перечитывает
+очередь и историю и показывает статус с отдельным путём в разговор, поэтому
+результат действия виден там, где оно принято.
 
 Конфликт версий не моделируется переключателем: карточка «Исходная версия
 изменилась» появляется только после реального отказа `version_conflict` от
 `ResolveApprovalUseCase`, гасит кнопки и предлагает «Перечитать». После
 решения или при отсутствии предложения в очереди экран берёт статус из истории
-решений (`load_decisions`) и предлагает разговор, продолжение запуска (если
+решений (`load_decisions` → `ListDecisionHistoryQuery`, owner-scoped пары
+«предложение + решение») и предлагает разговор, продолжение запуска (если
 `get_run_resume_plan_query` видит незапущенный resume) и «Историю решений».
+«Уже решено» показывает причину отказа; при `already_resolved` (409) экран
+честно показывает отказ и сохранённое решение без второй мутации.
 
 ### Навигация
 
@@ -2124,8 +2337,9 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 - `/review/<чужой>` — тот же экран «Уже решено или не найдено», что для
   несуществующего; предложение другого пользователя остаётся `pending`, новых
   решений в БД нет.
-- `/review/<свой>` переживает reload и применяет правку только после нажатия
-  «Применить правку»; повторный заход показывает статус из истории решений.
+- `/review/<свой>` переживает reload и применяет действие только после нажатия
+  «Подтвердить вызов»/«Отправить в GitHub»; повторный заход показывает статус
+  из истории решений.
 - Reload во время run возвращает в тот же разговор и продолжает журнал.
 - После отправки хода на экране стоит `/chat/<conversation_id>`; «Новый чат» и
   пункт сайдбара возвращают `/chat`.
@@ -2174,8 +2388,9 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 
 ### Границы
 
-- Ссылка не даёт доступа к `app.run_events`, HITL, памяти и инструментам:
-  запрос читает только `app.conversations`/`app.messages` до среза.
+- Ссылка не даёт доступа к `app.run_events`, HITL, памяти, citations и
+  инструментам: запрос читает только `app.conversations`/`app.messages` до
+  среза; metadata/citations в `/share` не раскрываются.
 - `SharingSection` включает шаринг по умолчанию (`enabled = true`); рубильник
   `[sharing].enabled` закрывает и уже созданные ссылки — это защита от утечки,
   а не только UI-флаг.

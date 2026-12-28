@@ -8,7 +8,8 @@
 
 Модули capability: `runs/dto.py`, `runs/ports.py`, `runs/coordinator.py`,
 `runs/turn.py`, `runs/policy.py`, `runs/worker.py`, `runs/worker_execution.py`,
-`runs/worker_finalize.py`, `runs/queries.py`, `runs/lifecycle.py`. Общие
+`runs/worker_context.py`, `runs/worker_finalize.py`, `runs/queries.py`,
+`runs/lifecycle.py`, `runs/resume_payload.py`. Общие
 границы страниц живут кросс-capability в `shared/query_limits.py`;
 фасады `dto/`, `ports/` и `use_cases/` удалены, импорт идёт напрямую по
 capability-модулю.
@@ -269,7 +270,13 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 `accepted` с `resume_payload={"checkpoint_resume": true}`. Worker вызывает
 `astream(None, config)` — LangGraph продолжает с последнего checkpoint, не
 дублируя пользовательский ход. После лимита запуск становится
-`interrupted(lease_expired)`.
+`interrupted(lease_expired)`. На resume worker передаёт исходный prompt входа
+(`app.run_inputs.prompt`) как `turn_prompt` в `RunRequest`/`ResumeRequest`;
+после reconcile вход уже удалён, поэтому границу текущего хода держит серверный
+маркер стартового `HumanMessage` в checkpoint (`sisyphus:turn:<run_id>`).
+Steer сохраняет тот же маркер и `turn_prompt`, поэтому citations и
+tool-события не смешиваются с прошлыми ходами и попытками
+([citations](./src_application_citations.md)).
 
 `resume_count` не совпадает с `attempt`: `attempt` инкрементируется каждым
 `claim`, поэтому после HITL-паузы он уже больше единицы. Счётчик растёт только
@@ -282,8 +289,10 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 
 `ResolveApprovalUseCase` фиксирует решение и идемпотентно применяет действие
 (`proposal:<id>`). `ResumeRunUseCase` вызывает `requeue()`: решения сохраняются
-в `resume_payload`, worker подхватывает запуск и вызывает `resume()`. Прямого
-исполнения графа в процессе UI нет.
+в `resume_payload` (reject несёт `message` из комментария), worker подхватывает
+запуск, строго проверяет структуру payload (`resume_payload.py`) и вызывает
+`resume()`; повреждённый payload закрывается `failed(runtime_contract)` до
+вызова исполнителя. Прямого исполнения графа в процессе UI нет.
 
 Это переживает рестарт и UI, и worker'а. `resume_payload` очищается терминальным
 переходом. При падении worker'а уже после claim с решениями reconcile делает
@@ -412,6 +421,46 @@ created_at}}` без `message_id`; обычный путь добавляет `k
 поставленное сообщение, а после redaction отклоняет повтор
 `InvalidCommandError(message_redacted)`.
 
+## Переписывание последней реплики (`StartForkedTurnUseCase`, `rewrite_last`)
+
+`StartForkedTurnCommand.rewrite_last=True` использует тот же
+`StartForkedTurnUseCase`, транзакцию приёма и механизм ветки-разговора
+(`thread_id == conversation_id` не меняется, таблиц и событий не добавляется).
+Статус исходного запуска читается через транзакционно-связанный
+`TurnAcceptRunsPort.get_run` на соединении приёма (без второго соединения пула
+и без чтения вне транзакции). Перед чтением снимка rewrite берёт
+`lock_conversation_for_accept(user_id=..., conversation_id=...)` — тот же
+transaction-level advisory-lock и тот же порядок `user_id` → `conversation_id`,
+что у `accept_with_input`. Сначала проверяются существование и владелец
+источника, затем под локом источник и сообщения перечитываются, поэтому
+конкурентный обычный ход в тот же разговор либо успевает до lock (и rewrite
+видит новую последнюю реплику → `VersionConflictError`), либо ждёт коммита
+rewrite. Форма команды и длина `prompt` (`MAX_TURN_PROMPT_CHARS`) проверяются
+в `_validate` до открытия транзакции и взятия лока. Внутри транзакции приёма
+под локом до создания записей проверяются:
+
+- последняя реплика пользователя по `list_messages(source_conversation_id,
+  limit=2)`: сообщения после неё допустимы только как `assistant` того же
+  `run_id`, иначе `InvalidCommandError(rewrite_not_last)`;
+- `last_user.run_id == command.source_run_id`, иначе
+  `VersionConflictError` (`rewrite_stale_target`);
+- `list_user_messages_for_run(last_user.run_id)` содержит ровно одну реплику,
+  иначе `InvalidCommandError(rewrite_ambiguous)` (очередь не даёт однозначной
+  цели);
+- запуск существует у владельца в этом разговоре (`NotFoundError`), его
+  статус не `accepted`/`running`/`awaiting_decision` (иначе `BusyError`);
+  терминальные статусы допустимы;
+- новый `prompt.strip()` отличается от старого текста (`rewrite_unchanged`).
+
+Контекст ветки — `list_messages_up_to(source_conversation_id, max_seq=
+last_user.seq - 1)` + `normalize_fork_context`; `source_excerpt` сжимает старый
+текст пользователя (≤280 символов), `source_title` — заголовок источника.
+Повтор с тем же `idempotency_key` возвращает существующую ветку после сверки
+fingerprint; `fork_command_fingerprint` добавляет `rewrite_last=True` в
+canonical JSON только для этого режима (fingerprint обычного fork совпадает с
+прежним контрактом), поэтому обычный fork и rewrite с одним ключом конфликтуют
+(`IdempotencyConflictError`).
+
 ## SpeculativeFork: группы ветвления и reverse-арбитраж
 
 `src/application/speculative_fork/` содержит DTO/порты и сценарии фичи:
@@ -492,7 +541,10 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 передаётся в `RunFinalizerPort.finalize`. In-memory финализатор не умеет
 атомарную запись, поэтому worker пишет историю отдельно и при её сбое понижает
 `completed` до `degraded(history_write_failed)`. Повтор ответа дедуплицируется по
-`(run_id, role)`.
+`(run_id, role)`. `metadata.citations` собирается из последнего `message.final`
+текущей попытки/потока (не сканированием журнала и не из прошлых attempts);
+сбой разбора citations опускает их, не теряя ответ, повторная финализация
+идемпотентна.
 
 ## Идентификаторы и права
 
@@ -510,7 +562,8 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 `300_run_trace_parent/010_run_trace_parent.sql` +
 `343_run_input_secret_refs/010_run_input_secret_refs.sql` +
 `351_gearshift/010_gearshift.sql` +
-`353_fork_groups/010_fork_groups.sql`:
+`353_fork_groups/010_fork_groups.sql` +
+`355_message_metadata/010_message_metadata.sql`:
 
 - `app.runs` — статус/lease/idempotency, `command_fingerprint`, `resume_count`,
   CHECK на статусы, `last_seq >= -1`, nullable `trace_id` (32 hex) и
@@ -767,6 +820,12 @@ throughput на реальном lease и PostgreSQL.
   reconcile, фильтрация дельт, Q1;
 - `test_accept_turn.py` — durable-приём без исполнения, идемпотентность и
   отклонение хода вне режима `worker`;
+- `tests/unit/application/test_fork_turn.py` — rewrite last message:
+  `rewrite_last`, проверки цели/статуса/локального снимка, fingerprint и
+  отклонения (`rewrite_unchanged`, `rewrite_ambiguous`, `rewrite_not_last`,
+  `rewrite_stale_target`, `BusyError`, `IdempotencyConflictError`);
+- `tests/integration/test_postgres_conversation_forks.py` — ветка и rewrite на
+  PostgreSQL: конкурентный лок, идемпотентность и владелец;
 - `tests/unit/test_run_execution_fallback.py` — fallback без PostgreSQL:
   режим `inprocess`, причина в `RuntimeStatus`, worker отсутствует, ход
   отклоняется без записи;

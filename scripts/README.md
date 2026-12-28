@@ -37,7 +37,8 @@
 | `ops/` | `storage_probe.py` | Put/get/delete не-PII пробника: доступность и права S3 | оператор, приёмка стенда |
 | `ops/` | `product_memory_sync.py` | Идемпотентно синхронизировать продуктовую Markdown-память (`src/agent_core/memory/library/`: `PRODUCT.md` и `MEMORY_AND_EVIDENCE.md`) в S3-префикс `product/`; `--check` без записи | оператор, релизный стенд |
 | `load/` | `graph_load.py` | Нагрузка реального графа с fake-LLM, замер checkpoint | runbook `docs/arch/deployment.md` |
-| `load/` | `phase4_load_probe.py` | Probe polling QPS и ожидания пула | runbook `docs/arch/deployment.md` |
+| `load/` | `phase4_load_probe.py` | Probe polling QPS и ожидания пула; при `LISTEN_NOTIFY_ENABLED=true` — с фоновым слушателем | runbook `docs/arch/deployment.md` |
+| `load/` | `listen_notify_probe.py` | Probe LISTEN/NOTIFY: notify→wake p50/p95, пробуждения/сверки, reconcile follower и disabled/degraded fallback; JSON `synthetic`/`blocked` | оператор, замер перед включением LISTEN/NOTIFY |
 | `load/` | `load_executor.py` | Fake-executor load-стенда: lease/claim/finalize остаются продуктовыми | `compose.loadtest.yml` |
 | `load/` | `load_stand.py` | Генератор очереди и метрики queue wait/throughput | `compose.loadtest.yml` |
 | `quality/` | `semantic_noise.py` | N1/N2/N4/N9: ссылки, блоки комментариев, логи, маркеры | `Makefile check`, CI (`gate`), `pre_commit.sh` |
@@ -49,14 +50,18 @@
 | `quality/` | `project_structure.py` | Read-only карта `src/`: пакеты и LOC, граф импортов, метрики Martin, циклы, нарушения слоёв, недостижимые модули | агент или оператор вручную |
 | `quality/` | `pre_commit.sh` | Быстрый гейт; `--staged` — режим git-хука | `Makefile check-fast`, git-хук `pre-commit` |
 | `quality/` | `install_hooks.py` | Установка и проверка git-хука | `Makefile hooks-install`, `hooks-check` |
-| `dev/` | `dev_stack.py` | Локальный стек: postgres → phoenix → worker → UI с остановкой дерева | `Makefile up`, `--check` по документации |
+| `dev/` | `dev_stack.py` | Локальный стек: postgres → phoenix → worker → UI с остановкой дерева; UI собирается по manifest и запускается `--prebuilt`; логи в `logs/` | `Makefile up`, `--check` по документации |
+| `dev/` | `lan_run.py` | Явный opt-in запуск prod-режима UI на `0.0.0.0` с LAN-origin в CORS и не-Secure cookie для доступа с телефона в локальной сети | `Makefile lan-run` |
+| `dev/` | `e2e_db.py` | Изолированная E2E-БД: target/admin DSN, уникальное имя `sisyphus_e2e_<pid>_<hex>`, guard против dev, `CREATE`/`DROP ... WITH (FORCE)`, `scrub_db_env` и штатный release | `e2e_runner.py`, `tests/e2e/_harness.py` |
+| `dev/` | `e2e_runner.py` | Запуск E2E по `TARGET` (`nodeid` или `-k expr`) с `--require-ui`; целевой DSN из `SISYPHUS_E2E_DATABASE_URL` или временная БД по `SISYPHUS_E2E_ADMIN_URL` с release/drop; без обоих env — skip/fail без fallback на dev | `Makefile test-ui`, `Makefile test-ui TARGET=...` |
 | `dev/` | `sandbox_ctl.py` | Подготовка (`prepare`) и очистка (`prune`) sandbox-workspace: Docker-образ/probe или E2B | `Makefile sandbox-up`, `sandbox-prune`, `dev_stack.py` при `SANDBOX_ENABLED=true` |
 | `dev/` | `bench_dev_ui.py` | Локальный Reflex dev-UI бенчмарков: Phoenix datasets, запуск native-адаптера, визуализация и чат аналитика | `Makefile bench-dev-ui` |
 
 `_errors.py` в корне — общий санитайзер DSN/пароля для CLI-ошибок (DSN →
 `<dsn>`, пароль → `<secret>`, без raw `str(exc)`): его импортируют
 `db/db_release.py`, `db/db_upgrade_smoke.py`, `db/restore_drill.py`,
-`load/graph_load.py`, `load/phase4_load_probe.py`,
+`dev/e2e_runner.py`, `load/graph_load.py`, `load/listen_notify_probe.py`,
+`load/phase4_load_probe.py`,
 `ops/checkpoint_metrics.py`,
 `ops/durability_probe.py`, `ops/phase4_triggers.py`,
 `ops/production_preflight.py`, `ops/rotate_secrets_kek.py`, `ops/schema_perf.py`, `ops/storage_init.py`; `ops/storage_probe.py`

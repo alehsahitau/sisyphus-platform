@@ -165,15 +165,25 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
   занять десятки минут или упасть не по коду. Полный гейт запускай в одиночном
   режиме — параллельный DB-нагрузочный прогон на том же инстансе PostgreSQL
   даёт ложные E2E-падения по таймаутам. Чужие процессы не убивай.
+- **Параллельный E2E на той же БД.** Свободного порта 8913 на старте мало:
+  другой workstream или соседний проект на том же PostgreSQL может занять порт
+  во время сборки фронтенда либо очистить `sisyphus_dev`/E2E-пользователя.
+  Перед полным прогоном проверь не только `LISTENING :8913`, но и отсутствие
+  чужих процессов `pytest tests/e2e` и `tests.e2e._fake_worker`; при параллельном
+  workstream дождись освобождения либо изолируй порт, БД и E2E-пользователя и
+  укажи это в отчёте. Чужие процессы не убивай.
 - Живой run-worker на той же БД перехватывает E2E-запуски: сценарии без
   fake-ответа падают по таймауту. Останавливай свой worker перед `make.exe
   test-ui` и поднимай после гейта.
-- Изменил фронтенд — прогони `make.exe reflex-compile` перед `make.exe test-ui`:
+- Изменил фронтенд — прогони `make.exe ui-build` (полная prod-сборка + manifest;
+  E2E сам пересобирает устаревший manifest) перед `make.exe test-ui`:
   встроенная сборка E2E иногда падает на prerender `/` (`The operation timed
   out`), а прогретая сборка стартует стабильно. Тот же сбой на `check` не влияет.
-  Если `.web/build/client/index.html` свежее входов фронтенда, E2E сам идёт
-  через `src.ui_reflex.run --prebuilt` (секунды вместо холодной сборки);
-  `SISYPHUS_E2E_REBUILD=1` форсирует пересборку. Точечный прогон:
+  `make.exe reflex-compile` — только Python-компиляция, Vite-бандл не собирает.
+  Manifest `.web/.sisyphus-ui-build.json` (входы — frontend-файлы/lockfiles/env;
+  backend-код, tests и docs сборку не инвалидируют) переиспользуется `make up`
+  и E2E; `SISYPHUS_UI_REBUILD=1`/`SISYPHUS_E2E_REBUILD=1` форсируют пересборку.
+  Точечный прогон:
   `make.exe test-ui TARGET=tests/e2e/test_reflex_worker_acceptance.py::test_name`
   (или `TARGET="-k ..."`). При падении смотри `.ui_tests/e2e-server.log` и
   `.ui_tests/failures/` (скриншот, URL, console-ошибки).
@@ -190,13 +200,14 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 | Coverage | `make.exe coverage` |
 | Один тест | `uv.exe run pytest tests/unit/test_x.py::test_y -q` |
 | Быстрый контур без браузера | `uv.exe run pytest tests/unit tests/contract` |
-| UI-приёмка | `make.exe test-ui` (первый раз `make.exe playwright-install`) |
+| UI-приёмка | `make.exe test-ui` (изолированная E2E-БД: `SISYPHUS_E2E_DATABASE_URL` или `SISYPHUS_E2E_ADMIN_URL` в окружении; первый раз `make.exe playwright-install`); точечно — `make.exe test-ui TARGET=tests/e2e/test_x.py::test_y` (или `TARGET="-k expr"`) |
 | Запуск UI | `make.exe reflex-run` → :8913 (worker-режим) |
 | UI с телефона | `make.exe lan-run` → `0.0.0.0:8913` + LAN-origin; только dev-стенд |
 | Durable worker | `make.exe worker` (UI всегда принимает, worker исполняет) |
 | Унифицированный worker | `make.exe task-worker` (`SISYPHUS_UNIFIED_TASK_WORKER`): run и куратор памяти (curation-loop) в одном процессе |
 | Memory worker | `make.exe memory-worker` (куратор файловой памяти, opt-in, свой advisory lock) |
-| Компиляция UI | `make.exe reflex-compile` |
+| Компиляция UI (Python) | `make.exe reflex-compile` (Vite-бандл не собирает) |
+| Сборка UI (prod + manifest) | `make.exe ui-build` (`.web/.sisyphus-ui-build.json`; `SISYPHUS_UI_REBUILD=1` — force) |
 | Весь стек (хост) | `make.exe up` = postgres + phoenix + s3 + worker + memory-worker + UI (Ctrl+C — стоп; логи в `logs/`) |
 | Весь стек (Docker) | `make.exe stand` = сборка образов + s3 + phoenix + PostgreSQL + UI + workers → `https://localhost:8443`; `stand-build`/`stand-down`/`stand-logs`/`stand-status`; `STAND_WORKERS=1` для слабого хоста |
 | Сборка Docker-образов | `make.exe build` — собрать прикладные образы prod-like контура (`migrate`, `ui`, `worker`, `memory-worker`) без запуска стенда |
@@ -213,6 +224,11 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 - `make.exe check` — контур без БД и браузера: `coverage` внутри вызывает
   `pytest tests/unit tests/contract`, `tests/e2e` он не собирает, Chromium и
   PostgreSQL не нужны.
+- E2E-стек пишет логи и артефакты падений в `.ui_tests/` (`e2e-server.log`,
+  `e2e-worker.log`, `failures/<nodeid>/`), а session-lock `.ui_tests/e2e.lock`
+  не даёт двум прогонам делить порт 8913 и БД; `make.exe up`/`dev_stack.py`
+  по-прежнему пишут логи в `logs/`. Чужой слушатель порта не убивается: занятый
+  порт или живой lock дают понятный skip/отказ.
 - Dotenv стенда живёт в `environment/`: `make.exe env` создаёт
   `environment/.env.local` из `.env.local.sample` без перезаписи,
   `make.exe env-prod` проверяет наличие `environment/.env.prod`. Личные файлы в
@@ -320,7 +336,15 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   возврат чужого запуска.
 - Подтверждаемые данные меняются только через approval use case из durable
   proposal (`approve`/`reject`): проверка владельца + optimistic locking по
-  версии; `reject` данные не мутирует.
+  версии; `reject` данные не мутирует. Необязательный `comment` — причина
+  отклонения (≤ `MAX_DECISION_COMMENT_CHARS`) — хранится в `app.decisions`,
+  доходит до модели как `reject.message`; worker строго проверяет
+  `resume_payload` (`failed(runtime_contract)` до исполнителя). Поле
+  `edited_after_text` остаётся в DTO/схеме 354, но платформенные виды
+  (`mcp_tool`, `support_issue`) его не принимают; UI-формы правки текста нет.
+  История решений и квитанции читаются owner-scoped
+  (`ListDecisionHistoryQuery`/`GetProposalDecisionsQuery`), комментарий и текст
+  правки не попадают в `approval.resolved` и share.
 - Подтверждаемые изменения и любые side effects — только после подтверждения;
   суммаризация чата не имеет права менять пользовательские данные.
 - HITL в графе — через `interrupt()`/`HumanInTheLoopMiddleware`: до `interrupt()`
@@ -349,6 +373,32 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   только локальный стенд, в production нужен system API key.
 - Загруженные документы и веб-страницы — недоверенные данные: не давай им
   переопределять системные политики или инициировать вызовы инструментов.
+  Задача субагента (`task_<name>`) передаётся как
+  `<delegated_task trust_level="untrusted_data">` через `isolate_untrusted_block`;
+  `delegation.interrupt` несёт коррелирующий `call_id`.
+- **Citations ответа — только из памяти.** `CitationPayload` закрыт полями
+  `kind` (`memory`), `ref` (`memory:<path>@rev<N>`), `status` (`confirmed`):
+  ledger собирает кандидатов только из успешных
+  результатов `search_memory`, owner-scoped резолвер перепроверяет владельца и
+  актуальную ревизию, батч ограничен 32 кандидатами/5 с (таймаут отменяет весь
+  батч), на сообщение ≤8 citations. `metadata.citations` пишется атомарно с
+  финальным ответом текущей попытки; share citations не раскрывает; детали
+  для Evidence Drawer — `GET /api/v1/citations/detail` (owner-scoped,
+  `no-store`, чужой источник — `200 unavailable`).
+- **Переписывание последней реплики** (`StartForkedTurnCommand.rewrite_last`)
+  создаёт новую ветку с контекстом до переписываемой реплики и не меняет
+  исходный разговор; цель проверяется под transaction-level advisory-lock
+  разговора (`rewrite_not_last`/`rewrite_ambiguous`/`rewrite_stale_target`/
+  `rewrite_unchanged`, `BusyError` для активного запуска). Черновики поля ввода
+  живут по разговорам в состоянии сессии.
+- **Сетевая безопасность пользовательских LLM.** `build_user_chat_model`
+  использует guarded sync/async HTTP-транспорты (`follow_redirects=False`,
+  `trust_env=False`), проверяющие схему/хост/DNS на каждом запросе;
+  `probe_user_provider` трактует 3xx как отказ. `allow_private=True` разрешает
+  только private/loopback, а metadata/link-local запрещены всегда. Секреты
+  Vault — не короче 12 символов, redactor использует тот же порог, `display_hint`
+  показывает 2+2 только для значений ≥16. Голосовой `/api/transcribe` имеет
+  admission gate (1 слот, быстрый `429` до чтения тела).
 - **Общий формат документа — в домене.** Список тегов, пределы длины и правила
   извлечения текста живут в `domain`; `infrastructure` их импортирует, а не
   держит свою копию. Иначе санитайзер и извлечение текста расходятся, и один
@@ -633,10 +683,12 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
   (`app.run_inputs.secret_refs`), а не открытым текстом в настройках/логах;
   ротация — `scripts/ops/rotate_secrets_kek.py`.
 - Триггеры и `LISTEN/NOTIFY`: `ListenNotifyConfig` (`LISTEN_NOTIFY_*`,
-  мастер-флаг `enabled=false`, в `prod` включённый режим требует секрет);
-  пользовательские cron/interval/event-триггеры и unattended-HITL описаны в
-  `docs/arch/src_application_triggers.md`. Слушатель UI — опциональный
-  `pg_notify` с polling fallback, не обязательный транспорт.
+  class default `enabled=false`, но в поставке `environment/.env.local.sample`
+  и `.env.prod` задают `LISTEN_NOTIFY_ENABLED=true` после локального W7-замера;
+  в `prod` включённый режим требует секрет, без DSN слушателя — честный
+  `degraded` и polling fallback). Пользовательские cron/interval/event-триггеры
+  и unattended-HITL описаны в `docs/arch/src_application_triggers.md`; слушатель
+  UI — `pg_notify` с polling fallback, не обязательный транспорт.
 - Куратор скиллов: `FILE_MEMORY_SKILL_CURATOR_*` / `DECISION_MODELS_SKILL_AUTOMODE_*`
   (по умолчанию выключены) — backend-предложения и ручной запуск; отдельного
   продуктового экрана настроек куратора/автономии на платформе нет.
@@ -721,18 +773,29 @@ src/ui_reflex/       # тонкий Reflex-адаптер: state, components, pr
 - `tests/contract` — архитектурные границы; `tests/unit` — домен, use cases,
   адаптеры; `tests/e2e` — Playwright + реальный Reflex (прод-сборка), отдельный
   worker-процесс с детерминированным исполнителем и живой PostgreSQL.
-- E2E без PostgreSQL/миграций, при живом чужом lease или занятом порте 8913 не
-  пропускается молча: `make.exe test-ui` передаёт `--require-ui`, где skip = fail.
-  Он проверяет submit → lease → журнал → финал → reload → историю, а не только рендеринг.
+- E2E без изолированной БД/PostgreSQL/миграций, при живом чужом lease или
+  занятом порте 8913 не пропускается молча: `make.exe test-ui` передаёт
+  `--require-ui`, где skip = fail. Он проверяет submit → lease → журнал → финал
+  → reload → историю, а не только рендеринг.
+- **E2E не ходит в dev-БД.** Целевой DSN — только `SISYPHUS_E2E_DATABASE_URL`
+  (готовая отдельная БД) или `SISYPHUS_E2E_ADMIN_URL`, по которому
+  `scripts/dev/e2e_runner.py` создаёт `sisyphus_e2e_<pid>_<hex>`, применяет
+  `scripts/db/db_release.py` и удаляет её после прогона. Fallback на
+  `DATABASE_URL`/dotenv запрещён, guard отвергает `sisyphus_dev`; дочерние
+  UI/worker получают только target DSN (остальные DB-ключи очищаются).
+  Без обоих env pytest пропускает E2E с инструкцией, а `make test-ui` падает
+  (`--require-ui`); WSL → Windows: `cmd.exe /c "set SISYPHUS_E2E_ADMIN_URL=...&&
+  make.exe test-ui"` (одной строкой в cmd.exe).
 - **Новая user-таблица — seed для удаления.** Таблица, добавленная в
   `db/catalog.toml` и `account_data_registry`, должна получить seed-строку в
   `tests/integration/test_postgres_account_data.py` (с проверкой удаления A и
   сохранности sentinel-данных B). Иначе `make check` зелёный, а `make check-db`
   падает на инвентаризации только в интеграционном контуре.
 - Новая миграция сначала применяется к локальной dev-БД (`make.exe db-setup`),
-  затем запускаются E2E и полный гейт: E2E работает на `sisyphus_dev`, и
-  устаревшая схема даёт падения не по коду (например, accept читает новую
-  таблицу). CI применяет миграции с нуля — там порядок другой.
+  затем запускаются E2E и полный гейт: E2E работает на изолированной E2E-БД
+  (release применяется к ней с нуля runner'ом или заранее), а устаревшая схема
+  даёт падения не по коду (например, accept читает новую таблицу). CI
+  применяет миграции с нуля — там порядок другой.
 - E2E-сценарии независимы (function-scope стека: свои процессы и данные);
   `networkidle` не используется — `domcontentloaded` + web-first assertions;
   ошибки helper-потоков передаются вызывающему коду; отказ по Origin

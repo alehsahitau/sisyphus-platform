@@ -57,7 +57,7 @@ Production OIDC/BFF не выбран.
 | Таблица | Роль | Инварианты |
 |---|---|---|
 | `app.conversations` | Разговор: владелец, тред графа, заголовок, вид (`chat`/скрытый `research`), активность | `conversation_id` PK; `conversation_kind ∈ {chat, research}` (`research` не удаляется `purge_inactive_conversations`); индекс `(user_id, updated_at DESC)` |
-| `app.messages` | Сообщения хода | `message_id` UNIQUE — идемпотентность; у пользователя может быть несколько ходов на run (очередь), у ассистента — один (`messages_run_assistant_uniq`); `seq` — identity; `caveat` — оговорка к ответу; FK с `ON DELETE CASCADE` |
+| `app.messages` | Сообщения хода | `message_id` UNIQUE — идемпотентность; у пользователя может быть несколько ходов на run (очередь), у ассистента — один (`messages_run_assistant_uniq`); `seq` — identity; `caveat` — оговорка к ответу; `metadata` JSONB-объект (миграция `355_message_metadata`): `citations` без текста источников/PII; FK с `ON DELETE CASCADE` |
 | `app.conversation_forks` | Ветка разговора: источник, точка ответа, тема/выдержка и снимок `user`/`assistant` до cut-off | `conversation_id` PK → `app.conversations` `ON DELETE CASCADE`; `context_messages` JSONB-массив с CHECK; частичный UNIQUE `(source_conversation_id, idempotency_key)`; `source_conversation_id` без FK — ветка переживает удаление источника |
 | `app.run_messages` | Очередь сообщений внутри активного запуска | `state ∈ {queued, delivered, cancelled}`; `(run_id, idempotency_key)` UNIQUE; порядок по `seq`; `redacted_at` — когда текст заменён на `[redacted]`; FK на `app.runs`/`app.conversations` с каскадом |
 | `app.steer_branch_proposals` | Pending-предложение отдельной ветки SmartSteerTriage | `status ∈ {pending, accepted, enqueued, dismissed, expired}`; `(run_id, idempotency_key)` UNIQUE; CHECK: pending несёт непустой `content` и `decided_at IS NULL`, решённый статус — пустой `content` и `decided_at`; FK на `app.users`/`app.conversations`/`app.runs` с каскадом и `resolved_*` с `SET NULL`; индексы владельца, запуска и pending |
@@ -83,7 +83,12 @@ WHERE status='awaiting_decision'`).
 транспорт доставки: его можно чистить раньше, а история живёт по правилу
 неактивности. Так закрыт Q8: содержимое разговора в событиях ограничено окном
 доставки; классы данных payload —
-[security](./security.md#классы-данных-событий).
+[security](./security.md#классы-данных-событий). Колонка
+`app.messages.metadata` (`355_message_metadata`) — единый JSONB-объект
+машинных метаданных сообщения (`citations`); CHECK требует объект,
+пользовательский текст и PII туда не пишутся. `citations` сообщения —
+проверенные `{kind, ref, status}`, снимок не раскрывает содержимое источников и
+используется UI после reload.
 
 `db/migrations/040_runs_lifecycle/020_run_event_retention_index.sql` — частичный индекс
 `app.runs (finished_at) WHERE finished_at IS NOT NULL`.
@@ -94,13 +99,17 @@ WHERE status='awaiting_decision'`).
   `append`, `get`, `list_for_user` (исключает непринятые спекулятивные ветки
   через `fork_group_branches.adopted_at IS NULL`), `list_messages`, `get_fork`,
   `get_fork_by_idempotency`, `lock_fork_idempotency`, `create_fork`,
-  `list_messages_up_to`. Запись проверяет владельца
-  (чужой id → `ForbiddenError`); поиск по названию и `list_conversations`
-  read-модели тоже скрывают непринятые ветки, а прямой `get`/история по id
-  работают; идемпотентность fork сериализуется
-  transaction-level advisory lock по паре `(source_conversation_id, key)`.
+  `list_messages_up_to`. Запись проверяет владельца (чужой id →
+  `ForbiddenError`); поиск по названию и `list_conversations` read-модели тоже
+  скрывают непринятые ветки, а прямой `get`/история по id работают;
+  идемпотентность fork сериализуется transaction-level advisory lock по паре
+  `(source_conversation_id, key)`.
 - `ConversationHistoryService`: идемпотентная запись «вопрос/финальный ответ»,
-  заголовок из первой непустой строки (≤ 80 символов).
+  заголовок из первой непустой строки (≤ 80 символов); финальный ответ
+  принимает `metadata` (ключ `citations`), сохраняет его в
+  `app.messages.metadata` той же вставкой. Worker передаёт metadata вместе с
+  `FinalReply`, поэтому атомарная запись истории сохраняет citations;
+  read-модель снимка читает `metadata` в сообщениях.
 - `ListConversationsQuery` / `GetConversationPageQuery`: ACL и `NotFoundError`,
   лимит ≤ 200.
 
@@ -217,9 +226,13 @@ In-memory очередь — отдельный адаптер, который
 
 `PostgresTurnAcceptUnitOfWork` (`runs/turn_accept_postgres.py`) открывает одно
 соединение и общую транзакцию; внутри неё `PostgresConversationRepository`
-получает тот же `conn`, а run-репозиторий вызывается с `conn`-параметром.
+получает тот же `conn`, а транзакционно-связанный `TurnAcceptRunsPort` вызывает
+`accept_with_input`, `get_run` и `lock_conversation_for_accept` с `conn`-параметром.
 `accept_with_input` в этом случае открывает `conn.transaction()` как savepoint,
-а без `conn` — собственную транзакцию и коммитит сам. Порядок: advisory-lock
+а без `conn` — собственную транзакцию и коммитит сам. `lock_conversation_for_accept`
+берёт тот же advisory-lock `user_id` → `conversation_id` до конца внешней
+транзакции, не занимая второе соединение пула; `get_run` читает строку запуска
+на том же `conn`. Порядок приёма: advisory-lock
 `user_id` → `conversation_id` → tombstone/цель → `INSERT app.runs` (+колонка
 `required_credentials`) → `INSERT app.run_inputs`, затем upsert разговора и
 `app.messages`. Исключение на любом шаге откатывает всю внешнюю транзакцию,
@@ -297,7 +310,8 @@ PK `(conversation_id, run_id)`: у запуска ровно один финал
   идёт до транзакции, сбой транзакции откатывает её очисткой staging и
   финального префикса. Уведомление `memory.updated` публикуется после commit
   (детерминированный `notification_id`) и не откатывает ревизию.
-- **Inbox.** `create_inbox_item` в транзакции проверяет лимит pending-заметок и
+- **Inbox.** `count_pending_for_user` считает pending-заметки владельца SQL-
+  агрегатом по `(user_id, status)` без чтения текстов из S3; `create_inbox_item` в транзакции проверяет лимит pending-заметок и
   создаёт строку с `object_key`; текст лежит в S3, при ошибке/лимите объект
   удаляется best-effort. `discard_inbox_item` переводит заметку в `discarded`
   и удаляет объект; `mark_inbox_processed` обновляет только pending владельца.
@@ -585,8 +599,11 @@ maintenance закрыто отдельным repeatable-ledger `app.maintenance
 `notification.created` только при реальном INSERT уведомления. Канал —
 HMAC-SHA256 от `user_id` и секрета `LISTEN_NOTIFY_SECRET`/`APPLICATION_KEY`
 (≤63 байт, без открытого идентификатора), сигнал — JSON ≤256 байт без PII;
-откат транзакции сигнал не доставляет. По умолчанию эмиссия выключена
-(`LISTEN_NOTIFY_ENABLED=false`); UI-слушатель —
+откат транзакции сигнал не доставляет. Class default эмиссии —
+`LISTEN_NOTIFY_ENABLED=false`; в поставке включено в
+`environment/.env.local.sample` и `.env.prod` после локального W7-замера
+(условия и polling fallback — [src_ui_reflex](./src_ui_reflex.md), команды —
+[plan](../plans/plan.md)); UI-слушатель —
 `src/ui_reflex/runtime/pg_notify_listener.py`, его wake-политика описана
 в [src_ui_reflex](./src_ui_reflex.md).
 

@@ -13,6 +13,8 @@
 executor.py        # RegistryRunExecutor: stream/resume, HITL, бюджеты, терминальный статус
 executor_support.py # вспомогательные сборки контекста/ошибок исполнителя
 projection.py      # _ProjectionAccumulator, _DelegationStreamSink, _pump_graph_stream
+citation_payloads.py # проверка кандидатов citations для message.final
+terminal_sequence.py # сборка message.final/run.terminal с честным degraded и usage
 stream_helpers.py  # разбор чанка/interrupt, перенос ошибок, OTel-атрибуты, отказ batch
 budget.py          # тариф модели и сведение исхода инструмента/делегации
 usage.py           # UsageLedger: run-scoped бакеты provider/model, дедупликация, price hook
@@ -21,7 +23,8 @@ memory_flush.py    # MemoryInboxFlushAdapter: pre-compaction заметка в i
 skill_curator.py   # адаптер куратора скиллов: изоляция входа и вызов ephemeral-агента
 ```
 
-Зависимости односторонние: `executor → projection → {stream_helpers, budget, usage}`;
+Зависимости односторонние: `executor → {projection, citation_payloads, terminal_sequence}`,
+`projection → {stream_helpers, budget, usage}`, `terminal_sequence → stream_helpers`;
 `stream_helpers`, `budget` и `usage` не зависят от остальных модулей пакета.
 
 `RegistryRunExecutor` реализует `RunExecutorPort`:
@@ -109,6 +112,28 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
   Внутренние инструменты рантайма (`write_todos`, `think`) не выдаются
   за действия: у плана и субагента есть собственные события. Вызов субагента —
   `task` (native) или `task_<name>` (tools-режим).
+- Citations ответа (`message.final.citations`) собираются run-scoped ledger'ом
+  `_ProjectionAccumulator`: только структурированные успешные результаты
+  allowlist-инструментов (платформенный источник — `search_memory`), не
+  текст/аргументы модели. `citation_payloads.verified_citations` перепроверяет
+  кандидатов owner-scoped `citation_verifier` (владелец, ревизия, актуальность),
+  дедуплицирует и ограничивает 8; без порта/отказа/изменения citations не
+  публикуются. Единая граница текущего запуска (`_current_run_start_index`)
+  отсекает историю прошлых ходов в `values`-снимках: executor помечает
+  стартовый `HumanMessage` хода серверным id `sisyphus:turn:<run_id>`, который
+  переживает checkpoint-resume/steer/HITL; fallback — собранный prompt,
+  исходный `turn_prompt` из `app.run_inputs` и legacy-эвристика «финальный AI +
+  Human». Resume после failed/degraded/cancel без финального AI, повтор
+  одинакового prompt и очередь не захватывают старые tool-результаты; текущие
+  (включая несколько вызовов и HITL-resume) не теряются и не дублируются.
+  `ToolMessage` без зарегистрированного в `_started_tools` вызова или с чужим
+  `name` — подделка: tool-события/citations не эмитятся, `_prime`
+  восстанавливает только зарегистрированные вызовы, лог содержит причину без
+  payload/ref/PII. Non-JSON/скаляр/список результата, лишние ключи ACI-envelope
+  и инструмент вне allowlist citations не дают. Citations — статус источника, а
+  не полнота ответа: `degraded` с непустым финальным текстом их получает,
+  пустой/пробельный или ошибочный ответ и HITL-пауза — нет. Контракт —
+  [src_application_citations](./src_application_citations.md).
 - `run_id` передаётся в `trace_context(metadata=...)` и лог-контекст: попадает в
   спаны Phoenix и структурные логи.
 - `usage_metadata` (`input_tokens`/`output_tokens`/`total_tokens`) суммируется
@@ -257,3 +282,7 @@ hook, дедупликация usage и немедленная `token_budget`.
 `tests/unit/agent_core/test_checkpoint_durability.py` — конфиг и проброс
 durability во все точки графа, барьер закрытия потока и ошибка записи
 checkpoint.
+`tests/unit/test_citation_ledger.py` — producer citations в `message.final`
+(allowlist, forged ToolMessage/чужие/устаревшие refs, граница хода по маркеру/
+`turn_prompt`, resume после хода без финального AI, очередь/steer, degraded,
+дедуп/лимит, HITL-resume) и запись `metadata.citations` текущей попытки worker'ом.

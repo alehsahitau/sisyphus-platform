@@ -186,6 +186,16 @@ compose: отрицательная LAN-проверка остаётся руч
   вытесняются при переполнении `max_tracked_users`: новый пользователь получает
   `429 too_many_attempts` с логом, существующие лимиты сохраняются;
   `DEFAULT_MAX_TRACKED_USERS` — единый дефолт секции конфигурации и лимитера.
+- **Детали citation (`GET /api/v1/citations/detail`).** Owner-scoped карточка
+  источника (label, bounded excerpt, ref) доступна только аутентифицированному
+  principal из сессии или CLI-токена; `user_id` и лишние query-параметры не
+  читаются. Отсутствие/пустота/повтор/длина `kind`/`ref` — `422 invalid_command`,
+  а чужой, отсутствующий или неизвестный источник — единый `200 unavailable`
+  без label/excerpt, поэтому маршрут не раскрывает существование записи.
+  `Cache-Control: no-store` действует на всех ветках (включая `401`/`422`),
+  ref/excerpt/query не пишутся в логи; DTO закрыт allow-list
+  `CitationDetailView` (контракт маршрута — [src_ui_reflex](./src_ui_reflex.md)).
+  Share-срез маршрут не расширяет и citations/metadata не раскрывает.
 - **Bootstrap и provisioning.** Пользователь создаётся из `SISYPHUS_BOOTSTRAP_*`;
   в `APP_ENV=prod` роль `admin` без `SISYPHUS_BOOTSTRAP_ALLOW_ADMIN=1` не
   создаётся, а `scripts/ops/production_preflight.py` требует, чтобы
@@ -358,6 +368,7 @@ compose: отрицательная LAN-проверка остаётся руч
 | `apply_curator_decision` (куратор) | `CurationValidationError` (`injection_blocked`/`injection_quarantined`), job `failed`, staging и ревизия не создаются; `memory_injection_blocked` | снимок валиден, ревизия активируется как раньше |
 | `UserSkillsService.save_skill` | `InvalidCommandError`, `SKILL.md` не пишется; событие и `rule_ids` без payload | пишется прежний формат frontmatter (`name`, `description`) |
 | `file_memory_context` (defense-in-depth) | ядро не попадает в промпт: пустой контекст, статус `unavailable`, `ERROR`-лог без текста; ход продолжается | санитизированный текст ядра |
+| citations detail (`GetCitationDetailQuery`) | source owner-scoped и актуальная ревизия перепроверяются; чужой/недоступный объект даёт единый `unavailable` без label/excerpt; bounded-санитизация снимает невидимое/HTML/опасные схемы, при `scan_text` non-`ALLOW` excerpt пустой, `WARNING` `citation_text_blocked` без текста/ref/PII | plain-text excerpt ≤600 и label ≤160 с честным `truncated` |
 | MCP-клиент (`infrastructure/mcp/client.py`) | не блокирует произвольные внешние данные: санитизирует невидимое в тексте/structured/описаниях, секреты заменяет маркером; `WARNING` с `rule_ids` | текст передаётся как раньше |
 | Платформенные инструменты с внешними ответами | санитизируют строки внешних ответов (веб, документы, память), помечают риск в логе и `warnings: ["untrusted_content_risk"]`; envelope и `provenance.trust_level="untrusted_data"` сохраняются | обычный текст не меняется |
 
@@ -391,9 +402,11 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 хранит секреты пользователя по областям `llm_provider`, `user_mcp`, `webhook`,
 `integration`. Владелец проверяется в каждом запросе репозитория и сервиса;
 чужой/неизвестный секрет неотличим от отсутствующего, чужие метаданные не
-видны, отзыв идемпотентен. Наружу отдаются только метаданные с маской
-`display_hint` (не длиннее 12 символов; короткие значения — `***`), без
-ciphertext и значения.
+видны, отзыв идемпотентен. Новые значения короче 12 символов отклоняются
+валидацией: такой секрет не попал бы в `SecretRedactor`. Наружу отдаются только
+метаданные с маской `display_hint`: для значений ≥16 символов — 2+2 символа
+(≥25% не раскрывается), для 12–15 символов — `***`; ciphertext и значение не
+показываются.
 
 - **Ключи.** `KekProvider` (`src/infrastructure/security/secrets_vault.py`) —
   интерфейс провайдера KEK; `EnvKekProvider` читает
@@ -473,9 +486,9 @@ ciphertext и значения.
 | `app.password_reset_tokens` | SHA-256 reset-токена, TTL, `used_at` | personal | сутки после истечения (`purge_expired_password_reset_tokens`) |
 | `app.deleted_users` / `app.deleted_user_threads` | user_id и thread-id удалённого аккаунта без содержимого | personal | переживает удаление аккаунта: нужны fencing и повторная очистка |
 | `app.deleted_conversations` | conversation_id, user_id и время удаления разговора без содержимого | personal | 30 дней (`purge_deleted_conversations`): блокирует пересоздание удалённого чата |
-| `app.proposals` / `app.decisions` / `app.operations` | `before_text`/`after_text` предложений, решение (включая `actor_kind`/`autonomy_mode`/`autonomy_outcome` для авто-резолва без контента), журнал write-операций | sensitive | 180 дней вместе с запуском (`purge_terminal_runs`) |
+| `app.proposals` / `app.decisions` / `app.operations` | `before_text`/`after_text` предложений, решение (включая `comment` — причину отклонения, `edited_after_text`, `actor_kind`/`autonomy_mode`/`autonomy_outcome` для авто-резолва без контента), журнал write-операций | sensitive | 180 дней вместе с запуском (`purge_terminal_runs`) |
 | `app.conversations` | заголовок из первого хода, владелец, вид (`chat`/скрытый `research`) | sensitive | обычные `chat` — 6 месяцев неактивности; скрытые `research` — до удаления аккаунта; удаление разговора владельцем |
-| `app.messages` | текст пользователя и ответов | sensitive | обычные `chat` — 6 месяцев (`purge_inactive_conversations`), скрытые `research` — до удаления аккаунта; удаление разговора владельцем |
+| `app.messages` | текст пользователя и ответов; `metadata` (`citations` — только id/ревизии/виды без текста источников) | sensitive | обычные `chat` — 6 месяцев (`purge_inactive_conversations`), скрытые `research` — до удаления аккаунта; удаление разговора владельцем |
 | `app.conversation_forks` | тема/выдержка исходного ответа и нормализованный снимок `user`/`assistant` до точки ветвления | sensitive | до удаления разговора-ветки (каскад от `app.conversations`); источник хранится строкой без FK |
 | `app.run_inputs` | prompt и непрозрачные `secret_refs` (id/scope/binding_key без значений) | sensitive | до терминала запуска; вход удаляется терминальной транзакцией (значения секретов живут только в `app.user_secrets`) |
 | `app.run_messages` | очередь сообщений пользователя в активном запуске | sensitive | текст — до доставки или терминала запуска (при терминале обнуляется, `purge_run_messages` удаляет строку через сутки); аккаунт — явное удаление по `user_id`, каскад от `app.runs` |
@@ -691,10 +704,10 @@ allowlist полей — [reference/events](../reference/events.md). «Без PI
 |---|---|---|---|
 | Операционная телеметрия | `run.*`, `tool.start/result/error`, `delegation.*`, `app.run_metrics` | ids, статусы, длительность, коды ошибок, usage/cost, санитизированные подписи | аргументы и raw output инструментов, URL, тексты страниц, exception-текст |
 | Превью инструментов | `tool.detail` | маскированные аргументы/результат не-HITL инструментов (включая память пользователя), лимиты 1200/2000 символов, только владелец run | raw-секреты, HITL before/after, HTML, логи и спаны наблюдаемости |
-| Содержимое разговора | `message.delta`, `message.final`, `todos.updated.content`, `run.terminal.final_text/answer_caveat` | пользовательский и модельный текст | попадание в логи и спаны наблюдаемости; доступ без проверки владельца |
+| Содержимое разговора | `message.delta`, `message.final`, `todos.updated.content`, `run.terminal.final_text/answer_caveat` | пользовательский и модельный текст; `message.final.citations` — только проверенные `kind/ref/status` без текста источника | попадание в логи и спаны наблюдаемости; доступ без проверки владельца; произвольные цитаты/проценты в citations |
 | HITL-предложения | `approval.requested` | `proposal_ids` | `before`/`after` в событии: они живут в `app.proposals` с ACL |
 | Секреты и их ссылки | `app.user_secrets` (конверт), `app.run_inputs.secret_refs` (id/scope/binding_key), память worker'а на время вызова | кратковременное разрешение значения на egress-границе | события, `payload`, логи, чекпоинт, UI-state, `run_inputs`, синхронизируемое с браузером |
-| Публичный share-срез | `app.conversations`/`app.messages` до `snapshot_seq` | заголовок, сообщения и `caveat` | `app.run_events`, HITL, память, продолжение разговора |
+| Публичный share-срез | `app.conversations`/`app.messages` до `snapshot_seq` | заголовок, сообщения и `caveat` | `app.run_events`, HITL, память, citations/метаданные источников, продолжение разговора |
 
 Для `tool.start/result/error`/`delegation.*` действует allowlist из
 `src/application/tool_events.py`: в
@@ -750,15 +763,14 @@ payload попадают только перечисленные поля.
   типизированный отказ без сетевого вызова. Удаление провайдера отзывает
   секрет. `validate_user_base_url` статически проверяет URL и запрещает loopback,
   private/metadata, альтернативные IPv4-формы, `.localhost` и NAT64/6to4/Teredo
-  (через `parse_host_ip`/`is_forbidden_ip`); `allow_private=True` — явное
-  согласие пользователя на локальную модель — снимает запрет приватных адресов,
-  но синтаксис URL проверяется всё равно. Сборка модели
-  (`build_user_chat_model`) дополнительно делает синхронный DNS-резолв
-  (`UrlGuard.ensure_public_host_sync`) и при внутреннем или неразрешимом адресе
-  поднимает `ProviderConfigError`; `probe_user_provider` проверяет URL и DNS
-  (`ensure_public_host`) до сетевого probe и при отказе возвращает
-  `(False, 'connection_failed')` с WARNING `unsafe_url`. DNS-rebinding остаётся
-  остаточным риском.
+  (через `parse_host_ip`/`is_forbidden_ip`). Сборка модели
+  (`build_user_chat_model`) передаёт SDK guarded sync/async HTTP-транспорты
+  (`flow_redirects=False`, `trust_env=False`), проверяющие схему, хост и все
+  DNS-адреса на каждом запросе; `probe_user_provider` трактует 3xx как отказ.
+  `allow_private=True` разрешает только private/loopback, но metadata/link-local
+  (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`,
+  metadata-хосты и IPv4-в-IPv6) запрещены всегда и при DNS-резолве. DNS-rebinding
+  TOCTOU (проверка до соединения, без pinning) остаётся остаточным риском.
 - **Пользовательский MCP.** Токен сервера хранится зашифрованным в Secret Vault
   (`app.user_secrets`, область `user_mcp`, привязка `mcp.<server_id>`).
   `add_server` сохраняет его до discovery и откатывает при сбое; `refresh_tools`

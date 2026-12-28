@@ -10,8 +10,13 @@
 resume после HITL), файловая память S3 (opt-in, куратор и пользовательские
 скиллы), пользовательские MCP-коннекторы, workspace
 («Сегодня», чат, история, цели, исследования, память, подключения, настройки),
-цели, уведомления, веб-поиск и голосовой ввод. Прикладные домены исходного
-продукта, не входящие в платформу, удалены при выносе движка —
+цели, уведомления, веб-поиск и голосовой ввод, citations из памяти с Evidence
+Drawer (`GET /api/v1/citations/detail`), HITL 2.0 (причина отклонения,
+история решений и квитанции), переписывание последней реплики в новую ветку,
+черновики по разговорам и постоянная колонка истории на широких экранах.
+Prebuilt-фронтенд с manifest свежести используется `make up`/E2E; Docker и
+`make reflex-run` остаются на legacy `reflex run --env prod`. Прикладные домены
+исходного продукта, не входящие в платформу, удалены при выносе движка —
 [ADR-0001](../adr/0001-engine-extraction.md); остатки их документации удалены
 вместе с кодом.
 
@@ -49,6 +54,93 @@ ruff 0.17.8 (target `py314`, расширен на `RSE/ISC/PTH/G`); type-check 
 отдельно для локального `autostart`). Политика размера модулей —
 1000 строк (`scripts/quality/module_size.py --check`, `MONOLITHS` пуст).
 
+## Решения 2026-12-28: синк Sisyphus W0–W7 (generic-возможности)
+
+В платформу перенесены только платформенные части волны W0–W7 и security/perf
+среза `051bae45`; продуктовые экраны, сущности и модули исключены правилами
+`devtools/sync/sync_rules.toml`. Закрыто и зафиксировано в коде/тестах/доках:
+
+- **Prebuilt-фронтенд и manifest (P0-2).** `runtime/prebuilt.py`: content-
+  fingerprint явных frontend-входов (`src/ui_reflex/**`, `assets/**`,
+  `rxconfig.py`, `config/ui.toml`, `config/i18n/*.toml`, UI-конфиг, lockfiles,
+  версия Reflex и build-влияющие env/порты), manifest
+  `.web/.sisyphus-ui-build.json`, file lock `.web/.sisyphus-ui-build.lock`,
+  `ensure_build` с одним retry на prerender `ECONNRESET`. `run.py` получил
+  `--build-only`/`--prebuilt` (legacy `reflex run --env prod` сохранён);
+  `make ui-build` — полная prod-сборка, `make reflex-compile` — только
+  Python-компиляция; `make up`/E2E запускают UI в `--prebuilt`. Force —
+  `SISYPHUS_UI_REBUILD=1`/`SISYPHUS_E2E_REBUILD=1`. Docker остаётся legacy
+  (backend-only prebuilt-образ — backlog).
+- **E2E-процессы и изолированная БД (P0-1/P0-3/P1-1).** `tests/e2e/_harness.py`:
+  session-lock `.ui_tests/e2e.lock` (PID/start-time/host/port/DB; живой чужой
+  lock не удаляется, порт не убивается), остановка только своего дерева,
+  логи `.ui_tests/e2e-server.log`/`e2e-worker.log`, failure-артефакты
+  `.ui_tests/failures/<nodeid>/` (screenshot + `meta.json` без cookies/DSN),
+  `open_page`/`open_two_pages` context managers. `scripts/dev/e2e_db.py` +
+  `e2e_runner.py`: только `SISYPHUS_E2E_DATABASE_URL` или `SISYPHUS_E2E_ADMIN_URL`
+  (создание `sisyphus_e2e_<pid>_<hex>`, release, drop в `finally`), guard
+  отвергает dev-БД, дочерние UI/worker получают только target DSN; без env
+  pytest пропускает E2E (с `--require-ui` — fail). `make test-ui TARGET=...`
+  идёт через runner; CI `browser-acceptance` создаёт/релизит/удаляет отдельную
+  `sisyphus_e2e`, запускает E2E с `-m "not visual"`, JUnit и `--durations=50`.
+- **W6 Citations / Evidence Drawer (memory-only).** Закрытый контракт
+  `CitationPayload` (`kind=memory`, `ref=memory:<path>@rev<N>`, `status`),
+  run-scoped ledger только из успешных результатов `search_memory`,
+  owner-scoped резолвер с батчевым кэшем, атомарный timeout 5 с, лимит 32
+  кандидата и 8 citations на сообщение, граница хода по серверному маркеру
+  `sisyphus:turn:<run_id>`/`turn_prompt`, forged `ToolMessage` отсекаются,
+  `degraded` с непустым текстом citations сохраняет, worker пишет
+  `metadata.citations` текущей попытки. UI: чипы источников, controlled
+  Evidence Drawer (loading/ошибка/3 статуса, plain-text excerpt, focus/Escape/
+  outside, transient без localStorage), share citations не раскрывает.
+  HTTP: `GET /api/v1/citations/detail` (principal-only, 401/422/no-store,
+  чужой/неизвестный источник — `200 unavailable`). Продуктовые виды/digest-
+  резолверы исключены.
+- **W3 HITL 2.0.** Причина отказа `comment` (≤2000) сохраняется в
+  `app.decisions`, доходит до модели как `reject.message`, worker строго
+  проверяет `resume_payload` (`failed(runtime_contract)` до исполнителя).
+  Owner-scoped история решений (`ListDecisionHistoryQuery`) и чтение решений
+  для квитанций (`GetProposalDecisionsQuery`); квитанция показывает причину
+  отказа/отметку правки. Миграция `354_hitl_edited_after_text` добавляет
+  `comment`/`edited_after_text` и CHECK; поле `edited_after_text` остаётся в
+  DTO/схеме, но платформенные виды его не принимают, UI-формы правки текста
+  нет.
+- **W1 UX.** Черновики по разговорам, переписывание последней реплики
+  (`rewrite_last` в `StartForkedTurnUseCase`: новая ветка, проверки
+  `rewrite_unchanged`/`rewrite_ambiguous`/`rewrite_not_last`/
+  `rewrite_stale_target`, advisory-lock источника), постоянная колонка истории
+  (260 px от `105em`, ниже — drawer), humanize заголовков шагов и полный след
+  запуска с ленивой догрузкой `GetRunSnapshotQuery`, доступное имя summary,
+  markdown-списки/код-копирование, подсказки queue/steer/stop, контекстный
+  вход в поддержку, «Сообщить о проблеме» у терминального запуска.
+- **W7 LISTEN/NOTIFY.** Эмиссия и UI-слушатель включены в поставке
+  (`LISTEN_NOTIFY_ENABLED=true` в `environment/.env.local.sample`/`.env.prod`)
+  после локального замера на временном клоне dev-БД; class default остаётся
+  `false`, без DSN/секрета — честный `degraded` и polling fallback. Команды
+  замера — `scripts/load/phase4_load_probe.py` и `listen_notify_probe.py`;
+  критерий `notify→wake p95 <= 1000 мс` при 50 подписках — локальный
+  тестовый, не production-порог; production-подтверждение требует
+  production-метрик. Метрика и устройство — [src_ui_reflex](../arch/src_ui_reflex.md).
+- **Security/perf среза.** Guarded sync/async HTTP-транспорты пользовательских
+  LLM (`follow_redirects=false`, `trust_env=false`, metadata/link-local
+  запрещены всегда), задача субагента в
+  `<delegated_task trust_level="untrusted_data">` с `call_id` в
+  `delegation.interrupt`, speech admission gate (1 слот, быстрый `429`),
+  Secret Vault ≥12 символов и согласованный redactor, `display_hint` 2+2 для
+  ≥16; citations — общий `_VerifyCache`/`verify_many`, память — счётчик inbox
+  без S3 и однократное чтение state/revision, LISTEN — кэш каналов и
+  `sync_event`, route-level split UI-страниц, миграция
+  `355_message_metadata` (`app.messages.metadata` с `citations`).
+- **Backlog/решения владельца:** prebuilt Docker runtime, `get_app_container()`
+  и `container: Any`, зеркало `ChatView`, observability-предупреждения L2/L3,
+  axe/visual baselines/клиентская телеметрия (решение 2026-12-26 — не в этой
+  волне), PII-шифрование, OIDC/`/_upload`, DLP, retention share, throttle
+  IP/principal, SHA-пины GitHub Actions, DNS pinning.
+
+Контракты и инварианты подсистем — `docs/arch/` (маршруты — `docs/README.md`);
+состав гейтов и команды — `AGENTS.md` §1 и `Makefile`; ниже — только открытые
+задачи, решения и операционные заметки.
+
 ## Открытые задачи
 
 ### Синк 2026-12-26: generic-подсистемы (флаги по умолчанию выключены)
@@ -60,9 +152,10 @@ ruff 0.17.8 (target `py314`, расширен на `RSE/ISC/PTH/G`); type-check 
   восстановления из бэкапа при наличии KEK.
 - **Триггеры и `LISTEN/NOTIFY`.** Пользовательские cron/interval/event-триггеры
   (`app.user_triggers`/`app.trigger_runs`) исполняет планировщик в memory-lock
-  22; `pg_notify`-эмиссия и UI-слушатель реализованы, но
-  `LISTEN_NOTIFY_ENABLED=false` по умолчанию. Включение — отдельное решение по
-  production-замерам; нужен замер нагрузки и регламент секрета канала.
+  22; `pg_notify`-эмиссия и UI-слушатель включены в поставке после локального
+  W7-замера (`LISTEN_NOTIFY_ENABLED=true` в sample/prod, class default `false`),
+  с polling fallback. Открыто: production-подтверждение по метрикам и регламент
+  секрета/DSN слушателя.
 - **Наблюдаемость.** `ObservabilityConfig` выбирает backend
   `phoenix`/`langfuse`/`mlflow`/`opik`; legacy `PHOENIX_*` совместим.
   Открыто: production-приёмка альтернативных backend'ов, feedback для
@@ -468,9 +561,10 @@ HA UI (масштабирование). Single-replica UI — принятое �
   `empty_state`), словарь UI-copy, responsive shell и breakpoints.
 - **Stage E:** шкала TYPE и геометрия общих блоков вынесены в
   `config/ui.toml` (`LetterSpacing`, `LAYOUT`/`COMPONENTS`), компоненты и
-  настройки распилены на секции-фасады; остаются visual regression, проверки
-  zoom/узкого экрана/длинных HITL-карточек и сценарные usability-прогоны
-  (reload, незавершённый batch, unknown-ответ).
+  настройки распилены на секции-фасады; остаются проверки zoom/200%, узкого
+  экрана и длинных HITL-карточек, сценарные usability-прогоны (reload,
+  незавершённый batch, unknown-ответ). Visual regression/baselines решением
+  2026-12-26 в текущую волну не входят.
 
 #### Аудит UI: что осталось
 
@@ -482,6 +576,22 @@ HA UI (масштабирование). Single-replica UI — принятое �
   встраивает его в `rx.call_script`; без TLS/reverse proxy это открытый текст
   в websocket. Нужен клиентский POST без прохода через состояние — это смена
   контракта входа, а не локальная правка.
+
+#### Framework-долг: Reflex computed vars (сверка 2026-12-28, Reflex 0.12.1)
+
+- **`@rx.var(deps=[...])` как обход автоанализа зависимостей.**
+  `RewriteMixin.rewriteable_run_id` (`src/ui_reflex/chat/rewrite.py`) вызывает
+  helper `eligible_rewrite_run_id` вне getter, поэтому Reflex 0.12.1 не видит
+  читаемые helper'ом поля и без явного `deps` не пересчитывает значение после
+  хода. Список `deps` обязан совпадать с условиями helper'а; сейчас его
+  покрывает regression-тест
+  `tests/unit/ui_reflex/test_rewrite_ui.py::test_rewriteable_run_id_invalidates_when_eligibility_vars_change`.
+  **Риск обновления Reflex:** будущая версия может изменить автоанализ или
+  семантику `deps`, поэтому при апгрейде Reflex нужно проверить этот computed
+  var: либо helper станет отслеживаться сам и обход можно убрать, либо список
+  станет неполным/устаревшим и даст пропущенное обновление UI. Триггер
+  пересмотра — обновление Reflex; до проверки не удалять и не расширять список
+  без синхронной правки helper'а и теста.
 
 #### Framework-аудит 2026-12-20: статус (сверка 2026-12-21)
 
@@ -555,9 +665,13 @@ HA UI (масштабирование). Single-replica UI — принятое �
   зависших целей реализованы. Осталось: фоновая проверка доступа.
 - **Уведомления:** канал — колокольчик с выпадающим списком и счётчиком в шапке;
   контракт и критерии приёмки — [notifications](notifications.md). Read-model,
-  PostgreSQL-таблица, retention и UI реализованы; событие `goal.ready` уже
-  пишется при готовности цели, другие производители появятся по мере развития подсистем.
-  Почта и push не вводятся.
+  PostgreSQL-таблица, retention и UI реализованы. Производители: `goal.ready`,
+  `memory.updated`, `skill.proposal_ready`/`skill.auto_applied`,
+  `trigger.awaiting_decision`/`trigger.paused_failures`/
+  `trigger.budget_exhausted`; `watch.*` зарезервированы до подписок. Остались
+  e2e-приёмка на живом стенде (клавиатура, 375 px, обе темы, RU/EN),
+  UX-NOTIF-010 (удаление артефакта не убирает уведомление) и проверка отсутствия
+  PII в событиях/e2e. Почта и push не вводятся.
 - **Прозрачность инструментов:** сделаны контракт payload, эмиссия
   `tool.start/result/error`, проекция, свёрнутая строка и раскрытие в чате,
   оговорка к ответу с сохранением в `app.messages`, лента действий в «Истории
@@ -579,9 +693,10 @@ HA UI (масштабирование). Single-replica UI — принятое �
   локальная мутация сбрасывает кэш сразу, межпроцессная/внешняя подмена схемы
   видна не позже TTL.
 - **Бюджеты:** resume после исчерпания бюджета вместо терминального `degraded`.
-- **След завершённого запуска в чате:** ленивая подгрузка журнала по клику.
-  Сейчас детали доступны только в «Истории»; в чате после перезагрузки остаются
-  текст и оговорка.
+- **Полный след завершённого запуска в чате:** реализован ленивой подгрузкой
+  `GetRunSnapshotQuery` постранично (`ActivityTraceMixin`, кнопка «Показать все
+  шаги (N)», лимит 200 строк/10 страниц). Остаётся browser reuse в E2E и
+  визуальные/доступностные автопроверки по отдельному решению.
 - **Экспорт разговора:** текст и `caveat` по умолчанию, опция «с действиями»
   (подписи, статусы, длительности). Экспорта разговора в продукте нет вообще.
 
@@ -768,16 +883,20 @@ details-механики.
   «Контекст/Действия/Параметры», семантические статусы вместо
   одноцветных бейджей.
 
-Не начинать без отдельного решения владельца: HITL-редактирование аргументов
-и `reject+message` (смена инварианта подтверждения), native-режим субагентов
-(оценка после J1), сворачиваемый инспектор-drawer, perf-фаза (`@rx.memo`/
-client-state/неконтролируемый композер — сначала сверка API reflex 0.12.1 с
-`llms.txt`).
+Обновление 2026-12-28: HITL 2.0 (причина отклонения и история решений) и
+переписывание последней реплики включены в срез; сворачиваемый инспектор-drawer
+реализован (`workspace/components/inspector.py::inspector_drawer`), это не долг.
+Без отдельного решения по-прежнему остаются native-режим субагентов и perf-фаза
+(`@rx.memo`/client-state/неконтролируемый композер — сначала сверка API reflex
+0.12.1 с `llms.txt`); навигацию и inline-notice не переделываем (решение
+2026-12-26).
 
 LISTEN/NOTIFY: эмиссия сигналов и UI-слушатель (`runtime/pg_notify_listener.py`
-+ `WakeBus` + polling fallback) реализованы; `LISTEN_NOTIFY_ENABLED=false` по
-умолчанию, включение — отдельное решение по production-замеру, а не
-автоматическое следствие реализации.
++ `WakeBus` + polling fallback) включены в поставке после локального W7-замера
+2026-12-27 (`LISTEN_NOTIFY_ENABLED=true` в `environment/.env.local.sample` и
+`.env.prod`); class default остаётся `false` страховкой, без DSN/секрета —
+честный `degraded` и polling fallback. Детали замера и команды — раздел
+«Решения 2026-12-28» и [src_ui_reflex](../arch/src_ui_reflex.md).
 
 ### Screening v1 (decision-model): решения и техдолг (реализация 2026-12-14, снимок cb6f173)
 
@@ -1082,10 +1201,10 @@ WP3.1–3.4 закрыты: транзитные дельты не живут п
 Read-only отчёт `scripts/ops/phase4_triggers.py` / `make phase4-triggers`
 принимает внешние метрики (`--metrics`); команды, пороги и классификация —
 [deployment](../arch/deployment.md). На dev-БД и на synthetic prod-like замерах
-ни один триггер не сработал, поэтому партиционирование `app.run_events`,
-включение LISTEN/NOTIFY (слушатель реализован, флаг по умолчанию `false`) и
-внешний UI-state не включаются; production-значения — release gate, synthetic
-нельзя экстраполировать на месяц.
+ни один триггер не сработал, поэтому партиционирование `app.run_events` и
+внешний UI-state не включаются; LISTEN/NOTIFY включён по локальному W7-замеру
+с polling fallback (см. [src_ui_reflex](../arch/src_ui_reflex.md));
+production-значения — release gate, synthetic нельзя экстраполировать на месяц.
 
 ### Зафиксированные решения (Q1–Q5)
 
@@ -1112,11 +1231,15 @@ Read-only отчёт `scripts/ops/phase4_triggers.py` / `make phase4-triggers`
 
 - **`tests/integration`** требует `SISYPHUS_TEST_DATABASE_URL`; при `--require-db`
   skip становится fail. Для release — `make check-db`.
-- **`tests/e2e`** — прод-сборка Reflex, Chromium, PostgreSQL, порт 8913;
-  `make test-ui` передаёт `--require-ui`, где skip = fail. Worker в E2E ограничен
+- **`tests/e2e`** — прод-сборка Reflex (prebuilt/manifest), Chromium,
+  изолированная PostgreSQL (`SISYPHUS_E2E_DATABASE_URL`/`SISYPHUS_E2E_ADMIN_URL`,
+  без dev-БД и fallback), порт 8913, session-lock и failure-артефакты
+  `.ui_tests/`; `make test-ui TARGET=...` идёт через `scripts/dev/e2e_runner.py`
+  и передаёт `--require-ui`, где skip = fail. Worker в E2E ограничен
   E2E-пользователем и не делает глобальный reconcile. stdout сервера дренируется
   фоновым потоком: иначе pipe заполняется и страница перестаёт отвечать на
-  поздних шагах сценария.
+  поздних шагах сценария. Не покрыты по-прежнему цели, уведомления,
+  `reasoning.delta`, полный MCP-поток, живой LLM-провайдер и голосовой ввод.
 - **`tests/live/`** — opt-in: `SISYPHUS_LIVE_PROVIDERS=1 uv run pytest tests/live -m live -q`.
 - **Правила:** regression-first (сначала падающий тест), детерминизм (фейки,
   `httpx.MockTransport`, без платных API), зеркалирование модулей в тестах,
@@ -1314,7 +1437,11 @@ Eval:
 **Закрыто:** бюджет ожидания E2E-стека — 300 с при измеренной холодной
 prod-компиляции ~105 с (`tests/e2e/test_reflex_worker_acceptance.py`,
 `_SERVER_STARTUP_TIMEOUT_SEC`, коммит `0835467`); бюджет покрывает сборку
-фронтенда с запасом.
+фронтенда с запасом. На 2026-12-28 UI в `make up`/E2E стартует в `--prebuilt`
+по manifest свежести (`.web/.sisyphus-ui-build.json`, lock
+`.web/.sisyphus-ui-build.lock`), устаревшая сборка собирается один раз с одним
+retry на prerender `ECONNRESET`; Docker и `make reflex-run` остаются на legacy
+`reflex run --env prod` (backend-only prebuilt-образ — backlog).
 
 **Припарковано (процесс, не готовое правило):**
 - После вердикта ревью «требует доработки» повторный проход идёт по диффу

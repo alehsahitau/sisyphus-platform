@@ -40,6 +40,21 @@ src/application/conversations/
 read-модели в `NotFoundError`. Чужой, отсутствующий и tombstone-разговор
 неразличимы: HTTP-граница отвечает единым `404 not_found`.
 
+## Metadata сообщения и `ConversationSnapshot`
+
+`MessageRecord` несёт `metadata` (`app.messages.metadata` JSONB) с валидными
+`citations` (`{kind, ref, status}`, дедуп и предел 8); `MessageRecord.citations`
+разбирает и проверяет записи через `application/citations.py`, отбрасывая
+битые без исключения. `metadata` сохраняется атомарно с сообщением:
+`record_final_reply`/`record_assistant_message` принимают `citations`, а worker
+собирает их из последнего `message.final` текущей попытки/потока перед
+финалом.
+Публичная wire-модель добавляет `citations` в сообщение только при непустом
+списке; share-страница показывает только роль/текст/оговорку сообщений и не
+раскрывает metadata/citations. Детали источника для Evidence Drawer отдаёт
+owner-scoped `GetCitationDetailQuery` (контракт —
+[src_application_citations](./src_application_citations.md)).
+
 ## `ConversationSnapshot`
 
 `GetConversationSnapshotQuery` открывает разговор одной транзакцией
@@ -94,7 +109,14 @@ PostgreSQL и in-memory двойнике.
   (`actor_user_id` сверяется с `ConversationRecord.user_id`, чужой id даёт
   `ForbiddenError`): `RegistryRunExecutor` на первом не-resume запуске с пустым
   checkpoint подаёт сообщения ветки перед новым prompt; при непустом checkpoint,
-  ошибке чтения или resume seed не применяется.
+  ошибке чтения или resume seed не применяется;
+- `rewrite_last=True` переписывает последнюю реплику пользователя: cut-off —
+  сама эта реплика, контекст — все сообщения строго до её `seq`, выдержка —
+  старый текст пользователя; снимок читается под transaction-level
+  advisory-lock исходного разговора (порядок `user_id` → `conversation_id`,
+  как у `accept_with_input`), поэтому конкурентный ход в источник не создаёт
+  ветку от устаревшей последней реплики; проверки цели, статуса run и ownership
+  описаны в `src_application_runs.md`.
 
 ## Список разговоров
 
@@ -108,8 +130,8 @@ N+1. Список ограничен `MAX_CONVERSATION_PAGE` (200); полная
 `list_conversations`, `read_state`, `read_snapshot`), ссылки и удаление
 фильтруют `chat`; скрытый разговор доступен только владельцу задачи через
 `GetResearchTaskResultQuery`. Исключение — отдельный поиск по названию
-(`search_conversations_by_title`): он намеренно охватывает и `chat`, и
-`research` владельца.
+(`search_conversations_by_title`): он намеренно охватывает `chat` и `research`
+владельца.
 
 ## Спекулятивные ветки
 
@@ -166,6 +188,11 @@ UI вместо фоновой задачи, которая могла бы ос
 - `tests/unit/application/test_conversation_state.py`;
 - `tests/unit/application/test_conversation_snapshot.py`;
 - `tests/unit/application/test_conversation_messages.py`;
+- `tests/unit/ui_reflex/test_projection_citations.py` — citations в `message.final`,
+  истории и wire-DTO; `tests/unit/ui_reflex/test_share_citations.py` — share без
+  citations; `tests/unit/application/test_citations.py` — детали источников;
+- `tests/integration/test_postgres_message_metadata.py` — атомарная metadata
+  финального ответа и снимок владельца на PostgreSQL;
 - `tests/unit/application/test_session_search_service.py` (валидация,
   экранирование LIKE и границы лимита);
 - `tests/unit/infrastructure/test_conversation_read_model.py` (режим транзакции и

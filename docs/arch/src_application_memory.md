@@ -112,12 +112,15 @@ legacy `documents/<id>/`.
   `unavailable`. Текст обрезается до `core_max_chars` с `truncated=True`;
   ошибки S3/PostgreSQL не бросаются наружу, а дают `unavailable` с записью
   `ERROR` без содержимого файлов.
-- **Чтение для runtime** идёт через `reading.py`: `load_active_memory` сначала
-  проверяет `get_core`, затем читает снимок и **повторно** проверяет
-  `read_paused` после чтения, чтобы не отдать контент, прочитанный до паузы.
+- **Чтение для runtime** идёт через `reading.py`: `load_active_memory` получает
+  state/revision одним проходом (`get_active_reading`), строит ядро и снимок
+  без повторного чтения файлов из S3 и **повторно** проверяет `read_paused`
+  после чтения, чтобы не отдать контент, прочитанный до паузы.
   `search_snapshot` ищет подстроку по активным файлам (без учёта регистра,
   лимит результатов, фрагмент до 500 символов) и возвращает виртуальный путь
-  `memory:<path>@rev<N>`.
+  `memory:<path>@rev<N>`; этот же локатор служит единственным источником
+  citations ответа (`memory`-only, см.
+  [src_application_citations](./src_application_citations.md)).
 
 ## Inbox предложений
 
@@ -135,7 +138,9 @@ legacy `documents/<id>/`.
   pending-заметок (`inbox_max_items`, дефолт 50) проверяется в транзакции; при
   превышении или ошибке объект удаляется best-effort.
 - `list_items` отдаёт pending-заметки с текстом; отсутствующий/недоступный
-  объект помечается `content_missing=True`, а не роняет список.
+  объект помечается `content_missing=True`, а не роняет список. `count_pending`
+  считает pending-заметки владельца SQL-агрегатом control plane без чтения
+  содержимого из S3 (используется обзором UI).
 - `discard` (только владелец) переводит заметку в `discarded` и удаляет
   объект best-effort; `processed` уже нельзя отклонить
   (`VersionConflictError`). `mark_processed` вызывается куратором и только для
@@ -406,7 +411,8 @@ auto-mode и расписания доступны через фасад/API и 
 Маршрут `/memory` имеет вкладки «Файлы», «История», «Предложения», «Скиллы»:
 
 - **Файлы:** список `.md` активной ревизии (`MEMORY.md` первым с бейджем
-  «ядро»), редактор с путём и содержимым, лимитами и фактическим размером;
+  «ядро»), редактор с путём и содержимым, лимитами и фактическим размером
+  (просмотр файла читает из S3 только запрошенный ключ ревизии);
   создание/сохранение/удаление создают ревизию с `expected_revision`; при
   конфликте показывается «Обновить» (`refresh_memory_file`) без молчаливой
   перезаписи.
@@ -490,9 +496,10 @@ auto-mode и расписания доступны через фасад/API и 
 - `tests/unit/domain/test_memory_workspace_paths.py` — пути, manifest,
   запрет `..`/служебных корней.
 - `tests/unit/application/test_memory_workspace_service.py`,
-  `test_memory_workspace_inbox.py`, `test_memory_workspace_curation.py` —
-  ревизии/CAS, inbox, куратор, конфликты, no_changes/ошибки, паузы, Forget All,
-  отказ сканера на заметке и итоговом снимке.
+  `test_memory_workspace_inbox.py`, `test_memory_workspace_reading.py`,
+  `test_memory_workspace_curation.py` — ревизии/CAS, inbox и счётчик pending без
+  S3, однократное gated-чтение state/revision и паузы, куратор, конфликты,
+  no_changes/ошибки, Forget All, отказ сканера на заметке и итоговом снимке.
 - `tests/unit/security/test_injection_scanner.py` — правила классов A/B/C,
   вердикты `ALLOW`/`QUARANTINE`/`BLOCK`, санитизация, homoglyph, секреты,
   эксфильтрация и ложные срабатывания на обычных пользовательских текстах.

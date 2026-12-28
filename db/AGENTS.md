@@ -109,6 +109,16 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
   выбора); `app.runs.execution_class` расширен значением `speculative_fork`.
   Строки удаляются каскадом от аккаунта/исходного разговора; отдельной
   SQL-retention нет.
+- **HITL-правка после approve** (`354_hitl_edited_after_text`) — колонка
+  `app.decisions.edited_after_text TEXT NOT NULL DEFAULT ''` с CHECK
+  `(decision = 'approve' OR edited_after_text = '')`: итоговый текст при approve
+  с правкой, пусто — approve без правки. Новых таблиц, индексов и SQL-retention
+  нет: строка решения уходит каскадом от предложения/аккаунта.
+- **Metadata сообщения** (`355_message_metadata`) — колонка
+  `app.messages.metadata JSONB NOT NULL DEFAULT '{}'` с CHECK
+  `jsonb_typeof(metadata) = 'object'`: единый объект машинных метаданных
+  (`citations` и машинные ссылки) без текста/PII. Новых таблиц, индексов и
+  SQL-retention нет: строка уходит вместе с сообщением.
 - В `db/maintenance/` шесть файлов: `010_retention`, `020_cooling`,
   `030_versions_checkpoints`, `040_drop_public_langgraph_copies`,
   `050_notifications_retention`, `060_retention_lag`. Все они — repeatable

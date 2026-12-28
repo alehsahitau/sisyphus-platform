@@ -77,8 +77,13 @@ advisory-lock 72401/15), при отсутствии `pg_cron` вызывает�
 
 - Уведомление не дублирует содержимое артефакта и не заменяет историю чата.
 - События уведомлений не пишутся в `app.run_events`: это отдельный транспорт.
-- Производитель `goal.ready` приходит из среза цели; `memory.updated` — из
-  транзакции активации ревизии памяти.
+- Производители на текущем срезе: `goal.ready` — `application/goals/notifier.py`
+  (готовность цели); `memory.updated` — `application/memory_workspace/curation.py`
+  (после commit активации ревизии); `skill.proposal_ready`/`skill.auto_applied`
+  — `application/skill_curator/curation.py`; `trigger.awaiting_decision`,
+  `trigger.paused_failures`, `trigger.budget_exhausted` —
+  `application/triggers/scheduler.py`. Виды `watch.*` зарезервированы: подписок
+  и циклов ещё нет, producer их не публикует.
 - Удаление аккаунта и retention работают через `user_id`; связь с конкретным
   артефактом задаётся парой `(artifact_type, artifact_id)`.
 - Каскада «удаление артефакта удаляет уведомление» нет: у `213_notifications`
@@ -104,11 +109,13 @@ advisory-lock 72401/15), при отсутствии `pg_cron` вызывает�
 `notifications.*` в обоих языках, дата — общий `timestamp`. Таймаута запроса 5 с
 в коде нет: сбой запроса переводит счётчик и список в состояние ошибки.
 
-Ограничения среза: переход к цели ведёт на реализованный экран «Цели»
-(`/goals`), переход к обновлению памяти — на экран «Память»; ширина панели
-задана локальной константой, а не токеном темы — тема общая для нескольких
-срезов и меняется отдельно. E2e-приёмки нет; PII подтверждён unit-лог-тестом и
-DTO без контента, событий/e2e нет; UX-NOTIF-010 не реализовано.
+Маршруты перехода (`workspace/sections/notifications.py::_artifact_path`):
+`goal` → `/goals`, `memory_revision` → `/memory?tab=history&revision=<id>`,
+`skill_proposal` → `/memory?tab=skills&proposal=<id>`. Для `user_trigger`
+отдельного раздела и маршрута пока нет — `path` пустой. Ширина панели задана
+локальной константой, а не токеном темы — тема общая для нескольких срезов и
+меняется отдельно. E2e-приёмки нет; PII подтверждён unit-лог-тестом и DTO без
+контента, событий/e2e нет; UX-NOTIF-010 не реализовано.
 
 ## Тесты
 

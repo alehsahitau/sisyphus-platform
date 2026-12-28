@@ -25,6 +25,20 @@ lease-политики конфликтуют. Порты prod-like выбран
 `127.0.0.1:4317`. Auth по умолчанию выключен, поэтому порты не выводятся в сеть;
 внешний доступ — только осознанно через reverse proxy с auth.
 
+### E2E-приёмка
+
+`make test-ui` и CI job `browser-acceptance` не используют dev-БД. Целевой DSN
+берётся только из `SISYPHUS_E2E_DATABASE_URL` (готовая отдельная БД) либо
+`scripts/dev/e2e_runner.py` по `SISYPHUS_E2E_ADMIN_URL` создаёт уникальную
+`sisyphus_e2e_<pid>_<hex>`, применяет штатный `scripts/db/db_release.py` и
+удаляет её в `finally` (`DROP DATABASE ... WITH (FORCE)`). Guard отвергает
+`sisyphus_dev` и совпадение с `DATABASE_URL`; CI job создаёт `sisyphus_e2e` на
+сервисном PostgreSQL, релизит её и удаляет в `if: always()`. Обязательный
+`browser-acceptance` запускает E2E с `-m "not visual"`: пиксельные эталоны
+зависят от шрифтов/рендеринга хоста и проверяются отдельно на каноническом
+Linux-образе; job пишет `--durations=50` и JUnit и использует uv-кэш. Команды и
+контракт окружения — [src_ui_reflex](./src_ui_reflex.md).
+
 S3-совместимое хранилище (`s3`, SeaweedFS) живёт в профиле `storage`:
 `make reflex-run` работает без него на `backend=postgres`, `make up` поднимает
 сервис, выставляет `STORAGE_BACKEND=s3` и endpoint `http://127.0.0.1:8333`
@@ -318,16 +332,19 @@ run и curation-loop под тем же memory-lock. Для куратора н�
 ошибки модели/валидации не двигают watermark.
 
 LISTEN/NOTIFY: эмиттеры `pg_notify` встроены в транзакции запусков/уведомлений и
-UI-слушатель `runtime/pg_notify_listener.py` реализован, но всё вместе по
-умолчанию выключено (`LISTEN_NOTIFY_ENABLED=false`): включение — отдельное
-решение по production-замерам. Включение требует `LISTEN_NOTIFY_SECRET` (или
-`APPLICATION_KEY`/`REFLEX_SECRET_KEY`), в production без секрета процесс не
-стартует. Канал — HMAC от `user_id`, сигнал ≤256 байт без PII. UI-слушатель
-открывает прямое соединение (не пул, не PgBouncer) по `SISYPHUS_LISTEN_DSN`,
-fallback `SISYPHUS_WORKER_LOCK_DSN`, сам подписывается на каналы активных
-пользователей; при отсутствии DSN/секрета или обрыве соединения он пишет
-`WARNING` с `error_type` (без DSN/секретов/PII) и переходит в `degraded` с
-реконнектом/backoff, не роняя UI. Polling остаётся fallback'ом: при
+UI-слушатель `runtime/pg_notify_listener.py` включены в поставке
+(`LISTEN_NOTIFY_ENABLED=true` в `environment/.env.local.sample` и
+`environment/.env.prod`) по итогам локального W7-замера 2026-12-27; команды и
+метрики — [plan](../plans/plan.md), устройство — [src_ui_reflex](./src_ui_reflex.md).
+Class default `ListenNotifyConfig.enabled=false` остаётся страховкой. Включение
+требует `LISTEN_NOTIFY_SECRET` (или `APPLICATION_KEY`/`REFLEX_SECRET_KEY`), в
+production без секрета процесс не стартует. Канал — HMAC от `user_id`, сигнал
+≤256 байт без PII. UI-слушатель открывает прямое соединение (не пул, не
+PgBouncer) по `SISYPHUS_LISTEN_DSN`, fallback `SISYPHUS_WORKER_LOCK_DSN`
+(без DSN — честный `degraded` и polling fallback), сам подписывается на каналы
+активных пользователей; при отсутствии DSN/секрета или обрыве соединения он
+пишет `WARNING` с `error_type` (без DSN/секретов/PII) и переходит в `degraded`
+с реконнектом/backoff, не роняя UI. Polling остаётся fallback'ом: при
 `disabled`/`degraded` интервалы прежние, при `active` — reconcile 10..15 с
 плюс немедленное пробуждение по сигналу.
 
@@ -1027,9 +1044,11 @@ PHASE4_DATABASE_URL=postgresql://... \
 (>500 мс), polling QPS (>1000), p95 ожидания пула (>50 мс) и число UI-процессов
 (>1). Отсутствующие production-метрики помечаются `insufficient_data`, а не
 нулём. Действие для каждого триггера — в JSON-поле `action`. Пока ни один
-триггер не сработал, партиционирование, включение LISTEN/NOTIFY (слушатель UI
-реализован, но `LISTEN_NOTIFY_ENABLED=false`) и внешний UI-state не
-включаются (ADR §Фаза 4).
+триггер не сработал, партиционирование `app.run_events` и внешний UI-state не
+включаются (ADR §Фаза 4). LISTEN/NOTIFY включён по локальному W7-замеру с
+polling fallback (см. [src_ui_reflex](./src_ui_reflex.md) и
+[plan](../plans/plan.md)); production-подтверждение по-прежнему требует
+production-метрик.
 
 
 ## Pre-production closure: граф, QPS/pool wait, HA/PITR
