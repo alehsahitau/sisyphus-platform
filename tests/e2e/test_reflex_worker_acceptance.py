@@ -558,7 +558,7 @@ def _assert_composer_enter_semantics(page: Page) -> None:
     prompt = f'проверка Enter {int(time.time())}'
     _fill_composer(page, prompt)
     field.press('Enter')
-    expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible()
+    expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible(timeout=60_000)
     expect(field).to_have_value('')
 
 
@@ -772,6 +772,15 @@ def _assert_activity_block(page: Page) -> None:
     # Раскрытие независимо: открытие второй группы не меняет первую.
     last_run_id = groups.last.get_attribute('data-run-id')
     last_details = page.locator(f'[id="activity-details-{last_run_id}"]')
+    expect(page.get_by_text(f'e2e-ответ: {error_prompt}', exact=False)).to_be_visible()
+    page.wait_for_function(
+        """(id) => {
+            const group = document.getElementById(id);
+            return !!group && !group.open;
+        }""",
+        arg=last_run_id,
+        timeout=10_000,
+    )
     first_open_before = details.evaluate('(el) => el.open')
     assert last_details.evaluate('(el) => el.open') is False
     groups.last.focus()

@@ -247,13 +247,21 @@ def _process_probe(pid: int) -> tuple[bool, str | None]:
     return _posix_probe(pid)
 
 
+def _windows_last_error() -> int:
+    """Код последней ошибки WinAPI; вне Windows атрибут `ctypes` отсутствует."""
+    getter: Any = getattr(ctypes, 'get_last_error', None)
+    if getter is None:
+        return 0
+    return int(getter())
+
+
 def _windows_probe(pid: int) -> tuple[bool, str | None]:
     k32 = _kernel32()
     if k32 is None:
         return False, None
     handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
-        return ctypes.get_last_error() == _PROBE_ACCESS_DENIED, None
+        return _windows_last_error() == _PROBE_ACCESS_DENIED, None
     try:
         exit_code = ctypes.c_ulong(0)
         if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
