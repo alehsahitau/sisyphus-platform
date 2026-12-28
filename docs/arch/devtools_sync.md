@@ -46,11 +46,12 @@
 | `plan` | План переноса: новые/изменённые/удаляемые/исключённые файлы, кластеры, подсказки адаптации, шум CRLF, блокеры; `--json`, `--out`, `--briefs-dir` |
 | `snapshot` | Read-only снимки refs через `git archive`, бинарно-безопасные diff и `manifest.json`; каталог обязан быть вне репозитория и непустым запрещён |
 | `briefs` | Генерация `worker-common.md`, `reviewer-common.md`, `cluster-<KEY>.md`, `index.md` с моделями, состоянием и ownership-шаблонами |
-| `verify` | Проверка чистоты дерева, `git diff --check`, предметной лексики/исключённых путей в diff и маппинг затронутых гейтов; `--json`/`--out`; exit 1 при ошибках |
+| `verify` | Проверка чистоты дерева, `git diff --check`, предметной лексики/исключённых путей в diff, типовых секретов и CRLF в добавленных строках, маппинг затронутых гейтов; `--json`/`--out`; exit 1 при ошибках |
+| `late-commits` | Новые коммиты в `[source].branch` и `watch_branches` относительно `source_local_commit` (`git cherry` отсекает уже перенесённые patch-эквиваленты); `--ref`, `--json`, `--out`, `--check` (exit 1 при находках) |
 | `record` | Запись `sync_state.toml` после зелёных гейтов и push |
-| `mirror` | Перенос коммитов платформы в push-зеркало снимками деревьев, сверка fingerprint и fast-forward push; `--dry-run`, `--no-push`, `--no-remote`, `--allow-dirty` |
+| `mirror` | Предпуш-скан секретов/CRLF/whitespace, перенос коммитов платформы в push-зеркало снимками деревьев, сверка fingerprint и fast-forward push; неудачный push откатывает зеркало к remote, устаревшее «впереди remote» зеркало выравнивается автоматически; `--dry-run`, `--no-push`, `--no-remote`, `--allow-dirty` |
 | `domain-trace` | Скан предметной лексики, исключённых путей и мёртвых ключей `[components]` в tracked-дереве или в добавленных строках diff; `--check`, `--base`, `--rev`, `--json` |
-| `db-check` | Сверка SQL снимка или git-ref источника с каталогом, таблицами, views, индексами, maintenance-функциями и retention-зонами платформы; `--check`, `--json` |
+| `db-check` | Сверка SQL снимка или git-ref источника с каталогом, таблицами, views, индексами, maintenance-функциями и retention-зонами платформы; пути, исключённые `sync_rules.toml`, пропускаются; `--check`, `--json` |
 | `gates` | План затронутых проверок по изменённым путям; `--paths`, `--base`, `--json`, `--run`, `--run-requires`, `--include-final` |
 
 Все команды принимают `--rules` и `--state`; путь к source/mirror при
@@ -78,9 +79,15 @@
    SHA ещё раз сверяется с локальной головой зеркала.
 
 `mirror` поддерживает SHA-256 репозитории-зеркала (`platform_mirror_commit`
-длиной 64 hex) и не использует shell. При расхождении базовых деревьев,
-расхождении историй зеркала и remote или ошибке любого шага операция
-останавливается до push; частичной публикации нет.
+длиной 64 hex) и не использует shell. До записи зеркала он проверяет
+добавленные строки `base..platform_head` на типовые секреты (`xoxb-`, `ghp_`,
+`sk-`, `AKIA`, `glpat-` и др.), CRLF и whitespace-ошибки `git diff --check`.
+При расхождении базовых деревьев, расхождении историй зеркала и remote или
+ошибке любого шага операция останавливается до push; частичной публикации
+нет. Если push не прошёл, локальное зеркало откатывается к `rollback_head`
+(remote), а устаревшее зеркало «впереди remote» от прошлого неудачного запуска
+выравнивается к remote автоматически — повторный запуск не требует ручного
+`reset --hard`.
 
 ## Quality-скан `domain_trace`
 
@@ -107,7 +114,10 @@
 `source-only-table`, `source-only-index`, `source-only-function`,
 `source-only-retention-zone`, статистику сущностей и список
 `platform-only-zones`; ссылки на известные платформе views/индексы не
-считаются отсутствующими таблицами. `--check` возвращает 1 при находках.
+считаются отсутствующими таблицами. Пути источника, исключённые
+`sync_rules.toml`, пропускаются и считаются в `stats.excluded_files`, поэтому
+`--check` по сырому source-ref не краснеет на продуктовых таблицах.
+`--check` возвращает 1 при находках.
 
 ## Брифы и планировщик гейтов
 
@@ -147,7 +157,7 @@ skill — процедура, а не расширение полномочий;
 
 ## Make-цели и окружение
 
-`make sync-status|plan|snapshot|briefs|verify|record|mirror|db-check|gates`
+`make sync-status|plan|snapshot|briefs|verify|late-commits|record|mirror|db-check|gates`
 вызывают соответствующие команды; `SYNC_OUT` и `SYNC_BRIEFS` задают каталоги
 снимков и брифов вне репозитория (по умолчанию соседние каталоги
 `../sisyphus-sync-snapshots` и `../sisyphus-sync-briefs`), `ARGS` передаёт

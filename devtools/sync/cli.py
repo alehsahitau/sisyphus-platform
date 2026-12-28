@@ -129,6 +129,25 @@ def _cmd_briefs(args: argparse.Namespace, root: Path) -> int:
     return 0
 
 
+def _cmd_late_commits(args: argparse.Namespace, root: Path) -> int:
+    rules, state, _ = _load_context(args, root)
+    report = source_sync.collect_late_commits(
+        rules,
+        state,
+        source_repo=Path(args.source_repo) if args.source_repo else None,
+        refs=tuple(args.ref or ()),
+    )
+    if args.json:
+        _write_json(report, args.out)
+    else:
+        text = source_sync.render_late_commits(report)
+        if args.out:
+            Path(args.out).write_text(text + '\n', encoding='utf-8', newline='\n')
+        else:
+            print(text)
+    return 1 if args.check and report.get('late_commits') else 0
+
+
 def _cmd_verify(args: argparse.Namespace, root: Path) -> int:
     rules, state, _ = _load_context(args, root)
     report = source_sync.verify_sync(
@@ -241,7 +260,11 @@ def _cmd_db_check(args: argparse.Namespace, root: Path) -> int:
         refs = list(args.ref) if args.ref else [state.source_local_commit, state.source_remote_commit]
         for ref in dict.fromkeys(refs):
             sources.append(db_check.resolve_git_source(repo, ref))
-    report = db_check.check_sources(platform_root=platform_root, sources=sources)
+    report = db_check.check_sources(
+        platform_root=platform_root,
+        sources=sources,
+        is_excluded=rules.excluded_for,
+    )
     if args.json:
         _write_json(report.as_dict(), args.out)
     else:
@@ -343,6 +366,16 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - линейн�
     briefs_parser = sub.add_parser('briefs', parents=[common], help='сгенерировать брифы worker/reviewer/кластеров')
     briefs_parser.add_argument('--out', required=True)
     briefs_parser.set_defaults(handler=_cmd_briefs)
+
+    late_parser = sub.add_parser(
+        'late-commits', parents=[common], help='новые коммиты в ветках источника относительно sync_state'
+    )
+    late_parser.add_argument('--source-repo')
+    late_parser.add_argument('--ref', action='append')
+    late_parser.add_argument('--json', action='store_true')
+    late_parser.add_argument('--out')
+    late_parser.add_argument('--check', action='store_true')
+    late_parser.set_defaults(handler=_cmd_late_commits)
 
     verify = sub.add_parser('verify', parents=[common], help='проверить дерево, diff-check, лексику и гейты')
     verify.add_argument('--platform-repo')

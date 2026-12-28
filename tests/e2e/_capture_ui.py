@@ -403,8 +403,8 @@ def main() -> None:
     os.environ['SISYPHUS_E2E_CAPTURE_UI'] = '1'
     server = worker = None
     try:
-        server = e2e._spawn('src.ui_reflex.run')
-        e2e._drain_output(server)
+        server = e2e._start_ui_server()
+        e2e._drain_output(server, log_path=e2e._SERVER_LOG_PATH)
         e2e._wait_http_ready(server)
         worker = e2e._spawn('tests.e2e._fake_worker')
         e2e._wait_worker_ready(worker)

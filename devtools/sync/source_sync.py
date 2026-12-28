@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from devtools.sync import domain_trace, gates
+from devtools.sync import domain_trace, gates, integrity
 from devtools.sync.errors import GitError, SyncConfigError
 from devtools.sync.gitutil import (
     diff_check,
@@ -34,8 +34,10 @@ if TYPE_CHECKING:
     from devtools.sync.rules import SyncRules
 
 __all__ = [
+    'collect_late_commits',
     'collect_plan',
     'collect_status',
+    'render_late_commits',
     'render_plan_markdown',
     'render_status',
     'snapshot_refs',
@@ -177,6 +179,92 @@ def _line_delta(
         if path in no_eol:
             status_map.setdefault(path, set()).add(status)
     return commits, no_eol, eol_noise, status_map, blockers
+
+
+def collect_late_commits(
+    rules: SyncRules,
+    state: SyncState,
+    *,
+    source_repo: Path | None = None,
+    refs: Sequence[str] = (),
+) -> dict[str, object]:
+    """Найти коммиты в ветках источника, ещё не вошедшие в синхронизированный срез.
+
+    `git cherry` отсекает patch-эквиваленты уже перенесённых коммитов, поэтому
+    после rebase/переноса остаются только действительно новые изменения.
+    """
+    repo = _source_repo(rules, source_repo)
+    if not repo.is_dir():
+        raise SyncConfigError(f'Не найден исходный репозиторий: {repo}')
+    synced = state.source_local_commit
+    if not object_exists(repo, synced):
+        raise SyncConfigError(f'Синхронизированный коммит {synced[:12]} отсутствует в источнике')
+    targets = tuple(refs) if refs else (rules.source_branch, *rules.source_watch_branches)
+    branches: list[dict[str, object]] = []
+    warnings: list[str] = []
+    total = 0
+    for ref in dict.fromkeys(targets):
+        try:
+            tip = rev_parse(repo, ref)
+        except GitError:
+            warnings.append(f'{ref}: ref не найден в источнике')
+            continue
+        cherry = git_output(repo, ['cherry', synced, tip])
+        shas = [line.removeprefix('+ ').strip() for line in cherry.splitlines() if line.startswith('+ ')]
+        commits: list[dict[str, object]] = []
+        for sha in shas:
+            raw = git_output(repo, ['show', '-s', '--format=%H%x00%aI%x00%s', sha]).rstrip('\n')
+            try:
+                commit_sha, commit_date, subject = raw.split('\x00', 2)
+            except ValueError:
+                continue
+            files = git_output(repo, ['diff-tree', '--no-commit-id', '--name-only', '-r', sha]).splitlines()
+            commits.append(
+                {
+                    'sha': commit_sha,
+                    'date': commit_date,
+                    'subject': subject,
+                    'files': len(files),
+                    'paths_preview': [item for item in files[:8] if item],
+                }
+            )
+        branches.append({'ref': ref, 'tip': tip, 'commits': commits})
+        total += len(commits)
+    return {
+        'source_repo': str(repo),
+        'synced_source_commit': synced,
+        'branches': branches,
+        'commits_total': total,
+        'late_commits': total > 0,
+        'warnings': warnings,
+    }
+
+
+def render_late_commits(report: dict[str, object]) -> str:
+    """Человекочитаемый отчёт о поздних коммитах веток источника."""
+    header = (
+        f'late-commits: source={report["source_repo"]} '
+        f'synced={str(report["synced_source_commit"])[:12]} '
+        f'new={report["commits_total"]}'
+    )
+    lines = [header]
+    branches = report.get('branches')
+    if isinstance(branches, list):
+        for branch in branches:
+            if not isinstance(branch, dict):
+                continue
+            commits = branch.get('commits')
+            count = len(commits) if isinstance(commits, list) else 0
+            lines.append(f'## {branch["ref"]} @ {str(branch["tip"])[:12]} ({count})')
+            if not isinstance(commits, list):
+                continue
+            for item in commits:
+                if isinstance(item, dict):
+                    lines.append(f'- {str(item["sha"])[:12]} {item["subject"]} ({item["date"]}, files={item["files"]})')
+    warnings = report.get('warnings')
+    if isinstance(warnings, list):
+        lines.extend(f'[warn] {item}' for item in warnings)
+    return '\n'.join(lines)
 
 
 def collect_plan(  # noqa: C901, PLR0913, PLR0915 - линейное планирование по двум refs
@@ -448,6 +536,24 @@ def verify_sync(
         )
     for line in diff_check(repo, base_ref, rev_sha):
         findings.append(Finding(rule='diff-check', path='.', message=line))
+    for match in integrity.scan_diff(repo, base_ref, rev_sha):
+        findings.append(
+            Finding(
+                rule='secret-token',
+                path=match.path,
+                line=match.line,
+                message=f'добавленная строка похожа на секрет ({match.kind}); собери тестовый токен конкатенацией',
+            )
+        )
+    for path, line in integrity.find_added_crlf(repo, base_ref, rev_sha):
+        findings.append(
+            Finding(
+                rule='crlf',
+                path=path,
+                line=line,
+                message='добавленная строка заканчивается CRLF; сохраняй файлы с LF',
+            )
+        )
     findings.extend(domain_trace.scan_diff(repo, base_ref, rules, rev=rev_sha))
     changed = diff_name_only(repo, base_ref, rev_sha)
     tags = gates.classify_paths(changed, rules)

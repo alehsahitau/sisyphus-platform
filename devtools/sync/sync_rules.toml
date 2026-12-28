@@ -6,6 +6,9 @@ schema_version = 1
 repo_default = "../sisyphus"
 origin_url = "https://github.com/alehsahitau/sisyphus.git"
 branch = "feat/new-sisyphus-capabilities"
+# Соседние ветки источника, за поздними косметическими коммитами которых
+# следит `late-commits` перед финальным коммитом/после push.
+watch_branches = ["feat/chat-timeline-ui"]
 
 [mirror]
 repo_default = "../../sisyphus-platform-push"

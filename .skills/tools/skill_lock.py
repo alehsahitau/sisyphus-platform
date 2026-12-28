@@ -99,7 +99,8 @@ def main() -> int:
     args = parser.parse_args()
     current = build_lock()
     if args.write:
-        LOCK.write_text(json.dumps(current, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        # Явный LF: Windows-текстовый режим иначе пишет CRLF и ломает diff-check/verify.
+        LOCK.write_text(json.dumps(current, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
         print(f'lock записан: {LOCK} ({len(current["skills"])} skills)')
         return 0
     return check_lock(current)

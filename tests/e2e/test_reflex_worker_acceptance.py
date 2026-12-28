@@ -43,6 +43,7 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
+from src.ui_reflex.run import PREBUILT_INDEX, prebuilt_ready
 from tests.support.visual_baseline import assert_screenshot, assert_screenshots_differ
 
 if TYPE_CHECKING:
@@ -60,6 +61,16 @@ _E2E_PASSWORD = 'e2e-pass'  # noqa: S105 - тестовый пароль
 #: Холодная prod-компиляция на NTFS занимает ~100 с; бюджет покрывает её,
 #: иначе гейт падает не по коду, а по времени сборки фронтенда.
 _SERVER_STARTUP_TIMEOUT_SEC = 300.0
+
+#: Каталог диагностики E2E (`*.log`, скриншоты и тексты упавших сценариев).
+_UI_TESTS_DIR = _PROJECT_ROOT / '.ui_tests'
+_SERVER_LOG_PATH = _UI_TESTS_DIR / 'e2e-server.log'
+_FAILURES_DIR = _UI_TESTS_DIR / 'failures'
+
+#: Входы production-сборки фронтенда: если они не новее бандла, `--prebuilt`
+#: безопасен; изменение любого файла возвращает полную сборку.
+_PREBUILT_WATCH_DIRS = ('src/ui_reflex', 'assets')
+_PREBUILT_WATCH_FILES = ('rxconfig.py', 'config/ui.toml')
 _DEFAULT_DSN = 'postgresql+asyncpg://sisyphus_user:sisyphus_pass@localhost:5432/sisyphus_dev'
 
 #: Вход идёт через HTTP-роут и reload: даём больше времени, чем обычной навигации.
@@ -468,10 +479,10 @@ def _env() -> dict[str, str]:
     }
 
 
-def _spawn(module: str) -> subprocess.Popen[str]:
+def _spawn(module: str, *args: str) -> subprocess.Popen[str]:
     """Запустить модуль отдельным процессом с общим окружением."""
     return subprocess.Popen(  # noqa: S603 - модуль задаёт сам тест, ввод пользователя не участвует
-        [sys.executable, '-m', module],
+        [sys.executable, '-m', module, *args],
         cwd=_PROJECT_ROOT,
         env=_env(),
         stdout=subprocess.PIPE,
@@ -486,20 +497,119 @@ def _spawn(module: str) -> subprocess.Popen[str]:
 _SERVER_LOG: list[str] = []
 
 
-def _drain_output(proc: subprocess.Popen[str], *, sink: list[str] | None = None) -> None:
+def _frontend_newer_than_bundle() -> bool:
+    """Есть ли входы фронтенда новее production-бандла (нужна пересборка)."""
+    index = _PROJECT_ROOT / PREBUILT_INDEX
+    bundle_mtime = index.stat().st_mtime
+    watched: list[Path] = [
+        _PROJECT_ROOT / relative for relative in _PREBUILT_WATCH_FILES if (_PROJECT_ROOT / relative).is_file()
+    ]
+    for relative in _PREBUILT_WATCH_DIRS:
+        root = _PROJECT_ROOT / relative
+        if root.is_dir():
+            watched.extend(path for path in root.rglob('*') if path.is_file() and '__pycache__' not in path.parts)
+    return any(path.stat().st_mtime > bundle_mtime for path in watched)
+
+
+def _use_prebuilt_frontend() -> bool:
+    """Можно ли поднять E2E на готовом бандле без повторного build."""
+    if os.getenv('SISYPHUS_E2E_REBUILD', '').strip().lower() in {'1', 'true', 'yes'}:
+        return False
+    if not prebuilt_ready(_PROJECT_ROOT):
+        return False
+    return not _frontend_newer_than_bundle()
+
+
+def _drain_output(
+    proc: subprocess.Popen[str],
+    *,
+    sink: list[str] | None = None,
+    log_path: Path | None = None,
+) -> None:
     """Читать stdout процесса в фоне, чтобы pipe не заполнился и не блокировал сервер."""
     if proc.stdout is None:
         return
     stream = proc.stdout
     target = sink if sink is not None else _SERVER_LOG
+    if sink is None:
+        target.clear()
+    destination = log_path if log_path is not None else (_SERVER_LOG_PATH if sink is None else None)
+    handle = None
+    if destination is not None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        handle = destination.open('w', encoding='utf-8', errors='replace')
 
     def _reader() -> None:
-        for line in stream:
-            target.append(line)
-            if len(target) > 2000:
-                del target[:1000]
+        try:
+            for line in stream:
+                target.append(line)
+                if len(target) > 2000:
+                    del target[:1000]
+                if handle is not None:
+                    handle.write(line)
+                    handle.flush()
+        finally:
+            if handle is not None:
+                handle.write(
+                    f'\n[e2e] stdout closed at {time.strftime("%Y-%m-%d %H:%M:%S")} returncode={proc.poll()}\n'
+                )
+                handle.close()
 
     threading.Thread(target=_reader, daemon=True).start()
+
+
+def _save_failure_artifacts(pages: list[Page], errors: list[list[str]]) -> None:
+    """Сохранить скриншот, URL и console-ошибки страниц упавшего сценария."""
+    current = os.environ.get('PYTEST_CURRENT_TEST', 'unknown').split(' (', 1)[0]
+    safe = re.sub(r'[^A-Za-z0-9_.-]+', '_', current.rsplit('::', 1)[-1])[:120] or 'test'
+    _FAILURES_DIR.mkdir(parents=True, exist_ok=True)
+    exc_type, exc, _tb = sys.exc_info()
+    header = [
+        f'test: {current}',
+        f'error: {exc_type.__name__ if exc_type else "none"}: {exc}' if exc else 'error: unknown',
+        f'server_log: {_SERVER_LOG_PATH}',
+        '',
+    ]
+    for index, (page, sink) in enumerate(zip(pages, errors, strict=False)):
+        suffix = f'-{index + 1}' if len(pages) > 1 else ''
+        shot = _FAILURES_DIR / f'{safe}{suffix}.png'
+        with contextlib.suppress(Exception):
+            page.screenshot(path=str(shot), full_page=False, animations='disabled')
+        lines = [*header, f'page: {index + 1}']
+        with contextlib.suppress(Exception):
+            lines.append(f'url: {page.url}')
+        with contextlib.suppress(Exception):
+            lines.append(f'title: {page.title()}')
+        lines.append(f'screenshot: {shot}')
+        lines.append('console_errors:')
+        lines.extend(f'  - {item}' for item in sink)
+        (_FAILURES_DIR / f'{safe}{suffix}.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def _close_browser(browser: Any, pages: list[Page], errors: list[list[str]]) -> None:
+    """Закрыть браузер; при активном исключении снять артефакты падения."""
+    try:
+        if sys.exc_info()[0] is not None:
+            with contextlib.suppress(Exception):
+                _save_failure_artifacts(pages, errors)
+    finally:
+        with contextlib.suppress(Exception):
+            browser.close()
+
+
+class _BrowserHandle:
+    """Прокси браузера: `close()` в `finally` сохраняет артефакты при падении теста."""
+
+    def __init__(self, browser: Any, pages: list[Page], errors: list[list[str]]) -> None:
+        self._browser = browser
+        self._pages = pages
+        self._errors = errors
+
+    def close(self) -> None:
+        _close_browser(self._browser, self._pages, self._errors)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._browser, name)
 
 
 def _wait_http_ready(proc: subprocess.Popen[str]) -> None:
@@ -509,7 +619,7 @@ def _wait_http_ready(proc: subprocess.Popen[str]) -> None:
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 output = ''.join(_SERVER_LOG[-200:])
-                raise AssertionError(f'Reflex-сервер завершился: {output[-2000:]}')
+                raise AssertionError(f'Reflex-сервер завершился (лог: {_SERVER_LOG_PATH}): {output[-2000:]}')
             try:
                 if client.get(_BASE_URL).status_code == 200:
                     return
@@ -517,7 +627,9 @@ def _wait_http_ready(proc: subprocess.Popen[str]) -> None:
                 pass
             time.sleep(0.5)
     output = ''.join(_SERVER_LOG[-200:])
-    raise AssertionError(f'Reflex-сервер не поднялся за {_SERVER_STARTUP_TIMEOUT_SEC:.0f} с: {output[-2000:]}')
+    raise AssertionError(
+        f'Reflex-сервер не поднялся за {_SERVER_STARTUP_TIMEOUT_SEC:.0f} с (лог: {_SERVER_LOG_PATH}): {output[-2000:]}'
+    )
 
 
 def _wait_worker_ready(proc: subprocess.Popen[str]) -> None:
@@ -621,6 +733,13 @@ def _stop(proc: subprocess.Popen[str] | None) -> None:
         proc.wait(timeout=10)
 
 
+def _start_ui_server() -> subprocess.Popen[str]:
+    """Поднять UI: готовый бандл (`--prebuilt`), если он свежий, иначе полный `reflex run`."""
+    if _use_prebuilt_frontend():
+        return _spawn('src.ui_reflex.run', '--prebuilt')
+    return _spawn('src.ui_reflex.run')
+
+
 @pytest.fixture(scope='session')
 def stack() -> Iterator[subprocess.Popen[str]]:
     """Поднять Reflex-сервер и fake worker один раз на сессию; убрать за собой.
@@ -642,8 +761,8 @@ def stack() -> Iterator[subprocess.Popen[str]]:
     server: subprocess.Popen[str] | None = None
     worker: subprocess.Popen[str] | None = None
     try:
-        server = _spawn('src.ui_reflex.run')
-        _drain_output(server)
+        server = _start_ui_server()
+        _drain_output(server, log_path=_SERVER_LOG_PATH)
         _wait_http_ready(server)
         worker = _spawn('tests.e2e._fake_worker')
         _wait_worker_ready(worker)
@@ -1747,7 +1866,8 @@ def _open_two_pages(playwright: Any) -> tuple[Any, Page, Page, list[str], list[s
         page.on('pageerror', lambda error, sink=console_errors: sink.append(str(error)))
         pages.append(page)
         errors.append(console_errors)
-    return browser, pages[0], pages[1], errors[0], errors[1]
+    guarded = _BrowserHandle(browser, pages, errors)
+    return guarded, pages[0], pages[1], errors[0], errors[1]
 
 
 def _open_page(playwright: Any) -> tuple[Any, Any, Any, list[str]]:
@@ -1759,7 +1879,8 @@ def _open_page(playwright: Any) -> tuple[Any, Any, Any, list[str]]:
     console_errors: list[str] = []
     page.on('console', lambda message: console_errors.append(message.text) if message.type == 'error' else None)
     page.on('pageerror', lambda error: console_errors.append(str(error)))
-    return browser, context, page, console_errors
+    guarded = _BrowserHandle(browser, [page], [console_errors])
+    return guarded, context, page, console_errors
 
 
 @pytest.mark.visual

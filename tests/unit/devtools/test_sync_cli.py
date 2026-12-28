@@ -228,3 +228,105 @@ def test_cli_verify_domain_trace_db_check_mirror_and_record(
     )
     assert missing_code == 2
     assert '[ERROR]' in capsys.readouterr().err
+
+
+def test_cli_late_commits_reports_new_commits_and_check_fails(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rules, source, _platform, state_path, _base, head, _pbase, _phead = _cli_setup(tmp_path)
+    common = ['--rules', str(rules.raw_path), '--state', str(state_path)]
+    out = tmp_path / 'late.json'
+    code = cli.main(
+        [
+            'late-commits',
+            *common,
+            '--source-repo',
+            str(source),
+            '--json',
+            '--out',
+            str(out),
+        ],
+        repo_root=rules.repo_root,
+    )
+    assert code == 0
+    payload = json.loads(out.read_text(encoding='utf-8'))
+    assert payload['commits_total'] == 1
+    assert payload['late_commits'] is True
+    branch_commits = [item for branch in payload['branches'] for item in branch['commits']]
+    assert [item['sha'] for item in branch_commits] == [head]
+    assert any('feat/chat-timeline-ui' in item for item in payload['warnings'])
+
+    check_code = cli.main(
+        [
+            'late-commits',
+            *common,
+            '--source-repo',
+            str(source),
+            '--check',
+        ],
+        repo_root=rules.repo_root,
+    )
+    assert check_code == 1
+    assert 'feat: change' in capsys.readouterr().out
+
+    record_code = cli.main(
+        [
+            'record',
+            *common,
+            '--source-local',
+            head,
+            '--source-remote',
+            head,
+        ],
+        repo_root=rules.repo_root,
+    )
+    assert record_code == 0
+    clean_code = cli.main(
+        [
+            'late-commits',
+            *common,
+            '--source-repo',
+            str(source),
+            '--check',
+        ],
+        repo_root=rules.repo_root,
+    )
+    assert clean_code == 0
+
+
+def test_cli_verify_reports_secret_and_crlf_in_added_lines(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rules, _source, platform, state_path, _base, _head, pbase, _phead = _cli_setup(tmp_path)
+    token = 'xoxb-' + '123456789012-' + 'abcdefghijklmnop'
+    bad = commit_files(
+        platform,
+        {
+            'tests/test_secret.py': f'TOKEN = "{token}"\n',
+            'docs/crlf.md': b'one\r\ntwo\r\n',
+        },
+        'bad: secret and crlf',
+    )
+    code = cli.main(
+        [
+            'verify',
+            '--rules',
+            str(rules.raw_path),
+            '--state',
+            str(state_path),
+            '--platform-repo',
+            str(platform),
+            '--base',
+            pbase,
+            '--rev',
+            bad,
+        ],
+        repo_root=rules.repo_root,
+    )
+    output = capsys.readouterr().out
+    assert code == 1
+    assert 'secret-token' in output
+    assert 'crlf' in output
+    assert token not in output

@@ -69,6 +69,7 @@ class SyncRules:
     source_repo_default: str
     source_origin_url: str
     source_branch: str
+    source_watch_branches: tuple[str, ...]
     mirror_repo_default: str
     platform_remote_url: str
     platform_branch: str
@@ -231,6 +232,7 @@ def load_rules(repo_root: Path | None = None, path: Path | None = None) -> SyncR
         source_repo_default=_required_str(source, 'repo_default', context='source'),
         source_origin_url=_required_str(source, 'origin_url', context='source'),
         source_branch=_required_str(source, 'branch', context='source'),
+        source_watch_branches=_str_list(source, 'watch_branches', context='source'),
         mirror_repo_default=_required_str(mirror, 'repo_default', context='mirror'),
         platform_remote_url=_required_str(mirror, 'remote_url', context='mirror'),
         platform_branch=_required_str(mirror, 'branch', context='mirror'),

@@ -153,10 +153,10 @@
     },
     "sync-sisyphus": {
       "path": "sync-sisyphus/SKILL.md",
-      "version": "1.0.0",
-      "sha256": "f7b0cb144263bf0f9702c5ee6d6c61d46161e0e73acc7d72a49a86d9860c3a67",
-      "bytes": 13861,
-      "lines": 178
+      "version": "1.1.0",
+      "sha256": "f4aab958eff167fb67ba54509602cf49b937abdefaf44bc36068315c99043d33",
+      "bytes": 17974,
+      "lines": 215
     }
   }
 }

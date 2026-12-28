@@ -171,6 +171,12 @@ export PATH="$PATH:/mnt/c/Users/<winuser>/.local/bin:/mnt/c/Program Files (x86)/
 - Изменил фронтенд — прогони `make.exe reflex-compile` перед `make.exe test-ui`:
   встроенная сборка E2E иногда падает на prerender `/` (`The operation timed
   out`), а прогретая сборка стартует стабильно. Тот же сбой на `check` не влияет.
+  Если `.web/build/client/index.html` свежее входов фронтенда, E2E сам идёт
+  через `src.ui_reflex.run --prebuilt` (секунды вместо холодной сборки);
+  `SISYPHUS_E2E_REBUILD=1` форсирует пересборку. Точечный прогон:
+  `make.exe test-ui TARGET=tests/e2e/test_reflex_worker_acceptance.py::test_name`
+  (или `TARGET="-k ..."`). При падении смотри `.ui_tests/e2e-server.log` и
+  `.ui_tests/failures/` (скриншот, URL, console-ошибки).
 
 ## 1. Команды
 

@@ -7,13 +7,16 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from devtools.sync import integrity
 from devtools.sync.errors import GitError, SyncConfigError, SyncError
 from devtools.sync.gitutil import (
     commit_info,
     commit_snapshot,
+    diff_check,
     fetch_remote_branch,
     git_output,
     is_ancestor,
@@ -171,9 +174,14 @@ def run_mirror(  # noqa: C901, PLR0912, PLR0913, PLR0915 - пошаговый п
                         reset_mirror_to(mirror, remote_tip)
                         mirror_head = remote_tip
                 elif is_ancestor(mirror, remote_tip, mirror_head):
-                    raise SyncConfigError(
-                        f'Зеркало впереди remote ({mirror_head[:12]} vs {remote_tip[:12]}); согласуй историю вручную'
+                    # Прошлый push не завершился: зеркало — производное от платформы,
+                    # поэтому откатываем его к remote и повторяем синхронизацию.
+                    notes.append(
+                        f'зеркало впереди remote на {mirror_head[:12]} (remote {remote_tip[:12]}); откат к remote для повтора'
                     )
+                    if not dry_run:
+                        reset_mirror_to(mirror, remote_tip)
+                        mirror_head = remote_tip
                 else:
                     raise SyncConfigError(
                         f'Истории зеркала и remote разошлись ({mirror_head[:12]} vs {remote_tip[:12]}); нужна ручная сверка'
@@ -188,6 +196,18 @@ def run_mirror(  # noqa: C901, PLR0912, PLR0913, PLR0915 - пошаговый п
         raise SyncConfigError(
             f'Дерево зеркала ({mirror_tree_ref[:12]}) не совпадает с base платформы ({base_sha[:12]}): {preview}'
         )
+
+    preflight: list[str] = []
+    for match in integrity.scan_diff(platform, base_sha, platform_head):
+        preflight.append(f'{match.path}:{match.line}: токен похож на секрет ({match.kind})')
+    for path, line in integrity.find_added_crlf(platform, base_sha, platform_head):
+        preflight.append(f'{path}:{line}: добавленная строка с CRLF')
+    preflight.extend(diff_check(platform, base_sha, platform_head))
+    if preflight:
+        preview_limit = 5
+        preview = '; '.join(preflight[:preview_limit])
+        more = f' (+{len(preflight) - preview_limit})' if len(preflight) > preview_limit else ''
+        raise SyncConfigError(f'Предпуш-проверка не прошла до записи зеркала: {preview}{more}')
 
     if dry_run:
         return MirrorResult(
@@ -227,52 +247,60 @@ def run_mirror(  # noqa: C901, PLR0912, PLR0913, PLR0915 - пошаговый п
             notes=(*notes, 'новых коммитов после base нет'),
         )
 
-    for sha in commits:
-        replace_tree_from_archive(platform, sha, mirror)
-        git_output(mirror, ['read-tree', '--empty'])
-        git_output(mirror, ['-c', 'core.autocrlf=false', 'add', '-A', '-f'], timeout=300.0)
-        sync_index_modes(mirror, tree_modes(platform, sha))
-        info = commit_info(platform, sha)
-        new_sha = commit_snapshot(
-            mirror,
-            info,
-            name=rules.mirror_commit_name,
-            email=rules.mirror_commit_email,
-        )
-        notes.append(f'commit {sha[:12]} -> {new_sha[:12]}')
-
-    mirror_after = rev_parse(mirror, 'HEAD')
-    platform_fp = tree_fingerprint(platform, platform_head)
-    mirror_fp = tree_fingerprint(mirror, mirror_after)
-    if platform_fp.digest != mirror_fp.digest:
-        differing = platform_fp.difference(mirror_fp)
-        preview = ', '.join(differing[:8])
-        raise SyncError(f'Дерево зеркала не совпало с platform HEAD после переноса: {preview}')
-    notes.append(f'tree parity verified: {len(platform_fp.entries)} файлов')
-
+    rollback_head = mirror_head
     pushed = False
     remote_after: str | None = remote_before
-    if not no_push and not no_remote:
-        current_remote = ls_remote_head(url, branch_name)
-        if current_remote != remote_before:
-            raise SyncError(
-                f'Remote изменился во время синхронизации ({remote_before} -> {current_remote}); push отменён'
-            )
-        try:
-            git_output(
+    try:
+        for sha in commits:
+            replace_tree_from_archive(platform, sha, mirror)
+            git_output(mirror, ['read-tree', '--empty'])
+            git_output(mirror, ['-c', 'core.autocrlf=false', 'add', '-A', '-f'], timeout=300.0)
+            sync_index_modes(mirror, tree_modes(platform, sha))
+            info = commit_info(platform, sha)
+            new_sha = commit_snapshot(
                 mirror,
-                ['push', '--porcelain', url, f'HEAD:refs/heads/{branch_name}'],
-                network=True,
-                timeout=600.0,
+                info,
+                name=rules.mirror_commit_name,
+                email=rules.mirror_commit_email,
             )
-        except GitError as exc:
-            raise SyncError(f'git push не выполнен: {exc}') from exc
-        remote_after = ls_remote_head(url, branch_name)
-        if remote_after != mirror_after:
-            raise SyncError(f'После push remote не совпадает с зеркалом: {remote_after} != {mirror_after}')
-        pushed = True
-    elif no_remote:
-        remote_after = remote_before
+            notes.append(f'commit {sha[:12]} -> {new_sha[:12]}')
+
+        mirror_after = rev_parse(mirror, 'HEAD')
+        platform_fp = tree_fingerprint(platform, platform_head)
+        mirror_fp = tree_fingerprint(mirror, mirror_after)
+        if platform_fp.digest != mirror_fp.digest:
+            differing = platform_fp.difference(mirror_fp)
+            preview = ', '.join(differing[:8])
+            raise SyncError(f'Дерево зеркала не совпало с platform HEAD после переноса: {preview}')
+        notes.append(f'tree parity verified: {len(platform_fp.entries)} файлов')
+
+        if not no_push and not no_remote:
+            current_remote = ls_remote_head(url, branch_name)
+            if current_remote != remote_before:
+                raise SyncError(
+                    f'Remote изменился во время синхронизации ({remote_before} -> {current_remote}); push отменён'
+                )
+            try:
+                git_output(
+                    mirror,
+                    ['push', '--porcelain', url, f'HEAD:refs/heads/{branch_name}'],
+                    network=True,
+                    timeout=600.0,
+                )
+            except GitError as exc:
+                raise SyncError(f'git push не выполнен: {exc}') from exc
+            remote_after = ls_remote_head(url, branch_name)
+            if remote_after != mirror_after:
+                raise SyncError(f'После push remote не совпадает с зеркалом: {remote_after} != {mirror_after}')
+            pushed = True
+        elif no_remote:
+            remote_after = remote_before
+    except (GitError, SyncError) as exc:
+        # Неудачный commit/push не должен оставлять зеркало впереди remote:
+        # откат делает повторный запуск безопасным без ручного reset --hard.
+        with contextlib.suppress(Exception):
+            reset_mirror_to(mirror, rollback_head)
+        raise SyncError(f'{exc}; зеркало откатано к {rollback_head[:12]}') from exc
 
     return MirrorResult(
         platform_repo=str(platform),

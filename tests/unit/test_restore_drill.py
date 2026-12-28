@@ -19,6 +19,7 @@ from scripts.db.restore_drill import (
     _ensure_source_ready,
     _parse_args,
     _require_distinct_databases,
+    _resolve_pg_client_container,
     _run,
     _run_script,
     _sanitize_message,
@@ -160,6 +161,47 @@ def test_shell_step_runs_from_repository_root(monkeypatch: pytest.MonkeyPatch) -
 
     assert captured['cwd'] == ROOT
     assert captured['argv'] == (['sh', 'scripts/db/db_backup.sh'],)
+
+
+def test_resolve_pg_client_container_uses_explicit_or_compose_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Явный контейнер не переопределяется; иначе берётся id сервиса `db`."""
+    monkeypatch.setenv('SISYPHUS_PG_CLIENT_CONTAINER', 'explicit-client')
+    assert _resolve_pg_client_container() == 'explicit-client'
+
+    monkeypatch.delenv('SISYPHUS_PG_CLIENT_CONTAINER')
+    monkeypatch.delenv('SISYPHUS_RESTORE_DRILL_NO_PG_CLIENT', raising=False)
+    captured: dict[str, object] = {}
+
+    def _fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured['argv'] = args[0]
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(args=['docker'], returncode=0, stdout='container-id\n', stderr='')
+
+    def _fake_which(name: str) -> str | None:
+        if name in {'docker', 'docker.exe'}:
+            return name
+        return None
+
+    monkeypatch.setattr('scripts.db.restore_drill.shutil.which', _fake_which)
+    monkeypatch.setattr('scripts.db.restore_drill.subprocess.run', _fake_run)
+
+    assert _resolve_pg_client_container() == 'container-id'
+    assert captured['cwd'] == ROOT
+    argv = captured['argv']
+    assert isinstance(argv, list)
+    assert 'compose' in argv
+    assert argv[-3:] == ['ps', '-q', 'db']
+
+
+def test_resolve_pg_client_container_opt_out_and_missing_docker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt-out и отсутствие docker не роняют drill: остаётся host-клиент."""
+    monkeypatch.delenv('SISYPHUS_PG_CLIENT_CONTAINER', raising=False)
+    monkeypatch.setenv('SISYPHUS_RESTORE_DRILL_NO_PG_CLIENT', '1')
+    assert _resolve_pg_client_container() == ''
+
+    monkeypatch.delenv('SISYPHUS_RESTORE_DRILL_NO_PG_CLIENT')
+    monkeypatch.setattr('scripts.db.restore_drill.shutil.which', lambda name: None)
+    assert _resolve_pg_client_container() == ''
 
 
 def test_build_report_rejects_failed_check() -> None:

@@ -6,7 +6,7 @@ import subprocess
 from typing import TYPE_CHECKING
 
 import pytest
-from devtools.sync.errors import SyncConfigError
+from devtools.sync.errors import SyncConfigError, SyncError
 from devtools.sync.gitutil import (
     commit_info,
     find_git,
@@ -287,3 +287,111 @@ def test_run_mirror_ignores_crlf_noise_and_allows_dirty_when_requested(tmp_path:
 
     assert result.verified is True
     assert any('CRLF-шум' in note for note in result.notes)
+
+
+def test_run_mirror_preflight_rejects_secret_and_crlf_before_writing(tmp_path: Path) -> None:
+    rules, platform, mirror, remote, base, mirror_base, _first, _second = _mirror_env(tmp_path)
+    state = make_state(
+        source_common_base=base,
+        source_local=base,
+        source_remote=base,
+        platform_previous=base,
+        platform_synced=base,
+        platform_mirror=mirror_base,
+    )
+    token = 'xoxb-' + '123456789012-' + 'abcdefghijklmnop'
+    commit_files(platform, {'tests/test_leak.py': f'TOKEN = "{token}"\n'}, 'feat: leak')
+    with pytest.raises(SyncConfigError, match='секрет'):
+        run_mirror(
+            rules,
+            state,
+            platform_repo=platform,
+            mirror_repo=mirror,
+            remote_url=remote.as_uri(),
+            branch='main',
+        )
+    assert git(mirror, 'rev-parse', 'HEAD').strip() == mirror_base
+    assert ls_remote_head(remote.as_uri(), 'main') == mirror_base
+
+    commit_files(platform, {'tests/test_leak.py': None, 'docs/crlf.md': b'line\r\n'}, 'docs: crlf')
+    with pytest.raises(SyncConfigError, match='CRLF'):
+        run_mirror(
+            rules,
+            state,
+            platform_repo=platform,
+            mirror_repo=mirror,
+            remote_url=remote.as_uri(),
+            branch='main',
+        )
+    assert git(mirror, 'rev-parse', 'HEAD').strip() == mirror_base
+
+
+def test_run_mirror_rolls_back_failed_push_and_retries(tmp_path: Path) -> None:
+    rules, platform, mirror, remote, base, mirror_base, _first, _second = _mirror_env(tmp_path)
+    state = make_state(
+        source_common_base=base,
+        source_local=base,
+        source_remote=base,
+        platform_previous=base,
+        platform_synced=base,
+        platform_mirror=mirror_base,
+    )
+    hook = remote / 'hooks' / 'pre-receive'
+    hook.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+    hook.chmod(0o755)
+
+    with pytest.raises(SyncError, match='откатано'):
+        run_mirror(
+            rules,
+            state,
+            platform_repo=platform,
+            mirror_repo=mirror,
+            remote_url=remote.as_uri(),
+            branch='main',
+        )
+    assert git(mirror, 'rev-parse', 'HEAD').strip() == mirror_base
+    assert ls_remote_head(remote.as_uri(), 'main') == mirror_base
+    assert working_tree_state(mirror).clean
+
+    hook.unlink()
+    retry = run_mirror(
+        rules,
+        state,
+        platform_repo=platform,
+        mirror_repo=mirror,
+        remote_url=remote.as_uri(),
+        branch='main',
+    )
+    assert retry.pushed is True
+    assert retry.remote_after == retry.mirror_after
+    assert tree_fingerprint(platform, retry.platform_head).digest == tree_fingerprint(mirror, retry.mirror_after).digest
+
+
+def test_run_mirror_realigns_stale_ahead_mirror_to_remote(tmp_path: Path) -> None:
+    rules, platform, mirror, remote, base, mirror_base, _first, _second = _mirror_env(tmp_path)
+    state = make_state(
+        source_common_base=base,
+        source_local=base,
+        source_remote=base,
+        platform_previous=base,
+        platform_synced=base,
+        platform_mirror=mirror_base,
+    )
+    commit_files(mirror, {'stale.txt': 'from failed push\n'}, 'stale snapshot')
+    assert git(mirror, 'rev-parse', 'HEAD').strip() != mirror_base
+
+    result = run_mirror(
+        rules,
+        state,
+        platform_repo=platform,
+        mirror_repo=mirror,
+        remote_url=remote.as_uri(),
+        branch='main',
+    )
+
+    assert result.pushed is True
+    assert any('откат к remote' in note or 'fast-forward' in note for note in result.notes)
+    assert result.remote_after == result.mirror_after
+    assert (
+        tree_fingerprint(platform, result.platform_head).digest == tree_fingerprint(mirror, result.mirror_after).digest
+    )

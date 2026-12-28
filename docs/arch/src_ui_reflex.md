@@ -2020,6 +2020,11 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
   история → лайк ответа → шаринг (read-only вкладка, истечение и продление,
   отзыв ссылки). Пропуск без PostgreSQL/миграций, при чужом worker'е или занятом
   порте 8913; `make test-ui` передаёт `--require-ui`, где skip = fail.
+  При свежем `.web/build/client/index.html` стек стартует через
+  `src.ui_reflex.run --prebuilt` (без повторного production build),
+  `SISYPHUS_E2E_REBUILD=1` форсирует сборку, `make test-ui TARGET=...` сужает
+  прогон. Лог сервера пишется в `.ui_tests/e2e-server.log`, а упавшие сценарии
+  сохраняют скриншот/URL/console-ошибки в `.ui_tests/failures/`.
 
 ## Deep links: URL как адресуемое состояние
 

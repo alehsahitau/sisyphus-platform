@@ -17,7 +17,7 @@ from devtools.sync.gitutil import git_output, object_exists, rev_parse
 from devtools.sync.models import Finding
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
 __all__ = [
@@ -280,11 +280,18 @@ def _scan_source_file(  # noqa: C901 - набор независимых SQL-п�
     return findings
 
 
-def check_source(source: TextSource, schema: PlatformSchema) -> list[Finding]:
+def check_source(
+    source: TextSource,
+    schema: PlatformSchema,
+    *,
+    is_excluded: Callable[[str], object] | None = None,
+) -> list[Finding]:
     """Проверить один источник SQL на отсутствующие сущности платформы."""
     findings: list[Finding] = []
     label_ref = '' if source.label == 'snapshot' else source.label
     for path in source.paths():
+        if is_excluded is not None and is_excluded(path) is not None:
+            continue
         try:
             text = source.read(path)
         except OSError, GitError:
@@ -308,14 +315,24 @@ def check_sources(
     *,
     platform_root: Path,
     sources: Sequence[TextSource],
+    is_excluded: Callable[[str], object] | None = None,
 ) -> DbCheckReport:
-    """Собрать отчёт db-check по одному или нескольким источникам."""
+    """Собрать отчёт db-check по одному или нескольким источникам.
+
+    `is_excluded` отсекает пути, исключённые из синка (`sync_rules.toml`):
+    иначе `db-check --check` по сырому source-ref краснеет на продуктовых
+    таблицах, которых в платформе нет по плану.
+    """
     schema = collect_platform_schema(platform_root)
     all_findings: list[Finding] = []
     source_zones: set[str] = set()
+    excluded_files = 0
     for source in sources:
-        all_findings.extend(check_source(source, schema))
+        all_findings.extend(check_source(source, schema, is_excluded=is_excluded))
         for path in source.paths():
+            if is_excluded is not None and is_excluded(path) is not None:
+                excluded_files += 1
+                continue
             if not path.endswith('060_retention_lag.sql'):
                 continue
             try:
@@ -333,6 +350,7 @@ def check_sources(
             'platform_functions': len(schema.functions),
             'platform_zones': len(schema.zones),
             'platform_files': schema.files_scanned,
+            'excluded_files': excluded_files,
             'findings': len(all_findings),
         },
     )

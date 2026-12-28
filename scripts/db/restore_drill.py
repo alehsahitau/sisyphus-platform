@@ -550,6 +550,48 @@ def _build_report(
     }
 
 
+def _resolve_pg_client_container() -> str:
+    """Найти контейнер PostgreSQL 16 для pg_dump/pg_restore локально.
+
+    В CI `SISYPHUS_PG_CLIENT_CONTAINER` задан явно. Локально тот же клиент
+    берётся из работающего compose-сервиса `db`: его мажорная версия совпадает
+    с сервером, иначе host `pg_dump` 18 против PG16 ломает restore.
+    """
+    explicit = os.getenv('SISYPHUS_PG_CLIENT_CONTAINER', '').strip()
+    if explicit:
+        return explicit
+    if os.getenv('SISYPHUS_RESTORE_DRILL_NO_PG_CLIENT', '').strip().lower() in {'1', 'true', 'yes'}:
+        return ''
+    docker_bin = ''
+    if sys.platform == 'win32':
+        docker_bin = shutil.which('docker.exe') or ''
+    docker_bin = docker_bin or shutil.which('docker') or ''
+    if not docker_bin:
+        return ''
+    command = [docker_bin, 'compose']
+    env_file = ROOT / 'environment' / '.env.local'
+    if env_file.is_file():
+        command.extend(['--env-file', str(env_file)])
+    command.extend(['ps', '-q', 'db'])
+    try:
+        completed = subprocess.run(  # noqa: S603 - фиксированный argv
+            command,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            check=False,
+            timeout=15,
+        )
+    except OSError, subprocess.SubprocessError:
+        return ''
+    if completed.returncode != 0:
+        return ''
+    ids = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    return ids[0] if ids else ''
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Разобрать параметры drill."""
     parser = argparse.ArgumentParser(description='Restore drill: backup → отдельная БД → release → replay')
@@ -639,6 +681,10 @@ def _run(args: argparse.Namespace) -> dict[str, object]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Запустить drill и напечатать отчёт."""
     load_env_file()
+    if not os.getenv('SISYPHUS_PG_CLIENT_CONTAINER', '').strip():
+        resolved = _resolve_pg_client_container()
+        if resolved:
+            os.environ['SISYPHUS_PG_CLIENT_CONTAINER'] = resolved
     try:
         report = _run(_parse_args(argv))
     except DrillConfigError as exc:

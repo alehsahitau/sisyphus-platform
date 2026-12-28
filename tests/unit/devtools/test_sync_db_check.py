@@ -121,6 +121,32 @@ def test_check_sources_reports_missing_entities_and_platform_zones(tmp_path: Pat
     assert stats['platform_files'] == 2
 
 
+def test_check_sources_skips_excluded_paths(tmp_path: Path) -> None:
+    platform = _platform_db(tmp_path)
+    snapshot = tmp_path / 'snapshot'
+    migrations = snapshot / 'db' / 'migrations'
+    migrations.mkdir(parents=True)
+    (migrations / '010_product.sql').write_text('SELECT * FROM app.product_only;\n', encoding='utf-8')
+    (migrations / '020_platform.sql').write_text('SELECT * FROM app.runs;\n', encoding='utf-8')
+    source = DirTextSource(snapshot, label='snapshot:filtered')
+
+    excluded_paths: list[str] = []
+
+    def exclude(path: str) -> object | None:
+        if path.endswith('010_product.sql'):
+            excluded_paths.append(path)
+            return object()
+        return None
+
+    report = check_sources(platform_root=platform, sources=[source], is_excluded=exclude)
+
+    assert report.findings == ()
+    assert set(excluded_paths) == {'db/migrations/010_product.sql'}
+    stats = report.as_dict()['stats']
+    assert isinstance(stats, dict)
+    assert stats['excluded_files'] == 1
+
+
 def test_git_text_source_reads_commit_and_missing_ref_raises(tmp_path: Path) -> None:
     repo = init_repo(tmp_path / 'source')
     sha = commit_files(
