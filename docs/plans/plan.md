@@ -14,6 +14,12 @@ resume после HITL), файловая память S3 (opt-in, курато�
 Drawer (`GET /api/v1/citations/detail`), HITL 2.0 (причина отклонения,
 история решений и квитанции), переписывание последней реплики в новую ветку,
 черновики по разговорам и постоянная колонка истории на широких экранах.
+Durable async-саб-агенты (`app.subagent_tasks`/`app.subagent_task_inputs`,
+фоновые задачи с доставкой результата и continuation, sandbox task scope и
+квоты), generic pre-action review до HITL, ручное сжатие `/compact [focus]` и
+инспектор контекста, activity redesign, вложения чата (`composer_attach`),
+автоматизации/входящие webhooks, Plotly-графики и memory-only citations
+составляют текущий платформенный контур; синхронное делегирование удалено.
 Prebuilt-фронтенд с manifest свежести используется `make up`/E2E; Docker и
 `make reflex-run` остаются на legacy `reflex run --env prod`. Прикладные домены
 исходного продукта, не входящие в платформу, удалены при выносе движка —
@@ -54,11 +60,66 @@ ruff 0.17.8 (target `py314`, расширен на `RSE/ISC/PTH/G`); type-check 
 отдельно для локального `autostart`). Политика размера модулей —
 1000 строк (`scripts/quality/module_size.py --check`, `MONOLITHS` пуст).
 
+## Решение: durable async-саб-агенты и generic-контур
+
+В платформе реализован generic-контур с durable async-саб-агентами без
+продуктовых доменов и экранов:
+
+- **Durable async-саб-агенты.** `AsyncSubAgentSpec`/`DurableSubAgentMiddleware`,
+  `application/subagent_tasks/**`, `domain/subagent_task.py`,
+  persistence `subagent_tasks/**` (PostgreSQL-репозиторий и checkpoint-адаптер),
+  `bootstrap/factories/subagent_tasks.py`, `SubagentTasksConfig`
+  (`SUBAGENT_TASKS_*`), миграция `357_subagent_tasks` (после
+  `355_message_metadata`): `app.subagent_tasks`/`app.subagent_task_inputs`,
+  CHECK `conversations_kind`/`runs_execution_class`/`notifications_*`;
+  `db/catalog.toml`, `account_data_registry` и seed удаления аккаунта
+  обновлены; `app.subagent_tasks`/`app.subagent_task_inputs` описаны в
+  `security.md` и `src_infrastructure_persistence.md`. Контракт —
+  [ADR](adr_async_subagents.md), [спецификация](../arch/src_application_subagent_tasks.md).
+- **Удаление sync-делегирования.** Удалены `agents/subagents.py`,
+  `delegation_events.py`, `middlewares/subagents.py`, `SubAgentSpec`,
+  `DelegationSection`, `subagent_mode`, `general_purpose_subagent`,
+  `subagent_capabilities`/`subagent_recursion_limit`/`max_subagent_depth`,
+  `[subagent_prompts]` и sync-ветки `factory`/`registry`/bootstrap/wrappers.
+  `HarnessProfile` всегда выключает `general_purpose_subagent`; contract-тест
+  `tests/contract/test_sync_subagents_disabled.py` фиксирует отсутствие
+  `task`/`task_*`. Legacy `delegation.*`, `origin_subagent` и чтение старых
+  журналов сохранены; `delegation.interrupt` переведён в `reserved` без
+  producer.
+- **Pre-action review и context/compaction.** Generic
+  `PreActionReviewMiddleware`/`PreActionReviewerSpec` в `awrap_model_call` до
+  HITL с изолированным ревьюером, `ReviewReport`, привязкой вердикта к
+  `tool_call_id`/отпечатку и `evidence.review`; платформенные спеки ревьюера по
+  умолчанию не подключают. Ручное сжатие `/compact [focus]`, безопасная граница,
+  `UsageLedger.latest_context`, `run.terminal.context` и инспектор из трёх
+  вкладок (план с RU `plan_progress`, действия, параметры/контекст).
+- **UI/API и контент.** Activity redesign (безопасные превью, `<details>`,
+  выборка 3 строк, live-region), док фоновых задач и `background_tasks` во
+  view, вложения черновика (generic `txt/md/csv/docx/pdf`, `composer_attach=on`),
+  входящие webhooks и секция автоматизаций, Plotly fenced charts, SSE
+  `GET /runs/{id}/stream`, sharing flag, `Scenario`/секции Today; citations
+  остаются memory-only, share не раскрывает metadata/citations.
+- **Sandbox hardening и MCP.** Docker/E2B posture, TTL/квоты, `task_scope`/
+  `workspace_guard`, readiness/CLI `sandbox_ops.py`, fail-closed production;
+  MCP pass-by-reference для больших read-only ответов (`MCPResultStore`,
+  process-local TTL/лимиты).
+- **Проверки.** Воркерами выполнены scoped unit/contract/docs-registry и
+  типизация; финальные `make check`, отдельная PostgreSQL-БД, E2E и CI —
+  задачи оркестратора после интеграции `OPEN`.
+- **Открытые остатки.** Production-готовность sandbox остаётся
+  fail-closed (нужны выделенный rootless/remote daemon, OCI runtime с изоляцией
+  ядра, квота диска volume и решение по E2B); live-паритет async-делегирования
+  и quality pre-action review требуют прогона на живом провайдере; вложения
+  поддерживают только текстовые/документные форматы (vision-путь не
+  подтверждён); визуальные E2E-baselines переснимаются на платформенном UI
+  отдельным прогоном.
+
 ## Решения 2026-12-28: синк Sisyphus W0–W7 (generic-возможности)
 
-В платформу перенесены только платформенные части волны W0–W7 и security/perf
-среза `051bae45`; продуктовые экраны, сущности и модули исключены правилами
-`devtools/sync/sync_rules.toml`. Закрыто и зафиксировано в коде/тестах/доках:
+В платформе реализованы только платформенные части волны W0–W7 и
+security/perf-улучшения; продуктовые экраны, сущности и модули исключены
+правилами `devtools/sync/sync_rules.toml`. Закрыто и зафиксировано в
+коде/тестах/доках:
 
 - **Prebuilt-фронтенд и manifest (P0-2).** `runtime/prebuilt.py`: content-
   fingerprint явных frontend-входов (`src/ui_reflex/**`, `assets/**`,
@@ -342,13 +403,11 @@ HA UI (масштабирование). Single-replica UI — принятое �
 - **Потеря финала при полной недоступности БД.** Наблюдаемость есть: ERROR-лог
   «финальный ответ не сохранён» с `run_id`. Durable-outbox не реализован;
   триггер — требование durable-сохранности финала; история аудита — в git.
-- **Два переключателя `general_purpose_subagent` — формулировка уточнена
-  (сверка 2026-12-14).** deepagents 0.7.49 читает harness-поле
-  (`graph.py:898-916`), поэтому «никто не читает» неверно; риск реален в
-  другом: два пути включения дают разные графы (capability — спека с нашими
-  middleware, harness — дефолтный стек deepagents), в поставке оба выключены.
-  Критерий прежний: один источник истины; harness-поле удалено либо связано
-  `check_invariants()`, contract-тест запрещает второго владельца.
+- **`general_purpose_subagent` закрыт (2026-12-30).** Синхронное делегирование
+  удалено: capability/harness-переключатель и `task`-саб-агент больше не
+  существуют, `HarnessProfile` всегда собирается с
+  `general_purpose_subagent.enabled=False`; contract-тест
+  `tests/contract/test_sync_subagents_disabled.py` запрещает возврат sync API.
 - **Структура `docs/`.** Два решения из аудита документации 2026-11-15: статус
   `docs/audit/*` (архив закрытых циклов или рабочий документ) и разделение
   `docs/arch/deployment.md` на контракт (топология, роли, TLS) и runbook
@@ -426,7 +485,7 @@ HA UI (масштабирование). Single-replica UI — принятое �
   после отрицательного теста: мутации отклоняются сервером или правами, а не
   инструкцией клиенту. Плюс метрики пилота (ручные шаги до воспроизведения,
   доля задач с регрессией, конфликты окружения).
-- **Аудит PR #8: остатки.** Закрытые I-04 (гонка `seq`) и I-08 (две схемы
+- **Аудит: остатки.** Закрытые I-04 (гонка `seq`) и I-08 (две схемы
   checkpoint) подтверждены тестами; `F-14` — закрыт (сверка 2026-12-07): в
   запуск идут только токены активных серверов с подтверждённым инструментом
   и ключ выбранного LLM-провайдера, regression
@@ -465,9 +524,8 @@ HA UI (масштабирование). Single-replica UI — принятое �
 
 #### Агентное ядро: что осталось
 
-- **`build_declarative_subagents`** не используется фабрикой (только тест):
-  native-режим собирает `CompiledSubAgent`. Решить — удалить или перевести
-  `subagent_mode='native'` на декларативные спеки.
+- **`build_declarative_subagents` удалён (2026-12-30)** вместе с sync-слоем;
+  async-воркеры описываются `AsyncSubAgentSpec` и исполняются durable-запусками.
 - **Prompt management — подключён.** `PromptRegistry` и
   `prompt_trace_context` используются сборкой агентов; версия md-шаблона
   попадает в спан (`prompt.name`/`prompt.version`) и `log_context`.
@@ -599,11 +657,14 @@ HA UI (масштабирование). Single-replica UI — принятое �
 
 - **Agent runtime.** `AgentRuntimeConfig.checkpoint_durability` (`async` по
   умолчанию, `sync`/`exit` явно) пробрасывается во все вызовы графа; ошибка
-  записи checkpoint не даёт `completed`/`awaiting_decision`. Run-scoped
-  `UsageLedger` включает токены субагентов в `run.terminal.usage`, `RunMetrics`
-  и `max_total_tokens`. Для стоимости субагентов с иным provider/model
-  подготовлен каркас per-model buckets/`price_hook` — расчёт стоимости остаётся
-  осознанным WIP; токены уже учитываются.
+  записи checkpoint не даёт `completed`/`awaiting_decision`, а агенты с
+  async-делегированием требуют `sync`. Run-scoped `UsageLedger` включает токены
+  pre-action ревьюера в `run.terminal.usage`, `RunMetrics` и `max_total_tokens`,
+  а `latest_context`/`run.terminal.context` хранит последнюю оценку контекста
+  корневой модели. Async-воркеры — отдельные durable-запуски: их расход
+  остаётся в метриках дочернего запуска и агрегируется по `root_run_id`; для
+  стоимости ревьюера/воркеров с иным provider/model каркас per-model
+  buckets/`price_hook` — WIP, токены учитываются.
 - **Наблюдаемость.** UI поднимает tracing в lifespan (fail-open при
   `PHOENIX_REQUIRED=false`); accept-спан сохраняет W3C `traceparent` в
   `app.runs.trace_parent` (миграция `300`), worker-спаны `execute`/`finalize` —
@@ -637,7 +698,7 @@ HA UI (масштабирование). Single-replica UI — принятое �
   до соединения).
 
 
-### Документация и контекст (сверка 2026-11-29, снимок 60e2605)
+### Документация и контекст (сверка 2026-11-29)
 
 - **F-6: дубли `AGENTS.md` ↔ skills ↔ `docs/`.** Сверка 2026-12-05: реестр
   `docs/audit/` сведён в [индекс](../audit/README.md) «текущие / статусы /
@@ -826,17 +887,16 @@ J3a `3c26c2f`, J3b `3dc0c17`, J4 `23a2e16`, J5 `ea79d2a` (+ visual
 (MISTRAL_API_KEY); `_capture_ui.py` — ручной helper отстаёт от
 details-механики.
 
-Решения владельца по оспоренным пунктам: welcome `align='end'` и скрепка
-`SOON` — оставить; слияние шапок — отложено; план `todos` — вкладка
-инспектора; чип «Контекст» — поповер в чате; квитанция HITL — журнальная
-(`approval.resolved`) + локализация текстов.
+Решения владельца по оспоренным пунктам: welcome `align='end'` — оставить;
+скрепка с 2026-12-30 работает как generic-вложения (`composer_attach=on`);
+слияние шапок — отложено; план `todos` — вкладка инспектора («План / Действия /
+Параметры», RU `plan_progress`); чип «Контекст» — поповер в чате; квитанция
+HITL — журнальная (`approval.resolved`) + локализация текстов.
 
-- **J1 (закрыт: ревью `accept`). Делегации `task_<name>`:** регистрация в проекции
-  только при `name == 'task'` (`projection.py:48,301,414`) — в дефолтном
-  `subagent_mode='tools'` события `delegation.*` не эмитятся и
-  `subagent_card` мёртв. Фикс: префикс `task_`, имя субагента из суффикса;
-  native-режим без изменений; ограничение для кастомных `tool_name`
-  задокументировать.
+- **J1 (закрыт; с 2026-12-30 — legacy):** префикс `task_` и события
+  `delegation.*` сохранены только для чтения старых журналов; синхронное
+  делегирование и `task`/`task_*` удалены из графов, фоновые задачи идут через
+  `*_async_task` и карточки `background_tasks`.
 - **J2. Честный тон и подписи:** ошибки HITL/resume наследуют прошлый тон
   (`hitl.py:82-141` без `notice_kind`; `follow.py:197-220`);
   `notice(..., live='polite')` (`components.py:1242,1438`) даёт
@@ -844,21 +904,11 @@ details-механики.
   обрезанных `model_notice`/`detail`/заголовка разговора; нейтральная
   пилюля «Параметры» с живой подписью «модель · рассуждения»; видимое
   состояние `deciding`.
-- **J3 (закрыт частично: J3a, ревью `accept`). Читаемость карточки субагента
-  и тактильность:** срез `[-_MAX_CARD_TEXT:]` отрубал начало отчёта —
-  теперь голова сохраняется с локализованным маркером усечения; `h1–h6`
-  нормализованы в `design/markdown.py`; CSS-отклик `[data-copied]` и
-  тултип «Скопировано» работают (лейбл — data-атрибут из Python, паттерн
-  `mic.js`). **Остаток J3b (владелец — чужой `components.py`):** рендер
-  карточки субагента через `rx.markdown` вместо `pre-wrap`; кнопка «Вниз»
-  при откреплении скролла (монтирование и лейблы в чужом файле);
-  полировка таймера повторного копирования (pre-existing).
-- **J4. Постоянный след шагов по ходам:** `start_turn` сбрасывает
-  активность (`projection/chat.py:372`), reload строит ленту только из
-  сообщений (`state.py:503-507`), «История» теряет `DELEGATION_*` и
-  `DELEGATION_INTERRUPT` (`run_activity_view`, фильтр `TOOL_*`) —
-  включает пункт «След завершённого запуска в чате» выше; раскрытие групп
-  шагов независимо.
+- **J3/J4 (закрыты, 2026-12-30 — activity redesign):** строки шагов получили
+  безопасные превью без JSON/ID/длительности, группы `<details>` стартуют
+  свёрнутыми, выборка 3 строк с ленивым полным следом; `legacy delegation.*`
+  читается в «Истории»/проекции, а новые фоновые задачи показываются
+  карточками `background_tasks`.
 - **J5. Продуктовые агенты в чате:** выбор агента на welcome и привязка
   стартеров строятся из платформенных `DEFAULT_PRODUCT_SPECS` (`assistant`;
   `support_assistant` — по флагу) вместо мёртвых `ui_starter_*`; серверный
@@ -879,9 +929,9 @@ details-механики.
   в настройки; решение владельца: заменить на поповер подтверждённых объектов
   с перечитыванием при открытии и чипом-подсказкой черновика).
 - **J9. План `todos` — вкладка инспектора:** убрать блок с потолка ленты
-  (`components.py:1157-1171`), вкладка «План» рядом с
-  «Контекст/Действия/Параметры», семантические статусы вместо
-  одноцветных бейджей.
+  (`components.py:1157-1171`), вкладка «План» рядом с «Действиями» и
+  «Параметрами»; семантические статусы вместо одноцветных бейджей; RU-сводка
+  `Готово {done} из {total} шагов` (`plan_progress`).
 
 Обновление 2026-12-28: HITL 2.0 (причина отклонения и история решений) и
 переписывание последней реплики включены в срез; сворачиваемый инспектор-drawer
@@ -898,7 +948,7 @@ LISTEN/NOTIFY: эмиссия сигналов и UI-слушатель (`runtim
 честный `degraded` и polling fallback. Детали замера и команды — раздел
 «Решения 2026-12-28» и [src_ui_reflex](../arch/src_ui_reflex.md).
 
-### Screening v1 (decision-model): решения и техдолг (реализация 2026-12-14, снимок cb6f173)
+### Screening v1 (decision-model): решения и техдолг (реализация 2026-12-14)
 
 Jev-подобный вероятностный слой называется `screening`: имя `decision` занято
 HITL (`app.decisions`, `application/approvals/dto.py::Decision`). План фаз 0–2
@@ -939,11 +989,10 @@ HITL (`app.decisions`, `application/approvals/dto.py::Decision`). План фа�
 Не задача, а зафиксированная идея: возвращаться к ней только вместе с выбором
 продуктовой модели, а не «потому что можем».
 
-- **Async-субагенты.** Streaming, reasoning и HITL субагентов реализованы;
-  фоновый async-режим (`background_task`/`AsyncSubAgent`) отложен: требует
-  Agent Protocol server или отдельного ADR о параллельном исполнении и
-  восстановлении. Возвращаться только при реальной потребности в фоновых
-  субагентах.
+- **Async-субагенты — реализовано 2026-12-30.** Решение и последствия —
+  [ADR async subagents](adr_async_subagents.md); sync-делегирование удалено,
+  остаются rollout-флаги `SUBAGENT_TASKS_ENABLED`/`SUBAGENT_TASKS_AUTO_WAKE` и
+  production-наблюдение.
 - **Использование оценок ответов.** Лайк/дизлайк уже хранится по паре
   `(conversation_id, run_id)` и не меняет ответ, данные и run. Дальше — продуктовое
   решение: агрегаты для evals, выгрузка, влияние на промпты или отказ от
@@ -954,14 +1003,11 @@ HITL (`app.decisions`, `application/approvals/dto.py::Decision`). План фа�
 Проверено по коду на момент закрытия; сюда перенесено только то, что осталось
 открытым и не является дефектом.
 
-- **Вложение файла в ход чата.** Кнопки скрепки и микрофона стоят в
-  композере и управляются tri-state флагами `FeatureConfig` (`composer_attach`,
-  `composer_mic`): `composer_mic=on` — голос уже работает локально
-  (`faster-whisper` на CPU, аудио не сохраняется, текст вставляется в поле до
-  отправки), а `composer_attach=soon` — скрепка неактивна. Скрепке нужен
-  продуктовый контракт «файл как контекст хода»: `app.*` не содержит вложений,
-  а загрузка документа меняет пользовательские данные и вложением не является.
-  Поэтому `on` включать нельзя до появления контракта (сверка 2026-12-15).
+- **Вложение файла в ход чата — реализовано 2026-12-30.** Generic-вложения
+  (`txt/md/csv/docx/pdf`) с лимитами и безопасным извлечением, `composer_attach=on`;
+  текст передаётся в ход как маркированные недоверенные блоки, сырые байты не
+  попадают в события, `rx.State` хранит только превью/текст черновика. Открыто
+  production-наблюдение и отдельная vision-ветка (изображения отклоняются).
 - **Модель для целей.** `StartGoalUseCase` принимает только `goal_id`/`prompt`:
   цель всегда идёт на провайдера поставки, выбор модели из чата не
   пробрасывается. Нужно решение: передавать `model`/`provider` (сервер сам
@@ -1105,9 +1151,10 @@ restore-drill order, `module_size`, devtools.sync, 3 вкладки инспек
 
 Системные промпты живут в `src/agent_core/prompts/system/*.md`
 (frontmatter `name/version/description`, loader fail-closed) и подключаются
-спеками (`AgentSpec.system_prompt`/`SubAgentSpec.system_prompt`);
-`PromptRegistry` и `SkillsMiddleware` — канал доставки. Открытые хвосты,
-каждый с триггером:
+спеками (`AgentSpec.system_prompt`/`AsyncSubAgentSpec.system_prompt`/
+`PreActionReviewerSpec.system_prompt`); `PromptRegistry` (включая
+`async_subagents.rules`) и `SkillsMiddleware` — канал доставки. Открытые
+хвосты, каждый с триггером:
 
 - **Метаданные агентов.** `ui_label`/`ui_starter_label`/`ui_starter_message`
   читает composition root `product_agent_options` для каталога и подписей
@@ -1244,11 +1291,13 @@ production-значения — release gate, synthetic нельзя экстр�
 - **Правила:** regression-first (сначала падающий тест), детерминизм (фейки,
   `httpx.MockTransport`, без платных API), зеркалирование модулей в тестах,
   не пинить версии пакетов.
-- **Ключевые зоны:** `tests/unit/agent_core/` (middleware, бюджеты, субагенты),
-  `tests/unit/test_run_executor.py` (stream, HITL, usage/cost, goal-predicate),
-  `tests/unit/application/` (runs, worker, HITL, queries),
-  `tests/unit/ui_reflex/` (проекции, state, follower), `tests/contract/`
-  (границы слоёв), `tests/integration/` (PostgreSQL), `tests/e2e/`.
+- **Ключевые зоны:** `tests/unit/agent_core/` (middleware, бюджеты, async-воркеры,
+  pre-action review, compaction), `tests/unit/test_run_executor.py` (stream,
+  HITL, usage/cost, context), `tests/unit/application/` (runs, worker, HITL,
+  queries, storage), `tests/unit/ui_reflex/` (проекции, activity, background
+  tasks, state, follower), `tests/contract/` (границы слоёв,
+  `test_sync_subagents_disabled.py`, visibility matrix, docs registry),
+  `tests/integration/` (PostgreSQL, `test_postgres_subagent_*.py`), `tests/e2e/`.
 
 Остаток проверок (подтверждён на `d1d1b58`):
 
@@ -1411,7 +1460,8 @@ production-значения — release gate, synthetic нельзя экстр�
    Mistral, запрет tools для Codestral, `strip_think_tags`).
 2. Composition root без глобальных middleware: свежие экземпляры на агента.
 3. Privacy-guard fallback: локальная модель не уходит в облако без
-   `allow_external_fallback`; у субагента своя пара primary/fallback.
+   `allow_external_fallback`; у ревьюера и async-воркера своя пара
+   primary/fallback, чужие fallback-модели родителя не наследуются.
 4. Двухслойная защита ФС/shell (`excluded_tools` + `AgentToolPolicyMiddleware`),
    `filesystem_mode='read_only'`.
 5. Durable run-core + worker: запуск и HITL переживают рестарт, PII-вход

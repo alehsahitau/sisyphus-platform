@@ -12,26 +12,27 @@ prompts/
 ├── registry.py    # PromptTemplateSpec, PromptRegistry,
 │                  # isolate_untrusted_block, isolate_user_request,
 │                  # compose_runtime_user_prompt, prompt_trace_context,
-│                  # load_configured_subagent_prompts, default_prompt_registry
+│                  # async_subagent_rules, default_prompt_registry
 └── system/        # md-шаблоны системных промптов (источник текста)
     ├── assistant.md
     ├── support_assistant.md
     ├── research_assistant.md
     ├── memory_curator.md
     ├── skill_curator.md
+    ├── async_subagents.md
     └── subagents/workers/{code_worker,data_analyst,doc_analyst,integration_worker}.md
 ```
 
 ## Md-шаблоны системных промптов
 
 Текст системного промпта продуктового агента живёт в
-`system/<stem>.md` (субагент — `system/subagents/<parent>/<stem>.md`) и
-загружается при импорте `registry/specs.py` (продуктовые агенты) и
-`registry/workers.py` (sandbox-воркеры): `AgentSpec.system_prompt` и
-`SubAgentSpec.system_prompt` — результат `load_system_prompt(...)`.
+`system/<stem>.md` (ревьюер и async-воркеры — `system/subagents/.../<stem>.md`)
+и загружается при импорте `registry/specs.py` (продуктовые агенты) и
+`registry/workers.py` (sandbox-воркеры): `AgentSpec.system_prompt`,
+`PreActionReviewerSpec.system_prompt` и `AsyncSubAgentSpec.system_prompt` —
+результат `load_system_prompt(...)`.
 
-Контракт шаблона (fail-closed на сборке, как опечатка ключа в
-`[subagent_prompts]`):
+Контракт шаблона (fail-closed на сборке):
 
 - frontmatter обязателен: `name` (== stem файла), `version`, `description`;
 - тело непустое и возвращается как есть: системный промпт не рендерится через
@@ -54,24 +55,20 @@ md-файла с поднятием `version` в frontmatter.
 `skill_curator`): тело и версия
 берутся из `system/<stem>.md`, собственной копии текста реестр не хранит.
 
-## Промпты субагентов
+Правила фонового делегирования регистрируются отдельно под именем
+`async_subagents.rules` из `system/async_subagents.md` и выдаются
+`async_subagent_rules()`; `DurableSubAgentMiddleware` добавляет их в системный
+промпт один раз.
 
-Дефолт субагента — `SubAgentSpec.system_prompt`, загруженный из
-`system/subagents/<parent>/<stem>.md` спекой. Sandbox-воркеры
-(`registry/workers.py`) держат шаблоны в `system/subagents/workers/<stem>.md`.
-Переопределение задаётся в `[subagent_prompts]` (`config/agents.toml`) по ключу
-`<agent>/<subagent>` и регистрируется в тот же `PromptRegistry`
-(`register_subagent_prompt` / `subagent_prompt_spec` /
-`replace_subagent_prompts`). `load_configured_subagent_prompts` атомарно
-заменяет снимок override'ов (сначала валидирует все записи): ключ, удалённый
-из конфигурации при reload, исчезает, а ошибка не оставляет реестр
-полусобранным. `register_default_specs` загружает конфигурацию и отвергает
-неизвестный ключ (`DEFAULT_PRODUCT_SPECS`, пары `<agent>/<subagent>`):
-опечатка или запись на несуществующего субагента — ошибка сборки, а не тихий
-фолбэк. Переопределение попадает в `resolved_prompt_template` эффективной
-спеки, поэтому `prompt_template`, `_base_metadata` и live-спан получают
-реальные `prompt.name = <agent>/<subagent>` и `prompt.version` (`1.0.0` для
-конфигурационного текста), а не `unversioned`.
+## Промпты ревьюера и async-воркеров
+
+Промпты субагентов живут только в md-шаблонах `system/subagents/...` и
+загружаются спеками (`PreActionReviewerSpec.system_prompt`,
+`AsyncSubAgentSpec.system_prompt`). Runtime-переопределения
+`[subagent_prompts]` и методы `PromptRegistry` для них удалены вместе с
+синхронным делегированием. Промпты воркеров (`system/subagents/workers/*.md`)
+остаются каноническими md-файлами; версия и имя попадают в
+`prompt_template`/`_base_metadata` через `resolve_system_template`.
 
 Git остаётся первичным источником истины (код-ревью и тесты); Phoenix может
 использоваться как реестр версий в рантайме. Отсутствие коллектора не должно
@@ -120,7 +117,10 @@ Phoenix Evals (траектория, tool-choice, cost per success) остают
 
 `tests/unit/agent_core/test_system_prompt_loader.py` (контракт md-шаблонов:
 fail-closed, побайтовое соответствие спекам, CRLF, кэш),
-`tests/unit/agent_core/test_subagent_prompts.py` (PromptRegistry и изоляция),
+`tests/unit/agent_core/test_async_subagents.py` (правила
+`async_subagents.rules` и шаблон `system/async_subagents.md`),
+`tests/contract/test_sync_subagents_disabled.py` (удаление
+`[subagent_prompts]` и sync-делегирования),
 `tests/unit/test_run_executor.py` (`compose_runtime_user_prompt` в live-пути),
 `tests/unit/agent_core/test_prompt_trace_live_span.py`
 (`prompt.name`/`prompt.version` в спане и `log_context`).

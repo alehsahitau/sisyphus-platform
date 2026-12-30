@@ -5,7 +5,9 @@
 [README](../README.md); правила разработки, инварианты и гейты — в
 [AGENTS.md](../AGENTS.md) и локальных `AGENTS.md` каталогов.
 
-> Актуализировано: 2026-12-28 (HEAD `e5eb185`).
+> Документ описывает действующее состояние платформы: durable async subagents,
+> generic pre-action review, compaction и инспектор контекста, activity redesign,
+> вложения, автоматизации/webhooks и Plotly-графики.
 
 ## С чего начать
 
@@ -25,7 +27,9 @@
 | Веб-поиск и провайдеры поиска | [src_infrastructure_search](arch/src_infrastructure_search.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) |
 | Голосовой ввод в чате | [src_infrastructure_speech](arch/src_infrastructure_speech.md) → [src_ui_reflex](arch/src_ui_reflex.md) → `SPEECH_*` |
 | Изменить БД, миграции, retention | `db/AGENTS.md` → `db/catalog.toml` (владелец, tier, PII, retention, удаление) → [src_agent_core_persistence](arch/src_agent_core_persistence.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) |
-| Триггеры и расписания | [src_application_triggers](arch/src_application_triggers.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) → [config](arch/config.md) |
+| Триггеры, расписания и автоматизации | [src_application_triggers](arch/src_application_triggers.md) → [src_infrastructure_persistence](arch/src_infrastructure_persistence.md) → [config](arch/config.md) |
+| Фоновые задачи саб-агентов и pre-action review | [src_application_subagent_tasks](arch/src_application_subagent_tasks.md) → [src_agent_core_agents](arch/src_agent_core_agents.md) → [src_infrastructure_sandbox](arch/src_infrastructure_sandbox.md) |
+| Compaction, оценка контекста и вложения чата | [src_agent_core_agents](arch/src_agent_core_agents.md) → [src_infrastructure_agent_runtime](arch/src_infrastructure_agent_runtime.md) → [src_ui_reflex](arch/src_ui_reflex.md) |
 | Наблюдаемость и трейсинг | [src_infrastructure_observability](arch/src_infrastructure_observability.md) → [src_agent_core_agent_tracing](arch/src_agent_core_agent_tracing.md) → [config](arch/config.md) |
 | Терминальный клиент (CLI/TUI) | [sisyphus-cli](https://github.com/alehsahitau/sisyphus-cli) (отдельный репозиторий) → [view-API](arch/src_ui_reflex.md) |
 | UI: устройство адаптера | [src_ui_reflex](arch/src_ui_reflex.md) + `src/ui_reflex/AGENTS.md` |
@@ -97,7 +101,7 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_agent_core_models](arch/src_agent_core_models.md) — `ProviderProfile` → модель, кэш, конструкторы, health-check.
 - [src_agent_core_harness](arch/src_agent_core_harness.md) — `HarnessProfile`, схемы/`think`, fallback, rate limiting.
 - [src_agent_core_agent_tracing](arch/src_agent_core_agent_tracing.md) — OpenTelemetry/OpenInference → адаптеры backend'ов и приватность.
-- [src_agent_core_agents](arch/src_agent_core_agents.md) — middleware, бюджеты, ретраи, саб-агенты и HITL.
+- [src_agent_core_agents](arch/src_agent_core_agents.md) — middleware, бюджеты, ретраи, durable async-воркеры, pre-action review, compaction и HITL.
 - [src_agent_core_registry](arch/src_agent_core_registry.md) — `AgentRegistry`, ACL, `warmup`, `bind_persistence`.
 - [src_agent_core_prompts](arch/src_agent_core_prompts.md) — `PromptRegistry` и изоляция недоверенного ввода.
 - [src_agent_core_memory](arch/src_agent_core_memory.md) — продуктовая память (`library/`, 2 файла), каталог и контракт куратора.
@@ -112,10 +116,11 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_application_notifications](arch/src_application_notifications.md) — уведомления владельца: виды, порт, флаг, retention.
 - [src_application_goals](arch/src_application_goals.md) — цели: статусы, артефакт, бюджет, хранение.
 - [src_application_research_tasks](arch/src_application_research_tasks.md) — фоновые исследования: карточка 1:1 с durable-запуском, скрытый разговор, системный агент.
-- [src_application_runs](arch/src_application_runs.md) — durable run core, worker, отмена, Q1, TTL proposals.
+- [src_application_subagent_tasks](arch/src_application_subagent_tasks.md) — durable async-саб-агенты: задачи, скрытый запуск, доставка результата, sandbox task scope и уведомления.
+- [src_application_runs](arch/src_application_runs.md) — durable run core, worker, отмена, Q1, TTL proposals, очередь фоновых квот.
 - [src_application_conversations](arch/src_application_conversations.md) — state/snapshot разговора, курсорная пагинация, read-модель.
 - [src_application_tasks](arch/src_application_tasks.md) — durable task core: claim/lease, два режима владения.
-- [src_application_triggers](arch/src_application_triggers.md) — пользовательские триггеры: cron/interval/event, квота, unattended HITL, `pg_notify`.
+- [src_application_triggers](arch/src_application_triggers.md) — пользовательские триггеры: cron/interval/event, квота, unattended HITL, `pg_notify`, входящие webhook-события.
 - [worker_instances](arch/worker_instances.md) — один run-worker по умолчанию, multi-instance по флагу, locks.
 - [deployment](arch/deployment.md) — образы, PgBouncer, TLS, роли БД, бэкапы, нагрузка и приёмка.
 - [src_application_memory](arch/src_application_memory.md) — файловая память в S3 и control plane в PostgreSQL: ревизии, inbox, куратор, пользовательские скиллы и предложения куратора скиллов.
@@ -131,7 +136,7 @@ UI — только Reflex (`src/ui_reflex`).
 - [src_infrastructure_speech](arch/src_infrastructure_speech.md) — локальный STT голосового ввода (faster-whisper, int8 на CPU).
 - [screening](arch/screening.md) — pre-filter вызовов инструментов: порты, режимы `shadow`/`enforce`, egress и фазы.
 - [decision_models](arch/decision_models.md) — типизированный decision-model слой: router fail-open, auto mode fail-closed, gearshift/steer triage/fork advisor/autonomy, TypeSafe/OpenAI/Google, флаги и kill switch.
-- [src_ui_reflex](arch/src_ui_reflex.md) — чат, история, HITL, остановка, guard клиента, запуск UI + worker.
+- [src_ui_reflex](arch/src_ui_reflex.md) — чат, история, HITL, activity redesign, фоновые задачи, вложения, Plotly, инспектор из трёх вкладок, остановка, guard клиента, запуск UI + worker.
 - [src_ui_reflex_i18n](arch/src_ui_reflex_i18n.md) — локализация RU/EN: каталоги, `t()`, даты, ошибки.
 - [config](arch/config.md) — классы `BaseAppConfig`, файлы `config/*.toml`, приоритет источников.
 - [lint_policy](arch/lint_policy.md) — подавления ruff `PLC0415`/`S608`, область проверки блоков `#` и политика L1/L2/L3 `observability_lint`.
@@ -148,6 +153,7 @@ UI — только Reflex (`src/ui_reflex`).
 ## plans
 
 - [plan](plans/plan.md) — единственный источник открытых задач, долгов и операционных заметок.
+- [adr_async_subagents](plans/adr_async_subagents.md) — ADR durable async-делегирования саб-агентов через `app.runs`: контекст, решение D, последствия и сверка с деревом.
 - [goal_contract](plans/goal_contract.md) — спека `AgentGoal`: домен, выпуск, прогресс, `goal.ready` и экран реализованы; открыты фоновая проверка доступа, `paused(profile_changed)`, хук `artifact_removed`, отдельное удаление цели, e2e и вопрос `goals_enabled`.
 - [notifications](plans/notifications.md) — уведомления в шапке: колокольчик, счётчик, список, read-model и производители (`goal.ready`, `memory.updated`, `skill.*`, `trigger.*`) реализованы; открыты e2e-приёмка на стенде, UX-NOTIF-010 (удаление артефакта) и проверки RU/EN/375px/a11y.
 - [adr_db_001](plans/adr_db_001.md) — ADR по архитектуре PostgreSQL: нагрузка, фазы, риски.

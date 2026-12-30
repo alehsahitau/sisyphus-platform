@@ -56,7 +56,7 @@ Production OIDC/BFF не выбран.
 
 | Таблица | Роль | Инварианты |
 |---|---|---|
-| `app.conversations` | Разговор: владелец, тред графа, заголовок, вид (`chat`/скрытый `research`), активность | `conversation_id` PK; `conversation_kind ∈ {chat, research}` (`research` не удаляется `purge_inactive_conversations`); индекс `(user_id, updated_at DESC)` |
+| `app.conversations` | Разговор: владелец, тред графа, заголовок, вид (`chat`/скрытый `research`/`subagent`), активность | `conversation_id` PK; `conversation_kind ∈ {chat, research, subagent}` (скрытые `research`/`subagent` не удаляются `purge_inactive_conversations`); индекс `(user_id, updated_at DESC)` |
 | `app.messages` | Сообщения хода | `message_id` UNIQUE — идемпотентность; у пользователя может быть несколько ходов на run (очередь), у ассистента — один (`messages_run_assistant_uniq`); `seq` — identity; `caveat` — оговорка к ответу; `metadata` JSONB-объект (миграция `355_message_metadata`): `citations` без текста источников/PII; FK с `ON DELETE CASCADE` |
 | `app.conversation_forks` | Ветка разговора: источник, точка ответа, тема/выдержка и снимок `user`/`assistant` до cut-off | `conversation_id` PK → `app.conversations` `ON DELETE CASCADE`; `context_messages` JSONB-массив с CHECK; частичный UNIQUE `(source_conversation_id, idempotency_key)`; `source_conversation_id` без FK — ветка переживает удаление источника |
 | `app.run_messages` | Очередь сообщений внутри активного запуска | `state ∈ {queued, delivered, cancelled}`; `(run_id, idempotency_key)` UNIQUE; порядок по `seq`; `redacted_at` — когда текст заменён на `[redacted]`; FK на `app.runs`/`app.conversations` с каскадом |
@@ -64,6 +64,20 @@ Production OIDC/BFF не выбран.
 | `app.fork_groups` | Durable группа ForkAdvisor (предложение или спекулятивный авто-запуск) | CHECK `kind`/`suggestion`/`status` и их согласованности; `source_run_id` UNIQUE; `source_excerpt <= 280`; `adjudication` JSONB-объект без текстов; FK на `app.users`/`app.conversations` с каскадом; `winner_branch_id` — ссылка на ветку без FK; индексы владельца/разговора и активных групп |
 | `app.fork_group_branches` | Две read-only ветки спекулятивной группы | `branch_index ∈ {0, 1}`; UNIQUE `(group_id, branch_index)`, `conversation_id`, `run_id`; FK на группу/разговор с каскадом; `adopted_at` скрывает ветку до явного выбора владельца |
 | `app.research_tasks` | Карточка фонового исследования 1:1 с durable-запуском | `run_id` UNIQUE → `app.runs` (`ON DELETE SET NULL`); `status ∈ {queued, running, completed, failed, cancelled, degraded}`; индекс `(user_id, created_at DESC, research_task_id DESC)` |
+| `app.subagent_tasks` | Фоновая задача саб-агента: связь родителя со скрытым запуском и доставка результата | `status ∈ {active, succeeded, failed, cancelled, expired}`; `settled_generation <= generation` и `delivered_generation <= settled_generation`; терминал требует `finished_at` и `settled_generation = generation`; FK на `app.users`/`app.conversations` с каскадом; частичный UNIQUE эксклюзивного писателя; индексы карточек, активных и недоставленных |
+| `app.subagent_task_inputs` | Инструкции поколений задачи (PII) | PK `(task_id, generation)`; UNIQUE `(source_run_id, source_tool_call_id)`; `run_id` UNIQUE; FK на `app.subagent_tasks` с каскадом |
+
+`db/migrations/357_subagent_tasks/010_subagent_tasks.sql` создаёт обе таблицы и
+расширяет `app.conversations.conversation_kind` значением `subagent`,
+`app.runs.execution_class` значениями `subagent`/`subagent_followup` и CHECK
+уведомлений видом `subagent_task_ready` и артефактом `subagent_task`.
+Скрытый `subagent`-разговор и продолжение `subagent_followup` учитываются
+константами видимости (`src/application/conversations/visibility.py`,
+SQL-предикаты — `src/infrastructure/persistence/sql_visibility.py`):
+служебный пользовательский вход `metadata.origin='subagent_followup'` скрыт
+из пользовательских чтений, шаринга и кураторов; полный текст результата в
+задаче не дублируется (`result_run_id` указывает на финальное сообщение
+скрытого разговора).
 
 `redacted_at` и частичный индекс по нему добавляет
 `db/migrations/240_run_message_redaction/010_run_message_redaction.sql`, а
@@ -579,12 +593,12 @@ maintenance закрыто отдельным repeatable-ledger `app.maintenance
 |---|---|---|
 | окно сервиса (20 ревизий / 90 дней) | S3 `users/<id>/memory/rev_<N>/` | `MemoryWorkspaceService.cleanup_history` удаляет ревизии вне окна (кроме активной) и их S3-префиксы best-effort; Forget All и удаление аккаунта чистят соответствующие префиксы; отдельной SQL purge-функции нет |
 | 3 дня (заявленный) | исходные файлы пользователя в S3 (`users/<id>/input/`) | `StorageConfig.ttl_days=3`; бакетный lifecycle не используется (общий бакет с бессрочной памятью); автоматический application sweeper пока не реализован (открытый долг в `docs/plans/plan.md`); приложение удаляет объект при удалении аккаунта/явном удалении |
-| до удаления аккаунта | `app.users`, `app.memory_workspace_state`, `app.memory_workspace_revisions`, `app.memory_inbox`, `app.memory_workspace_events`, `app.memory_curation_jobs`, `app.skill_curator_state`, `app.skill_curation_jobs`, `app.skill_proposals`, `app.steer_branch_proposals`, `app.fork_groups`, `app.fork_group_branches`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.user_secrets`, `app.user_autonomy_settings`, `app.goals`, `app.goal_runs`, `app.research_tasks`, `app.user_triggers`, `langgraph.store` | удаление аккаунта (PG-строки и весь S3-префикс `users/<id>/`, включая память, skills, inbox, input, staging, и legacy `documents/<id>/`); Store — идемпотентный sweep по префиксу |
+| до удаления аккаунта | `app.users`, `app.memory_workspace_state`, `app.memory_workspace_revisions`, `app.memory_inbox`, `app.memory_workspace_events`, `app.memory_curation_jobs`, `app.skill_curator_state`, `app.skill_curation_jobs`, `app.skill_proposals`, `app.steer_branch_proposals`, `app.fork_groups`, `app.fork_group_branches`, `app.mcp_servers`, `app.mcp_server_tools`, `app.user_llm_providers`, `app.user_secrets`, `app.user_autonomy_settings`, `app.goals`, `app.goal_runs`, `app.research_tasks`, `app.subagent_tasks`, `app.subagent_task_inputs`, `app.user_triggers`, `langgraph.store` | удаление аккаунта (PG-строки и весь S3-префикс `users/<id>/`, включая память, skills, inbox, input, staging, и legacy `documents/<id>/`); Store — идемпотентный sweep по префиксу |
 | до удаления разговора | `app.conversation_shares`, `app.conversation_forks`, `app.message_feedback`, `app.web_search_usage` | FK-каскад от `app.conversations` |
 | до терминала запуска | `app.run_inputs` | worker удаляет вход после финала; каскад от `app.runs` |
 | сутки после терминала запуска | `app.run_messages` | текст обнуляется при терминале, `purge_run_messages(interval '1 day', 5000)` удаляет строку; каскад от `app.runs` |
 | 7 дней после удаления | `app.conversations` | `purge_soft_deleted_conversations(interval '7 days', 500)` — разговор с `deleted_at` старше окна удаляется физически вместе с сообщениями и тредом LangGraph; до этого он скрыт из списка, но восстановим |
-| 6 месяцев | `app.conversations`, `app.messages`, `langgraph.checkpoints`, `langgraph.checkpoint_blobs`, `langgraph.checkpoint_writes` | `purge_inactive_conversations(interval '6 months', 500)` — только разговоры `conversation_kind='chat'` без активности, кроме `accepted`/`running`/`awaiting_decision`; скрытые `research` живут до удаления аккаунта; сообщения и тред LangGraph уходят вместе с разговором; `purge_old_checkpoints(interval '6 months', 2000)` — целым тредом и без активного запуска |
+| 6 месяцев | `app.conversations`, `app.messages`, `langgraph.checkpoints`, `langgraph.checkpoint_blobs`, `langgraph.checkpoint_writes` | `purge_inactive_conversations(interval '6 months', 500)` — только разговоры `conversation_kind='chat'` без активности, кроме `accepted`/`running`/`awaiting_decision`; скрытые `research`/`subagent` живут до удаления аккаунта; сообщения и тред LangGraph уходят вместе с разговором; `purge_old_checkpoints(interval '6 months', 2000)` — целым тредом и без активного запуска |
 | 180 дней | `app.proposals`, `app.decisions`, `app.operations`, `app.runs`, `app.run_metrics`, `app.trigger_runs` | `purge_terminal_runs(interval '180 days', 500)` (каскад уносит proposals/decisions/operations/metrics; тем же проходом удаляются старые `trigger_runs`) |
 | 30 дней | `app.run_events`, `app.deleted_conversations`, `app.notifications` | `purge_terminal_run_events(interval '30 days', 5000)`; `purge_deleted_conversations(interval '30 days', 5000)` — tombstone после окна «забытой вкладки»; `purge_expired_notifications(interval '30 days', 5000)` — транспорт уведомлений |
 | 90 дней | `app.mcp_call_events` | `purge_mcp_call_events` |

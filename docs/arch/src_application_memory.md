@@ -165,10 +165,12 @@ legacy `documents/<id>/`.
 
 - **Запуск.** Плановый скан `enqueue_due` выбирает пользователей раз в
   `curator_schedule_days` (дефолт 30) при наличии нового входа: completed
-  `chat`-run после watermark (кроме `execution_class='research'` и удалённых
-  разговоров), pending inbox новее `last_curated_at` или пользовательская
-  ревизия после `last_curated_revision`. `update_paused` исключает
-  пользователя. Ручной запуск (`RequestMemoryCurationUseCase` /
+  `chat`-run после watermark (кроме `research`/`speculative_fork`/`subagent` и
+  удалённых/скрытых разговоров), pending inbox новее `last_curated_at` или
+  пользовательская ревизия после `last_curated_revision`. Служебный вход
+  `subagent_followup` (`metadata.origin`) не считается словами пользователя;
+  финальный ответ продолжения остаётся входом куратора. `update_paused`
+  исключает пользователя. Ручной запуск (`RequestMemoryCurationUseCase` /
   `request_manual`) проверяет флаг куратора, tombstone удалённого аккаунта,
   паузу, активную задачу и наличие входа; без входа возвращает `no_input`, не
   создавая job и не вызывая модель. Исходы: `queued|already_running|no_input|paused|disabled|failed`.
@@ -331,7 +333,10 @@ PostgreSQL нет.
 - **Задача и окно.** `SkillCurationService` (план `enqueue_due`/`request_manual`
   с отдельными trigger `schedule|manual|cron_trigger`, claim/lease с fencing по
   `attempts`) читает окно завершённых `chat`-run'ов после watermark, исключая
-  `research` и удалённые разговоры, и текущие скиллы владельца. Вход ограничен
+  `research`/`speculative_fork`/`subagent`, удалённые и скрытые разговоры;
+  служебный вход `subagent_followup` не считается словами пользователя, но
+  финальный ответ продолжения допустим. Источник — текущие скиллы владельца.
+  Вход ограничен
   `curator_max_input_chars` и `curator_batch_runs`; источник ручного запуска —
   `request_manual(user_id, trigger_source)`; пауза — `update_paused`, tombstone
   удалённого аккаунта — `discarded(account_deleted)`.

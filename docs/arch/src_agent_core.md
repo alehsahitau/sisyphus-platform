@@ -7,11 +7,9 @@
 `persistence` и `skills` не зависят от остальных подпакетов ядра, а модуль
 `state_projection` не импортирует их вовсе.
 
-На уровне модуля обратных ссылок нет. `prompts` импортирует
-`agents.settings` только внутри функции, а `registry/specs` — пакет
-`prompts` после его базовых импортов: это разрывы циклов, а не направление
-зависимости. Граф фиксирует contract-тест
-`tests/contract/test_clean_architecture_contracts.py`.
+На уровне модуля обратных ссылок нет; после удаления sync-делегирования и
+runtime-переопределений промптов ленивых межпакетных импортов тоже нет. Граф
+фиксирует contract-тест `tests/contract/test_clean_architecture_contracts.py`.
 
 В целевой **Clean Architecture** (`AGENTS.md`) `src/agent_core/` — адаптер и
 оркестратор агентного рантайма: он не протекает в `src/domain/` и не смешивается
@@ -57,7 +55,8 @@ src/
   `required=False` — работаем без спанов. Нет ключа провайдера в prod или
   неизвестный профиль — падаем сразу.
 - **Точки расширения вместо форков:** `register_builder` (модели),
-  `extra_middleware` (агенты), `subagents` (делегирование через `task_<name>`).
+  `extra_middleware` (агенты), `async_subagents` (durable-делегирование) и
+  `pre_action_reviewers` (изолированный ревьюер до HITL).
 
 ## Границы ответственности
 

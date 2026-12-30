@@ -43,11 +43,10 @@ research-запуски из пользовательской истории.
 ## Агент
 
 `research_assistant` — системная read-only спека (`allowed_roles=('system',)`,
-`allow_user_mcp=False`, `general_purpose_subagent=False`,
-`filesystem_mode='read_only'`, без `interrupt_on`), не входит в продуктовый
-каталог выбора. Bundle — только читающие инструменты публичного веба
-(`fetch_public_document`, `search_public_web`); промпт фиксирует недоверенность
-пользовательского вопроса, документов и памяти.
+`allow_user_mcp=False`, `filesystem_mode='read_only'`, без `interrupt_on`), не
+входит в продуктовый каталог выбора. Bundle — только читающие инструменты
+публичного веба (`fetch_public_document`, `search_public_web`); промпт фиксирует
+недоверенность пользовательского вопроса, документов и памяти.
 
 ## Хранилище и lifecycle
 

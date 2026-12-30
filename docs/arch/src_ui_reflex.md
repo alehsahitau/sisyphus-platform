@@ -26,9 +26,10 @@ src/ui_reflex/
 │   ├── rate_limit.py      # per-user in-process лимитер и 429
 │   ├── middleware.py      # политика лимита тела, `no-store`, DEBUG-событие запроса
 │   ├── reads.py           # обработчики read-эндпоинтов
+│   ├── stream.py          # SSE `GET /runs/{id}/stream`: owner-scoped журнал запуска
 │   ├── tokens_routes.py   # POST/GET `/tokens`, DELETE `/tokens/{id}`
 │   ├── view.py            # сборка view-модели разговора для тонких клиентов
-│   └── writes/            # POST: turns, очередь, steer, cancel, decision
+│   └── writes/            # POST: turns, очередь, steer, cancel, decision, background-tasks, webhooks
 ├── runtime/               # рантайм-обвязка Reflex
 │   ├── framework_config.py    # CORS-allowlist и effective-проверка
 │   ├── body_limit.py      # BodyLimitMiddleware/BodyLimitPolicy: единая таблица лимитов тела
@@ -39,11 +40,17 @@ src/ui_reflex/
 │   ├── wake_bus.py        # процессный WakeBus: signal/wait/clear по client_token
 │   ├── notify_runtime.py  # статус LISTEN/NOTIFY disabled/active/degraded и reconcile-интервал
 │   └── pg_notify_listener.py # прямой LISTEN/NOTIFY: HMAC-каналы, debounce и fan-out
+├── charts/                # безопасные данные графиков ответа
+│   └── plotly_spec.py     # разбор/sanitizer/лимиты fenced `plotly` без скриптов и внешних URL
 ├── chat/                  # чат и просмотр по ссылке
 │   ├── conversation.py    # ConversationCore (mixin): accept/poll/HITL/cancel/очередь одного диалога
 │   ├── surface_hooks.py   # SurfaceHooksMixin: capability-флаги и хуки хода поверхности диалога
 │   ├── approval_forms.py  # ApprovalFormsMixin: причина отказа и состояние форм HITL
+│   ├── attachments_state.py # ChatAttachmentsState: вложения черновика (txt/md/csv/docx/pdf)
+│   ├── attachments_ui.py  # UI вложений черновика: поповер, превью, снятие, ошибки
+│   ├── background_tasks.py # BackgroundTasksMixin: карточки фоновых задач саб-агентов в доке чата
 │   ├── citation_state.py  # CitationDrawerMixin: ленивая загрузка деталей citation и transient-поля шторки
+│   ├── compact_draft.py   # директива `/compact [focus]` и черновик ручного сжатия контекста
 │   ├── components_citations.py # Evidence Drawer: controlled Radix-шторка одной поверхности чата
 │   ├── components_rewrite.py # диалог переписывания последней реплики
 │   ├── drafts.py          # черновики композера по разговорам (JSON-карта в состоянии сессии)
@@ -51,22 +58,26 @@ src/ui_reflex/
 │   ├── history_rows.py    # строки истории/сообщений с citations после reload
 │   ├── state.py           # ChatState: маршрут, история, ссылки и каталог моделей основного чата
 │   ├── support_state.py   # SupportChatState: диалог поддержки и признак открытого виджета
-│   ├── activity_state.py  # ActivityUiState: локальное раскрытие блока действий
+│   ├── activity_state.py  # ActivityTraceMixin: ленивый полный след шагов (ActivityUiState — совместимость)
 │   ├── agents.py          # каталог продуктовых агентов для стартового экрана
 │   ├── components.py      # фасад секций чата: чат, HITL, история, лента, панель, поддержка
 │   ├── components_activity.py  # строки действий, субагенты, группы шагов, статус хода
+│   ├── components_activity_preview.py # безопасные превью шагов (memory/page/document/text)
+│   ├── components_activity_rows.py    # строки и `<details>` группы шагов
 │   ├── components_approvals.py # HITL-карточки, квитанции и док решений
+│   ├── components_background_tasks.py # док фоновых задач над композером
 │   ├── components_history.py   # список/шторка истории разговоров
 │   ├── components_messages.py  # пузырь сообщения, оценки, рассуждения
-│   ├── components_panel.py     # панель чата, шапка, лента, инспектор
+│   ├── components_panel.py     # панель чата, шапка, лента, инспектор, доки
 │   ├── components_support.py   # лаунчер и плавающий виджет поддержки
-│   ├── composer.py        # общий композер: поле хода, параметры, контекст, отправка
-│   ├── composer_actions.py # скрепка/микрофон, `ComposerContextState` и меню «Контекст»
+│   ├── composer.py        # общий композер: поле хода, параметры, вложения, отправка
+│   ├── composer_actions.py # скрепка/микрофон и `ComposerContextState`
 │   ├── welcome.py         # стартовый экран пустого чата: сценарии и переключатель при нескольких агентах
-│   ├── tool_preview.py    # раскрываемое превью аргументов и результата tool-вызова
+│   ├── tool_preview.py    # раскрываемое превью аргументов и результата tool-вызова в «Истории»
 │   ├── follower.py        # RunFollower: polling policy с инжектируемыми clock/sleep/port
 │   ├── follow.py          # порт `RunFollower` и фоновая петля опроса журнала
 │   ├── fork_groups.py     # карточки ForkAdvisor/SpeculativeFork: проекция, загрузка, действия владельца
+│   ├── sharing_flag.py    # признак доступности шаринга в UI (настройка [sharing].enabled)
 │   ├── watcher.py         # ConversationWatcher: чистая петля state-endpoint и триггеры
 │   ├── watch.py           # порт watcher'а: state-запрос, карточки, attach и поколения
 │   ├── watch_state.py     # изменения состояния live-sync: история, карточки, поток
@@ -87,6 +98,8 @@ src/ui_reflex/
 │   ├── memory_state.py    # MemoryState: файлы, история, inbox, скиллы, куратор и паузы
 │   ├── mcp_state.py       # McpState: серверы, инструменты и статус ключа (token_configured/token_hint)
 │   ├── llm_state.py       # LlmSettingsState: провайдеры, каталог и статус ключа (key_configured/key_hint)
+│   ├── automations_state.py # AutomationsState: триггеры владельца и диалог настройки
+│   ├── context_state.py   # ContextInspectorState: usage/compaction инспектора контекста
 │   ├── cli_tokens_state.py # CliTokensState: CLI-токены, одноразовый показ и отзыв
 │   ├── research_state.py  # ResearchTasksState: фоновые исследования, статус и результат
 │   ├── runs_state.py      # RunsState: запуски, разговоры, очередь и решения
@@ -101,9 +114,9 @@ src/ui_reflex/
 │   │   ├── shell_chrome.py     # бренд, шапка, рейл, мобильное меню
 │   │   ├── shell_navigation.py # пункты рейла, группы, скрытые якоря
 │   │   ├── shell_pages.py      # диспетчер разделов, вход, boot-кадр
-│   │   ├── shell_profile.py    # меню аккаунта в футере рейла
-│   │   ├── today.py       # «Сегодня»: слоган, композер, продолжение работы, активность
-│   │   ├── inspector.py   # правая панель чата: план, действия, параметры
+│   │   ├── shell_profile.py    # меню аккаунта в футере рейла (имя файла — контракт)
+│   │   ├── today.py       # «Сегодня»: слоган, композер, продолжение работы, активность, workstreams
+│   │   ├── inspector.py   # правая панель чата: три вкладки — план, действия, параметры
 │   │   ├── goals.py       # «Цели»: карточка цели, статус, бюджет, решение
 │   │   ├── research.py    # «Исследования»: фоновые задачи, статус и результат
 │   │   ├── review.py      # «Проверка»: объект, основание, область действия и решение
@@ -122,10 +135,13 @@ src/ui_reflex/
 │   │   ├── settings_docs.py       # раздел «Документация»
 │   │   ├── settings_layout.py      # компоновка экрана настроек
 │   │   ├── settings_llm.py         # модели и ключи провайдеров
-│   │   └── settings_tokens.py      # CLI-токены
+│   │   ├── settings_tokens.py      # CLI-токены
+│   │   └── automations.py # «Автоматизации» в настройках: список, статус и диалог формы
 │   └── sections/          # логика разделов без Reflex-событий
 │       ├── __init__.py
 │       ├── approvals.py   # HITL-решения и повтор resume
+│       ├── automations.py # автоматизации: проекция строк, пресеты расписания и CRUD trigger_service
+│       ├── automations.py # автоматизации: проекция строк, пресеты расписания и CRUD trigger_service
 │       ├── docs.py        # UI-адаптер справки: вызовы `application/support/docs.py`
 │       ├── errors.py      # безопасные тексты ошибок и причин деградации
 │       ├── goals.py       # цели: загрузка, создание, запуск и решение
@@ -142,6 +158,7 @@ src/ui_reflex/
 │       ├── tokens.py      # CLI-токены: список, одноразовый показ и отзыв
 │       └── settings.py    # каталог и мутации LLM-провайдеров без ключей
 ├── blocks/                # композиции, общие для двух экранов
+│   ├── charts.py          # plotly_chart: интерактивный график `rx.plotly.cartesian` без HTML/скриптов
 │   ├── chat.py            # реплика ленты и действия ответа без `ChatState`
 │   ├── citations.py       # чипы источников ответа и подписи статусов без импорта состояний
 │   ├── conversations.py   # строка разговора: сайдбар чата и «История»
@@ -176,8 +193,11 @@ src/ui_reflex/
 ├── projection/            # правила отображения без Reflex: редуктор, статусы, типы, workspace
 │   ├── __init__.py        # реэкспорт ChatView, run_activity_view, статусов и workspace-views
 │   ├── chat.py            # ChatView: события запуска → сообщения, действия, HITL-итоги
-│   ├── chat_activity.py   # activity-mixin редуктора: шаги, субагенты, сводки
-│   ├── chat_common.py     # константы, каталоги подписей, логгер проекции
+│   ├── chat_activity.py   # activity-mixin: строки шагов, субагенты, сводки и объявления
+│   ├── activity_preview.py # безопасные превью шагов из tool.detail без JSON/ID/query
+│   ├── background_tasks.py # проекция фоновых задач: статусы, агент, длительность, результат
+│   ├── context.py         # проекция инспектора контекста: usage, пороги и compaction
+│   ├── chat_common.py     # константы строк (ACTIVITY_LIMIT=3), карты статусов и исходов
 │   ├── chat_format.py     # форматирование строк ленты, сводок и терминальных сообщений
 │   ├── status.py          # статусы запуска/соединения, тона и подписи
 │   ├── types.py           # общие структуры проекции (карточка субагента)
@@ -253,10 +273,40 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
 - **Read-эндпоинты:** `/capabilities`, `/me`, `/citations/detail`,
   `/conversations`, `/conversations/{id}/state`,
   `/conversations/{id}/snapshot`, `/conversations/{id}/messages`,
-  `/conversations/{id}/view`, `/runs`, `/runs/{id}`, `/runs/{id}/events`.
+  `/conversations/{id}/view`, `/runs`, `/runs/{id}`, `/runs/{id}/events`,
+  `/runs/{id}/stream`.
   State/snapshot/messages приходят из `GetConversationStateQuery`/
   `GetConversationSnapshotQuery`/`GetConversationMessagesQuery`; комментарии к
   read-модели — [src_application_conversations](src_application_conversations.md).
+- **SSE-поток журнала запуска (`GET /runs/{id}/stream`, `api/stream.py`):**
+  аутентифицированный owner-scoped Server-Sent Events поверх существующего
+  `GetRunSnapshotQuery` без отказа от polling (`GET /runs/{id}/events`,
+  `/conversations/{id}/view`). Работает за тем же периметром `/api/v1`
+  (Bearer CLI-токен либо cookie + `X-Sisyphus-CSRF: 1` + Origin, per-user
+  rate-limit, `Cache-Control: no-store`, `X-Accel-Buffering: no`); principal
+  берётся только из проверенного scope. Cookie-клиент использует `fetch`-SSE
+  (нативный `EventSource` не передаёт `X-Sisyphus-CSRF`). Начальная валидация
+  параметров и проверка владельца выполняются до отправки `200
+  text/event-stream`: чужой и неизвестный запуск приводятся к единому JSON
+  `404 not_found` без расходящихся `params`, неверные `after_seq`/
+  `Last-Event-ID`/`limit` — `422 invalid_command`. Курсор задаётся `after_seq`
+  (`>= -1`) и/или заголовком `Last-Event-ID` (при наличии обоих проверяются
+  оба, приоритет у `Last-Event-ID` для reconnect); гэпы `seq` сохраняются.
+  Каждое событие идёт кадром `id: <seq>`, `event: run.event`, `data: <JSON>`
+  через allow-list `dto.serialize_event` (без `user_id`, `thread_id`,
+  секретов, `resume_payload`, lease/attempt/`idempotency_key`); при простое —
+  комментарий `: heartbeat`. Ограничения: постраничное чтение (`limit` в
+  `1..MAX_EVENT_PAGE`, по умолчанию 100), адаптивный backoff polling,
+  `StreamAdmissionGate` (`max_concurrent_per_user=4`,
+  `max_concurrent_total=128`; переполнение до открытия потока — `429
+  too_many_attempts` + `Retry-After`), потолок длительности `300` с, потолок
+  `5000` событий на подключение и периодическая перепроверка авторизации
+  (`5` с). При дочитывании терминала, лимите, отзыве сессии/токена,
+  исчезновении запуска или исчерпании ретраев поток завершается кадром
+  `event: stream.end` с полем `reason` (`terminal`, `max_duration`,
+  `max_events`, `unauthorized`, `not_found`, `unavailable`) и `reconnect`; слот
+  освобождается гарантированно. `HEAD /runs/{id}/stream` после проверки
+  доступа возвращает `200 text/event-stream` без тела.
 - **Детали citation (`GET /citations/detail?kind=&ref=`):** owner-scoped
   карточка источника для Evidence Drawer через `GetCitationDetailQuery`
   (container-surface `get_citation_detail_query`). Principal берётся только из
@@ -275,7 +325,10 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   `401`/`422`; ref, excerpt и query не логируются.
 - **View-модель (`GET /conversations/{id}/view`):** сервер отдаёт готовое к
   отображению состояние — история страницей, группа шагов, HITL-карточки с
-  готовым diff и подписями, план, очередь и статус запуска. `view_cursor` —
+  готовым diff и подписями, план, очередь, статус запуска и `background_tasks`
+  (allow-list безопасных карточек фоновых задач без скрытых id, промптов и
+  текста результата; пустой список при отсутствии задач), а также
+  `background_tasks_key` для остановки polling. `view_cursor` —
   strong ETag `v1:<sha256>` канонического снимка; совпавший `If-None-Match`
   отвечает `304` без тела, поэтому поллинг без изменений не собирает ленту.
   `locale` — query-параметр (входит в ETag; неизвестный — `422`), `message_limit`
@@ -287,11 +340,12 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
 - **Capabilities (`GET /capabilities`):** `protocol_version` и
   `view_schema_version` (клиент сверяет точным равенством), локали, лимиты
   (импортируются у владельцев значений; HITL 2.0 публикует
-  `decision_comment_chars`) и фичи. `locale` не читается: это машинный контракт,
-  а не пользовательский текст.
+  `decision_comment_chars`) и фичи (включая `background_tasks` и `sse`).
+  `locale` не читается: это машинный контракт, а не пользовательский текст.
 - **Внутреннее для CLI:** `GET /runs/{id}/events` — диагностический журнал для
-  существующих клиентов; новый тонкий клиент его не вызывает, а view не является
-  event-контрактом.
+  существующих клиентов (polling-fallback и единый `404 not_found` для чужого и
+  отсутствующего запуска); новый тонкий клиент его не вызывает, а view не
+  является event-контрактом.
 - **DTO allow-list:** `dto.serialize_*` не отдают `user_id`, `thread_id`,
   `secret_refs`, значения секретов, `resume_payload`,
   lease/attempt/`idempotency_key`. `RunDto` включает `required_credentials`
@@ -304,8 +358,13 @@ CLI и будущий HTTP-клиент читают сервер через `Mo
   `/api/transcribe` использует `SpeechTranscriptionService.max_audio_bytes`
   через общий потоковый helper.
 - **Write-эндпоинты** (`api/writes/*`): `POST /conversations/{id}/turns`,
+  `POST /conversations/{id}/background-tasks/{task_id}/cancel`,
   `POST /runs/{id}/messages`, `POST /runs/{id}/steer`, `POST /runs/{id}/cancel`,
-  `POST /proposals/{id}/decision`. Приём хода и очередь требуют `Idempotency-Key`
+  `POST /proposals/{id}/decision`, `POST /webhooks/triggers/{trigger_id}`.
+  Отмена фоновой задачи идемпотентна и возвращает фактический статус
+  (`cancelling`, `terminal`); webhook принимает только `event_id`/`Idempotency-Key`
+  (контракт — [src_application_triggers](src_application_triggers.md)).
+  Приём хода и очередь требуют `Idempotency-Key`
   (`1..128`, `[A-Za-z0-9._:-]`): новый ключ фиксирует запуск/сообщение, повтор
   возвращает существующее, тот же ключ с другим содержимым — `409
   idempotency_conflict`. Приём хода синхронен, поэтому `425` не эмитится.
@@ -388,6 +447,23 @@ case через `workspace/confirmation.py` (без учёта регистра 
 Кнопка проверки вызывает `probe(user_id, provider_id)` без передачи ключа:
 сервер сам разрешает секрет из Vault с egress-проверкой.
 
+Секция «Автоматизации» встроена в `/profile/settings`
+(`SETTINGS_ANCHOR_AUTOMATIONS`, без отдельного маршрута и пункта в боковом
+рейле) и опирается на `AutomationsState`,
+`workspace/sections/automations.py` и
+`workspace/components/automations.py`. Все операции идут через
+`container.trigger_service` с проверкой principal (`ensure_principal`) и
+`automations_busy`-защитой. Список показывает только компактные JSON-примитивные
+строки без шаблонов payload; при открытии диалога правки и перед сохранением
+выполняется `trigger_service.get`, чтобы не терять `kind`, текущий `enabled`,
+`agent_id`, `attached_skill_slugs` и event-параметры. Сбой загрузки переводит
+секцию в `automations_load_failed` (отключает создание и не подменяет ошибку
+пустым состоянием); при `webhook_enabled=True` (`agent_prompt`) строка и
+диалог показывают точный путь
+`POST /api/v1/webhooks/triggers/{trigger_id}` с копированием. Сброс состояния
+на logout/смену пользователя идёт через
+`AutomationsState.reset_content()` в `state_helpers.py` и `lifecycle.py`.
+
 ## Общие блоки (`blocks/`)
 
 Композиция, которая нужна больше чем на одном экране, живёт в `blocks/` и не
@@ -406,6 +482,12 @@ case через `workspace/confirmation.py` (без учёта регистра 
   публичная страница `/share/<token>` тянула приватное состояние ради скрытия
   оценки. Теперь оценки передаёт адаптер чата, а ссылка получает только копию
   ответа. `copy_button` — общее действие ответа.
+- `blocks/charts.py::plotly_chart` — санитизированная фигура
+  (`charts/plotly_spec.py`) рисуется `rx.plotly.cartesian` с
+  `config={'displaylogo': False, 'responsive': True}`,
+  `use_resize_handler=True` и `aria-label` из `chat.chart.aria`; обёртка
+  `[data-plotly-chart="true"]`. HTML, iframe и скрипты не используются;
+  поддерживаются статический dict и `Var`-элемент `rx.foreach`.
 - `blocks/proposals.py` — базовый каркас HITL/proposal-карточек: `diff_side`/
   `diff_grid`/`diff_block` (стороны «Было/Стало»), `action_row`/`decision_button`/
   `confirm_reject_button` (действия решения), `approval_reject_panel` (общая
@@ -522,7 +604,27 @@ mixin нет; поля и обработчики копируются насле
   `moonshot`, `zhipu`, `xai`, generic fallback) без внешних запросов, с
   `aria-hidden`; иконка декоративная, рядом всегда есть текстовая подпись;
 - `chat/feedback.py` — текущая оценка ответа, переключение/снятие лайка и
-  восстановление оценок вместе с историей.
+  восстановление оценок вместе с историей;
+- `chat/background_tasks.py` — карточки фоновых задач саб-агентов:
+  `list_subagent_tasks_query` (reload из БД), отмена через
+  `cancel_subagent_task_use_case`, ленивое раскрытие результата через
+  `get_subagent_task_query`, ссылка уведомления `/chat?task=<task_id>`;
+  `ConversationWatcher` перечитывает карточки только при изменении ключа
+  активных/недоставленных задач; компоненты —
+  `chat/components_background_tasks.py`, проекция —
+  `projection/background_tasks.py`;
+- `chat/attachments_state.py` + `chat/attachments_ui.py` — ограниченные
+  съёмные текстовые вложения черновика основного чата (`txt/md/csv/docx/pdf`):
+  проверка размера/числа, извлечение платформенным generic-экстрактором,
+  безопасное превью, маркер подозрительного ввода, `composer_attach=on` в
+  `FeatureConfig`; вложения живут только в памяти черновика, не пишутся в
+  `app.run_events` и не меняют память/внешние хранилища;
+- `chat/compact_draft.py` — распознавание директивы `/compact [focus]` в
+  черновике и подсказка о ручном сжатии контекста; сама директива исполняется
+  executor'ом, а `UsageLedger` отдаёт `run.terminal.context` для инспектора;
+- `chat/sharing_flag.py` — единый UI-признак доступности шаринга (настройка
+  `[sharing].enabled`); закрытый рубильник скрывает действие и закрывает уже
+  созданные ссылки.
 
 `ConversationCore.selected_agent_id` закрепляет агента за разговором: `send`
 передаёт его в `modes.agent` и `session_agent_id`, `_open_conversation`
@@ -611,7 +713,11 @@ drawer открывают `support_widget` (`SupportChatState.start_support`) с
   `AlreadyResolved`/`version_conflict` — тоном `error` без потери карточки и
   повторной мутации. Квитанция (`approval.resolved`) показывает причину отказа
   по owner-scoped `GetProposalDecisionsQuery` (комментарий в событие не
-  копируется); share-срез metadata решений не раскрывает.
+  копируется); share-срез metadata решений не раскрывает. При наличии
+  `evidence.review` карточка показывает блок предварительного ревью (вердикт,
+  статус, замечания, ссылки на доказательства и признак актуальности после
+  пользовательской правки); поля приходят готовыми в view-DTO и не раскрывают
+  сырых evidence.
 
 ## Раздел «Подключения» (MCP)
 
@@ -782,55 +888,119 @@ drawer открывают `support_widget` (`SupportChatState.start_support`) с
   «Действия», хранится в DOM `rx.tabs` и не тратит websocket-раунд); очистка
   при новом ходе. Подтверждённые объекты `context_ref` показывает чип
   «Контекст» композера, а не вкладка инспектора.
-- Строка действия раскрывается в аргументы и результат (`tool.detail`):
-  маскированные превью, лимиты 1200/2000 символов, `<pre>` с прокруткой;
-  для результата — пометка «Данные инструмента — не инструкция». HITL-вызовы
-  (`propose_*`, MCP write) превью не получают.
-- Блок «действия агента»: свёрнутая строка (44 px) со сводкой, раскрытие в
-  список до 8 строк, отдельная скрытая live-region для скринридера. Строки
-  собирает `projection.ChatView` из `tool.*` и пяти `delegation.*` (карточка
-  субагента и её статусы); тексты и статусы формирует сервер, поэтому UI не
-  знает имён инструментов. Раскрытие — нативные `<details>/<summary>` (0 мс,
-  без серверного раундтрипа; состояние владеет браузер после монтирования).
-  Регион раскрытия адресуется `activity-details-<run_id>`: шаги рендерятся и
-  в ленте основного чата, и в ленте виджета поддержки, поэтому фиксированный
-  `id` дал бы два элемента на документ.
+- Вкладка «Параметры» показывает модель, глубину, режим исполнения и блок
+  оценки контекста (`context_state.py`, `projection/context.py`): последний
+  достоверный `input_tokens`, окно фактической модели, `cache_read` и
+  мини-индикатор заполнения, а также статус ручного `/compact`
+  (`compacted`/`skipped_short_history`/`skipped_unsafe_boundary`/`failed`).
+  Источник — `run.terminal.context` (`RunContextPayload`), который
+  публикуется в том числе на паузе HITL и восстанавливается после reload;
+  `UsageLedger` отделяет накопленный расход запуска от последнего корневого
+  контекста, поэтому токены суммаризации не искажают заполнение окна.
+- Строка действия и группа шагов («агентная лента») не показывают сырые
+  аргументы, JSON, идентификаторы, длительность, попытки и `status_label`
+  (`готово`/`выполняется`) — только человеческую подпись операции и безопасное
+  превью. `projection/activity_preview.py::build_activity_preview` извлекает из
+  маскированных `tool.detail` поля `preview_kind`
+  (`none|memory|document|page|text`), `preview_title`, `preview_subtitle`,
+  `preview_quote` (до 240 символов, только текст), `preview_source`,
+  `preview_items` (`{label, text}`, до 3), `preview_truncated`,
+  `preview_line` (до 96) и `preview_version`; `has_details` и `show_affects`
+  решают, что раскрывается и нужна ли строка «На основе: …». Источники:
+  `search_memory` — записи и выдержки (`memory`, «Из памяти»); документы
+  (`read_document` и др.) — заголовок, формат и «Версия N» без id
+  (`document`); `fetch_public_document` — только хост из URL и первый
+  фрагмент текста, без path/query (`page`); прочие инструменты — связный
+  не-JSON текст (`text`) или пустое превью (`none`). Сырой JSON, HTML, args,
+  ID, query и разметка в поля превью не попадают; подпись шага —
+  человеческое название операции (`chat.tool.<name>.done|failed|running`), а
+  пустой поиск памяти — `chat.activity.preview.no_matches`. `kind` строки
+  выбирает декоративную Lucide-иконку рядом со знаком статуса;
+  `empty`/`cancelled`/`unknown` не получают формулировку сбоя. Сводка группы
+  (`_activity_summary`) для активной строки — её подпись, для нескольких
+  активных — человеческая формулировка без номеров шага и длительности;
+  ошибка — «Не удалось выполнить: …», отмена/прерывание/сбой — отдельные
+  подписи, несколько успешных — «Ход работы». Поля группы: `single` (ровно
+  одна строка во всём запуске), `summary_kind`, `has_details`, `sample_label`,
+  `problems_note` и `hidden_label` («Показать все шаги (N)»).
+- Группа шагов — нативный `<details>`; доступное имя `<summary>` включает саму
+  сводку. Все группы всегда стартуют свёрнутыми: активная группа не
+  раскрывается автоматически, а `ReflexSettings.activity.expanded_by_default`
+  (и `ActivityUiState`) больше не влияет на `open` группы — обе ветки
+  `rx.cond` несут константный `_ACTIVITY_OPEN_DEFAULT = False`, чтобы React не
+  переписывал нативный `open` после клика. Свёрнутая строка — без белой
+  карточки/рамки/фона, ≥40 px на десктопе и ≥44 px на тач (hover только у
+  строки, focus-visible кольцо на всей строке), иконка типа/статуса и шеврон
+  только при `has_details='1'`; если раскрывать нечего — статическая строка без
+  `<details>` и шеврона, но с `data-activity="true"` и `data-run-id`.
+- Раскрытая группа показывает выборку до 3 строк (`ACTIVITY_LIMIT = 3`:
+  сначала проблемы и ожидание с конца, затем активные, затем последние с конца;
+  вывод — в хронологическом порядке) по одной направляющей без вложенных
+  карточек. Если строк в запуске больше, перед списком стоит `sample_label`
+  (`data-activity-sample="true"`), а `problems_note` сообщает о проблемах вне
+  выборки; кнопка `hidden_label` загружает полный след лениво. При
+  `single='1'` раскрытие сразу показывает превью единственной строки без
+  повторения заголовка; при нескольких строках каждая строка —
+  `<details data-step-row>` с `<summary>` (иконка типа/статуса, человеческая
+  подпись, `preview_line` под ней, шеврон при `has_details='1'`) и телом
+  превью. `memory`/`document`/`page`/`text` — заголовок/подзаголовок, элементы
+  `label + text`, цитату на `surface_muted_bg` с подписью источника и пометку
+  `data-preview-truncated="true"`. `<pre>`, `args_preview`/`result_preview` и
+  `chat/tool_preview.py` в чате не используются. Отдельная скрытая live-region
+  (`_activity_announcer`) озвучивает значимые шаги. Строки собирает
+  `projection.ChatView` (`chat_activity.py`) из `tool.*` и legacy
+  `delegation.*`; тексты и статусы формирует сервер, поэтому UI не знает имён
+  инструментов, только категорию `kind`. Полный след хранит
+  `ActivityTraceMixin` в `ConversationCore` (общий для чата и поддержки):
+  текущий запуск — из backend-only `_activity_rows`, архивный — через
+  `GetRunSnapshotQuery` с `actor_user_id` постранично и
+  `run_activity_view(all_rows=True)`; в `rx.State` не больше 200 строк, чтение
+  ограничено 10 страницами, loading/ошибка/частичное чтение/лимит показываются
+  notice, `_reset_view` очищает поля; при ошибке полного следа доступна кнопка
+  `chat.activity.retry_load`. Раскрытие — нативные `<details>/<summary>`
+  (0 мс, без серверного раундтрипа для самой группы; кнопка полного следа
+  грузит журнал лениво). Регион раскрытия адресуется
+  `activity-details-<run_id>`: шаги рендерятся и в ленте основного чата, и в
+  ленте виджета поддержки, поэтому фиксированный `id` дал бы два элемента на
+  документ.
 - Группы шагов постоянны: `start_turn`/`restart_stream` замораживают текущую
   группу в архив по `run_id`, а не стирают; лента раскладывает каждую группу
   перед ответом своего хода. После перезагрузки `_open_conversation`
   восстанавливает группу последнего завершённого хода из журнала
   (`GetRunSnapshotQuery`, ≤5 страниц по 1000 событий; старые ходы — за
   «Историей»).
-- Стартовое `open` задаёт `ReflexSettings.activity.expanded_by_default` (env
-  `SISYPHUS_REFLEX_ACTIVITY__EXPANDED_BY_DEFAULT`); после монтирования
-  раскрытием владеет пользователь, клики не уходят на сервер. Активная группа
-  при `status == running` открыта принудительно, а после терминала и на паузе
-  HITL сворачивается к настройке; ветки `rx.cond` несут константный `open`,
-  чтобы React не переписывал нативный `open` после клика пользователя. Пока
-  шагов ещё нет, но запуск `accepted`/`running`, лента показывает элемент
-  `kind='live'` с той же карточкой, спиннером и сводкой
-  (`chat.activity.accepted`/`processing`); при появлении строк `live` исчезает,
-  а группа шагов занимает её место. При `prefers-reduced-motion` спиннер
-  заменяется статичной точкой (`assets/reduced-motion.css`).
-- Активный шаг в сводке получает номер «Шаг N»; повтор вызова виден как
-  `attempts` у строки и суффикс «N повтор / N повтора / N повторов» в сводке.
-  Отдельной строки на попытку нет, иначе лента раздувается.
-- Субагент рисуется раскрываемой карточкой: заголовок с именем и бейджем
-  статуса (`running/waiting/complete/error/cancelled`), секции «Ответ» и
-  «Рассуждения». Поток приходит из `delegation.delta` и `delegation.reasoning`,
-  статус — из `delegation.status`; ответ раскрыт во время работы и
-  сворачивается по завершении, reasoning свёрнут по умолчанию. Данные карточки
-  живут в строке `activity` (`is_subagent=1`), поэтому переживают пересборку
-  проекции из state; накопленный текст ограничен головой в 4000 символов:
-  переполнение помечается локализованным маркером усечения, дальнейшие
-  дельты игнорируются.
-  Внутренние инструменты субагента остаются вне ленты, потому что родитель
-  получает только результат `task`.
+- Пока запуск `accepted`/`running` не имеет строк активности и у него ещё нет
+  текста ответа, лента показывает элемент `kind='live'` (`data-live-run`,
+  спиннер и сводка `chat.activity.accepted`/`processing`); при появлении строк
+  или текста `live` исчезает, а группа шагов занимает её место. При
+  `prefers-reduced-motion` спиннер заменяется статичной точкой
+  (`assets/reduced-motion.css`). Отдельной строки на попытку нет: `attempts` и
+  длительность остаются полями wire-совместимости, но в чат не выводятся.
+- Фоновые задачи саб-агентов показываются отдельным доком над композером
+  (`chat/background_tasks.py`, `components_background_tasks.py`,
+  `projection/background_tasks.py`): карточка содержит название, агента,
+  статус, длительность, отмену и лениво раскрываемый результат; статусы
+  `pending`/`running`/`cancelling`/`success`/`error`/`cancelled`/`timeout`
+  подписаны i18n-ключами `chat.background_tasks.*`. Карточки строятся из БД по
+  owner-scoped запросам и переживают reload; `ConversationWatcher` перечитывает
+  их только при смене ключа активных/недоставленных задач, а ссылка
+  `/chat?task=<task_id>` открывает карточку владельца.
 - «История»: у каждого запуска кнопка «Действия» читает журнал
-  (`GetRunSnapshotQuery`, `after_seq=-1`) и показывает ту же ленту, что и чат;
-  строки строит `run_activity_view` из `tool.*` и `delegation.*` (включая
-  делегирования субагентов). Если журнал вычищен retention,
+  (`GetRunSnapshotQuery`, `after_seq=-1`) и показывает ленту строк из
+  `run_activity_view` (`tool.*` и legacy `delegation.*`). «История»
+  по-прежнему раскрывает строку в маскированные аргументы/результат через
+  `chat/tool_preview.py::tool_preview_sections` (`<pre>`); безопасные превью
+  без JSON/ID использует только чат. Если журнал вычищен retention,
   показывается «Детали выполнения больше недоступны», а не пустая лента.
+- Подписи состояний без служебных чисел: `accepted` — «В очереди на
+  выполнение», отмена — «Остановлено», `interrupted` — «Выполнение прервано»,
+  статус-бейдж отмены — «остановлен»; `chat.connection` и
+  `chat.follow.connection_lost` сообщают «Связь потеряна» / «Связь потеряна.
+  Статус уточняется». Если непустой черновик можно поставить в очередь,
+  под полем показывается подсказка `chat.composer.queue_notice`
+  (`data-composer-queue-notice="true"`), не меняя высоту в покое. При
+  блокировке отправки из-за вложений или контекста вместо неё видна причина
+  отказа.
 - `answer_caveat` — системная оговорка, когда проверка осталась невыполненной.
   Во время запуска видна рядом с блоком действий, а после финала сохраняется в
   `app.messages.caveat` и показывается над текстом ответа: после перезагрузки
@@ -1358,22 +1528,77 @@ unit-тестов и e2e.
   пустые списки. Ошибки и локальные notice сбрасываются/переезжают по общему
   контракту `_local_notice`/`_NOTICE_SUBSTATES`.
 
+## Графики Plotly в ответе
+
+- `charts/plotly_spec.py` разбирает fenced-блок с info-string `plotly`:
+  `PLOTLY_FENCE_LANGUAGE='plotly'`, `MAX_CHART_SPEC_CHARS=48_000`,
+  `MAX_CHARTS_PER_MESSAGE=4`. `sanitize_plotly_chart` принимает JSON-объект
+  `{'data': 1..12 трейсов, 'layout': ...}` только с JSON-примитивами и
+  конечными числами; разрешены типы `scatter`, `bar`, `pie`, `histogram`,
+  `box`, `heatmap`, `violin` (алиасы `line` → scatter с `mode='lines'`,
+  `area` → scatter с `mode='lines'` и `fill='tozeroy'`). Запрещены ключи
+  `images`, `image`, `backgroundimage`, `mapbox`, `map`, `geo`, `template`,
+  `geojson`, `topojsonurl`, `source`, `src`, `sourcetype`, `href`, `url`,
+  `link`, строки с `<`/`>` и внешними URL, `javascript:`/`data:`/`vbscript:`,
+  `NaN`/`Infinity`; `layout.width` отбрасывается, `layout.height` клампится
+  200..800, неизвестные ключи layout игнорируются. `extract_plotly_charts`
+  вырезает не более четырёх валидных блоков из markdown; невалидный, слишком
+  большой или лишний блок остаётся обычным fenced-кодом.
+  `strip_plotly_blocks_streaming` скрывает завершённые блоки и незавершённый
+  хвост `plotly` из потокового текста.
+- `blocks/charts.py::plotly_chart` рисует sanitized-фигуру через
+  `rx.plotly.cartesian` с безопасным `config={'displaylogo': False,
+  'responsive': True}`, `use_resize_handler=True` и
+  `style={'width': '100%', 'minHeight': '280px'}`, `aria-label` из
+  `chat.chart.aria`; обёртка `[data-plotly-chart="true"]`.
+- `chat/wire.py`: `split_streaming_timeline` применяет
+  `strip_plotly_blocks_streaming`; `normalize_timeline_citations` для ответа
+  ассистента (не streaming) вырезает графики: `text` — очищенный markdown,
+  `charts` — список фигур; у всех message-элементов есть `charts` (у user —
+  `[]`). `blocks/chat.py::message_bubble` рисует графики после markdown (и
+  разбирает статический dict без `charts`), а
+  `chat/share_state.py::normalize_share_messages` нормализует share тем же
+  парсером. Промпт основного агента описывает формат и требует только реальные
+  данные без внешних URL/скриптов; зависимость — `plotly>=7.3.0`.
+
+## Вложения черновика и ручное сжатие
+
+- `chat/attachments_state.py::ChatAttachmentsState` + `chat/attachments_ui.py`
+  дают ограниченные съёмные текстовые вложения черновика основного чата:
+  `txt`/`md`/`csv`/`docx`/`pdf` извлекаются платформенным generic-экстрактором
+  (`src/infrastructure/chat_attachments/`), проверяются лимиты числа файлов,
+  размера и суммарных символов, вложения остаются только в памяти черновика и
+  не пишутся в `app.run_events`, память или внешние хранилища. При отправке
+  блоки `<attached_file ...>` дописываются после текста пользователя, а
+  недоверенное содержимое помечается; при флагах `composer_attach=off` кнопка
+  скрепки скрыта, при `on` (поставка) доступна.
+- `chat/compact_draft.py`: распознаёт директиву `/compact [focus]` в черновике
+  и удерживает её до безопасного хода (`chat.compact_draft.busy`/`too_long`/
+  `pending`), не отправляя скрытый флаг; исполнитель разбирает префикс и
+  снимает его перед моделью, передавая `manual_compaction` в configurable.
+  Результат (`compacted`/`skipped_*`/`failed`) и оценка контекста видны во
+  вкладке «Параметры» инспектора.
+- `chat/sharing_flag.py` — единый UI-признак доступности шаринга: рубильник
+  `[sharing].enabled` закрывает действие и уже созданные ссылки; share-срез
+  строится без metadata, citations и результатов инструментов.
+
 ## Действия композера: скрепка, контекст и микрофон
 
 Поле ввода занимает всю ширину карточки, а действия стоят **одной строкой под
 ним**: скрепка, «Контекст», триггер настроек ответа, затем микрофон и
 единственная primary-кнопка справа. «Контекст» — поповер `chat/composer.py`
 (`ComposerContextState` из `chat/composer_actions.py`): при открытии перечитывает
-подтверждённые объекты контекста (`context_ref`), выбранный объект показывает
-чипом-подсказкой черновика (в команду хода он не входит). Триггер настроек —
-поповер `_mode_menu` с компактной подписью модели и локализованной глубиной.
-Отправка — единственное действие, вынесенное к правому краю; микрофон стоит
-левее неё, а не вместо. Ряд не переносится: на узком экране подписи чипов
-скрываются (ниже `md` остаются иконки с `aria-label`), иначе отправка уезжала
-бы на вторую строку влево и переставала читаться как главное действие.
+подтверждённые объекты платформы с нейтральной ссылкой `context_ref` (цели),
+выбранный объект показывает чипом-подсказкой черновика (в команду хода он не
+входит). Триггер настроек — поповер `_mode_menu` с компактной подписью модели и
+локализованной глубиной. Отправка — единственное действие, вынесенное к правому
+краю; микрофон стоит левее неё, а не вместо. Ряд не переносится: на узком
+экране подписи чипов скрываются (ниже `md` остаются иконки с
+`aria-label`), иначе отправка уезжала бы на вторую строку влево и переставала
+читаться как главное действие.
 
-Состояние действий — `FeatureConfig` (`off | soon | on`). Скрепка остаётся
-`soon`: контракта «файл как контекст чата» ещё нет. Микрофон — `on` и работает
+Состояние действий — `FeatureConfig` (`off | soon | on`): `composer_attach=on`
+включает вложения черновика, `composer_mic=on` — микрофон. Микрофон работает
 без серверного события: запись, отправку на `/api/transcribe` и вставку текста
 делает `assets/mic.js`, поэтому кнопка включается признаком `client_driven`, а
 не наличием `EventHandler`.
@@ -1710,14 +1935,15 @@ Auth-поля (`auth/components._field`) держат текущий `placeholde
 
 Чат — единственный экран с правой панелью: `workspace/components/inspector.py`
 собирает `rx.el.aside` шириной `LAYOUT.inspector_width` (320) с тремя
-вкладками `rx.tabs` — «План» (`ChatState.todos` — шаги задачи и прогресс),
-«Действия» (`ChatState.activity`, то есть проекция `app.run_events`, сводка
-запуска и ссылка в `/history`) и «Параметры» (модель, глубина, режим
-исполнения — только чтение). Активная вкладка по умолчанию — «Действия» и
-хранится в DOM (`default_value='actions'`): переключение не отправляет
-websocket-событие и не требует поля в `rx.State`. Подтверждённые объекты
-контекста (`context_ref`) показывает чип «Контекст» композера, а не вкладка
-инспектора.
+вкладками `rx.tabs` — «План» (`ChatState.todos` — шаги задачи, сводка
+`Готово {done} из {total} шагов` (RU-ключ `chat.inspector.plan_progress`) и
+мини-бар прогресса), «Действия» (`ChatState.activity`, то есть проекция
+`app.run_events`, сводка запуска и ссылка в `/history`) и «Параметры»
+(модель, глубина, режим исполнения и блок оценки контекста/`/compact` —
+только чтение). Активная вкладка по умолчанию — «Действия» и хранится в DOM
+(`default_value='actions'`): переключение не отправляет websocket-событие и не
+требует поля в `rx.State`. Подтверждённые объекты контекста (`context_ref`)
+показывает чип «Контекст» композера, а не вкладка инспектора.
 
 Порог панели — `xl` (96em = 1536 px): на 1280 и 1440 статичная колонка скрыта,
 а то же тело открывается `rx.drawer` справа, триггер которого стоит в шапке; на
@@ -2135,7 +2361,8 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
 - **Маршрут `/_upload` монтируется Reflex:** buffered upload не пишет в
   `rx.get_upload_dir()`, но endpoint существует; приложение ограничивает тело,
   а на reverse proxy его нужно дополнительно закрыть/ограничить.
-- Polling вместо SSE; при необходимости — SSE через `api_transformer` (V4).
+- Веб-интерфейс продолжает использовать polling. Для внешних клиентов HTTP
+  API v1 дополнительно поддерживает SSE через `GET /runs/{id}/stream`.
 
 ## Тесты
 
@@ -2161,6 +2388,24 @@ dotenv-файлы стенда из `environment/` (иначе `DATABASE_URL` б
   `test_w6_citations_ui.py`, `api/test_read_citations.py` — citations в view и
   истории, чипы, Evidence Drawer (loading/ошибка/3 статуса/focus/Escape) и
   HTTP-контракт `GET /api/v1/citations/detail`;
+- `tests/unit/ui_reflex/test_activity_regressions.py`,
+  `test_chat_activity_components.py`, `test_projection_activity.py` — редизайн
+  шагов активности: безопасные превью, группы `<details>`, свёрнутый старт,
+  подписи и live-region;
+- `tests/unit/ui_reflex/test_background_tasks_ui.py` — док фоновых задач,
+  статусы, отмена, ленивое раскрытие и polling по ключу набора;
+- `tests/unit/ui_reflex/test_chat_context_and_attachments.py` — вложения
+  черновика и гарды композера;
+- `tests/unit/ui_reflex/test_compact_draft.py` — директива `/compact [focus]`,
+  удержание и подсказки;
+- `tests/unit/ui_reflex/test_plotly_chart.py` — `charts/plotly_spec.py`,
+  нормализация wire/share, `plotly_chart` без HTML/iframe/скриптов;
+- `tests/unit/ui_reflex/test_automations_ui.py` — секция автоматизаций,
+  webhook-путь и CRUD через `trigger_service`;
+- `tests/unit/ui_reflex/test_pre_action_review_card.py` — блок ревью в
+  HITL-карточке (вердикт, замечания, ссылки, актуальность);
+- `tests/unit/ui_reflex/test_context_inspector_projection.py`,
+  `test_context_popover.py` — оценка контекста и инспектор;
 - `tests/unit/ui_reflex/test_rewrite_ui.py` — доступность rewrite
   (`deps` computed var), диалог, `rewrite_last`, отказы и сохранение черновика;
 - `tests/unit/ui_reflex/test_prebuilt.py`, `test_run.py` — fingerprint/manifest

@@ -65,8 +65,8 @@ Vendor-специфичные вещи вынесены в `src/infrastructure/o
    закрывает backend-адаптер (например, локальную сессию Phoenix).
 
 `build_agent` не вызывает `setup_tracing`: фабрика читает активное состояние
-`is_tracing_enabled()` и передаёт разрешённый флаг `tracing` в рантайм
-саб-агентов (`SubAgentRuntime`). Backend стартует только явный composition root /
+`is_tracing_enabled()` и сохраняет разрешённый флаг в `AgentHandle`. Backend
+стартует только явный composition root /
 entrypoint; entrypoints и UI поднимают слой через
 `src.bootstrap.observability.setup_observability()` (см.
 [src_infrastructure_observability](./src_infrastructure_observability.md)),

@@ -7,6 +7,7 @@
 ```text
 src/application/conversations/
 ├── dto.py          # ConversationRecord/MessageRecord, SessionSearchHit, ConversationForkView/Record, RunRef, State, Summary, Page
+├── visibility.py   # HIDDEN_CONVERSATION_KINDS, BACKGROUND/SYSTEM_ORIGIN классы, conversation_kind_for
 ├── ports.py        # ConversationRepositoryPort + read-модель (включая поиск по названию), share/feedback/fork-порты
 ├── read_models.py  # ConversationSnapshot: согласованные части открытия, включая fork
 ├── queries.py      # ListConversationSummariesQuery, GetConversationMessagesQuery, GetConversationPageQuery
@@ -21,7 +22,9 @@ src/application/conversations/
 
 Композитное состояние для периодического опроса (контракт live-sync):
 
-- `message_seq` — `MAX(app.messages.seq)`, `0` при пустой истории;
+- `message_seq` — `MAX(app.messages.seq)` видимой истории (`0` при пустой);
+  служебный вход системного запуска (`metadata.origin='subagent_followup'`) не
+  входит в видимую историю и её курсоры;
 - `updated_at` — `app.conversations.updated_at`; статус run его не двигает, поэтому
   состояние содержит и `active_run`/`latest_run`, и позицию истории;
 - `active_run` — `accepted|running|awaiting_decision`; `awaiting_decision` входит
@@ -34,6 +37,11 @@ src/application/conversations/
 - `pending_proposal_ids` — только `pending`-предложения активного запуска в
   порядке `action_index, proposal_id`;
 - `queue_count` — только `queued` сообщения активного запуска (`0` без него);
+- `background_tasks_active` — число активных фоновых задач разговора;
+- `background_tasks_undelivered` — число терминальных доставляемых исходов
+  (`succeeded`/`failed`/`expired`), ещё не подтверждённых доставкой;
+- `background_tasks_revision` — непрозрачная ревизия набора задач для
+  ETag/view-курсора и остановки polling карточек;
 - `deleted` — всегда `false` в успешном ответе.
 
 `GetConversationStateQuery` проверяет непустые идентификаторы и маппит `None`
@@ -48,7 +56,10 @@ read-модели в `NotFoundError`. Чужой, отсутствующий и 
 битые без исключения. `metadata` сохраняется атомарно с сообщением:
 `record_final_reply`/`record_assistant_message` принимают `citations`, а worker
 собирает их из последнего `message.final` текущей попытки/потока перед
-финалом.
+финалом. Служебный вход системного продолжения несёт
+`metadata.origin='subagent_followup'`: он хранится для дедупликации, но не
+задаёт заголовок разговора и скрыт из пользовательских чтений сообщений,
+шаринга, fork/rewrite и обоих кураторов; ответ ассистента остаётся видимым.
 Публичная wire-модель добавляет `citations` в сообщение только при непустом
 списке; share-страница показывает только роль/текст/оговорку сообщений и не
 раскрывает metadata/citations. Детали источника для Evidence Drawer отдаёт
@@ -73,7 +84,9 @@ TUI/CLI не увидит ответ без запуска или запуск �
 ## Курсорная пагинация истории
 
 `GetConversationMessagesQuery` читает `limit + 1`, чтобы отдать `has_more` и
-курсор следующей страницы без отдельного `COUNT`:
+курсор следующей страницы без отдельного `COUNT`; скрытые сообщения
+отфильтрованы в SQL/in-memory до пагинации, поэтому `next_before_seq` и
+`message_seq` считаются по видимым строкам:
 
 - без `before_seq` — последняя страница;
 - с `before_seq` — строго старшие сообщения (`seq < before_seq`), порядок всегда
@@ -125,13 +138,19 @@ PostgreSQL и in-memory двойнике.
 N+1. Список ограничен `MAX_CONVERSATION_PAGE` (200); полная пагинация списка —
 отдельное расширение.
 
-`app.conversations.conversation_kind` отделяет обычный `chat` от скрытого
-`research`. Все пользовательские чтения (`list_for_user`, `get`,
-`list_conversations`, `read_state`, `read_snapshot`), ссылки и удаление
-фильтруют `chat`; скрытый разговор доступен только владельцу задачи через
-`GetResearchTaskResultQuery`. Исключение — отдельный поиск по названию
-(`search_conversations_by_title`): он намеренно охватывает `chat` и `research`
-владельца.
+`app.conversations.conversation_kind` отделяет обычный `chat` от скрытых
+`research` и `subagent` (`HIDDEN_CONVERSATION_KINDS` в
+`application/conversations/visibility.py`). Все пользовательские чтения
+(`list_for_user`, `get`, `list_conversations`, `read_state`, `read_snapshot`),
+ссылки, fork/rewrite и удаление фильтруют `chat`; скрытый разговор доступен
+только серверному сценарию задачи (research — через
+`GetResearchTaskResultQuery`, subagent — через `app.subagent_tasks`).
+Единственное исключение — отдельный поиск по названию
+(`search_conversations_by_title`): он намеренно охватывает белый список `chat`
+и `research` владельца, но исключает `subagent` и скрытые спекулятивные ветки.
+`conversation_kind_for(execution_class)` — единственная точка выбора вида при
+приёме и финализации: `subagent` → скрытый `subagent`, `research` →
+`research`, `subagent_followup` и остальные → `chat`.
 
 ## Спекулятивные ветки
 
@@ -195,6 +214,11 @@ UI вместо фоновой задачи, которая могла бы ос
   финального ответа и снимок владельца на PostgreSQL;
 - `tests/unit/application/test_session_search_service.py` (валидация,
   экранирование LIKE и границы лимита);
+- `tests/unit/application/test_hidden_conversations.py` и
+  `tests/unit/application/test_conversation_visibility.py` — скрытые
+  `research`/`subagent`, служебный вход followup и A/B-владелец;
+- `tests/contract/test_visibility_matrix.py` — явное решение для runtime-SQL с
+  `conversation_kind`/`execution_class`;
 - `tests/unit/infrastructure/test_conversation_read_model.py` (режим транзакции и
   in-memory семантика);
 - `tests/unit/infrastructure/test_session_search_store.py` (SQL-контракт

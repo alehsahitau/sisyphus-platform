@@ -5,7 +5,7 @@ agent factory принимает»**.
 
 ```text
 src/agent_core/agents/
-├── settings.py       # AgentSpec / SubAgentSpec / AgentCapabilities + AgentRuntimeConfig
+├── settings.py       # AgentSpec / PreActionReviewerSpec / AsyncSubAgentSpec / AgentCapabilities + AgentRuntimeConfig
 ├── middlewares/      # фабрики middleware + helpers (degraded, _retry_compat, _labels)
 │   ├── steering.py            # ModelSteeringMiddleware: очередь сообщений на каждом вызове модели
 │   ├── tool_error.py          # ToolErrorMiddleware: маскирование PII + лог
@@ -15,40 +15,77 @@ src/agent_core/agents/
 │   ├── model_fallback.py      # ModelFallbackMiddleware (+ validate_fallback_privacy)
 │   ├── prompt_caching.py      # PromptCacheMiddleware: system/tools Anthropic + prompt_cache_key OpenAI
 │   ├── anchor_index.py        # AnchorIndexExtractor: детерминированные якоря сжимаемой истории
+│   ├── compaction_control.py  # ручное сжатие /compact [focus]: директива, ContextVar исхода, безопасная граница
 │   ├── memory_flush.py        # MemoryFlushPort + компактная заметка pre-compaction flush
-│   ├── gearshift.py           # GearshiftMiddleware: переключение модели/effort по передачам
-│   ├── summarization.py       # ContextEditSummarizationMiddleware (deepagents, backend offload)
+│   ├── summarization.py       # SummarizationMiddleware (deepagents, backend offload + manual /compact)
 │   ├── context_editing.py     # ContextEditingMiddleware (очистка старых ToolMessage/аргументов)
 │   ├── context_budget.py      # пороги контекста от окна модели и общий token counter
 │   ├── decision_models.py     # обёртки ModelRouter/AutoMode: fail-open/fail-closed
 │   ├── critical_rubric.py     # CriticalRubricMiddleware: рубрика после критической мутации
-│   ├── tool_screening.py      # ToolScreeningMiddleware: pre-filter вызовов до HITL
+│   ├── pre_action_review.py   # PreActionReviewMiddleware: ревью триггерных tool call до HITL
+│   ├── durable_subagents.py   # DurableSubAgentMiddleware: пять async-инструментов и доставка исходов
 │   ├── human_in_the_loop.py   # HumanInTheLoopMiddleware
 │   ├── model_call_limit.py    # ModelCallLimitMiddleware
 │   ├── budget_finalize.py     # предупреждение + synthesis без tools до лимита
 │   ├── loop_guard.py          # блокировка повторяющихся tool+args
 │   ├── tool_call_limit.py     # ToolCallLimitMiddleware
 │   ├── todo_list.py           # TodoListMiddleware
-│   ├── subagents.py           # SubAgentMiddleware (deepagents)
 │   ├── tool_policy.py         # AgentToolPolicyMiddleware
 │   ├── degraded.py            # ContextVar с причиной деградации
 │   └── _retry_compat.py       # минимальные retry-предикаты (без копии цикла)
 ├── builders.py       # build_middlewares / main / subagent / reviewer
-├── delegation_events.py  # ContextVar-мост событий стриминга субагента
-├── subagents.py      # task_<name>, CompiledSubAgent и декларативные SubAgent
+├── async_subagents.py  # AsyncSubAgentSpec, SubagentTaskPort и DTO ядра
+├── pre_action_review_wiring.py  # сборка изолированного графа ревьюера и middleware
+├── usage_ledger.py   # ContextVar-мост usage вложенных графов
+├── text.py           # извлечение финального текста состояния графа
 └── factory.py        # create_deep_agent_graph(), build_agent() -> AgentHandle
 ```
+
+## Durable async-делегирование
+
+`AsyncSubAgentSpec` (`async_subagents.py`, определение в `settings.py`)
+описывает фонового воркера: `workspace_access`, `update_strategy`,
+`deadline_sec`, `middleware_profile`, `sandbox_side_effect_tools`. Валидатор
+запрещает `interrupt_on`, вложенных async-саб-агентов, `allow_user_mcp=True`,
+продуктовые write-инструменты (`capabilities.side_effect_tools`) и инструменты
+`task`/`task_*`/`*_async_task`. `sandbox_side_effect_tools` — явный allow-list
+side-effect инструментов sandbox-задачи (например, `render_chart`,
+`export_table`, `execute`): они остаются в `side_effect_tools` для ретраев,
+loop guard и HITL-политики, но не считаются продуктовой записью. Синхронный
+контур (`task`/`task_*`) удалён: `HarnessProfile` всегда собирается с
+`general_purpose_subagent.enabled=False`, поэтому модель видит только
+async-делегирование, а без `async_subagents` — ни одного инструмента
+делегирования.
+
+`DurableSubAgentMiddleware` (`middlewares/durable_subagents.py`) публикует пять
+инструментов (`start_async_task`, `check_async_task`, `update_async_task`,
+`cancel_async_task`, `list_async_tasks`) без полей идентичности и работает через
+порт `SubagentTaskPort`. Исходы доставляются в `abefore_model` как
+`HumanMessage` с id `subagent:{task_id}:{generation}` и метаданными
+`add_notification_metadata(source='async_subagent')`; текст результата
+изолирован `isolate_untrusted_block`. Состояние `subagent_deliveries`
+(`merge_max_generation`) дедуплицирует доставку, ACK уходит в `aafter_agent` и
+на следующем шаге. Правила промпта берутся из `PromptRegistry`
+(`async_subagents.rules`, шаблон `system/async_subagents.md`).
+
+Агент с `AsyncSubAgentSpec` или непустым `capabilities.async_subagents` требует
+`checkpoint_durability='sync'`: явная сборка с `async`/`exit` падает, а
+`checkpoint_durability_of` проверяет флаг `requires_sync_checkpoint` на границе
+исполнения. Глобальный дефолт durability не меняется; при неявной сборке
+(`config=None`) `resolve_build_runtime` даёт такой спеке `sync`, не подменяя
+явно переданный `async`/`exit`. Durable- и local-адаптеры порта живут в
+`src/infrastructure/agent_runtime/`; связывание — composition root.
 
 ## Разделение ответственности
 
 1. **Middleware-модули** экспортируют `create_*_middleware(...)`. Готовых
    глобальных экземпляров нет: каждая фабрика создаёт свежий объект.
 2. **`builders.py`** собирает упорядоченный стек по `AgentCapabilities` и
-   `MiddlewareDependencies`; для субагентов есть отдельные сборщики, чтобы они
-   не копировали политики родителя.
+   `MiddlewareDependencies`; для async-воркеров и ревьюеров есть отдельные
+   сборщики, чтобы они не копировали политики родителя.
 3. **Composition root** (`src/bootstrap/factories/assembly.py`) подключает инструменты и
    `MiddlewareDependencies`, а `AgentRegistry` кэширует `AgentHandle`.
-4. **`factory.py`** передаёт стек и нативные параметры `subagents=`, `backend=`,
+4. **`factory.py`** передаёт стек и нативные параметры `backend=`,
    `skills=`, `memory=`, `permissions=`, `interrupt_on=` в
    `deepagents.create_deep_agent()`.
 
@@ -68,14 +105,17 @@ builder'ы берут числовые дефолты из `CAPABILITY_DEFAULTS`
   читает очередь один раз на вызов модели — механика доставки в
   [src_application_runs](./src_application_runs.md)), `TodoList`,
   `Summarization` (при `capabilities.summarization=True`), `ContextEditing` (при
-  `capabilities.context_editing=True` и известном окне модели), `Think` (при
-  явном `capabilities.think`; сохраняет бюджеты `config/harness.toml`), кастомный
-  `SubAgent`, `ModelCallLimit` + `BudgetFinalize` + `ToolCallLimit` +
-  `LoopGuard`, `ModelFallback` (внешний) + `ModelRetry` (внутренний), `ToolError`
-  (внешний) + `ToolRetry` (внутренний) + `ToolAttempt`, `ToolScreening` (при
+  `capabilities.context_editing=True` и известном
+  `model.profile['max_input_tokens']`), `Think` (при явном
+  `capabilities.think`; сохраняет бюджеты `config/harness.toml`),
+  `ModelCallLimit` + `BudgetFinalize` + `ToolCallLimit` + `LoopGuard`,
+  `ModelFallback` (внешний) + `ModelRetry` (внутренний), `ToolError` (внешний)
+  + `ToolRetry` (внутренний) + `ToolAttempt`, `ToolScreening` (при
   `deps.screening`, до HITL), кастомный `HumanInTheLoop` или инспекционный,
-  `AgentToolPolicy`, `capabilities.extra_middleware`, затем `CriticalRubric`
-  (добавляется фабрикой после builder'а). Для новых middleware этот порядок
+  `AgentToolPolicy`, `capabilities.extra_middleware`,
+  `DurableSubAgentMiddleware` (при непустом `capabilities.async_subagents`),
+  `deps.extra_middleware`, затем `CriticalRubric` и `PreActionReview`
+  (добавляются фабрикой после builder'а). Для новых middleware этот порядок
   сохраняется только внутри их общего блока;
 - **effective-порядок** после сборки `create_deep_agent` 0.7.53 (контракт
   `tests/contract/test_agent_middleware_order.py`): deepagents сам строит core,
@@ -83,29 +123,29 @@ builder'ы берут числовые дефолты из `CAPABILITY_DEFAULTS`
   middleware сразу после последнего core-слота и только затем добавляет
   profile/skills/tail:
   1. `FilesystemMiddleware`;
-  2. `SubAgentMiddleware` (если включены native/general-purpose субагенты);
-  3. `_ParentNotifierMiddleware`;
-  4. `SummarizationMiddleware` (наш replacement остаётся в этом core-слоте);
-  5. `PatchToolCallsMiddleware`;
-  6. новые custom-middleware в builder-порядке (`ModelSteering`, `TodoList`,
-     `ContextEditing`, кастомный `SubAgent` без core-слота, `ModelCallLimit`,
-     `BudgetFinalize`, `ToolCallLimit`, `LoopGuard`, `ModelFallback`,
-     `ModelRetry`, `ToolError`, `ToolRetry`, `ToolAttempt`, `ToolScreening`,
-     кастомный `HumanInTheLoop` без base-слота, `AgentToolPolicy`,
-     `extra_middleware`, `CriticalRubric`);
-  7. profile extra-middleware: `ToolSchemaSanitizerMiddleware`,
+  2. `_ParentNotifierMiddleware`;
+  3. `SummarizationMiddleware` (наш replacement остаётся в этом core-слоте);
+  4. `PatchToolCallsMiddleware`;
+  5. новые custom-middleware в builder-порядке (`ModelSteering`, `TodoList`,
+     `ContextEditing`, `ModelCallLimit`, `BudgetFinalize`, `ToolCallLimit`,
+     `LoopGuard`, `ModelFallback`, `ModelRetry`, `ToolError`, `ToolRetry`,
+     `ToolAttempt`, `ToolScreening`, кастомный `HumanInTheLoop` без
+     base-слота, `AgentToolPolicy`, `extra_middleware`,
+     `DurableSubAgentMiddleware`, `deps.extra_middleware`, `CriticalRubric`,
+     `PreActionReview`);
+  6. profile extra-middleware: `ToolSchemaSanitizerMiddleware`,
      `ReasoningProtocolMiddleware`, `ReasoningContentPassbackMiddleware` (когда
      семейство требует passback), `ThinkMiddleware` (наше replacement остаётся
      здесь даже при builder-позиции выше), `ReasoningEffortMiddleware`;
-  8. `SkillsMiddleware` (при непустом `capabilities.skills`; контент —
+  7. `SkillsMiddleware` (при непустом `capabilities.skills`; контент —
      [src_agent_core_skills](src_agent_core_skills.md));
-  9. prompt-caching slot `AnthropicPromptCachingMiddleware` (встроенный
+  8. prompt-caching slot `AnthropicPromptCachingMiddleware` (встроенный
      deepagents заменён нашим `PromptCacheMiddleware` по `.name`);
-  10. `MemoryMiddleware` (при `capabilities.memory`);
-  11. `HumanInTheLoopMiddleware` (при `interrupt_on`; replacement на месте);
-  12. `UnsupportedContentMiddleware`;
-  13. `ModelRefusalMiddleware`;
-  14. `_ToolExclusionMiddleware` (последним, если у профиля есть
+  9. `MemoryMiddleware` (при `capabilities.memory`);
+  10. `HumanInTheLoopMiddleware` (при `interrupt_on`; replacement на месте);
+  11. `UnsupportedContentMiddleware`;
+  12. `ModelRefusalMiddleware`;
+  13. `_ToolExclusionMiddleware` (последним, если у профиля есть
       `excluded_tools`).
 
 Следствия effective-порядка: `TodoList`/`ContextEditing`/лимиты/ретраи идут
@@ -167,8 +207,8 @@ profile-слое после custom `GearshiftMiddleware`.
   спеке делает агента кандидатом, флаг включает middleware.
 - `factory.py` добавляет `CriticalRubricMiddleware` после сборки стека
   middleware и резолва `chat_model`; per-user графы проходят через ту же
-  фабрику, поэтому получают middleware, а субагенты и агенты без политики —
-  нет. `AgentHandle.middleware` показывает
+  фабрику, поэтому получают middleware, а ревьюеры, async-воркеры и агенты без
+  политики — нет. `AgentHandle.middleware` показывает
   `CriticalRubricMiddleware`; при выключенном флаге его нет.
 - `CriticalRubricMiddleware` наследует
   `deepagents.middleware.rubric.RubricMiddleware` и оценивает ход только в
@@ -195,6 +235,63 @@ profile-слое после custom `GearshiftMiddleware`.
 - Шаг графа расширяется на `critical_rubric_turns = max_iterations` модели
   (`step_budget(..., critical_rubric_turns=...)`), чтобы цикл ревизии не упирался
   в `GraphRecursionError`; `model_call_limit` при этом не повышается.
+
+### Предварительное ревью действия до HITL
+
+- `PreActionReviewPolicy` (`AgentCapabilities.pre_action_review`) — неизменяемая
+  политика спеки: `trigger_tools`, имя `reviewer` из
+  `AgentCapabilities.pre_action_reviewers`, `max_revisions` (`0..2`, дефолт 1)
+  и `timeout_sec` (дефолт 60). `agent_core` не знает продуктовых имён: связь
+  «триггерные инструменты → ревьюер» задаётся спекой; в текущих платформенных
+  спеках (`assistant`, `support_assistant`, `research_assistant`)
+  `pre_action_review` не подключён, поэтому generic-механизм доступен, но по
+  умолчанию неактивен.
+- `PreActionReviewerSpec` (`AgentCapabilities.pre_action_reviewers`) — спека
+  изолированного ревьюера: `description`, `middleware_profile='reviewer'`,
+  `inherit_tools`/`inherit_tool_names`. Ревьюер не публикуется как инструмент
+  делегирования и не получает checkpointer/store родителя; его промпт
+  загружается из md-шаблона `system/subagents/.../<stem>.md`.
+  `inherit_tool_names` — allow-list read-only инструментов родителя при
+  `inherit_tools=True`; пустой кортеж означает «не наследовать ничего».
+  Side-effect/interrupt-инструменты запрещены валидатором и runtime-фильтром
+  `_inherited_tools` (даже при `model_copy`/инъекции); наследование снимает
+  `extras['defer_loading']` с копии инструмента, так как ревьюер не получает
+  родительский `ToolSearchMiddleware`.
+- `pre_action_review_wiring.py` собирает middleware ревьюера по
+  `middleware_profile`, его модель (`provider`/`model_params` или модель
+  родителя) и fallback-модели из его `capabilities.fallback_providers`; при
+  смене провайдера чужие fallback-модели родителя не наследуются. Граф
+  ревьюера компилируется один раз
+  (`create_agent(response_format=ReviewReport)`) и получает `recursion_limit`
+  по `step_budget` своего графа.
+- `PreActionReviewMiddleware` работает в `awrap_model_call` (до
+  `HumanInTheLoopMiddleware.after_model` и `interrupt()`): ответ без триггерных
+  вызовов возвращается как есть; триггерные вызовы проверяются одним вызовом
+  `ReviewReport(verdicts=[ReviewVerdict(verdict=OK|RISK, findings, evidence_refs)])`.
+  `OK` возвращает ответ; `RISK` при остатке `max_revisions` повторяет модель с
+  временной историей «черновик + ToolMessage с замечаниями по каждому вызову»
+  (черновик не попадает в постоянные сообщения); исчерпание ревизий передаёт
+  последнее предложение в HITL с замечаниями.
+- Таймаут, ошибка или несовпадение числа вердиктов не считаются `OK`: запись
+  получает `verdict=UNVERIFIED`, `status=failed` и
+  `findings=['Проверка не выполнена']`. Тексты замечаний и аргументов в логи не
+  пишутся.
+- Изоляция потоков: вызовы модели и вложенный граф ревьюера выполняются под
+  тегом `nostream` (плюс собственный namespace вложенного графа), поэтому
+  черновые токены и draft `tool.start`/`tool.result` не попадают в
+  родительский `messages`-поток; финальный ответ узла модели отдаётся как
+  обычно. Расход токенов ревьюера добавляется в `UsageLedger` родительского
+  запуска (`scope='subagent'`).
+- Вердикт фиксируется `ExtendedModelResponse(command=Command(update={...}))` в
+  состоянии графа `pre_action_reviews` под ключом
+  `tool_call_id:<sha256(tool_name + canonical_args)>`; проекция исполнителя
+  переносит его в `Proposal.evidence['review']` по отпечатку, не полагаясь на
+  порядок `action_requests`. `after_sha256` хранит хэш проверенного текста:
+  пользовательская правка в HITL помечается как относящаяся к прежней версии и
+  не наследует вердикт автоматически.
+- Resume после HITL повторяет только HITL-узел: `awrap_model_call`,
+  следовательно и ревьюер, заново не вызываются; approve/reject/edit не
+  запускают повторную проверку.
 
 ### Раскрытие инструментов общего агента
 
@@ -225,10 +322,12 @@ profile-слое после custom `GearshiftMiddleware`.
   superstep, `exit` пишет только на выходе.
 - Effective-режим сохраняется в `AgentHandle.checkpoint_durability`, попадает в
   `base_metadata` и лог (сборка, старт/финиш запуска и потока) без PII.
-  `AgentHandle.ainvoke/astream`, `subagents._run_subagent/_stream_subagent` и
-  нативные `CompiledSubAgent` invoke/ainvoke передают общий
-  `checkpoint_durability_of(handle)` в LangGraph; строковые литералы режима вне
-  `settings.py` не дублируются.
+  `AgentHandle.ainvoke/astream` передают общий `checkpoint_durability_of(handle)`
+  в LangGraph; строковые литералы режима вне `settings.py` не дублируются.
+- Агент с `requires_sync_checkpoint` (сам `AsyncSubAgentSpec` или родитель с
+  непустым `capabilities.async_subagents`) обязан использовать `sync`; явная
+  сборка с `async`/`exit` падает, а при `config=None` `resolve_build_runtime`
+  даёт `sync`; глобальный дефолт `async` не меняется.
 - `AgentHandle.astream` в `finally` закрывает поток графа (`aclose`), поэтому
   ранний выход потребителя тоже запускает барьер фоновых checkpoint-записей
   LangGraph. Барьер и терминальные статусы исполнителя — в
@@ -236,7 +335,7 @@ profile-слое после custom `GearshiftMiddleware`.
 
 ### Бюджет контекста
 
-- Backend агента выбирается один раз в `build_agent_at_depth`:
+- Backend агента выбирается один раз в `build_agent`:
   `spec.backend or StateBackend()`. Тот же объект получают
   `build_main_middlewares(..., backend=..., model=...)` и
   `DeepAgentGraphParams.backend`; суммаризатор не создаёт второй `StateBackend`.
@@ -274,11 +373,10 @@ profile-слое после custom `GearshiftMiddleware`.
   `test_summarization_compaction.py`.
 - `build_ollama` выставляет `ChatOllama.profile = {'max_input_tokens': num_ctx}`
   до кэширования, поэтому локальная модель тоже получает token-aware окно.
-- Субагент не наследует `context_window`, `reasoning_capability` и
-  `summarization_model` родителя (`_resolve_subagent_deps` очищает их):
-  его окно и capability относятся к его собственной модели. В
-  `RunnableConfig.configurable` compiled-субагента `model_reasoning_capability`
-  заменяется capability его handle (или удаляется), а не остаётся от родителя.
+- Вложенный ревьюер не наследует `context_window`, `reasoning_capability` и
+  `summarization_model` родителя (`_resolve_reviewer_deps` очищает их):
+  его окно и capability относятся к его собственной модели. Async-воркер
+  собирается как отдельный корневой агент со своим handle и окном модели.
 - Поля объявлены в `AgentCapabilities` и `CapabilityDefaults` и переносятся
   `resolve_with_runtime`; валидация требует
   `summarization_keep_fraction < summarization_trigger_fraction` и `keep >= 1`.
@@ -288,13 +386,14 @@ profile-слое после custom `GearshiftMiddleware`.
 
 - **AnchorIndex.** `AnchorIndexExtractor` (`middlewares/anchor_index.py`,
   чистый Python без LLM) до вызова суммаризатора регулярками извлекает из
-  сжимаемой части истории: UUID (`run_id`, `conversation_id`, `proposal_id`,
-  `trigger_id`, `secret_id` и голые UUID), VFS/S3-пути (`/skills/`, `/memory/`,
-  `/memories/`, `/product-memory/`, `/input/`, `/conversation_history/`,
-  `users/<id>/...`), URL, коды ошибок/`snake_case` и числовые ограничения
-  (даты, единицы, лимиты). Результат дедуплицирован, сортируется по категории
-  и значению, ограничен `200` якорями/`300` символами на якорь/`12000`
-  символами блока и детерминированно помечает обрезку.
+  сжимаемой части истории: UUID и именованные идентификаторы сущностей
+  (`proposal_id`, `conversation_id`, `goal_id`, `trigger_id`, `skill_id`),
+  VFS/S3-пути (`/skills/`, `/memory/`, `/memories/`, `/product-memory/`,
+  `/input/`, `/conversation_history/`, `users/<id>/...`), URL, коды
+  ошибок/`snake_case` и числовые ограничения (даты, единицы, лимиты).
+  Результат дедуплицирован, сортируется по категории и значению, ограничен
+  `200` якорями/`300` символами на якорь/`12000` символами блока и
+  детерминированно помечает обрезку.
 - **Три блока сводки.** `ContextEditSummarizationMiddleware._create_summary`/
   `_acreate_summary` оборачивают LLM-сводку в `[ANCHOR_INDEX]` (дословный
   детерминированный список, не перефразируется моделью), `[SESSION_SUMMARY]`
@@ -344,10 +443,78 @@ profile-слое после custom `GearshiftMiddleware`.
   задач пишут `WARNING` (`prepare_ahead_failed`), не роняют run и не
   повторяются для того же диапазона; checkpoint state не меняется.
 
+- **Ручное сжатие (`/compact [focus]`) и оценка контекста.**
+  - Контракт передачи: в пользовательском тексте запуска допускается префикс
+    `'/compact [focus]\n<обычный запрос>'` (`src/application/runs/compaction.py`).
+    Исполнитель (`executor.py`) разбирает префикс только на обычном новом ходе
+    (не на `resume_from_checkpoint` и не на HITL `resume`), снимает строку
+    `/compact` перед отправкой запроса модели и передаёт директиву
+    `configurable['manual_compaction'] = {'request_id': run_id, 'focus': focus}`.
+    Текст `focus` нормализуется (до 300 символов, без управляющих символов) и
+    **никогда не попадает в логи, метрики и события** (в событиях только флаг
+    `focus_applied: bool`).
+  - Изоляция недоверенного фокуса: `compaction_control.build_compaction_focus_addendum`
+    оборачивает `focus` через `isolate_untrusted_block('compaction_focus', ...)`
+    и добавляет его уже **после** форматирования `summary_prompt` (через
+    `ContextVar`, без мутации общего `self._lc_helper.summary_prompt` и без
+    краша на `{`/`}`). При заданном `focus` готовый черновик `prepare_ahead`
+    игнорируется.
+  - Безопасная граница и защита от повторов: `ContextEditSummarizationMiddleware`
+    выполняет ручное сжатие только если история оканчивается реальным
+    `HumanMessage` и все пары `AIMessage.tool_calls`/`ToolMessage` сбалансированы
+    (иначе исход `skipped_unsafe_boundary`). Новый ход (включая вложения)
+    всегда остаётся в сохранённом хвосте; точка отсечения выверяется через
+    `_find_safe_cutoff_point`. При отсутствии сжимаемых ходов (короткая история
+    или только прошлая сводка) возвращается `skipped_short_history`. Защита от
+    повторов (внутри multi-step tool loop и после рестарта/checkpoint-reload)
+    держит `request_id` и в ограниченном LRU middleware (`256`), и в
+    `summary_message.additional_kwargs['manual_compaction_request_id']` внутри
+    `_summarization_event` (`skipped_duplicate`).
+  - Восстановление и инварианты: сбой вызова суммаризации при ручном сжатии
+    не ломает ход и не портит состояние — пишется исход `failed` с машинным
+    `error_code` и выполняется штатный вызов модели. Сжатие не мутирует
+    состояние вне compaction и не восстанавливает отброшенные модельные мысли
+    (`_drop_bound_reasoning` сохраняется).
+  - Разделение оценки контекста и расхода запуска: `UsageLedger` ведёт
+    накопленный расход запуска (`usage`) отдельно от последнего достоверного
+    корневого вызова (`latest_context`: `input_tokens`, `context_window`
+    фактической модели, `cache_read_tokens`, `provider`, `model`).
+    Неизвестные поля остаются `None` и не считаются нулём (явный `cache_read=0`
+    от провайдера сохраняется как `0`). Вызовы ревьюера, `seed_root_usage` и
+    чанки `lc_source='summarization'` не перезаписывают `latest_context` и не
+    утекают в пользовательский стрим `message.delta`/`reasoning.delta`.
+    Итоговый снимок публикуется в `run.terminal.context` (`RunContextPayload`),
+    включая HITL-паузу (`awaiting_decision`), и восстанавливается после reload
+    через `watch_state.restore_terminal_view`; UI-индикатор инспектора контекста
+    и черновик `/compact` используют этот снимок.
+  - Явные ограничения и границы:
+    - Вызов модели суммаризации (и автоматический, и ручной `/compact`, включая
+      agent-prompt reuse) идёт под `langsmith:nostream`, но его ответ передаётся
+      в `UsageLedger` запуска через `summary_usage_scope` (`source=('summarization', seq)`),
+      поэтому токены суммаризации учитываются в `run.terminal.usage`, `cost_usd`,
+      `max_total_tokens` и `max_cost_usd`, но не перезаписывают `latest_root_context`
+      (`run.terminal.context`). Если провайдер суммаризатора не возвращает
+      `usage_metadata`, добавить точную оценку стоимости невозможно; при отдельном
+      более дешёвом профиле суммаризатора общий `cost_usd` оценивается консервативно
+      по тарифу корневой модели, не занижая `max_cost_usd`.
+    - Первая строка пользовательского ввода `'/compact [focus]\n<запрос>'`
+      сохраняется в `app.messages` (история чата, share-ссылка и заголовок
+      первого хода), но `focus` не попадает в логи, метрики и payload
+      `run.terminal.context`.
+    - При сбое выгрузки истории в backend (`file_path=None`) сырые сообщения
+      остаются в checkpoint (о чём честно говорит `[RECOVERY_HINT]`), а сжатие
+      окна считается выполненным (`compacted`).
+    - `resume_from_checkpoint=True` не переразбирает `/compact`, чтобы не
+      сжимать незавершённый/небезопасный ход повторно; перед ручным сжатием в
+      async-пути (`manual_compaction.py`) выполняется штатный `memoryFlush`, а
+      хук фокуса покрывает и `_format_summary_prompt`, и
+      `_overflow_retry_prompt`.
+
 ### Мелкие инварианты
 
-- `AgentSpec.name` ограничен `^[a-z0-9_\-]+$`: имя входит в имя графа, теги спанов
-  и `task_<name>`.
+- `AgentSpec.name` ограничен `^[a-z0-9_\-]+$`: имя входит в имя графа и теги
+  спанов; `AsyncSubAgentSpec.name` дополнительно допускает точку для внутреннего
+  id `subagent.<name>`.
 - `ToolCallLimitMiddleware` принимает `'continue' | 'error'`, а
   `ModelCallLimitMiddleware` — `'end' | 'error'`; маппинг `'end' -> 'continue'`
   выполняется в `build_middlewares`.
@@ -358,12 +525,15 @@ profile-слое после custom `GearshiftMiddleware`.
 - Необязательные аргументы `create_deep_agent` (`response_format`,
   `context_schema`, `checkpointer`, `store`) передаются только при `is not None`,
   чтобы не затирать внутренние дефолты.
-- Рекурсивная ссылка `AgentCapabilities.subagents -> SubAgentSpec -> AgentSpec`
-  разрешается `model_rebuild()` в конце `settings.py`; при изменении моделей не
-  забывай про этот вызов.
-- Описание инструмента делегирования, тег спанов и сообщение пустого ответа —
-  дефолты `DelegationSection` (`AgentRuntimeConfig.delegation`; env
-  `AGENT_DELEGATION__*` или `[delegation]` в `config/agents.toml`).
+- Ссылки `AgentCapabilities.pre_action_reviewers -> PreActionReviewerSpec ->
+  AgentSpec` и `AgentCapabilities.async_subagents -> AsyncSubAgentSpec ->
+  AgentSpec` разрешаются `model_rebuild()` в конце `settings.py`; при изменении
+  моделей не забывай про этот вызов.
+- Синхронный слой удалён: `SubAgentSpec`, `DelegationSection`, `subagent_mode`,
+  `general_purpose_subagent`, `subagent_capabilities`,
+  `subagent_recursion_limit`, `max_subagent_depth` и `[subagent_prompts]` в
+  `config/agents.toml` не существуют. Пустой ответ графа задаёт
+  `text.EMPTY_RESULT_MESSAGE`.
 - Пользователь для инструментов берётся из `configurable.user_id`, который кладёт
   `AgentHandle`, а не из аргументов, сгенерированных моделью.
 
@@ -386,14 +556,13 @@ metadata не читает — он приходит только через `tr
   агента с включённой критической рубрикой `critical_rubric_turns` равно
   `max_iterations` политики, у остальных — 0. Действует
   `max(config_floor, required)`; повышение пишется в лог с составом графа.
-  `config/agents.toml` задаёт только пол (`recursion_limit`,
-  `subagent_recursion_limit`), а не магическую константу; env-дубля в
-  `environment/.env.local.sample` нет.
+  `config/agents.toml` задаёт только пол `recursion_limit`, а не магическую
+  константу; env-дубля в `environment/.env.local.sample` нет.
 - Жёсткие предохранители: `recursion_limit`, `model_call_limit`,
   `tool_call_limit` (`limit_exit_behavior`). Дефолты бюджетов: у основного
   агента `model_call_limit=100`, `tool_call_limit=200`,
-  `loop_guard_threshold=10`; у субагента `[subagent_capabilities]` —
-  `model_call_limit=15`, `tool_call_limit=10`.
+  `loop_guard_threshold=10`; ревьюер объявляет явные `model_call_limit=15`,
+  `tool_call_limit=10`, async-воркеры — `30/25`.
 - Мягкий выход из цикла: `BudgetFinalizeMiddleware` ставится сразу после
   `ModelCallLimitMiddleware`, читает `run_model_call_count` из state и на
   `budget_warn_fraction` (по умолчанию 0.75) подмешивает эфемерное
@@ -448,11 +617,16 @@ metadata не читает — он приходит только через `tr
 - Goal-predicate: write-инструмент с `unknown_outcome`/`version_conflict`/
   `forbidden` тоже даёт `degraded` (`unconfirmed_write`/`tool_error`).
   Последний успешный результат снимает ошибку.
+- Расход дочерних `subagent`-запусков не прибавляется к строке родителя и
+  агрегируется по `root_run_id` (см.
+  [src_application_subagent_tasks](./src_application_subagent_tasks.md)).
 
 ## Ретраи
 
 - `ToolRetryMiddleware` получает allow-list `capabilities.retryable_tools`
-  (только идемпотентное чтение).
+  (только идемпотентное чтение; в платформенной конфигурации —
+  `search_memory`, `fetch_public_document`, `search_public_web`,
+  `search_product_docs`, `get_run_diagnostics`, `session_search`).
   `propose_*` и `execute` запрещены валидацией.
 - `retry_tool_on` не повторяет терминальные ошибки (`ValueError`, `TypeError`,
   `KeyError`, `PermissionError`, `FileNotFoundError`, `NotImplementedError`):
@@ -478,9 +652,8 @@ prompt caching через `wrap_model_call`/`awrap_model_call` на копии �
 заменяет его по `.name`, поэтому встроенный слой не добавляет `cache_control`
 в `model_settings` и не помечает хвост истории. Корневой агент получает
 middleware через `MiddlewareDependencies.extra_middleware`
-(`src/bootstrap/factories/prompt_caching.py`), вложенные `SubAgentSpec` —
-через `with_prompt_cache_subagents` в `extra_middleware` своих capabilities;
-general-purpose субагент наследует слот по имени.
+(`src/bootstrap/factories/prompt_caching.py`), ревьюеры и async-воркеры —
+через `with_prompt_cache_subagents` в `extra_middleware` своих capabilities.
 
 - Семейство модели определяется по `get_model_provider`/`get_model_identifier`
   (`models/identity.py`), `_llm_type` и имени класса без сети.
@@ -500,7 +673,7 @@ general-purpose субагент наследует слот по имени.
   `system+tools` без пользовательских сообщений; существующий ключ
   (`model_settings`, `model_kwargs`, `extra_body`) сохраняется.
 - `prompt_cache_user_prefix_enabled=False` по умолчанию: сообщения истории,
-  `memory_context` и пользовательские документы не получают `cache_control`.
+  `memory_context` и пользовательские данные не получают `cache_control`.
   Opt-in помечает только завершённый `AIMessage`-блок как границу
   пользовательского префикса и никогда не помечает `HumanMessage`.
 - Ошибка определения модели или построения запроса — fail-open: `WARNING` с
@@ -509,104 +682,59 @@ general-purpose субагент наследует слот по имени.
   `ModelFallbackMiddleware` при смене модели продолжает действовать, а
   middleware применяет стратегию к фактической модели попытки.
 
-## Саб-агенты
+## Pre-action ревьюер и удаление sync-делегирования
 
-`subagents.py` не импортирует `factory` в рантайме: `build_agent_at_depth`
-передаётся параметром `build_agent`, что разрывает цикл `factory ↔ subagents`.
+Синхронный слой (`agents/subagents.py`, `delegation_events.py`,
+`middlewares/subagents.py`, `SubAgentSpec`, `task`/`task_*`) удалён. Граф
+`create_deep_agent` не получает `subagents=`, а `HarnessProfile` всегда
+строится с `general_purpose_subagent.enabled=False`, поэтому `task` не
+появляется даже в обход спек. Legacy-события `delegation.*` остаются в
+каталоге только для чтения старых журналов; `delegation.interrupt` —
+`reserved` без producer.
 
-- Граф саб-агента компилируется один раз при сборке инструмента `task_<name>`,
-  а не на каждый вызов делегирования.
-- Guard по глубине строгий (`depth >= max_subagent_depth`); при `0`
-  делегирование отключено. Дубли `delegation_tool_name` отвергаются.
-- Declarative `build_declarative_subagents`: если у `SubAgentSpec` задан
-  `provider` или непустые `model_params`, модель строится
-  `get_chat_model(provider or config.default_provider, **model_params)` и важнее
-  `default_model` родителя; при `provider is None` и пустых `model_params`
-  наследуется `default_model`. Harness-секция `think` для субагента также
-  учитывает `model_params['model']`.
-- `recursion_limit` саб-агента: явный `SubAgentSpec.recursion_limit`, иначе
-  бюджет его собранного графа (`build_agent_at_depth`), иначе
-  `AgentRuntimeConfig.subagent_recursion_limit` как пол. Граф субагента
-  считает свои шаги отдельно; вызов `task_<name>` стоит родителю один tool call.
-- Субагент получает дефолты из `[subagent_capabilities]` (обычно
-  `model_call_limit=15`, `tool_call_limit=10`), чтобы честный
-  `degraded(subagent_step_budget)` наступал раньше `GraphRecursionError`.
-  Исчерпание бюджета субагента помечает родительский run явно:
-  `ToolErrorMiddleware` превращает исключение в `ToolMessage`, но причина
-  деградации уже записана.
-- `SubAgentSpec.inherit_tool_names` — allow-list инструментов родителя при
-  `inherit_tools=True`. Пустой кортеж означает «не наследовать ничего»;
-  наследовать side-effect/interrupt-инструменты запрещено **любому**
-  `SubAgentSpec` (не только `reviewer`): валидатор спеки и runtime-фильтр
-  `_inherited_tools` отсекают их по `capabilities.side_effect_tools` +
-  `interrupt_on`, даже если спек изменён через `model_copy`/инъекцию.
-  Наследование снимает `extras['defer_loading']` с копии инструмента:
-  deferred-флаг — представление родителя, а субагент не получает родительский
-  `ToolSearchMiddleware`/скилл.
-- `SubAgentSpec.mode='fork'` поддержан только при `subagent_mode='native'`:
-  `tools`/`both` публикуют изолированный `task_<name>` без истории родителя,
-  поэтому сборка с fork в этих режимах падает с `ValueError`, а не подменяет
-  режим молча.
-- `AgentCapabilities.allow_shell_execute` субагента передаётся в его
-  `AgentToolPolicyMiddleware`: `False` скрывает `execute` даже при shell-бэкенде,
-  `True` оставляет инструмент; `filesystem_mode` фильтрует ФС-инструменты
-  независимо от shell.
-- `_resolve_subagent_deps` строит fallback-модели из собственных
-  `capabilities.fallback_providers` субагента и выставляет его `provider` как
-  `primary_provider`. При смене провайдера чужие fallback-модели родителя не
-  наследуются.
-- Саб-агент получает checkpointer, store и флаг трейсинга родителя
-  (`SubAgentRuntime`). Без общего checkpointer `interrupt_on` в спеке субагента
-  не может сохранить точку остановки; общий thread/namespace нужен, чтобы
-  `Command(resume=...)` родителя дошёл до `interrupt()` субагента. Оба способа
-  публикации (`task_<name>` и `CompiledSubAgent`) поддерживают HITL.
-- HITL субагента проходит через тот же durable proposal-слой, что и родителя:
-  `interrupt_on` должен ссылаться на инструмент, для которого executor умеет
-  построить предложение (`propose_*`, write/destructive MCP). Иначе run
-  честно завершается `failed(proposal_unavailable)`, а не применяет действие.
-- Саб-агент не наследует историю сообщений (режим `isolated`); родителю
-  возвращается только финальный текст. Тег спанов — `AgentRuntimeConfig.delegation.tag`.
-- Нативный `CompiledSubAgent` оборачивается в `_wrap_compiled_subagent`:
-  `_invoke_async` читает субагента `astream(stream_mode=['messages','values'])`,
-  чтобы отдать видимый текст и reasoning фрагментами, а не одним ответом.
-  Вывод инструментов субагента в события не попадает. События уходят через
-  `delegation_events`: исполнитель выставляет приёмник в `ContextVar`, потому
-  что граф собирается один раз в реестре и не получает callback на запуск.
-  Без приёмника обёртка работает как раньше — `ainvoke` без стрима.
-- Задача `task_<name>` передаётся субагенту как `<delegated_task
-  trust_level="untrusted_data">` через `isolate_untrusted_block`: закрывающий
-  тег внутри текста экранируется, поэтому пользовательский текст и веб не
-  выходят из блока данных и не становятся инструкцией верхнего уровня.
-- Перед всплытием `GraphBubbleUp` обёртка обеих форм публикации эмитит
-  `delegation.interrupt` с именем субагента и коррелирующим `call_id`
-  (из `RunnableConfig.metadata['lc_tool_call_id']` для `task_<name>`). Мост-событие
-  не попадает в `app.run_events`: исполнитель запоминает имя и проставляет
-  `app.proposals.origin_subagent`, чтобы карточка HITL показала владельца
-  вопроса. Вложенная делегация сохраняет самого глубокого субагента.
+- `PreActionReviewerSpec` (`AgentCapabilities.pre_action_reviewers`) — спека
+  изолированного ревьюера до HITL: `description`, `middleware_profile`,
+  `inherit_tools`/`inherit_tool_names`. Он не публикуется как инструмент
+  делегирования и не получает checkpointer/store родителя.
+- `inherit_tool_names` — allow-list инструментов родителя при
+  `inherit_tools=True`; пустой кортеж означает «не наследовать ничего».
+  Side-effect/interrupt-инструменты запрещены валидатором и runtime-фильтром
+  `_inherited_tools` (по `capabilities.side_effect_tools` + `interrupt_on`,
+  даже при `model_copy`/инъекции). Наследование снимает
+  `extras['defer_loading']` с копии инструмента: deferred-флаг — представление
+  родителя, а ревьюер не получает родительский `ToolSearchMiddleware`.
+- `pre_action_review_wiring.py` собирает собственные middleware ревьюера по
+  `middleware_profile`, его модель (`provider`/`model_params` или модель
+  родителя) и fallback-модели из его `capabilities.fallback_providers`; при
+  смене провайдера чужие fallback-модели родителя не наследуются. Граф
+  ревьюера компилируется один раз (`create_agent(response_format=ReviewReport)`)
+  и получает `recursion_limit` по `step_budget` своего графа.
+- Промпт ревьюера загружается из md-шаблона `system/subagents/.../<stem>.md`;
+  runtime-override промптов (`[subagent_prompts]`) удалён вместе с sync-слоем.
+- Async-воркеры (`AsyncSubAgentSpec`) собираются обычным `build_agent` как
+  скрытые корневые агенты; они не создают HITL, вложенных делегирований и
+  получают лимиты `30/25`. Их результат доставляется durable-протоколом
+  `DurableSubAgentMiddleware`, а не `task_*`.
 
-### Учёт usage субагентов
+### Учёт usage вложенных графов
 
 - Исполнитель привязывает к запуску `UsageLedger`
   (`src/infrastructure/agent_runtime/usage.py`) через `ContextVar`-мост
-  `bind_usage_ledger`/`reset_usage_ledger` в `subagents.py`; сброс идёт в
-  `finally`, поэтому следующий запуск в том же контексте не видит чужой ledger.
-  Родительская проекция и субагенты пишут в один ledger; дедупликация — по
-  стабильному `message.id` либо хэшу usage, поэтому поток `messages`, снимок
-  `values` и финальное состояние не удваивают токены.
-- `_run_subagent` (tools-режим, `ainvoke`), `_stream_subagent` (native-стрим) и
-  нативные `CompiledSubAgent` invoke/ainvoke извлекают `usage_metadata` либо
-  `response_metadata.token_usage` сообщений субагента и передают их с
-  provider/model из `handle.provider`/`handle.model_name`. Если в
-  `response_metadata` есть фактическая `model_name`/`model_provider` (включая
-  fallback-модель, когда провайдер её сообщает), бакет уточняется best-effort;
-  без метаданных остаётся модель handle.
-- Токены раскладываются по бакетам `(provider, model)`; root-токены родителя
+  `bind_usage_ledger`/`reset_usage_ledger` из `agents/usage_ledger.py`; сброс
+  идёт в `finally`, поэтому следующий запуск в том же контексте не видит чужой
+  ledger. Родительская проекция и pre-action ревьюер пишут в один ledger;
+  дедупликация — по стабильному `message.id` либо хэшу usage, поэтому поток
+  `messages`, снимок `values` и финальное состояние не удваивают токены.
+- `GraphPreActionReviewer` извлекает `usage_metadata`/`token_usage` сообщений
+  ревьюера и передаёт их с его provider/model (`scope='subagent'`). Токены
+  раскладываются по бакетам `(provider, model)`; root-токены родителя
   учитываются отдельно для его стоимости. `max_total_tokens` проверяется и при
-  добавлении usage субагента: превышение сразу помечает запуск
-  `degraded(token_budget)`. `price_hook`/`bucket_cost_usd` — заготовка для
-  будущего расчёта стоимости субагентов; текущий `cost_usd` запуска считается
-  только по root-токенам родителя, чтобы не выдавать неполную сумму по чужому
-  тарифу за полную.
+  добавлении usage ревьюера: превышение сразу помечает запуск
+  `degraded(token_budget)`.
+- Async-воркеры — отдельные durable-запуски `app.runs`: их usage остаётся в
+  собственных метриках дочернего запуска и агрегируется по `root_run_id`
+  (`tests/integration/test_postgres_subagent_usage.py`), а не прибавляется к
+  строке родителя.
 
 ## Прикладные инструменты (ACI) и HITL
 
@@ -638,7 +766,8 @@ general-purpose субагент наследует слот по имени.
 (исходные файлы через `InputFilesBackend`), `/product-memory/` (пакованная
 продуктовая библиотека, ядро `PRODUCT.md` также инжектируется в system prompt
 как `<product_memory trust_level="reference_data">`); пользовательские скиллы
-`/skills/user/` монтируются только `assistant` и его саб-агентам.
+`/skills/user/` монтируются `assistant`, его pre-action ревьюеру и
+async-воркерам (не support/research/curator).
 Инструменты — `search_memory` и `propose_memory_note` (заметка в inbox, не
 каноническая память). Наборы задаёт `tool_bundles.py` (`BUNDLES` / совместимый алиас
 `FILE_MEMORY_BUNDLES`); при `FILE_MEMORY_ENABLED=false` маршруты `/memory/`,
@@ -702,18 +831,26 @@ LangGraph прерывается до записи, executor создаёт dura
   фиксированная рубрика, ревизия при `max_iterations=2`, деградация грейдера,
   HITL/resume, флаг, шаг бюджета и отсутствие PII в логах;
 - `tests/unit/agent_core/test_checkpoint_durability.py` — конфиг/env durability,
-  проброс во все вызовы графа и субагентов, барьер закрытия потока, ошибка
-  записи checkpoint и пауза HITL без `completed`/`awaiting_decision`;
-- `tests/unit/agent_core/test_subagent_usage.py` — usage субагентов в ledger:
-  tools/native, дедупликация `messages`+`values`, разные provider/model;
+  проброс во все вызовы графа, барьер закрытия потока, ошибка записи
+  checkpoint и пауза HITL без `completed`/`awaiting_decision`;
+- `tests/unit/agent_core/test_usage_ledger_bridge.py` — привязка/восстановление
+  run-scoped ledger и учёт usage ревьюера в бакете его модели;
 - `tests/unit/infrastructure/test_usage_ledger.py` — бакеты, price hook,
   дедупликация по id/хэшу usage и немедленная пометка `token_budget`;
-- `tests/unit/test_subagent_usage_accounting.py` — сумма usage субагента в
-  `run.terminal.usage`/`RunMetrics`, деградация `max_total_tokens` и сохранение
-  root-стоимости родителя;
-- `tests/unit/agent_core/` — retry-классы, capabilities, декларативные
-  саб-агенты; `test_subagents.py` — собственная модель субагента по
-  `provider`/`model_params` против `default_model` родителя;
+- `tests/unit/agent_core/test_pre_action_review.py` — generic-гейт до HITL:
+  триггеры, ревизии, изоляция потока, отпечаток/привязка к proposal, таймаут
+  как `UNVERIFIED`, отсутствие повторного ревью после resume;
+- `tests/unit/agent_core/test_pre_action_reviewer_wiring.py` — наследование
+  read-only инструментов, fallback-модели и изоляция зависимостей ревьюера;
+- `tests/unit/agent_core/test_manual_compaction.py` — `/compact [focus]`,
+  безопасная граница, защита от повторов, ошибки и учёт summary-usage;
+- `tests/unit/agent_core/test_async_subagents.py`,
+  `test_durable_subagent_middleware.py` и `test_durable_subagent_continuation.py` —
+  `AsyncSubAgentSpec`, пять async-инструментов, доставка/ACK и
+  `sync`-durability;
+- `tests/contract/test_sync_subagents_disabled.py` — удалённые sync API/модули,
+  отсутствие `task`/`task_*` в графах, сохранность async-делегирования и
+  pre-action review;
 - `tests/contract/test_tool_envelope_contract.py` — единый набор ключей
   dict/строковых envelope (`ok`/`degraded`/отказ/`operation_error`/MCP/
   `loop_detected`);

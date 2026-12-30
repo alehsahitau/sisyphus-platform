@@ -19,9 +19,11 @@
 
 ## Контракт UI
 
-- Разделы: workspace, чат, история, память, MCP, HITL, отмена, polling
-  журнала. Шапка держит крошку с текущим разделом, переключатель темы и
-  триггер инспектора; «Документация» и «Настройки» живут в рейле
+- Разделы: workspace («Сегодня», чат, история, память, MCP, цели, проверка,
+  исследования, документация, настройки), HITL, отмена, polling журнала и
+  фоновые задачи. Шапка держит крошку с текущим разделом, переключатель темы и
+  триггер инспектора; «Документация» и «Настройки» (включая «Автоматизации»)
+  живут в рейле
   (футер и служебная группа), ровно по одному `data-nav` на раздел — это
   контракт с `assets/shortcuts.js` и e2e. Инспектор чата: `aside` 320 px от
   `xl` (96em/1536 px), ниже — drawer с той же начинкой; шторка ограничена
@@ -277,42 +279,101 @@
 
 ## Агентная лента и HITL
 
-- Пока активный запуск `accepted`/`running` не имеет строк активности,
-  `ChatView.timeline` отдаёт элемент `kind='live'` с той же карточкой и
-  спиннером; при появлении строк `live` исчезает, группа шагов занимает место.
-- Подпись шага — человеческий заголовок «действие + объект»: `tool.detail`
-  уточняет `label` по уже маскированным `args_preview` (запрос поиска и памяти,
-  хост публичной страницы); нет объекта, битый JSON или неизвестный инструмент —
-  прежняя локализованная подпись. Сырые ID, JSON и path/query URL в свёрнутую
-  строку не попадают; текст остаётся недоверенным и рендерится только текстом.
-  У строки есть стабильный `kind` (`search`, `memory`, `document`, `web`,
-  `render`, `mcp`, `subagent`, `generic`), в UI рядом со статусной иконкой
-  стоит декоративная Lucide-иконка типа действия (`aria-hidden`), а полная
-  подпись — в `title`. `empty`/`cancelled`/`unknown` не получают формулировку
-  сбоя.
+- Пока активный запуск `accepted`/`running` не имеет строк активности и текста
+  ответа, `ChatView.timeline` отдаёт элемент `kind='live'` (`data-live-run`);
+  при появлении строк или текста `live` исчезает, группа шагов занимает место.
+- В чат не попадают сырые аргументы/JSON, ID, path/query URL, длительность,
+  `attempts` и `status_label` («готово»/«Шаг N»). Безопасное превью строит
+  `projection/activity_preview.py` из маскированных `tool.detail`:
+  `preview_kind` (`none|memory|document|page|text`),
+  `preview_title`/`preview_subtitle`/`preview_quote`/`preview_source`,
+  `preview_items` (`{label, text}`, до 3), `preview_line`,
+  `preview_truncated`, `preview_version`, `has_details`, `show_affects`.
+  «На основе: …» показывается только при `show_affects='1'`; для
+  `memory`/`document`/`page` не дублируется. Подпись шага — человеческое
+  название операции (`chat.tool.<name>.*`) без объекта/«готово»; пустой поиск
+  памяти — `chat.activity.preview.no_matches`; субагент — роль
+  (`chat.activity.subagent.<kind>`), внутреннее имя агента не показывается.
+  У строки стабильный `kind`/иконка (`aria-hidden`), полная подпись — в
+  `title`; `empty`/`cancelled`/`unknown` не получают формулировку сбоя. Текст
+  остаётся недоверенным и рендерится только текстом.
 - Группа шагов — нативный `<details>`; доступное имя `summary` включает саму
-  сводку, а не только роль «Действия агента». Авто-раскрытие только при
-  `item['active'] == '1'` и `status == RUNNING`, после терминала и на паузе HITL
-  действует настройка раскрытия. Обе ветки `rx.cond` несут константный `open`
-  (`True` / `_ACTIVITY_OPEN_DEFAULT`): связанный с состоянием `open` React
-  переписывал бы после клика пользователя.
-- Свёрнутая группа показывает первые 8 строк (приоритет — проблемы и
-  ожидание); остальные раскрываются кнопкой «Показать все шаги (N)» из
-  `hidden_label` (не тупиковый текст). Состояние полного следа —
-  `ActivityTraceMixin` в `ConversationCore` (общий для чата и поддержки):
-  текущий запуск читается из backend-only `_activity_rows`, архивный или
-  восстановленный — лениво через `GetRunSnapshotQuery` постранично с
-  `actor_user_id` (ACL владельца) и `run_activity_view(all_rows=True)`; в
+  сводку, а не только роль «Действия агента». Все группы всегда стартуют
+  свёрнутыми: активная группа не открывается принудительно, а
+  `ReflexSettings.activity.expanded_by_default`/`ActivityUiState` на `open`
+  группы больше не влияют. Обе ветки `rx.cond` несут константный `open`
+  (`_ACTIVITY_OPEN_DEFAULT = False`): связанный с состоянием `open` React
+  переписывал бы после клика пользователя. Свёрнутая строка — без белой
+  карточки/рамки, ≥40 px на десктопе и ≥44 px на тач, шеврон только при
+  `has_details='1'`; раскрывать нечего — статическая строка с
+  `data-activity="true"`/`data-run-id` без `<details>`.
+- Раскрытие показывает выборку до 3 строк (`ACTIVITY_LIMIT = 3`: проблемы и
+  ожидание, затем активные, затем последние с конца; хронологический порядок).
+  Неполная выборка подписана `data-activity-sample="true"`
+  (`sample_label` «Последние 3 из 12»/«Проблемы и последние шаги · N из M») и
+  `problems_note`; остальные строки раскрываются кнопкой «Показать все шаги (N)»
+  из `hidden_label` (не тупиковый текст). При `single='1'` раскрытие сразу
+  показывает превью единственной строки без повторения заголовка и второго
+  `<details>`; при нескольких — каждая строка `<details data-step-row>` с
+  `summary` (подпись + `preview_line` + шеврон). Превью `document` — обложка
+  `data-document-cover="true"` (48×64 / 36×48 через `rx.breakpoints`,
+  `aria-hidden`, без `<img>` и ссылок), название, формат, «Версия N»; обложка
+  декоративная и без перехода к версии.
+  `memory`/`page`/`text` — заголовок/подзаголовок, пункты `label+text`, цитата
+  на `surface_muted_bg` с подписью источника и `data-preview-truncated="true"`.
+  `<pre>`/`tool_preview.py` в чате не используются (история оставляет
+  `tool_preview_sections`). Субагент — одна строка с ролью и статусом;
+  раскрытие показывает «Ответ специалиста» и отдельный свёрнутый `<details>`
+  «Рассуждения». Отдельная скрытая live-region (`_activity_announcer`)
+  озвучивает значимые шаги.
+- Состояние полного следа — `ActivityTraceMixin` в `ConversationCore` (общий для
+  чата и поддержки): текущий запуск читается из backend-only `_activity_rows`,
+  архивный или восстановленный — лениво через `GetRunSnapshotQuery` постранично
+  с `actor_user_id` (ACL владельца) и `run_activity_view(all_rows=True)`; в
   публичном состоянии не больше 200 строк и 10 страниц, loading/ошибка/
-  частичное чтение/лимит показываются честным notice, `_reset_view` очищает
-  поля. Селекторы `[data-activity="true"]`, `data-step` и
+  частичное чтение/лимит показываются честным notice (при ошибке —
+  `chat.activity.retry_load`), `_reset_view` очищает поля. Селекторы
+  `[data-activity="true"]`, `data-step`, `data-step-row`,
+  `[data-activity-sample]`, `[data-action="show-full-activity"]`/
+  `collapse-activity-full`, `[data-document-cover="true"]` и
   `activity-details-<run_id>` сохранены.
-- Плавающая кнопка «Вниз» живёт в общем relative-контейнере с `_transcript`
-  (flex-колонка, `flex='1'`, `min_height='0'`), а не отсчитывается от
-  `--sis-composer-offset`: селектор
+- Подписи отмены/прерывания/связи: `chat.activity.cancelled` «Остановлено»,
+  `chat.activity.interrupted` «Выполнение прервано», статус-бейдж «остановлен»,
+  `chat.connection`/`chat.follow.connection_lost` «Связь потеряна» /
+  «Связь потеряна. Статус уточняется». Подсказка очереди
+  `chat.composer.queue_notice` (`data-composer-queue-notice="true"`) видна под
+  полем только при `can_queue & has_draft & ~context_send_blocked` и не меняет
+  высоту в покое. Если отправка заблокирована, видна только причина блокировки.
+- Кнопка «Вниз» занимает отдельную полосу под `_transcript` в общей
+  flex-колонке (`flex='1'`, `min_height='0'`; кнопка `align_self='center'`,
+  `flex_shrink='0'`), вне скролла: она не перекрывает текст ответа и не
+  отсчитывается от `--sis-composer-offset`. Селектор
   `[data-transcript][data-unpinned="true"] ~ [data-transcript-action="bottom"]`
-  сохранён; у транскрипта есть нижний резерв `calc(touch_min + gap_sm)`, чтобы
-  кнопка не перекрывала последнюю строку.
+  сохранён; скрытая кнопка оставляет высоту полосы (`visibility`), поэтому
+  лента не прыгает. Нижний отступ транскрипта — `SPACE.gap_md`.
+- Фоновые задачи: док над композером (`chat/background_tasks.py`,
+  `components_background_tasks.py`, `projection/background_tasks.py`) строится
+  из БД по `ListSubagentTasksQuery`, переживает reload, статусы
+  `pending/running/cancelling/success/error/cancelled/timeout` подписаны
+  i18n; отмена — `CancelSubagentTaskUseCase`, результат раскрывается лениво
+  owner-scoped `GetSubagentTaskQuery`; ссылка `/chat?task=<task_id>` открывает
+  карточку. `ConversationWatcher` перечитывает карточки только при смене ключа
+  `background_tasks_active`/`undelivered`/`revision`; `rx.State` хранит только
+  JSON-примитивы без скрытых run/conversation id.
+- Вложения и `/compact`: `ChatAttachmentsState` держит в памяти черновика до 3
+  текстовых файлов (`txt/md/csv/docx/pdf`, лимиты размера/символов), UI
+  показывает превью и чипы, при отправке блоки `<attached_file ...>` идут после
+  текста и помечаются как недоверенные; сырые байты не попадают в события.
+  `composer_attach` управляется `FeatureConfig`. `compact_draft.py` удерживает
+  `/compact [focus]` до безопасного хода и показывает причину; оценка контекста
+  и статус сжатия приходят из `run.terminal.context` в инспектор.
+- Графики: `charts/plotly_spec.py` санитизирует fenced `plotly` (лимиты 4
+  графика/48K символов, только безопасные трейсы/лейаут), `blocks/charts.py`
+  рисует `rx.plotly.cartesian` без HTML/скриптов; `chat/wire.py` и
+  `share_state.py` вырезают блоки в `charts`, потоковый текст скрывает
+  незавершённый блок. Сырой JSON в ответе не показывается.
+- HITL-карточка показывает блок `evidence.review` (вердикт/статус/замечания/
+  ссылки/актуальность) готовыми полями view-DTO без сырых evidence.
 - Терминальный исход `cancelled`/`failed`/`interrupted` без ответа остаётся
   inline-строкой `kind='status'` (`[data-terminal-status]`); у `failed` есть
   ссылка настроек модели. `ChatState.notice_visible` скрывает верхний баннер,
@@ -342,8 +403,20 @@
   композер одним центрированным блоком, `margin-block: auto` внутри скролла);
   виджет поддержки сохраняет `_welcome_area` с прижатием к низу. Инспектор чата —
   три вкладки «План / Действия / Параметры», активная по умолчанию «Действия»;
+  «План» показывает `Готово {done} из {total} шагов` (RU
+  `chat.inspector.plan_progress`) и прогресс из `todos`, «Параметры» — модель,
+  глубину, режим и блок оценки контекста/`/compact` из `run.terminal.context`;
   контекст (`context_ref`) показывает чип «Контекст» композера, а не вкладка
   инспектора.
+- Автоматизации: секция `workspace/sections/automations.py` +
+  `AutomationsState` встроена в `/profile/settings` (`SETTINGS_ANCHOR_AUTOMATIONS`),
+  работает через `container.trigger_service` с `ensure_principal` и
+  `automations_busy`, при `webhook_enabled=True` показывает путь
+  `POST /api/v1/webhooks/triggers/{trigger_id}`; сброс состояния на logout/смену
+  пользователя — `AutomationsState.reset_content()`.
+- Шаринг: `chat/sharing_flag.py` читает `[sharing].enabled`; закрытый рубильник
+  скрывает действие и закрывает уже созданные ссылки. Share-срез строится без
+  metadata, citations, результатов инструментов и вложений.
 - Citations: `message.final.citations` и `metadata.citations` переносятся в
   `ChatView.messages`/`timeline` и сообщение wire/view-DTO полем `citations`
   только при непустом проверенном списке (закрытые `kind/ref/status`; платформа
@@ -442,5 +515,7 @@
 - E2E-контракт (независимые сценарии, без `networkidle`, классификация
   Origin-отказа) — корневой `AGENTS.md` (§6) и
   `tests/e2e/test_reflex_worker_acceptance.py`.
-- `docs/user/` — продуктовая справка: UI читает эти файлы из рабочего
-  дерева, меняй осторожно и только по фактическим ошибкам.
+- `docs/user/` — пользовательская справка платформы: UI читает эти файлы из
+  рабочего дерева, меняй осторожно и только по фактическим ошибкам; после
+  изменения состава страниц сверь `docs/README.md`/`docs/user/README.md` и
+  `tests/contract/test_docs_registry.py` + `test_user_docs_coverage.py`.

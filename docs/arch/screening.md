@@ -86,12 +86,16 @@ middleware ядра (шаг 4) и wiring в composition root с kill switch (ш�
 | `tasks` | вложенные секции по идентификатору задачи: `enabled`, `accept_threshold`, `calibration_id` |
 
 Задачи адресуются через env вложенной секцией
-(`SCREENING_TASKS__REVIEWER_GATE__ENABLED=true`, порог —
-`SCREENING_TASKS__REVIEWER_GATE__ACCEPT_THRESHOLD`). `calibration_id` называет
+(`SCREENING_TASKS__<TASK>__ENABLED=true`, порог —
+`SCREENING_TASKS__<TASK>__ACCEPT_THRESHOLD`). `calibration_id` называет
 калибровку, на которой посчитан порог: без него значение нельзя сопоставить с
-новой выборкой. Ключи вложенной секции нормализуются в нижний регистр
-(`reviewer_gate`); состав задач и наблюдаемые инструменты задаёт composition
-root (`src/bootstrap/factories/screening.py`), а не конфиг стенда.
+новой выборкой. Ключи вложенной секции нормализуются в нижний регистр; состав
+задач и наблюдаемые инструменты задаёт composition root
+(`src/bootstrap/factories/screening.py`), а не конфиг стенда. Встроенных задач
+у слоя сейчас нет: проверка действий до HITL вынесена в generic
+`PreActionReviewPolicy`/`PreActionReviewMiddleware`, а синхронное
+делегирование удалено; неизвестный ключ конфига деградирует слой по разделу
+«Деградация».
 
 ## Wiring
 

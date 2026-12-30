@@ -70,6 +70,30 @@ MCP-инструментов с префиксом `mcp__` (карточка в�
 свой адаптер; если gated-инструмент не породил proposal (невалидные аргументы),
 batch будет неполным.
 
+### Предварительное ревью действия (PreActionReview)
+
+Generic-механизм `PreActionReviewMiddleware`
+(`src/agent_core/agents/middlewares/pre_action_review.py`) проверяет
+триггерные tool calls до HITL внутри `awrap_model_call`: политика
+`PreActionReviewPolicy` задаёт `trigger_tools`, имя изолированного ревьюера
+из `pre_action_reviewers`, `max_revisions` (0..2) и `timeout_sec`; ядро не
+знает продуктовых имён, а платформенные спеки по умолчанию ревьюера не
+подключают. Ревьюер собирается отдельным compiled-графом с read-only
+инструментами родителя по явному allow-list и возвращает структурный
+`ReviewReport` (`OK`/`RISK`, `findings`, `evidence_refs`); `RISK` даёт
+ограниченную ревизию ответа, после исчерпания — обычный HITL с замечаниями,
+таймаут/ошибка — явную пометку «Проверка не выполнена», а не `OK`.
+Вердикт привязан к `tool_call_id` и отпечатку
+`sha256(tool_name + canonical_args)`, сохраняется в состоянии графа
+(`pre_action_reviews`) и переносится в `evidence.review` proposal
+нормализованными полями (`reviewer`, `verdict`, `status`, `findings`,
+`evidence_refs`, `after_sha256` и др.) через `ProposalService`; при
+пользовательской правке текста `review_applies_to_text` помечает, что вердикт
+относится к прежней версии. После HITL-resume ревью повторно не запускается.
+Токены и черновые tool events ревьюера/отклонённого черновика не попадают в
+поток родителя. UI показывает блок ревью в HITL-карточке при наличии
+`evidence.review` (вердикт, статус, замечания, ссылки, признак актуальности).
+
 ### Атомарность журнала и мутации
 
 `ResolveApprovalUseCase` пишет решение и предложение в одной транзакции

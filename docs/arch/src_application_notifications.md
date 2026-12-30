@@ -7,10 +7,10 @@
 ## Зачем
 
 Уведомление сообщает о значимом событии, которое произошло без участия
-пользователя: цель подготовила результат или память обновлена куратором. Это
-**транспорт**, а не источник истины: запись ссылается на артефакт парой
-`(artifact_type, artifact_id)` и не содержит ни текста артефакта, ни
-пользовательских данных.
+пользователя: цель подготовила результат, память обновлена куратором или
+фоновая задача завершилась. Это **транспорт**, а не источник истины: запись
+ссылается на артефакт парой `(artifact_type, artifact_id)` и не содержит ни
+текста артефакта, ни пользовательских данных.
 
 ## Модель
 
@@ -19,13 +19,15 @@
 
 Закрытый набор видов: `goal.ready`, `memory.updated`, `trigger.awaiting_decision`,
 `trigger.paused_failures`, `trigger.budget_exhausted`, `skill.proposal_ready`,
-`skill.auto_applied`. Тип артефакта выводится из вида сервером (`artifact_for`),
-поэтому клиент не может связать событие с чужим объектом: `memory.updated`
-ведёт к `memory_revision` (`artifact_id` — строковый `revision_id`), виды
-`trigger.*` — к `user_trigger` (`artifact_id` — `trigger_id`), виды `skill.*`
-— к `skill_proposal` (`artifact_id` — `proposal_id`). Уведомление не содержит
-текста файлов памяти, полей скилла или rationale и не создаётся для
-`no_changes`, ошибок, конфликтов, паузы и удалённого аккаунта.
+`skill.auto_applied`, `subagent_task_ready`. Тип артефакта выводится из вида
+сервером (`artifact_for`), поэтому клиент не может связать событие с чужим
+объектом: `memory.updated` ведёт к `memory_revision` (`artifact_id` — строковый
+`revision_id`), виды `trigger.*` — к `user_trigger` (`artifact_id` —
+`trigger_id`), виды `skill.*` — к `skill_proposal` (`artifact_id` —
+`proposal_id`), `subagent_task_ready` — к `subagent_task` (`artifact_id` —
+`task_id`). Уведомление не содержит текста файлов памяти, полей скилла,
+инструкций задачи или rationale и не создаётся для `no_changes`, ошибок,
+конфликтов, паузы и удалённого аккаунта.
 
 ## Сценарии и запросы
 
@@ -35,8 +37,10 @@
   `trigger-paused-<trigger>-<run>`, `trigger-budget-<trigger>-<local_date>`),
   поэтому повтор не создаёт дубль. Для `skill.proposal_ready` и
   `skill.auto_applied` id детерминированы как `skill-proposal-<proposal_id>` и
-  `skill-auto-applied-<proposal_id>`; сбой публикации после commit фиксируется
-  `ERROR` и не откатывает предложение/применение.
+  `skill-auto-applied-<proposal_id>`; для `subagent_task_ready` —
+  `subagent-task-ready-<task_id>-<generation>` (fallback
+  `subagent-task-ready-<artifact_id>`); сбой публикации после commit
+  фиксируется `ERROR` и не откатывает предложение, применение или задачу.
 - `NotificationService.mark_read` / `mark_all_read` — идемпотентные отметки;
   чужой идентификатор не отмечается и не подтверждает существование записи.
 - `ListNotificationsQuery` — страница от новых к старым с курсором
@@ -69,7 +73,8 @@ notification_id DESC)` для списка и частичный `(user_id) WHER
 Миграция `349_skill_curator` добавляет виды `skill.proposal_ready`/
 `skill.auto_applied` и артефакт `skill_proposal` в те же CHECK-ограничения;
 миграция `348_user_triggers` добавляет виды `trigger.*` и артефакт
-`user_trigger`.
+`user_trigger`; миграция `357_subagent_tasks` добавляет вид
+`subagent_task_ready` и артефакт `subagent_task` в те же CHECK-ограничения.
 Очистка — `maintenance.purge_expired_notifications` (30 дней,
 advisory-lock 72401/15), при отсутствии `pg_cron` вызывается вручную.
 
@@ -82,8 +87,11 @@ advisory-lock 72401/15), при отсутствии `pg_cron` вызывает�
   (после commit активации ревизии); `skill.proposal_ready`/`skill.auto_applied`
   — `application/skill_curator/curation.py`; `trigger.awaiting_decision`,
   `trigger.paused_failures`, `trigger.budget_exhausted` —
-  `application/triggers/scheduler.py`. Виды `watch.*` зарезервированы: подписок
-  и циклов ещё нет, producer их не публикует.
+  `application/triggers/scheduler.py`; `subagent_task_ready` —
+  `application/subagent_tasks/wake.py` (идемпотентно после commit для
+  доставляемого терминального исхода, когда автоматическое продолжение
+  невозможно). Виды `watch.*` зарезервированы: подписок и циклов ещё нет,
+  producer их не публикует.
 - Удаление аккаунта и retention работают через `user_id`; связь с конкретным
   артефактом задаётся парой `(artifact_type, artifact_id)`.
 - Каскада «удаление артефакта удаляет уведомление» нет: у `213_notifications`
@@ -111,8 +119,10 @@ advisory-lock 72401/15), при отсутствии `pg_cron` вызывает�
 
 Маршруты перехода (`workspace/sections/notifications.py::_artifact_path`):
 `goal` → `/goals`, `memory_revision` → `/memory?tab=history&revision=<id>`,
-`skill_proposal` → `/memory?tab=skills&proposal=<id>`. Для `user_trigger`
-отдельного раздела и маршрута пока нет — `path` пустой. Ширина панели задана
+`skill_proposal` → `/memory?tab=skills&proposal=<id>`, `subagent_task` →
+`/chat?task=<task_id>` (карточка открывается owner-scoped запросом
+`GetSubagentTaskQuery`). Для `user_trigger` отдельного раздела и маршрута пока
+нет — `path` пустой. Ширина панели задана
 локальной константой, а не токеном темы — тема общая для нескольких срезов и
 меняется отдельно. E2e-приёмки нет; PII подтверждён unit-лог-тестом и DTO без
 контента, событий/e2e нет; UX-NOTIF-010 не реализовано.

@@ -9,7 +9,7 @@
 Модули capability: `runs/dto.py`, `runs/ports.py`, `runs/coordinator.py`,
 `runs/turn.py`, `runs/policy.py`, `runs/worker.py`, `runs/worker_execution.py`,
 `runs/worker_context.py`, `runs/worker_finalize.py`, `runs/queries.py`,
-`runs/lifecycle.py`, `runs/resume_payload.py`. Общие
+`runs/lifecycle.py`, `runs/resume_payload.py`, `runs/compaction.py`. Общие
 границы страниц живут кросс-capability в `shared/query_limits.py`;
 фасады `dto/`, `ports/` и `use_cases/` удалены, импорт идёт напрямую по
 capability-модулю.
@@ -179,13 +179,14 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
    задерживает финал, а его сбой не меняет статус.
 7. **`reconcile_stale()`** — `running` с истёкшим lease: если `resume_count`
    меньше лимита и нет отмены, запуск возвращается в `accepted` с маркером
-   `checkpoint_resume`, счётчик увеличивается, а существующие `decisions`
-   сохраняются. После лимита — `interrupted(lease_expired)`; вход удаляется в
-   обоих случаях. Залипший `accepted` без входа и маркера старше 5 минут →
+   `checkpoint_resume`, счётчик увеличивается, а существующие `decisions` и вход
+   (`app.run_inputs` с `prompt`, `secret_refs`) сохраняются. После лимита —
+   `interrupted(lease_expired)`, и вход удаляется. Залипший `accepted` без входа
+   и маркера старше 5 минут →
    `failed(input_missing)`. Терминальные переходы reconcile пишут
    `run.terminal` и `app.run_metrics` в той же транзакции, что и смену статуса.
 8. **`claimable()`** — только `accepted` с входом или `resume_payload` (HITL или
-   checkpoint-resume), FIFO.
+   checkpoint-resume); порядок приоритета описан в разделе «Worker».
    Второй активный run в разговоре отклоняется `BusyError` (Q1). Если у
    пользователя уже `max_active_runs_per_user` запусков в `running`, его
    следующие запуски остаются в `accepted` и ждут слота; `max_pending` не
@@ -214,10 +215,8 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 
 ## Worker: протокол одного запуска
 
-1. `claimable(limit, max_active_per_user)` — только `accepted` с входом/resume,
-   FIFO; пользователи с исчерпанным лимитом `running` пропускаются.
-2. `claim(run_id, worker_id)` — атомарный `UPDATE ... RETURNING`; чужой живой
-   lease не отбирается.
+1. `claimable(limit, max_active_per_user, max_running_subagent, background_age_boost_after_sec, max_background_candidates, prefer_foreground)` — только `accepted` с входом/resume; порядок: resume (`resume_payload IS NOT NULL`) → aged `subagent` (ожидание дольше порога, в пределах фоновой квоты) → `interactive`/`subagent_followup` → остальные классы → не-aged `subagent`; внутри приоритета `created_at, run_id`. Пользовательский лимит считает только `running` не-фоновые запуски, фон ограничен глобальной квотой `max_running_subagent` и числом фоновых кандидатов worker'а; `prefer_foreground` скрывает фон, пока есть интерактивный кандидат (контракт одного слота).
+2. `claim(run_id, worker_id, max_active_per_user, max_running_subagent)` — атомарный `UPDATE ... RETURNING`; чужой живой lease не отбирается. Квота проверяется здесь же под транзакционной advisory-блокировкой: `user_id` для не-фонового лимита и общий ключ `run-claim:subagent-quota` для глобальной фоновой квоты.
 3. `run_forever` держит набор активных задач и забирает следующий запуск, пока
    есть свободный слот (`max_concurrent_runs`); один долгий запуск не блокирует
    остальные слоты. `tick()` — однопроходный вариант для тестов и скриптов.
@@ -271,8 +270,8 @@ PostgreSQL и worker»), и ни один запуск не исполняетс
 `astream(None, config)` — LangGraph продолжает с последнего checkpoint, не
 дублируя пользовательский ход. После лимита запуск становится
 `interrupted(lease_expired)`. На resume worker передаёт исходный prompt входа
-(`app.run_inputs.prompt`) как `turn_prompt` в `RunRequest`/`ResumeRequest`;
-после reconcile вход уже удалён, поэтому границу текущего хода держит серверный
+(`app.run_inputs.prompt`) как `turn_prompt` в `RunRequest`/`ResumeRequest`, а
+при отсутствии входа границу текущего хода дополнительно держит серверный
 маркер стартового `HumanMessage` в checkpoint (`sisyphus:turn:<run_id>`).
 Steer сохраняет тот же маркер и `turn_prompt`, поэтому citations и
 tool-события не смешиваются с прошлыми ходами и попытками
@@ -485,7 +484,9 @@ reverse-проверке; ошибка классификатора оставл
 `ResolveForkProposalUseCase`/`AdoptSpeculativeBranchUseCase` owner-scoped;
 чужой/неизвестный id даёт единый `NotFoundError`. `ListRunsQuery.list_for_user`
 исключает `execution_class='speculative_fork'`, а кураторы памяти/скиллов и
-триггеры — такие completed-запуски из своих выборок.
+триггеры — такие completed-запуски из своих выборок; скрытые `research`/
+`subagent` и системные `subagent_followup` исключаются из списка запусков и
+триггеров тем же единым набором констант (`application/conversations/visibility.py`).
 
 ## Отмена, Q1 и TTL
 
@@ -532,7 +533,7 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 | Heartbeat недоступен дольше lease | Чтение и side effects останавливаются; run остаётся `running` → reconcile: checkpoint-resume или `interrupted` |
 | SIGTERM во время stream | `stop` закрывает чтение, run не финализируется → reconcile: checkpoint-resume или `interrupted` |
 | Внешняя отмена `process()` | Насос потока отменяется и ожидается; run остаётся `running` |
-| Падение worker'а | Lease истекает → reconcile: одна попытка checkpoint-resume, затем `interrupted`; вход удаляется |
+| Падение worker'а | Lease истекает → reconcile: одна попытка checkpoint-resume (вход и `secret_refs` сохраняются), затем `interrupted` с удалением входа |
 | Решение HITL после рестарта | proposal/decision и снимок `secret_refs` durable; `requeue` → resume без повторного ввода ключа. Worker заново разрешает ссылки из Secret Vault с проверкой владельца/отзыва/`allowed_hosts`; отозванный или недоступный секрет даёт типизированный отказ без сети |
 | Модель недоступна на старте | Worker логирует resolved-профиль, пишет `WARNING` и продолжает работу; ошибка провайдера фиксируется в run как `failed(provider_unavailable)` |
 
@@ -653,18 +654,20 @@ ANY`), proposals гасятся `BatchProposalRepositoryPort.expire_pending_many
 `ListRunsQuery` (`list_for_user`) и `ListPendingProposalsQuery`
 (`list_pending_for_user`) отдают только объекты проверенного principal'а и
 ограничены страницей `MAX_WORKSPACE_PAGE`. Это read-модели для «Сегодня» и
-«Истории»; журнал событий они не читают. Запуски с `execution_class='research'`
-и `execution_class='speculative_fork'` исключены из `list_for_user`: карточки
-research живут в отдельном запросе, а спекулятивные ветки скрыты до
-`adopted_at`.
+«Истории»; журнал событий они не читают. Запуски с `execution_class='research'`,
+`'speculative_fork'`, `'subagent'` и `'subagent_followup'` исключены из
+`list_for_user`: карточки research и subagent живут в отдельных запросах, а
+спекулятивные ветки скрыты до `adopted_at`.
 
 Терминальные реакции подсистем собраны в `CompositeRunTerminalHook`
 (`runs/terminal_hooks.py`): каждый хук (`GoalProgressService`,
-`ResearchProgressService`) вызывается независимо, ошибка одного логируется и
-не отменяет остальные и уже зафиксированный финал. Куратор памяти читает
-только `completed`-run'ы обычных `chat`-разговоров: `execution_class='research'`
-и удалённые разговоры исключены из его выборки (`list_runs_for_curation`,
-`list_due_users`).
+`ResearchProgressService`, `SubagentTaskProgressService`) вызывается независимо,
+ошибка одного логируется и не отменяет остальные и уже зафиксированный финал.
+Куратор памяти читает только `completed`-run'ы обычных `chat`-разговоров:
+`execution_class='research'`, `'speculative_fork'`, `'subagent'` и
+удалённые/скрытые разговоры исключены из его выборки (`list_runs_for_curation`,
+`list_due_users`), а служебный вход `subagent_followup` не попадает в сообщения
+куратора; финальный ответ продолжения остаётся допустимым.
 
 `GetRunResumePlanQuery` восстанавливает безопасное продолжение после сбоя
 между записью решений и `resume`: для `awaiting_decision` собирает решения
@@ -715,7 +718,7 @@ capability на чтение; он не даёт доступа к запуск�
 |---|---|
 | `create` | `INSERT ... ON CONFLICT (conversation_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING` |
 | `accept_with_input` | Одна транзакция: `INSERT ... ON CONFLICT DO NOTHING` запуска и `app.run_inputs (prompt, secret_refs)` (плюс `required_credentials`/`trace_*` в `app.runs`); при повторе — `SELECT ... FOR UPDATE` по ключу, сверка `command_fingerprint` и возврат зафиксированного статуса; `secret_refs` дозаполняются только если ещё `NULL` у `accepted`. С `conn` выполняется в уже открытой транзакции приёма (вложенный `conn.transaction()` — savepoint), без него открывает и коммитит свою |
-| `claim` | Один `UPDATE ... WHERE status <> ALL(terminal) AND (leased_by IS NULL OR leased_by = $worker OR lease_expires_at <= now) RETURNING`; при лимите — `pg_advisory_xact_lock` по `user_id` до счётчика |
+| `claim` | Один `UPDATE ... WHERE status <> ALL(terminal) AND status <> 'awaiting_decision' AND (lease_expires_at IS NULL OR lease_expires_at <= now) RETURNING`; `CASE` по классу проверяет либо пользовательский лимит не-фоновых `running`, либо глобальную квоту `subagent`. При заданном лимите до `UPDATE` берётся `pg_advisory_xact_lock`: по `user_id` для интерактива и общий `run-claim:subagent-quota` для фона; без лимитов pre-read не делается |
 | `heartbeat` | `UPDATE ... WHERE leased_by = $worker AND status = 'running' AND attempt = $attempt RETURNING` |
 | `heartbeat_status` | Один `UPDATE app.runs SET lease_expires_at=..., updated_at=... WHERE run_id=$id AND leased_by=$worker AND status='running' AND ($attempt IS NULL OR attempt=$attempt) RETURNING cancel_requested_at IS NOT NULL, steer_requested_at IS NOT NULL, EXISTS(SELECT 1 FROM app.deleted_users WHERE user_id=r.user_id)` (см. `RunHeartbeatStatus`) |
 | `get_many` | Один `SELECT ... FROM app.runs WHERE run_id = ANY($ids)` с дедупликацией id; отсутствующие пропускаются |
@@ -724,6 +727,7 @@ capability на чтение; он не даёт доступа к запуск�
 | `find_latest_by_conversation` | `WHERE conversation_id = $id ORDER BY created_at DESC, run_id DESC LIMIT 1` — последний запуск в любом статусе |
 | `find_last` | `WHERE run_id = $id AND kind = $kind ORDER BY seq DESC LIMIT 1` — причина терминального исхода из журнала |
 | `requeue` | Одна транзакция: `UPDATE ... SET status='accepted', resume_payload=$json ... WHERE status='awaiting_decision' RETURNING`; `app.run_inputs` не меняется — снимок `secret_refs` остаётся до терминала |
+| `reconcile_stale` | `running` с истёкшим lease и `resume_count` ниже лимита возвращается в `accepted` с `resume_payload`-маркером `checkpoint_resume`; вход (`prompt`, `secret_refs`) сохраняется до терминала; после лимита — `interrupted(lease_expired)` и удаление входа |
 | `append` | Одна транзакция: `SELECT ... FROM app.runs WHERE run_id=$id FOR UPDATE`, проверка `lease`/`attempt`, `INSERT ... ON CONFLICT (event_id) DO NOTHING RETURNING seq` со сдвигом занятого `seq`, затем `UPDATE app.runs SET last_seq=GREATEST(last_seq, $last_seq), updated_at=COALESCE($now, updated_at)` |
 
 Частичный уникальный индекс требует **того же предиката** в `ON CONFLICT`, иначе

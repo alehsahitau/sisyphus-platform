@@ -31,9 +31,10 @@ skills/
    системный промпт получает секцию-каталог (name + description + путь);
    модель читает тело по требованию через `read_file` (progressive
    disclosure, формат Agent Skills: frontmatter `name`/`description`).
-4. Субагенты продуктовых источников не наследуют — пользовательский
-   `/skills/user/` подключается отдельным контуром
-   (`with_user_skills`/`with_user_skills_backend`, см. ниже).
+4. Ревьюер (`pre_action_reviewers`) не публикуется как субагент-делегация;
+   его изолированный граф не поднимает `SkillsMiddleware` и продуктовых
+   источников не получает, а пользовательский `/skills/user/` подключается
+   отдельным контуром (`with_user_skills`/`with_user_skills_backend`, см. ниже).
 
 ## Раскрытие инструментов по скиллу
 
@@ -148,9 +149,10 @@ backend-фабриками (`backend=lambda rt: ...`) устарели отно�
 Скрытый системный эфемерный агент `skill_curator` предлагает создать новый
 пользовательский скилл или обновить существующий. Спека
 (`registry/specs.py`, входит в `CURATOR_SYSTEM_SPECS`) не имеет tools/ФС/
-skills/memory/subagents/checkpoint (`metadata={'system_only': True,
-'ephemeral': True}`, `allowed_roles=('system',)`, `response_format=
-SkillCuratorDecision`), не входит в `DEFAULT_PRODUCT_SPECS`; ACL обычного
+skills/memory/async_subagents/pre_action_review/checkpoint
+(`metadata={'system_only': True, 'ephemeral': True}`,
+`allowed_roles=('system',)`, `response_format=SkillCuratorDecision`), не входит
+в `DEFAULT_PRODUCT_SPECS`; ACL обычного
 пользователя её отклоняет, а `get_handle`/`warmup` отказывают — сборка только
 через `get_ephemeral_handle`.
 

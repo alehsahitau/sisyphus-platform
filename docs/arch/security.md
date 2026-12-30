@@ -507,6 +507,8 @@ secret manager/KMS, per-user DEK). Crypto-shredding старых бэкапов 
 | `app.goals` | контракт цели и ссылка на артефакт | sensitive | до удаления аккаунта |
 | `app.goal_runs` | связь цели с запусками и расход | personal | до удаления аккаунта; каскад от цели |
 | `app.research_tasks` | название, вопрос исследования, статус и ссылка на скрытый запуск | sensitive | до удаления аккаунта |
+| `app.subagent_tasks` | задача фонового саб-агента: заголовок, агент, статус, поколение, ссылки на скрытый разговор и запуски | sensitive | до удаления аккаунта (явное удаление; каскад от `app.conversations`) |
+| `app.subagent_task_inputs` | инструкции поколений задачи (PII) и ключ идемпотентности вызова инструмента | sensitive | до удаления аккаунта; каскад от `app.subagent_tasks` |
 | `app.memory_workspace_state` | активная ревизия, epoch, паузы и отметка куратора | personal | до удаления аккаунта |
 | `app.memory_workspace_revisions` | manifest ревизий (пути, размеры, sha256) без содержимого | personal | до удаления аккаунта; старые ревизии подчищает сервис (последние 20 / 90 дней) |
 | `app.memory_inbox` | метаданные inbox-предложений без текста | personal | до удаления аккаунта |
@@ -702,15 +704,15 @@ allowlist полей — [reference/events](../reference/events.md). «Без PI
 
 | Класс | Где | Что разрешено | Запрещено |
 |---|---|---|---|
-| Операционная телеметрия | `run.*`, `tool.start/result/error`, `delegation.*`, `app.run_metrics` | ids, статусы, длительность, коды ошибок, usage/cost, санитизированные подписи | аргументы и raw output инструментов, URL, тексты страниц, exception-текст |
+| Операционная телеметрия | `run.*`, `tool.start/result/error`, legacy `delegation.*`, `app.run_metrics` | ids, статусы, длительность, коды ошибок, usage/cost, санитизированные подписи | аргументы и raw output инструментов, URL, тексты страниц, exception-текст |
 | Превью инструментов | `tool.detail` | маскированные аргументы/результат не-HITL инструментов (включая память пользователя), лимиты 1200/2000 символов, только владелец run | raw-секреты, HITL before/after, HTML, логи и спаны наблюдаемости |
 | Содержимое разговора | `message.delta`, `message.final`, `todos.updated.content`, `run.terminal.final_text/answer_caveat` | пользовательский и модельный текст; `message.final.citations` — только проверенные `kind/ref/status` без текста источника | попадание в логи и спаны наблюдаемости; доступ без проверки владельца; произвольные цитаты/проценты в citations |
 | HITL-предложения | `approval.requested` | `proposal_ids` | `before`/`after` в событии: они живут в `app.proposals` с ACL |
 | Секреты и их ссылки | `app.user_secrets` (конверт), `app.run_inputs.secret_refs` (id/scope/binding_key), память worker'а на время вызова | кратковременное разрешение значения на egress-границе | события, `payload`, логи, чекпоинт, UI-state, `run_inputs`, синхронизируемое с браузером |
 | Публичный share-срез | `app.conversations`/`app.messages` до `snapshot_seq` | заголовок, сообщения и `caveat` | `app.run_events`, HITL, память, citations/метаданные источников, продолжение разговора |
 
-Для `tool.start/result/error`/`delegation.*` действует allowlist из
-`src/application/tool_events.py`: в
+Для `tool.start/result/error` и legacy `delegation.*` (только чтение старых
+журналов) действует allowlist из `src/application/tool_events.py`: в
 payload попадают только перечисленные поля.
 `tool.detail` собирается там же, но проходит маскирование в projection и
 подчиняется отдельному классу «Превью инструментов». Остальные события не

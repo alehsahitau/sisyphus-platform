@@ -220,14 +220,30 @@ handle не PostgreSQL: in-memory пользователь не пережива
   unified `task-worker` совмещает run и curation-loop под memory-lock.
 - Инструменты подключаются здесь, спеки остаются декларативными.
 - При активном sandbox `build_agent_stack` через `sandbox_workers.py`
-  добавляет к продуктовым спекам `code_worker`, `data_analyst` и
-  `doc_analyst`; data/doc-пакеты собираются с привязкой к sandbox backend и
-  попадают только в `SubAgentSpec.tools` своих аналитиков, а не в основной
-  bundle. `integration_worker` с benchmark-only CLI-шимами `gws`/`gh`
-  добавляется только wrapper-ом (`include_integration=True`).
-  `web_access.py` собирает общий поисковый сервис и SSRF-safe чтение страниц;
-  его переиспользуют composition root и benchmark-wrapper для generic
-  `web_search`/`fetch_page`.
+  собирает `AsyncSubAgentSpec`-воркеров (`subagent.code_worker`,
+  `subagent.data_analyst`, `subagent.doc_analyst`) с привязкой к sandbox
+  backend, регистрирует их скрытыми системными спеками
+  (`allowed_roles=('system',)`, `metadata={'system_only': True}`) и монтирует в
+  `AgentCapabilities.async_subagents` продуктового ассистента; data/doc-пакеты
+  попадают только в `tools` своих аналитиков, а не в основной bundle.
+  `code_worker`/`data_analyst`/`doc_analyst` сохраняют пользовательские скиллы,
+  prompt caching и лимиты 30/25, а `with_sandbox_workspace`/`user_skills`/
+  `prompt_caching` обходят `async_subagents` и `pre_action_reviewers`. При
+  выключенном sandbox async-воркеры не собираются и не регистрируются;
+  синхронный слой `SubAgentSpec` удалён. `speculative_fork_assistant`,
+  research/support/curators остаются без `async_subagents`; клон fork-спеки
+  явно очищает их. `integration_worker` с benchmark-only CLI-шимами `gws`/`gh`
+  добавляется только wrapper-ом (`include_integration=True`) и исполняется
+  локальным адаптером фоновых задач. `web_access.py` собирает общий поисковый
+  сервис и SSRF-safe чтение страниц; его переиспользуют composition root и
+  benchmark-wrapper для generic `web_search`/`fetch_page`.
+- `SubagentTaskWiring` (`factories/subagent_tasks.py`) собирается после
+  `build_run_stack`: `RunStackDeps.parent_deliveries` получает реальный
+  `CheckpointParentDeliveryAdapter(checkpointer, conversations)`,
+  `MiddlewareDependencies.subagent_tasks` — `wiring.port`; привязка middleware
+  к реестру откладывается (`build_agent_stack(bind_middleware_deps=False)`) до
+  сборки run-стека и wiring. Собранный wiring доступен в
+  `AppContainer.subagent_task_wiring`.
 - Read-only агент поддержки регистрируется условно: после сборки
   `RunRepositoryPort`/`RunEventStorePort` и только при
   `FeatureConfig.support_assistant is FeatureState.ON`. Инструменты
@@ -254,6 +270,10 @@ handle не PostgreSQL: in-memory пользователь не пережива
 - Каталог UI `product_agent_options` содержит `assistant` и добавляет
   `support_assistant`, только если тот зарегистрирован (флаг фичи включён);
   переключатель агентов в welcome скрывается при одном варианте.
+- Внутренние id воркеров `subagent.*` отклоняются
+  `ResolveAgentSelectionUseCase` из всех источников выбора (`ForbiddenError`),
+  даже для роли `system`; серверный приём фоновой задачи выбирает воркера
+  отдельным путём.
 - Инструменты регистрируются в `tool_map` до `select_bundle`: bundle выбирает
   их по имени, поэтому пропущенная регистрация валит сборку контейнера, а не
   рантайм. Side-effect инструменты подключаются через `interrupt_on` и

@@ -16,7 +16,11 @@ projection.py      # _ProjectionAccumulator, _DelegationStreamSink, _pump_graph_
 citation_payloads.py # проверка кандидатов citations для message.final
 terminal_sequence.py # сборка message.final/run.terminal с честным degraded и usage
 stream_helpers.py  # разбор чанка/interrupt, перенос ошибок, OTel-атрибуты, отказ batch
-budget.py          # тариф модели и сведение исхода инструмента/делегации
+executor_stream.py # нормализация потока: дельты, reasoning, скрытие суммаризации
+executor_workspace.py # workspace родителя/задачи, task scope и exclusive-writer guard
+context_snapshot.py # контекст корневой модели, `/compact` и summary-usage scope
+turn_boundary.py   # серверная граница хода (`sisyphus:turn:<run_id>`)
+budget.py          # тариф модели и сведение исхода инструмента/ревьюера
 usage.py           # UsageLedger: run-scoped бакеты provider/model, дедупликация, price hook
 status.py          # RuntimeStatusAdapter
 memory_flush.py    # MemoryInboxFlushAdapter: pre-compaction заметка в inbox памяти
@@ -44,7 +48,7 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
 
 ## Гарантии (`RunExecutorPort`)
 
-1. **Не бросает наружу**: сбой получения агента или стрима → 
+1. **Не бросает наружу**: сбой получения агента или стрима →
    `run.terminal{status: failed, error: {...}}` с типизированным кодом
    ([ошибки](./src_application.md)). Исключение — остановка процесса
    (`SystemExit`/`KeyboardInterrupt` из стрима): run не финализируется, ошибка
@@ -61,7 +65,7 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
    и оговоркой (история сохраняется); текста нет →
    `failed(recursion_limit_exceeded)`. В payload и ERROR-лог идут
    `recursion_limit`, `model_call_count`, `tool_call_count`, `last_tool`,
-   `agent_id`, `subagent`, `duration_ms`; аргументы — только digest первых
+   `agent_id`, `subagent` (legacy-поле), `duration_ms`; аргументы — только digest первых
    16 hex, без PII.
 4. **Прерывание — статус, а не ошибка.** LangGraph 1.x подавляет `GraphInterrupt`
    на верхнем уровне и публикует `{'__interrupt__': ...}` в чанке `updates`;
@@ -110,8 +114,9 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
 - `_ProjectionAccumulator` (`projection.py`) эмитит `tool.start` по `tool_calls` модели и
   `tool.result`/`tool.error` по `ToolMessage`, сопоставляя их по `call_id`.
   Внутренние инструменты рантайма (`write_todos`, `think`) не выдаются
-  за действия: у плана и субагента есть собственные события. Вызов субагента —
-  `task` (native) или `task_<name>` (tools-режим).
+  за действия: у плана есть собственное событие. Синхронного делегирования
+  `task`/`task_<name>` больше нет; async-воркеры запускаются инструментами
+  `*_async_task` и видны как обычные `tool.*`.
 - Citations ответа (`message.final.citations`) собираются run-scoped ledger'ом
   `_ProjectionAccumulator`: только структурированные успешные результаты
   allowlist-инструментов (платформенный источник — `search_memory`), не
@@ -140,16 +145,18 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
   без двойного счёта и попадает в терминальное событие (`usage`) и в
   `app.run_metrics`; строка лога `использование токенов запуска` — `DEBUG`:
   это метрика, а не ключевое бизнес-событие. Run-scoped `UsageLedger`
-  (`usage.py`) связывает проекцию родителя и субагентов через ContextVar
-  (`bind_usage_ledger`/`reset_usage_ledger` из `agent_core.agents.subagents`,
-  сброс в `finally`); дедупликация идёт по стабильному `message.id` или хэшу
-  usage, поэтому `messages`/`values` и финальное состояние считаются один раз.
-  Usage субагентов входит в общий `usage` (включая `total_tokens`), а его
-  provider/model уточняется по `response_metadata` best-effort (fallback-модель
-  при наличии метаданных). Бакеты `(provider, model)` и `price_hook`
-  подготовлены для будущего расчёта стоимости; текущий `cost_usd` считается
-  только по root-токенам родителя, стоимость субагентов с иным provider/model
-  остаётся WIP и не подменяется тарифом родителя.
+  (`usage.py`) связывает проекцию родителя и pre-action ревьюера через
+  ContextVar (`bind_usage_ledger`/`reset_usage_ledger` из
+  `agent_core.agents.usage_ledger`, сброс в `finally`); дедупликация идёт по
+  стабильному `message.id` или хэшу usage, поэтому `messages`/`values` и
+  финальное состояние считаются один раз. Usage ревьюера входит в общий
+  `usage` (включая `total_tokens`), а его provider/model уточняется по
+  `response_metadata` best-effort (fallback-модель при наличии метаданных).
+  Бакеты `(provider, model)` и `price_hook` подготовлены для будущего расчёта
+  стоимости; текущий `cost_usd` считается только по root-токенам родителя,
+  стоимость ревьюера с иным provider/model остаётся WIP и не подменяется
+  тарифом родителя. Async-воркеры — отдельные durable-запуски: их usage
+  остаётся в метриках дочернего запуска и агрегируется по `root_run_id`.
 - Durability checkpoint: `handle.astream` получает режим из
   `AgentHandle.checkpoint_durability`; `resume()` — прямой
   `handle.graph.astream`, поэтому передаёт `durability=checkpoint_durability_of(handle)`
@@ -161,8 +168,8 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
   При жёсткой остановке по бюджету закрытие потока остаётся частью
   `degraded`-пути и не выдаёт `completed`.
 - Бюджеты `max_total_tokens`/`max_wall_clock_sec`/`max_cost_usd` проверяются на
-  каждом чанке и при добавлении usage субагента; превышение **останавливает
-  стрим**, сохраняет уже полученный текст и даёт
+  каждом чанке и при добавлении usage pre-action ревьюера; превышение
+  **останавливает стрим**, сохраняет уже полученный текст и даёт
   `degraded(token_budget|time_budget|cost_budget)`. Стоимость считается по тарифу
   `config/llm.toml`; без тарифа `max_cost_usd` не применяется. Пост-стримовая
   проверка остаётся
@@ -204,6 +211,28 @@ RunRequest(agent_id, prompt, user_id, conversation_id, thread_id)
 - **Goal-predicate:** `_ProjectionAccumulator` (`projection.py`) запоминает последний envelope
   `propose_*`; `unknown_outcome`/`version_conflict`/`forbidden` дают
   `degraded` (`unconfirmed_write`/`tool_error`), успешный повтор снимает ошибку.
+
+## Контекст, `/compact` и workspace фоновой задачи
+
+- **Снимок контекста (`context_snapshot.py`).** `UsageLedger` отдаёт последнюю
+  достоверную оценку окна корневой модели (`input_tokens`, `context_window`,
+  `cache_read_tokens`, `provider`, `model`), отдельно от накопленного расхода
+  запуска. Исполнитель публикует её в `run.terminal.context` (включая
+  `awaiting_decision`) и снимает заголовок `/compact [focus]` только на обычном
+  новом ходе, передавая директиву `configurable['manual_compaction']`; фокус не
+  пишется в логи/события, а исход сжатия (`compacted`, `skipped_*`, `failed`)
+  переносится в `compaction` без пользовательского текста. Вызовы суммаризации
+  идут под `summary_usage_scope`: их токены входят в `usage`/стоимость, но не
+  перезаписывают `latest_context`.
+- **Граница хода (`turn_boundary.py`).** Серверный id стартового сообщения
+  `sisyphus:turn:<run_id>` переживает checkpoint-resume/steer/HITL и не даёт
+  citations и tool-событиям прошлых ходов смешаться с текущим.
+- **Workspace саб-агента (`executor_workspace.py`).** Исполнитель находит
+  `SubagentTask` по `run_id`/скрытому разговору/владельцу, привязывает workspace
+  родителя, `TaskScope`, `WorkspaceWriteGuard` и удерживает эксклюзивную запись
+  на время дочернего запуска. Без задачи/владельца или при недоступном sandbox
+  запуск отклоняется fail-closed (`sandbox_unavailable`), второй эксклюзивный
+  писатель получает `workspace_busy`.
 
 ## Worker-режим
 
@@ -259,10 +288,12 @@ composition root на каждый вызов, без кэширования: п
   (`SecretRedactor`/`redaction scopes`, маркер `[REDACTED_SECRET]`), а
   `ToolErrorMiddleware` получает redactor из bootstrap и скрывает секрет в
   тексте ошибки и логе.
-- `tool.*` и `delegation.*` эмитятся по нормализованному потоку LangGraph:
+- `tool.*` эмитятся по нормализованному потоку LangGraph:
   `_ProjectionAccumulator` берёт `tool_calls` из `messages` и `ToolMessage` из
-  `updates`/`values`; `task` (native) и `task_<name>` (tools-режим) дают
-  отдельное семейство `delegation.*`.
+  `updates`/`values`. Синхронное делегирование и его producer удалены: новые
+  `delegation.*` не эмитятся, старые события остаются только для чтения
+  журналов UI/диагностики. Async-делегирование работает инструментами
+  `*_async_task`, а не `task`/`task_*`.
   `tool.detail` собирается после результата: маскированные превью, лимиты и
   исключение HITL-инструментов по `AgentHandle.interrupt_on`; best-effort для
   живого стрима. Каталог, поля и статусы —
@@ -277,8 +308,9 @@ composition root на каждый вызов, без кэширования: п
 `message.delta`/`final_text`.
 `tests/unit/infrastructure/test_usage_ledger.py` — бакеты provider/model, price
 hook, дедупликация usage и немедленная `token_budget`.
-`tests/unit/test_subagent_usage_accounting.py` — сумма usage субагента в
-терминальном usage и `RunMetrics`, деградация бюджета и root-стоимость.
+`tests/unit/agent_core/test_usage_ledger_bridge.py` — ContextVar-мост ledger и
+учёт usage ревьюера; `tests/unit/agent_core/test_pre_action_review.py` —
+сумма usage ревьюера в терминальном `usage` и скрытие его токенов.
 `tests/unit/agent_core/test_checkpoint_durability.py` — конфиг и проброс
 durability во все точки графа, барьер закрытия потока и ошибка записи
 checkpoint.

@@ -46,7 +46,7 @@ Read-only контур MLP-1: ответы по пользовательской
 - пустой `run_id`: последние запуски пользователя, кроме текущего
   support-run; предпочитается последний `failed`/`degraded`;
 - журнал: `RunEventStorePort.list_after` с лимитом; учитываются только
-  `tool.*`, `approval.*`, `delegation.*` и `run.terminal`;
+  `tool.*`, `approval.*`, legacy `delegation.*` и `run.terminal`;
 - `run.terminal` читается явным allow-list: статус, `error.code/message`,
   `degraded_reason`, `usage`. `final_text`, `message.*`, `tool.detail` и
   аргументы инструментов не копируются;

@@ -6,9 +6,11 @@
 > разрывы, exactly-once) — в [src_application](../arch/src_application.md).
 > Классы данных и запреты — в [security](../arch/security.md#классы-данных-событий).
 
-Статус `implemented` означает, что событие эмитится продакшн-кодом и читается
-хотя бы одним потребителем. `reserved` — `kind` объявлен в закрытом каталоге,
-но producer/consumer отсутствуют; удалять и переименовывать его нельзя.
+Статус `implemented` означает, что событие читается потребителем (для legacy
+`delegation.*` — только старой историей); обычный producer для новых запусков
+есть у всех implemented-событий, кроме `delegation.*`. `reserved` — `kind`
+объявлен в закрытом каталоге, но producer/consumer отсутствуют; удалять и
+переименовывать его нельзя.
 
 `GET /api/v1/runs/{id}/events` и `GET /api/v1/conversations/{id}/snapshot`
 отдают событие формой `EventEnvelope.to_dict()` без переупаковки. `events` —
@@ -30,12 +32,12 @@
 | `tool.result` | implemented | `RegistryRunExecutor` | UI-проекция действий | да | телеметрия (allowlist) |
 | `tool.error` | implemented | `RegistryRunExecutor` | UI-проекция действий | да | телеметрия (allowlist) |
 | `tool.detail` | implemented | `RegistryRunExecutor` (не-HITL tools) | раскрываемое превью в чате и «Истории» | да | превью инструмента (маскированное, с лимитами) |
-| `delegation.start` | implemented | `RegistryRunExecutor` (`task`/`task_<name>`) | UI-проекция действий | да | телеметрия (allowlist) |
-| `delegation.result` | implemented | `RegistryRunExecutor` (`task`/`task_<name>`) | UI-проекция действий | да | телеметрия (allowlist) |
-| `delegation.delta` | implemented | `RegistryRunExecutor` (стрим субагента) | UI-проекция карточки субагента | да | содержимое разговора |
-| `delegation.reasoning` | implemented | `RegistryRunExecutor` (стрим субагента) | UI-проекция карточки субагента | да | содержимое разговора |
-| `delegation.status` | implemented | `RegistryRunExecutor` (старт, финал, пауза) | UI-проекция карточки субагента | да | телеметрия |
-| `delegation.interrupt` | implemented | обёртка субагента (`subagents.py`) | `RegistryRunExecutor` (владелец HITL-предложения) | нет | телеметрия |
+| `delegation.start` | implemented | legacy: producer удалён (sync-делегирование) | UI-проекция действий (старые журналы) | да | телеметрия (allowlist) |
+| `delegation.result` | implemented | legacy: producer удалён (sync-делегирование) | UI-проекция действий (старые журналы) | да | телеметрия (allowlist) |
+| `delegation.delta` | implemented | legacy: producer удалён (sync-делегирование) | UI-проекция карточки субагента | да | содержимое разговора |
+| `delegation.reasoning` | implemented | legacy: producer удалён (sync-делегирование) | UI-проекция карточки субагента | да | содержимое разговора |
+| `delegation.status` | implemented | legacy: producer удалён (sync-делегирование) | UI-проекция карточки субагента | да | телеметрия |
+| `delegation.interrupt` | reserved | нет (удалён вместе с sync-делегированием) | нет; `origin_subagent` читается из старых `app.proposals` | нет | телеметрия |
 | `todos.updated` | implemented | `RegistryRunExecutor` | панель плана | да | содержимое разговора |
 | `approval.requested` | implemented | `RegistryRunExecutor` | карточки HITL | да | ссылки на HITL-предложения |
 | `approval.resolved` | implemented | `RunWorker` (claim resume) | UI-проекция чата (квитанция) | да | телеметрия (идентификаторы решений) |
@@ -188,43 +190,40 @@ lease и удаление аккаунта хвост не пишут, пото�
 `RegistryRunExecutor` после `tool.result`/`tool.error`; consumer — проекция
 действий чата и «Истории». Аргументы и результат уже замаскированы
 `Masking`-правилами и ограничены (`1200`/`2000` символов). Событие не
-эмитится для HITL-инструментов (`propose_*`, `task`/`task_<name>`,
-`write_todos`, `think` и все имена из `interrupt_on`, включая MCP write):
+эмитится для HITL-инструментов (`propose_*`, `write_todos`, `think` и все
+имена из `interrupt_on`, включая MCP write):
 их аргументы живут в `app.proposals` с отдельным ACL. `tool.detail` —
 best-effort для живого стрима: вызовы, завершённые до HITL-interrupt, после
 resume могут остаться без превью.
 
 ### `delegation.start` / `delegation.result`
 
+Legacy-события синхронного делегирования: producer удалён вместе с sync-слоем,
+новые запуски их не эмитят; чтение старых журналов UI и диагностики сохранено.
 `call_id`, `subagent`, `scope`; у `delegation.result` ещё `outcome`,
 `duration_ms`, `error_code`. Описание задания и ответ субагента не
-передаются: в них может быть текст пользователя. Внутренние вызовы субагента
-в поток родителя не попадают.
+передаются: в них может быть текст пользователя.
 
 ### `delegation.delta` / `delegation.reasoning`
 
+Legacy-события стрима синхронного субагента; новые запуски их не эмитят.
 `call_id`, `subagent`; у `delegation.delta` ещё `text` и `seq_in_agent`
 (монотонный номер фрагмента внутри одного вызова), у
-`delegation.reasoning` — `text` и `collapsed: true`. В поток идут только
-видимый текст ответа субагента и его thinking-контент: аргументы инструментов
-и вывод `ToolMessage` отбрасываются. `text` обрезается до 2000 символов на
-фрагмент; это содержимое разговора, а не телеметрия.
+`delegation.reasoning` — `text` и `collapsed: true`. `text` обрезается до
+2000 символов на фрагмент; это содержимое разговора, а не телеметрия.
 
 ### `delegation.status`
 
-`call_id`, `subagent`, `status` из каталога `running`, `waiting`, `complete`,
-`error`, `cancelled`. Старт и терминальный статус после `ToolMessage` эмитит
-`RegistryRunExecutor`; `waiting` и `error` — обёртка субагента при
-`GraphBubbleUp` и сбое. Дубликаты одного статуса не публикуются.
+Legacy-событие жизненного цикла синхронного субагента; новые запуски его не
+эмитят. `call_id`, `subagent`, `status` из каталога `running`, `waiting`,
+`complete`, `error`, `cancelled`.
 
 ### `delegation.interrupt`
 
-`call_id` и `subagent`. Внутреннее событие моста: обёртка субагента
-сообщает, кто инициировал HITL-прерывание, до того как LangGraph отдаст чанк
-`__interrupt__`. `call_id` связывает событие с вызовом субагента;
-`RegistryRunExecutor` выбирает владельца по `subagent` и проставляет
-`app.proposals.origin_subagent`. В `app.run_events` событие не попадает,
-поэтому у него нет UI-consumer'а и записи в журнале.
+`reserved`: `call_id` и `subagent`. Событие больше не производится — обёртка
+синхронного субагента удалена вместе с `delegation_events.py`. `origin_subagent`
+в старых `app.proposals` остаётся полем чтения для завершения ранее созданных
+предложений; новые HITL-предложения создаются без него.
 
 ### `todos.updated`
 
@@ -272,7 +271,20 @@ owner-scoped `GetProposalDecisionsQuery` из `app.decisions`. Producer —
   `history_write_failed`; при `step_budget` в payload есть `diagnostics` с теми
   же полями, что `error.details`. Это коды, а не текст: UI переводит их своим
   каталогом;
-- `usage`, `cost_usd`, `provider`, `model` — телеметрия и метрики;
+- `usage`, `cost_usd`, `provider`, `model` — телеметрия и метрики накопленного
+  расхода всего запуска (включая служебные вызовы суммаризации);
+- `context: {input_tokens, context_window, cache_read_tokens, provider?, model?, compaction?}`
+  (`RunContextPayload`) — последняя достоверная оценка контекста фактической
+  корневой модели (отдельно от суммарного `usage`, без ревьюера, seed из
+  resume и служебных вызовов суммаризации); эмитится при завершении хода и на
+  паузе `awaiting_decision` для восстановления карточки инспектора после
+  перезагрузки. Значение `null` означает неизвестное измерение и не равно нулю;
+  явный `cache_read_tokens = 0` сохраняется как `0`; при смене модели
+  (fallback/gearshift) `context_window` профиля обнуляется. Необязательное
+  поле `compaction: {status, focus_applied, messages_compacted?, error_code?}`
+  (`CompactionResultPayload`) фиксирует исход ручного `/compact [focus]`
+  (`compacted`, `skipped_short_history`, `skipped_unsafe_boundary`,
+  `skipped_duplicate`, `failed`) без текста фокуса и PII;
 - `answer_caveat` — оговорка о невыполненной проверке;
 - `final_text` — финальный ответ для восстановления истории (worker и resume);
   это содержимое разговора;
@@ -298,16 +310,10 @@ owner-scoped `GetProposalDecisionsQuery` из `app.decisions`. Producer —
   кандидаты не эмитятся, лог не содержит payload/ref/PII.
 - Внутренние инструменты рантайма (`write_todos`, `think`) не выдаются за
   действия: у плана собственное событие `todos.updated`, а заметка `think`
-  уходит в `reasoning.delta`. Вызов субагента —
-  `task` в native-режиме или `task_<name>` в tools-режиме — тоже не `tool.*`,
-  а отдельное семейство `delegation.start/result`; имя субагента берётся из
-  `subagent_type` либо из суффикса имени инструмента.
-- Стрим нативного субагента мостится в общий поток через `ContextVar`:
-  обёртка `CompiledSubAgent` в `src/agent_core/agents/subagents.py` вызывает
-  `astream`, а `RegistryRunExecutor` сводит её фрагменты с графовым стримом.
-  `delegation.status(running)` эмитится вместе с `delegation.start`, финальный
-  статус — перед `delegation.result`; статус из обёртки дедуплицируется по
-  `call_id`, поэтому `complete`/`error` не повторяются.
+  уходит в `reasoning.delta`. Синхронный `task`/`task_*` удалён из графов;
+  старые журналы с `delegation.*` остаются читаемыми UI, но новые события
+  `delegation.*` не эмитятся. Async-делегирование идёт инструментами
+  `*_async_task` и карточками фоновых задач.
 - `tool.error` выбирается по `outcome == 'error'`; `unknown` остаётся
   `tool.result` и даёт оговорку к ответу.
 - При повторном resume история вызовов «праймится» без повторной эмиссии,
@@ -326,15 +332,11 @@ owner-scoped `GetProposalDecisionsQuery` из `app.decisions`. Producer —
   пара start/result и отсутствие аргументов;
 - `tests/unit/test_run_executor.py::test_stream_maps_tool_error_to_catalog_code` —
   `tool.error` с кодом каталога и без URL;
-- `tests/unit/test_run_executor.py::test_task_tool_is_reported_as_delegation`,
-  `::test_subagent_delegation_emits_status_events`,
-  `::test_failed_delegation_leaves_caveat` — `delegation.*` вместо `tool.*` и
-  статусы карточки;
-- `tests/unit/infrastructure/test_projection_delegation.py` — регистрация
-  native `task` и tools-режима `task_<name>`, завершение без `tool.result`,
-  прайм истории при resume;
-- `tests/unit/test_subagent_streaming.py` — стрим субагента без вывода
-  инструментов;
+- `tests/contract/test_sync_subagents_disabled.py` — sync API/модули удалены,
+  графы не содержат `task`/`task_*`, async-делегирование и pre-action review
+  сохранены;
+- `tests/unit/ui_reflex/test_projection_activity.py` — чтение legacy
+  `delegation.*` старых журналов;
 - `tests/unit/test_run_executor.py::test_stream_emits_reasoning_delta_from_content_blocks`,
   `tests/unit/infrastructure/test_projection_reasoning.py` — извлечение
   `reasoning.delta` из `content_blocks`, `reasoning_content` и `think`;
