@@ -5,10 +5,17 @@ schema_version = 1
 [source]
 repo_default = "../sisyphus"
 origin_url = "https://github.com/alehsahitau/sisyphus.git"
-branch = "feat/new-sisyphus-capabilities"
+branch = "main"
 # Соседние ветки источника, за поздними косметическими коммитами которых
 # следит `late-commits` перед финальным коммитом/после push.
-watch_branches = ["feat/chat-timeline-ui"]
+watch_branches = [
+  "origin/main",
+  "feat/durable-async-subagents",
+  "feat/chat-agent-steps",
+  "feat/workspace-pr15",
+  "feat/artifact-canvas-plotly",
+  "feat/chat-timeline-ui",
+]
 
 [mirror]
 repo_default = "../../sisyphus-platform-push"
@@ -61,6 +68,7 @@ forbidden_lexicon = [
   "skill_evidence",
   "resume_docked",
   "resume_version",
+  "artifact_refs",
 ]
 
 [plan]
@@ -724,6 +732,52 @@ reason = "интеграционные тесты context_refs/anchor проду
 pattern = "tests/integration/test_postgres_run_artifact_refs.py"
 reason = "интеграционные тесты артефактов резюме источника"
 
+# PR #15–#17: продуктовые Artifact Canvas/контекст резюме, lifecycle-проверки
+# артефактов и исторические материалы среза не входят в платформу.
+[[exclusions]]
+pattern = "src/ui_reflex/chat/canvas_state.py"
+reason = "Artifact Canvas показывает точную версию варианта резюме (удалённый домен)"
+
+[[exclusions]]
+pattern = "src/ui_reflex/chat/components_canvas.py"
+reason = "UI Artifact Canvas варианта резюме (удалённый домен)"
+
+[[exclusions]]
+pattern = "src/ui_reflex/chat/context_send.py"
+reason = "отправка typed-контекста варианта резюме (удалённый домен)"
+
+[[exclusions]]
+pattern = "src/application/runs/lifecycle_checks.py"
+reason = "проверки завершения привязаны к receipt артефакта варианта резюме"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_artifact_canvas.py"
+reason = "тесты Artifact Canvas варианта резюме (удалённый домен)"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_artifact_canvas_send.py"
+reason = "тесты отправки контекста в Artifact Canvas (удалённый домен)"
+
+[[exclusions]]
+pattern = "tests/unit/ui_reflex/test_artifact_canvas_ui.py"
+reason = "UI-тесты Artifact Canvas варианта резюме (удалённый домен)"
+
+[[exclusions]]
+pattern = "tests/e2e/test_artifact_canvas_ui.py"
+reason = "E2E Artifact Canvas варианта резюме (удалённый домен)"
+
+[[exclusions]]
+pattern = "tests/unit/application/test_lifecycle_checks.py"
+reason = "тесты lifecycle-проверок артефактов резюме"
+
+[[exclusions]]
+pattern = "docs/research/chat_agent_steps_2026_12_28.md"
+reason = "историческое исследование UI с продуктовыми примерами источника"
+
+[[exclusions]]
+pattern = "logs/plans/agentic-workspace-pr15.md"
+reason = "рабочий план источника вне платформы"
+
 [[renames]]
 source = "sisyphus-assistant"
 target = "assistant"
@@ -944,6 +998,155 @@ note = "платформенные пользовательские раздел
 [[adaptations]]
 pattern = "docs/arch/**"
 note = "убрать упоминания исключённых доменов/таблиц/агентов; описать адаптированные платформенные контракты"
+
+# PR #15–#17: адаптации новых generic-возможностей под платформу.
+[[adaptations]]
+pattern = "src/application/chat_attachments.py"
+note = "generic-вложения чата: без CV/ResumeDocumentStoragePort в docstring и импортах; платформенный тестовый/боевой экстрактор без excluded parser-домена"
+
+[[adaptations]]
+pattern = "src/bootstrap/chat_attachments.py"
+note = "собрать ChatAttachmentService с платформенным generic-экстрактором (txt/md/csv/docx/pdf) без src.infrastructure.parsers и resume/CV-типов"
+
+[[adaptations]]
+pattern = "src/ui_reflex/chat/attachments_*.py"
+note = "UI вложений черновика: сохранить лимиты/недоверенные блоки; без context_refs, Docked Chat и CV-ссылок"
+
+[[adaptations]]
+pattern = "src/ui_reflex/chat/components_*.py"
+note = "взять redesign шагов activity/background tasks; убрать artifact cards, Artifact Canvas и Docked Chat; продуктовые tool-примеры заменить платформенными"
+
+[[adaptations]]
+pattern = "src/ui_reflex/chat/*.py"
+note = "убрать canvas_state/components_canvas/context_send/context_refs; сохранить assistants/attachments/background_tasks/compact_draft/charts и платформенные rewrite/drafts/HITL/citations"
+
+[[adaptations]]
+pattern = "src/ui_reflex/charts/**"
+note = "generic-санитизация fenced plotly-блоков; добавить plotly-зависимость и не возвращать продуктовые примеры"
+
+[[adaptations]]
+pattern = "src/ui_reflex/blocks/charts.py"
+note = "generic-блок Plotly-графика; без product-artifact ссылок"
+
+[[adaptations]]
+pattern = "src/ui_reflex/projection/chat*.py"
+note = "оставить activity/preview/background-tasks/citations memory; убрать artifact_refs, context_refs, Docked Chat и продуктовые tool-имена"
+
+[[adaptations]]
+pattern = "src/ui_reflex/projection/background_tasks.py"
+note = "generic-проекция фоновых задач; без resume_variant/artifact_refs и продуктовых статусов"
+
+[[adaptations]]
+pattern = "src/ui_reflex/projection/workspace.py"
+note = "убрать artifact/context_refs/резюме-примеры; сохранить платформенные типы решений/HITL"
+
+[[adaptations]]
+pattern = "src/agent_core/agents/middlewares/pre_action_review.py"
+note = "generic pre-action review: убрать profile/vacancy/attached_context подсказки и CV-примеры; триггеры/ревьюер приходят из платформенной спеки"
+
+[[adaptations]]
+pattern = "src/agent_core/agents/pre_action_review_wiring.py"
+note = "generic сборка изолированного ревьюера; без CV-ревьюера и продуктовых промптов"
+
+[[adaptations]]
+pattern = "src/agent_core/registry/specs.py"
+note = "только платформенные assistant/support_assistant/research_assistant и кураторы; не подключать CV pre_action_review/pre_action_reviewers"
+
+[[adaptations]]
+pattern = "tests/unit/agent_core/test_pre_action_review*.py"
+note = "адаптировать инструменты/фикстуры к платформенным именам (propose_support_issue/mcp write), без propose_cv_patch/get_candidate_profile/get_vacancy"
+
+[[adaptations]]
+pattern = "tests/unit/ui_reflex/test_pre_action_review_card.py"
+note = "проверять блок review в HITL-карточке на платформенном proposal kind/полях; без CV-полей"
+
+[[adaptations]]
+pattern = "src/application/runs/**"
+note = "сохранить platform HITL/rewrite/terminal sequence и retention inputs/secret_refs; без artifact_refs/context_refs/lifecycle_checks и продуктовых агентов"
+
+[[adaptations]]
+pattern = "src/application/conversations/**"
+note = "generic visibility/attachments metadata; без artifact_refs/context_refs и anchor-полей Docked Chat"
+
+[[adaptations]]
+pattern = "src/application/subagent_tasks/**"
+note = "generic durable async subagents: без CV-ревьюера и продуктовых примеров; порты/статусы/лимиты платформы"
+
+[[adaptations]]
+pattern = "src/infrastructure/persistence/subagent_tasks/**"
+note = "generic persistence фоновых задач; SQL без продуктовых таблиц/колонок; каталог и account-data registry платформы"
+
+[[adaptations]]
+pattern = "src/infrastructure/sandbox/**"
+note = "generic sandbox hardening/task scope; заменить career/CV примеры на платформенные, не ломать platform sandbox-контракты"
+
+[[adaptations]]
+pattern = "src/application/triggers/webhook.py"
+note = "generic webhook deliveries; события только платформенные, без career_outcome.stage_stale и продуктовых агентов"
+
+[[adaptations]]
+pattern = "src/application/triggers/**"
+note = "только платформенные события (run.completed_batch и др.); webhook deliveries generic; без career_outcome.stage_stale и app.career_processes"
+
+[[adaptations]]
+pattern = "src/ui_reflex/workspace/automations_*.py"
+note = "UI автоматизаций: платформенные event types и агент assistant; без career_outcome.stage_stale/sisyphus-assistant"
+
+[[adaptations]]
+pattern = "src/ui_reflex/workspace/components/automations.py"
+note = "UI автоматизаций: платформенные event types и агент assistant; без career_outcome.stage_stale/sisyphus-assistant"
+
+[[adaptations]]
+pattern = "src/ui_reflex/workspace/sections/automations.py"
+note = "секция автоматизаций: платформенные event types и агент assistant; без career_outcome.stage_stale/sisyphus-assistant"
+
+[[adaptations]]
+pattern = "src/ui_reflex/workspace/context_state.py"
+note = "generic context inspector (usage/compaction); не путать с context_refs резюме"
+
+[[adaptations]]
+pattern = "src/ui_reflex/api/**"
+note = "generic API background tasks/webhooks/stream; без artifact/context_refs/резюме-полей и canvas"
+
+[[adaptations]]
+pattern = "src/ui_reflex/chat/components_panel.py"
+note = "убрать artifact_card/canvas из панели; сохранить платформенные инспектор/рейл/фоновые задачи"
+
+[[adaptations]]
+pattern = "src/ui_reflex/chat/wire.py"
+note = "убрать artifact_cards/attach_artifact_cards; сохранить платформенные timeline/streaming/rewrite/citations"
+
+[[adaptations]]
+pattern = "src/bootstrap/factories/subagent_tasks.py"
+note = "wire durable async subagents платформы без CV/продуктовых агентов"
+
+[[adaptations]]
+pattern = "src/bootstrap/factories/sandbox_*.py"
+note = "generic sandbox/worker wiring; без career/CV tool names"
+
+[[adaptations]]
+pattern = "db/migrations/357_subagent_tasks/**"
+note = "generic subagent_tasks migration; CHECK notifications/artifact_type и execution_class согласовать с платформой (без resume_variant); обновить db/catalog.toml, account_data_registry и seed"
+
+[[adaptations]]
+pattern = "tests/unit/ui_reflex/test_chat_context_and_attachments.py"
+note = "оставить вложения/композер-гарды; убрать ContextRef/Docked Chat/резюме-контекст"
+
+[[adaptations]]
+pattern = "tests/e2e/test_workspace_turn.py"
+note = "оставить generic вложения/автоматизации; заменить продуктовые примеры нейтральными платформенными"
+
+[[adaptations]]
+pattern = "tests/**"
+note = "адаптировать фикстуры/агентов/инструменты к платформенным assistant/support_assistant/research_assistant и memory; без CV/resume/vacancy/career в новых строках"
+
+[[adaptations]]
+pattern = "docs/**"
+note = "описать платформенные контракты; без продуктовой лексики и excluded-экранов/Docked Chat/Artifact Canvas"
+
+[[adaptations]]
+pattern = "config/i18n/*.toml"
+note = "RU/EN паритет, снапшот test_i18n; добавить ключи новых платформенных фич (activity/background tasks/attachments/automations/charts) без удалённых экранов/canvas/context_refs"
 
 [[clusters]]
 key = "F"
