@@ -10,11 +10,8 @@ from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from src.agent_core.agents import (
-    AgentRuntimeConfig,
     AgentSpec,
     FallbackPrivacyError,
-    SubAgentSpec,
-    build_agent,
     create_model_call_limit_middleware,
     create_model_fallback_middleware,
     create_model_retry_middleware,
@@ -113,8 +110,8 @@ async def test_log_levels_in_fallback_retry_and_limit_middlewares() -> None:
     assert any('превышен лимит вызовов модели' in m for m in by_level['ERROR'])
 
 
-async def test_log_levels_in_harness_policy_registry_and_subagents() -> None:
-    """Проверить уровни логов (`DEBUG`, `INFO`, `WARNING`, `ERROR`) в `Harness`, `Think`, `Registry` и `SubAgents`."""
+async def test_log_levels_in_harness_policy_and_registry() -> None:
+    """Проверить уровни логов (`DEBUG`, `INFO`, `WARNING`, `ERROR`) в `Harness`, `Think` и `Registry`."""
     from langchain_core.tools import StructuredTool  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
 
     clear_log_context()
@@ -157,35 +154,15 @@ async def test_log_levels_in_harness_policy_registry_and_subagents() -> None:
     with pytest.raises(AgentAccessDeniedError):
         reg.check_access('admin_only', user_role='guest')
 
-    sub_spec = SubAgentSpec(name='sub_empty', description='Пустой саб', system_prompt='Ты саб.')
-    sub_handle = await build_agent(
-        sub_spec,
-        model=_FakeModel(messages=iter([AIMessage(content='')])),
-        tracing=False,
-    )
-    from src.agent_core.agents import subagents as sub_mod  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
-
-    sub_out = await sub_mod._run_subagent(
-        sub_handle,
-        spec=sub_spec,
-        config=AgentRuntimeConfig.load(),
-        task='проверка пустого ответа',
-        depth=0,
-    )
-    assert sub_out == AgentRuntimeConfig.load().delegation.empty_result_message
-
     records = _parse_json_lines(buf)
     by_level: dict[str, list[str]] = {'DEBUG': [], 'INFO': [], 'WARNING': [], 'ERROR': [], 'FATAL': []}
     for r in records:
         by_level.setdefault(r['level'], []).append(r['message'])
 
-    assert any('deep-агент собран' in m for m in by_level['DEBUG'])
-    assert any('делегирование задачи саб-агенту' in m for m in by_level['INFO'])
     assert any('инструменты исключены из запроса' in m for m in by_level['WARNING'])
     assert any('бюджет инструмента think на текущий ход исчерпан' in m for m in by_level['WARNING'])
     assert any('попытка вызова инструмента, отключённого политикой' in m for m in by_level['WARNING'])
     assert any('отказ в доступе к агенту по роли пользователя' in m for m in by_level['WARNING'])
-    assert any('саб-агент не вернул текстового результата' in m for m in by_level['WARNING'])
     assert any('модель не поддерживает вызов инструментов, но переданы прикладные' in m for m in by_level['ERROR'])
 
 

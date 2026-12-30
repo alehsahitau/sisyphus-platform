@@ -41,6 +41,7 @@ from tests.support.storage import (
 from tests.support.storage.skill_curator_store import InMemorySkillCuratorStore
 from tests.support.storage.speculative_fork_store import InMemoryForkGroupRepository
 from tests.support.storage.steer_triage_store import InMemorySteerProposalRepository
+from tests.support.storage.subagent_tasks_store import InMemorySubagentTaskRepository
 
 if TYPE_CHECKING:
     from src.agent_core.registry import AgentRegistry
@@ -88,6 +89,8 @@ def build_inmemory_storage() -> StorageBundle:
     fork_groups = InMemoryForkGroupRepository()
     conversations.attach_fork_groups(fork_groups)
     fork_groups_repo = fork_groups
+    subagent_tasks = InMemorySubagentTaskRepository()
+    subagent_tasks.attach_conversations(conversations)
     run_messages = InMemoryRunMessageQueue(conversations=conversations, runs=runs)
     conversation_read_model = InMemoryConversationReadModel(
         conversations=conversations,
@@ -95,6 +98,7 @@ def build_inmemory_storage() -> StorageBundle:
         proposals=proposals,
         events=events,
         run_messages=run_messages,
+        subagent_tasks=subagent_tasks,
     )
     return StorageBundle(
         backend='memory',
@@ -115,11 +119,13 @@ def build_inmemory_storage() -> StorageBundle:
         run_messages=run_messages,
         steer_proposals=InMemorySteerProposalRepository(runs=runs),
         fork_groups=fork_groups_repo,
+        subagent_tasks=subagent_tasks,
         finalizer=InMemoryRunFinalizer(runs=runs, events=events),
         turn_accept_uow=InMemoryTurnAcceptUnitOfWork(
             conversations=conversations,
             runs=runs,
             fork_groups=fork_groups_repo,
+            subagent_tasks=subagent_tasks,
         ),
         decision_uow=InMemoryProposalDecisionUnitOfWork(
             runs=runs,

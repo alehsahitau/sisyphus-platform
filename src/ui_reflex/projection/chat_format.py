@@ -6,12 +6,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
 from src.application.citations import citations_from_metadata
+from src.application.conversations.visibility import SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP
 from src.application.events import RunStatus, RunTerminalPayload
 from src.application.i18n import DEFAULT_LOCALE, LOCALES
 from src.application.tool_events import (
@@ -23,7 +23,6 @@ from src.ui_reflex.i18n.plural import plural
 from src.ui_reflex.projection.chat_common import (
     _DEGRADED_DEFAULT_KEY,
     _DEGRADED_REASON_KEYS,
-    _DELEGATION_KEY_PREFIX,
     _DELEGATION_TOOL,
     _ERROR_DEFAULT_KEY,
     _ERROR_KEYS,
@@ -51,17 +50,31 @@ from src.ui_reflex.projection.chat_common import (
 #: Английская локаль — вторая в реестре; только она пишет дробь точкой.
 _EN_LOCALE = LOCALES[1]
 
-#: Предел объекта в человеческом заголовке шага: строка не превращается в абзац.
+#: Число одновременных проверок, для которого есть отдельная формулировка.
+_ACTIVE_CHECKS_PAIR = 2
+
+#: Предел хоста в человеческом заголовке шага: строка не превращается в абзац.
 _STEP_OBJECT_MAX = 64
 
-#: Инструменты, у которых объект из аргументов даёт осмысленный заголовок шага.
-_STEP_DONE_WITH_TOOLS: frozenset[str] = frozenset(
-    {
-        'search_memory',
-        'search_public_web',
-        'fetch_public_document',
-    }
-)
+#: Имя субагента → роль для интерфейса: внутреннее имя в чат не показывается.
+_SUBAGENT_KIND_BY_NAME: dict[str, str] = {
+    'researcher': 'researcher',
+    'general_purpose': 'researcher',
+    'code_worker': 'code',
+    'data_analyst': 'data',
+    'doc_analyst': 'doc',
+    'integration_worker': 'integration',
+}
+
+#: Роль субагента → ключ человеческой подписи.
+_SUBAGENT_LABEL_KEYS: dict[str, str] = {
+    'researcher': 'chat.activity.subagent.researcher',
+    'code': 'chat.activity.subagent.code',
+    'data': 'chat.activity.subagent.data',
+    'doc': 'chat.activity.subagent.doc',
+    'integration': 'chat.activity.subagent.integration',
+    'default': 'chat.activity.subagent.default',
+}
 
 #: Категория действия строки → иконка типа действия в интерфейсе.
 _TOOL_KINDS: dict[str, str] = {
@@ -82,41 +95,9 @@ def _action_kind(tool: str) -> str:
     return _TOOL_KINDS.get(tool, 'generic')
 
 
-def _status_stage(status: str) -> str:
-    """Стадия подписи по статусу строки; пустой результат — не ошибка."""
-    if status in {_ROW_OK, _ROW_EMPTY}:
-        return 'done'
-    if status == _ROW_ERROR:
-        return 'failed'
-    if status == _ROW_CANCELLED:
-        return 'cancelled'
-    if status == _ROW_UNKNOWN:
-        return 'unknown'
-    return 'running'
-
-
-def _parse_step_json(raw: str) -> Mapping[str, Any] | None:
-    """Разобрать JSON-объект превью; битый или обрезанный текст — `None`."""
-    text = str(raw or '').strip()
-    if not text.startswith('{'):
-        return None
-    try:
-        parsed = json.loads(text)
-    except TypeError, ValueError:
-        return None
-    return parsed if isinstance(parsed, Mapping) else None
-
-
-def _clean_step_text(raw: object) -> str:
-    """Однострочный объект заголовка с пределом длины."""
-    if not isinstance(raw, str):
-        return ''
-    text = ' '.join(raw.split()).strip()
-    if not text:
-        return ''
-    if len(text) > _STEP_OBJECT_MAX:
-        return text[: _STEP_OBJECT_MAX - 1].rstrip() + '…'
-    return text
+def subagent_kind(subagent: str) -> str:
+    """Роль субагента для подписи: внутреннее имя не показывается."""
+    return _SUBAGENT_KIND_BY_NAME.get(subagent.strip(), 'default')
 
 
 def _public_host(raw: object) -> str:
@@ -137,30 +118,17 @@ def _public_host(raw: object) -> str:
     return host
 
 
-def _step_object(tool: str, args_preview: str, result_preview: str = '') -> tuple[str, str] | None:
-    """Извлечь безопасный объект шага из уже маскированных превью."""
-    if tool not in _STEP_DONE_WITH_TOOLS:
-        return None
-    payload = _parse_step_json(args_preview)
-    if payload is None:
-        payload = _parse_step_json(result_preview)
-    if payload is None:
-        return None
-    if tool in {'search_memory', 'search_public_web'}:
-        query = _clean_step_text(payload.get('query'))
-        return ('quoted', query) if query else None
-    host = _public_host(payload.get('url'))
-    return ('plain', host) if host else None
-
-
-def _format_step_object(step_object: tuple[str, str] | None, locale: str) -> str:
-    """Оформить объект заголовка по локали: кавычки для текста, хост без них."""
-    if step_object is None:
-        return ''
-    kind, value = step_object
-    if kind == 'quoted':
-        return _t('chat.activity.quoted_object', locale, value=value)
-    return value
+def _status_stage(status: str) -> str:
+    """Стадия подписи по статусу строки; пустой результат — не ошибка."""
+    if status in {_ROW_OK, _ROW_EMPTY}:
+        return 'done'
+    if status == _ROW_ERROR:
+        return 'failed'
+    if status == _ROW_CANCELLED:
+        return 'cancelled'
+    if status == _ROW_UNKNOWN:
+        return 'unknown'
+    return 'running'
 
 
 def _receipt_tone(approved: int, rejected: int) -> str:
@@ -340,6 +308,10 @@ def _message_item(
         'reasoning': reasoning,
         'reasoning_collapsed': '1' if reasoning_collapsed else '0',
         'outcome': outcome,
+        'continuation': '1'
+        if str(message.get('role') or '') == 'assistant'
+        and str(message.get('origin') or '') == SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP
+        else '',
     }
     citations = citations_from_metadata({'citations': message.get('citations')})
     if citations:
@@ -358,13 +330,10 @@ _ROW_STATUS_KEYS: dict[str, str] = {
 }
 
 
-def _delegation_label(stage: str, locale: str) -> str:
-    """Подпись шага субагента: завершение, выполнение или сбой."""
-    if stage == 'running':
-        return _t(f'{_DELEGATION_KEY_PREFIX}.running', locale)
-    if stage == 'done':
-        return _t(f'{_DELEGATION_KEY_PREFIX}.done', locale)
-    return _t(f'{_DELEGATION_KEY_PREFIX}.failed', locale)
+def _delegation_label(subagent: str, locale: str) -> str:
+    """Подпись шага субагента по роли, без внутреннего имени агента."""
+    kind = subagent_kind(subagent)
+    return _t(_SUBAGENT_LABEL_KEYS.get(kind, _SUBAGENT_LABEL_KEYS['default']), locale)
 
 
 def _mcp_label(stage: str, locale: str, server_label: str) -> str:
@@ -378,28 +347,17 @@ def _mcp_label(stage: str, locale: str, server_label: str) -> str:
     return _t(f'{_MCP_KEY_PREFIX}.{effective}', locale, label=label)
 
 
-def _tool_step_label(
-    tool: str,
-    stage: str,
-    locale: str,
-    server_label: str,
-    args_preview: str,
-    result_preview: str,
-) -> str:
-    """Заголовок обычного инструмента: объект из detail или локализованный fallback."""
+def _tool_step_label(tool: str, stage: str, locale: str, server_label: str, outcome: str = '') -> str:
+    """Заголовок обычного инструмента: название операции без объекта и аргументов."""
     if stage == 'running':
         return _tool_phrase(tool, 'running', locale, server_label)
-    formatted = _format_step_object(_step_object(tool, args_preview, result_preview), locale)
-    has_object = bool(formatted) and tool in _STEP_DONE_WITH_TOOLS
     if stage == 'failed':
-        base = _tool_phrase(tool, 'failed', locale, server_label)
-        return _t('chat.activity.failed_with', locale, label=base, object=formatted) if formatted else base
+        return _tool_phrase(tool, 'failed', locale, server_label)
     if stage in {'cancelled', 'unknown'}:
         key = 'chat.activity.action_interrupted' if stage == 'cancelled' else 'chat.activity.action_unknown'
         return _t(key, locale)
-    if has_object:
-        prefix = _TOOL_KEY_PREFIX.get(tool, _GENERIC_KEY_PREFIX)
-        return _t(f'{prefix}.done_with', locale, object=formatted)
+    if outcome == 'empty' and tool == 'search_memory':
+        return _t('chat.activity.preview.no_matches', locale)
     return _tool_phrase(tool, 'done', locale, server_label)
 
 
@@ -409,15 +367,15 @@ def _action_label(
     locale: str,
     server_label: str = '',
     *,
-    args_preview: str = '',
-    result_preview: str = '',
+    outcome: str = '',
+    subagent: str = '',
 ) -> str:
-    """Подпись действия: субагент, MCP, человеческий заголовок или fallback."""
+    """Подпись действия: субагент, MCP, человеческое название операции или fallback."""
     if tool == _DELEGATION_TOOL:
-        return _delegation_label(stage, locale)
+        return _delegation_label(subagent, locale)
     if tool.startswith('mcp__'):
         return _mcp_label(stage, locale, server_label)
-    return _tool_step_label(tool, stage, locale, server_label, args_preview, result_preview)
+    return _tool_step_label(tool, stage, locale, server_label, outcome)
 
 
 def _tool_phrase(tool: str, stage: str, locale: str, server_label: str = '') -> str:
@@ -437,18 +395,6 @@ def _tool_phrase(tool: str, stage: str, locale: str, server_label: str = '') -> 
         return _t(f'{_MCP_KEY_PREFIX}.{stage}', locale, label=label)
     prefix = _TOOL_KEY_PREFIX.get(tool, _GENERIC_KEY_PREFIX)
     return _t(f'{prefix}.{stage}', locale)
-
-
-def _attempt_count(row: Mapping[str, str]) -> int:
-    """Номер последней попытки строки: `1` — повтора не было.
-
-    Значение приходит из payload как строка и может отсутствовать у `wait`-строк,
-    поэтому парсинг терпимый: сломанное число считается первой попыткой.
-    """
-    try:
-        return max(1, int(row.get('attempts') or 1))
-    except TypeError, ValueError:
-        return 1
 
 
 def _attempts_label(attempt: int, locale: str) -> str:
@@ -489,7 +435,7 @@ def _settle_detail(row_status: str, locale: str = DEFAULT_LOCALE) -> str:
     return _t('chat.activity.settle.incomplete', locale)
 
 
-def _format_duration(ms: int, locale: str = DEFAULT_LOCALE) -> str:
+def format_duration(ms: int, locale: str = DEFAULT_LOCALE) -> str:
     """Длительность в секундах по локали; очень быстрые вызовы не скрываются."""
     if ms < _FAST_MS:
         return _t('chat.activity.duration_fast', locale)
@@ -504,14 +450,22 @@ def _announce_text(label: str) -> str:
     return label.rstrip('…').strip()
 
 
-def _visible_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Выбрать до лимита строк: сначала проблемы и ожидание, затем последние."""
+def _visible_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Выбрать до лимита строк: проблемы и ожидание, активные, затем последние."""
     if len(rows) <= ACTIVITY_LIMIT:
         return [dict(row) for row in rows]
     indexed = list(enumerate(rows))
-    priority = [item for item in indexed if item[1]['is_problem'] == '1' or item[1]['status'] == _ROW_WAIT]
-    # Свежие проблемы важнее старых: при потоке сбоев нужен последний.
-    chosen = {index for index, _ in priority[-ACTIVITY_LIMIT:]}
+    chosen: set[int] = set()
+    priority = [index for index, row in indexed if row.get('is_problem') == '1' or row.get('status') == _ROW_WAIT]
+    for index in reversed(priority):
+        if len(chosen) >= ACTIVITY_LIMIT:
+            break
+        chosen.add(index)
+    for index, row in reversed(indexed):
+        if len(chosen) >= ACTIVITY_LIMIT:
+            break
+        if row.get('status') == _ROW_RUNNING:
+            chosen.add(index)
     for index, _ in reversed(indexed):
         if len(chosen) >= ACTIVITY_LIMIT:
             break
@@ -593,7 +547,7 @@ def _waiting_summary(scope: frozenset[str], locale: str = DEFAULT_LOCALE) -> tup
 
 
 def _activity_summary(  # noqa: C901, PLR0911, PLR0912 - линейный разбор статусов запуска
-    rows: list[dict[str, str]],
+    rows: list[dict[str, Any]],
     *,
     status: str,
     waiting: bool,
@@ -605,10 +559,8 @@ def _activity_summary(  # noqa: C901, PLR0911, PLR0912 - линейный раз
         summary, short = _waiting_summary(scope, locale)
         return summary, short, 'wait'
     if status == RunStatus.CANCELLED.value:
-        cancelled = sum(1 for row in rows if row['status'] == _ROW_CANCELLED)
-        tail = f' · {_t("chat.activity.cancelled_tail", locale, count=cancelled)}' if cancelled else ''
         return (
-            f'{_t("chat.activity.cancelled", locale)}{tail}',
+            _t('chat.activity.cancelled', locale),
             _t('chat.activity.cancelled_short', locale),
             'unknown',
         )
@@ -637,45 +589,40 @@ def _activity_summary(  # noqa: C901, PLR0911, PLR0912 - линейный раз
             )
         return '', '', 'idle'
 
-    active_indices = [index for index, row in enumerate(rows) if row['status'] == _ROW_RUNNING]
-    if active_indices:
-        step_label = _t('chat.activity.step', locale, number=active_indices[-1] + 1)
-        if len(active_indices) > 1:
-            summary = plural(len(active_indices), 'chat.activity.active_many', locale)
-            short = plural(len(active_indices), 'chat.activity.active_many_short', locale)
-            return f'{summary} · {step_label}', f'{short} · {step_label}', 'running'
-        last = rows[active_indices[-1]]['label']
-        total = _total_duration(rows, locale)
-        suffix = f' · {total}' if total else ''
-        return f'{last}{suffix} · {step_label}', f'{_announce_text(last)} · {step_label}', 'running'
+    active = [row for row in rows if row.get('status') == _ROW_RUNNING]
+    if active:
+        if len(active) > 1:
+            pair = len(active) == _ACTIVE_CHECKS_PAIR
+            text = (
+                _t('chat.activity.active_checks_two', locale)
+                if pair
+                else plural(len(active), 'chat.activity.active_checks', locale)
+            )
+            return text, text, 'running'
+        label = str(active[-1].get('label') or '')
+        return label, _announce_text(label), 'running'
 
-    failed = [row for row in rows if row['status'] == _ROW_ERROR]
-    total = _total_duration(rows, locale)
+    failed = [row for row in rows if row.get('status') == _ROW_ERROR]
     if failed:
-        reason = failed[-1]['detail'] or _t('chat.activity.detail.failed', locale)
+        reason = str(failed[-1].get('detail') or '') or _t('chat.activity.detail.failed', locale)
         return (
             _t('chat.activity.failed_action', locale, reason=reason),
             _t('chat.activity.failed_action_short', locale, reason=reason),
             'error',
         )
-    if any(row['status'] == _ROW_UNKNOWN for row in rows):
+    if any(row.get('status') == _ROW_UNKNOWN for row in rows):
         return (
             _t('chat.activity.unknown', locale),
             _t('chat.activity.unknown_short', locale),
             'error',
         )
-    done = sum(1 for row in rows if row['status'] in {_ROW_OK, _ROW_EMPTY})
-    if done:
-        # «Повтор» — это лишняя попытка сверх первой: строка с двумя попытками
-        # даёт один повтор, а не два. Ноль повторов не показывается вовсе.
-        retried = sum(max(0, _attempt_count(row) - 1) for row in rows)
-        suffix = f' · {plural(retried, "chat.activity.retry_suffix", locale)}' if retried else ''
-        summary = plural(done, 'chat.activity.done_many', locale)
-        short = plural(done, 'chat.activity.done_many_short', locale)
-        if total:
-            summary = f'{summary} · {total}'
-            short = f'{short} · {total}'
-        return (f'{summary}{suffix}', f'{short}{suffix}', 'ok')
+    done = [row for row in rows if row.get('status') in {_ROW_OK, _ROW_EMPTY}]
+    if len(done) == 1:
+        label = str(done[0].get('label') or '')
+        return label, _announce_text(label), 'ok'
+    if len(done) > 1:
+        text = _t('chat.activity.group_many', locale)
+        return text, text, 'ok'
     return (
         _t('chat.activity.processing', locale),
         _t('chat.activity.processing_short', locale),
@@ -683,18 +630,7 @@ def _activity_summary(  # noqa: C901, PLR0911, PLR0912 - линейный раз
     )
 
 
-def _total_duration(rows: list[dict[str, str]], locale: str = DEFAULT_LOCALE) -> str:
-    """Суммарная длительность завершённых строк (в миллисекундах, а не по тексту)."""
-    total = 0
-    for row in rows:
-        try:
-            total += max(0, int(row.get('duration_ms') or 0))
-        except TypeError, ValueError:
-            continue
-    return _format_duration(total, locale) if total else ''
-
-
-def _answer_caveat(rows: list[dict[str, str]], locale: str = DEFAULT_LOCALE) -> str:
+def _answer_caveat(rows: list[dict[str, Any]], locale: str = DEFAULT_LOCALE) -> str:
     """Сформулировать оговорку к ответу по незавершённым проверкам."""
     return _caveat_text(
         [

@@ -96,6 +96,52 @@ def _generic_body(item: Any) -> rx.Component:
     )
 
 
+def _review_block(item: Any) -> rx.Component:
+    """Вердикт предварительного ревью перед кнопками решения (если он есть)."""
+    verdict = item.get('review_verdict', '')
+    component: rx.Component = rx.cond(
+        verdict != '',
+        rx.vstack(
+            rx.hstack(
+                rx.text(
+                    t('chat.activity.subagent.researcher'),
+                    font_size=TYPE.meta,
+                    weight='bold',
+                    color=TOKENS.text_secondary,
+                ),
+                status_badge(
+                    verdict,
+                    rx.cond(verdict == 'OK', 'success', rx.cond(verdict == 'RISK', 'danger', 'warning')),
+                ),
+                spacing='2',
+                align='center',
+            ),
+            rx.cond(
+                item.get('review_findings', '') != '',
+                rx.text(
+                    item.get('review_findings', ''),
+                    font_size=TYPE.meta,
+                    color=TOKENS.text_secondary,
+                    white_space='pre-wrap',
+                ),
+                rx.fragment(),
+            ),
+            padding=f'{SPACE.gap_xs} {SPACE.gap_sm}',
+            background=TOKENS.surface_muted_bg,
+            border_radius=RADII.control,
+            width='100%',
+            spacing='1',
+            align='start',
+            custom_attrs={
+                'data-approval-review': verdict,
+                'data-approval-review-current': item.get('review_applies_to_current', ''),
+            },
+        ),
+        rx.fragment(),
+    )
+    return component
+
+
 def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
     """Карточка подтверждения: внешний вызов, обращение или неизвестный вид.
 
@@ -172,6 +218,7 @@ def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
     component: rx.Component = proposal_card(
         header,
         rx.text(item['rationale'], font_size=TYPE.body, color=TOKENS.text_secondary),
+        _review_block(item),
         body,
         approval_consequence(item, is_tool=is_tool, is_support=is_support),
         actions,
@@ -209,17 +256,13 @@ def _approval_card(item: Any, *, state: Any = ChatState) -> rx.Component:
 def _approval_receipt(item: Any) -> rx.Component:
     """Компактная строка-квитанция решения HITL из журнала (`approval.resolved`)."""
     tone = item['tone']
-    color = rx.cond(
-        tone == 'rejected',
-        TOKENS.danger_text,
-        rx.cond(tone == 'approved', TOKENS.success_text, TOKENS.text_secondary),
-    )
+    color = rx.cond(tone == 'approved', TOKENS.success_text, TOKENS.text_secondary)
     icon: rx.Component = rx.cond(
         tone == 'approved',
         rx.icon('circle-check', size=ICONS.md, color=TOKENS.success_text, flex_shrink='0'),
         rx.cond(
             tone == 'rejected',
-            rx.icon('circle-x', size=ICONS.md, color=TOKENS.danger_text, flex_shrink='0'),
+            rx.icon('circle-x', size=ICONS.md, color=TOKENS.text_secondary, flex_shrink='0'),
             rx.icon('circle-help', size=ICONS.md, color=TOKENS.text_secondary, flex_shrink='0'),
         ),
     )

@@ -39,12 +39,10 @@ def test_memory_curator_spec_is_hidden_ephemeral_system_agent() -> None:
     assert capabilities.think is False
     assert capabilities.filesystem_mode == 'none'
     assert capabilities.allow_shell_execute is False
-    assert capabilities.general_purpose_subagent is False
     assert capabilities.allow_user_mcp is False
     assert capabilities.interrupt_on == {}
     assert capabilities.skills == ()
     assert capabilities.memory == ()
-    assert capabilities.subagents == ()
     assert spec.response_format is CuratorDecision
 
 

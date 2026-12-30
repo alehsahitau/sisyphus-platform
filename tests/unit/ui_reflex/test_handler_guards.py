@@ -23,6 +23,7 @@ import pytest
 from src.ui_reflex.auth.state import PrincipalState
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.chat.support_state import SupportChatState
+from src.ui_reflex.workspace.automations_state import AutomationsState
 from src.ui_reflex.workspace.cli_tokens_state import CliTokensState
 from src.ui_reflex.workspace.goals_state import GoalsState
 from src.ui_reflex.workspace.llm_state import LlmSettingsState
@@ -74,6 +75,9 @@ _CHAT_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('open_citation', ('memory', 'memory:MEMORY.md@rev1')),
     ('retry_citation', ()),
     ('submit_rewrite', ()),
+    ('cancel_background_task', ('task-1',)),
+    ('toggle_background_task_result', ('task-1',)),
+    ('refresh_background_tasks', ()),
 ]
 
 _SUPPORT_CASES: list[tuple[str, tuple[Any, ...]]] = [
@@ -85,6 +89,14 @@ _SUPPORT_CASES: list[tuple[str, tuple[Any, ...]]] = [
 
 _COMPOSER_CASES: list[tuple[str, tuple[Any, ...]]] = [
     ('refresh_context_options', (True,)),
+    ('upload_chat_attachments', ([object()],)),
+]
+
+_AUTOMATION_CASES: list[tuple[str, tuple[Any, ...]]] = [
+    ('open_edit_dialog', ('trigger-1',)),
+    ('save_automation', ()),
+    ('toggle_automation', ('trigger-1', False)),
+    ('delete_automation', ('trigger-1',)),
 ]
 
 _CLI_TOKENS_CASES: list[tuple[str, tuple[Any, ...]]] = [
@@ -200,6 +212,7 @@ _CASE_GROUPS: tuple[tuple[type[rx.State], list[tuple[str, tuple[Any, ...]]]], ..
     (ChatState, _CHAT_CASES),
     (SupportChatState, _SUPPORT_CASES),
     (ChatState, _COMPOSER_CASES),
+    (AutomationsState, _AUTOMATION_CASES),
     (CliTokensState, _CLI_TOKENS_CASES),
     (NotificationsState, _NOTIFICATIONS_CASES),
     (GoalsState, _GOALS_CASES),
@@ -216,6 +229,7 @@ _CONTAINER_MODULES: tuple[str, ...] = (
     'src.bootstrap',
     'src.ui_reflex.auth.state',
     'src.ui_reflex.chat.citation_state',
+    'src.ui_reflex.chat.attachments_state',
     'src.ui_reflex.chat.composer_actions',
     'src.ui_reflex.chat.conversation',
     'src.ui_reflex.chat.follow',
@@ -224,6 +238,7 @@ _CONTAINER_MODULES: tuple[str, ...] = (
     'src.ui_reflex.chat.state',
     'src.ui_reflex.chat.support_state',
     'src.ui_reflex.chat.watch',
+    'src.ui_reflex.workspace.automations_state',
     'src.ui_reflex.workspace.cli_tokens_state',
     'src.ui_reflex.workspace.goals_state',
     'src.ui_reflex.workspace.llm_state',
@@ -341,6 +356,20 @@ async def test_composer_handlers_require_session(
     """Контекст композера: без сессии список опций не читается."""
     state = _state(ChatState)
     _deny_session(monkeypatch, ChatState, no_principal=False)
+    _forbid_container(monkeypatch)
+
+    await _call_handler(state, handler, args)
+
+
+@pytest.mark.parametrize(('handler', 'args'), _AUTOMATION_CASES)
+async def test_automation_handlers_require_session(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: str,
+    args: tuple[Any, ...],
+) -> None:
+    """Ни одно изменение автоматизации не должно читать контейнер без сессии."""
+    state = _state(AutomationsState)
+    _deny_session(monkeypatch, AutomationsState, no_principal=False)
     _forbid_container(monkeypatch)
 
     await _call_handler(state, handler, args)

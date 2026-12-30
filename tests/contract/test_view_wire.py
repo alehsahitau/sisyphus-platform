@@ -41,6 +41,7 @@ _TOP_LEVEL = frozenset(
         'history',
         'truncated',
         'timeline',
+        'background_tasks',
     }
 )
 _RUN_STATUS = frozenset(

@@ -256,6 +256,8 @@ def _windows_last_error() -> int:
 
 
 def _windows_probe(pid: int) -> tuple[bool, str | None]:
+    if sys.platform != 'win32':
+        return False, None
     k32 = _kernel32()
     if k32 is None:
         return False, None

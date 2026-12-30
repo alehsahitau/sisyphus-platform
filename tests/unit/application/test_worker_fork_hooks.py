@@ -163,7 +163,10 @@ async def test_degraded_speculative_branch_calls_adjudicator() -> None:
     assert adjudicator.calls[0].status is RunStatus.DEGRADED
 
 
-@pytest.mark.parametrize('execution_class', ['interactive', 'research', 'scheduled', 'goal', 'speculative_fork'])
+@pytest.mark.parametrize(
+    'execution_class',
+    ['interactive', 'research', 'scheduled', 'goal', 'speculative_fork', 'subagent', 'subagent_followup'],
+)
 async def test_failed_run_does_not_call_advisor(execution_class: str) -> None:
     """failed не считается завершённым обычным ходом и советника не зовёт."""
     advisor = _AdvisorHook()
@@ -182,19 +185,30 @@ async def test_failed_run_does_not_call_advisor(execution_class: str) -> None:
 
 
 async def test_completed_noninteractive_does_not_call_advisor() -> None:
-    """Завершённые research/scheduled/goal/speculative не запускают ForkAdvisor."""
-    for execution_class in ('research', 'scheduled', 'goal', 'speculative_fork'):
+    """Завершённые research/scheduled/goal/speculative/subagent не запускают хуки ветвления."""
+    for execution_class in (
+        'research',
+        'scheduled',
+        'goal',
+        'speculative_fork',
+        'subagent',
+        'subagent_followup',
+    ):
         advisor = _AdvisorHook()
+        adjudicator = _AdjudicatorHook()
         worker, _coordinator, runs, record = await _worker(
             payload={'status': 'completed', 'final_text': _FINAL},
             execution_class=execution_class,
             advisor=advisor,
+            adjudicator=adjudicator,
         )
         assert await worker.tick() == 1
         stored = await runs.get(record.run_id)
         assert stored is not None
         assert stored.status is RunStatus.COMPLETED
         assert advisor.calls == []
+        if execution_class != 'speculative_fork':
+            assert adjudicator.calls == []
 
 
 async def test_hook_exceptions_are_warned_and_do_not_change_terminal_status(

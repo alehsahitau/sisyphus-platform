@@ -27,7 +27,7 @@ _USER = 'usr_1'
 _USER_B = 'usr_2'
 _RUN = 'run-1'
 _NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
-_MCP_READ = {'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup'}
+_MCP_READ = {'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup', 'risk': 'read'}
 
 
 class _Clock:
@@ -112,7 +112,7 @@ async def test_autonomy_approves_mcp_tool_records_actor_kind(
     """Автономное решение пишет actor_kind/mode/outcome и одобряет side effect."""
     caplog.set_level(logging.INFO)
     stack = await _stack()
-    await stack.add_proposal(evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup'})
+    await stack.add_proposal(evidence=dict(_MCP_READ))
 
     result = await stack.resolve.execute_autonomy(
         actor_user_id=_USER,
@@ -142,17 +142,22 @@ async def test_autonomy_approves_mcp_tool_records_actor_kind(
 
 
 @pytest.mark.parametrize(
-    ('section', 'evidence'),
+    ('section', 'evidence', 'expected_policy_reason'),
     [
-        ('support_issue', {'kind': 'support_issue'}),
-        ('mcp_tool', {'kind': 'mcp_tool', 'tool': 'mcp__srv__delete_item'}),
-        ('mcp_tool', {'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup', 'risk': 'destructive'}),
-        ('execute', {'kind': 'execute'}),
+        ('support_issue', {'kind': 'support_issue'}, 'support_issue'),
+        (
+            'mcp_tool',
+            {'kind': 'mcp_tool', 'tool': 'mcp__srv__delete_item', 'risk': 'destructive'},
+            'mcp_destructive',
+        ),
+        ('mcp_tool', {'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup'}, 'mcp_unknown_risk'),
+        ('execute', {'kind': 'execute'}, 'unknown_section'),
     ],
 )
 async def test_autonomy_refuses_p0_and_non_allowlisted_proposals(
     section: str,
     evidence: dict[str, object],
+    expected_policy_reason: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """P0/неизвестные виды отклоняются до записи решения; proposal не меняется."""
@@ -164,6 +169,7 @@ async def test_autonomy_refuses_p0_and_non_allowlisted_proposals(
         await stack.resolve.execute_autonomy(actor_user_id=_USER, proposal_id='prop-1', mode='unattended')
 
     assert raised.value.details['reason'] == 'autonomy_not_allowed'
+    assert raised.value.details['policy_reason'] == expected_policy_reason
     assert await stack.proposals.get_decision('prop-1') is None
     stored_proposal = await stack.proposals.get('prop-1')
     assert stored_proposal is not None
@@ -177,13 +183,14 @@ async def test_autonomy_refuses_mcp_destructive_tool() -> None:
     stack = await _stack()
     await stack.add_proposal(
         section='mcp_tool',
-        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__delete_item'},
+        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__delete_item', 'risk': 'destructive'},
     )
 
     with pytest.raises(InvalidCommandError) as raised:
         await stack.resolve.execute_autonomy(actor_user_id=_USER, proposal_id='prop-1', mode='unattended')
 
     assert raised.value.details['reason'] == 'autonomy_not_allowed'
+    assert raised.value.details['policy_reason'] == 'mcp_destructive'
     assert await stack.proposals.get_decision('prop-1') is None
 
 
@@ -280,7 +287,7 @@ async def test_mixed_batch_human_resolution_returns_all_decisions_in_action_orde
     await stack.add_proposal(
         'prop-tool',
         section='mcp_tool',
-        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup'},
+        evidence=dict(_MCP_READ),
         action_index=0,
     )
     await stack.add_proposal(
@@ -352,7 +359,7 @@ async def test_mcp_write_unattended_records_mode_and_approves_side_effect() -> N
     stack = await _stack()
     await stack.add_proposal(
         section='mcp_tool',
-        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__update_item'},
+        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__update_item', 'risk': 'write'},
     )
 
     result = await stack.resolve.execute_autonomy(

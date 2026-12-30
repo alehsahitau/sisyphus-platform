@@ -15,12 +15,9 @@ from src.agent_core.agents import (
     AgentSpec,
     CapabilityDefaults,
     MiddlewareDependencies,
-    SubAgentSpec,
     build_agent,
     build_main_middlewares,
-    build_reviewer_middlewares,
     create_human_in_the_loop_middleware,
-    create_subagent_middleware,
     create_tool_error_middleware,
     create_tool_retry_middleware,
     middleware_names,
@@ -48,13 +45,6 @@ async def test_composition_root_wires_dependencies_and_builds_deep_agent() -> No
         ),
     }
 
-    reviewer_sub = SubAgentSpec(
-        name='reviewer',
-        description='Аудитор рекомендаций.',
-        system_prompt='Проверяй факты.',
-        middleware_profile='reviewer',
-        model_params={'model': 'qwen3:8b'},
-    )
     spec = AgentSpec(
         name='workspace_orchestrator',
         system_prompt='Ты главный консультант.',
@@ -65,8 +55,6 @@ async def test_composition_root_wires_dependencies_and_builds_deep_agent() -> No
             summarization_trigger=40,
             summarization_keep=10,
             fallback_providers=('vllm',),
-            subagents=(reviewer_sub,),
-            subagent_mode='native',
         ),
     )
 
@@ -79,7 +67,6 @@ async def test_composition_root_wires_dependencies_and_builds_deep_agent() -> No
     )
     handle = await build_agent(spec, model=models_by_provider['ollama'], deps=deps, tracing=False)
     assert handle.name == 'workspace_orchestrator'
-    assert handle.subagents == ('reviewer',)
     assert 'ModelFallbackMiddleware' in handle.middleware
     assert 'SummarizationMiddleware' in handle.middleware
     assert 'ToolErrorMiddleware' in handle.middleware
@@ -89,32 +76,17 @@ async def test_composition_root_wires_dependencies_and_builds_deep_agent() -> No
     assert answer == 'ответ от композиции'
 
 
-async def test_deepagents_name_replacement_for_subagent_and_hitl_overrides() -> None:
-    """Проверить замену встроенных `SubAgentMiddleware` и `HumanInTheLoopMiddleware` по `.name` в `deepagents>=0.7`."""
+async def test_deepagents_name_replacement_for_hitl_override() -> None:
+    """Проверить замену встроенного `HumanInTheLoopMiddleware` по `.name` в `deepagents>=0.7`."""
     fake_m = _FakeChatModel(
-        messages=iter([AIMessage(content='готово с кастомным SubAgentMiddleware')]),
+        messages=iter([AIMessage(content='готово с кастомным HITL')]),
         model_name='qwen3:8b',
         provider_label='ollama',
-    )
-    custom_sub_mw = create_subagent_middleware(
-        backend=StateBackend(),
-        subagents=[
-            {
-                'name': 'audit_worker',
-                'description': 'Аудитор данных',
-                'system_prompt': 'Ты аудитор.',
-                'model': fake_m,
-                'tools': [],
-                'middleware': build_reviewer_middlewares(),
-            }
-        ],
-        task_description='Кастомное описание инструмента делегирования task.',
     )
     custom_hitl_mw = create_human_in_the_loop_middleware({'write_file': True})
 
     deps = MiddlewareDependencies(
         summarization_model=fake_m,
-        custom_subagent_middleware=custom_sub_mw,
         custom_hitl_middleware=custom_hitl_mw,
     )
     caps = AgentCapabilities(
@@ -127,11 +99,11 @@ async def test_deepagents_name_replacement_for_subagent_and_hitl_overrides() -> 
     stack = build_main_middlewares(caps, deps=deps, backend=StateBackend())
     names = middleware_names(stack)
 
-    # Оба переопределения по .name присутствуют ровно по одному разу и будут подставлены
-    # create_deep_agent на место встроенных слотов:
-    assert names.count('SubAgentMiddleware') == 1
+    # Переопределение по .name присутствует ровно по одному разу и будет подставлено
+    # create_deep_agent на место встроенного слота:
     assert names.count('HumanInTheLoopMiddleware') == 1
     assert names.count('SummarizationMiddleware') == 1
+    assert 'SubAgentMiddleware' not in names
 
 
 def test_repository_defaults_enable_windowing() -> None:

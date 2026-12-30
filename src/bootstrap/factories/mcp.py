@@ -15,7 +15,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from src.agent_core.mcp import MCPConfig, MCPPolicy, build_mcp_tools, mcp_approval_tools
+from src.agent_core.mcp import (
+    MCPConfig,
+    MCPPolicy,
+    build_mcp_result_slice_tool,
+    build_mcp_tools,
+    configure_mcp_result_store,
+    is_mcp_result_slice_tool,
+    mcp_approval_tools,
+)
 from src.agent_core.registry import ASSISTANT_ID
 from src.bootstrap.tools.mcp_tool_search import is_external_mcp_tool, with_mcp_tool_search
 from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY
@@ -77,11 +85,13 @@ async def register_mcp_tools(container: AppContainer) -> None:
         _log.debug('MCP-слой выключен конфигурацией: инструменты не регистрируются')
         return
     config = MCPConfig.load()
+    result_store = configure_mcp_result_store(config)
     try:
         tools = await build_mcp_tools(
             config=config,
             policy=MCPPolicy.from_config(config),
             client=container.mcp_manager,
+            result_store=result_store,
         )
     except Exception as exc:  # noqa: BLE001 - MCP не должен блокировать старт
         _log.warning('MCP-инструменты не подключены', extra={'error_type': type(exc).__name__})
@@ -91,15 +101,20 @@ async def register_mcp_tools(container: AppContainer) -> None:
         return
     container.mcp_tools = tools
     approvals = mcp_approval_tools(config)
+    approval_set = frozenset(approvals)
+    has_read_only = any(str(getattr(tool, 'name', '')) not in approval_set for tool in tools)
+    slice_tools = (build_mcp_result_slice_tool(store=result_store),) if has_read_only else ()
     for name in _MCP_AGENT_IDS:
         if name not in container.registry.names():
             continue
         registered = container.registry.get_spec(name)
         old_mcp_names = {str(getattr(tool, 'name', '')) for tool in registered.tools if is_external_mcp_tool(tool)}
         # Внутренний in-process шлюз сохраняет свои обёртки как статические:
-        # внешняя регистрация заменяет только внешние MCP-инструменты.
-        static_tools = tuple(tool for tool in registered.tools if not is_external_mcp_tool(tool))
-        combined_tools = (*static_tools, *tools)
+        # внешняя регистрация заменяет только внешние MCP-инструменты и прошлый reader фрагментов.
+        static_tools = tuple(
+            tool for tool in registered.tools if not is_external_mcp_tool(tool) and not is_mcp_result_slice_tool(tool)
+        )
+        combined_tools = (*static_tools, *tools, *slice_tools)
         with_tools = registered.model_copy(update={'tools': combined_tools})
         if old_mcp_names:
             interrupt_on = {

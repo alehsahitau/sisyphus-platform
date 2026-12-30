@@ -18,7 +18,7 @@ import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from src.application.conversations.dto import CONVERSATION_KIND_CHAT, CONVERSATION_KIND_RESEARCH
+from src.application.conversations.dto import conversation_kind_for
 from src.application.errors import (
     ApplicationError,
     ForbiddenError,
@@ -35,7 +35,8 @@ from src.application.runs.policy import normalize_required_credentials
 from src.application.shared.dto import SelectionRequest, SelectionResult, SubmitTurnCommand
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
+    from typing import Any
 
     from src.application.conversations.history import ConversationHistoryService
     from src.application.conversations.ports import ConversationRepositoryPort
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     from src.application.runs.ports import (
         GearshiftResolverPort,
         RequiredCredentialsResolverPort,
+        TurnAcceptContext,
         TurnAcceptUnitOfWorkPort,
     )
     from src.application.secrets.dto import RunSecretRef
@@ -66,6 +68,101 @@ _TRACEPARENT_VERSION = '00'
 _TRACE_ID_HEX_LENGTH = 32
 _SPAN_ID_HEX_LENGTH = 16
 _TRACE_FLAGS_HEX_LENGTH = 2
+
+
+async def snapshot_secret_refs(
+    secrets: UserSecretRefsPort | None,
+    *,
+    user_id: str,
+    log_event: str,
+) -> tuple[RunSecretRef, ...]:
+    """Снять непрозрачные ссылки Secret Vault владельца; сбой не блокирует приём."""
+    if secrets is None:
+        return ()
+    from src.domain.secrets_vault import SecretScope  # noqa: PLC0415 - нужен только на приёме
+
+    try:
+        return await secrets.refs_for_user(
+            user_id,
+            scopes=(SecretScope.LLM_PROVIDER, SecretScope.USER_MCP),
+        )
+    except Exception as exc:  # noqa: BLE001 - снимок ссылок не должен блокировать приём
+        _log.warning(
+            log_event,
+            extra={'user_id': user_id, 'error_type': type(exc).__name__},
+        )
+        return ()
+
+
+async def resolve_required_credentials(
+    credentials: RequiredCredentialsResolverPort | None,
+    *,
+    user_id: str,
+    provider: str,
+    log_event: str,
+) -> tuple[str, ...]:
+    """Вернуть имена требуемых ключей; сбой вывода не блокирует приём."""
+    if credentials is None:
+        return ()
+    try:
+        return await credentials.resolve(user_id=user_id, provider=provider)
+    except Exception as exc:  # noqa: BLE001 - метаданные ключей не должны блокировать приём
+        _log.warning(
+            log_event,
+            extra={'user_id': user_id, 'error_type': type(exc).__name__},
+        )
+        return ()
+
+
+class TurnAcceptTransaction:
+    """Общий путь записи запуска, входа и сообщения в транзакции приёма.
+
+    Используется обычным пользовательским ходом, стартом фоновой задачи и
+    continuation-пробуждением: запуск, неизменяемый вход и пользовательское
+    (либо служебное) сообщение появляются одной транзакцией.
+    """
+
+    def __init__(self, *, history: ConversationHistoryService | None = None) -> None:
+        """Запомнить сервис истории; без него сообщение не пишется."""
+        self._history = history
+
+    async def accept(
+        self,
+        tx: TurnAcceptContext,
+        *,
+        run: RunRecord,
+        prompt: str,
+        secret_refs: Sequence[RunSecretRef] = (),
+        fingerprint: str | None = None,
+        conversation_kind: str = 'chat',
+        metadata: Mapping[str, Any] | None = None,
+    ) -> tuple[RunRecord, bool]:
+        """Сохранить запуск и вход, затем записать сообщение хода, если его нет."""
+        stored, created = await tx.runs.accept_with_input(
+            run=run,
+            prompt=prompt,
+            secret_refs=secret_refs,
+            fingerprint=fingerprint,
+        )
+        if stored.status is RunStatus.ACCEPTED and self._history is not None:
+            existing = await self._history.message_for_run(
+                stored.run_id,
+                role='user',
+                conversations=tx.conversations,
+            )
+            if existing is None:
+                await self._history.record_user_message(
+                    conversation_id=stored.conversation_id,
+                    user_id=stored.user_id,
+                    thread_id=stored.thread_id,
+                    agent_id=stored.agent_id,
+                    run_id=stored.run_id,
+                    content=prompt,
+                    conversations=tx.conversations,
+                    conversation_kind=conversation_kind,
+                    metadata=metadata,
+                )
+        return stored, created
 
 
 async def _require_conversation_owner(
@@ -323,6 +420,7 @@ class AcceptTurnUseCase:
         self._trace_parent_provider = trace_parent_provider
         self._trace_id_provider = trace_id_provider
         self._gearshift = gearshift
+        self._turn_tx = TurnAcceptTransaction(history=history)
 
     async def _validate_reasoning(self, selection: SelectionResult) -> None:
         """Проверить явный reasoning по метаданным выбранной модели."""
@@ -330,34 +428,20 @@ class AcceptTurnUseCase:
 
     async def _required_credentials(self, *, user_id: str, provider: str) -> tuple[str, ...]:
         """Вернуть имена требуемых ключей; сбой вывода не блокирует приём."""
-        if self._credentials is None:
-            return ()
-        try:
-            return await self._credentials.resolve(user_id=user_id, provider=provider)
-        except Exception as exc:  # noqa: BLE001 - метаданные ключей не должны блокировать приём
-            _log.warning(
-                'не удалось определить требуемые ключи запуска',
-                extra={'user_id': user_id, 'error_type': type(exc).__name__},
-            )
-            return ()
+        return await resolve_required_credentials(
+            self._credentials,
+            user_id=user_id,
+            provider=provider,
+            log_event='не удалось определить требуемые ключи запуска',
+        )
 
     async def _secret_refs(self, *, user_id: str) -> tuple[RunSecretRef, ...]:
         """Снять непрозрачные ссылки Secret Vault владельца; сбой не блокирует приём."""
-        if self._secrets is None:
-            return ()
-        from src.domain.secrets_vault import SecretScope  # noqa: PLC0415 - нужен только на приёме
-
-        try:
-            return await self._secrets.refs_for_user(
-                user_id,
-                scopes=(SecretScope.LLM_PROVIDER, SecretScope.USER_MCP),
-            )
-        except Exception as exc:  # noqa: BLE001 - снимок ссылок не должен блокировать приём
-            _log.warning(
-                'не удалось снять ссылки секретов запуска',
-                extra={'user_id': user_id, 'error_type': type(exc).__name__},
-            )
-            return ()
+        return await snapshot_secret_refs(
+            self._secrets,
+            user_id=user_id,
+            log_event='не удалось снять ссылки секретов запуска',
+        )
 
     @staticmethod
     def _valid_trace_id(value: object) -> str | None:
@@ -502,9 +586,7 @@ class AcceptTurnUseCase:
         required = await self._required_credentials(user_id=command.user_id, provider=selection.provider)
         record = replace(record, required_credentials=normalize_required_credentials(required))
         secret_refs = await self._secret_refs(user_id=command.user_id)
-        conversation_kind = (
-            CONVERSATION_KIND_RESEARCH if command.execution_class == 'research' else CONVERSATION_KIND_CHAT
-        )
+        conversation_kind = conversation_kind_for(command.execution_class)
         trace_scope = (
             self._trace_context(
                 session_id=command.conversation_id,
@@ -575,27 +657,14 @@ class AcceptTurnUseCase:
                 conversation_id=command.conversation_id,
             )
             async with self._unit_of_work.begin() as tx:
-                stored, created = await tx.runs.accept_with_input(
+                stored, created = await self._turn_tx.accept(
+                    tx,
                     run=record,
                     prompt=command.prompt,
                     secret_refs=secret_refs,
                     fingerprint=fingerprint,
+                    conversation_kind=conversation_kind,
                 )
-                if stored.status is RunStatus.ACCEPTED and self._history is not None:
-                    existing = await self._history.message_for_run(
-                        stored.run_id, role='user', conversations=tx.conversations
-                    )
-                    if existing is None:
-                        await self._history.record_user_message(
-                            conversation_id=stored.conversation_id,
-                            user_id=stored.user_id,
-                            thread_id=stored.thread_id,
-                            agent_id=stored.agent_id,
-                            run_id=stored.run_id,
-                            content=command.prompt,
-                            conversations=tx.conversations,
-                            conversation_kind=conversation_kind,
-                        )
         except IdempotencyConflictError as exc:
             _log.warning(
                 'конфликт идемпотентности при приёме хода',
@@ -631,4 +700,12 @@ class AcceptTurnUseCase:
         return stored, created
 
 
-__all__ = ['MAX_TURN_PROMPT_CHARS', 'AcceptTurnUseCase', 'TurnPreparer', 'command_fingerprint']
+__all__ = [
+    'MAX_TURN_PROMPT_CHARS',
+    'AcceptTurnUseCase',
+    'TurnAcceptTransaction',
+    'TurnPreparer',
+    'command_fingerprint',
+    'resolve_required_credentials',
+    'snapshot_secret_refs',
+]

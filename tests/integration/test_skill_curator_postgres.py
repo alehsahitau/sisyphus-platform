@@ -364,14 +364,19 @@ def test_skill_curator_due_users_and_window_filter(
             await _seed_run(due_user)
             async with pool.connection() as conn, conn.cursor() as cur:
                 await cur.execute(
-                    'INSERT INTO app.messages (conversation_id, message_id, run_id, role, content) '
-                    "VALUES (%s, %s, %s, 'user', 'Хочу remote'), (%s, %s, %s, 'assistant', 'Принял')",
+                    'INSERT INTO app.messages (conversation_id, message_id, run_id, role, content, metadata) '
+                    "VALUES (%s, %s, %s, 'user', 'Хочу remote', '{}'::jsonb), "
+                    "(%s, %s, %s, 'assistant', 'Принял', '{}'::jsonb), "
+                    "(%s, %s, %s, 'user', 'Служебный вход продолжения', '{\"origin\": \"subagent_followup\"}'::jsonb)",
                     (
                         f'{due_user}-conv',
                         f'{due_user}-m1',
                         f'{due_user}-run',
                         f'{due_user}-conv',
                         f'{due_user}-m2',
+                        f'{due_user}-run',
+                        f'{due_user}-conv',
+                        f'{due_user}-m3',
                         f'{due_user}-run',
                     ),
                 )

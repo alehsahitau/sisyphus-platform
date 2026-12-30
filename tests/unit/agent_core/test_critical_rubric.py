@@ -205,7 +205,6 @@ def _runtime(*, enabled: bool = True, model_call_limit: int = 3) -> AgentRuntime
             handle_tool_errors=False,
             filesystem_mode='none',
             allow_shell_execute=False,
-            general_purpose_subagent=False,
         ),
     )
 
@@ -571,8 +570,8 @@ def test_product_specs_have_no_critical_policy() -> None:
     """Продуктовые спеки платформы не прикрепляют критическую рубрику по умолчанию."""
     for spec in DEFAULT_PRODUCT_SPECS:
         assert spec.capabilities.critical_rubric is None
-        for subagent in spec.capabilities.subagents:
-            assert subagent.capabilities.critical_rubric is None
+        for reviewer in spec.capabilities.pre_action_reviewers:
+            assert reviewer.capabilities.critical_rubric is None
 
 
 def test_policy_validation_and_no_default_in_config() -> None:

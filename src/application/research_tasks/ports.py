@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from src.application.research_tasks.dto import ResearchOverview
     from src.domain.research_task import ResearchTask, ResearchTaskStatus
 
 __all__ = ['ResearchTaskRepositoryPort']
@@ -53,4 +54,8 @@ class ResearchTaskRepositoryPort(Protocol):
 
     async def list_for_user(self, *, user_id: str, limit: int) -> tuple[ResearchTask, ...]:
         """Вернуть задачи владельца от новых к старым."""
+        ...
+
+    async def list_overview(self, *, user_id: str, limit: int) -> tuple[ResearchOverview, ...]:
+        """Прочитать заголовки и состояния задач вместе с состояниями их запусков."""
         ...

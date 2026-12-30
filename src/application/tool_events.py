@@ -108,7 +108,7 @@ MAX_RESULT_PREVIEW = 2000
 
 
 class DelegationStartPayload(TypedDict):
-    """Поля `delegation.start`: тип субагента, без текста задания."""
+    """Поля legacy-события `delegation.start`: тип субагента, без текста задания."""
 
     call_id: str
     subagent: str
@@ -153,12 +153,11 @@ class DelegationStatusPayload(TypedDict):
 
 
 class DelegationInterruptPayload(TypedDict):
-    """Поля `delegation.interrupt`: кто инициировал HITL-прерывание.
+    """Поля reserved-события `delegation.interrupt`: владелец HITL-прерывания.
 
-    Событие не публикуется в журнал: обёртка субагента сообщает владельца
-    прерывания до того, как LangGraph отдаст чанк `__interrupt__`. `call_id`
-    связывает событие с конкретным вызовом субагента; consumer для выбора
-    владельца использует `subagent`.
+    Синхронное делегирование удалено, producer'а нет; форма сохранена для
+    совместимости закрытого каталога событий. `origin_subagent` старых
+    предложений читается из `app.proposals`.
     """
 
     call_id: str

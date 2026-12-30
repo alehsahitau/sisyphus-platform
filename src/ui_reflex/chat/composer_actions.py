@@ -14,7 +14,8 @@ tab-порядка, и тогда причину недоступности не
 
 `ComposerContextState` — mixin диалога: прикреплённый к черновику объект и
 подтверждённые объекты платформы для меню «Контекст». Серверного поля
-прикрепления в команде хода нет, поэтому выбор остаётся UI-подсказкой.
+прикрепления в команде хода нет, поэтому выбор остаётся UI-подсказкой; он не
+блокирует очередь, fork и повтор. Текстовые вложения — отдельный контракт.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ from typing import Any, cast
 import reflex as rx
 
 from src.application.errors import SPEECH_REJECTED_CODES
+from src.application.events import RunStatus
+from src.application.runs.queue import QUEUEABLE_RUN_STATUSES
 from src.infrastructure.config.features import FeatureConfig, FeatureState
 from src.infrastructure.config.speech import (
     DEFAULT_RECORDING_MIME,
@@ -31,17 +34,21 @@ from src.infrastructure.config.speech import (
     SpeechConfig,
 )
 from src.infrastructure.logging import get_logger
+from src.ui_reflex.chat.composer_guards import composer_send_block_key
 from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.layout import ICONS, RADII, SIZES
 from src.ui_reflex.design.tokens import TOKENS
-from src.ui_reflex.i18n import t
+from src.ui_reflex.i18n import DEFAULT_LOCALE, resolve, t
 
-__all__ = ['composer_action', 'composer_actions', 'mic_status']
+__all__ = ['ComposerContextState', 'composer_action', 'composer_actions', 'mic_status']
 
 _log = get_logger(__name__)
 
 #: Допустимые виды прикреплённого контекста: чужой вид не создаёт чип.
 _CONTEXT_KINDS = frozenset({'goal'})
+
+#: Статусы запуска, при которых работает очередь сообщений (без вложений).
+_QUEUEABLE_STATUSES: frozenset[str] = frozenset(status.value for status in QUEUEABLE_RUN_STATUSES)
 
 #: Сколько подтверждённых объектов показывать в меню композера.
 CONTEXT_OPTION_LIMIT = 20
@@ -66,6 +73,36 @@ class ComposerContextState(rx.State, mixin=True):
     def has_context_options(self) -> bool:
         """Есть ли подтверждённые объекты для меню контекста."""
         return bool(self.context_options)
+
+    @rx.var(
+        cache=True,
+        auto_deps=False,
+        deps=['chat_attachments', 'has_fork_draft', 'status'],
+    )
+    def context_send_blocked(self) -> bool:
+        """Заблокирована ли отправка с прикреплёнными текстовыми файлами."""
+        return bool(
+            composer_send_block_key(
+                self,
+                queueable_statuses=_QUEUEABLE_STATUSES,
+                accepted_status=RunStatus.ACCEPTED.value,
+            )
+        )
+
+    @rx.var(
+        cache=True,
+        auto_deps=False,
+        deps=['chat_attachments', 'has_fork_draft', 'status', 'locale'],
+    )
+    def context_send_hint(self) -> str:
+        """Причина блокировки отправки с прикреплёнными текстовыми файлами."""
+        key = composer_send_block_key(
+            self,
+            queueable_statuses=_QUEUEABLE_STATUSES,
+            accepted_status=RunStatus.ACCEPTED.value,
+        )
+        locale = str(getattr(self, 'locale', DEFAULT_LOCALE) or DEFAULT_LOCALE)
+        return resolve(key, locale) if key else ''
 
     @rx.event
     def attach_context(self, kind: str, item_id: str, label: str) -> None:

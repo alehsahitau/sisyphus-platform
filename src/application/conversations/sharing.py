@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from src.application.chat_attachments import split_prompt_and_attachments
 from src.application.conversations.dto import ConversationShareRecord, SharedConversationPage
 from src.application.conversations.queries import MAX_CONVERSATION_PAGE
 from src.application.errors import InvalidCommandError, NotFoundError
@@ -32,6 +33,7 @@ from src.application.shared.time_limits import ONE_DAY_TTL
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from src.application.conversations.dto import MessageRecord
     from src.application.conversations.ports import ConversationRepositoryPort, ConversationShareStorePort
 
 __all__ = [
@@ -385,11 +387,19 @@ class GetSharedConversationQuery:
             limit=limit,
         )
         # Share — публичная capability-ссылка: metadata сообщений (citations)
-        # не входит в срез и не раскрывает источники.
-        sanitized = tuple(replace(message, metadata={}) for message in messages)
+        # и скрытые тела `<attached_file>` не входят в срез.
+        sanitized = tuple(_sanitize_shared_message(message) for message in messages)
         return SharedConversationPage(
             conversation_id=conversation.conversation_id,
             title=conversation.title,
             messages=sanitized,
             shared_at=share.created_at,
         )
+
+
+def _sanitize_shared_message(message: MessageRecord) -> MessageRecord:
+    """Убрать metadata и скрытый текст `<attached_file>` из публичного среза."""
+    content = message.content
+    if message.role == 'user':
+        content, _attached = split_prompt_and_attachments(content)
+    return replace(message, content=content, metadata={})

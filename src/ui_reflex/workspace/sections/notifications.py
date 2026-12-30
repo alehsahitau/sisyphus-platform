@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from src.application.notifications.dto import NotificationCursor
 from src.ui_reflex.i18n import format_short_datetime, plural, resolve
@@ -39,6 +40,9 @@ def _artifact_path(artifact_type: str, artifact_id: str) -> str:
         return memory_route(tab='history', revision=str(artifact_id or ''))
     if artifact_type == 'skill_proposal':
         return memory_route(tab='skills', proposal=str(artifact_id or ''))
+    if artifact_type == 'subagent_task':
+        target = str(artifact_id or '').strip()
+        return f'{section_route("chat")}?task={quote(target, safe="")}' if target else ''
     return ''
 
 

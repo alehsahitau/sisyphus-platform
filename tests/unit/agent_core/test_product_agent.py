@@ -122,7 +122,6 @@ def test_assistant_spec_capabilities_keep_platform_contract() -> None:
     assert capabilities.filesystem_mode == 'read_only'
     assert capabilities.interrupt_on == {}
     assert capabilities.critical_rubric is None
-    assert capabilities.subagents == ()
     assert capabilities.skills == AGENT_SKILL_SOURCES[ASSISTANT_ID]
     assert capabilities.required_tools == ()
     assert 'required_tools' in capabilities.model_fields_set

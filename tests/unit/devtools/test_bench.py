@@ -917,7 +917,6 @@ def test_pinchbench_wrapper_v2_local_task_uses_middleware_state_and_grades(
 
     async def _fake_build(**kwargs: Any) -> _FakeHandle:
         assert kwargs['workspace_mode'] == 'local'
-        assert kwargs['workers'] == ()
         assert kwargs['tools'] == ('web-sentinel',)
         return _FakeHandle()
 
@@ -998,7 +997,7 @@ def test_pinchbench_wrapper_v2_setup_error_writes_error_trials(tmp_path: Path, m
 
 
 def test_pinchbench_wrapper_v2_prompt_delegates_docs_and_web() -> None:
-    """Системный промпт wrapper-а называет doc_analyst и generic web-инструменты."""
+    """Системный промпт wrapper-а называет async-воркеров и generic web-инструменты."""
     prompt = pinch_wrapper._system_prompt(
         workspace_mode='sandbox',
         workspace_dir='/workspace',
@@ -1012,14 +1011,17 @@ def test_pinchbench_wrapper_v2_prompt_delegates_docs_and_web() -> None:
         has_web=False,
     )
 
-    assert 'task_doc_analyst' in prompt
-    assert 'task_data_analyst' in prompt
-    assert 'task_code_worker' in prompt
-    assert 'task_integration_worker' in prompt
+    assert 'start_async_task' in prompt
+    for agent_type in ('data_analyst', 'code_worker', 'doc_analyst', 'integration_worker'):
+        assert agent_type in prompt
+    assert 'task_doc_analyst' not in prompt
+    assert 'task_data_analyst' not in prompt
+    assert 'task_code_worker' not in prompt
+    assert 'task_integration_worker' not in prompt
     assert 'web_search' in prompt
     assert 'fetch_page' in prompt
     assert '/workspace' in prompt
-    assert 'task_doc_analyst' not in no_web
+    assert 'data_analyst' not in no_web
     assert 'web_search' not in no_web
 
 

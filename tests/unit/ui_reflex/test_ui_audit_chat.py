@@ -101,7 +101,7 @@ def test_cancelled_turn_gets_compact_status_under_user_message() -> None:
 
     statuses = [item for item in view.timeline if item['kind'] == 'status']
     assert len(statuses) == 1
-    assert statuses[0]['label'] == 'Запуск отменён'
+    assert statuses[0]['label'] == 'Остановлено'
     assert statuses[0]['detail'] == ''
 
 
@@ -308,11 +308,12 @@ def test_feedback_row_adds_retry_and_hides_for_failed_or_empty_answer() -> None:
 
 
 def test_activity_row_shows_provenance_only_for_known_affects() -> None:
-    """Раскрытый шаг называет провенанс `affects` и скрывает пустой/неизвестный."""
+    """«На основе» показывается только при `show_affects=1` и известном `affects`."""
     item = {
         'row_id': 'c1',
         'run_id': 'run-1',
-        'label': 'Ищу в памяти',
+        'label': 'Поиск в памяти',
+        'kind': 'memory',
         'status': 'ok',
         'status_label': 'готово',
         'detail': '',
@@ -326,6 +327,12 @@ def test_activity_row_shows_provenance_only_for_known_affects() -> None:
         'args_truncated': '0',
         'result_truncated': '0',
         'preview_format': 'text',
+        'preview_kind': 'none',
+        'preview_quote': '',
+        'preview_line': '',
+        'has_details': '1',
+        'show_affects': '1',
+        'is_subagent': '0',
     }
 
     rendered = _markup(_activity_row(item))
@@ -333,16 +340,17 @@ def test_activity_row_shows_provenance_only_for_known_affects() -> None:
     assert '"data-activity-based-on":"memory"' in rendered
     assert 'chat.activity.based_on' in rendered
     assert 'chat.affect.memory' in rendered
-    assert 'chat.activity.based_on' in _markup(_activity_based_on({'affects': 'web_search'}))
-    provenance_only = _markup(_activity_row({**item, 'args_preview': '', 'result_preview': ''}))
-    assert 'chat.affect.memory' in provenance_only
-    assert 'data-activity-based-on":"memory"' in provenance_only
+    assert 'chat.activity.based_on' in _markup(_activity_based_on({'affects': 'web_search', 'show_affects': '1'}))
+    # Для памяти провенанс не дублируется: превью уже называет источник.
+    hidden_by_flag = _markup(_activity_row({**item, 'show_affects': '0'}))
+    assert 'data-activity-based-on' not in hidden_by_flag
+    assert 'chat.activity.based_on' not in hidden_by_flag
 
     for unknown in ('', 'unknown', 'not_a_real_affect'):
         hidden = _markup(_activity_row({**item, 'affects': unknown}))
         assert 'data-activity-based-on' not in hidden
         assert 'chat.activity.based_on' not in hidden
-        hidden_helper = _markup(_activity_based_on({'affects': unknown}))
+        hidden_helper = _markup(_activity_based_on({'affects': unknown, 'show_affects': '1'}))
         assert 'data-activity-based-on' not in hidden_helper
         assert 'chat.activity.based_on' not in hidden_helper
 

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from starlette.responses import JSONResponse, Response
 
 from src.application.citations import MAX_CITATION_REF_CHARS
-from src.application.errors import InvalidCommandError
+from src.application.errors import ForbiddenError, InvalidCommandError, NotFoundError
 from src.bootstrap import get_app_container
 from src.ui_reflex.api.auth import principal
 from src.ui_reflex.api.dto import (
@@ -189,6 +189,7 @@ async def get_conversation_view(request: Request) -> Response:
         snapshot_query=container.get_conversation_snapshot_query,
         run_query=container.get_conversation_run_query,
         run_snapshot_query=container.get_run_snapshot_query,
+        background_tasks_query=getattr(container, 'list_subagent_tasks_query', None),
     )
     headers = {'ETag': etag_value(result.cursor)}
     if result.status == HTTPStatus.NOT_MODIFIED or result.body is None:
@@ -317,12 +318,15 @@ async def get_run_events(request: Request) -> Response:
     run_id = request.path_params.get('run_id', '')
     after_seq = _int_param(request, 'after_seq', -1)
     limit = _int_param(request, 'limit', DEFAULT_EVENT_PAGE)
-    snapshot = await get_app_container().get_run_snapshot_query.execute(
-        run_id=run_id,
-        actor_user_id=principal(request).user_id,
-        after_seq=after_seq,
-        limit=limit,
-    )
+    try:
+        snapshot = await get_app_container().get_run_snapshot_query.execute(
+            run_id=run_id,
+            actor_user_id=principal(request).user_id,
+            after_seq=after_seq,
+            limit=limit,
+        )
+    except (NotFoundError, ForbiddenError) as exc:
+        raise NotFoundError('Запуск не найден.') from exc
     return JSONResponse(
         {
             'ok': True,

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from deepagents.backends.protocol import BackendProtocol
 
-    from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, SubAgentSpec
+    from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, AsyncSubAgentSpec
 
 __all__ = ['SANDBOX_WORKSPACE_PROMPT', 'with_sandbox_workspace']
 
@@ -37,14 +37,18 @@ def with_sandbox_workspace(spec: AgentSpec, backend: BackendProtocol) -> AgentSp
     собственные ограничения (например, `read_only`) сохраняются.
     """
     capabilities: AgentCapabilities = spec.capabilities
-    subagents: tuple[SubAgentSpec, ...] = tuple(
-        subagent.model_copy(update={'backend': backend}) for subagent in capabilities.subagents
+    async_subagents: tuple[AsyncSubAgentSpec, ...] = tuple(
+        worker.model_copy(update={'backend': backend}) for worker in capabilities.async_subagents
+    )
+    reviewers = tuple(
+        reviewer.model_copy(update={'backend': backend}) for reviewer in capabilities.pre_action_reviewers
     )
     updated_capabilities = capabilities.model_copy(
         update={
             'filesystem_mode': 'all',
             'allow_shell_execute': True,
-            'subagents': subagents,
+            'async_subagents': async_subagents,
+            'pre_action_reviewers': reviewers,
         }
     )
     return spec.model_copy(

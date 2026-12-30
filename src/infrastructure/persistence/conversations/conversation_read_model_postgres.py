@@ -27,6 +27,8 @@ from src.application.conversations.dto import (
 from src.application.conversations.read_models import ConversationSnapshot
 from src.application.events import RunStatus
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
+from src.application.subagent_tasks.common import BACKGROUND_TASKS_WINDOW, background_tasks_revision
+from src.domain.subagent_task import DELIVERABLE_SUBAGENT_TASK_STATUSES
 from src.infrastructure.persistence.conversations.fork_store_postgres import (
     HIDDEN_SPECULATIVE_BRANCH_SQL,
     select_fork_view,
@@ -34,6 +36,10 @@ from src.infrastructure.persistence.conversations.fork_store_postgres import (
 from src.infrastructure.persistence.conversations.history_store_postgres import _conversation, _message
 from src.infrastructure.persistence.hitl.hitl_store_postgres import _PROPOSAL_COLUMNS, _to_proposal
 from src.infrastructure.persistence.runs.run_store_postgres import _COLUMNS, _to_event, _to_record
+from src.infrastructure.persistence.sql_visibility import (
+    SEARCH_CONVERSATION_KINDS_SQL,
+    visible_message_predicate,
+)
 
 if TYPE_CHECKING:
     from psycopg_pool import AsyncConnectionPool
@@ -42,6 +48,9 @@ if TYPE_CHECKING:
     from src.application.runs.dto import RunEventRecord, RunRecord
 
 _ACTIVE_RUN_STATUS_VALUES: tuple[str, ...] = tuple(status.value for status in ACTIVE_RUN_STATUSES)
+_DELIVERABLE_TASK_STATUS_VALUES: tuple[str, ...] = tuple(
+    sorted(status.value for status in DELIVERABLE_SUBAGENT_TASK_STATUSES)
+)
 _PENDING = ProposalStatus.PENDING.value
 
 #: Граница pending-предложений в снимке: столько же, сколько в user-scoped выборке.
@@ -73,6 +82,7 @@ class PostgresConversationReadModel:
                       SELECT MAX(seq) AS last_seq
                         FROM app.messages
                        WHERE conversation_id = c.conversation_id
+                         AND {visible_message_predicate()}
                   ) AS m ON TRUE
                  WHERE c.user_id = %s
                    AND c.deleted_at IS NULL
@@ -116,7 +126,7 @@ class PostgresConversationReadModel:
                   FROM app.conversations AS c
                  WHERE c.user_id = %s
                    AND c.deleted_at IS NULL
-                   AND c.conversation_kind IN ('chat', 'research')
+                   AND c.conversation_kind IN ({SEARCH_CONVERSATION_KINDS_SQL})
                    AND {HIDDEN_SPECULATIVE_BRANCH_SQL}
                    AND c.title ILIKE %s ESCAPE '\\'
                  ORDER BY c.updated_at DESC, c.conversation_id DESC
@@ -145,7 +155,7 @@ class PostgresConversationReadModel:
         """
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                """
+                f"""
                 SELECT c.updated_at AS updated_at,
                        COALESCE(m.last_seq, 0) AS last_seq,
                        a.run_id AS active_run_id,
@@ -154,13 +164,18 @@ class PostgresConversationReadModel:
                        l.run_id AS latest_run_id,
                        l.status AS latest_status,
                        l.last_seq AS latest_last_seq,
-                       COALESCE(p.ids, '{}') AS pending_ids,
-                       COALESCE(q.cnt, 0) AS queue_count
+                       COALESCE(p.ids, '{{}}') AS pending_ids,
+                       COALESCE(q.cnt, 0) AS queue_count,
+                       COALESCE(bt.active_count, 0) AS background_active,
+                       COALESCE(bt.undelivered_count, 0) AS background_undelivered,
+                       COALESCE(bt.task_count, 0) AS background_count,
+                       bt.updated_at AS background_updated_at
                   FROM app.conversations AS c
                   LEFT JOIN LATERAL (
                       SELECT MAX(seq) AS last_seq
                         FROM app.messages
                        WHERE conversation_id = c.conversation_id
+                         AND {visible_message_predicate()}
                   ) AS m ON TRUE
                   LEFT JOIN LATERAL (
                       SELECT r.run_id, r.status, r.last_seq
@@ -189,16 +204,36 @@ class PostgresConversationReadModel:
                         FROM app.run_messages AS rm
                        WHERE rm.run_id = a.run_id AND rm.state = 'queued'
                   ) AS q ON TRUE
+                  LEFT JOIN LATERAL (
+                      SELECT count(*) FILTER (WHERE t.status = 'active') AS active_count,
+                             count(*) FILTER (
+                                 WHERE t.status = ANY(%s::text[])
+                                   AND t.delivered_generation < t.settled_generation
+                             ) AS undelivered_count,
+                             count(*) AS task_count,
+                             MAX(t.updated_at) AS updated_at
+                        FROM (
+                            SELECT t.status, t.delivered_generation, t.settled_generation, t.updated_at
+                              FROM app.subagent_tasks AS t
+                             WHERE t.parent_conversation_id = c.conversation_id
+                               AND t.user_id = %s
+                             ORDER BY t.created_at DESC, t.task_id DESC
+                             LIMIT %s
+                        ) AS t
+                  ) AS bt ON TRUE
                  WHERE c.conversation_id = %s
                    AND c.user_id = %s
                    AND c.deleted_at IS NULL
                    AND c.conversation_kind = 'chat'
-                """,
+                """,  # noqa: S608 - подставляется только константа условия видимости сообщений
                 (
                     actor_user_id,
                     list(_ACTIVE_RUN_STATUS_VALUES),
                     actor_user_id,
                     _PENDING,
+                    list(_DELIVERABLE_TASK_STATUS_VALUES),
+                    actor_user_id,
+                    BACKGROUND_TASKS_WINDOW,
                     conversation_id,
                     actor_user_id,
                 ),
@@ -208,6 +243,8 @@ class PostgresConversationReadModel:
             return None
         active_run = _run_ref(row.get('active_run_id'), row.get('active_status'), row.get('active_last_seq'))
         latest_run = _run_ref(row.get('latest_run_id'), row.get('latest_status'), row.get('latest_last_seq'))
+        background_active = int(row.get('background_active') or 0)
+        background_undelivered = int(row.get('background_undelivered') or 0)
         return ConversationState(
             conversation_id=conversation_id,
             message_seq=int(row.get('last_seq') or 0),
@@ -217,6 +254,14 @@ class PostgresConversationReadModel:
             latest_run=latest_run,
             pending_proposal_ids=tuple(str(item) for item in (row.get('pending_ids') or ())),
             queue_count=int(row.get('queue_count') or 0),
+            background_tasks_active=background_active,
+            background_tasks_undelivered=background_undelivered,
+            background_tasks_revision=background_tasks_revision(
+                count=int(row.get('background_count') or 0),
+                active=background_active,
+                undelivered=background_undelivered,
+                updated_at=row.get('background_updated_at'),
+            ),
         )
 
     async def read_snapshot(
@@ -289,28 +334,34 @@ class PostgresConversationReadModel:
         return _conversation(row) if row is not None else None
 
     async def _select_message_seq(self, conn: Any, conversation_id: str) -> int:
-        """Вернуть `MAX(seq)` истории (`0`, если сообщений нет)."""
+        """Вернуть `MAX(seq)` видимой истории (`0`, если сообщений нет)."""
         cur = await conn.execute(
-            'SELECT COALESCE(MAX(seq), 0) AS last_seq FROM app.messages WHERE conversation_id = %s',
+            f"""
+            SELECT COALESCE(MAX(seq), 0) AS last_seq
+              FROM app.messages
+             WHERE conversation_id = %s
+               AND {visible_message_predicate()}
+            """,  # noqa: S608 - подставляется только константа условия видимости
             (conversation_id,),
         )
         row = await cur.fetchone()
         return int(row['last_seq']) if row is not None else 0
 
     async def _select_message_page(self, conn: Any, conversation_id: str, message_seq: int, limit: int) -> list[Any]:
-        """Вернуть последние `limit` сообщений (курсор в начало разговора)."""
+        """Вернуть последние `limit` видимых сообщений (курсор в начало разговора)."""
         cur = await conn.execute(
-            """
+            f"""
             SELECT conversation_id, message_id, run_id, role, content, caveat, metadata, seq, created_at
               FROM (
                   SELECT conversation_id, message_id, run_id, role, content, caveat, metadata, seq, created_at
                     FROM app.messages
                    WHERE conversation_id = %s AND seq < %s
+                     AND {visible_message_predicate()}
                    ORDER BY seq DESC
                    LIMIT %s
               ) AS recent
              ORDER BY seq ASC
-            """,
+            """,  # noqa: S608 - подставляется только константа условия видимости
             (conversation_id, message_seq + 1, max(0, limit)),
         )
         rows = await cur.fetchall()

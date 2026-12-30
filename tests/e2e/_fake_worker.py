@@ -13,7 +13,7 @@ import asyncio
 import json
 import os
 import signal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src.application.citation_refs import memory_citation_ref
 from src.application.events import EventKind, RunStatus, RuntimeEvent
@@ -73,8 +73,36 @@ _MULTI_TOOL_SUBAGENT_PREFIX = 'multi_tool_subagent:'
 _MULTI_TOOL_FINAL_PREFIX = 'e2e-subagent-ответ: '
 _MULTI_TOOL_SUBAGENT = 'reviewer'
 
-#: Префикс длинного следа: десять шагов, чтобы проверить раскрытие сверх лимита 8.
+#: Префикс длинного следа: десять шагов, чтобы проверить выборку 3 из 10 и полный след.
 _MANY_TOOLS_PREFIX = 'tools-many:'
+
+#: Префикс богатого следа: двенадцать действий с безопасными превью, чтобы E2E
+#: проверял выборку «Последние 3 из 12», раскрытие шагов и полный список.
+_RICH_STEPS_PREFIX = 'rich_steps:'
+#: Вымышленный query-секрет и id страницы: в UI-превью попадать не должны.
+_RICH_PAGE_QUERY = 'page-query-secret'
+_RICH_PAGE_ID = 'page_fixture_secret'
+_RICH_PAGE_URL = f'https://docs.example.test/guide/42?token={_RICH_PAGE_QUERY}'
+_RICH_QUERY = 'подтверждённые факты для ответа'
+_RICH_FINAL = (
+    '## Краткий вывод\n\n'
+    'Проверка закрывает **5 из 7** пунктов; в ответе стоит уточнить детали и добавить ссылки на источники.'
+)
+
+
+def _envelope(data: dict[str, Any]) -> str:
+    """Сериализовать ACI-envelope результата инструмента для `tool.detail`."""
+    return json.dumps({'status': 'ok', 'data': data}, ensure_ascii=False)
+
+
+#: Префикс графика: markdown с валидным fenced-блоком `plotly` и JSON-фигурой.
+_PLOTLY_PREFIX = 'plotly:'
+_PLOTLY_TITLE = 'E2E график'
+_PLOTLY_CHART = {
+    'data': [{'type': 'bar', 'x': ['A', 'B'], 'y': [3, 5]}],
+    'layout': {'title': {'text': _PLOTLY_TITLE}},
+}
+_PLOTLY_FINAL = f'E2E: график по данным памяти.\n\n```plotly\n{json.dumps(_PLOTLY_CHART, ensure_ascii=False)}\n```\n'
 
 #: Префикс markdown-ответа: списки, таблица и fenced code для проверки rich-рендера.
 _MARKDOWN_PREFIX = 'markdown:'
@@ -131,6 +159,22 @@ _CAPTURE_HITL_VALUE = 'подтверждение внешнего действ�
 _CAPTURE_SLOW_DELTA = 'Проверяю условие задачи и сверяю факты: собираю короткий план с опорой на память… '
 _CAPTURE_SLOW_FINAL = 'План готов: три шага проверки результата с опорой на сохранённые факты.'
 _CAPTURE_TOOL_QUERY = '{"query": "подтверждённые факты для ответа"}'
+_CAPTURE_TOOL_ITEMS: tuple[dict[str, str], ...] = (
+    {
+        'path': 'memory/projects/payments.md',
+        'locator': 'Запуск платёжного сервиса',
+        'excerpt': 'Вывел платёжный сервис в прод: 12 тыс. платежей в сутки и SLA 99,9 %.',
+    },
+    {
+        'path': 'memory/projects/data_mart.md',
+        'locator': 'Развитие витрины данных',
+        'excerpt': 'Собрал витрину данных для продуктовой аналитики: 40 отчётов и ежедневная загрузка.',
+    },
+)
+_CAPTURE_TOOL_RESULT = json.dumps(
+    {'status': 'ok', 'data': {'items': list(_CAPTURE_TOOL_ITEMS)}},
+    ensure_ascii=False,
+)
 _CAPTURE_TOOL_FINAL = 'В памяти нашлось два подтверждённых факта — учту их в ответе.'
 _CAPTURE_RESUME_APPLIED = 'Подтверждение учтено. Продолжаю работу.'
 _CAPTURE_RESUME_REJECTED = 'Действие отклонено. Продолжаю работу.'
@@ -150,8 +194,11 @@ class FakeExecutor:
     - `long_thread:` — длинный поток дельт для ручной прокрутки и кнопки «Вниз»;
     - `multi_tool_subagent:` — несколько `tool.*` и `delegation.*` событий;
     - `citation:` — ответ с citations файлов памяти;
-    - `tools-many:` — десять поисков памяти для свёрнутого окна и полного следа;
+    - `tools-many:` — десять поисков памяти для выборки 3 из 10 и полного следа;
+    - `rich_steps:` — двенадцать шагов с разными превью (память, страница,
+      веб-поиск, субагент), чтобы проверить выборку 3 из 12 и раскрытие;
     - `markdown:` — rich-markdown ответ: списки, таблица и fenced code;
+    - `plotly:` — ответ с fenced-блоком `plotly` и валидной JSON-фигурой графика;
     - `tool:` / `tool-error:` и обычный текст — активность и успешный ход.
 
     Модель не вызывается, все события проходят реальную границу worker/БД/журнала.
@@ -172,7 +219,7 @@ class FakeExecutor:
                 added += 1
         return added
 
-    async def stream(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:  # noqa: C901, PLR0911, PLR0912 - плоский диспетчер сценариев
+    async def stream(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:  # noqa: C901, PLR0911, PLR0912, PLR0915 - плоский диспетчер сценариев
         """Отдать события с небольшой паузой (UI должен увидеть поток)."""
         if _CAPTURE_UI:
             async for event in self._capture_events(request):
@@ -208,8 +255,18 @@ class FakeExecutor:
             async for event in self._many_tools_events(request):
                 yield event
             return
+        if request.prompt.startswith(_RICH_STEPS_PREFIX):
+            async for event in self._rich_steps_events(request, capture=False):
+                yield event
+            return
         if request.prompt.startswith(_MARKDOWN_PREFIX):
             yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _MARKDOWN_ANSWER})
+            yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+            return
+        if request.prompt.startswith(_PLOTLY_PREFIX):
+            yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': 'E2E: строю график… '})
+            await asyncio.sleep(0.05)
+            yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _PLOTLY_FINAL})
             yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
             return
         if request.prompt.startswith(_SLOW_PREFIX):
@@ -475,12 +532,236 @@ class FakeExecutor:
         yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': f'e2e-ответ: {request.prompt}'})
         yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
 
+    async def _rich_steps_events(self, request: RunRequest, *, capture: bool) -> AsyncIterator[RuntimeEvent]:
+        """Двенадцать шагов с разными `tool.detail`: выборка, превью и полный след.
+
+        Последние три строки — память, страница и веб-поиск — дают богатую
+        выборку «Последние 3 из 12». Субагент `researcher` стоит в первой
+        девятке, чтобы не вытеснять её. В режиме съёмки финал — как в макете;
+        в обычном E2E к нему добавляется метка `e2e-rich:`.
+        """
+        prefix = request.run_id[:8]
+        memory_items = [
+            {
+                'path': 'memory/projects/payments.md',
+                'locator': 'Запуск платёжного сервиса',
+                'excerpt': 'Вывел платёжный сервис в прод: 12 тыс. платежей в сутки и SLA 99,9 %.',
+            },
+            {
+                'path': 'memory/projects/data_mart.md',
+                'locator': 'Развитие витрины данных',
+                'excerpt': 'Собрал витрину данных для продуктовой аналитики: 40 отчётов и ежедневная загрузка.',
+            },
+        ]
+        steps: list[dict[str, Any]] = [
+            {
+                'tool': 'search_memory',
+                'affects': 'memory',
+                'args': json.dumps({'query': 'проверка памяти'}, ensure_ascii=False),
+                'result': _envelope(
+                    {
+                        'items': [
+                            {
+                                'path': 'memory/notes.md',
+                                'locator': 'Сводка проверки',
+                                'excerpt': 'Проверка подтвердила два факта из заметок.',
+                            }
+                        ]
+                    }
+                ),
+            },
+            {
+                'tool': 'propose_memory_note',
+                'affects': 'memory',
+                'args': json.dumps({'text': 'Заметка для inbox'}, ensure_ascii=False),
+                'format': 'text',
+                'result': 'Заметка поставлена в очередь inbox.',
+            },
+            {
+                'tool': 'search_public_web',
+                'affects': 'web_search',
+                'args': json.dumps({'query': 'надёжные сервисы 2026'}, ensure_ascii=False),
+                'format': 'text',
+                'result': 'Найдено 3 публикации о требованиях к надёжным сервисам: очереди, ретраи и наблюдаемость.',
+            },
+            {
+                'tool': 'mcp__e2e_demo_tool',
+                'affects': 'external_service',
+                'args': json.dumps({'action': 'lookup'}, ensure_ascii=False),
+                'format': 'text',
+                'result': 'Внешний сервис подтвердил доступные настройки.',
+            },
+            {
+                'tool': 'fetch_public_document',
+                'affects': 'public_page',
+                'args': json.dumps({'url': _RICH_PAGE_URL}, ensure_ascii=False),
+                'result': _envelope(
+                    {
+                        'url': _RICH_PAGE_URL,
+                        'final_url': _RICH_PAGE_URL,
+                        'page_id': _RICH_PAGE_ID,
+                        'title': 'Руководство — docs.example.test',
+                        'text': 'Команда платформы описала шаги проверки результата и работу с очередями.',
+                    }
+                ),
+            },
+            {
+                'tool': 'search_memory',
+                'affects': 'memory',
+                'args': json.dumps({'query': 'источники для ответа'}, ensure_ascii=False),
+                'format': 'text',
+                'result': 'В памяти найдено два подтверждённых фрагмента.',
+            },
+            {
+                'tool': 'propose_memory_note',
+                'affects': 'memory',
+                'args': json.dumps({'text': 'Уточнить детали'}, ensure_ascii=False),
+                'format': 'text',
+                'result': 'Заметка поставлена в inbox.',
+            },
+            {
+                'delegation': 'researcher',
+                'reasoning': 'Сверяю требования задачи с подтверждёнными фактами.',
+                'content': 'Проверено: подтверждены очереди и ретраи.',
+            },
+            {
+                'tool': 'search_public_web',
+                'affects': 'web_search',
+                'args': json.dumps({'query': 'очереди и ретраи'}, ensure_ascii=False),
+                'format': 'text',
+                'result': 'Найдено 2 публикации о работе очередей.',
+            },
+            {
+                'tool': 'search_memory',
+                'affects': 'memory',
+                'args': json.dumps({'query': _RICH_QUERY}, ensure_ascii=False),
+                'result': _envelope({'items': memory_items}),
+            },
+            {
+                'tool': 'fetch_public_document',
+                'affects': 'public_page',
+                'args': json.dumps({'url': _RICH_PAGE_URL}, ensure_ascii=False),
+                'result': _envelope(
+                    {
+                        'url': _RICH_PAGE_URL,
+                        'final_url': _RICH_PAGE_URL,
+                        'page_id': _RICH_PAGE_ID,
+                        'title': 'Руководство — docs.example.test',
+                        'text': 'Команда платформы описала шаги проверки результата и работу с очередями.',
+                    }
+                ),
+            },
+            {
+                'tool': 'search_public_web',
+                'affects': 'web_search',
+                'args': json.dumps({'query': 'наблюдаемость сервисов'}, ensure_ascii=False),
+                'format': 'text',
+                'result': 'Найдено 3 публикации о надёжных сервисах: очереди, ретраи и наблюдаемость.',
+            },
+        ]
+        for index, step in enumerate(steps, start=1):
+            call_id = f'e2e-rich-{prefix}-{index}'
+            if step.get('delegation'):
+                subagent = str(step['delegation'])
+                yield RuntimeEvent(
+                    EventKind.DELEGATION_START,
+                    {'call_id': call_id, 'subagent': subagent, 'scope': 'root'},
+                )
+                yield RuntimeEvent(
+                    EventKind.DELEGATION_STATUS,
+                    {'call_id': call_id, 'subagent': subagent, 'status': 'running'},
+                )
+                yield RuntimeEvent(
+                    EventKind.DELEGATION_REASONING,
+                    {
+                        'call_id': call_id,
+                        'subagent': subagent,
+                        'text': str(step['reasoning']),
+                        'collapsed': True,
+                    },
+                )
+                yield RuntimeEvent(
+                    EventKind.DELEGATION_DELTA,
+                    {'call_id': call_id, 'subagent': subagent, 'text': str(step['content']), 'seq_in_agent': 0},
+                )
+                await asyncio.sleep(0.02)
+                yield RuntimeEvent(
+                    EventKind.DELEGATION_STATUS,
+                    {'call_id': call_id, 'subagent': subagent, 'status': 'complete'},
+                )
+                yield RuntimeEvent(
+                    EventKind.DELEGATION_RESULT,
+                    {
+                        'call_id': call_id,
+                        'subagent': subagent,
+                        'scope': 'root',
+                        'outcome': 'ok',
+                        'duration_ms': 120,
+                        'error_code': '',
+                    },
+                )
+                continue
+            tool = str(step['tool'])
+            affects = str(step['affects'])
+            yield RuntimeEvent(
+                EventKind.TOOL_START,
+                {
+                    'call_id': call_id,
+                    'tool': tool,
+                    'scope': 'root',
+                    'attempt': 1,
+                    'affects': affects,
+                    'server_label': '',
+                },
+            )
+            await asyncio.sleep(0.02)
+            yield RuntimeEvent(
+                EventKind.TOOL_RESULT,
+                {
+                    'call_id': call_id,
+                    'tool': tool,
+                    'scope': 'root',
+                    'attempt': 1,
+                    'outcome': 'ok',
+                    'duration_ms': 40,
+                    'error_code': '',
+                    'retry': 'none',
+                    'affects': affects,
+                    'server_label': '',
+                },
+            )
+            yield RuntimeEvent(
+                EventKind.TOOL_DETAIL,
+                {
+                    'call_id': call_id,
+                    'tool': tool,
+                    'args_preview': str(step.get('args', '{}')),
+                    'result_preview': str(step['result']),
+                    'args_truncated': False,
+                    'result_truncated': False,
+                    'preview_format': str(step.get('format', 'json')),
+                },
+            )
+            await asyncio.sleep(0.02)
+        yield RuntimeEvent(
+            EventKind.MESSAGE_DELTA,
+            {'text': 'Собираю вывод по шагам… '},
+        )
+        await asyncio.sleep(0.05)
+        final_text = _RICH_FINAL if capture else f'e2e-rich: анализ готов.\n\n{_RICH_FINAL}'
+        yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': final_text})
+        yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+
     async def _capture_events(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
         """Сценарий съёмки по обычному запросу: без служебных префиксов в заголовке чата."""
         low = request.prompt.lower()
         if low.startswith(_MARKDOWN_PREFIX):
             yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _MARKDOWN_ANSWER})
             yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
+            return
+        if 'многошаговый' in low:
+            async for event in self._rich_steps_events(request, capture=True):
+                yield event
             return
         if 'внешн' in low or 'подтверди' in low:
             proposal = await self._proposals.create_from_action(
@@ -515,8 +796,49 @@ class FakeExecutor:
             )
             return
         if 'развёрнут' in low or 'подробн' in low:
+            # Пока запуск в работе, лента одновременно показывает активный шаг и
+            # текст ответа: live-строка при этом скрыта, группа остаётся свёрнутой.
+            slow_call = f'capture-slow-{request.run_id[:8]}'
+            yield RuntimeEvent(
+                EventKind.TOOL_START,
+                {
+                    'call_id': slow_call,
+                    'tool': 'search_memory',
+                    'scope': 'root',
+                    'attempt': 1,
+                    'affects': 'memory',
+                    'server_label': '',
+                },
+            )
             yield RuntimeEvent(EventKind.MESSAGE_DELTA, {'text': _CAPTURE_SLOW_DELTA})
             await asyncio.sleep(_SLOW_SECONDS)
+            yield RuntimeEvent(
+                EventKind.TOOL_RESULT,
+                {
+                    'call_id': slow_call,
+                    'tool': 'search_memory',
+                    'scope': 'root',
+                    'attempt': 1,
+                    'outcome': 'ok',
+                    'duration_ms': 1200,
+                    'error_code': '',
+                    'retry': 'none',
+                    'affects': 'memory',
+                    'server_label': '',
+                },
+            )
+            yield RuntimeEvent(
+                EventKind.TOOL_DETAIL,
+                {
+                    'call_id': slow_call,
+                    'tool': 'search_memory',
+                    'args_preview': json.dumps({'query': _RICH_QUERY}, ensure_ascii=False),
+                    'result_preview': _CAPTURE_TOOL_RESULT,
+                    'args_truncated': False,
+                    'result_truncated': False,
+                    'preview_format': 'json',
+                },
+            )
             yield RuntimeEvent(EventKind.MESSAGE_FINAL, {'text': _CAPTURE_SLOW_FINAL})
             yield RuntimeEvent(EventKind.RUN_TERMINAL, {'status': RunStatus.COMPLETED.value})
             return
@@ -555,7 +877,7 @@ class FakeExecutor:
                 'call_id': call_id,
                 'tool': 'search_memory',
                 'args_preview': _CAPTURE_TOOL_QUERY,
-                'result_preview': 'Найдено 2 подтверждённые записи.',
+                'result_preview': _CAPTURE_TOOL_RESULT,
                 'args_truncated': False,
                 'result_truncated': False,
                 'preview_format': 'json',
@@ -620,6 +942,10 @@ class ScopedWorker(RunWorker):
         candidates = await self._runs.claimable(
             limit=500,
             max_active_per_user=self._max_active_runs_per_user,
+            max_running_subagent=self._max_running_subagent,
+            background_age_boost_after_sec=self._background_age_boost_after_sec,
+            max_background_candidates=self._background_candidate_budget,
+            prefer_foreground=self._max_concurrent_runs == 1,
         )
         selected: list[str] = []
         for run_id in candidates:

@@ -15,6 +15,7 @@ from src.application.approvals.dto import Proposal, ProposalStatus
 from src.application.conversations.dto import ConversationRecord, MessageRecord
 from src.application.events import EventFactory, EventKind, RunStatus
 from src.application.runs.dto import QueuedRunMessage, RunEventRecord, RunRecord
+from src.domain.subagent_task import SubagentTask, SubagentTaskInput, SubagentTaskStatus, SubagentWorkspaceAccess
 from src.infrastructure.persistence.conversations.conversation_read_model_postgres import (
     PostgresConversationReadModel,
 )
@@ -26,6 +27,7 @@ from tests.support.storage import (
     InMemoryRunMessageQueue,
     InMemoryRunRepository,
 )
+from tests.support.storage.subagent_tasks_store import InMemorySubagentTaskRepository
 
 _NOW = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
 
@@ -216,3 +218,92 @@ async def test_read_state_hides_foreign_and_missing() -> None:
 
     assert await model.read_state(conversation_id='c-1', actor_user_id='u-2') is None
     assert await model.read_state(conversation_id='c-missing', actor_user_id='u-1') is None
+
+
+async def test_state_reports_background_task_counts_and_revision() -> None:
+    """Состояние разговора отдаёт счётчики активных/недоставленных задач."""
+    conversations = InMemoryConversationRepository()
+    await conversations.upsert(
+        ConversationRecord(
+            conversation_id='c-1',
+            user_id='u-1',
+            thread_id='c-1',
+            title='Разговор',
+            created_at=_NOW,
+            updated_at=_NOW,
+        ),
+        now=_NOW,
+    )
+    runs = InMemoryRunRepository()
+    tasks = InMemorySubagentTaskRepository()
+    task = SubagentTask(
+        task_id='task-1',
+        user_id='u-1',
+        parent_conversation_id='c-1',
+        parent_run_id='run-parent',
+        root_run_id='run-root',
+        task_conversation_id='hidden-task-1',
+        agent_name='data_analyst',
+        title='Сводка',
+        workspace_access=SubagentWorkspaceAccess.ARTIFACTS,
+        deadline_at=_NOW,
+        created_at=_NOW,
+        updated_at=_NOW,
+    )
+    await tasks.create_with_input(
+        task,
+        SubagentTaskInput(
+            task_id='task-1',
+            generation=1,
+            instruction='Инструкция',
+            source_run_id='run-parent',
+            source_tool_call_id='call-1',
+            created_at=_NOW,
+        ),
+    )
+    model = InMemoryConversationReadModel(
+        conversations=conversations,
+        runs=runs,
+        proposals=InMemoryProposalRepository(),
+        events=InMemoryRunEventStore(runs=runs),
+        run_messages=InMemoryRunMessageQueue(),
+        subagent_tasks=tasks,
+    )
+
+    active = await model.read_state(conversation_id='c-1', actor_user_id='u-1')
+
+    assert active is not None
+    assert active.background_tasks_active == 1
+    assert active.background_tasks_undelivered == 0
+    assert active.background_tasks_revision
+
+    terminal = await tasks.save(
+        SubagentTask(
+            task_id='task-1',
+            user_id='u-1',
+            parent_conversation_id='c-1',
+            parent_run_id='run-parent',
+            root_run_id='run-root',
+            task_conversation_id='hidden-task-1',
+            agent_name='data_analyst',
+            title='Сводка',
+            workspace_access=SubagentWorkspaceAccess.ARTIFACTS,
+            deadline_at=_NOW,
+            status=SubagentTaskStatus.SUCCEEDED,
+            generation=1,
+            settled_generation=1,
+            delivered_generation=0,
+            created_at=_NOW,
+            updated_at=_NOW,
+            finished_at=_NOW,
+        ),
+        expected_generation=1,
+        expected_status=SubagentTaskStatus.ACTIVE,
+    )
+    done = await model.read_state(conversation_id='c-1', actor_user_id='u-1')
+
+    assert done is not None
+    assert done.background_tasks_active == 0
+    assert done.background_tasks_undelivered == 1
+    assert done.background_tasks_revision != active.background_tasks_revision
+    assert terminal.status is SubagentTaskStatus.SUCCEEDED

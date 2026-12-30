@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from deepagents.middleware.summarization import (
     DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
+    SUMMARIZATION_EVENT_KEY,
     SummarizationMiddleware,
     _is_context_overflow,
 )
@@ -40,6 +41,14 @@ from src.agent_core.agents.middlewares.anchor_index import AnchorIndex, extract_
 from src.agent_core.agents.middlewares.context_budget import (
     lean_tail_token_limit,
     profile_max_input_tokens,
+)
+from src.agent_core.agents.middlewares.manual_compaction import (
+    MANUAL_FOCUS_VAR,
+    apply_focus_to_agent_prompt_call,
+    atry_manual_compaction,
+    extract_directive_for_request,
+    install_focus_prompt_hook,
+    try_manual_compaction,
 )
 from src.agent_core.agents.middlewares.memory_flush import (
     MemoryFlushPort,
@@ -62,6 +71,7 @@ if TYPE_CHECKING:
 __all__ = [
     'DEFAULT_COMPACTION_SUMMARY_PROMPT',
     'RECOVERY_HINT_TEXT',
+    'SUMMARIZATION_EVENT_KEY',
     'ContextEditSummarizationMiddleware',
     'SummarizationMiddleware',
     'SummarizationWindowSpec',
@@ -233,9 +243,11 @@ class ContextEditSummarizationMiddleware(SummarizationMiddleware):
         self._prepare_ahead_threshold = prepare_ahead_threshold or self._derive_trigger_threshold(_PREPARE_AHEAD_FACTOR)
         self._context_provider = context_provider or _runtime_configurable
         self._flush_marks: OrderedDict[str, None] = OrderedDict()
+        self._applied_manual_requests: OrderedDict[str, None] = OrderedDict()
         self._prepare_entries: OrderedDict[tuple[str, str], _PrepareEntry] = OrderedDict()
         self._prepare_tasks: set[asyncio.Task[Any]] = set()
         self._cache_lock = threading.Lock()
+        install_focus_prompt_hook(self)
 
     @property
     def name(self) -> str:
@@ -272,7 +284,12 @@ class ContextEditSummarizationMiddleware(SummarizationMiddleware):
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
     ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
-        """Сначала очистить результаты инструментов, затем при необходимости сжать историю."""
+        """Обработать ручной `/compact`, очистку tool results и штатную суммаризацию."""
+        directive = extract_directive_for_request(self, request)
+        if directive is not None:
+            manual = try_manual_compaction(self, request, handler, directive)
+            if manual is not None:
+                return manual
         edited = self._edited_request(request)
         if edited is None:
             return super().wrap_model_call(request, handler)
@@ -288,7 +305,12 @@ class ContextEditSummarizationMiddleware(SummarizationMiddleware):
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
-        """Асинхронный twin: flush/prepare-ahead до сжатия, затем очистка/суммаризация."""
+        """Асинхронный twin: ручной `/compact`, flush/prepare-ahead, очистка/суммаризация."""
+        directive = extract_directive_for_request(self, request)
+        if directive is not None:
+            manual = await atry_manual_compaction(self, request, handler, directive)
+            if manual is not None:
+                return manual
         effective = self._get_effective_messages(request)
         total_tokens = self._count_tokens(effective, request.system_message, request.tools)
         await self._maybe_flush_memory(effective, total_tokens)
@@ -302,6 +324,10 @@ class ContextEditSummarizationMiddleware(SummarizationMiddleware):
             if not _is_context_overflow(exc):
                 raise
             return await super().awrap_model_call(request, handler)
+
+    def _agent_prompt_summary_call(self) -> tuple[ModelRequest[Any], Callable[[ModelRequest[Any]], Any]] | None:
+        """Добавить изолированный фокус к agent-prompt reuse сводке с проверкой бюджета."""
+        return apply_focus_to_agent_prompt_call(self, super()._agent_prompt_summary_call())
 
     # --- AnchorIndex + структурированная сводка ---
 
@@ -404,18 +430,21 @@ class ContextEditSummarizationMiddleware(SummarizationMiddleware):
         self,
         messages: list[Any],
         total_tokens: int,
+        *,
+        force: bool = False,
     ) -> None:
         """Тихо записать неподтверждённые заметки в inbox перед сжатием.
 
         Срабатывает один раз на `(user_id, thread_id, run_id)` при достижении
-        soft-порога; выключенная память/ошибка порта не отменяют ход. Отметка
-        ставится только после непустой заметки (пустой проход не расходует
-        попытку); ошибка записи реальной заметки тоже не повторяется бесконечно.
+        soft-порога (или безусловно при `force=True` для ручного `/compact`);
+        выключенная память/ошибка порта не отменяют ход. Отметка ставится
+        только после непустой заметки (пустой проход не расходует попытку);
+        ошибка записи реальной заметки тоже не повторяется бесконечно.
         """
         if not self._memory_flush_enabled or self._memory_flush is None:
             return
         trigger = self._memory_flush_trigger
-        if trigger is None or not _threshold_reached(messages, total_tokens, trigger):
+        if not force and (trigger is None or not _threshold_reached(messages, total_tokens, trigger)):
             return
         context = self._context_values()
         user_id = _clean_str(context.get('user_id'))
@@ -661,7 +690,9 @@ class ContextEditSummarizationMiddleware(SummarizationMiddleware):
             task.cancel()
 
     def _take_prepared_summary(self, messages: Sequence[Any]) -> str | None:
-        """Вернуть готовый черновик, только если диапазон сообщений не изменился."""
+        """Вернуть готовый черновик, только если диапазон не изменился и нет фокуса."""
+        if MANUAL_FOCUS_VAR.get():
+            return None
         context = self._context_values()
         user_id = _clean_str(context.get('user_id'))
         thread_id = _clean_str(context.get('thread_id'))

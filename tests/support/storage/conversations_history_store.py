@@ -301,27 +301,31 @@ class InMemoryConversationRepository:
                     return message
         return None
 
+    def _visible_messages(self, conversation_id: str) -> list[MessageRecord]:
+        """Вернуть сообщения разговора без скрытого служебного входа."""
+        return [message for message in self._messages.get(conversation_id, []) if not message.is_system_origin]
+
     async def list_user_messages_for_run(self, run_id: str) -> tuple[MessageRecord, ...]:
-        """Вернуть пользовательские ходы запуска в порядке `created_at`, `message_id`."""
+        """Вернуть пользовательские ходы запуска без служебного входа."""
         items = [
             message
             for messages in self._messages.values()
             for message in messages
-            if message.run_id == run_id and message.role == 'user'
+            if message.run_id == run_id and message.role == 'user' and not message.is_system_origin
         ]
         items.sort(key=lambda item: (item.created_at.timestamp() if item.created_at else 0.0, item.message_id))
         return tuple(items)
 
     async def list_messages(self, conversation_id: str, *, limit: int) -> tuple[MessageRecord, ...]:
-        """Вернуть последние `limit` сообщений в порядке `seq` (пусто при `limit <= 0`)."""
+        """Вернуть последние `limit` видимых сообщений в порядке `seq` (пусто при `limit <= 0`)."""
         if limit <= 0:
             return ()
-        history = self._messages.get(conversation_id, [])
+        history = self._visible_messages(conversation_id)
         return tuple(history[-limit:])
 
     async def last_message_seq(self, conversation_id: str) -> int:
-        """Вернуть последний `seq` разговора либо `0`."""
-        history = self._messages.get(conversation_id, [])
+        """Вернуть последний `seq` видимой истории разговора либо `0`."""
+        history = self._visible_messages(conversation_id)
         return history[-1].seq if history else 0
 
     async def list_messages_until(
@@ -331,15 +335,15 @@ class InMemoryConversationRepository:
         max_seq: int,
         limit: int,
     ) -> tuple[MessageRecord, ...]:
-        """Вернуть последние сообщения с `seq <= max_seq` в порядке `seq` (пусто при `limit <= 0`)."""
+        """Вернуть последние видимые сообщения с `seq <= max_seq` в порядке `seq`."""
         if limit <= 0:
             return ()
-        history = [message for message in self._messages.get(conversation_id, []) if message.seq <= max_seq]
+        history = [message for message in self._visible_messages(conversation_id) if message.seq <= max_seq]
         return tuple(history[-limit:])
 
     async def list_messages_up_to(self, conversation_id: str, *, max_seq: int) -> tuple[MessageRecord, ...]:
-        """Вернуть все сообщения разговора с `seq <= max_seq` в порядке возрастания `seq`."""
-        history = [message for message in self._messages.get(conversation_id, []) if message.seq <= max_seq]
+        """Вернуть все видимые сообщения разговора с `seq <= max_seq` по возрастанию `seq`."""
+        history = [message for message in self._visible_messages(conversation_id) if message.seq <= max_seq]
         history.sort(key=lambda message: message.seq)
         return tuple(history)
 
@@ -350,10 +354,10 @@ class InMemoryConversationRepository:
         before_seq: int,
         limit: int,
     ) -> tuple[MessageRecord, ...]:
-        """Вернуть последние сообщения с `seq < before_seq` в порядке `seq` (пусто при `limit <= 0`)."""
+        """Вернуть последние видимые сообщения с `seq < before_seq` в порядке `seq`."""
         if limit <= 0:
             return ()
-        history = [message for message in self._messages.get(conversation_id, []) if message.seq < before_seq]
+        history = [message for message in self._visible_messages(conversation_id) if message.seq < before_seq]
         return tuple(history[-limit:])
 
     async def delete(self, *, conversation_id: str, user_id: str, now: datetime) -> ConversationDeletionOutcome:

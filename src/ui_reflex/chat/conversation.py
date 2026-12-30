@@ -18,6 +18,7 @@ from uuid import uuid4
 import reflex as rx
 
 from src.application.approvals.dto import approval_status_text
+from src.application.chat_attachments import ChatAttachmentError, split_prompt_and_attachments
 from src.application.errors import ApplicationError
 from src.application.events import RunStatus, is_terminal_run_status
 from src.application.identity.user_locale import DEFAULT_LOCALE, normalize_locale
@@ -31,6 +32,7 @@ from src.infrastructure.logging import get_logger
 from src.ui_reflex.auth.routes import read_session_cookie
 from src.ui_reflex.auth.state import PrincipalState
 from src.ui_reflex.chat import (
+    background_tasks as chat_background_tasks,
     branch as chat_branch,
     drafts as chat_drafts,
     feedback as chat_feedback,
@@ -46,8 +48,15 @@ from src.ui_reflex.chat import (
 )
 from src.ui_reflex.chat.activity_state import ActivityTraceMixin, toggle_activity_trace
 from src.ui_reflex.chat.approval_forms import ApprovalFormsMixin
+from src.ui_reflex.chat.attachments_state import ChatAttachmentsState, format_attachment_error
 from src.ui_reflex.chat.citation_state import CitationDrawerMixin
+from src.ui_reflex.chat.compact_draft import hold_compact_draft
 from src.ui_reflex.chat.composer_actions import ComposerContextState
+from src.ui_reflex.chat.composer_guards import (
+    notify_accept_turn_error,
+    prepare_outgoing_turn,
+    stamp_user_turn_metadata,
+)
 from src.ui_reflex.chat.follow import BUSY_STATUSES
 from src.ui_reflex.chat.selection import ModelSelectionMixin
 from src.ui_reflex.chat.surface_hooks import SurfaceHooksMixin
@@ -56,6 +65,7 @@ from src.ui_reflex.chat.watcher import CONNECTED
 from src.ui_reflex.chat.wire import split_streaming_timeline, sync_text, sync_wire_timeline
 from src.ui_reflex.i18n import resolve, translate_error
 from src.ui_reflex.projection import STOP_STATUSES, ChatView
+from src.ui_reflex.workspace.context_state import ContextInspectorState
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -88,10 +98,13 @@ class ConversationCore(
     SurfaceHooksMixin,
     ApprovalFormsMixin,
     CitationDrawerMixin,
+    chat_background_tasks.BackgroundTasksMixin,
     chat_fork_groups.ForkGroupsMixin,
     chat_rewrite.RewriteMixin,
     ModelSelectionMixin,
     ComposerContextState,
+    ChatAttachmentsState,
+    ContextInspectorState,
     ActivityTraceMixin,
     rx.State,
     mixin=True,
@@ -124,9 +137,9 @@ class ConversationCore(
     notice: str = ''
     #: Тон сообщения: `error`, `success` или `info`. Заливку выбирает компонент.
     notice_kind: str = 'info'
-    activity: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    activity: list[dict[str, Any]] = []  # noqa: RUF012 - class-level state Reflex
     #: Строки завершённых групп шагов по `run_id`: клиент рисует их в ленте.
-    activity_groups: dict[str, list[dict[str, str]]] = {}  # noqa: RUF012 - class-level state Reflex
+    activity_groups: dict[str, list[dict[str, Any]]] = {}  # noqa: RUF012 - class-level state Reflex
     activity_summary: str = ''
     activity_summary_short: str = ''
     activity_severity: str = 'idle'
@@ -144,7 +157,7 @@ class ConversationCore(
     _following_run_id: str = ''
     _conversation_id: str = ''
     _thread_id: str = ''
-    _activity_rows: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
+    _activity_rows: list[dict[str, Any]] = []  # noqa: RUF012 - backend-переменная
     _activity_calls: dict[str, dict[str, Any]] = {}  # noqa: RUF012 - backend-переменная
     #: Заголовки завершённых групп шагов: строки лежат в `activity_groups`.
     _step_groups: list[dict[str, str]] = []  # noqa: RUF012 - backend-переменная
@@ -251,15 +264,10 @@ class ConversationCore(
             return True
         return self.status == RunStatus.RUNNING.value and not self.draft.strip()
 
-    @rx.var
+    @rx.var(deps=['draft', 'status', 'chat_attachments', 'has_fork_draft'])
     def can_submit_draft(self) -> bool:
-        """Можно ли отправить черновик основным действием.
-
-        В `accepted` кнопка показывает Stop и отправка недоступна; в `running`,
-        на паузе HITL, в покое и терминальных статусах активна при непустом
-        черновике.
-        """
-        return bool(self.draft.strip()) and self.status != RunStatus.ACCEPTED.value
+        """Можно ли отправить черновик основным действием с учётом вложений."""
+        return bool(self.draft.strip()) and self.status != RunStatus.ACCEPTED.value and not self.context_send_blocked
 
     @rx.var
     def outbox_hint(self) -> str:
@@ -331,25 +339,42 @@ class ConversationCore(
     async def send(self, form_data: dict[str, str] | None = None) -> Any:
         """Принять ход durable-запуском и начать чтение журнала."""
         prompt = str((form_data or {}).get('prompt') or self.draft).strip()
-        if not prompt:
+        if not prompt or hold_compact_draft(self, prompt):
             return
         async for event in self._send_prompt(prompt):
             yield event
 
-    async def _send_prompt(self, prompt: str) -> Any:  # noqa: C901, PLR0911, PLR0912, PLR0915 - ветки очередь/новый ход/ответвление
+    async def _send_prompt(self, prompt: str, *, include_composer_extras: bool = True) -> Any:  # noqa: C901, PLR0911, PLR0912, PLR0915 - ветки очередь/новый ход/ответвление
         """Отправить непустой текст хода: новый запуск или durable-очередь."""
+        draft_before = self.draft
+        if include_composer_extras and self.context_send_blocked:
+            self._notify(self.context_send_hint, 'info')
+            return
+        try:
+            outgoing_prompt, attachment_snapshot = prepare_outgoing_turn(
+                self,
+                prompt,
+                include_composer_extras=include_composer_extras,
+            )
+        except ChatAttachmentError as exc:
+            self._notify(format_attachment_error(exc, self.locale), 'error')
+            return
         user_id = await self._principal()
         if user_id is None:
             self._notify(resolve('chat.notice.auth_required', self.locale), 'error')
             return
         self._principal_user_id = user_id
+        has_extras = include_composer_extras and bool(attachment_snapshot)
         if self.status in _QUEUEABLE_STATUS_VALUES:
+            if has_extras:
+                self._notify(resolve('chat.attachments.send_blocked_busy', self.locale), 'info')
+                return
             # Чат не блокируем: сообщение встаёт в durable-очередь запуска.
-            await self._enqueue_message(prompt, user_id)
+            await self._enqueue_message(outgoing_prompt, user_id)
             return
         if self.status == RunStatus.ACCEPTED.value:
-            # Запуск принят, но ещё не исполняется: серверная очередь его не примет.
-            self._notify(resolve('chat.notice.accepted_wait', self.locale), 'info')
+            key = 'chat.attachments.send_blocked_busy' if has_extras else 'chat.notice.accepted_wait'
+            self._notify(resolve(key, self.locale), 'info')
             return
         try:
             container = get_app_container()
@@ -366,9 +391,12 @@ class ConversationCore(
             return
         chat_fork_groups.stop_fork_groups_watch(self)
         if self.has_fork_draft:
+            if has_extras:
+                self._notify(resolve('chat.attachments.send_blocked_fork', self.locale), 'info')
+                return
             # Новый разговор и thread генерирует сервер: клиент передаёт только
             # источник и подсказку, поэтому `_ensure_conversation` не вызывается.
-            async for event in chat_branch.send_fork_prompt(self, container, prompt, user_id=user_id):
+            async for event in chat_branch.send_fork_prompt(self, container, outgoing_prompt, user_id=user_id):
                 yield event
             return
         if not await self._prepare_turn_conversation(container, user_id=user_id):
@@ -386,54 +414,33 @@ class ConversationCore(
                 user_role=await self._principal_role(),
                 conversation_id=self._conversation_id,
                 thread_id=self._thread_id,
-                prompt=prompt,
+                prompt=outgoing_prompt,
                 idempotency_key=self._pending_turn_key,
                 modes=modes or None,
                 session_agent_id=self.selected_agent_id or None,
             )
             record = await container.accept_turn_use_case.execute(command)
-        except ApplicationError as exc:
-            _log.error(
-                'reflex: ход отклонён прикладной ошибкой',
-                extra={
-                    'user_id': user_id,
-                    'conversation_id': self._conversation_id,
-                    'code': exc.code,
-                    'error_type': type(exc).__name__,
-                },
-            )
-            if exc.code == 'busy':
-                # После detach ввод свободен, но серверный запуск всё ещё
-                # владеет Q1: «разговор занят» честнее общего отказа.
-                self._notify(resolve('chat.notice.conversation_busy', self.locale), 'info')
-                return
-            self._notify(translate_error(exc.code, self.locale, message=exc.message), 'error')
-            return
-        except Exception as exc:  # noqa: BLE001 - широкий перехват на границе адаптера
-            _log.error(
-                'reflex: ход не принят',
-                extra={
-                    'user_id': user_id,
-                    'conversation_id': self._conversation_id,
-                    'error_type': type(exc).__name__,
-                },
-                exc_info=True,
-            )
-            self._notify(resolve('chat.notice.send_failed', self.locale), 'error')
+        except Exception as exc:  # noqa: BLE001 - единая обработка прикладных и системных отказов на границе UI
+            notify_accept_turn_error(self, exc, user_id=user_id)
             return
         finally:
             # Отказ не закрепляет ключ: следующий ход с новым текстом иначе
             # получил бы 409 «другой запрос с тем же ключом».
             self._pending_turn_key = ''
         view = self._view()
-        view.start_turn(prompt, run_id=record.run_id)
+        display_prompt, attached_files = split_prompt_and_attachments(outgoing_prompt)
+        view.start_turn(display_prompt, run_id=record.run_id)
+        stamp_user_turn_metadata(view.messages, run_id=record.run_id, attached_files=attached_files)
         self._sync(view)
         # Новый запуск этого клиента снова подтверждает наблюдение.
         self.connection_status = CONNECTED
         self._detached_notice = False
-        chat_drafts.clear_current(self)
-        if started_new_chat:
-            chat_drafts.clear_key(self, chat_drafts.DRAFT_NEW_KEY)
+        if self.draft == draft_before:
+            chat_drafts.clear_current(self)
+            if started_new_chat:
+                chat_drafts.clear_key(self, chat_drafts.DRAFT_NEW_KEY)
+        if include_composer_extras:
+            self.clear_chat_attachments_if_unchanged(attachment_snapshot)
         await self._after_turn_accepted(container, user_id=user_id)
         _log.info('reflex: ход принят', extra={'run_id': record.run_id})
         yield type(self).follow_run
@@ -849,6 +856,7 @@ class ConversationCore(
         ]
         return ChatView(
             messages=[dict(item) for item in self._messages],
+            context_snapshot=dict(self._context_snapshot) if self._context_snapshot is not None else None,
             approvals=[dict(item) for item in self.approvals],
             todos=[dict(item) for item in self.todos],
             status=self.status,
@@ -880,6 +888,8 @@ class ConversationCore(
         поэтому значения сравниваются: холостой опрос не должен гнать весь чат.
         """
         sync_text(view, self)
+        if view.context_snapshot is not None:
+            self.sync_context_inspector(view.context_snapshot, locale=self.locale)
         # Строки групп публикуются раньше `timeline`: лента ссылается на
         # `activity_groups[run_id]`, и клиент не должен увидеть группу без строк.
         step_groups = view.group_headers()
@@ -931,12 +941,20 @@ class ConversationCore(
         if text:
             self.notice_kind = kind
 
+    def _reset_turn_context(self) -> None:
+        """При смене чата убрать и выбранные источники, и снимок прошлого хода."""
+        self.reset_context_inspector()
+        self.reset_composer_context()
+        self.reset_chat_attachments()
+
     def _reset_view(self) -> None:
         """Очистить проекцию перед новым/загруженным разговором."""
         chat_drafts.store(self)
+        self._reset_turn_context()
         self._messages = []
         self._receipts = []
         self.timeline = []
+        self.reset_background_tasks()
         self.streaming_text = ''
         self.streaming_reasoning = ''
         self.outbox = []
@@ -972,7 +990,6 @@ class ConversationCore(
         self.selected_agent_id = ''
         chat_branch.clear_fork_draft(self)
         chat_branch.clear_branch_card(self)
-        self.reset_composer_context()
         self._principal_user_id = ''
         self._pending_turn_key = ''
         self.deciding = False

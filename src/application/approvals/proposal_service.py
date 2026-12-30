@@ -18,9 +18,11 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from src.application.approvals.dto import Proposal, ProposalStatus
+from src.application.tool_events import split_mcp_tool
+from src.domain.mcp import MCPToolRisk, classify_tool_risk
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from src.application.approvals.dto import ProposalDraft as ProposalDraftType
     from src.application.approvals.ports import ProposalRepositoryPort
@@ -34,6 +36,19 @@ PROPOSE_SUPPORT_ISSUE_TOOL = 'propose_support_issue'
 
 #: Namespace пользовательских/админских MCP-инструментов.
 MCP_TOOL_PREFIX = 'mcp__'
+
+#: Порядок строгости риска MCP: при расхождении берётся более строгий класс.
+_MCP_RISK_RANK: dict[str, int] = {
+    MCPToolRisk.READ.value: 0,
+    MCPToolRisk.WRITE.value: 1,
+    MCPToolRisk.DESTRUCTIVE.value: 2,
+}
+
+
+def stricter_mcp_risk(left: str, right: str) -> str:
+    """Выбрать более строгий класс риска MCP из двух известных значений."""
+    return left if _MCP_RISK_RANK[left] >= _MCP_RISK_RANK[right] else right
+
 
 #: Секция предложения обращения в поддержку.
 SUPPORT_ISSUE_SECTION = 'support_issue'
@@ -67,6 +82,71 @@ def is_side_effect_proposal(proposal: Proposal) -> bool:
     return proposal_kind(proposal) in SIDE_EFFECT_KINDS
 
 
+#: Поля вердикта предварительного ревью, которые можно хранить в evidence.
+_REVIEW_FIELDS: tuple[str, ...] = (
+    'tool_call_id',
+    'tool_name',
+    'fingerprint',
+    'reviewer',
+    'verdict',
+    'status',
+    'revision',
+    'max_revisions',
+    'after_sha256',
+)
+
+
+def review_evidence(review: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Нормализовать запись вердикта ревью для `Proposal.evidence` без лишних полей."""
+    if not isinstance(review, Mapping):
+        return None
+    normalized: dict[str, Any] = {}
+    for key in _REVIEW_FIELDS:
+        value = review.get(key)
+        if value is None:
+            continue
+        if key in {'revision', 'max_revisions'}:
+            if isinstance(value, int) and not isinstance(value, bool):
+                normalized[key] = value
+        else:
+            text = str(value).strip()
+            if text:
+                normalized[key] = text
+    for key in ('findings', 'evidence_refs'):
+        raw = review.get(key)
+        if isinstance(raw, (list, tuple)):
+            normalized[key] = [str(item) for item in raw]
+    return normalized or None
+
+
+def evidence_with_review(evidence: Mapping[str, Any] | None, review: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Добавить вердикт предварительного ревью в evidence предложения."""
+    merged = dict(evidence or {})
+    normalized = review_evidence(review)
+    if normalized is not None:
+        merged['review'] = normalized
+    return merged
+
+
+def review_applies_to_text(evidence: Mapping[str, Any] | None, text: str) -> bool:
+    """Проверить, относится ли сохранённый вердикт к текущему тексту правки.
+
+    Вердикт ревьюера связан с отпечатком исходных аргументов и хэшем
+    предложенного текста; пользовательская правка меняет текст и не наследует
+    вердикт автоматически.
+    """
+    if not isinstance(evidence, Mapping):
+        return False
+    review = evidence.get('review')
+    if not isinstance(review, Mapping):
+        return False
+    expected = review.get('after_sha256')
+    if not isinstance(expected, str) or not expected:
+        return False
+    actual = hashlib.sha256(text.strip().encode('utf-8')).hexdigest()
+    return actual == expected
+
+
 class ProposalService:
     """Создание durable-предложений из tool call'ов, остановленных HITL."""
 
@@ -75,6 +155,7 @@ class ProposalService:
         *,
         proposals: ProposalRepositoryPort,
         support: SupportProposalGatewayPort | None = None,
+        mcp_risk_resolver: Callable[[str, str], Awaitable[str | None]] | None = None,
         clock: Callable[[], datetime] | None = None,
         id_factory: Callable[[], str] | None = None,
     ) -> None:
@@ -84,11 +165,13 @@ class ProposalService:
             proposals: Хранилище предложений.
             support: Построитель обращения в поддержку; без него инструмент
                 `propose_support_issue` предложений не создаёт.
+            mcp_risk_resolver: Резолвер риска MCP `(user_id, tool_name) -> risk | None`.
             clock: Источник времени.
             id_factory: Генератор `proposal_id`.
         """
         self._proposals = proposals
         self._support = support
+        self._mcp_risk_resolver = mcp_risk_resolver
         self._clock = clock or (lambda: datetime.now(tz=UTC))
         self._id_factory = id_factory or (lambda: f'prop_{uuid4().hex[:16]}')
 
@@ -102,6 +185,7 @@ class ProposalService:
         batch_id: str = '',
         action_index: int = 0,
         origin_subagent: str = '',
+        review: Mapping[str, Any] | None = None,
     ) -> Proposal | None:
         """Создать предложение по action request из interrupt (если инструмент поддерживается).
 
@@ -114,6 +198,8 @@ class ProposalService:
             action_index: Позиция в `action_requests` (порядок решений при resume).
             origin_subagent: Имя субагента, внутри которого сработал write-инструмент;
                 пусто, если прерывание пришло от родительского агента.
+            review: Вердикт предварительного ревью (или пометка о невыполненной
+                проверке), связанный с действием по отпечатку аргументов.
 
         Returns:
             Сохранённое предложение либо `None`, если инструмент не порождает
@@ -131,6 +217,7 @@ class ProposalService:
                 batch_id=batch_id,
                 action_index=action_index,
                 origin_subagent=origin_subagent,
+                review=review,
             )
         if tool_name.startswith(MCP_TOOL_PREFIX):
             return await self._create_tool_proposal(
@@ -141,6 +228,7 @@ class ProposalService:
                 batch_id=batch_id,
                 action_index=action_index,
                 origin_subagent=origin_subagent,
+                review=review,
             )
         return None
 
@@ -154,6 +242,7 @@ class ProposalService:
         batch_id: str,
         action_index: int,
         origin_subagent: str,
+        review: Mapping[str, Any] | None = None,
     ) -> Proposal | None:
         """Создать карточку обращения в поддержку с серверным текстом issue.
 
@@ -189,7 +278,7 @@ class ProposalService:
             origin_subagent=origin_subagent,
             created_at=now,
             updated_at=now,
-            evidence=dict(draft.evidence or {}),
+            evidence=evidence_with_review(draft.evidence, review),
         )
         created = await self._proposals.create(proposal)
         _log.info(
@@ -212,6 +301,7 @@ class ProposalService:
         batch_id: str,
         action_index: int,
         origin_subagent: str,
+        review: Mapping[str, Any] | None = None,
     ) -> Proposal | None:
         """Создать карточку подтверждения вызова внешнего инструмента.
 
@@ -227,6 +317,7 @@ class ProposalService:
         digest = hashlib.sha256(
             json.dumps({'tool': tool_name, 'args': args}, ensure_ascii=False, sort_keys=True).encode('utf-8')
         ).hexdigest()
+        risk = await self._resolve_mcp_risk(run_id=run_id, user_id=user_id, tool_name=tool_name)
         now = self._clock()
         proposal = Proposal(
             proposal_id=self._id_factory(),
@@ -247,12 +338,16 @@ class ProposalService:
             origin_subagent=origin_subagent,
             created_at=now,
             updated_at=now,
-            evidence={
-                'kind': 'mcp_tool',
-                'tool': tool_name,
-                'args_sha256': digest,
-                'args_keys': sorted(str(key) for key in args),
-            },
+            evidence=evidence_with_review(
+                {
+                    'kind': 'mcp_tool',
+                    'tool': tool_name,
+                    'risk': risk,
+                    'args_sha256': digest,
+                    'args_keys': sorted(str(key) for key in args),
+                },
+                review,
+            ),
         )
         created = await self._proposals.create(proposal)
         _log.info(
@@ -261,10 +356,32 @@ class ProposalService:
                 'proposal_id': created.proposal_id,
                 'run_id': run_id,
                 'tool': tool_name,
+                'risk': risk,
                 'batch_id': batch_id,
             },
         )
         return created
+
+    async def _resolve_mcp_risk(self, *, run_id: str, user_id: str, tool_name: str) -> str:
+        """Определить риск MCP-инструмента для `evidence.risk` (fail-closed `unknown`)."""
+        parts = split_mcp_tool(tool_name)
+        if parts is None or self._mcp_risk_resolver is None:
+            _log.warning('риск MCP-инструмента не определён', extra={'run_id': run_id, 'tool': tool_name})
+            return 'unknown'
+        try:
+            stored = await self._mcp_risk_resolver(user_id, tool_name)
+        except Exception as exc:  # noqa: BLE001 - сбой чтения реестра не ломает карточку (fail-closed)
+            _log.warning(
+                'ошибка чтения риска MCP-инструмента',
+                extra={'run_id': run_id, 'tool': tool_name, 'error_type': type(exc).__name__},
+            )
+            return 'unknown'
+        normalized = stored.strip().lower() if isinstance(stored, str) else ''
+        if normalized not in _MCP_RISK_RANK:
+            _log.warning('риск MCP-инструмента не найден в реестре', extra={'run_id': run_id, 'tool': tool_name})
+            return 'unknown'
+        by_name = classify_tool_risk(parts[1]).value
+        return stricter_mcp_risk(normalized, by_name)
 
 
 __all__ = [
@@ -273,8 +390,12 @@ __all__ = [
     'SIDE_EFFECT_KINDS',
     'SUPPORT_ISSUE_SECTION',
     'ProposalService',
+    'evidence_with_review',
     'is_side_effect_proposal',
     'proposal_kind',
+    'review_applies_to_text',
+    'review_evidence',
+    'stricter_mcp_risk',
     'support_issue_hash',
     'support_issue_request',
 ]

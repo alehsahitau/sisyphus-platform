@@ -19,6 +19,7 @@ from src.ui_reflex.chat.components_activity import (
     _terminal_status_row,
 )
 from src.ui_reflex.chat.components_approvals import _approval_receipt, _approvals_dock
+from src.ui_reflex.chat.components_background_tasks import background_tasks_dock
 from src.ui_reflex.chat.components_citations import citation_drawer
 from src.ui_reflex.chat.components_fork_groups import _fork_groups_dock
 from src.ui_reflex.chat.components_history import _history_drawer, _history_sidebar
@@ -33,7 +34,7 @@ from src.ui_reflex.design.badges import status_badge
 from src.ui_reflex.design.dialogs import confirm_dialog
 from src.ui_reflex.design.focus import focus_outline
 from src.ui_reflex.design.fonts import FONT_MONO
-from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYERS, LAYOUT, RADII, SIZES, SPACE, TYPE
+from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.notices import notice
 from src.ui_reflex.design.tokens import ELEVATION, TOKENS
 from src.ui_reflex.i18n import t
@@ -344,6 +345,11 @@ def _welcome_stage() -> rx.Component:
     component: rx.Component = rx.box(
         rx.vstack(
             rx.cond(ChatState.has_branch_card, branch_card(state=ChatState)),
+            rx.cond(
+                ChatState.has_background_tasks | ChatState.background_tasks_error,
+                background_tasks_dock(embedded=True),
+                rx.fragment(),
+            ),
             welcome_block(),
             composer_card(dock=True),
             spacing='5',
@@ -371,10 +377,17 @@ def _composer_docks() -> rx.Component:
         | ChatState.has_steer_proposals
         | ChatState.has_fork_groups
         | ChatState.fork_groups_watching
+        | ChatState.has_background_tasks
+        | ChatState.background_tasks_error
     )
     component: rx.Component = rx.cond(
         visible,
         rx.vstack(
+            rx.cond(
+                ChatState.has_background_tasks | ChatState.background_tasks_error,
+                background_tasks_dock(embedded=True),
+                rx.fragment(),
+            ),
             rx.cond(ChatState.has_approvals, _approvals_dock(embedded=True)),
             rx.cond(ChatState.has_steer_proposals, _steer_proposals_dock(embedded=True)),
             rx.cond(
@@ -404,12 +417,13 @@ def _working_stage() -> rx.Component:
             # Кнопка должна стоять после ленты в DOM: CSS-сосед выбирает её по
             # `data-unpinned` на узле транскрипта.
             _scroll_to_bottom_button(),
+            # Лента и полоса кнопки — flex-колонка: кнопка вне скролла и не
+            # перекрывает видимый текст ответа.
             display='flex',
             flex_direction='column',
             flex='1',
             min_height='0',
             width='100%',
-            position='relative',
         ),
         _composer_docks(),
         composer_card(dock=True),
@@ -417,7 +431,11 @@ def _working_stage() -> rx.Component:
     return component
 
 
-def _transcript(state: Any = ChatState) -> rx.Component:
+def _transcript(
+    state: Any = ChatState,
+    *,
+    empty_key: str = 'chat.activity.empty',
+) -> rx.Component:
     """Единственный скролл-владелец чата: плоская лента сообщений и шагов.
 
     Лента — один `rx.foreach` по `ChatState.timeline`: сообщения и группы шагов
@@ -439,7 +457,7 @@ def _transcript(state: Any = ChatState) -> rx.Component:
             rx.foreach(state.timeline, lambda item: _timeline_item(item, state=state)),
             rx.cond(
                 (~state.has_messages) & (~state.has_activity),
-                rx.text(t('chat.activity.empty'), font_size=TYPE.body, color=TOKENS.text_subtle),
+                rx.text(t(empty_key), font_size=TYPE.body, color=TOKENS.text_subtle),
             ),
             spacing='4',
             width='100%',
@@ -457,8 +475,9 @@ def _transcript(state: Any = ChatState) -> rx.Component:
         min_height='0',
         width='100%',
         padding_top=SPACE.gap_md,
-        # Нижний резерв: последний контент скроллится выше плавающей кнопки «Вниз».
-        padding_bottom=f'calc({SIZES.touch_min} + {SPACE.gap_sm})',
+        # Кнопка «Вниз» живёт в отдельной полосе под лентой, поэтому нижний
+        # резерв внутри скролла не нужен: текст не уходит под кнопку.
+        padding_bottom=SPACE.gap_md,
         overflow_x='hidden',
         custom_attrs={'data-transcript': 'true', 'data-mode': 'working'},
     )
@@ -483,12 +502,13 @@ def _panel_notice(state: Any = ChatState) -> rx.Component:
 
 
 def _scroll_to_bottom_button() -> rx.Component:
-    """Плавающая кнопка «Вниз»: возврат к низу ленты, когда скролл откреплён.
+    """Кнопка «Вниз»: возврат к низу ленты, когда скролл откреплён.
 
     Видимость включает CSS по атрибуту `data-unpinned`, который ставит
     `assets/transcript.js` на узел `[data-transcript]`; поэтому per-render
-    состояния нет. Кнопка вне скроллящегося потока — абсолютно в области ленты,
-    у её нижнего края, иначе она сама стала бы частью прокручиваемой ленты.
+    состояния нет. Кнопка — отдельная полоса под скроллом в flex-колонке
+    ленты: она не перекрывает текст ответа, а скрытое состояние сохраняет
+    высоту полосы, чтобы лента не прыгала при появлении кнопки.
     """
     component: rx.Component = rx.button(
         rx.icon('arrow-down', size=ICONS.md),
@@ -502,6 +522,8 @@ def _scroll_to_bottom_button() -> rx.Component:
         height=COMPONENTS.icon_tile,
         min_width=COMPONENTS.icon_tile,
         min_height=COMPONENTS.icon_tile,
+        align_self='center',
+        flex_shrink='0',
         border_radius=RADII.pill,
         background=TOKENS.surface_card,
         color=TOKENS.text_muted,
@@ -509,12 +531,6 @@ def _scroll_to_bottom_button() -> rx.Component:
         box_shadow=ELEVATION.card,
         _hover={'background': TOKENS.surface_raised},
         _focus_visible=focus_outline(),
-        style={
-            'position': 'absolute',
-            'left': '50%',
-            'transform': 'translateX(-50%)',
-            'z_index': LAYERS.header,
-        },
         custom_attrs={'data-transcript-action': 'bottom'},
     )
     return component
@@ -630,8 +646,7 @@ def _chat_panel() -> rx.Component:
         width='100%',
         max_width=LAYOUT.content_width,
         margin='0 auto',
-        # Кнопка «Вниз» позиционируется в relative-области ленты, а панель
-        # остаётся containing block для оверлеев и статусных элементов.
+        # Панель остаётся containing block для оверлеев и статусных элементов.
         position='relative',
         custom_attrs={'data-chat-panel': 'true', 'data-chat-surface': 'main'},
     )

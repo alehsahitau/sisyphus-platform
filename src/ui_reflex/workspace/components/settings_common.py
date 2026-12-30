@@ -17,6 +17,7 @@ SETTINGS_ANCHOR_APPEARANCE = 'settings-appearance'
 SETTINGS_ANCHOR_LANGUAGE = 'settings-language'
 SETTINGS_ANCHOR_MODELS = 'settings-models'
 SETTINGS_ANCHOR_CLI_TOKENS = 'settings-cli-tokens'
+SETTINGS_ANCHOR_AUTOMATIONS = 'settings-automations'
 SETTINGS_ANCHOR_SHORTCUTS = 'settings-shortcuts'
 SETTINGS_ANCHOR_DATA = 'settings-data'
 SETTINGS_ANCHOR_DIAGNOSTICS = 'settings-diagnostics'
@@ -29,6 +30,7 @@ _SETTINGS_NAV: tuple[AnchorItem, ...] = (
     # Иконка CLI, а не второй `key-round`: одинаковые глифы в навигации не
     # помогают различить «Модели и ключи» и «Токены CLI».
     AnchorItem(SETTINGS_ANCHOR_CLI_TOKENS, 'settings.nav_cli_tokens', 'terminal'),
+    AnchorItem(SETTINGS_ANCHOR_AUTOMATIONS, 'settings.nav_automations', 'clock'),
     AnchorItem(SETTINGS_ANCHOR_SHORTCUTS, 'settings.nav_shortcuts', 'keyboard'),
     AnchorItem(SETTINGS_ANCHOR_DATA, 'settings.nav_data', 'trash-2'),
     AnchorItem(SETTINGS_ANCHOR_DIAGNOSTICS, 'settings.nav_diagnostics', 'activity'),

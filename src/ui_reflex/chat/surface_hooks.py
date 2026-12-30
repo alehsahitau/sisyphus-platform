@@ -27,6 +27,24 @@ class SurfaceHooksMixin(rx.State, mixin=True):
         """Умеет ли поверхность переписывать последнюю реплику (поддержка — нет)."""
         return False
 
+    @classmethod
+    def supports_composer_context(cls) -> bool:
+        """Умеет ли поверхность выбирать контекст через меню «Контекст»."""
+        return False
+
+    @classmethod
+    def supports_file_attachments(cls) -> bool:
+        """Умеет ли поверхность прикреплять локальные текстовые файлы к черновику."""
+        return False
+
+    def _transform_outgoing_prompt(self, prompt: str) -> str:
+        """Хук преобразования текста пользователя до добавления текстовых вложений.
+
+        Предназначен для префиксных команд уровня поверхности (например `/compact`),
+        чтобы текст пользователя всегда шёл первым, а вложения — строго после него.
+        """
+        return prompt
+
     async def _after_turn_accepted(self, container: Any, *, user_id: str) -> None:  # noqa: ARG002 - переопределяют наследники
         """Хук после принятия хода; база ничего не догружает."""
         return

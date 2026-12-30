@@ -11,9 +11,11 @@ from src.infrastructure.persistence.runs.run_store_support import (
     _ACTIVE_STATUSES,
     _COLUMNS,
     _RUN_COLUMNS_R,
+    _TERMINAL_STATUSES,
     _to_event,
     _to_record,
 )
+from src.infrastructure.persistence.sql_visibility import USER_RUN_LIST_EXCLUDED_CLASSES_SQL
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -121,33 +123,50 @@ class _RunReadMixin:
         next_seq = events[-1].seq if events else after_seq
         return RunSnapshot(run=_to_record(rows[0]), events=tuple(events), next_seq=next_seq)
 
-    async def find_active_by_conversation(self, conversation_id: str) -> RunRecord | None:
+    async def find_active_by_conversation(
+        self,
+        conversation_id: str,
+        *,
+        conn: AsyncConnection[Any] | None = None,
+    ) -> RunRecord | None:
         """Вернуть активный запуск разговора (самый новый)."""
-        async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
-                f"""
-                SELECT {_COLUMNS} FROM app.runs
-                 WHERE conversation_id = %s AND status = ANY(%s::text[])
-                 ORDER BY created_at DESC
-                 LIMIT 1
-                """,
-                (conversation_id, list(_ACTIVE_STATUSES)),
-            )
+        sql = f"""
+            SELECT {_COLUMNS} FROM app.runs
+             WHERE conversation_id = %s AND status = ANY(%s::text[])
+             ORDER BY created_at DESC
+             LIMIT 1
+        """
+        params = (conversation_id, list(_ACTIVE_STATUSES))
+        if conn is not None:
+            async with conn.cursor() as cur:
+                await cur.execute(sql, params)
+                row = await cur.fetchone()
+            return _to_record(row) if row is not None else None
+        async with self._pool.connection() as own, own.cursor() as cur:
+            await cur.execute(sql, params)
             row = await cur.fetchone()
         return _to_record(row) if row is not None else None
 
-    async def find_latest_by_conversation(self, conversation_id: str) -> RunRecord | None:
+    async def find_latest_by_conversation(
+        self,
+        conversation_id: str,
+        *,
+        conn: AsyncConnection[Any] | None = None,
+    ) -> RunRecord | None:
         """Вернуть последний запуск разговора в любом статусе."""
-        async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
-                f"""
-                SELECT {_COLUMNS} FROM app.runs
-                 WHERE conversation_id = %s
-                 ORDER BY created_at DESC, run_id DESC
-                 LIMIT 1
-                """,
-                (conversation_id,),
-            )
+        sql = f"""
+            SELECT {_COLUMNS} FROM app.runs
+             WHERE conversation_id = %s
+             ORDER BY created_at DESC, run_id DESC
+             LIMIT 1
+        """
+        if conn is not None:
+            async with conn.cursor() as cur:
+                await cur.execute(sql, (conversation_id,))
+                row = await cur.fetchone()
+            return _to_record(row) if row is not None else None
+        async with self._pool.connection() as own, own.cursor() as cur:
+            await cur.execute(sql, (conversation_id,))
             row = await cur.fetchone()
         return _to_record(row) if row is not None else None
 
@@ -168,7 +187,7 @@ class _RunReadMixin:
                 f"""
                 SELECT {_COLUMNS} FROM app.runs
                  WHERE user_id = %s
-                   AND execution_class NOT IN ('research', 'speculative_fork')
+                   AND execution_class NOT IN ({USER_RUN_LIST_EXCLUDED_CLASSES_SQL})
                  ORDER BY created_at DESC
                  LIMIT %s
                 """,
@@ -189,7 +208,7 @@ class _RunReadMixin:
             return tuple(_to_record(row) for row in await cur.fetchall())
 
     async def delete_stale_inputs(self, *, cutoff: datetime, limit: int) -> int:
-        """Удалить входы незавершённых запусков старше `cutoff` (не больше `limit`)."""
+        """Удалить входы терминальных запусков старше `cutoff` (не больше `limit`)."""
         bounded = max(0, limit)
         if bounded == 0:
             return 0
@@ -202,13 +221,13 @@ class _RunReadMixin:
                        FROM app.run_inputs AS i
                        JOIN app.runs AS r ON r.run_id = i.run_id
                       WHERE i.created_at <= %s
-                        AND r.status IN ('accepted', 'running', 'awaiting_decision')
+                        AND r.status = ANY(%s::text[])
                       ORDER BY i.created_at
                       LIMIT %s
                  )
                 RETURNING run_id
                 """,
-                (cutoff, bounded),
+                (cutoff, list(_TERMINAL_STATUSES), bounded),
             )
             rows = await cur.fetchall()
         return len(rows)

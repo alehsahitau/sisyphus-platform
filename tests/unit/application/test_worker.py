@@ -20,6 +20,7 @@ from tests.support.storage import (
 )
 from tests.unit.infrastructure._observability_helpers import _capture_json_logs, _parse_json_lines
 
+from src.agent_core.registry import AgentRegistry
 from src.application.approvals.dto import Decision, Proposal
 from src.application.approvals.limits import MAX_DECISION_COMMENT_CHARS
 from src.application.errors import (
@@ -35,6 +36,7 @@ from src.application.runs.dto import QueuedRunMessage, RunEventRecord, RunLease
 from src.application.runs.worker import RunWorker
 from src.application.secrets.dto import RunSecretRef
 from src.domain.secrets_vault import SecretScope
+from src.infrastructure.agent_runtime import RegistryRunExecutor
 from src.infrastructure.logging import clear_log_context
 
 if TYPE_CHECKING:
@@ -1300,8 +1302,14 @@ async def test_run_forever_survives_transient_tick_failure() -> None:
     second_call = asyncio.Event()
 
     class _FlakyCoordinator(_LostLeaseCoordinator):
-        async def claimable(self, *, limit: int = 10, max_active_per_user: int | None = None) -> list[str]:
-            del max_active_per_user
+        async def claimable(
+            self,
+            *,
+            limit: int = 10,
+            max_active_per_user: int | None = None,
+            **kwargs: Any,
+        ) -> list[str]:
+            del max_active_per_user, kwargs
             calls['count'] += 1
             if calls['count'] == 1:
                 raise RuntimeError('database unavailable')
@@ -1799,27 +1807,157 @@ async def test_db_failure_while_recording_does_not_report_completion() -> None:
     assert terminal[0].payload['error']['code'] == 'internal'
 
 
-async def test_stale_input_is_removed_by_ttl() -> None:
-    """Вход, который никто не забрал, удаляется по TTL."""
+async def test_delete_stale_inputs_keeps_non_terminal_and_cleans_terminal_runs() -> None:
+    """`delete_stale_inputs` не трогает незавершённые запуски и чистит терминальные батчем."""
     coordinator, runs, _events, clock = _coordinator()
-    record = await _accepted(coordinator)
+    secret_ref = RunSecretRef(secret_id='secret-1', scope=SecretScope.LLM_PROVIDER, binding_key='provider.openai')  # noqa: S106
+
+    async def _accept_with_input(conv_id: str) -> Any:
+        record = await coordinator.accept(
+            conversation_id=conv_id,
+            thread_id=conv_id,
+            user_id=_USER,
+            agent_id=_AGENT,
+        )
+        await coordinator.save_input(
+            run_id=record.run_id,
+            prompt=f'ход-{conv_id}',
+            secret_refs=(secret_ref,),
+        )
+        return record
+
+    accepted = await _accept_with_input('conv-accepted')
+    running = await _accept_with_input('conv-running')
+    assert await coordinator.claim(running.run_id, worker_id='worker-a') is not None
+    awaiting = await _accept_with_input('conv-awaiting')
+    assert await coordinator.claim(awaiting.run_id, worker_id='worker-a') is not None
+    await coordinator.finish(awaiting.run_id, status=RunStatus.AWAITING_DECISION, worker_id='worker-a')
+
+    # Осиротевшие входы терминальных запусков разного возраста.
+    terminal_ids: list[str] = []
+    for idx, status in enumerate((RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.INTERRUPTED)):
+        term = await _accept_with_input(f'conv-term-{idx}')
+        await coordinator.finish(term.run_id, status=status)
+        await runs.delete_input(term.run_id)
+        clock.advance(60)
+        await runs.save_input(
+            run_id=term.run_id,
+            prompt=f'осиротевший-{idx}',
+            now=clock.now,
+            secret_refs=(secret_ref,),
+        )
+        terminal_ids.append(term.run_id)
+
     clock.advance(2 * 3600)
+    cutoff = clock.now - timedelta(hours=1)
 
-    removed = await runs.delete_stale_inputs(cutoff=clock.now - timedelta(hours=1), limit=100)
+    first_batch = await runs.delete_stale_inputs(cutoff=cutoff, limit=2)
+    assert first_batch == 2
+    assert await coordinator.input_for(terminal_ids[0]) is None
+    assert await coordinator.secret_refs_for(terminal_ids[0]) == ()
+    assert await coordinator.input_for(terminal_ids[1]) is None
+    assert await coordinator.input_for(terminal_ids[2]) == 'осиротевший-2'
 
-    assert removed == 1
-    assert await coordinator.input_for(record.run_id) is None
+    second_batch = await runs.delete_stale_inputs(cutoff=cutoff, limit=2)
+    assert second_batch == 1
+    assert await coordinator.input_for(terminal_ids[2]) is None
+
+    # Все три незавершённых статуса сохранили вход и secret_refs.
+    for record, conv_id in (
+        (accepted, 'conv-accepted'),
+        (running, 'conv-running'),
+        (awaiting, 'conv-awaiting'),
+    ):
+        assert await coordinator.input_for(record.run_id) == f'ход-{conv_id}'
+        assert await coordinator.secret_refs_for(record.run_id) == (secret_ref,)
 
 
 async def test_fresh_input_survives_ttl_sweep() -> None:
-    """Свежий вход не трогается: worker ещё может его забрать."""
+    """Свежий вход не трогается ни для незавершённого, ни для терминального запуска."""
     coordinator, runs, _events, clock = _coordinator()
     record = await _accepted(coordinator)
+    terminal = await coordinator.accept(
+        conversation_id='conv-fresh-term',
+        thread_id='conv-fresh-term',
+        user_id=_USER,
+        agent_id=_AGENT,
+    )
+    await coordinator.finish(terminal.run_id, status=RunStatus.COMPLETED)
+    await runs.save_input(run_id=terminal.run_id, prompt='свежий терминальный', now=clock.now)
 
     removed = await runs.delete_stale_inputs(cutoff=clock.now - timedelta(hours=1), limit=100)
 
     assert removed == 0
     assert await coordinator.input_for(record.run_id) == 'Разбери задачу'
+    assert await coordinator.input_for(terminal.run_id) == 'свежий терминальный'
+
+
+async def test_reconcile_stale_preserves_input_on_requeue_and_drops_on_interrupt() -> None:
+    """Requeue для checkpoint-resume сохраняет вход и refs; перевод в interrupted их удаляет."""
+    coordinator, _runs, _events, clock = _coordinator(lease_seconds=30)
+    secret_ref = RunSecretRef(secret_id='secret-1', scope=SecretScope.LLM_PROVIDER, binding_key='provider.openai')  # noqa: S106
+
+    record = await coordinator.accept(
+        conversation_id='conv-requeue',
+        thread_id='conv-requeue',
+        user_id=_USER,
+        agent_id=_AGENT,
+    )
+    await coordinator.save_input(
+        run_id=record.run_id,
+        prompt='Разбери задачу',
+        secret_refs=(secret_ref,),
+    )
+    assert await coordinator.claim(record.run_id, worker_id='worker-a') is not None
+    clock.advance(31)
+
+    assert await coordinator.reconcile_stale() == 1
+    requeued = await coordinator.get(record.run_id)
+    assert requeued is not None
+    assert requeued.status is RunStatus.ACCEPTED
+    assert await coordinator.input_for(record.run_id) == 'Разбери задачу'
+    assert await coordinator.secret_refs_for(record.run_id) == (secret_ref,)
+
+    # Повторный claim и продолжение из checkpoint получают сохранённые refs и turn_prompt.
+    executor = _Executor(_completed_events())
+    worker = RunWorker(
+        runs=coordinator,
+        executor=executor,
+        resumer=_Resumer([]),
+        worker_id='worker-b',
+    )
+    assert await worker.tick() == 1
+    assert len(executor.requests) == 1
+    assert executor.requests[0].resume_from_checkpoint is True
+    assert executor.requests[0].turn_prompt == 'Разбери задачу'
+    assert executor.requests[0].secret_refs == (secret_ref,)
+    assert await coordinator.input_for(record.run_id) is None
+    assert await coordinator.secret_refs_for(record.run_id) == ()
+
+    # После исчерпания попыток checkpoint-resume reconcile переводит запуск в interrupted и чистит вход.
+    interrupted = await coordinator.accept(
+        conversation_id='conv-interrupt',
+        thread_id='conv-interrupt',
+        user_id=_USER,
+        agent_id=_AGENT,
+    )
+    await coordinator.save_input(
+        run_id=interrupted.run_id,
+        prompt='Вторая попытка упадёт',
+        secret_refs=(secret_ref,),
+    )
+    assert await coordinator.claim(interrupted.run_id, worker_id='worker-a') is not None
+    clock.advance(31)
+    assert await coordinator.reconcile_stale() == 1
+    assert await coordinator.claim(interrupted.run_id, worker_id='worker-b') is not None
+    clock.advance(31)
+    assert await coordinator.reconcile_stale() == 1
+
+    stored = await coordinator.get(interrupted.run_id)
+    assert stored is not None
+    assert stored.status is RunStatus.INTERRUPTED
+    assert await coordinator.input_for(interrupted.run_id) is None
+    assert await coordinator.secret_refs_for(interrupted.run_id) == ()
 
 
 async def test_stale_attempt_cannot_write_or_finalize() -> None:
@@ -2721,6 +2859,77 @@ async def test_worker_propagates_gearshift_fields_to_stream_and_resume() -> None
     resume_request = resumer.requests[0]
     assert (resume_request.requested_model, resume_request.requested_reasoning) == ('auto', 'auto')
     assert resume_request.gearshift_gear == 'high'
+
+
+async def test_worker_preserves_subagent_execution_class_on_stream_and_checkpoint_resume() -> None:
+    """Класс `subagent` доходит до исполнителя на старте и при checkpoint-resume."""
+    coordinator, _runs, _events, clock = _coordinator(lease_seconds=30)
+    record = await coordinator.accept(
+        conversation_id='conv-child',
+        thread_id='conv-child',
+        user_id=_USER,
+        agent_id='subagent.data_analyst',
+        execution_class='subagent',
+        prompt='Посчитай выручку.',
+    )
+    first = _Executor(_completed_events())
+    worker = RunWorker(runs=coordinator, executor=first, resumer=_Resumer([]), worker_id='worker-a')
+
+    assert await worker.tick() == 1
+
+    assert first.requests[0].execution_class == 'subagent'
+    stored = await coordinator.get(record.run_id)
+    assert stored is not None
+    assert stored.status is RunStatus.COMPLETED
+
+    resumed_record = await coordinator.accept(
+        conversation_id='conv-child-2',
+        thread_id='conv-child-2',
+        user_id=_USER,
+        agent_id='subagent.data_analyst',
+        execution_class='subagent',
+        prompt='Посчитай ещё.',
+    )
+    assert await coordinator.claim(resumed_record.run_id, worker_id='worker-a') is not None
+    clock.advance(31)
+    assert await coordinator.reconcile_stale() == 1
+    resumed = _Executor(_completed_events())
+    resumed_worker = RunWorker(
+        runs=coordinator,
+        executor=resumed,
+        resumer=_Resumer([]),
+        worker_id='worker-b',
+    )
+    assert await resumed_worker.tick() == 1
+
+    assert resumed.requests[0].resume_from_checkpoint is True
+    assert resumed.requests[0].execution_class == 'subagent'
+
+
+async def test_worker_fail_closed_subagent_workspace_maps_error_code() -> None:
+    """Отказ workspace дочернего запуска фиксируется как failed/sandbox_unavailable."""
+    coordinator, _runs, _events, _clock = _coordinator()
+    record = await coordinator.accept(
+        conversation_id='conv-child',
+        thread_id='conv-child',
+        user_id=_USER,
+        agent_id='subagent.data_analyst',
+        execution_class='subagent',
+        prompt='Посчитай выручку.',
+    )
+
+    async def _forbidden_handle(_name: str) -> Any:
+        raise AssertionError('граф не должен собираться без workspace задачи')
+
+    executor = RegistryRunExecutor(registry=AgentRegistry(), handle_resolver=_forbidden_handle)
+    worker = RunWorker(runs=coordinator, executor=executor, resumer=_Resumer([]), worker_id='worker-a')
+
+    assert await worker.tick() == 1
+
+    finished = await coordinator.get(record.run_id)
+    assert finished is not None
+    assert finished.status is RunStatus.FAILED
+    assert finished.error_code == 'sandbox_unavailable'
 
 
 async def test_worker_passes_reject_message_to_resumer() -> None:

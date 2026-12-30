@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from src.ui_reflex.design.layout import SIZES
-from src.ui_reflex.workspace.components.shell import _nav_item, _theme_toggle
+from src.ui_reflex.workspace.components import shell_navigation
+from src.ui_reflex.workspace.components.shell import _nav_item, _sidebar, _theme_toggle
 
 
 def _css(component: Any) -> str:
@@ -76,3 +77,61 @@ def test_time_of_day_assets_switch_icon_by_hour() -> None:
     assert "root.setAttribute('data-night', 'true')" in script
     assert '/time-of-day.css' in app_source
     assert '/time-of-day.js' in app_source
+
+
+def test_active_runs_badge_is_only_on_chat_not_goals() -> None:
+    """Счётчик активных запусков показан только у «Чата», но не у «Целей»."""
+    chat_markup = _css(_nav_item('chat'))
+    goals_markup = _css(_nav_item('goals'))
+
+    assert 'active_runs_count' in chat_markup
+    assert 'active_runs_count' not in goals_markup
+
+
+def _find_node_by_prop(node: Any, needle: str) -> dict[str, Any] | None:
+    """Найти первый узел render-дерева, чей строковый prop содержит `needle`."""
+    if isinstance(node, dict):
+        props = node.get('props')
+        if isinstance(props, list) and any(isinstance(prop, str) and needle in prop for prop in props):
+            return node
+        for value in node.values():
+            found = _find_node_by_prop(value, needle)
+            if found is not None:
+                return found
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            found = _find_node_by_prop(value, needle)
+            if found is not None:
+                return found
+    return None
+
+
+def test_sidebar_support_item_only_between_md_and_lg(monkeypatch: Any) -> None:
+    """В боковой панели «Помощь» показана только между `md` (62em) и `lg` (80em)."""
+    from src.infrastructure.config.features import FeatureState  # noqa: PLC0415 - локальный импорт теста
+
+    monkeypatch.setattr(shell_navigation, 'SUPPORT_FEATURE', FeatureState.ON)
+    sidebar_tree = _sidebar().render()
+    sidebar_markup = _css(_sidebar())
+
+    wrapper = _find_node_by_prop(sidebar_tree, 'data-sidebar-support')
+    assert wrapper is not None
+    wrapper_css = '\n'.join(
+        prop.replace('\\"', '"')
+        for prop in wrapper.get('props', ())
+        if isinstance(prop, str) and prop.startswith('css:')
+    )
+    assert '["@media screen and (min-width: 0px)"] : ({ ["display"] : "none" })' in wrapper_css
+    assert '["@media screen and (min-width: 62em)"] : ({ ["display"] : "block" })' in wrapper_css
+    assert '["@media screen and (min-width: 80em)"] : ({ ["display"] : "none" })' in wrapper_css
+
+    assert '"data-nav":"support"' in sidebar_markup
+    # Свёрнутая/развёрнутая панель управляет подписью и тултипом справа.
+    assert 'sidebar_open' in sidebar_markup
+    assert 'side:"right"' in sidebar_markup
+
+    # При выключенной фиче в боковой панели нет пустой обёртки поддержки.
+    monkeypatch.setattr(shell_navigation, 'SUPPORT_FEATURE', FeatureState.OFF)
+    off_markup = _css(_sidebar())
+    assert '"data-nav":"support"' not in off_markup
+    assert 'data-sidebar-support' not in off_markup

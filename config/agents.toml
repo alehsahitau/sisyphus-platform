@@ -6,14 +6,6 @@
 # бюджет следовал за стеком; повышайте только осознанно.
 # recursion_limit = 1000
 
-# Пол для лимита саб-агента. Обычно не нужен: лимит вычисляется по графу
-# субагента и его middleware-бюджетам (`[subagent_capabilities]`).
-# subagent_recursion_limit = 200
-
-# Глубина делегирования: 0 — делегирование выключено, 1 — только прямые саб-агенты.
-# Дефолт класса — 2; ключ нужен только для изменения.
-# max_subagent_depth = 2
-
 # Провайдер по умолчанию для агентов; при отсутствии решает LLMConfig (ollama).
 # default_provider = "ollama"
 
@@ -45,15 +37,5 @@ retryable_tools = [
   "get_run_diagnostics",
   "session_search",
 ]
-# Остальные поля `[capabilities]` (лимиты, ретраи, ФС-режим, общий `general_purpose_subagent`,
-# `subagent_capabilities` 15/10 и тексты делегирования) берутся из дефолтов `AgentRuntimeConfig`.
-
-# Промпты субагентов: ключ `<agent>/<subagent>`. Значение переопределяет
-# `SubAgentSpec.system_prompt` из кода без релиза; неизвестный ключ — ошибка
-# сборки реестра. Пример:
-# [subagent_prompts]
-# "assistant/reviewer" = """Ты строгий ревьюер результатов."""
-
-# Тексты делегирования (`tag`, `tool_description_template`, `empty_result_message`)
-# живут в `DelegationSection` как дефолты; переопределяются env `AGENT_DELEGATION__*`
-# или секцией `[delegation]` в этом файле.
+# Остальные поля `[capabilities]` (лимиты, ретраи, ФС-режим) берутся из дефолтов
+# `AgentRuntimeConfig`; синхронного делегирования и его секций конфигурации нет.

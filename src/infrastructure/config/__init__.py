@@ -18,6 +18,7 @@ from src.infrastructure.config.notifications import NotificationsConfig
 from src.infrastructure.config.runs import EXECUTION_MODE_ENV, RunExecutionConfig
 from src.infrastructure.config.runtime_env import RuntimeEnvConfig
 from src.infrastructure.config.storage import StorageConfig, StorageS3Config
+from src.infrastructure.config.subagent_tasks import SubagentTasksConfig
 
 __all__ = [
     'DEFAULT_BASE_DIR_ENV_VAR',
@@ -37,6 +38,7 @@ __all__ = [
     'RuntimeEnvConfig',
     'StorageConfig',
     'StorageS3Config',
+    'SubagentTasksConfig',
     'clear_config_cache',
     'detect_profile',
 ]

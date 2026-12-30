@@ -41,6 +41,7 @@ from src.ui_reflex.chat.components import (
     _fork_groups_dock,
     _fork_groups_poll_trigger,
     _steer_proposals_dock,
+    background_tasks_dock,
 )
 from src.ui_reflex.chat.components_fork_groups import _fork_groups_waiting_row
 from src.ui_reflex.chat.components_panel import _composer_docks, _working_stage
@@ -828,6 +829,7 @@ def test_composer_docks_share_single_height_limit() -> None:
     approvals = _markup(_approvals_dock())
     steer = _markup(_steer_proposals_dock())
     fork = _markup(_fork_groups_dock())
+    tasks = _markup(background_tasks_dock())
 
     # Assert
     assert '"data-composer-docks":"true"' in common
@@ -836,12 +838,18 @@ def test_composer_docks_share_single_height_limit() -> None:
     assert 'chat.approval.title' in common
     assert 'chat.steer.section' in common
     assert 'chat.fork_group.section' in common
+    assert '"data-background-tasks":"true"' in common
+    assert '18rem' not in common
     assert '["maxHeight"] : "40vh"' in approvals
     assert '["maxHeight"] : "40vh"' in steer
     assert '["maxHeight"] : "40vh"' in fork
+    assert '["maxHeight"] : "40vh"' in tasks
+    assert '["overflowY"] : "auto"' in tasks
+    assert '18rem' not in tasks
     assert '["maxHeight"] : "40vh"' not in _markup(_approvals_dock(embedded=True))
     assert '["maxHeight"] : "40vh"' not in _markup(_steer_proposals_dock(embedded=True))
     assert '["maxHeight"] : "40vh"' not in _markup(_fork_groups_dock(embedded=True))
+    assert '["maxHeight"] : "40vh"' not in _markup(background_tasks_dock(embedded=True))
 
 
 async def test_poll_fork_groups_rereads_only_active_groups(monkeypatch: pytest.MonkeyPatch) -> None:

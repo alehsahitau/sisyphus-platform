@@ -1,6 +1,6 @@
 """Типизированные инструменты аналитика данных в sandbox.
 
-Инструменты получает только субагент `data_analyst` (через `SubAgentSpec.tools`),
+Инструменты получает только async-воркер `data_analyst` (через `AsyncSubAgentSpec.tools`),
 а не основные продуктовые агенты. Каждый вызов исполняет фиксированный runner
 внутри sandbox-контейнера (`/workspace`, без сети); host-код передаёт только
 base64-JSON с операцией и аргументами, поэтому пользовательские строки не
@@ -16,9 +16,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from src.bootstrap.tools.sandbox_runner import (
+    WorkspacePaths,
     _ExecBackend,
     invoke_runner,
-    normalize_workspace_path as _normalize_workspace_path,
+    resolve_tool_path,
+    resolve_workspace_paths,
     untrusted_envelope,
 )
 from src.bootstrap.tools.tool_envelope import fail_envelope
@@ -93,6 +95,7 @@ import base64
 import json
 import math
 import os
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -138,35 +141,59 @@ def jsonable(value):
     return str(value)
 
 
-def _workspace(raw):
-    root = Path(str(raw or "/workspace")).resolve()
-    return root
+def _workspace_root(raw):
+    text = str(raw or "/workspace").strip() or "/workspace"
+    return Path(text).resolve()
 
 
-def _resolve_path(raw, workspace, *, for_output=False):
+def _has_parent_reference(text):
+    return ".." in text.replace("\\", "/").split("/")
+
+
+def _within_root(resolved, root):
+    return resolved == root or root in resolved.parents
+
+
+def _resolve_path(raw, workspace, write_root=None, *, for_output=False):
     text = str(raw or "").strip()
-    if not text or "\x00" in text:
+    if not text or "\x00" in text or "\\" in text or _has_parent_reference(text):
         raise ToolError("invalid_argument", "путь не задан или некорректен")
+    read_root = workspace if isinstance(workspace, Path) else _workspace_root(workspace)
+    if write_root is None:
+        output_root = read_root
+    elif isinstance(write_root, Path):
+        output_root = write_root
+    else:
+        text_root = str(write_root).strip()
+        output_root = _workspace_root(text_root) if text_root else None
+    root = output_root if for_output else read_root
+    if root is None:
+        raise ToolError("invalid_argument", "запись в workspace запрещена")
     candidate = Path(text)
     if not candidate.is_absolute():
-        candidate = workspace / candidate
+        candidate = root / candidate
+    normalized = Path(posixpath.normpath(str(candidate)))
+    if not _within_root(normalized, root):
+        if for_output:
+            raise ToolError("invalid_argument", "запись разрешена только внутри разрешённого каталога")
+        raise ToolError("invalid_argument", "чтение разрешено только внутри разрешённого каталога")
     if for_output:
         try:
-            resolved = candidate.resolve(strict=False)
+            resolved = normalized.resolve(strict=False)
         except OSError as exc:
             raise ToolError("invalid_argument", "некорректный путь вывода") from exc
         if resolved.exists() and resolved.is_dir():
             raise ToolError("invalid_argument", "путь вывода указывает на каталог")
-        if resolved != workspace and workspace not in resolved.parents:
-            raise ToolError("invalid_argument", "запись разрешена только внутри /workspace")
+        if not _within_root(resolved, root):
+            raise ToolError("invalid_argument", "запись разрешена только внутри разрешённого каталога")
         resolved.parent.mkdir(parents=True, exist_ok=True)
         return resolved
     try:
-        resolved = candidate.resolve(strict=True)
+        resolved = normalized.resolve(strict=True)
     except (FileNotFoundError, OSError) as exc:
         raise ToolError("not_found", "файл не найден") from exc
-    if resolved != workspace and workspace not in resolved.parents:
-        raise ToolError("invalid_argument", "чтение разрешено только внутри /workspace")
+    if not _within_root(resolved, root):
+        raise ToolError("invalid_argument", "чтение разрешено только внутри разрешённого каталога")
     if not resolved.is_file():
         raise ToolError("not_found", "файл не найден")
     if resolved.stat().st_size > MAX_INPUT_BYTES:
@@ -237,8 +264,8 @@ def _query_frame(frame, sql, max_rows, max_cap=500):
         con.close()
 
 
-def op_inspect(args, workspace):
-    path = _resolve_path(args.get("path"), workspace)
+def op_inspect(args, workspace, write_root=None):
+    path = _resolve_path(args.get("path"), workspace, write_root)
     frame = _load_frame(path, str(args.get("sheet") or ""))
     sample_limit = max(0, min(int(args.get("sample_rows") or 5), 20))
     columns = [
@@ -264,22 +291,22 @@ def op_inspect(args, workspace):
     return result
 
 
-def op_query(args, workspace):
-    path = _resolve_path(args.get("path"), workspace)
+def op_query(args, workspace, write_root=None):
+    path = _resolve_path(args.get("path"), workspace, write_root)
     frame = _load_frame(path, str(args.get("sheet") or ""))
     result = _query_frame(frame, args.get("sql"), args.get("max_rows") or 200)
     result["path"] = str(path)
     return result
 
 
-def op_chart(args, workspace):
+def op_chart(args, workspace, write_root=None):
+    path = _resolve_path(args.get("path"), workspace, write_root)
+    output = _resolve_path(args.get("output"), workspace, write_root, for_output=True)
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    path = _resolve_path(args.get("path"), workspace)
-    output = _resolve_path(args.get("output"), workspace, for_output=True)
     chart_type = str(args.get("chart_type") or "bar")
     if chart_type not in {"bar", "line", "hist", "scatter"}:
         raise ToolError("invalid_argument", "chart_type: bar|line|hist|scatter")
@@ -326,9 +353,9 @@ def op_chart(args, workspace):
     }
 
 
-def op_export(args, workspace):
-    path = _resolve_path(args.get("path"), workspace)
-    output = _resolve_path(args.get("output"), workspace, for_output=True)
+def op_export(args, workspace, write_root=None):
+    path = _resolve_path(args.get("path"), workspace, write_root)
+    output = _resolve_path(args.get("output"), workspace, write_root, for_output=True)
     fmt = str(args.get("format") or "csv")
     if fmt not in {"csv", "xlsx", "json"}:
         raise ToolError("invalid_argument", "format: csv|xlsx|json")
@@ -372,12 +399,14 @@ OPS = {
 
 def main():
     payload = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
-    workspace = _workspace(payload.get("workspace"))
+    workspace = _workspace_root(payload.get("workspace"))
+    raw_write_root = payload.get("write_root", payload.get("workspace"))
+    write_root = _workspace_root(raw_write_root) if str(raw_write_root or "").strip() else None
     try:
         handler = OPS.get(str(payload.get("op") or ""))
         if handler is None:
             raise ToolError("invalid_argument", "неизвестная операция")
-        data = handler(payload.get("args") or {}, workspace)
+        data = handler(payload.get("args") or {}, workspace, write_root)
     except ToolError as exc:
         emit(False, error_code=exc.code, message=exc.message)
         return
@@ -395,14 +424,17 @@ if __name__ == "__main__":
 async def _invoke_runner(
     backend: _ExecBackend,
     *,
-    workspace_dir: str,
+    paths: WorkspacePaths,
     timeout_sec: int,
     op: str,
     args: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     data, error = await invoke_runner(
         backend,
-        workspace_dir=workspace_dir,
+        workspace_dir=paths.cwd,
+        read_root=paths.read_root,
+        write_root=paths.write_root,
+        ensure_cwd=paths.scoped and paths.cwd != paths.read_root,
         timeout_sec=timeout_sec,
         script=_RUNNER_SCRIPT,
         marker=_RESULT_MARKER,
@@ -440,13 +472,14 @@ def build_data_analyst_tools(  # noqa: C901 - сборка четырёх typed-
     ) -> dict[str, Any]:
         """Показать схему, пропуски, статистику и первые строки таблицы."""
         try:
-            normalized = _normalize_workspace_path(path, root)
+            paths = resolve_workspace_paths(root)
+            normalized = resolve_tool_path(path, paths)
         except ValueError as exc:
             _log.debug('data-инструмент отклонил путь', extra={'error_type': type(exc).__name__})
             return fail_envelope('invalid_argument', str(exc), impact='low')
         data, error = await _invoke_runner(
             backend,
-            workspace_dir=root,
+            paths=paths,
             timeout_sec=effective_timeout,
             op='inspect',
             args={'path': normalized, 'sheet': sheet, 'sample_rows': sample_rows},
@@ -461,13 +494,14 @@ def build_data_analyst_tools(  # noqa: C901 - сборка четырёх typed-
     ) -> dict[str, Any]:
         """Выполнить read-only SELECT/WITH к таблице `dataset` и вернуть строки."""
         try:
-            normalized = _normalize_workspace_path(path, root)
+            paths = resolve_workspace_paths(root)
+            normalized = resolve_tool_path(path, paths)
         except ValueError as exc:
             _log.debug('data-инструмент отклонил путь', extra={'error_type': type(exc).__name__})
             return fail_envelope('invalid_argument', str(exc), impact='low')
         data, error = await _invoke_runner(
             backend,
-            workspace_dir=root,
+            paths=paths,
             timeout_sec=effective_timeout,
             op='query',
             args={'path': normalized, 'sql': sql, 'sheet': sheet, 'max_rows': max_rows},
@@ -486,14 +520,15 @@ def build_data_analyst_tools(  # noqa: C901 - сборка четырёх typed-
     ) -> dict[str, Any]:
         """Построить PNG/SVG-график по данным и вернуть artifact_ref."""
         try:
-            normalized = _normalize_workspace_path(path, root)
-            output_path = _normalize_workspace_path(output, root)
+            paths = resolve_workspace_paths(root)
+            normalized = resolve_tool_path(path, paths)
+            output_path = resolve_tool_path(output, paths, for_write=True)
         except ValueError as exc:
             _log.debug('data-инструмент отклонил путь', extra={'error_type': type(exc).__name__})
             return fail_envelope('invalid_argument', str(exc), impact='low')
         data, error = await _invoke_runner(
             backend,
-            workspace_dir=root,
+            paths=paths,
             timeout_sec=effective_timeout,
             op='chart',
             args={
@@ -521,14 +556,15 @@ def build_data_analyst_tools(  # noqa: C901 - сборка четырёх typed-
     ) -> dict[str, Any]:
         """Сохранить таблицу или результат SQL в CSV/XLSX/JSON внутри /workspace."""
         try:
-            normalized = _normalize_workspace_path(path, root)
-            output_path = _normalize_workspace_path(output, root)
+            paths = resolve_workspace_paths(root)
+            normalized = resolve_tool_path(path, paths)
+            output_path = resolve_tool_path(output, paths, for_write=True)
         except ValueError as exc:
             _log.debug('data-инструмент отклонил путь', extra={'error_type': type(exc).__name__})
             return fail_envelope('invalid_argument', str(exc), impact='low')
         data, error = await _invoke_runner(
             backend,
-            workspace_dir=root,
+            paths=paths,
             timeout_sec=effective_timeout,
             op='export',
             args={

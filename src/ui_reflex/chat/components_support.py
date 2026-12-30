@@ -92,7 +92,7 @@ def support_widget() -> rx.Component:
                     _transcript(SupportChatState),
                 ),
                 rx.cond(SupportChatState.has_approvals, _approvals_dock(SupportChatState)),
-                composer_card(dock=True, state=SupportChatState, compact=True),
+                composer_card(dock=True, state=SupportChatState, compact=True, show_context=False),
                 citation_drawer(SupportChatState, surface='support'),
                 spacing='2',
                 height='100%',

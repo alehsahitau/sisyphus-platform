@@ -2,3 +2,4 @@
 # класса, смена действует после рестарта. Ассистент поддержки включён в
 # поставке; экстренное выключение — FEATURES_SUPPORT_ASSISTANT=off.
 support_assistant = "on"
+composer_attach = "on"

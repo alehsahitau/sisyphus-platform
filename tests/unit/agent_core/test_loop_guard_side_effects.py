@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 from src.agent_core.agents import (
     AgentCapabilities,
-    SubAgentSpec,
+    AsyncSubAgentSpec,
+    PreActionReviewerSpec,
     build_main_middlewares,
     build_middlewares_for_subagent_spec,
     build_reviewer_middlewares,
@@ -72,18 +73,19 @@ def test_subagent_spec_builders_pass_declared_side_effects_and_interrupt_tools()
     # Arrange
     capabilities = _capabilities()
     expected = frozenset({'propose_memory', 'propose_support_issue'})
-    worker_spec = SubAgentSpec(
-        name='worker',
+    worker_spec = AsyncSubAgentSpec(
+        name='subagent.worker',
         description='Выполняет подзадачу.',
         system_prompt='Ты рабочий субагент.',
-        middleware_profile='subagent',
-        capabilities=capabilities,
+        capabilities=AgentCapabilities(
+            allow_user_mcp=False,
+            side_effect_tools=('propose_memory', 'propose_support_issue'),
+        ),
     )
-    reviewer_spec = SubAgentSpec(
+    reviewer_spec = PreActionReviewerSpec(
         name='reviewer',
         description='Проверяет результат.',
         system_prompt='Ты ревьюер.',
-        middleware_profile='reviewer',
         capabilities=capabilities,
     )
 

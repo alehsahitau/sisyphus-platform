@@ -2,9 +2,9 @@
 
 Сервис строит integrator из `MemoryContentPort` и `FileMemoryPolicy`; этот
 модуль добавляет к нему список зарезервированных имён продуктовой библиотеки
-и умеет расширять спеку главного агента (и его саб-агентов) источником
-`/skills/user/` и capability `user_skills`. Поддержка и фоновое исследование
-этот источник не получают.
+и умеет расширять спеку главного агента (его ревьюеров и async-воркеров)
+источником `/skills/user/` и capability `user_skills`. Поддержка и фоновое
+исследование этот источник не получают.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import yaml
 from deepagents.backends import StateBackend
 from deepagents.backends.composite import CompositeBackend
 
+from src.agent_core.agents.settings import AsyncSubAgentSpec
 from src.agent_core.skills.catalog import LIBRARY_ROOT, USER_SKILLS_SOURCE
 from src.application.user_skills.service import UserSkillsService
 from src.infrastructure.logging import get_logger
@@ -103,21 +104,29 @@ def _append_user_skills_source(skills: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def with_user_skills[Spec: 'AgentSpec'](spec: Spec) -> Spec:
-    """Включить пользовательские скиллы спеке и всем её саб-агентам.
+    """Включить пользовательские скиллы спеке, её ревьюерам и async-воркерам.
 
     Источник дописывается после продуктовых, чтобы не менять их порядок;
-    повторный вызов идемпотентен.
+    повторный вызов идемпотентен. Async-воркеры получают источник через копию
+    в `async_subagents`: их граф строится отдельно.
     """
     capabilities = spec.capabilities
-    subagents = tuple(with_user_skills(subagent) for subagent in capabilities.subagents)
+    async_subagents = tuple(with_user_skills(worker) for worker in capabilities.async_subagents)
+    reviewers = tuple(with_user_skills(reviewer) for reviewer in capabilities.pre_action_reviewers)
     skills = _append_user_skills_source(capabilities.skills)
-    if capabilities.user_skills and skills == capabilities.skills and subagents == capabilities.subagents:
+    if (
+        capabilities.user_skills
+        and skills == capabilities.skills
+        and async_subagents == capabilities.async_subagents
+        and reviewers == capabilities.pre_action_reviewers
+    ):
         return spec
     updated = capabilities.model_copy(
         update={
             'user_skills': True,
             'skills': skills,
-            'subagents': subagents,
+            'async_subagents': async_subagents,
+            'pre_action_reviewers': reviewers,
         }
     )
     return spec.model_copy(update={'capabilities': updated})
@@ -160,48 +169,95 @@ def _overlay_user_skills_route(backend: Any, route: Any | None) -> Any:
     )
 
 
+def _worker_user_skills_backend(backend: Any, route: Any | None) -> Any:
+    """Выдать async-воркеру только `/skills/user/` поверх его workspace backend.
+
+    Воркер не получает `/memory/` и `/input/` корневого per-user backend: он
+    сохраняет собственный workspace/artifacts и библиотечные маршруты, как
+    синхронный саб-агент. Не-composite backend остаётся fail-closed.
+    """
+    if backend is None:
+        if route is None:
+            return None
+        return CompositeBackend(default=StateBackend(), routes={USER_SKILLS_SOURCE: route})
+    if not isinstance(backend, CompositeBackend):
+        return backend
+    allowed_routes = {'/skills/', '/product-memory/', USER_SKILLS_SOURCE}
+    routes = {key: value for key, value in backend.routes.items() if key in allowed_routes}
+    if route is not None:
+        routes[USER_SKILLS_SOURCE] = route
+    if routes == backend.routes:
+        return backend
+    return CompositeBackend(
+        default=backend.default,
+        routes=routes,
+        artifacts_root=backend.artifacts_root,
+    )
+
+
 def _apply_subagent_user_skills_backend[Spec: 'AgentSpec'](spec: Spec, route: Any | None) -> Spec:
-    """Применить overlay `/skills/user/` к саб-агенту с capability и его потомкам."""
+    """Применить overlay `/skills/user/` к ревьюеру или воркеру с capability."""
     capabilities = spec.capabilities
-    subagents = tuple(
-        _apply_subagent_user_skills_backend(subagent, route) if subagent.capabilities.user_skills else subagent
-        for subagent in capabilities.subagents
+    async_subagents = tuple(
+        _apply_subagent_user_skills_backend(worker, route) if worker.capabilities.user_skills else worker
+        for worker in capabilities.async_subagents
+    )
+    reviewers = tuple(
+        _apply_subagent_user_skills_backend(reviewer, route) if reviewer.capabilities.user_skills else reviewer
+        for reviewer in capabilities.pre_action_reviewers
     )
     updates: dict[str, Any] = {}
     if capabilities.user_skills:
         overlay = _overlay_user_skills_route(spec.backend, route)
         if overlay is not spec.backend:
             updates['backend'] = overlay
-    if subagents != capabilities.subagents:
-        updates['capabilities'] = capabilities.model_copy(update={'subagents': subagents})
+    if async_subagents != capabilities.async_subagents or reviewers != capabilities.pre_action_reviewers:
+        updates['capabilities'] = capabilities.model_copy(
+            update={
+                'async_subagents': async_subagents,
+                'pre_action_reviewers': reviewers,
+            }
+        )
     if not updates:
         return spec
     return spec.model_copy(update=updates)
 
 
 def with_user_skills_backend[Spec: 'AgentSpec'](spec: Spec, backend: Any) -> Spec:
-    """Выдать корневой спеке путь `/skills/user/`, а саб-агентам — только overlay.
+    """Выдать корневой спеке путь `/skills/user/`, а ревьюерам/воркерам — только overlay.
 
     Корневая спека с `capabilities.user_skills` получает переданный per-user
-    backend целиком. Саб-агенты с capability сохраняют собственный backend
-    (`default`, `/skills/`, `/product-memory/`) и получают только маршрут
-    `/skills/user/` из переданного composite backend; при `backend=None`
-    строится минимальный безопасный composite (StateBackend + `/skills/user/`)
-    без `/memory/` и `/input/`. Не-composite non-None backend (StateBackend,
-    test doubles) саб-агентам не передаётся — fail-closed, они сохраняют
-    исходный backend. Саб-агенты без capability не меняются.
+    backend целиком. Ревьюеры и async-воркеры с capability сохраняют собственный
+    backend (`default`, `/skills/`, `/product-memory/`) и получают только
+    маршрут `/skills/user/` из переданного composite backend; при
+    `backend=None` строится минимальный безопасный composite (StateBackend +
+    `/skills/user/`) без `/memory/` и `/input/`. Не-composite non-None backend
+    (StateBackend, test doubles) им не передаётся — fail-closed. Спеки без
+    capability не меняются.
     """
     route = _user_skills_route(backend)
     capabilities = spec.capabilities
-    subagents = tuple(
-        _apply_subagent_user_skills_backend(subagent, route) if subagent.capabilities.user_skills else subagent
-        for subagent in capabilities.subagents
+    async_subagents = tuple(
+        _apply_subagent_user_skills_backend(worker, route) if worker.capabilities.user_skills else worker
+        for worker in capabilities.async_subagents
+    )
+    reviewers = tuple(
+        _apply_subagent_user_skills_backend(reviewer, route) if reviewer.capabilities.user_skills else reviewer
+        for reviewer in capabilities.pre_action_reviewers
     )
     updates: dict[str, Any] = {}
     if capabilities.user_skills:
-        updates['backend'] = backend
-    if subagents != capabilities.subagents:
-        updates['capabilities'] = capabilities.model_copy(update={'subagents': subagents})
+        if isinstance(spec, AsyncSubAgentSpec):
+            updates['backend'] = _worker_user_skills_backend(backend, route)
+        else:
+            updates['backend'] = backend
+    if async_subagents != capabilities.async_subagents or reviewers != capabilities.pre_action_reviewers:
+        updates['capabilities'] = capabilities.model_copy(
+            update={
+                'async_subagents': async_subagents,
+                'pre_action_reviewers': reviewers,
+            }
+        )
     if not updates:
         return spec
     return spec.model_copy(update=updates)

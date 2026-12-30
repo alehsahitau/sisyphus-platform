@@ -20,7 +20,7 @@ from tests.support.storage import (
 
 from src.agent_core.agents import AgentCapabilities, AgentSpec
 from src.agent_core.registry import AgentRegistry
-from src.application.conversations.dto import ConversationRecord
+from src.application.conversations.dto import CONVERSATION_KIND_SUBAGENT, ConversationRecord
 from src.application.conversations.history import ConversationHistoryService
 from src.application.errors import (
     AccountDeletedError,
@@ -412,6 +412,43 @@ async def test_accept_rejects_turn_without_durable_worker() -> None:
 
     assert not stack.runs._runs
     assert await stack.coordinator.claimable() == []
+
+
+async def test_accept_creates_hidden_subagent_conversation_with_its_kind() -> None:
+    """Запуск класса subagent создаёт скрытый разговор, а не chat."""
+    stack = _stack()
+
+    record = await stack.use_case.execute(_command(execution_class='subagent'))
+
+    assert record.execution_class == 'subagent'
+    stored = stack.conversations._conversations[record.conversation_id]
+    assert stored.conversation_kind == CONVERSATION_KIND_SUBAGENT
+    assert await stack.conversations.get(record.conversation_id) is None
+    assert [item.role for item in await stack.conversations.list_messages(record.conversation_id, limit=10)] == ['user']
+
+
+async def test_accept_rejects_user_turn_into_hidden_subagent_conversation_without_writes() -> None:
+    """Клиентский ход в скрытый разговор отклоняется без запуска и новых сообщений."""
+    conversations = InMemoryConversationRepository()
+    await conversations.upsert(
+        ConversationRecord(
+            conversation_id='conv-subagent',
+            user_id='usr_1',
+            thread_id='conv-subagent',
+            conversation_kind=CONVERSATION_KIND_SUBAGENT,
+            created_at=_NOW,
+            updated_at=_NOW,
+        ),
+        now=_NOW,
+    )
+    baseline_messages = tuple(conversations._messages.get('conv-subagent', ()))
+    stack = _stack(conversations=conversations)
+
+    with pytest.raises(ForbiddenError):
+        await stack.use_case.execute(_command(conversation_id='conv-subagent', thread_id='conv-subagent'))
+    assert not stack.runs._runs
+    assert conversations._messages.get('conv-subagent', []) == list(baseline_messages)
+    assert conversations._conversations['conv-subagent'].conversation_kind == CONVERSATION_KIND_SUBAGENT
 
 
 async def test_accept_rejects_conversation_of_another_user() -> None:

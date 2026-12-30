@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from src.bootstrap.tools.browser_tools import build_browser_tools
+from src.domain.subagent_task import SubagentWorkspaceAccess
+from src.infrastructure.sandbox.task_scope import task_scope
 
 
 class _FakeBrowserBackend:
@@ -21,7 +23,7 @@ class _FakeBrowserBackend:
 
     def execute(self, command: str, *, timeout: int | None = None) -> SimpleNamespace:
         self.calls.append((command, timeout))
-        if command.startswith('cd /workspace && test -f '):
+        if ' && test -f ' in command:
             if self.artifact_exit_code is None:
                 return SimpleNamespace(output='', exit_code=None)
             return SimpleNamespace(output='', exit_code=0 if self.artifact_exists else 1)
@@ -93,3 +95,72 @@ async def test_run_playwright_treats_none_exit_code_as_timeout_not_success() -> 
     assert result['status'] == 'ok'
     assert result['artifact_ref'] is None
     assert result['data']['artifact_exists'] is False
+
+
+async def test_run_playwright_artifacts_scope_uses_task_root() -> None:
+    """В artifacts-scope скрипт и артефакт привязаны к tasks/{task_id}, чтение родителя доступно."""
+    backend = _FakeBrowserBackend()
+    tool = _tool(backend)
+
+    with task_scope('task-1', workspace_access=SubagentWorkspaceAccess.ARTIFACTS, workspace_dir='/workspace'):
+        result = await tool.ainvoke(
+            {
+                'script_path': '/workspace/parent_check.py',
+                'runner': 'python',
+                'artifact_path': 'shot.png',
+            }
+        )
+
+    assert result['status'] == 'ok'
+    assert result['artifact_ref'] == '/workspace/tasks/task-1/shot.png'
+    prefix = 'mkdir -p /workspace/tasks/task-1 && cd /workspace/tasks/task-1 && '
+    assert backend.calls[0][0] == f'{prefix}python3 /workspace/parent_check.py'
+    assert backend.calls[1][0] == f'{prefix}test -f /workspace/tasks/task-1/shot.png'
+
+
+async def test_run_playwright_rejects_task_scope_escape_paths() -> None:
+    """Выход из task root через `..`, абсолютный путь скрипта и чужой artifact отклоняются."""
+    backend = _FakeBrowserBackend()
+    tool = _tool(backend)
+
+    with task_scope('task-1', workspace_access='artifacts', workspace_dir='/workspace'):
+        traversal = await tool.ainvoke({'script_path': '../escape.py'})
+        absolute = await tool.ainvoke({'script_path': '/etc/passwd.py'})
+        artifact_outside = await tool.ainvoke(
+            {'script_path': '/workspace/parent_check.py', 'artifact_path': '/workspace/out.png'}
+        )
+        artifact_traversal = await tool.ainvoke(
+            {'script_path': '/workspace/parent_check.py', 'artifact_path': '/workspace/tasks/task-1/../out.png'}
+        )
+
+    for result in (traversal, absolute, artifact_outside, artifact_traversal):
+        assert result['status'] == 'error'
+        assert result['error_code'] == 'invalid_argument'
+        assert '/etc' not in result['message']
+    assert backend.calls == []
+
+
+async def test_run_playwright_exclusive_scope_allows_workspace_paths() -> None:
+    """В exclusive-scope команда идёт из /workspace, артефакт может быть в общем workspace."""
+    backend = _FakeBrowserBackend()
+    tool = _tool(backend)
+
+    with task_scope('task-ex', workspace_access=SubagentWorkspaceAccess.EXCLUSIVE, workspace_dir='/workspace'):
+        result = await tool.ainvoke({'script_path': 'test_form.py', 'artifact_path': '/workspace/out.png'})
+
+    assert result['status'] == 'ok'
+    assert result['artifact_ref'] == '/workspace/out.png'
+    assert backend.calls[0][0] == 'cd /workspace && python3 /workspace/test_form.py'
+
+
+async def test_run_playwright_fails_closed_on_workspace_mismatch() -> None:
+    """Инструмент с другим workspace не выполняет команду под scope задачи."""
+    backend = _FakeBrowserBackend()
+    tool = _tool(backend)
+
+    with task_scope('task-1', workspace_access='artifacts', workspace_dir='/other'):
+        result = await tool.ainvoke({'script_path': 'test_form.py'})
+
+    assert result['status'] == 'error'
+    assert result['error_code'] == 'invalid_argument'
+    assert backend.calls == []

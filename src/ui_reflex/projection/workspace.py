@@ -15,6 +15,7 @@ from src.application.approvals.proposal_service import (
     SIDE_EFFECT_KINDS,
     SUPPORT_ISSUE_SECTION,
     proposal_kind,
+    review_applies_to_text,
 )
 from src.application.events import RunStatus
 from src.application.runs.policy import ACTIVE_RUN_STATUSES
@@ -142,6 +143,28 @@ def share_link_view(record: ConversationShareRecord, *, now: datetime, locale: s
     }
 
 
+def _review_card_fields(proposal: Proposal) -> dict[str, str]:
+    """Поля карточки из вердикта предварительного ревью (если он сохранён)."""
+    evidence = proposal.evidence or {}
+    review = evidence.get('review')
+    if not isinstance(review, dict):
+        return {}
+    verdict = str(review.get('verdict') or '').strip()
+    if not verdict:
+        return {}
+    findings = review.get('findings')
+    finding_items = [str(item).strip() for item in findings] if isinstance(findings, (list, tuple)) else []
+    refs = review.get('evidence_refs')
+    ref_items = [str(item).strip() for item in refs] if isinstance(refs, (list, tuple)) else []
+    return {
+        'review_verdict': verdict,
+        'review_status': str(review.get('status') or '').strip(),
+        'review_findings': '\n'.join(item for item in finding_items if item),
+        'review_evidence_refs': ', '.join(item for item in ref_items if item),
+        'review_applies_to_current': '1' if review_applies_to_text(evidence, proposal.after_text) else '0',
+    }
+
+
 def approval_view(proposal: Proposal, *, locale: str = DEFAULT_LOCALE) -> dict[str, Any]:
     """Собрать данные карточки подтверждения из durable-предложения.
 
@@ -180,7 +203,8 @@ def approval_view(proposal: Proposal, *, locale: str = DEFAULT_LOCALE) -> dict[s
                 'diff_after': diff_after,
             }
         )
-    return card
+    review_fields = _review_card_fields(proposal)
+    return {**review_fields, **card}
 
 
 def mcp_server_view(item: Any, *, locale: str = DEFAULT_LOCALE) -> dict[str, str]:
@@ -254,7 +278,11 @@ def decision_history_view(
     kind = proposal_kind(proposal)
     status_key = _DECISION_STATUS_KEYS.get(proposal.status.value)
     rejected = decision is not None and decision.decision == 'reject'
+    review_fields = _review_card_fields(proposal)
+    if decision is not None and decision.edited_after_text:
+        review_fields['review_applies_to_current'] = '0'
     return {
+        **review_fields,
         'proposal_id': proposal.proposal_id,
         'kind': kind,
         'kind_label': _decision_kind_label(kind, locale),
@@ -448,6 +476,7 @@ def run_view(
     return {
         'run_id': run.run_id,
         'run_id_short': _short_run_id(run.run_id),
+        'is_scheduled': '1' if getattr(run, 'execution_class', '') == 'scheduled' else '0',
         'conversation_id': run.conversation_id,
         'conversation_title': conversation_title,
         'agent_id': run.agent_id,

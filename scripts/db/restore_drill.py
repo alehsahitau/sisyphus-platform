@@ -80,6 +80,8 @@ _CRITICAL_TABLES = (
     'app.steer_branch_proposals',
     'app.fork_groups',
     'app.fork_group_branches',
+    'app.subagent_tasks',
+    'app.subagent_task_inputs',
 )
 
 

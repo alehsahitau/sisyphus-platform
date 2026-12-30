@@ -119,6 +119,14 @@ DB-gate — корневой `AGENTS.md` (§3, §5); здесь — правил
   `jsonb_typeof(metadata) = 'object'`: единый объект машинных метаданных
   (`citations` и машинные ссылки) без текста/PII. Новых таблиц, индексов и
   SQL-retention нет: строка уходит вместе с сообщением.
+- **Фоновые задачи саб-агентов** (`app.subagent_tasks`,
+  `app.subagent_task_inputs`; миграция `357_subagent_tasks`) — статус, поколения,
+  доставка и пробуждение родителя; инструкции поколений — PII. `357` расширяет
+  виды `app.conversations` (`subagent`), `app.runs.execution_class`
+  (`subagent`/`subagent_followup`) и `app.notifications` (`subagent_task_ready`,
+  артефакт `subagent_task`); строки удаляются явно при удалении аккаунта
+  (inputs — каскадом от задачи), без отдельной SQL-retention; скрытый
+  `subagent`-разговор не чистится `purge_inactive_conversations`.
 - В `db/maintenance/` шесть файлов: `010_retention`, `020_cooling`,
   `030_versions_checkpoints`, `040_drop_public_langgraph_copies`,
   `050_notifications_retention`, `060_retention_lag`. Все они — repeatable

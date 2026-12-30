@@ -25,6 +25,7 @@ from src.application.conversations.dto import (
     ConversationRecord,
     MessageRecord,
     MessageRole,
+    is_system_origin_metadata,
 )
 from src.application.events import RunStatus
 
@@ -100,8 +101,9 @@ class ConversationHistoryService:
                 доставки не создаёт второй ход.
             conversations: Транзакционно-связанное хранилище; подменяет
                 `self._conversations`, чтобы приём писал в свою транзакцию.
-            conversation_kind: Вид создаваемого разговора (`chat`/`research`).
-            metadata: Машинные метаданные сообщения (`citations`).
+            conversation_kind: Вид создаваемого разговора (`chat`/`research`/`subagent`).
+            metadata: Машинные метаданные сообщения (`citations` или `origin`
+                служебного входа системного запуска).
 
         Returns:
             Сохранённое сообщение либо `None`, если такая пара уже записана.
@@ -117,7 +119,7 @@ class ConversationHistoryService:
             run_id=run_id,
             role='user',
             content=text,
-            title=conversation_title(text),
+            title='' if is_system_origin_metadata(metadata) else conversation_title(text),
             message_id=message_id,
             conversations=conversations,
             conversation_kind=conversation_kind,
@@ -135,11 +137,12 @@ class ConversationHistoryService:
         return await (conversations or self._conversations).get_message_by_run(run_id, role=role)
 
     async def user_messages_for_run(self, run_id: str) -> tuple[MessageRecord, ...]:
-        """Вернуть все пользовательские ходы запуска в хронологическом порядке.
+        """Вернуть пользовательские ходы запуска без служебного входа.
 
         Один запуск может содержать несколько ходов из очереди, поэтому
         извлечение памяти обязано видеть их все, а не одно произвольное
-        сообщение. Порядок — `created_at`, затем `message_id`.
+        сообщение. Порядок — `created_at`, затем `message_id`; служебный вход
+        системного запуска не считается словами пользователя.
         """
         return await self._conversations.list_user_messages_for_run(run_id)
 
@@ -166,7 +169,7 @@ class ConversationHistoryService:
             run_id: Запуск, породивший сообщение.
             content: Текст ответа.
             caveat: Системная оговорка к ответу.
-            conversation_kind: Вид разговора (`chat`/`research`), если он создаётся.
+            conversation_kind: Вид разговора (`chat`/`research`/`subagent`), если он создаётся.
             metadata: Машинные метаданные сообщения (`citations`).
 
         Returns:

@@ -23,7 +23,6 @@ from src.agent_core.agent_tracing.collector import check_collector
 from src.agent_core.agents import (
     AgentCapabilities,
     AgentSpec,
-    SubAgentSpec,
     build_agent,
 )
 from src.infrastructure.config import Environment
@@ -172,8 +171,8 @@ def test_masking_exporter_scrubs_events_and_error_status() -> None:
     assert '<API_KEY>' in str(ev_attrs.get('exception.message', ''))
 
 
-async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
-    """Проверить целостность дерева спанов Phoenix (parent -> tool -> subagent), сохранение `session_id` и маскирование."""
+async def test_phoenix_end_to_end_trace_tree_and_masking() -> None:
+    """Проверить дерево спанов Phoenix (agent -> tool), `session_id` и маскирование PII."""
     from langchain_core.tools import StructuredTool  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
     from openinference.instrumentation.langchain import LangChainInstrumentor  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
     from opentelemetry.sdk.trace import TracerProvider  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
@@ -200,12 +199,11 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     document_tool = StructuredTool.from_function(
         func=search_document, name='search_document', description='Search document'
     )
-    sub_spec = SubAgentSpec(name='reviewer', description='Review document', system_prompt='Ты ревьюер.')
     spec = AgentSpec(
         name='assistant',
         system_prompt='Ты тестовый ассистент.',
         tools=(document_tool,),
-        capabilities=AgentCapabilities(subagents=(sub_spec,), subagent_mode='tools'),
+        capabilities=AgentCapabilities(todo_list=False, filesystem_mode='none', allow_shell_execute=False),
     )
     main_model = _FakeModel(
         messages=iter(
@@ -214,27 +212,19 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
                     content='',
                     tool_calls=[{'name': 'search_document', 'args': {'email': 'ivan@example.com'}, 'id': 'tc1'}],
                 ),
-                AIMessage(
-                    content='',
-                    tool_calls=[{'name': 'task_reviewer', 'args': {'task': 'Проверь ivan@example.com'}, 'id': 'tc2'}],
-                ),
                 AIMessage(content='Готово для ivan@example.com'),
             ]
         )
     )
 
     try:
-        with patch(
-            'src.agent_core.agents.factory.get_chat_model',
-            return_value=_FakeModel(messages=iter([AIMessage(content='Ревью для ivan@example.com завершено')])),
-        ):
-            handle = await build_agent(spec, model=main_model, tracing=False)
-            await handle.ainvoke(
-                'Проверь ivan@example.com с ключом sk-1234567890abcdef1234567890abcdef',
-                session_id='sess-777',
-                user_id='user-99',
-                thread_id='thr-777',
-            )
+        handle = await build_agent(spec, model=main_model, tracing=False)
+        await handle.ainvoke(
+            'Проверь ivan@example.com с ключом sk-1234567890abcdef1234567890abcdef',
+            session_id='sess-777',
+            user_id='user-99',
+            thread_id='thr-777',
+        )
     finally:
         instr.uninstrument()
         logging.getLogger('sisyphus').setLevel(logging.INFO)
@@ -243,17 +233,13 @@ async def test_phoenix_end_to_end_trace_tree_subagents_and_masking() -> None:
     trace_ids = {f'{s.context.trace_id:032x}' for s in spans if s.context is not None}
     assert len(trace_ids) == 1
 
-    sub_attrs: dict[str, Any] = dict(next(s for s in spans if s.name == 'subagent:reviewer').attributes or {})
-    assert sub_attrs.get('session.id') == 'sess-777'
+    agent_attrs: dict[str, Any] = dict(next(s for s in spans if s.name == 'agent:assistant').attributes or {})
+    assert agent_attrs.get('session.id') == 'sess-777'
     # user.id псевдонимизируется: открытый идентификатор в спаны не уходит.
-    assert str(sub_attrs.get('user.id')).startswith('sha256:')
-    assert set(sub_attrs.get('tag.tags') or ()) >= {'assistant', 'subagent', 'reviewer'}
-    sub_meta = json.loads(str(sub_attrs.get('metadata') or '{}'))
-    assert (sub_meta.get('session_id'), sub_meta.get('thread_id'), sub_meta.get('parent_agent')) == (
-        'sess-777',
-        'thr-777',
-        'assistant',
-    )
+    assert str(agent_attrs.get('user.id')).startswith('sha256:')
+    assert set(agent_attrs.get('tag.tags') or ()) >= {'assistant'}
+    agent_meta = json.loads(str(agent_attrs.get('metadata') or '{}'))
+    assert (agent_meta.get('session_id'), agent_meta.get('thread_id')) == ('sess-777', 'thr-777')
 
     all_attrs_json = json.dumps([dict(sp.attributes or {}) for sp in spans], ensure_ascii=False)
     assert all(leak not in all_attrs_json for leak in ('ivan@example.com', 'sk-1234567890abcdef', '+7 999 123-45-67'))

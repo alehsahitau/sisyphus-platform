@@ -57,8 +57,8 @@ def test_running_tool_shows_verb_without_api_name() -> None:
     assert view.activity[0]['status'] == 'running'
 
 
-def test_finished_tool_gives_ok_summary_and_duration() -> None:
-    """Завершённый вызов даёт нейтральную сводку с суммарным временем."""
+def test_finished_tool_gives_ok_summary_without_duration() -> None:
+    """Завершённый вызов даёт человеческое название шага без служебного времени."""
     view = ChatView()
     view.start_turn('привет', run_id='run-1')
     _apply_all(
@@ -72,7 +72,9 @@ def test_finished_tool_gives_ok_summary_and_duration() -> None:
     assert view.activity_severity == 'ok'
     assert view.activity[0]['status'] == 'ok'
     assert view.activity[0]['duration'] == '4,2 с'
-    assert '4,2 с' in view.activity_summary
+    assert view.activity_summary == 'Поиск в памяти'
+    assert view.activity_summary_short == 'Поиск в памяти'
+    assert '4,2' not in view.activity_summary
     assert view.answer_caveat == ''
 
 
@@ -135,18 +137,18 @@ def test_run_activity_view_includes_tool_detail() -> None:
 def test_error_is_visible_in_summary_and_marks_answer() -> None:
     """Сбой виден без раскрытия и оставляет оговорку к ответу."""
     view = ChatView()
-    view.start_turn('обработай страницу', run_id='run-1')
+    view.start_turn('поищи в интернете', run_id='run-1')
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start(tool='fetch_public_document')),
+            (EventKind.TOOL_START, _start(tool='search_public_web')),
             (
                 EventKind.TOOL_ERROR,
                 _result(
-                    tool='fetch_public_document',
+                    tool='search_public_web',
                     outcome='error',
                     error_code='source_unavailable',
-                    affects='public_page',
+                    affects='web_search',
                 ),
             ),
         ],
@@ -155,20 +157,20 @@ def test_error_is_visible_in_summary_and_marks_answer() -> None:
     assert view.activity_severity == 'error'
     assert 'источник недоступен' in view.activity_summary
     assert view.activity[0]['is_problem'] == '1'
-    assert view.answer_caveat == 'Не удалось проверить: внешняя страница.'
+    assert view.answer_caveat == 'Не удалось проверить: веб-поиск.'
 
 
 def test_empty_result_is_not_an_error() -> None:
     """«Ничего не найдено» не красит запуск в ошибку."""
     view = ChatView()
-    view.start_turn('найди основания', run_id='run-1')
+    view.start_turn('найди в памяти', run_id='run-1')
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start(tool='lookup_evidence')),
+            (EventKind.TOOL_START, _start(tool='search_memory')),
             (
                 EventKind.TOOL_RESULT,
-                _result(tool='lookup_evidence', outcome='empty'),
+                _result(tool='search_memory', outcome='empty'),
             ),
         ],
     )
@@ -181,21 +183,21 @@ def test_empty_result_is_not_an_error() -> None:
 def test_unknown_outcome_is_never_success() -> None:
     """Неизвестный исход write-инструмента нельзя показывать как успех."""
     view = ChatView()
-    view.start_turn('подтверди правку', run_id='run-1')
+    view.start_turn('подтверди обращение', run_id='run-1')
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start(tool='propose_memory_note')),
+            (EventKind.TOOL_START, _start(tool='propose_support_issue')),
             (
                 EventKind.TOOL_RESULT,
-                _result(tool='propose_memory_note', outcome='unknown', error_code='unknown_outcome'),
+                _result(tool='propose_support_issue', outcome='unknown', error_code='unknown_outcome'),
             ),
         ],
     )
 
     assert view.activity_severity == 'error'
     assert view.activity[0]['status'] == 'unknown'
-    assert 'результат неизвестен' in view.activity[0]['detail']
+    assert 'Не удалось подтвердить изменение.' in view.activity[0]['detail']
     assert view.answer_caveat == 'Не удалось подтвердить результат действия.'
 
 
@@ -237,8 +239,9 @@ def test_activity_keeps_problem_rows_above_limit() -> None:
         )
     _apply_all(view, events)
 
-    assert len(view.activity) == 8
-    assert view.activity_hidden_count == 2
+    assert len(view.activity) == 3
+    assert view.activity_hidden_count == 7
+    assert [row['row_id'] for row in view.activity] == ['c0', 'c8', 'c9']
     assert any(row['status'] == 'error' for row in view.activity)
 
 
@@ -254,8 +257,10 @@ def test_cancelled_run_marks_unfinished_rows() -> None:
     )
 
     assert view.activity[0]['status'] == 'cancelled'
+    assert view.activity[0]['label'] == 'Действие прервано'
     assert view.activity_severity == 'unknown'
-    assert 'отменён' in view.activity_summary
+    assert view.activity_summary == 'Остановлено'
+    assert view.activity_summary_short == 'Остановлено'
 
 
 def test_new_turn_clears_previous_activity() -> None:
@@ -327,10 +332,10 @@ def test_terminal_caveat_is_authoritative() -> None:
     view.apply(
         seq=1,
         kind=EventKind.RUN_TERMINAL,
-        payload={'status': RunStatus.DEGRADED.value, 'answer_caveat': 'Не удалось проверить: внешняя страница.'},
+        payload={'status': RunStatus.DEGRADED.value, 'answer_caveat': 'Не удалось проверить: веб-поиск.'},
     )
 
-    assert view.answer_caveat == 'Не удалось проверить: внешняя страница.'
+    assert view.answer_caveat == 'Не удалось проверить: веб-поиск.'
 
 
 class _Record:
@@ -371,7 +376,12 @@ def test_activity_group_from_events_restores_completed_turn() -> None:
     assert group['active'] == '0'
     assert group['rows'][0]['row_id'] == 'c1'
     assert group['rows'][0]['run_id'] == 'run-9'
-    assert group['summary']
+    assert group['summary'] == 'Поиск в памяти'
+    assert group['single'] == '1'
+    assert group['summary_kind'] == 'memory'
+    assert group['has_details'] == '0'
+    assert group['sample_label'] == ''
+    assert group['problems_note'] == ''
 
 
 def test_activity_group_from_events_is_none_without_steps() -> None:
@@ -387,11 +397,11 @@ def test_run_activity_view_is_empty_for_retentioned_run() -> None:
 def test_run_activity_view_keeps_error_rows() -> None:
     """Сбой в истории виден так же, как в чате."""
     events = [
-        _Record(0, EventKind.TOOL_START, _start('c1', 'fetch_public_document')),
+        _Record(0, EventKind.TOOL_START, _start('c1', 'search_public_web')),
         _Record(
             1,
             EventKind.TOOL_ERROR,
-            _result('c1', 'fetch_public_document', outcome='error', error_code='source_unavailable'),
+            _result('c1', 'search_public_web', outcome='error', error_code='source_unavailable'),
         ),
     ]
 
@@ -404,11 +414,11 @@ def test_run_activity_view_keeps_error_rows() -> None:
 def test_run_activity_view_normalizes_alias_error_code_for_detail() -> None:
     """Строка действия берёт подпись нормализованного кода, а не общий default."""
     events = [
-        _Record(0, EventKind.TOOL_START, _start('c1', 'propose_memory_note')),
+        _Record(0, EventKind.TOOL_START, _start('c1', 'propose_support_issue')),
         _Record(
             1,
             EventKind.TOOL_ERROR,
-            _result('c1', 'propose_memory_note', outcome='error', error_code='approval_pending'),
+            _result('c1', 'propose_support_issue', outcome='error', error_code='approval_pending'),
         ),
     ]
 
@@ -431,14 +441,14 @@ def test_run_activity_view_includes_delegation_card() -> None:
         _Record(
             2,
             EventKind.DELEGATION_STATUS,
-            {'call_id': 'c1', 'subagent': 'quality_reviewer', 'status': 'complete'},
+            {'call_id': 'c1', 'subagent': 'researcher', 'status': 'complete'},
         ),
         _Record(
             3,
             EventKind.DELEGATION_RESULT,
             {
                 'call_id': 'c1',
-                'subagent': 'quality_reviewer',
+                'subagent': 'researcher',
                 'outcome': 'ok',
                 'duration_ms': 900,
                 'error_code': '',
@@ -451,7 +461,11 @@ def test_run_activity_view_includes_delegation_card() -> None:
 
     assert len(rows) == 1
     assert rows[0]['is_subagent'] == '1'
-    assert rows[0]['subagent'] == 'quality_reviewer'
+    assert rows[0]['subagent'] == 'researcher'
+    assert rows[0]['subagent_kind'] == 'researcher'
+    assert rows[0]['label'] == 'Проверка специалиста'
+    assert rows[0]['preview_line'] == 'Проверил опыт.'
+    assert rows[0]['has_details'] == '1'
     assert rows[0]['content'] == 'Проверил опыт. '
     assert rows[0]['card_status'] == 'complete'
 
@@ -463,14 +477,14 @@ def test_delegation_has_own_phrasing_and_scope() -> None:
     view.apply(
         seq=0,
         kind=EventKind.DELEGATION_START,
-        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'scope': 'root'},
+        payload={'call_id': 'c1', 'subagent': 'researcher', 'scope': 'root'},
     )
     view.apply(
         seq=1,
         kind=EventKind.DELEGATION_RESULT,
         payload={
             'call_id': 'c1',
-            'subagent': 'quality_reviewer',
+            'subagent': 'researcher',
             'outcome': 'ok',
             'duration_ms': 900,
             'error_code': '',
@@ -479,8 +493,11 @@ def test_delegation_has_own_phrasing_and_scope() -> None:
     )
 
     assert view.activity[0]['scope'] == 'delegation'
-    assert view.activity[0]['label'] == 'Проверка завершена'
+    assert view.activity[0]['label'] == 'Проверка специалиста'
+    assert view.activity[0]['subagent_kind'] == 'researcher'
+    assert view.activity[0]['show_affects'] == '0'
     assert view.activity_severity == 'ok'
+    assert view.activity_summary == 'Проверка специалиста'
 
 
 def test_delegation_error_is_visible() -> None:
@@ -490,14 +507,14 @@ def test_delegation_error_is_visible() -> None:
     view.apply(
         seq=0,
         kind=EventKind.DELEGATION_START,
-        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'scope': 'root'},
+        payload={'call_id': 'c1', 'subagent': 'researcher', 'scope': 'root'},
     )
     view.apply(
         seq=1,
         kind=EventKind.DELEGATION_RESULT,
         payload={
             'call_id': 'c1',
-            'subagent': 'quality_reviewer',
+            'subagent': 'researcher',
             'outcome': 'error',
             'duration_ms': 900,
             'error_code': 'internal',
@@ -505,12 +522,13 @@ def test_delegation_error_is_visible() -> None:
         },
     )
 
-    assert view.activity[0]['label'] == 'Проверка не завершена'
+    assert view.activity[0]['label'] == 'Проверка специалиста'
+    assert view.activity[0]['subagent_kind'] == 'researcher'
     assert view.activity[0]['is_problem'] == '1'
 
 
-def test_retry_is_visible_in_row_and_summary() -> None:
-    """Повтор виден в строке и в сводке, но не превращается в отдельное действие."""
+def test_retry_is_visible_only_in_row_not_summary() -> None:
+    """Повтор остаётся свойством строки: сводка не показывает попытки и время."""
     # Arrange: запуск с одним инструментом, который выполнился со второй попытки.
     view = ChatView()
     view.start_turn('поищи', run_id='run-1')
@@ -523,14 +541,15 @@ def test_retry_is_visible_in_row_and_summary() -> None:
         payload=_result('c1', 'search_memory', duration_ms=800, attempt=2),
     )
 
-    # Assert: повтор остаётся свойством строки и одной фразой в сводке.
+    # Assert: строка помнит попытку, а сводка — только название действия.
     assert view.activity[0]['attempts'] == '2'
-    assert '1 повтор' in view.activity_summary
-    assert 'повторная попытка' not in view.activity_summary
+    assert view.activity[0]['attempts_label'] == '· 2 попытки'
+    assert view.activity_summary == 'Поиск в памяти'
+    assert 'повтор' not in view.activity_summary
 
 
-def test_retry_suffix_pluralizes_two_retries() -> None:
-    """Два повтора дают форму «2 повтора», а в английской локали — «2 retries»."""
+def test_retry_is_omitted_from_summary_in_both_locales() -> None:
+    """Попытки и длительность не попадают в сводку ни на одном языке."""
     # Arrange / Act: две лишние попытки сверх первой в обеих локалях.
     ru_view = ChatView(locale='ru')
     ru_view.start_turn('поищи', run_id='run-1')
@@ -551,48 +570,69 @@ def test_retry_suffix_pluralizes_two_retries() -> None:
     )
 
     # Assert
-    assert '2 повтора' in ru_view.activity_summary
-    assert '2 retries' in en_view.activity_summary
+    assert ru_view.activity_summary == 'Поиск в памяти'
+    assert en_view.activity_summary == 'Memory search'
+    assert ru_view.activity[0]['attempts'] == '3'
+    assert en_view.activity[0]['attempts'] == '3'
+    assert 'повтор' not in ru_view.activity_summary
+    assert 'retry' not in en_view.activity_summary
 
 
-def test_active_step_shows_step_number_and_keeps_duration() -> None:
-    """Активный шаг подписан номером в списке; длительность и короткая сводка живы."""
+def test_active_step_shows_label_without_step_number_or_duration() -> None:
+    """Активный шаг подписан своим действием: без номеров, счётчиков и времени."""
     # Arrange / Act: первый шаг завершён, второй ещё выполняется.
     view = ChatView()
     view.start_turn('два шага', run_id='run-1')
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start('c1', 'fetch_public_document')),
-            (EventKind.TOOL_RESULT, _result('c1', 'fetch_public_document', duration_ms=400)),
+            (EventKind.TOOL_START, _start('c1', 'search_memory')),
+            (EventKind.TOOL_RESULT, _result('c1', 'search_memory', duration_ms=400)),
             (EventKind.TOOL_START, _start('c2', 'search_memory')),
         ],
     )
 
-    # Assert: номер шага — его позиция в списке строк, а не счётчик активных.
-    assert 'Шаг 2' in view.activity_summary
-    assert '0,4 с' in view.activity_summary
-    assert 'Ищу в памяти' in view.activity_summary
-    assert 'Шаг 2' in view.activity_summary_short
-    assert '0,4 с' not in view.activity_summary_short
+    # Assert: сводка называет текущее действие, короткая форма без многоточия.
+    assert view.activity_summary == 'Ищу в памяти…'
+    assert view.activity_summary_short == 'Ищу в памяти'
+    assert 'Шаг' not in view.activity_summary
+    assert '0,4' not in view.activity_summary
 
 
-def test_multiple_active_steps_keep_count_and_step_number() -> None:
-    """Несколько активных строк дают счёт действий и номер последнего шага."""
+def test_multiple_active_steps_use_check_summary() -> None:
+    """Две одновременные проверки называют себя словами, без «Шаг N»."""
     view = ChatView()
     view.start_turn('параллельно', run_id='run-1')
     _apply_all(
         view,
         [
-            (EventKind.TOOL_START, _start('c1', 'fetch_public_document')),
+            (EventKind.TOOL_START, _start('c1', 'search_memory')),
             (EventKind.TOOL_START, _start('c2', 'search_memory')),
         ],
     )
 
-    assert 'Выполняю 2 действия' in view.activity_summary
-    assert 'Шаг 2' in view.activity_summary
-    assert '2 действия…' in view.activity_summary_short
-    assert 'Шаг 2' in view.activity_summary_short
+    assert view.activity_summary == 'Идут две проверки'
+    assert view.activity_summary_short == 'Идут две проверки'
+    assert 'Шаг' not in view.activity_summary
+    assert 'длительн' not in view.activity_summary
+
+
+def test_three_active_checks_pluralize_without_step_number() -> None:
+    """Три и более активных действия дают числовую форму без номера шага."""
+    view = ChatView()
+    view.start_turn('параллельно', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1', 'search_memory')),
+            (EventKind.TOOL_START, _start('c2', 'search_memory')),
+            (EventKind.TOOL_START, _start('c3', 'search_public_web')),
+        ],
+    )
+
+    assert view.activity_summary == 'Идут 3 проверки'
+    assert view.activity_summary_short == 'Идут 3 проверки'
+    assert 'Шаг' not in view.activity_summary
 
 
 def test_summary_omits_retry_tail_without_retries() -> None:
@@ -606,18 +646,19 @@ def test_summary_omits_retry_tail_without_retries() -> None:
     view.apply(seq=1, kind=EventKind.TOOL_RESULT, payload=_result('c1', 'search_memory', duration_ms=800))
 
     # Assert: хвоста нет ни в русской, ни в английской форме.
+    assert view.activity_summary == 'Поиск в памяти'
     assert 'повтор' not in view.activity_summary
     assert 'retry' not in view.activity_summary
 
 
-def _delegation_start(call_id: str = 'c1', subagent: str = 'quality_reviewer') -> dict[str, object]:
+def _delegation_start(call_id: str = 'c1', subagent: str = 'researcher') -> dict[str, object]:
     """Payload начала работы субагента."""
     return {'call_id': call_id, 'subagent': subagent, 'scope': 'root'}
 
 
 def _delegation_delta(call_id: str = 'c1', text: str = '', seq_in_agent: int = 0) -> dict[str, object]:
     """Payload фрагмента видимого ответа субагента."""
-    return {'call_id': call_id, 'subagent': 'quality_reviewer', 'text': text, 'seq_in_agent': seq_in_agent}
+    return {'call_id': call_id, 'subagent': 'researcher', 'text': text, 'seq_in_agent': seq_in_agent}
 
 
 def test_delegation_delta_accumulates_content() -> None:
@@ -632,7 +673,7 @@ def test_delegation_delta_accumulates_content() -> None:
 
     cards = view.subagent_cards
     assert len(cards) == 1
-    assert cards[0].name == 'quality_reviewer'
+    assert cards[0].name == 'researcher'
     assert cards[0].content == 'Проверил опыт. Замечаний нет.'
     assert cards[0].status == 'running'
     # Строка ленты остаётся одна: карточка обновляется, а не плодит записи.
@@ -650,7 +691,7 @@ def test_delegation_reasoning_accumulates_separately() -> None:
         kind=EventKind.DELEGATION_REASONING,
         payload={
             'call_id': 'c1',
-            'subagent': 'quality_reviewer',
+            'subagent': 'researcher',
             'text': 'Сначала смотрю стек. ',
             'collapsed': True,
         },
@@ -658,7 +699,7 @@ def test_delegation_reasoning_accumulates_separately() -> None:
     view.apply(
         seq=3,
         kind=EventKind.DELEGATION_REASONING,
-        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'text': 'Потом метрики.', 'collapsed': True},
+        payload={'call_id': 'c1', 'subagent': 'researcher', 'text': 'Потом метрики.', 'collapsed': True},
     )
 
     card = view.subagent_cards[0]
@@ -676,7 +717,7 @@ def test_delegation_status_updates_card() -> None:
     view.apply(
         seq=2,
         kind=EventKind.DELEGATION_STATUS,
-        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'status': 'complete'},
+        payload={'call_id': 'c1', 'subagent': 'researcher', 'status': 'complete'},
     )
 
     card = view.subagent_cards[0]
@@ -693,7 +734,7 @@ def test_delegation_waiting_status_is_visible_as_pause() -> None:
     view.apply(
         seq=1,
         kind=EventKind.DELEGATION_STATUS,
-        payload={'call_id': 'c1', 'subagent': 'quality_reviewer', 'status': 'waiting'},
+        payload={'call_id': 'c1', 'subagent': 'researcher', 'status': 'waiting'},
     )
 
     assert view.subagent_cards[0].status == 'waiting'
@@ -709,7 +750,7 @@ def test_delegation_delta_before_start_still_creates_card() -> None:
 
     card = view.subagent_cards[0]
     assert card.call_id == 'c1'
-    assert card.name == 'quality_reviewer'
+    assert card.name == 'researcher'
     assert card.content == 'Ранний фрагмент.'
     assert view.activity[0]['scope'] == 'delegation'
 
@@ -735,8 +776,8 @@ def test_delegation_content_keeps_head_and_marks_truncation() -> None:
     assert content.endswith('… [показаны первые 4000 символов]')
 
 
-def test_total_duration_counts_sub_second_calls() -> None:
-    """Сумма считается по миллисекундам: два быстрых вызова дают 0,1 с, а не ноль."""
+def test_multiple_done_steps_use_work_summary_without_duration() -> None:
+    """Несколько завершённых вызовов дают «Ход работы», а время остаётся в строках."""
     view = ChatView()
     view.start_turn('привет', run_id='run-1')
     _apply_all(
@@ -749,7 +790,10 @@ def test_total_duration_counts_sub_second_calls() -> None:
         ],
     )
 
-    assert '0,1 с' in view.activity_summary
+    assert view.activity_summary == 'Ход работы'
+    assert view.activity_summary_short == 'Ход работы'
+    assert '0,1' not in view.activity_summary
+    assert [row['duration'] for row in view.activity] == ['<0,1 с', '<0,1 с']
 
 
 def _approval_card(kind: str) -> dict[str, str]:
@@ -769,40 +813,35 @@ def _approval_card(kind: str) -> dict[str, str]:
 
 def test_waiting_summary_distinguishes_tool_from_support() -> None:
     """Пауза HITL говорит, что подтверждается: внешний вызов или обращение."""
-    view = ChatView()
-    view.start_turn('проверь', run_id='run-1')
-    view.apply(
+    tool = ChatView()
+    tool.start_turn('проверь', run_id='run-1')
+    tool.apply(
         seq=0,
         kind=EventKind.APPROVAL_REQUESTED,
         payload={'proposal_ids': ['p1']},
         proposals={'p1': _approval_card('mcp_tool')},
     )
-    view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
+    tool.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
 
-    assert 'внешнего инструмента' in view.activity_summary
-    assert 'внешнего инструмента' in view.notice
-    assert 'обращения в поддержку' not in view.notice
+    assert 'внешнего инструмента' in tool.activity_summary
+    assert 'внешнего инструмента' in tool.notice
 
-
-def test_waiting_summary_for_unknown_kind_does_not_claim_external_tool() -> None:
-    """Неизвестный вид предложения не выдаётся за внешний вызов."""
-    view = ChatView()
-    view.start_turn('проверь', run_id='run-1')
-    view.apply(
+    support = ChatView()
+    support.start_turn('проверь', run_id='run-2')
+    support.apply(
         seq=0,
         kind=EventKind.APPROVAL_REQUESTED,
         payload={'proposal_ids': ['p1']},
-        proposals={'p1': _approval_card('legacy_kind')},
+        proposals={'p1': _approval_card('support_issue')},
     )
-    view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
+    support.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
 
-    assert 'внешнего инструмента' not in view.activity_summary
-    assert 'внешнего инструмента' not in view.notice
-    assert 'ждёт' in view.activity_summary
+    assert 'обращения' in support.activity_summary
+    assert 'обращения' in support.notice
 
 
-def test_approval_scope_classifies_platform_side_effect_kinds() -> None:
-    """Каждый side-effect вид имеет свою ветку ожидания и не смешивается с другим."""
+def test_approval_scope_classifies_every_side_effect_kind() -> None:
+    """Каждый side-effect вид имеет свою ветку ожидания."""
     from src.ui_reflex.projection.chat_format import (  # noqa: PLC0415 - приватный классификатор паузы
         _approval_scope,
         _waiting_notice,
@@ -824,13 +863,13 @@ def test_approval_scope_classifies_platform_side_effect_kinds() -> None:
 
 
 def test_approval_scope_reports_multiple_actions_without_masking_kind() -> None:
-    """Смешанный batch сообщает о нескольких действиях, не выдавая один вид за другой."""
+    """Смешанный batch называет несколько действий обобщённо."""
     from src.ui_reflex.projection.chat_format import _approval_scope, _waiting_notice  # noqa: PLC0415 - проверка классификатора
 
-    scope = _approval_scope([{'kind': 'mcp_tool'}, {'kind': 'support_issue'}])
+    scope = _approval_scope([{'kind': 'support_issue'}, {'kind': 'mcp_tool'}])
     notice = _waiting_notice(scope, 'ru')
 
-    assert scope == frozenset({'tool', 'support'})
+    assert scope == frozenset({'support', 'tool'})
     assert 'нескольких действий' in notice
 
 
@@ -882,8 +921,8 @@ def _detail_view(
     return view
 
 
-def test_step_label_uses_masked_detail_query_in_both_locales() -> None:
-    """Подпись шага — «действие + объект» из аргументов, на обоих языках."""
+def test_step_label_is_human_operation_without_query_in_both_locales() -> None:
+    """Подпись шага — название операции без запроса и аргументов, на обоих языках."""
     ru = _detail_view('search_memory', '{\n  "limit": 5,\n  "query": "подтверждённые факты"\n}')
     en = _detail_view(
         'search_memory',
@@ -891,39 +930,50 @@ def test_step_label_uses_masked_detail_query_in_both_locales() -> None:
         locale='en',
     )
 
-    assert ru.activity[0]['label'] == 'Искал в памяти: „подтверждённые факты“'
+    assert ru.activity[0]['label'] == 'Поиск в памяти'
     assert ru.activity[0]['kind'] == 'memory'
-    assert en.activity[0]['label'] == 'Searched memory: “confirmed facts”'
+    assert 'подтверждённые факты' not in ru.activity[0]['label']
+    assert ru.activity[0]['preview_quote'] == ''
+    assert ru.activity[0]['preview_title'] == ''
+    assert en.activity[0]['label'] == 'Memory search'
     assert en.activity[0]['kind'] == 'memory'
 
 
 def test_step_labels_for_web_search_and_public_document() -> None:
-    """Веб-поиск и открытие страницы получают человеческие заголовки."""
-    web = _detail_view('search_public_web', '{"query": "Python memory"}')
+    """Веб-поиск и страница получают человеческие названия без URL."""
+    web = _detail_view('search_public_web', '{"query": "Python"}')
     document = _detail_view(
         'fetch_public_document',
-        '{"url": "https://Example.COM/docs/secret-42?token=hidden", "purpose": "docs"}',
+        '{"url": "https://Example.COM/page/secret-42?token=hidden", "purpose": "research"}',
     )
 
-    assert web.activity[0]['label'] == 'Искал в интернете: „Python memory“'
+    assert web.activity[0]['label'] == 'Поиск в интернете'
     assert web.activity[0]['kind'] == 'search'
-    assert document.activity[0]['label'] == 'Открыл страницу: example.com'
-    assert 'secret-42' not in document.activity[0]['label']
-    assert 'token' not in document.activity[0]['label']
+    assert document.activity[0]['label'] == 'Страница открыта'
+    assert document.activity[0]['preview_kind'] == 'page'
+    assert document.activity[0]['preview_title'] == 'example.com'
+    assert document.activity[0]['preview_source'] == 'Страница'
+    assert 'secret-42' not in json.dumps(
+        [document.activity[0][key] for key in ('label', 'preview_title', 'preview_quote', 'preview_line')],
+        ensure_ascii=False,
+    )
+    assert 'token' not in document.activity[0]['preview_title']
     assert document.activity[0]['kind'] == 'web'
 
 
-def test_read_document_label_skips_raw_ids() -> None:
-    """Документ подписан общим действием, а сырой идентификатор не попадает в заголовок."""
-    document = _detail_view('read_document', '{"document_id": "doc-secret-456"}')
+def test_step_label_is_operation_without_raw_document_ids() -> None:
+    """Документ подписан операцией; сырые id не попадают в превью."""
+    document_id = _detail_view('read_document', '{"document_id": "doc-secret-456"}')
 
-    assert document.activity[0]['label'] == 'Действие выполнено'
-    assert 'doc-secret-456' not in document.activity[0]['label']
-    assert document.activity[0]['kind'] == 'document'
+    assert document_id.activity[0]['label'] == 'Документ прочитан'
+    assert document_id.activity[0]['preview_kind'] == 'document'
+    assert document_id.activity[0]['preview_title'] == 'Документ'
+    assert 'doc-secret-456' not in document_id.activity[0]['preview_line']
+    assert document_id.activity[0]['kind'] == 'document'
 
 
 def test_step_label_falls_back_on_missing_broken_json_and_unknown_tool() -> None:
-    """Нет/битые аргументы и неизвестный инструмент дают прежнюю локализованную подпись."""
+    """Нет/битые аргументы и неизвестный инструмент дают локализованную подпись."""
     missing = ChatView(locale='ru')
     missing.start_turn('проверь', run_id='run-1')
     _apply_all(
@@ -937,34 +987,60 @@ def test_step_label_falls_back_on_missing_broken_json_and_unknown_tool() -> None
     numeric = _detail_view('search_memory', '{"query": 42}')
     unknown = _detail_view('mystery_tool', '{"query": "x"}')
 
-    assert missing.activity[0]['label'] == 'Поиск в памяти завершён'
+    assert missing.activity[0]['label'] == 'Поиск в памяти'
     assert missing.activity[0]['kind'] == 'memory'
-    assert broken.activity[0]['label'] == 'Поиск в памяти завершён'
-    assert numeric.activity[0]['label'] == 'Поиск в памяти завершён'
-    assert unknown.activity[0]['label'] == 'Действие выполнено'
+    assert broken.activity[0]['label'] == 'Поиск в памяти'
+    assert numeric.activity[0]['label'] == 'Поиск в памяти'
+    assert unknown.activity[0]['label'] == 'Действие'
     assert unknown.activity[0]['kind'] == 'generic'
     assert 'mystery_tool' not in unknown.activity[0]['label']
 
 
-def test_step_label_truncates_long_query_and_drops_line_breaks() -> None:
-    """Длинный запрос обрезается с многоточием и не переносится в заголовок строки."""
-    long_query = 'подтверждённые факты\n' + 'очень длинный запрос ' * 12
-    view = _detail_view('search_memory', '{"query": ' + json.dumps(long_query) + '}')
+def test_plain_result_preview_is_normalized_and_truncated_without_tags() -> None:
+    """Обычный текст результата становится цитатой без разметки и переносов."""
+    long_text = '<b>Первый</b> фрагмент\n' + 'очень длинный текст результата ' * 20
+    view = _detail_view('mystery_tool', '{"query": "сырые аргументы"}', result_preview=long_text)
 
-    label = view.activity[0]['label']
-    assert label.startswith('Искал в памяти: „подтверждённые факты')
-    assert label.endswith('…“')
-    assert '\n' not in label
-    assert len(label) <= len('Искал в памяти: „“') + 65
+    row = view.activity[0]
+    quote = row['preview_quote']
+    assert row['preview_kind'] == 'text'
+    assert row['preview_source'] == 'Фрагмент результата'
+    assert quote.startswith('Первый фрагмент')
+    assert quote.endswith('…')
+    assert '<b>' not in quote
+    assert '\n' not in quote
+    assert len(quote) <= 240
+    assert len(row['preview_line']) <= 96
+    assert 'сырые аргументы' not in json.dumps(
+        [row[key] for key in ('label', 'preview_title', 'preview_quote', 'preview_line')],
+        ensure_ascii=False,
+    )
+
+
+def test_broken_json_result_does_not_leak_into_preview() -> None:
+    """Битый или обрезанный JSON результата скрывается, а не показывается сырым."""
+    view = _detail_view('mystery_tool', '{}', result_preview='{"status": "ok", "data": {"id": "secret-1"')
+
+    row = view.activity[0]
+    assert row['preview_kind'] == 'none'
+    assert row['preview_quote'] == ''
+    assert row['preview_title'] == ''
+    assert row['preview_items'] == []
+    assert row['preview_line'] == ''
+    assert 'secret-1' not in json.dumps(
+        [row[key] for key in ('label', 'preview_title', 'preview_subtitle', 'preview_quote', 'preview_line')],
+        ensure_ascii=False,
+    )
 
 
 def test_empty_and_cancelled_outcomes_do_not_use_failed_wording() -> None:
-    """`empty` и `cancelled` не получают формулировку «Не удалось …»."""
-    empty = _detail_view('search_public_web', '{}', outcome='empty')
+    """`empty`, `cancelled` и `unknown` не получают формулировку «Не удалось …»."""
+    empty = _detail_view('search_memory', '{}', outcome='empty')
     cancelled = _detail_view('search_public_web', '{}', outcome='cancelled')
     unknown = _detail_view('search_public_web', '{}', outcome='unknown')
 
-    assert empty.activity[0]['label'] == 'Поиск выполнен'
+    assert empty.activity[0]['label'] == 'В памяти совпадений нет'
+    assert empty.activity[0]['preview_kind'] == 'none'
     assert 'Не удалось' not in empty.activity[0]['label']
     assert cancelled.activity[0]['label'] == 'Действие прервано'
     assert 'Не удалось' not in cancelled.activity[0]['label']
@@ -972,15 +1048,17 @@ def test_empty_and_cancelled_outcomes_do_not_use_failed_wording() -> None:
     assert 'Не удалось' not in unknown.activity[0]['label']
 
 
-def test_row_kinds_cover_mcp_subagent_and_generic() -> None:
+def test_row_kinds_cover_mcp_document_subagent_and_generic() -> None:
     """Стабильный `kind` строки покрывает категории действия."""
     mcp = _detail_view('mcp__github__search_issues', '{}')
+    document = _detail_view('read_document', '{"document_id": "doc-1"}')
     generic = _detail_view('custom_tool', '{}')
     delegation = ChatView(locale='ru')
     delegation.start_turn('проверь', run_id='run-1')
     delegation.apply(seq=0, kind=EventKind.DELEGATION_START, payload=_delegation_start())
 
     assert mcp.activity[0]['kind'] == 'mcp'
+    assert document.activity[0]['kind'] == 'document'
     assert generic.activity[0]['kind'] == 'generic'
     assert delegation.activity[0]['kind'] == 'subagent'
 
@@ -994,5 +1072,448 @@ def test_hidden_label_becomes_full_trace_action() -> None:
         view.apply(seq=index, kind=EventKind.TOOL_START, payload=_start(call_id, 'search_memory'))
         view.apply(seq=100 + index, kind=EventKind.TOOL_RESULT, payload=_result(call_id, 'search_memory'))
 
-    assert view.activity_hidden_count == 2
+    assert view.activity_hidden_count == 7
     assert view._hidden_label() == 'Показать все шаги (10)'
+
+
+def _envelope_result(data: object) -> str:
+    """JSON-envelope результата инструмента в форме ACI."""
+    return json.dumps({'status': 'ok', 'data': data}, ensure_ascii=False)
+
+
+def _preview_detail_view(
+    tool: str,
+    *,
+    result_preview: str = '',
+    args_preview: str = '{}',
+    outcome: str = 'ok',
+    result_truncated: bool = False,
+    locale: str = 'ru',
+    affects: str = '',
+) -> ChatView:
+    """Строка действия с `tool.detail` результата для проверки превью."""
+    detail = {
+        **_detail_payload(tool=tool, args_preview=args_preview, result_preview=result_preview),
+        'result_truncated': result_truncated,
+    }
+    view = ChatView(locale=locale)
+    view.start_turn('проверь', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1', tool, affects=affects)),
+            (EventKind.TOOL_RESULT, _result('c1', tool, outcome=outcome)),
+            (EventKind.TOOL_DETAIL, detail),
+        ],
+    )
+    return view
+
+
+def _preview_fields(row: dict[str, object]) -> str:
+    """Только поля превью строки: сырые args/result для совместимости не в счёте."""
+    keys = (
+        'label',
+        'preview_kind',
+        'preview_title',
+        'preview_subtitle',
+        'preview_quote',
+        'preview_source',
+        'preview_items',
+        'preview_line',
+        'preview_version',
+    )
+    return json.dumps([row[key] for key in keys], ensure_ascii=False)
+
+
+def test_memory_preview_lists_safe_fragments_and_marks_truncation() -> None:
+    """Поиск в памяти раскрывает записи без locator-ов и разметки."""
+    result = _envelope_result(
+        {
+            'items': [
+                {
+                    'path': 'topics/launch.md',
+                    'locator': 'memory:topics/launch.md@rev3',
+                    'excerpt': '<b>Координировал</b>\nзапуск сервиса',
+                },
+                {
+                    'path': 'MEMORY.md',
+                    'locator': 'memory:MEMORY.md@rev3',
+                    'excerpt': 'Развитие витрины данных',
+                },
+                {
+                    'path': '12345678.md',
+                    'locator': 'memory:12345678.md@rev3',
+                    'excerpt': 'Третий фрагмент',
+                },
+                {
+                    'path': 'fourth.md',
+                    'locator': 'memory:fourth.md@rev3',
+                    'excerpt': 'Лишний фрагмент',
+                },
+            ],
+            'memory_revision': 3,
+        }
+    )
+    view = _preview_detail_view('search_memory', result_preview=result, result_truncated=True)
+
+    row = view.activity[0]
+    assert row['label'] == 'Поиск в памяти'
+    assert row['preview_kind'] == 'memory'
+    assert row['preview_source'] == 'Из памяти'
+    assert row['preview_truncated'] == '1'
+    assert row['show_affects'] == '0'
+    assert row['has_details'] == '1'
+    items = row['preview_items']
+    assert isinstance(items, list)
+    assert len(items) == 3
+    assert items[0] == {'label': 'launch', 'text': 'Координировал запуск сервиса'}
+    assert items[1] == {'label': 'MEMORY', 'text': 'Развитие витрины данных'}
+    assert items[2] == {'label': 'Память', 'text': 'Третий фрагмент'}
+    assert row['preview_line'] == 'Координировал запуск сервиса'
+    rendered = _preview_fields(row)
+    assert 'locator' not in rendered
+    assert '@rev3' not in rendered
+    assert 'memory:' not in rendered
+    assert '12345678' not in rendered
+    assert '<b>' not in rendered
+
+
+def test_memory_empty_outcome_has_no_invented_quotes() -> None:
+    """Пустая выдача поиска памяти говорит «совпадений нет» и не показывает цитат."""
+    view = _preview_detail_view(
+        'search_memory',
+        outcome='empty',
+        result_preview=_envelope_result({'items': [{'path': 'MEMORY.md', 'excerpt': 'Не должно попасть'}]}),
+    )
+
+    row = view.activity[0]
+    assert row['label'] == 'В памяти совпадений нет'
+    assert row['preview_kind'] == 'none'
+    assert row['preview_items'] == []
+    assert row['preview_quote'] == ''
+    assert row['preview_line'] == ''
+    assert row['has_details'] == '0'
+    assert 'Не должно попасть' not in _preview_fields(row)
+
+
+def test_memory_plain_text_result_is_quoted_with_source() -> None:
+    """Старая текстовая выдача памяти даёт цитату с подписью источника."""
+    view = _preview_detail_view('search_memory', result_preview='Запуск платёжного сервиса\nи развитие витрины')
+
+    row = view.activity[0]
+    assert row['preview_kind'] == 'memory'
+    assert row['preview_quote'] == 'Запуск платёжного сервиса и развитие витрины'
+    assert row['preview_source'] == 'Из памяти'
+    assert row['preview_line'] == 'Запуск платёжного сервиса и развитие витрины'
+    assert row['has_details'] == '1'
+
+
+def test_document_preview_shows_cover_fields_without_links_or_ids() -> None:
+    """Документ показывает заголовок, формат и версию, но не тело и id."""
+    result = _envelope_result(
+        {
+            'filename': 'secret_notes.docx',
+            'mime_type': 'application/pdf',
+            'version': 3,
+            'text': 'Приватный текст документа',
+            'artifact_ref': 'export:secret_notes.docx',
+        }
+    )
+    view = _preview_detail_view(
+        'read_document',
+        result_preview=result,
+        args_preview='{"document_id": "doc-secret", "version": 3, "format": "pdf"}',
+    )
+
+    row = view.activity[0]
+    assert row['label'] == 'Документ прочитан'
+    assert row['preview_kind'] == 'document'
+    assert row['preview_title'] == 'Документ'
+    assert row['preview_subtitle'] == 'PDF'
+    assert row['preview_version'] == '3'
+    assert row['preview_quote'] == ''
+    assert row['preview_source'] == 'Документ'
+    assert row['show_affects'] == '0'
+    assert row['has_details'] == '1'
+    rendered = _preview_fields(row)
+    assert 'secret_notes' not in rendered
+    assert 'doc-secret' not in rendered
+    assert 'Приватный текст' not in rendered
+    assert 'export:' not in rendered
+
+
+def test_read_document_preview_is_document_cover_without_body() -> None:
+    """Чтение документа даёт обложку и не цитирует тело."""
+    result = _envelope_result(
+        {
+            'document_id': 'doc-secret',
+            'filename': 'notes.pdf',
+            'mime_type': 'application/pdf',
+            'text': 'Приватный текст документа',
+            'locator': 'chars:0-100',
+        }
+    )
+    view = _preview_detail_view('read_document', result_preview=result)
+
+    row = view.activity[0]
+    assert row['label'] == 'Документ прочитан'
+    assert row['preview_kind'] == 'document'
+    assert row['preview_title'] == 'Документ'
+    assert row['preview_subtitle'] == 'PDF'
+    assert row['preview_quote'] == ''
+    rendered = _preview_fields(row)
+    assert 'doc-secret' not in rendered
+    assert 'Приватный текст' not in rendered
+
+
+def test_document_plain_text_result_is_quoted_as_fragment() -> None:
+    """Старый текстовый результат документа становится фрагментом без структуры."""
+    view = _preview_detail_view('read_document', result_preview='Текст документа сохранён без разметки')
+
+    row = view.activity[0]
+    assert row['preview_kind'] == 'document'
+    assert row['preview_title'] == 'Документ'
+    assert row['preview_quote'] == 'Текст документа сохранён без разметки'
+    assert row['show_affects'] == '0'
+
+
+def test_page_preview_uses_only_host_and_safe_text_fragment() -> None:
+    """Страница показывает хост и короткий фрагмент текста без пути и query."""
+    long_text = '<h1>Сводка</h1>\n' + 'Описание материала ' * 30
+    result = _envelope_result(
+        {
+            'url': 'https://docs.example.com/page/secret-42?token=hidden',
+            'final_url': 'https://docs.example.com/final/secret',
+            'text': long_text,
+            'content_hash': 'abc',
+        }
+    )
+    view = _preview_detail_view('fetch_public_document', result_preview=result, result_truncated=True)
+
+    row = view.activity[0]
+    assert row['preview_kind'] == 'page'
+    assert row['preview_title'] == 'docs.example.com'
+    assert row['preview_source'] == 'Страница'
+    assert row['preview_quote'].startswith('Сводка Описание материала')
+    assert len(row['preview_quote']) <= 240
+    assert row['preview_truncated'] == '1'
+    assert row['show_affects'] == '0'
+    rendered = _preview_fields(row)
+    assert 'secret-42' not in rendered
+    assert 'token' not in rendered
+    assert 'content_hash' not in rendered
+
+
+def test_subagent_kinds_and_labels_cover_known_roles() -> None:
+    """Роль субагента определяется по имени; внутреннее имя в подпись не попадает."""
+    cases = {
+        'researcher': ('researcher', 'Проверка специалиста'),
+        'general_purpose': ('researcher', 'Проверка специалиста'),
+        'code_worker': ('code', 'Работа с кодом'),
+        'data_analyst': ('data', 'Анализ данных'),
+        'doc_analyst': ('doc', 'Анализ документов'),
+        'integration_worker': ('integration', 'Помощь с сервисами'),
+        'mystery_agent': ('default', 'Помощь специалиста'),
+    }
+    for name, (kind, label) in cases.items():
+        view = ChatView(locale='ru')
+        view.start_turn('проверь', run_id='run-1')
+        view.apply(
+            seq=0,
+            kind=EventKind.DELEGATION_START,
+            payload={'call_id': 'c1', 'subagent': name, 'scope': 'root'},
+        )
+        row = view.activity[0]
+        assert row['subagent_kind'] == kind, name
+        assert row['label'] == label, name
+        assert row['show_affects'] == '0'
+        assert name not in row['label']
+
+
+def test_group_fields_describe_sample_problems_and_hidden_rows() -> None:
+    """Группа сообщает выборку 3, оставшиеся проблемы и раскрытие."""
+    view = ChatView(locale='ru')
+    view.start_turn('много', run_id='run-1')
+    events: list[tuple[EventKind, dict[str, object]]] = []
+    for index in range(7):
+        call_id = f'c{index}'
+        events.append((EventKind.TOOL_START, _start(call_id, 'search_memory')))
+        outcome = 'error' if index < 5 else 'ok'
+        events.append(
+            (
+                EventKind.TOOL_RESULT,
+                _result(call_id, 'search_memory', outcome=outcome, error_code='timeout' if outcome == 'error' else ''),
+            )
+        )
+    _apply_all(view, events)
+    group = view._current_group()
+    header = view._group_header(group) if group is not None else {}
+
+    assert group is not None
+    assert [row['row_id'] for row in view.activity] == ['c2', 'c3', 'c4']
+    assert group['single'] == '0'
+    assert group['summary_kind'] == 'generic'
+    assert group['has_details'] == '1'
+    assert group['sample_label'] == 'Проблемы и последние шаги · 3 из 7'
+    assert group['problems_note'] == 'Ещё проблем: 2'
+    assert group['hidden_label'] == 'Показать все шаги (7)'
+    assert header['single'] == '0'
+    assert header['summary_kind'] == 'generic'
+    assert header['has_details'] == '1'
+    assert header['sample_label'] == 'Проблемы и последние шаги · 3 из 7'
+    assert header['problems_note'] == 'Ещё проблем: 2'
+
+
+def test_group_fields_for_recent_sample_and_single_step() -> None:
+    """Без проблем выборка подписана «Последние N из M», одиночная группа знает kind."""
+    view = ChatView(locale='ru')
+    view.start_turn('много', run_id='run-1')
+    for index in range(5):
+        call_id = f'c{index}'
+        view.apply(seq=index, kind=EventKind.TOOL_START, payload=_start(call_id, 'search_memory'))
+        view.apply(seq=10 + index, kind=EventKind.TOOL_RESULT, payload=_result(call_id, 'search_memory'))
+    group = view._current_group()
+
+    assert group is not None
+    assert [row['row_id'] for row in view.activity] == ['c2', 'c3', 'c4']
+    assert group['sample_label'] == 'Последние 3 из 5'
+    assert group['problems_note'] == ''
+    assert group['single'] == '0'
+    assert group['summary_kind'] == 'generic'
+    assert group['hidden_label'] == 'Показать все шаги (5)'
+
+    single = ChatView(locale='ru')
+    single.start_turn('один', run_id='run-2')
+    single.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'search_memory'))
+    single.apply(seq=1, kind=EventKind.TOOL_RESULT, payload=_result('c1', 'search_memory'))
+    single_group = single._current_group()
+
+    assert single_group is not None
+    assert single_group['single'] == '1'
+    assert single_group['summary_kind'] == 'memory'
+    assert single_group['summary'] == 'Поиск в памяти'
+    assert single_group['has_details'] == '1'
+    assert single_group['sample_label'] == ''
+
+
+def test_visible_rows_prefer_active_steps_before_recent_ones() -> None:
+    """После проблем и ожидания выборка добирает активные строки, затем последние."""
+    view = ChatView(locale='ru')
+    view.start_turn('много', run_id='run-1')
+    view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c0', 'search_public_web'))
+    for index in range(1, 6):
+        call_id = f'c{index}'
+        view.apply(seq=index, kind=EventKind.TOOL_START, payload=_start(call_id, 'search_memory'))
+        view.apply(seq=10 + index, kind=EventKind.TOOL_RESULT, payload=_result(call_id, 'search_memory'))
+
+    assert [row['row_id'] for row in view.activity] == ['c0', 'c4', 'c5']
+    assert view.activity_summary == 'Ищу в интернете…'
+    assert view.activity_severity == 'running'
+    assert view.activity_hidden_count == 3
+
+
+def test_known_affects_show_provenance_only_when_preview_does_not_name_source() -> None:
+    """Провенанс не дублирует источник в memory-превью и виден у обычного действия."""
+    memory = _preview_detail_view(
+        'search_memory',
+        result_preview=_envelope_result({'items': [{'path': 'MEMORY.md', 'excerpt': 'Факт'}]}),
+    )
+    note = _preview_detail_view(
+        'propose_memory_note',
+        result_preview='{"status": "ok", "data": {}}',
+        affects='memory',
+    )
+
+    memory_row = memory.activity[0]
+    assert memory_row['preview_kind'] == 'memory'
+    assert memory_row['show_affects'] == '0'
+    assert memory_row['has_details'] == '1'
+    note_row = note.activity[0]
+    assert note_row['preview_kind'] == 'none'
+    assert note_row['show_affects'] == '1'
+    assert note_row['has_details'] == '1'
+
+
+def test_terminal_run_statuses_drive_summary_without_counts_or_duration() -> None:
+    """Терминальные статусы дают человеческую сводку и честную тональность."""
+    cases = [
+        (RunStatus.CANCELLED.value, 'Остановлено', 'Остановлено', 'unknown'),
+        (RunStatus.INTERRUPTED.value, 'Выполнение прервано', 'Прервано', 'unknown'),
+        (RunStatus.FAILED.value, 'Выполнение завершилось ошибкой', 'Ошибка', 'error'),
+        (RunStatus.DEGRADED.value, 'Завершено с ограничениями', 'С ограничениями', 'warn'),
+    ]
+    for status, summary, short, severity in cases:
+        view = ChatView(locale='ru')
+        view.start_turn('проверь', run_id='run-1')
+        view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start('c1', 'search_memory'))
+        view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': status})
+
+        assert view.activity_summary == summary, status
+        assert view.activity_summary_short == short, status
+        assert view.activity_severity == severity, status
+        assert 'Шаг' not in view.activity_summary, status
+        assert 'повтор' not in view.activity_summary, status
+
+
+def test_empty_activity_summary_for_running_accepted_and_idle() -> None:
+    """Без строк сводка говорит о подготовке/обработке, а покой остаётся пустым."""
+    from src.ui_reflex.projection.chat_format import _activity_summary  # noqa: PLC0415 - проверка сводки без строк
+
+    assert _activity_summary([], status=RunStatus.RUNNING.value, waiting=False, locale='ru') == (
+        'Обрабатываю запрос…',
+        'Обрабатываю…',
+        'running',
+    )
+    assert _activity_summary([], status=RunStatus.ACCEPTED.value, waiting=False, locale='ru') == (
+        'В очереди на выполнение',
+        'В очереди',
+        'running',
+    )
+    assert _activity_summary([], status=RunStatus.COMPLETED.value, waiting=False, locale='ru') == ('', '', 'idle')
+
+
+def test_failed_action_summary_names_last_error_reason() -> None:
+    """Сводка проблем берёт причину последнего сбоя, а не общий текст."""
+    view = ChatView(locale='ru')
+    view.start_turn('проверь', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1', 'fetch_public_document')),
+            (
+                EventKind.TOOL_RESULT,
+                _result('c1', 'fetch_public_document', outcome='error', error_code='timeout'),
+            ),
+            (EventKind.TOOL_START, _start('c2', 'search_public_web')),
+            (
+                EventKind.TOOL_RESULT,
+                _result('c2', 'search_public_web', outcome='error', error_code='source_unavailable'),
+            ),
+        ],
+    )
+
+    assert view.activity_severity == 'error'
+    assert view.activity_summary == 'Не удалось выполнить: источник недоступен'
+    assert view.activity_summary_short == 'Сбой: источник недоступен'
+
+
+def test_unknown_outcome_summary_is_error_without_duration_or_retry() -> None:
+    """Неизвестный исход write-вызова не выдаётся за успех и не считает попытки."""
+    view = ChatView(locale='ru')
+    view.start_turn('подтверди', run_id='run-1')
+    _apply_all(
+        view,
+        [
+            (EventKind.TOOL_START, _start('c1', 'propose_support_issue')),
+            (
+                EventKind.TOOL_RESULT,
+                _result('c1', 'propose_support_issue', outcome='unknown', error_code='unknown_outcome', attempt=2),
+            ),
+        ],
+    )
+
+    assert view.activity_severity == 'error'
+    assert view.activity_summary == 'Результат действия неизвестен'
+    assert view.activity_summary_short == 'Результат неизвестен'
+    assert 'повтор' not in view.activity_summary
+    assert 'Шаг' not in view.activity_summary

@@ -36,6 +36,7 @@
 | `ops/` | `storage_init.py` | Идемпотентно создать общий S3-бакет и проверить отсутствие опасного `Expiration`-lifecycle над `users/`/`product/`; `--check` без записи; опасное правило — ненулевой код и без молчаливой правки lifecycle | `compose.prod-like.yml` (one-shot `storage-init`), оператор |
 | `ops/` | `storage_probe.py` | Put/get/delete не-PII пробника: доступность и права S3 | оператор, приёмка стенда |
 | `ops/` | `product_memory_sync.py` | Идемпотентно синхронизировать продуктовую Markdown-память (`src/agent_core/memory/library/`: `PRODUCT.md` и `MEMORY_AND_EVIDENCE.md`) в S3-префикс `product/`; `--check` без записи | оператор, релизный стенд |
+| `ops/` | `sandbox_ops.py` | Readiness-гейт, инвентаризация, TTL-очистка (`reap [--dry-run]`) и `cleanup-user` для sandbox-workspace без вывода сырого `user_id` | оператор, cron/systemd timer, runbook `docs/arch/src_infrastructure_sandbox.md` |
 | `load/` | `graph_load.py` | Нагрузка реального графа с fake-LLM, замер checkpoint | runbook `docs/arch/deployment.md` |
 | `load/` | `phase4_load_probe.py` | Probe polling QPS и ожидания пула; при `LISTEN_NOTIFY_ENABLED=true` — с фоновым слушателем | runbook `docs/arch/deployment.md` |
 | `load/` | `listen_notify_probe.py` | Probe LISTEN/NOTIFY: notify→wake p50/p95, пробуждения/сверки, reconcile follower и disabled/degraded fallback; JSON `synthetic`/`blocked` | оператор, замер перед включением LISTEN/NOTIFY |

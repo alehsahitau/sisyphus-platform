@@ -255,11 +255,16 @@ def _aria_current_values(tree: ast.Module) -> list[ast.expr]:
 _STEPS_FIELDS: dict[str, str] = {
     'kind': 'steps',
     'run_id': 'run-1',
-    'summary': 'Выполнено 1 действие',
-    'summary_short': '1 действие',
+    'summary': 'Поиск в памяти',
+    'summary_short': 'Поиск в памяти',
     'severity': 'ok',
     'hidden_label': '',
     'active': '1',
+    'single': '0',
+    'summary_kind': 'memory',
+    'has_details': '1',
+    'sample_label': '',
+    'problems_note': '',
 }
 
 
@@ -1089,14 +1094,15 @@ def test_shell_and_chat_have_single_scroll_owner() -> None:
     assert _style_literal(transcript, 'flex') == '1'
     assert _style_literal(transcript, 'minHeight') == '0'
     assert _style_value(panel, 'overflowY') is None
-    # Лента и кнопка «Вниз» делят relative-область: скроллит по-прежнему только лента.
+    # Лента и кнопка «Вниз» делят flex-колонку: кнопка в отдельной полосе под
+    # скроллом, а скроллит по-прежнему только лента.
     chat_parents = _parent_map(chat)
     region = chat_parents[id(transcript)]
     assert _style_literal(region, 'display') == 'flex'
     assert _style_literal(region, 'flexDirection') == 'column'
     assert _style_literal(region, 'flex') == '1'
     assert _style_literal(region, 'minHeight') == '0'
-    assert _style_literal(region, 'position') == 'relative'
+    assert _style_literal(region, 'position') is None
     assert _style_value(region, 'overflowY') is None
 
     # Композер закреплён в доке и не является потомком скроллящейся ленты.
@@ -2475,7 +2481,7 @@ def test_app_registers_workspace_routes() -> None:
         pytest.param(
             RunStatus.CANCELLED,
             {'status': 'cancelled'},
-            'Запуск отменён.',
+            'Остановлено.',
             'info',
             id='cancelled',
         ),
@@ -3094,7 +3100,7 @@ async def test_chat_cancel_recovers_run_after_state_reset(monkeypatch: pytest.Mo
     await state.cancel_run()
 
     assert called == ['r-lost']
-    assert 'Отмена запрошена' in state.notice
+    assert 'Останавливаю…' in state.notice
 
 
 async def test_chat_cancel_running_and_follow_without_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3113,7 +3119,7 @@ async def test_chat_cancel_running_and_follow_without_run(monkeypatch: pytest.Mo
     monkeypatch.setattr('src.ui_reflex.chat.conversation.get_app_container', lambda: container)
 
     await state.cancel_run()
-    assert 'Отмена запрошена' in state.notice
+    assert 'Останавливаю…' in state.notice
 
 
 async def test_chat_decide_success_without_resume(monkeypatch: pytest.MonkeyPatch) -> None:

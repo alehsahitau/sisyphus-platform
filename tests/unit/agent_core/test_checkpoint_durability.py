@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
 import pytest
@@ -13,19 +12,11 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from pydantic import ValidationError
 
-from src.agent_core.agents.delegation_events import bind_delegation_sink, reset_delegation_sink
 from src.agent_core.agents.factory import AgentHandle, build_agent
 from src.agent_core.agents.settings import (
     AgentCapabilities,
     AgentRuntimeConfig,
     AgentSpec,
-    SubAgentSpec,
-)
-from src.agent_core.agents.subagents import (
-    _build_subagent_run_config,
-    _run_subagent,
-    _stream_subagent,
-    _wrap_compiled_subagent,
 )
 from src.agent_core.registry import AgentRegistry
 from src.application.events import EventKind, RunStatus
@@ -66,18 +57,12 @@ class _RecordingGraph:
         self._error = error
         self.ainvoke_calls: list[dict[str, Any]] = []
         self.astream_calls: list[dict[str, Any]] = []
-        self.invoke_calls: list[dict[str, Any]] = []
 
     async def ainvoke(self, state: Any, config: Any = None, **kwargs: Any) -> dict[str, Any]:
         """Записать async-вызов и вернуть состояние с ответом."""
         self.ainvoke_calls.append({'state': state, 'config': config, **kwargs})
         if self._error is not None:
             raise self._error
-        return {'messages': [AIMessage(content='ok')]}
-
-    def invoke(self, state: Any, config: Any = None, **kwargs: Any) -> dict[str, Any]:
-        """Записать sync-вызов и вернуть состояние с ответом."""
-        self.invoke_calls.append({'state': state, 'config': config, **kwargs})
         return {'messages': [AIMessage(content='ok')]}
 
     def astream(self, state: Any, config: Any = None, **kwargs: Any) -> AsyncIterator[Any]:
@@ -176,17 +161,6 @@ async def _collect(executor: RegistryRunExecutor) -> list[Any]:
     return [event async for event in executor.stream(_REQUEST)]
 
 
-def _subagent_handle(graph: Any, *, durability: str = 'async') -> Any:
-    """Собрать handle-двойник субагента с заданным графом и durability."""
-    return SimpleNamespace(
-        graph=graph,
-        base_metadata={},
-        provider='mistral',
-        model_name='sub-model',
-        checkpoint_durability=durability,
-    )
-
-
 def test_checkpoint_durability_defaults_to_async() -> None:
     """Дефолт политики durability — неблокирующий `async`."""
     config = AgentRuntimeConfig()
@@ -281,74 +255,6 @@ async def test_handle_astream_close_awaits_graph_stream_cleanup() -> None:
     # Assert
     assert first is not None
     assert graph.closed is True
-
-
-async def test_run_subagent_passes_durability_to_ainvoke() -> None:
-    """Tools-режим `_run_subagent` передаёт durability handle в `ainvoke`."""
-    # Arrange
-    graph = _RecordingGraph()
-    handle = _subagent_handle(graph, durability='exit')
-    spec = SubAgentSpec(name='helper', description='Помощник', system_prompt='Ты помощник.')
-    config = AgentRuntimeConfig()
-
-    # Act
-    result = await _run_subagent(handle, spec=spec, config=config, task='сделай', depth=0)
-
-    # Assert
-    assert result == 'ok'
-    assert graph.ainvoke_calls[0]['durability'] == 'exit'
-    assert graph.ainvoke_calls[0]['config']['metadata']['checkpoint_durability'] == 'exit'
-
-
-async def test_stream_subagent_passes_durability_to_astream() -> None:
-    """`_stream_subagent` передаёт durability в `astream` субагента."""
-    # Arrange
-    graph = _RecordingGraph(chunks=[('values', {'messages': [AIMessage(content='ok')]})])
-    handle = _subagent_handle(graph, durability='sync')
-    spec = SubAgentSpec(name='helper', description='Помощник', system_prompt='Ты помощник.')
-    merged_cfg, _, _ = _build_subagent_run_config(
-        handle,
-        spec=spec,
-        config=AgentRuntimeConfig(),
-        tag='subagent',
-        depth=0,
-    )
-
-    # Act
-    state = await _stream_subagent(
-        handle,
-        {'messages': []},
-        merged_cfg,
-        spec=spec,
-        call_id='call-1',
-        emit=lambda _kind, _payload: None,
-    )
-
-    # Assert
-    assert state == {'messages': [AIMessage(content='ok')]}
-    assert graph.astream_calls[0]['durability'] == 'sync'
-
-
-async def test_native_compiled_subagent_passes_durability_on_invoke_and_ainvoke() -> None:
-    """Нативный CompiledSubAgent пробрасывает durability в sync и async вызовы."""
-    # Arrange
-    graph = _RecordingGraph()
-    handle = _subagent_handle(graph, durability='sync')
-    spec = SubAgentSpec(name='helper', description='Помощник', system_prompt='Ты помощник.')
-    entry = _wrap_compiled_subagent(handle, spec=spec, config=AgentRuntimeConfig(), depth=0)
-    runnable = entry['runnable']
-
-    # Act
-    token = bind_delegation_sink(None)
-    try:
-        runnable.invoke({'messages': []})
-        await runnable.ainvoke({'messages': []})
-    finally:
-        reset_delegation_sink(token)
-
-    # Assert
-    assert graph.invoke_calls[0]['durability'] == 'sync'
-    assert graph.ainvoke_calls[0]['durability'] == 'sync'
 
 
 async def test_executor_stream_passes_durability_and_metadata() -> None:
@@ -452,7 +358,7 @@ async def test_checkpoint_write_error_after_stream_is_failed_not_completed() -> 
 async def test_interrupt_waits_for_stream_close_before_awaiting_decision() -> None:
     """Пауза HITL отдаётся после закрытия потока, чтобы барьер записей успел сработать."""
     # Arrange
-    interrupt = {'action_requests': [{'id': 'act-1', 'name': 'write_document', 'args': {}}]}
+    interrupt = {'action_requests': [{'id': 'act-1', 'name': 'propose_support_issue', 'args': {}}]}
     gate = asyncio.Event()
     release = asyncio.Event()
     handle = _ScriptedHandle(
@@ -476,7 +382,7 @@ async def test_interrupt_waits_for_stream_close_before_awaiting_decision() -> No
 async def test_interrupt_with_checkpoint_write_error_is_failed_not_awaiting() -> None:
     """Ошибка записи после interrupt-чанка даёт `failed`, а не `awaiting_decision`."""
     # Arrange
-    interrupt = {'action_requests': [{'id': 'act-1', 'name': 'write_document', 'args': {}}]}
+    interrupt = {'action_requests': [{'id': 'act-1', 'name': 'propose_support_issue', 'args': {}}]}
     handle = _ScriptedHandle(
         [('updates', {'__interrupt__': (interrupt,)})],
         error=RuntimeError('checkpoint write failed'),

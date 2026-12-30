@@ -16,6 +16,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from src.application.citations import citations_from_metadata
@@ -23,9 +24,16 @@ from src.application.errors import InvalidCommandError
 from src.application.runs.queue import MAX_QUEUED_MESSAGE_CHARS, MAX_QUEUED_MESSAGES
 from src.application.runs.turn import MAX_TURN_PROMPT_CHARS
 from src.application.shared.query_limits import MAX_CONVERSATION_PAGE, MAX_EVENT_PAGE
+from src.application.subagent_tasks.common import BACKGROUND_TASKS_WINDOW
 from src.application.tool_events import sanitize_server_label, split_mcp_tool
 from src.infrastructure.logging import get_logger
-from src.ui_reflex.api.dto import API_VERSION, iso_datetime, serialize_conversation, serialize_conversation_fork
+from src.ui_reflex.api.dto import (
+    API_VERSION,
+    iso_datetime,
+    serialize_background_task,
+    serialize_conversation,
+    serialize_conversation_fork,
+)
 from src.ui_reflex.api.limits import DEFAULT_CONVERSATION_PAGE, DEFAULT_EVENT_PAGE, MAX_JSON_BODY_BYTES
 from src.ui_reflex.api.writes.limits import MAX_DECISION_COMMENT_CHARS, MAX_WRITE_FIELD_CHARS
 from src.ui_reflex.i18n import DEFAULT_LOCALE, LOCALES, resolve
@@ -38,6 +46,7 @@ from src.ui_reflex.projection import (
     STOP_STATUSES,
     ChatView,
     approval_view,
+    background_tasks_state_key,
     run_status_label,
     terminal_restore_notice,
 )
@@ -57,6 +66,8 @@ if TYPE_CHECKING:
         TerminalRun,
     )
     from src.application.runs.queries import GetConversationRunQuery, GetRunSnapshotQuery
+    from src.application.subagent_tasks.dto import SubagentTaskView
+    from src.application.subagent_tasks.queries import ListSubagentTasksQuery
 
 __all__ = [
     'PROTOCOL_VERSION',
@@ -156,7 +167,8 @@ def capabilities_payload() -> dict[str, Any]:
             'idempotent_turns': True,
             'tokens': True,
             'locale_query': True,
-            'sse': False,
+            'background_tasks': True,
+            'sse': True,
         },
     }
 
@@ -200,6 +212,7 @@ async def build_view(  # noqa: PLR0913 - запросы передаются я�
     snapshot_query: GetConversationSnapshotQuery,
     run_query: GetConversationRunQuery,
     run_snapshot_query: GetRunSnapshotQuery,
+    background_tasks_query: ListSubagentTasksQuery | None = None,
 ) -> ViewResult:
     """Собрать view разговора владельца либо подтвердить совпадение курсора.
 
@@ -214,6 +227,7 @@ async def build_view(  # noqa: PLR0913 - запросы передаются я�
     """
     limit = clamp_message_limit(message_limit)
     state = await state_query.execute(conversation_id=conversation_id, actor_user_id=actor_user_id)
+    background_tasks_key = background_tasks_state_key(state)
     cursor = state_cursor(state, locale)
     if _matches_etag(if_none_match, cursor):
         _log.debug(
@@ -235,6 +249,11 @@ async def build_view(  # noqa: PLR0913 - запросы передаются я�
         run_snapshot_query=run_snapshot_query,
     )
     terminal = await _terminal_run(snapshot, actor_user_id=actor_user_id, run_query=run_query)
+    background_tasks = await _load_background_tasks(
+        background_tasks_query,
+        actor_user_id=actor_user_id,
+        conversation_id=conversation_id,
+    )
     body, cursor = assemble_view(
         snapshot=snapshot,
         journal=journal,
@@ -242,6 +261,9 @@ async def build_view(  # noqa: PLR0913 - запросы передаются я�
         terminal=terminal,
         message_limit=limit,
         locale=locale,
+        background_tasks=background_tasks,
+        background_tasks_key=background_tasks_key,
+        now=datetime.now(tz=UTC),
     )
     _log.debug(
         'api: view собран',
@@ -268,10 +290,39 @@ def state_cursor(state: ConversationState, locale: str) -> str:
         latest=_ref_payload(state.latest_run),
         pending=list(state.pending_proposal_ids),
         queue_count=state.queue_count,
+        background_tasks=background_tasks_state_key(state),
     )
 
 
-def assemble_view(
+async def _load_background_tasks(
+    query: ListSubagentTasksQuery | None,
+    *,
+    actor_user_id: str,
+    conversation_id: str,
+) -> tuple[SubagentTaskView, ...]:
+    """Прочитать owner-scoped задачи разговора; сбой не ломает view."""
+    if query is None:
+        return ()
+    try:
+        return await query.execute(
+            user_id=actor_user_id,
+            parent_conversation_id=conversation_id,
+            limit=BACKGROUND_TASKS_WINDOW,
+        )
+    except Exception as exc:  # noqa: BLE001 - карточки задач не должны ронять разговор
+        _log.warning(
+            'api: фоновые задачи разговора не прочитаны',
+            extra={
+                'conversation_id': conversation_id,
+                'user_id': actor_user_id,
+                'code': getattr(exc, 'code', ''),
+                'error_type': type(exc).__name__,
+            },
+        )
+        return ()
+
+
+def assemble_view(  # noqa: PLR0913 - явные зависимости view
     *,
     snapshot: ConversationSnapshot,
     journal: Sequence[RunEventRecord] | None = None,
@@ -279,6 +330,9 @@ def assemble_view(
     terminal: TerminalRun | None = None,
     message_limit: int = DEFAULT_CONVERSATION_PAGE,
     locale: str = DEFAULT_LOCALE,
+    background_tasks: Sequence[SubagentTaskView] = (),
+    background_tasks_key: str = '',
+    now: datetime | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Собрать тело view из согласованного снимка и переигранного журнала.
 
@@ -295,6 +349,15 @@ def assemble_view(
     run = active or latest
     events = tuple(journal) if journal is not None else snapshot.events
     view, cards = _replay(snapshot=snapshot, events=events, run=run, active=active is not None, locale=locale)
+    moment = now or datetime.now(tz=UTC)
+    if not background_tasks_key and background_tasks:
+        background_tasks_key = '|'.join(
+            f'{task.task_id}:{task.generation}:{task.public_status}:{task.updated_at or task.finished_at or ""}'
+            for task in background_tasks
+        )
+    task_cards = [serialize_background_task(task, locale=locale, now=moment) for task in background_tasks]
+    for card in task_cards:
+        card['title'] = _clean(str(card.get('title') or ''))
 
     view.cursor = max(view.cursor, snapshot.next_seq)
     notice, notice_kind = _notice(active=active, terminal=terminal, view=view, status=view.status, locale=locale)
@@ -307,6 +370,7 @@ def assemble_view(
         latest=_run_payload(latest),
         pending=[proposal.proposal_id for proposal in snapshot.pending_proposals],
         queue_count=snapshot.queue_count,
+        background_tasks=background_tasks_key,
     )
     body: dict[str, Any] = {
         'ok': True,
@@ -333,6 +397,7 @@ def assemble_view(
             'limit': MAX_QUEUED_MESSAGES,
             'has_more': snapshot.queue_count > MAX_QUEUED_MESSAGES,
         },
+        'background_tasks': task_cards,
         'todos': _todos(view.todos, locale=locale),
         'history': {
             'message_seq': snapshot.message_seq,
@@ -536,6 +601,8 @@ def _message_dto(item: Mapping[str, Any], *, messages: Sequence[MessageRecord]) 
         'streaming': item['streaming'] == '1',
         'created_at': iso_datetime(record.created_at) if record is not None else None,
     }
+    if item.get('continuation') == '1':
+        payload['continuation'] = True
     citations = record.citations if record is not None else ()
     if not citations:
         citations = citations_from_metadata({'citations': item.get('citations')})
@@ -558,7 +625,7 @@ def _activity_dto(view: ChatView, *, run_id: str) -> dict[str, Any]:
     }
 
 
-def _row_dto(row: Mapping[str, str]) -> dict[str, Any]:
+def _row_dto(row: Mapping[str, Any]) -> dict[str, Any]:
     """Строка действия: у субагента добавляется карточка, у остальных нет."""
     payload: dict[str, Any] = {
         'kind': 'subagent' if row.get('is_subagent') == '1' else 'tool',
@@ -619,6 +686,17 @@ def _approval_dto(card: Mapping[str, str], *, proposal_id: str, locale: str) -> 
         payload.update(_mcp_fields(card, locale=locale))
     else:
         payload['details'] = _details(kind, card, locale=locale)
+    review_verdict = card.get('review_verdict', '')
+    if review_verdict:
+        payload.update(
+            {
+                'review_verdict': _clean(review_verdict),
+                'review_status': _clean(card.get('review_status', '')),
+                'review_findings': _clean(card.get('review_findings', '')),
+                'review_evidence_refs': _clean(card.get('review_evidence_refs', '')),
+                'review_applies_to_current': card.get('review_applies_to_current', '0') == '1',
+            }
+        )
     return payload
 
 
@@ -700,10 +778,24 @@ def _reducer_message(message: MessageRecord) -> dict[str, Any]:
         'run_id': message.run_id,
         'rating': '0',
     }
+    if message.role == 'assistant' and message.metadata.get('origin') == 'subagent_followup':
+        row['origin'] = 'subagent_followup'
     citations = message.citations
     if citations:
         row['citations'] = [citation.to_metadata() for citation in citations]
     return row
+
+
+def _review_card_fields_from_view(view: Mapping[str, Any]) -> dict[str, str]:
+    """Прокинуть поля вердикта ревью из проекции в карточку чата."""
+    keys = (
+        'review_verdict',
+        'review_status',
+        'review_findings',
+        'review_evidence_refs',
+        'review_applies_to_current',
+    )
+    return {key: str(view[key]) for key in keys if key in view}
 
 
 def _reducer_card(proposal: Proposal, *, locale: str) -> dict[str, str]:
@@ -727,6 +819,7 @@ def _reducer_card(proposal: Proposal, *, locale: str) -> dict[str, str]:
         'issue_title': view['issue_title'],
         'issue_repo': view['issue_repo'],
         'issue_labels': view['issue_labels'],
+        **_review_card_fields_from_view(view),
     }
 
 
@@ -756,7 +849,7 @@ def _ref_payload(run: RunRef | None) -> dict[str, Any] | None:
     return {'run_id': run.run_id, 'status': run.status.value, 'last_seq': run.last_seq}
 
 
-def _cursor(
+def _cursor(  # noqa: PLR0913 - канонический payload курсора
     *,
     conversation_id: str,
     locale: str,
@@ -766,6 +859,7 @@ def _cursor(
     latest: dict[str, Any] | None,
     pending: list[str],
     queue_count: int,
+    background_tasks: str = '',
 ) -> str:
     """Непрозрачный курсор `v1:<sha256>` от канонического JSON.
 
@@ -782,6 +876,7 @@ def _cursor(
         'latest': latest,
         'pending': pending,
         'queue_count': queue_count,
+        'background_tasks': background_tasks,
     }
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return f'v1:{hashlib.sha256(canonical.encode("utf-8")).hexdigest()}'

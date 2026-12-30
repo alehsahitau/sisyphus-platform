@@ -7,6 +7,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+from src.application.conversations.visibility import (
+    CONVERSATION_KIND_CHAT,
+    CURATION_EXCLUDED_EXECUTION_CLASSES,
+)
 from src.application.errors import VersionConflictError
 from src.application.skill_curator.dto import (
     PreparedSkillProposal,
@@ -236,6 +240,14 @@ class InMemorySkillCuratorStore:
         )
         return items[: max(1, limit)]
 
+    @staticmethod
+    def _run_visible_for_curation(run: MemoryCurationRun) -> bool:
+        """Повторить SQL-фильтр окна: только видимый chat без фоновых классов."""
+        return (
+            run.conversation_kind == CONVERSATION_KIND_CHAT
+            and run.execution_class not in CURATION_EXCLUDED_EXECUTION_CLASSES
+        )
+
     async def list_runs_for_curation(
         self,
         *,
@@ -249,7 +261,8 @@ class InMemorySkillCuratorStore:
         selected = [
             run
             for run in runs
-            if run.created_at <= upper_bound
+            if self._run_visible_for_curation(run)
+            and run.created_at <= upper_bound
             and (after_created_at is None or (run.created_at, run.run_id) > (after_created_at, after_run_id))
         ]
         return selected[: max(1, limit)]
@@ -261,7 +274,12 @@ class InMemorySkillCuratorStore:
         run_ids: Sequence[str],
     ) -> list[MemoryCurationMessage]:
         selected = set(run_ids)
-        return [message for message in self.curation_messages.get(user_id, []) if message.run_id in selected]
+        hidden = {run.run_id for run in self.curation_runs.get(user_id, []) if not self._run_visible_for_curation(run)}
+        return [
+            message
+            for message in self.curation_messages.get(user_id, [])
+            if message.run_id in selected and message.run_id not in hidden and not message.is_system_origin
+        ]
 
     async def finalize_skill_curation(self, commit: SkillCurationCommit) -> SkillCurationCommitResult:
         if self.fail_finalize is not None:

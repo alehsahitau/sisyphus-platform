@@ -99,7 +99,7 @@ async def test_user_run_list_sql_excludes_research() -> None:
     assert await repository.list_for_user(user_id='user-a', limit=10) == ()
 
     assert sqls
-    assert "execution_class NOT IN ('research', 'speculative_fork')" in sqls[-1]
+    assert "execution_class NOT IN ('research', 'speculative_fork', 'subagent', 'subagent_followup')" in sqls[-1]
 
 
 def test_research_run_record_carries_execution_class() -> None:

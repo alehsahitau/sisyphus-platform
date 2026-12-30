@@ -21,15 +21,6 @@ def _default_price_resolver(provider: str | None, model: str) -> ModelPricingSec
     return LLMConfig.load().price_for(provider, model)
 
 
-def _delegation_final_status(outcome: ToolOutcome) -> str:
-    """Свести итог вызова субагента к терминальному статусу карточки."""
-    if outcome in {'ok', 'empty'}:
-        return 'complete'
-    if outcome == 'cancelled':
-        return 'cancelled'
-    return 'error'
-
-
 def _tool_outcome(status: str, code: str) -> ToolOutcome:  # noqa: PLR0911 - короткая таблица исходов
     """Свести статус конверта инструмента к итогу для интерфейса.
 

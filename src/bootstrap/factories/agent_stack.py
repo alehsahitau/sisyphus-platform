@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from langchain.agents.middleware.types import AgentMiddleware
 
     from src.agent_core.agents.middlewares.memory_flush import MemoryFlushPort
-    from src.agent_core.agents.settings import AgentSpec, SubAgentSpec
+    from src.agent_core.agents.settings import AgentSpec, AsyncSubAgentSpec
     from src.agent_core.mcp import MCPConfig
     from src.agent_core.mcp.internal import InternalMCPGateway
     from src.agent_core.models.settings import LLMConfig
@@ -124,6 +124,8 @@ class AgentStack:
     decision_models: DecisionModelsBundle | None = None
     provider_catalog: ProviderCatalog | None = None
     model_resolver: ModelResolver | None = None
+    middleware_deps: MiddlewareDependencies | None = None
+    sandbox_workspace_dir: str = '/workspace'
 
 
 def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и файловой памяти
@@ -142,8 +144,14 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
     user_skills_service: UserSkillsService | None = None,
     memory_flush: MemoryFlushPort | None = None,
     secrets: UserSecretsService | None = None,
+    bind_middleware_deps: bool = True,
 ) -> AgentStack:
-    """Собрать LLM/MCP-сервисы, привязать middleware и зарегистрировать спеки."""
+    """Собрать LLM/MCP-сервисы, привязать middleware и зарегистрировать спеки.
+
+    `bind_middleware_deps=False` откладывает привязку `MiddlewareDependencies`
+    к реестру: assembly добавляет в неё `subagent_tasks` после сборки
+    run-стека.
+    """
     invalidate_hook = _InvalidationHook()
     server_section = llm_config.server_provider
     server_catalog = (
@@ -217,15 +225,15 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
             resolver=model_resolver,
         )
     prompt_cache_middlewares = _prompt_cache_middlewares()
-    registry.bind_middleware_deps(
-        MiddlewareDependencies(
-            steering_queue=RunMessageQueueSteeringAdapter(queue=run_messages),
-            screening=screening.binding if screening is not None else None,
-            extra_middleware=(*decision_middlewares, *prompt_cache_middlewares),
-            memory_flush=memory_flush,
-            secret_redactor=redact_current_secrets,
-        )
+    middleware_deps = MiddlewareDependencies(
+        steering_queue=RunMessageQueueSteeringAdapter(queue=run_messages),
+        screening=screening.binding if screening is not None else None,
+        extra_middleware=(*decision_middlewares, *prompt_cache_middlewares),
+        memory_flush=memory_flush,
+        secret_redactor=redact_current_secrets,
     )
+    if bind_middleware_deps:
+        registry.bind_middleware_deps(middleware_deps)
     prompt_cache_middleware = (
         cast('AgentMiddleware[Any, Any, Any]', prompt_cache_middlewares[0]) if prompt_cache_middlewares else None
     )
@@ -291,13 +299,22 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
     invalidate_hook.bind(user_agent_provider)
     if set_shell_execute_allowed(sandbox_active) != sandbox_active:
         registry.clear_cache()
-    sandbox_workers: tuple[SubAgentSpec, ...] = ()
+    sandbox_workers: tuple[AsyncSubAgentSpec, ...] = ()
     if sandbox_active and sandbox_runtime.backend is not None:
         sandbox_workers = build_sandbox_worker_subagents(
             backend=cast('Any', sandbox_runtime.backend),
             workspace_dir=sandbox_config.workspace_dir,
             timeout_sec=sandbox_config.command_timeout_sec,
+            agent_backend=agent_backend,
         )
+        if user_skills_active:
+            sandbox_workers = tuple(with_user_skills(worker) for worker in sandbox_workers)
+        sandbox_workers = tuple(
+            _with_worker_prompt_cache(with_required_tools(worker), prompt_cache_middleware)
+            for worker in sandbox_workers
+        )
+        for worker in sandbox_workers:
+            registry.register(worker)
     # Финальная регистрация стартует от уже собранной спеки: `register_default_specs`
     # инъектировал side-effect набор, а `model_copy` от модульной константы его теряет.
     for idx, product_spec in enumerate(DEFAULT_PRODUCT_SPECS):
@@ -338,7 +355,23 @@ def build_agent_stack(  # noqa: PLR0913 - явный DI сервисов и фа
         decision_models=decision_models,
         provider_catalog=provider_catalog,
         model_resolver=model_resolver,
+        middleware_deps=middleware_deps,
+        sandbox_workspace_dir=sandbox_config.workspace_dir,
     )
+
+
+def _with_worker_prompt_cache(
+    spec: AsyncSubAgentSpec,
+    middleware: AgentMiddleware[Any, Any, Any] | None,
+) -> AsyncSubAgentSpec:
+    """Добавить prompt caching в изолированный root-граф async-воркера."""
+    if middleware is None:
+        return spec
+    extras = spec.capabilities.extra_middleware
+    if any(getattr(item, 'name', None) == middleware.name for item in extras):
+        return spec
+    capabilities = spec.capabilities.model_copy(update={'extra_middleware': (*extras, middleware)})
+    return spec.model_copy(update={'capabilities': capabilities})
 
 
 def _prompt_cache_middlewares() -> tuple[Any, ...]:
@@ -451,7 +484,7 @@ def _register_spec(  # noqa: PLR0913 - явный DI монтирования с
     mcp_config: MCPConfig,
     internal_mcp: InternalMCPGateway,
     sandbox_active: bool = False,
-    sandbox_workers: Sequence[SubAgentSpec] = (),
+    sandbox_workers: Sequence[AsyncSubAgentSpec] = (),
     product_memory_block: str | None = None,
     is_default: bool = False,
     user_skills_active: bool = False,
@@ -516,8 +549,6 @@ def build_speculative_fork_spec(source: AgentSpec) -> AgentSpec:
             'interrupt_on': {},
             'allow_shell_execute': False,
             'filesystem_mode': 'read_only',
-            'subagents': (),
-            'general_purpose_subagent': False,
             'skills': (),
             'memory': (),
             'user_skills': False,
@@ -528,6 +559,9 @@ def build_speculative_fork_spec(source: AgentSpec) -> AgentSpec:
             'tool_call_limit': 10,
             'model_call_limit': 8,
             'critical_rubric': None,
+            'pre_action_review': None,
+            'pre_action_reviewers': (),
+            'async_subagents': (),
             'extra_middleware': (),
         }
     )

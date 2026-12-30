@@ -80,8 +80,9 @@ async def test_read_only_spec_is_registered_hidden_and_hitl_free() -> None:
     assert capabilities.interrupt_on == {}
     assert capabilities.allow_shell_execute is False
     assert capabilities.filesystem_mode == 'read_only'
-    assert capabilities.subagents == ()
-    assert capabilities.general_purpose_subagent is False
+    assert capabilities.async_subagents == ()
+    assert capabilities.pre_action_review is None
+    assert capabilities.pre_action_reviewers == ()
     assert capabilities.skills == ()
     assert capabilities.user_skills is False
     assert capabilities.user_memory is True

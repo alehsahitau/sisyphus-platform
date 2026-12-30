@@ -2,7 +2,7 @@
   "ok": true,
   "schema_version": 1,
   "protocol_version": 1,
-  "view_cursor": "v1:0bdf5f3e9e86c268da3ce7c6596053c13e0f89da40c71d8ffeaccee586b9f882",
+  "view_cursor": "v1:eedbfd74333756cb07e6547729911a6e00142b279db2853794b89d21bd0e13a1",
   "locale": "ru",
   "conversation": {
     "conversation_id": "c-1",
@@ -39,6 +39,7 @@
     "limit": 3,
     "has_more": false
   },
+  "background_tasks": [],
   "todos": [
     {
       "content": "Проверить задачу",
@@ -92,7 +93,7 @@
           "key": "call:c1",
           "call_id": "c1",
           "tool_id": "search_memory",
-          "label": "Искал в памяти: „план“",
+          "label": "Поиск в памяти",
           "status": "ok",
           "status_label": "готово",
           "detail": "",
@@ -115,7 +116,7 @@
           "key": "call:c2",
           "call_id": "c2",
           "tool_id": "task",
-          "label": "Проверка завершена",
+          "label": "Проверка специалиста",
           "status": "ok",
           "status_label": "готово",
           "detail": "",

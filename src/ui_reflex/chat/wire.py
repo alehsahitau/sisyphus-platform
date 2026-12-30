@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from src.ui_reflex.charts.plotly_spec import extract_plotly_charts, strip_plotly_blocks_streaming
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -40,21 +42,34 @@ SCALAR_FIELDS: tuple[str, ...] = (
 
 
 def normalize_timeline_citations(timeline: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Добавить пустой список citations ответам без источников для reactive-цикла.
+    """Привести элементы ленты к форме reactive-цикла: citations и charts.
 
-    Проекция и view оставляют поле необязательным; в состоянии UI ключ должен
-    существовать у каждого ответа ассистента, иначе `rx.foreach` по нему
-    компилируется в чтение отсутствующего свойства.
+    Проекция и view оставляют поля необязательными; в состоянии UI у каждого
+    сообщения должен существовать `charts` (у вопроса — пустой список), а у
+    ответа ассистента — `citations`. Валидные plotly-блоки вырезаются из
+    markdown ответа в `charts`; потоковый ответ графиков не рисует.
     """
     items: list[dict[str, Any]] = []
     for item in timeline:
-        if item.get('kind') == 'message' and item.get('role') == 'assistant':
-            raw = item.get('citations')
-            citations = [dict(entry) for entry in raw if isinstance(entry, dict)] if isinstance(raw, list) else []
-            if item.get('citations') != citations:
-                items.append({**item, 'citations': citations})
-                continue
-        items.append(item)
+        if item.get('kind') != 'message':
+            items.append(item)
+            continue
+        normalized = dict(item)
+        if normalized.get('role') == 'assistant':
+            raw = normalized.get('citations')
+            normalized['citations'] = (
+                [dict(entry) for entry in raw if isinstance(entry, dict)] if isinstance(raw, list) else []
+            )
+            if normalized.get('streaming') == '1':
+                normalized['text'] = ''
+                normalized['charts'] = []
+            else:
+                stripped, charts = extract_plotly_charts(str(normalized.get('text') or ''))
+                normalized['text'] = stripped
+                normalized['charts'] = charts
+        else:
+            normalized['charts'] = []
+        items.append(normalized)
     return items
 
 
@@ -65,12 +80,13 @@ def split_streaming_timeline(
 
     Полный `text` и `reasoning` в проекции и серверном view сохраняются:
     меняется только канал публикации в `rx.State`. Возвращает копию списка,
-    где у потокового элемента оба поля пусты, и сами значения отдельно.
+    где у потокового элемента оба поля пусты, и сами значения отдельно;
+    plotly-блоки из потокового текста скрыты до финального сообщения.
     """
     items = list(timeline)
     for index, item in enumerate(items):
         if item.get('kind') == 'message' and item.get('streaming') == '1':
-            streaming_text = str(item.get('text') or '')
+            streaming_text = strip_plotly_blocks_streaming(str(item.get('text') or ''))
             streaming_reasoning = str(item.get('reasoning') or '')
             # Меняем только саму потоковую строку: остальные элементы ленты
             # переиспользуются без копирования, пока их содержимое не изменилось.

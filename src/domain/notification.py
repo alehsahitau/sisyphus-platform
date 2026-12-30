@@ -27,6 +27,7 @@ class NotificationKind(StrEnum):
     TRIGGER_BUDGET_EXHAUSTED = 'trigger.budget_exhausted'
     SKILL_PROPOSAL_READY = 'skill.proposal_ready'
     SKILL_AUTO_APPLIED = 'skill.auto_applied'
+    SUBAGENT_TASK_READY = 'subagent_task_ready'
 
 
 class NotificationArtifactType(StrEnum):
@@ -36,6 +37,7 @@ class NotificationArtifactType(StrEnum):
     MEMORY_REVISION = 'memory_revision'
     USER_TRIGGER = 'user_trigger'
     SKILL_PROPOSAL = 'skill_proposal'
+    SUBAGENT_TASK = 'subagent_task'
 
 
 #: Какой артефакт порождает каждый вид уведомления. Сервер не принимает пару
@@ -48,6 +50,7 @@ _ARTIFACT_BY_KIND: dict[NotificationKind, NotificationArtifactType] = {
     NotificationKind.TRIGGER_BUDGET_EXHAUSTED: NotificationArtifactType.USER_TRIGGER,
     NotificationKind.SKILL_PROPOSAL_READY: NotificationArtifactType.SKILL_PROPOSAL,
     NotificationKind.SKILL_AUTO_APPLIED: NotificationArtifactType.SKILL_PROPOSAL,
+    NotificationKind.SUBAGENT_TASK_READY: NotificationArtifactType.SUBAGENT_TASK,
 }
 
 

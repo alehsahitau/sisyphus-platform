@@ -9,24 +9,27 @@ search собираются из тех же in-memory портов, что и �
 from __future__ import annotations
 
 import re
+from datetime import UTC
 from typing import TYPE_CHECKING
 
 from src.application.approvals.dto import ProposalStatus
 from src.application.conversations.dto import (
-    CONVERSATION_KIND_CHAT,
-    CONVERSATION_KIND_RESEARCH,
+    SEARCH_CONVERSATION_KINDS,
     ConversationState,
     ConversationSummary,
     RunRef,
     SessionSearchHit,
 )
 from src.application.conversations.read_models import ConversationSnapshot
+from src.application.subagent_tasks.common import BACKGROUND_TASKS_WINDOW, background_tasks_revision
+from src.domain.subagent_task import DELIVERABLE_SUBAGENT_TASK_STATUSES, SubagentTaskStatus
 
 if TYPE_CHECKING:
     from src.application.approvals.dto import Proposal
     from src.application.approvals.ports import ProposalRepositoryPort
     from src.application.runs.dto import RunEventRecord, RunRecord
     from src.application.runs.ports import RunEventStorePort, RunMessageQueuePort, RunRepositoryPort
+    from src.application.subagent_tasks.ports import SubagentTaskRepositoryPort
     from tests.support.storage.conversations_history_store import InMemoryConversationRepository
 
 __all__ = ['InMemoryConversationReadModel']
@@ -64,6 +67,7 @@ class InMemoryConversationReadModel:
         proposals: ProposalRepositoryPort,
         events: RunEventStorePort,
         run_messages: RunMessageQueuePort,
+        subagent_tasks: SubagentTaskRepositoryPort | None = None,
     ) -> None:
         """Сохранить порты, из которых собираются части снимка."""
         self._conversations = conversations
@@ -71,6 +75,7 @@ class InMemoryConversationReadModel:
         self._proposals = proposals
         self._events = events
         self._run_messages = run_messages
+        self._subagent_tasks = subagent_tasks
 
     async def list_conversations(self, *, user_id: str, limit: int) -> tuple[ConversationSummary, ...]:
         """Вернуть строки списка разговоров с `last_message_seq`."""
@@ -110,8 +115,7 @@ class InMemoryConversationReadModel:
                 conversation_kind=record.conversation_kind,
             )
             for record in visible
-            if record.conversation_kind in (CONVERSATION_KIND_CHAT, CONVERSATION_KIND_RESEARCH)
-            and matcher.match(record.title) is not None
+            if record.conversation_kind in SEARCH_CONVERSATION_KINDS and matcher.match(record.title) is not None
         ]
         hits.sort(
             key=lambda hit: (
@@ -134,6 +138,32 @@ class InMemoryConversationReadModel:
         if active is not None:
             pending_ids = await self._pending_ids(active.run_id)
             queue_count = await self._run_messages.count_pending(active.run_id)
+        tasks = (
+            await self._subagent_tasks.list_for_conversation(
+                user_id=actor_user_id,
+                parent_conversation_id=conversation_id,
+                limit=BACKGROUND_TASKS_WINDOW,
+            )
+            if self._subagent_tasks is not None
+            else ()
+        )
+        active_tasks = sum(1 for task in tasks if task.status is SubagentTaskStatus.ACTIVE)
+        undelivered = sum(
+            1
+            for task in tasks
+            if task.status in DELIVERABLE_SUBAGENT_TASK_STATUSES and task.delivered_generation < task.settled_generation
+        )
+        updated = [task.updated_at for task in tasks if task.updated_at is not None]
+        if any(value.tzinfo is None for value in updated) and any(value.tzinfo is not None for value in updated):
+            updated = [
+                value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC) for value in updated
+            ]
+        revision = background_tasks_revision(
+            count=len(tasks),
+            active=active_tasks,
+            undelivered=undelivered,
+            updated_at=max(updated) if updated else None,
+        )
         return ConversationState(
             conversation_id=conversation_id,
             message_seq=await self._conversations.last_message_seq(conversation_id),
@@ -143,6 +173,9 @@ class InMemoryConversationReadModel:
             latest_run=_run_ref(latest),
             pending_proposal_ids=pending_ids,
             queue_count=queue_count,
+            background_tasks_active=active_tasks,
+            background_tasks_undelivered=undelivered,
+            background_tasks_revision=revision,
         )
 
     async def read_snapshot(

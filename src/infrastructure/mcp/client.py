@@ -32,12 +32,25 @@ from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import ConnectionClosedError, MCPError, RequestTimeoutError, SessionNotFoundError
 
-from src.agent_core.mcp.client import MCPCallError, MCPCallResult, MCPClientError, MCPTimeoutError, MCPToolSpec
+from src.agent_core.mcp.client import (
+    MCPCallError,
+    MCPCallResult,
+    MCPClientError,
+    MCPTimeoutError,
+    MCPToolSpec,
+)
 from src.domain.net_policy import parse_host_ip
 from src.domain.secret_egress import SecretEgressViolationError
-from src.domain.security import contains_secret, redact_secrets, scan_and_sanitize
 from src.infrastructure.http.url_guard import UrlGuard
 from src.infrastructure.logging import get_logger
+from src.infrastructure.mcp.payload import (
+    MAX_MCP_RESULT_CHARS,
+    MAX_MCP_STORED_RESULT_BYTES,
+    bounded_structured as _bounded_structured,  # noqa: F401 - реэкспорт для unit-тестов санитизации
+    log_external_risk as _log_external_risk,
+    normalize_call_tool_result,
+    sanitize_external_text as _sanitize_external_text,
+)
 from src.infrastructure.security.secret_redaction import SecretRedactor
 
 if TYPE_CHECKING:
@@ -63,51 +76,6 @@ async def _close_quietly(awaitable: Awaitable[Any], *, server: str) -> None:
             extra={'server': server, 'error_type': type(exc).__name__},
         )
 
-
-def _sanitize_external_text(
-    text: str,
-    *,
-    risk: set[str] | None = None,
-    redactor: SecretRedactor | None = None,
-) -> str:
-    """Очистить внешний текст от невидимого и секретов, отметить риск без payload."""
-    if not text:
-        return text
-    result, cleaned = scan_and_sanitize(text)
-    if risk is not None:
-        risk.update(finding.rule_id for finding in result.findings)
-    if redactor is not None and redactor:
-        redacted = redactor.redact(cleaned)
-        if redacted != cleaned and risk is not None:
-            risk.add('secret_redacted')
-        cleaned = redacted
-    if contains_secret(cleaned):
-        if risk is not None:
-            risk.add('secret_redacted')
-        cleaned = redact_secrets(cleaned)
-    return cleaned
-
-
-def _log_external_risk(rule_ids: set[str], *, tool: str, context: str = 'mcp_result') -> None:
-    """Записать WARNING о риске внешних данных без текста и аргументов."""
-    if not rule_ids:
-        return
-    _log.warning(
-        'внешние данные MCP содержали подозрительный ввод',
-        extra={'tool': tool, 'context': context, 'rule_ids': sorted(rule_ids)},
-    )
-
-
-#: Максимум текста ответа инструмента, чтобы не раздувать контекст модели.
-MAX_MCP_RESULT_CHARS = 20_000
-
-#: Бюджет structured-части: сериализация не должна обходить текстовый лимит.
-MAX_STRUCTURED_CHARS = 20_000
-
-#: Границы обхода structured-данных до сериализации.
-_MAX_STRUCTURED_DEPTH = 6
-_MAX_STRUCTURED_ITEMS = 200
-_MAX_STRUCTURED_STRING = 4_000
 
 #: Лимиты discovery: сервер не должен бесконечно отдавать страницы и схемы.
 _MAX_DISCOVERY_PAGES = 20
@@ -316,6 +284,7 @@ class _ServerWorker:
     network_backend: httpcore2.AsyncNetworkBackend | None = None
     guard_factory: _GuardFactory = _new_url_guard
     redactor: SecretRedactor | None = None
+    max_stored_bytes: int = MAX_MCP_STORED_RESULT_BYTES
     _queue: asyncio.Queue[_Request | None] = field(default_factory=lambda: asyncio.Queue(maxsize=_MAX_QUEUE_SIZE))
     _ready: asyncio.Event = field(default_factory=asyncio.Event)
     _task: asyncio.Task[None] | None = None
@@ -520,7 +489,12 @@ class _ServerWorker:
             request.started = True
             self._current = request
             try:
-                result = await _dispatch_request(session, request, self.redactor)
+                result = await _dispatch_request(
+                    session,
+                    request,
+                    self.redactor,
+                    max_stored_bytes=self.max_stored_bytes,
+                )
             except asyncio.CancelledError:
                 # Остановка worker'а не относится к отдельному вызову: ошибку
                 # ожидающему не доставляем, отмену обрабатывает `_run`.
@@ -543,12 +517,20 @@ async def _dispatch_request(
     session: ClientSession,
     request: _Request,
     redactor: SecretRedactor | None = None,
+    *,
+    max_stored_bytes: int = MAX_MCP_STORED_RESULT_BYTES,
 ) -> Any:
     """Выполнить операцию запроса по её имени."""
     if request.op == 'list_tools':
         return await _list_all_tools(session, redactor=redactor)
     if request.op == 'call_tool':
-        return await _call_tool(session, request.tool, request.arguments, redactor=redactor)
+        return await _call_tool(
+            session,
+            request.tool,
+            request.arguments,
+            redactor=redactor,
+            max_stored_bytes=max_stored_bytes,
+        )
     raise MCPClientError(f'Неизвестная операция MCP: {request.op}')
 
 
@@ -695,6 +677,7 @@ async def _call_tool(
     arguments: Mapping[str, Any] | None,
     *,
     redactor: SecretRedactor | None = None,
+    max_stored_bytes: int = MAX_MCP_STORED_RESULT_BYTES,
 ) -> MCPCallResult:
     """Вызвать инструмент и нормализовать ошибки SDK и контент."""
     try:
@@ -705,131 +688,18 @@ async def _call_tool(
             raise
         raise normalized from exc
     call_result = _require_call_tool_result(result)
-    parts: list[str] = []
-    for block in call_result.content:
-        block_type = getattr(block, 'type', '')
-        if block_type == 'text':
-            parts.append(str(getattr(block, 'text', '')))
-        elif block_type in {'image', 'audio'}:
-            parts.append(f'[{block_type}: {getattr(block, "mime_type", "")}]')
-        elif block_type == 'resource':
-            resource = getattr(block, 'resource', None)
-            text = getattr(resource, 'text', None)
-            uri = getattr(resource, 'uri', None)
-            parts.append(str(text) if text else f'[resource: {uri}]')
-        else:
-            parts.append(
-                json.dumps(block.model_dump(mode='json'), ensure_ascii=False)
-                if hasattr(block, 'model_dump')
-                else str(block)
-            )
-    risk: set[str] = set()
-    text = '\n'.join(part for part in parts if part)
-    if text:
-        text = _sanitize_external_text(text, risk=risk, redactor=redactor)
-    if not text and call_result.structured_content:
-        text = _bounded_json_text(call_result.structured_content, risk=risk, redactor=redactor)
-    if len(text) > MAX_MCP_RESULT_CHARS:
-        text = text[:MAX_MCP_RESULT_CHARS] + '\n[truncated: MCP result too large]'
-    structured = _bounded_structured(call_result.structured_content, risk=risk, redactor=redactor)
-    _log_external_risk(risk, tool=tool)
-    return MCPCallResult(
-        text=text,
-        is_error=bool(call_result.is_error),
-        structured=structured,
+    return normalize_call_tool_result(
+        call_result,
+        tool=tool,
+        redactor=redactor,
+        max_stored_bytes=max_stored_bytes,
     )
-
-
-def _bounded_json_text(
-    value: Any,
-    *,
-    risk: set[str] | None = None,
-    redactor: SecretRedactor | None = None,
-) -> str:
-    """Сериализовать structured-часть для текстового fallback в пределах лимита."""
-    bounded = _bounded_structured(value, risk=risk, redactor=redactor)
-    try:
-        serialized = json.dumps(bounded, ensure_ascii=False)
-    except TypeError, ValueError:
-        serialized = str(bounded)
-    return serialized[:MAX_MCP_RESULT_CHARS]
-
-
-def _bounded_structured(
-    value: Any,
-    *,
-    risk: set[str] | None = None,
-    redactor: SecretRedactor | None = None,
-) -> dict[str, Any] | None:
-    """Вернуть structured-часть, не превышающую бюджет по глубине и объёму.
-
-    Обход выполняется до `json.dumps`: многомегабайтная структура не должна
-    раздувать tool message и контекст модели. При усечении ставится явный флаг,
-    чтобы модель не приняла preview за полные данные.
-    """
-    if value is None:
-        return None
-    budget = [MAX_STRUCTURED_CHARS]
-    bounded, truncated = _clip(value, depth=0, budget=budget, risk=risk, redactor=redactor)
-    result = dict(bounded) if isinstance(bounded, dict) else {'value': bounded}
-    if truncated:
-        result['truncated'] = True
-    return result
-
-
-def _clip(  # noqa: C901, PLR0911 - явные ветки JSON
-    value: Any,
-    *,
-    depth: int,
-    budget: list[int],
-    risk: set[str] | None = None,
-    redactor: SecretRedactor | None = None,
-) -> tuple[Any, bool]:
-    """Рекурсивно урезать JSON-подобное значение по бюджету символов."""
-    if budget[0] <= 0:
-        return '[truncated]', True
-    if depth > _MAX_STRUCTURED_DEPTH:
-        return '[truncated: depth]', True
-    if isinstance(value, str):
-        text = _sanitize_external_text(value, risk=risk, redactor=redactor)
-        budget[0] -= len(text)
-        if len(text) > _MAX_STRUCTURED_STRING:
-            return text[:_MAX_STRUCTURED_STRING], True
-        return text, False
-    if isinstance(value, Mapping):
-        result: dict[str, Any] = {}
-        truncated = False
-        for index, (key, item) in enumerate(value.items()):
-            if index >= _MAX_STRUCTURED_ITEMS or budget[0] <= 0:
-                truncated = True
-                break
-            clipped, item_truncated = _clip(item, depth=depth + 1, budget=budget, risk=risk, redactor=redactor)
-            result[_sanitize_external_text(str(key), risk=risk, redactor=redactor)[:200]] = clipped
-            truncated = truncated or item_truncated
-        return result, truncated
-    if isinstance(value, (list, tuple, set)):
-        items: list[Any] = []
-        truncated = False
-        for index, item in enumerate(value):
-            if index >= _MAX_STRUCTURED_ITEMS or budget[0] <= 0:
-                truncated = True
-                break
-            clipped, item_truncated = _clip(item, depth=depth + 1, budget=budget, risk=risk, redactor=redactor)
-            items.append(clipped)
-            truncated = truncated or item_truncated
-        return items, truncated
-    if isinstance(value, (int, float, bool)) or value is None:
-        budget[0] -= 16
-        return value, False
-    text = _sanitize_external_text(str(value), risk=risk, redactor=redactor)
-    budget[0] -= len(text)
-    return text[:_MAX_STRUCTURED_STRING], True
 
 
 class MCPClientManager:
     """Ленивый менеджер MCP-серверов: один worker-task на сервер."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - явные DI-параметры транспорта, SSRF-гарда и лимитов
         self,
         config: MCPConfig,
         *,
@@ -840,6 +710,7 @@ class MCPClientManager:
         network_backend: httpcore2.AsyncNetworkBackend | None = None,
         guard_factory: _GuardFactory = _new_url_guard,
         redactor: SecretRedactor | None = None,
+        max_stored_bytes: int | None = None,
     ) -> None:
         """Сохранить конфиг и создать ленивые worker'ы.
 
@@ -855,6 +726,8 @@ class MCPClientManager:
             network_backend: Подмена сетевого бэкенда (fake-соединения в тестах).
             guard_factory: Сборщик `UrlGuard`; подменяется в тестах резолвера.
             redactor: Редактор известных значений секретов в ответах сервера.
+            max_stored_bytes: Верхний предел байт захвата полного ответа для
+                pass-by-reference; при `None` берётся `config.result_max_artifact_bytes`.
         """
         self._config = config
         self._token = token
@@ -864,6 +737,7 @@ class MCPClientManager:
         self._network_backend = network_backend
         self._guard_factory = guard_factory
         self._redactor = redactor
+        self._max_stored_bytes = max_stored_bytes if max_stored_bytes is not None else config.result_max_artifact_bytes
         self._servers = {server.name: server for server in config.servers}
         self._workers: dict[str, _ServerWorker] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -913,10 +787,11 @@ class MCPClientManager:
                     network_backend=self._network_backend,
                     guard_factory=self._guard_factory,
                     redactor=self._redactor,
+                    max_stored_bytes=self._max_stored_bytes,
                 )
                 worker.start()
                 self._workers[server] = worker
             return worker
 
 
-__all__ = ['MAX_MCP_RESULT_CHARS', 'MCPClientManager']
+__all__ = ['MAX_MCP_RESULT_CHARS', 'MAX_MCP_STORED_RESULT_BYTES', 'MCPClientManager']

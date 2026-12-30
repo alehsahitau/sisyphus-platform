@@ -48,8 +48,6 @@ _ALTERNATES: dict[str, Any] = {
     'limit_exit_behavior': 'error',
     'filesystem_mode': 'all',
     'allow_shell_execute': True,
-    'general_purpose_subagent': True,
-    'subagent_mode': 'native',
 }
 
 

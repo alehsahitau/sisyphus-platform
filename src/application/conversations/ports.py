@@ -100,11 +100,15 @@ class ConversationRepositoryPort(Protocol):
         ...
 
     async def list_for_user(self, *, user_id: str, limit: int) -> tuple[ConversationRecord, ...]:
-        """Вернуть разговоры пользователя от новых к старым."""
+        """Вернуть обычные разговоры пользователя от новых к старым.
+
+        Скрытые `research`/`subagent` в обычный список не входят: они доступны
+        только серверному сценарию задачи.
+        """
         ...
 
     async def get_message_by_run(self, run_id: str, *, role: str) -> MessageRecord | None:
-        """Вернуть сообщение запуска по роли (`user`/`assistant`)."""
+        """Вернуть сообщение запуска по роли (`user`/`assistant`), включая служебный вход."""
         ...
 
     async def list_user_messages_for_run(self, run_id: str) -> tuple[MessageRecord, ...]:
@@ -113,16 +117,18 @@ class ConversationRepositoryPort(Protocol):
         Один запуск может получить несколько ходов из очереди, поэтому выборка
         одного сообщения была бы недетерминированной. Порядок задаётся
         `created_at`, а `message_id` — стабильный tie-breaker при одинаковых
-        метках времени. Пустой кортеж означает, что ходов нет.
+        метках времени. Служебный вход системного запуска (`metadata.origin`)
+        не считается ходом пользователя и исключается. Пустой кортеж означает,
+        что ходов нет.
         """
         ...
 
     async def list_messages(self, conversation_id: str, *, limit: int) -> tuple[MessageRecord, ...]:
-        """Вернуть последние `limit` сообщений в порядке `seq`."""
+        """Вернуть последние `limit` видимых сообщений в порядке `seq`."""
         ...
 
     async def last_message_seq(self, conversation_id: str) -> int:
-        """Вернуть последний `seq` разговора либо `0`, если сообщений нет."""
+        """Вернуть последний `seq` видимой истории разговора либо `0`."""
         ...
 
     async def list_messages_until(
@@ -132,14 +138,15 @@ class ConversationRepositoryPort(Protocol):
         max_seq: int,
         limit: int,
     ) -> tuple[MessageRecord, ...]:
-        """Вернуть последние сообщения с `seq <= max_seq` в порядке `seq`."""
+        """Вернуть последние видимые сообщения с `seq <= max_seq` в порядке `seq`."""
         ...
 
     async def list_messages_up_to(self, conversation_id: str, *, max_seq: int) -> tuple[MessageRecord, ...]:
-        """Вернуть все сообщения разговора с `seq <= max_seq` в порядке `seq`.
+        """Вернуть все видимые сообщения разговора с `seq <= max_seq` в порядке `seq`.
 
         Нужен снимку ветки: контекст обязан включать весь срез до границы, а не
-        последнюю страницу размера `limit`.
+        последнюю страницу размера `limit`; служебный вход системного запуска
+        в контекст не попадает.
         """
         ...
 
@@ -150,7 +157,7 @@ class ConversationRepositoryPort(Protocol):
         before_seq: int,
         limit: int,
     ) -> tuple[MessageRecord, ...]:
-        """Вернуть последние сообщения с `seq < before_seq` в порядке `seq`.
+        """Вернуть последние видимые сообщения с `seq < before_seq` в порядке `seq`.
 
         Курсор строгий, поэтому страницы не пересекаются: сообщение с
         `seq == before_seq` уже было отдано предыдущей страницей.
@@ -205,8 +212,8 @@ class ConversationReadModelPort(Protocol):
 
         `title_pattern` — уже экранированный вызывающим LIKE-шаблон с `%`
         вокруг подстроки; SQL применяет `ILIKE ... ESCAPE '\'`. Удалённые
-        разговоры и чужие заголовки не читаются; содержимое сообщений не
-        запрашивается.
+        разговоры, `subagent` и чужие заголовки не читаются; содержимое
+        сообщений не запрашивается.
         """
         ...
 

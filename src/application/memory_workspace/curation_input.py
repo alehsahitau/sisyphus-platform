@@ -76,6 +76,7 @@ def truncate_messages(
                     run_id=message.run_id,
                     role=message.role,
                     content=message.content[:available],
+                    metadata=dict(message.metadata),
                 )
             )
         break

@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 
 from src.infrastructure.config.app_config import repo_root
 from src.infrastructure.logging import get_logger
-from src.infrastructure.sandbox.contracts import SandboxUnavailableError
+from src.infrastructure.sandbox.contracts import (
+    CleanupReport,
+    SandboxPolicyError,
+    SandboxUnavailableError,
+    WorkspaceKey,
+)
 from src.infrastructure.sandbox.docker import DockerCli, DockerWorkspaceProvider
 from src.infrastructure.sandbox.e2b import E2BWorkspaceProvider
 from src.infrastructure.sandbox.routing import SandboxWorkspaceBackend
@@ -63,6 +68,10 @@ def make_workspace_provider(
             command_timeout_sec=config.command_timeout_sec,
             max_output_bytes=config.max_output_bytes,
             state_file=state_file,
+            workspace_ttl_sec=config.workspace_ttl_sec,
+            max_workspaces_per_user=config.max_workspaces_per_user,
+            max_total_workspaces=config.max_total_workspaces,
+            max_file_bytes=config.max_file_bytes,
         )
     docker_cli = docker or DockerCli(binary=config.docker_bin)
     return DockerWorkspaceProvider(
@@ -74,6 +83,12 @@ def make_workspace_provider(
         memory_limit=config.memory_limit,
         cpu_limit=config.cpu_limit,
         pids_limit=config.pids_limit,
+        tmpfs_size_mb=config.tmpfs_size_mb,
+        workspace_ttl_sec=config.workspace_ttl_sec,
+        max_workspaces_per_user=config.max_workspaces_per_user,
+        max_total_workspaces=config.max_total_workspaces,
+        max_file_bytes=config.max_file_bytes,
+        docker_runtime=config.docker_runtime,
         docker=docker_cli,
     )
 
@@ -85,14 +100,19 @@ def build_sandbox_workspace(
 ) -> SandboxWorkspaceRuntime:
     """Собрать routing-backend, если sandbox включён и доступен.
 
-    При выключенном флаге возвращается `backend=None` — вызывающий код строит
-    обычный VFS со скиллами. При недоступном провайдере и
+    В production включённый sandbox всегда отклоняется fail-closed (даже если
+    инстанс `SandboxConfig` создан в обход `check_invariants`). При выключенном
+    флаге возвращается `backend=None`. При недоступном провайдере вне prod и
     `fallback_to_vfs=True` возвращается деградировавший runtime без backend:
     скиллы и VFS продолжают работать, причина остаётся в логе и `reason`.
     """
     cfg = config or SandboxConfig.load()
     if not cfg.enabled:
         return SandboxWorkspaceRuntime(backend=None, provider=None, degraded=False, reason='disabled')
+    if cfg.is_production:
+        raise SandboxPolicyError(
+            'SANDBOX_ENABLED запрещён в production (fail-closed): подтверждённый isolated runtime не развёрнут'
+        )
     try:
         active_provider = provider or make_workspace_provider(cfg)
         active_provider.probe()
@@ -113,7 +133,7 @@ def build_sandbox_workspace(
 
 
 class SandboxCleanupService:
-    """Async-обёртка удаления workspace-ов при удалении аккаунта/очистке."""
+    """Async-обёртка удаления workspace-ов при удалении аккаунта и TTL-очистке."""
 
     def __init__(self, provider: WorkspaceProvider) -> None:
         """Привязать провайдер."""
@@ -125,6 +145,12 @@ class SandboxCleanupService:
 
     async def delete_workspace(self, conversation_id: str, *, user_id: str = '') -> bool:
         """Удалить workspace разговора в рабочем потоке."""
-        from src.infrastructure.sandbox.contracts import WorkspaceKey  # noqa: PLC0415 - локальный импорт без цикла
-
         return await asyncio.to_thread(self._provider.remove, WorkspaceKey(conversation_id, user_id))
+
+    async def reap_expired_workspaces(self) -> CleanupReport:
+        """Удалить истёкшие по TTL workspace в рабочем потоке."""
+        reaper = getattr(self._provider, 'reap_expired', None)
+        if not callable(reaper):
+            return CleanupReport(provider=self._provider.name)
+        report = await asyncio.to_thread(reaper)
+        return report if isinstance(report, CleanupReport) else CleanupReport(provider=self._provider.name)

@@ -17,6 +17,8 @@ __all__ = [
     'CANCELLED_MESSAGE',
     'CHECKPOINT_RESUME_LIMIT',
     'CHECKPOINT_RESUME_MARKER',
+    'CLAIM_INTERACTIVE_CLASSES',
+    'DEFAULT_BACKGROUND_AGE_BOOST_AFTER_SEC',
     'FINALIZE_RETRY_INITIAL_SEC',
     'FINALIZE_RETRY_MAX_SEC',
     'FINALIZE_RETRY_WINDOW_SEC',
@@ -59,13 +61,18 @@ INTERNAL_ERROR_MESSAGE = 'Не удалось выполнить запрос. �
 STALE_INPUT_MINUTES = 5
 STALE_INPUT_AFTER = timedelta(minutes=STALE_INPUT_MINUTES)
 
-#: Сколько checkpoint-resume попыток разрешено на один сегмент запуска.
-#: `resume_count` считается отдельно от `attempt`; HITL-решение сбрасывает его,
-#: поэтому resume после паузы получает собственную одну попытку.
+#: Сколько checkpoint-resume попыток разрешено на один сегмент: `resume_count`
+#: независим от `attempt` и сбрасывается HITL-решением.
 CHECKPOINT_RESUME_LIMIT = 1
 
 #: Маркер в `resume_payload`: запуск продолжается из checkpoint, а не HITL-решением.
 CHECKPOINT_RESUME_MARKER = 'checkpoint_resume'
+
+#: Классы запусков, которые в claim-очереди идут сразу после HITL-resume.
+CLAIM_INTERACTIVE_CLASSES: tuple[str, ...] = ('interactive', 'subagent_followup')
+
+#: Порог aging фоновой задачи в claim-очереди, секунды.
+DEFAULT_BACKGROUND_AGE_BOOST_AFTER_SEC = 120.0
 
 #: Окно удержания уже полученного финала при недоступной БД.
 #: Меньше стандартного lease (30 с), чтобы не финализировать чужую попытку.

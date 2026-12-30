@@ -21,10 +21,11 @@ from src.ui_reflex.chat.wire import SCALAR_FIELDS
 from src.ui_reflex.projection import RUN_STATUS_KEYS, STOP_STATUSES, ChatView
 from src.ui_reflex.projection.status import _RUN_STATUS_KEYS
 
-_ROW: dict[str, str] = {
+_ROW: dict[str, Any] = {
     'row_id': 'c1',
     'run_id': 'r1',
     'tool': 'search_memory',
+    'kind': 'generic',
     'label': 'Ищу в памяти',
     'status': 'running',
     'status_label': 'выполняется',
@@ -49,6 +50,18 @@ _ROW: dict[str, str] = {
     'args_truncated': '0',
     'result_truncated': '0',
     'preview_format': 'text',
+    'preview_kind': 'none',
+    'preview_title': '',
+    'preview_subtitle': '',
+    'preview_quote': '',
+    'preview_source': '',
+    'preview_items': [],
+    'preview_truncated': '0',
+    'preview_line': '',
+    'preview_version': '',
+    'has_details': '0',
+    'show_affects': '0',
+    'subagent_kind': '',
 }
 
 
@@ -69,9 +82,15 @@ def _filled_view() -> ChatView:
         'hidden_label': '',
         'active': '0',
         'reasoning': 'думал',
+        'single': '1',
+        'summary_kind': 'generic',
+        'has_details': '0',
+        'sample_label': '',
+        'problems_note': '',
         'rows': [{**_ROW, 'row_id': 'c0', 'run_id': 'r0', 'status': 'ok'}],
     }
     values: dict[str, Any] = {
+        'context_snapshot': {'input_tokens': 128, 'context_window': 1024, 'cache_read_tokens': 0},
         'messages': [{'role': 'assistant', 'text': 'ответ', 'caveat': '', 'run_id': 'r1', 'rating': '1'}],
         'approvals': [{'proposal_id': 'p1', 'kind': 'support_issue'}],
         'todos': [{'content': 'шаг', 'status': 'pending'}],

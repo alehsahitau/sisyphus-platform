@@ -92,7 +92,6 @@ SUPPORT_ASSISTANT_SPEC = AgentSpec(
         tool_call_limit=12,
         filesystem_mode='none',
         allow_shell_execute=False,
-        general_purpose_subagent=False,
         allow_user_mcp=False,
         required_tools=('search_product_docs', 'get_run_diagnostics'),
     ),
@@ -118,7 +117,6 @@ RESEARCH_ASSISTANT_SPEC = AgentSpec(
         tool_call_limit=15,
         filesystem_mode='read_only',
         allow_shell_execute=False,
-        general_purpose_subagent=False,
         allow_user_mcp=False,
         interrupt_on={},
         required_tools=(),
@@ -144,12 +142,10 @@ MEMORY_CURATOR_SPEC = AgentSpec(
         think=False,
         filesystem_mode='none',
         allow_shell_execute=False,
-        general_purpose_subagent=False,
         allow_user_mcp=False,
         interrupt_on={},
         skills=(),
         memory=(),
-        subagents=(),
         required_tools=(),
     ),
     allowed_roles=('system',),
@@ -170,12 +166,10 @@ SKILL_CURATOR_SPEC = AgentSpec(
         think=False,
         filesystem_mode='none',
         allow_shell_execute=False,
-        general_purpose_subagent=False,
         allow_user_mcp=False,
         interrupt_on={},
         skills=(),
         memory=(),
-        subagents=(),
         required_tools=(),
     ),
     allowed_roles=('system',),
@@ -186,29 +180,21 @@ SKILL_CURATOR_SPEC = AgentSpec(
 CURATOR_SYSTEM_SPECS: tuple[AgentSpec, ...] = (MEMORY_CURATOR_SPEC, SKILL_CURATOR_SPEC)
 
 
-def _known_subagent_prompt_keys(specs: tuple[AgentSpec, ...]) -> set[str]:
-    """Собрать все пары `<agent>/<subagent>` из дерева спек."""
-    keys: set[str] = set()
-    for spec in specs:
-        for subagent in spec.capabilities.subagents:
-            keys.add(f'{spec.name}/{subagent.name}')
-            keys.update(_known_subagent_prompt_keys((subagent,)))
-    return keys
-
-
 def _inject_side_effect_tools(spec: AgentSpec, names: frozenset[str]) -> AgentSpec:
     """Передать спеке набор side-effect инструментов из composition root.
 
     `agent_core` не знает продуктовых имён, поэтому набор приходит данными.
-    Инъекция рекурсивна: валидатор ревьюера и политика HITL субагента видят
+    Инъекция рекурсивна: валидатор ревьюера и политика HITL воркера видят
     тот же набор, что и родитель.
     """
     capabilities = spec.capabilities
-    subagents = tuple(_inject_side_effect_tools(sub, names) for sub in capabilities.subagents)
+    reviewers = tuple(_inject_side_effect_tools(reviewer, names) for reviewer in capabilities.pre_action_reviewers)
+    async_subagents = tuple(_inject_side_effect_tools(worker, names) for worker in capabilities.async_subagents)
     updated_capabilities = capabilities.model_copy(
         update={
             'side_effect_tools': tuple(sorted(names)),
-            'subagents': subagents,
+            'pre_action_reviewers': reviewers,
+            'async_subagents': async_subagents,
         }
     )
     return spec.model_copy(update={'capabilities': updated_capabilities})
@@ -221,22 +207,12 @@ def register_default_specs(
 ) -> AgentRegistry:
     """Зарегистрировать канонические продуктовые `AgentSpec` в переданном реестре (идемпотентно).
 
-    Заодно загружает переопределения промптов субагентов из конфигурации и
-    отвергает неизвестный ключ: опечатка в `[subagent_prompts]` — ошибка
-    сборки, а не тихий фолбэк.
-
     Args:
         registry: Реестр агентов.
         side_effect_tools: Инструменты побочного действия из composition root;
             нужны для валидации ретраев и политик без продуктовых имён в ядре.
     """
-    from src.agent_core.prompts import (  # noqa: PLC0415 - разрыв импортного цикла registry ↔ prompts
-        load_configured_subagent_prompts,
-    )
-
     injected = frozenset(side_effect_tools)
-    prompts = load_configured_subagent_prompts()
-    prompts.validate_subagent_prompt_keys(_known_subagent_prompt_keys(DEFAULT_PRODUCT_SPECS))
     for idx, spec in enumerate(DEFAULT_PRODUCT_SPECS):
         if spec.name not in registry.names():
             registry.register(_inject_side_effect_tools(spec, injected), is_default=(idx == 0))

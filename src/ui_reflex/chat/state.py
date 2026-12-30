@@ -29,12 +29,13 @@ import reflex as rx
 from src.application.errors import ApplicationError, BusyError
 from src.application.events import RunStatus
 from src.application.identity.user_locale import DEFAULT_LOCALE
-from src.application.shared.query_limits import MAX_EVENT_PAGE, MAX_WORKSPACE_PAGE
+from src.application.shared.query_limits import MAX_WORKSPACE_PAGE
 from src.bootstrap import get_app_container
 from src.infrastructure.config.reflex import ReflexSettings
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.chat import (
     agents as chat_agents,
+    background_tasks as chat_background_tasks,
     branch as chat_branch,
     drafts as chat_drafts,
     feedback as chat_feedback,
@@ -46,6 +47,8 @@ from src.ui_reflex.chat.activity_state import ActivityUiState
 from src.ui_reflex.chat.approval_forms import decision_note
 from src.ui_reflex.chat.conversation import BUSY_STATUSES, FOLLOW_POLICY, ConversationCore
 from src.ui_reflex.chat.history_rows import history_message_row
+from src.ui_reflex.chat.sharing_flag import _sharing_enabled
+from src.ui_reflex.chat.watch_state import run_activity_events as _run_activity_events
 from src.ui_reflex.i18n import format_short_datetime, resolve, translate_error
 from src.ui_reflex.projection import (
     STOP_STATUSES,
@@ -118,42 +121,6 @@ def _last_completed_run_id(messages: Sequence[Any], *, active_run_id: str) -> st
     return ''
 
 
-#: Сколько страниц журнала дочитывать при восстановлении шагов после reload.
-#: Предел ограничивает объём чтения: старые ходы остаются за «Историей».
-_HYDRATION_MAX_PAGES = 5
-
-
-async def _run_activity_events(query: Any, *, run_id: str, user_id: str) -> list[Any]:
-    """Дочитать журнал одного запуска постранично, не выгружая всю историю."""
-    events: list[Any] = []
-    cursor = -1
-    for _ in range(_HYDRATION_MAX_PAGES):
-        page = await query.execute(run_id=run_id, actor_user_id=user_id, after_seq=cursor, limit=MAX_EVENT_PAGE)
-        events.extend(page.events)
-        if not page.events or page.next_seq <= cursor:
-            break
-        cursor = page.next_seq
-        if cursor >= page.run.last_seq:
-            break
-    return events
-
-
-def _sharing_enabled() -> bool:
-    """Вернуть, разрешены ли ссылки на разговор.
-
-    Ошибка конфигурации закрывает шаринг: capability-ссылка не должна
-    появиться из-за сбоя чтения настройки.
-    """
-    try:
-        return bool(ReflexSettings.load().sharing.enabled)
-    except Exception as exc:  # noqa: BLE001 - UI не должен падать из-за настройки
-        _log.warning(
-            'reflex: настройка шаринга не прочитана',
-            extra={'error_type': type(exc).__name__},
-        )
-        return False
-
-
 class ChatState(ConversationCore, rx.State):
     """Основной чат: проекция, история разговоров и ссылки на них."""
 
@@ -165,6 +132,16 @@ class ChatState(ConversationCore, rx.State):
     @classmethod
     def supports_rewrite(cls) -> bool:
         """Основной чат умеет переписывать последнюю реплику в новой ветке."""
+        return True
+
+    @classmethod
+    def supports_composer_context(cls) -> bool:
+        """Основной чат умеет прикреплять объект через меню «Контекст»."""
+        return True
+
+    @classmethod
+    def supports_file_attachments(cls) -> bool:
+        """Основной чат умеет прикреплять ограниченные текстовые файлы к черновику."""
         return True
 
     conversations: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
@@ -303,7 +280,7 @@ class ChatState(ConversationCore, rx.State):
         self.history_open = False
 
     @rx.event
-    async def on_load(self) -> Any:  # noqa: C901 - ветки маршрута, разговора и каталога
+    async def on_load(self) -> Any:  # noqa: C901, PLR0912 - ветки маршрута, разговора и каталога
         """Подготовить рантайм, восстановить разговор из URL и начать чтение журнала."""
         self.share_enabled = _sharing_enabled()
         user_id = await self._principal()
@@ -312,6 +289,7 @@ class ChatState(ConversationCore, rx.State):
             return
         self._principal_user_id = user_id
         conversation_id = router_param(self.router, 'conversation_id')
+        task_id = router_param(self.router, 'task') if self._on_chat_route() else ''
         route_is_chat = self._on_chat_route()
         if not route_is_chat:
             # Уход с маршрута чата останавливает наблюдение: открытого разговора
@@ -356,6 +334,20 @@ class ChatState(ConversationCore, rx.State):
                 self._notify(resolve('chat.notice.conversation_unavailable', self.locale), 'error')
                 await self._set_workspace_notice(resolve('chat.notice.conversation_unavailable', self.locale))
                 yield rx.redirect(section_route('history'), replace=True)
+                return
+        if route_is_chat and task_id and not conversation_id:
+            # Ссылка уведомления сбрасывает прежний разговор: иначе отмена уйдёт
+            # с чужим `parent_conversation_id` и получит «не найдено».
+            if self._conversation_id or self.active_conversation or self._watching_conversation_id:
+                self._reset_view()
+                self._principal_user_id = user_id
+                self.active_conversation = ''
+            await chat_background_tasks.load_focused_background_task(
+                self,
+                container,
+                user_id=user_id,
+                task_id=task_id,
+            )
 
     def _set_share_notice(self, text: str, kind: str = 'error') -> None:
         """Записать сообщение панели ссылок вместе с тоном."""
@@ -772,7 +764,16 @@ class ChatState(ConversationCore, rx.State):
             user_id=user_id,
             conversation_id=page.conversation.conversation_id,
         )
-        self._messages = [history_message_row(item, rating=str(ratings.get(item.run_id, 0))) for item in page.messages]
+        visible_messages = [item for item in page.messages if not item.is_system_origin]
+        self._messages = [
+            history_message_row(item, rating=str(ratings.get(item.run_id, 0))) for item in visible_messages
+        ]
+        await chat_background_tasks.load_background_tasks(
+            self,
+            container,
+            user_id=user_id,
+            conversation_id=page.conversation.conversation_id,
+        )
         await self._hydrate_message_outcomes(
             container,
             user_id=user_id,

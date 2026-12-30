@@ -23,14 +23,14 @@ if TYPE_CHECKING:
 
 
 def profile_max_input_tokens(model: BaseChatModel | None) -> int | None:
-    """Вернуть `profile['max_input_tokens']`, если профиль задаёт целое число токенов."""
+    """Вернуть `profile['max_input_tokens']`, если профиль задаёт положительное целое."""
     if model is None:
         return None
     profile = getattr(model, 'profile', None)
     if not isinstance(profile, dict):
         return None
     value = profile.get('max_input_tokens')
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
     return value
 

@@ -1,9 +1,9 @@
 """Реестр спецификаций и кэш скомпилированных глубоких агентов (`AgentRegistry`).
 
-Модуль реализует единую точку регистрации `AgentSpec`, валидации дерева
-саб-агентов, проверки ролевого доступа (ACL) и кэширования `AgentHandle`
-в памяти процесса (вне состояния UI-сессии, так как скомпилированные графы
-`create_deep_agent` не сериализуются в JSON).
+Модуль реализует единую точку регистрации `AgentSpec`, проверки ролевого
+доступа (ACL) и кэширования `AgentHandle` в памяти процесса (вне состояния
+UI-сессии, так как скомпилированные графы `create_deep_agent` не
+сериализуются в JSON).
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from src.agent_core.agents.factory import AgentHandle, build_agent
-from src.agent_core.agents.settings import AgentRuntimeConfig, AgentSpec
 from src.agent_core.harness import ensure_harness_profiles_registered
 from src.infrastructure.logging import get_logger
 
@@ -19,6 +18,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from langchain_core.language_models import BaseChatModel
+
+    from src.agent_core.agents.settings import AgentRuntimeConfig, AgentSpec
 
 _log = get_logger(__name__)
 
@@ -50,29 +51,6 @@ class AgentAccessDeniedError(AgentRegistryError):
 def _is_ephemeral(spec: AgentSpec) -> bool:
     """Является ли спека эфемерной: её граф не кэшируется и не прогревается."""
     return bool(spec.metadata.get('ephemeral'))
-
-
-def _validate_spec_tree(
-    spec: AgentSpec,
-    *,
-    max_depth: int,
-    depth: int = 0,
-) -> None:
-    """Проверить глубину вложенности и уникальность имён инструментов `SubAgentSpec`."""
-    subagents = spec.capabilities.subagents
-    if not subagents:
-        return
-    if depth >= max_depth:
-        names = ', '.join(sub.name for sub in subagents)
-        raise ValueError(
-            f'Агент {spec.name!r}: саб-агенты уровня {depth + 1} превышают max_subagent_depth={max_depth} ({names})'
-        )
-    tool_names = [sub.delegation_tool_name for sub in subagents]
-    duplicates = {name for name in tool_names if tool_names.count(name) > 1}
-    if duplicates:
-        raise ValueError(f'Агент {spec.name!r}: дублируются имена делегирования {sorted(duplicates)}')
-    for sub in subagents:
-        _validate_spec_tree(sub, max_depth=max_depth, depth=depth + 1)
 
 
 class AgentRegistry:
@@ -184,21 +162,13 @@ class AgentRegistry:
         spec: AgentSpec,
         *,
         is_default: bool = False,
-        max_subagent_depth: int | None = None,
     ) -> None:
         """Зарегистрировать или обновить `AgentSpec` в реестре.
 
         Args:
             spec: Декларативная спека агента.
             is_default: Сделать ли этого агента дефолтным в реестре.
-            max_subagent_depth: Предел глубины саб-агентов; при `None` берётся из
-                `AgentRuntimeConfig`.
         """
-        depth_limit = (
-            max_subagent_depth if max_subagent_depth is not None else AgentRuntimeConfig.load().max_subagent_depth
-        )
-        _validate_spec_tree(spec, max_depth=depth_limit)
-
         previous = self._specs.get(spec.name)
         if previous is not None and previous == spec:
             # Идемпотентная регистрация не должна сбрасывать ни handle, ни

@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any
 
 from src.agent_core.agents.middlewares.degraded import mark_degraded
 from src.agent_core.harness import THINK_TOOL_NAME
-from src.agent_core.prompts import isolate_user_request
 from src.agent_core.state_projection import extract_latest_ai_text, extract_todos_from_state
 from src.application.citations import (
     CITATION_KIND_PRIORITY,
@@ -36,22 +35,31 @@ from src.application.events import (
 from src.application.shared.envelope import ENVELOPE_KEYS, ERROR_ENVELOPE_KEYS
 from src.application.tool_events import (
     MAX_RESULT_PREVIEW,
-    ToolOutcome,
     answer_caveat,
-    delegation_result_payload,
-    delegation_start_payload,
-    delegation_status_payload,
     tool_affects,
     tool_detail_payload,
     tool_result_payload,
     tool_start_payload,
 )
-from src.infrastructure.agent_runtime.budget import _delegation_final_status, _tool_outcome
+from src.infrastructure.agent_runtime.budget import _tool_outcome
+from src.infrastructure.agent_runtime.context_snapshot import (
+    build_context_snapshot_payload,
+    is_summarization_message_obj,
+    is_summarization_stream_chunk,
+)
 from src.infrastructure.agent_runtime.stream_helpers import _chunk_reasoning, _chunk_text, _payload_messages
+from src.infrastructure.agent_runtime.turn_boundary import (
+    TURN_MARKER_PREFIX,
+    current_run_start_index as _current_run_start_index,
+    turn_marker_id,
+)
 from src.infrastructure.agent_runtime.usage import (
+    LatestContextUsage,
     is_generated_message_id,
     message_dedup_key,
     message_usage_map,
+    optional_usage_cache_read_tokens,
+    optional_usage_input_tokens,
     usage_cache_tokens,
     usage_tokens,
 )
@@ -59,6 +67,7 @@ from src.infrastructure.logging import get_logger
 from src.infrastructure.masking import get_masker
 
 if TYPE_CHECKING:
+    from src.agent_core.agents.middlewares.compaction_control import ManualCompactionOutcome
     from src.infrastructure.agent_runtime.usage import UsageLedger
 
 # Проекция пишет в канал исполнителя: один ход остаётся одним потоком структурных
@@ -70,16 +79,11 @@ _log = get_logger('src.infrastructure.agent_runtime.executor')
 #: `think` не внутренний шум: его заметка уходит в `reasoning.delta`.
 _INTERNAL_TOOLS = frozenset({'write_todos'})
 
-#: Вызов субагента: отдельное событие делегирования, а не строка действия.
-#: Native-режим — `task`, tools-режим — `task_<name>` (суффикс = имя спеки).
-_DELEGATION_TOOL = 'task'
-_DELEGATION_TOOL_PREFIX = 'task_'
-
 #: HITL-инструменты не получают `tool.detail`: их аргументы/результат живут в
 #: `app.proposals` с собственным ACL. Префикс закрывает статические propose_*,
 #: `hitl_tools` — динамические MCP write-инструменты из `interrupt_on`.
 _DETAIL_EXCLUDED_PREFIXES: tuple[str, ...] = ('propose_',)
-_DETAIL_EXCLUDED_TOOLS: frozenset[str] = frozenset({'task', 'write_todos', 'think'})
+_DETAIL_EXCLUDED_TOOLS: frozenset[str] = frozenset({'write_todos', 'think'})
 
 #: Терминальные коды ошибок инструмента, при которых run нельзя считать `completed`.
 _TERMINAL_GOAL_CODES: frozenset[str] = frozenset({'unknown_outcome', 'version_conflict', 'forbidden'})
@@ -88,9 +92,12 @@ _TERMINAL_GOAL_CODES: frozenset[str] = frozenset({'unknown_outcome', 'version_co
 #: не дают кандидатов citations.
 _ALLOWED_ENVELOPE_KEYS: frozenset[str] = frozenset((*ENVELOPE_KEYS, *ERROR_ENVELOPE_KEYS))
 
-#: Префикс серверного id стартового `HumanMessage` хода (строится из `run_id`
-#: и переживает resume/steer/HITL в checkpoint).
-TURN_MARKER_PREFIX = 'sisyphus:turn:'
+__all__ = [
+    'TURN_MARKER_PREFIX',
+    '_ProjectionAccumulator',
+    '_pump_graph_stream',
+    'turn_marker_id',
+]
 
 
 @dataclass(slots=True)
@@ -118,8 +125,10 @@ class _ProjectionAccumulator:
     hitl_tools: frozenset[str] = frozenset()
     provider: str = ''
     model_name: str = ''
+    context_window: int | None = None
     usage_ledger: UsageLedger | None = None
     _primed: bool = field(default=False, init=False)
+    _latest_context: LatestContextUsage | None = field(default=None, init=False)
     _seen_messages: set[Any] = field(default_factory=set, init=False)
     _seen_usage: set[Any] = field(default_factory=set, init=False)
     _seen_tool_calls: set[str] = field(default_factory=set, init=False)
@@ -128,10 +137,6 @@ class _ProjectionAccumulator:
     _tool_args: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
     _finished_tools: set[str] = field(default_factory=set, init=False)
     _caveat_items: list[tuple[str, str]] = field(default_factory=list, init=False)
-    _delegations: dict[str, str] = field(default_factory=dict, init=False)
-    _delegation_inflight: set[str] = field(default_factory=set, init=False)
-    _delegation_statuses: dict[str, str] = field(default_factory=dict, init=False)
-    _interrupt_origin_subagent: str = field(default='', init=False)
     _attempts: dict[str, int] = field(default_factory=dict, init=False)
     _think_emitted: dict[str, str] = field(default_factory=dict, init=False)
     _generated_call_open: bool = field(default=False, init=False)
@@ -139,9 +144,15 @@ class _ProjectionAccumulator:
     _citation_candidates: list[CitationCandidate] = field(default_factory=list, init=False)
     _citation_candidate_keys: set[tuple[str, str]] = field(default_factory=set, init=False)
     _skipped_tool_messages: set[tuple[str, str]] = field(default_factory=set, init=False)
+    pre_action_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def events_for(self, mode: str | None, payload: Any) -> list[RuntimeEvent]:
         """Превратить один чанк стрима в ноль или более событий."""
+        self._collect_pre_action_reviews(payload)
+        if is_summarization_stream_chunk(mode, payload):
+            # Служебный вызов суммаризации не должен утекать в ответ/рассуждения
+            # пользователя и подменять последнюю оценку окна корневой модели.
+            return []
         self._collect_usage(payload, mode=mode)
         if self.prime_existing and mode == 'values' and not self._primed:
             # Возобновлённый граф присылает всю историю сообщений: её нельзя
@@ -215,6 +226,31 @@ class _ProjectionAccumulator:
             payload['cache_creation_tokens'] = self.cache_creation_tokens
         return payload
 
+    def _collect_pre_action_reviews(self, payload: Any) -> None:
+        """Запомнить вердикты предварительного ревью из state/updates."""
+        values = [payload, *payload.values()] if isinstance(payload, Mapping) else []
+        for source in values:
+            reviews = source.get('pre_action_reviews') if isinstance(source, Mapping) else None
+            if isinstance(reviews, Mapping):
+                self.pre_action_reviews.update(
+                    {str(key): dict(record) for key, record in reviews.items() if isinstance(record, Mapping)}
+                )
+
+    def context_snapshot_payload(
+        self,
+        *,
+        compaction: ManualCompactionOutcome | None = None,
+    ) -> dict[str, Any] | None:
+        """Собрать снимок последнего окна контекста отдельно от суммарного `usage`."""
+        latest = self.usage_ledger.latest_root_context if self.usage_ledger is not None else self._latest_context
+        return build_context_snapshot_payload(
+            latest=latest,
+            provider=self.provider,
+            model_name=self.model_name,
+            context_window=self.context_window,
+            compaction=compaction,
+        )
+
     def _collect_usage(self, payload: Any, *, mode: str | None = None) -> None:
         """Сложить usage-метаданные без двойного счёта.
 
@@ -256,6 +292,16 @@ class _ProjectionAccumulator:
             self.total_tokens += total
             self.cache_read_tokens += cache_read
             self.cache_creation_tokens += cache_creation
+            if not is_summarization_message_obj(message):
+                reliable_input = optional_usage_input_tokens(usage)
+                reliable_cache_read = optional_usage_cache_read_tokens(usage)
+                if reliable_input is not None or reliable_cache_read is not None:
+                    self._latest_context = LatestContextUsage(
+                        input_tokens=reliable_input,
+                        cache_read_tokens=reliable_cache_read,
+                        provider=self.provider,
+                        model=self.model_name,
+                    )
 
     def _register_model_call(self, message: Any, *, mode: str | None, first_seen: bool) -> None:  # noqa: PLR0911 - явные ветки классификации
         """Посчитать вызов модели один раз на потоковый ответ.
@@ -318,9 +364,7 @@ class _ProjectionAccumulator:
         return ''
 
     def last_subagent(self) -> str:
-        """Вернуть имя последнего делегированного субагента (пусто, если делегации не было)."""
-        for subagent in reversed(self._delegations.values()):
-            return subagent
+        """Вернуть пустую строку: синхронное делегирование удалено, поле сохранено для схемы диагностики."""
         return ''
 
     @staticmethod
@@ -365,66 +409,6 @@ class _ProjectionAccumulator:
         code = str(payload.get('error_code') or '') if payload else ''
         return status, code
 
-    @staticmethod
-    def _delegation_subagent(name: str, args: Any) -> str | None:
-        """Вернуть имя субагента, если инструмент — делегация; иначе `None`.
-
-        Native-режим передаёт имя аргументом `subagent_type`, tools-режим кодирует
-        его в суффиксе `task_<name>`. Спека с кастомным `tool_name` без префикса
-        делегацией не считается: проекция не получает список имён инструментов и
-        не угадывает его по чужому аргументу.
-        """
-        if name == _DELEGATION_TOOL:
-            return str(args.get('subagent_type') or '') if isinstance(args, Mapping) else ''
-        if name.startswith(_DELEGATION_TOOL_PREFIX) and len(name) > len(_DELEGATION_TOOL_PREFIX):
-            return name.removeprefix(_DELEGATION_TOOL_PREFIX)
-        return None
-
-    def begin_delegation(self, subagent: str) -> str | None:
-        """Сопоставить запуск субагента с ещё не завершённым вызовом делегирования.
-
-        Подходит и `task` (native), и `task_<name>` (tools): пара ищется по имени
-        субагента, зарегистрированному при появлении вызова. Стрим субагента
-        стартует после чанка с `tool_calls`, поэтому к этому моменту
-        `delegation.start` уже зарегистрирован. Несколько одновременных вызовов
-        одного субагента разбираются в порядке появления.
-        """
-        for call_id, name in self._delegations.items():
-            if name != subagent or call_id in self._delegation_inflight or call_id in self._finished_tools:
-                continue
-            self._delegation_inflight.add(call_id)
-            return call_id
-        return None
-
-    def note_interrupt_origin(self, subagent: str) -> None:
-        """Запомнить субагента, инициировавшего ближайший HITL-interrupt.
-
-        Вложенная делегация эмитит событие на каждом уровне; первым приходит
-        самый глубокий субагент, и именно он владеет write-инструментом.
-        """
-        if subagent and not self._interrupt_origin_subagent:
-            self._interrupt_origin_subagent = subagent
-
-    def take_interrupt_origin(self) -> str:
-        """Забрать запомненного субагента и очистить состояние для следующего interrupt'а."""
-        origin = self._interrupt_origin_subagent
-        self._interrupt_origin_subagent = ''
-        return origin
-
-    def delegation_status_event(self, *, call_id: str, subagent: str, status: str) -> RuntimeEvent | None:
-        """Собрать `delegation.status`, если статус действительно меняется.
-
-        Обёртка субагента и разбор `ToolMessage` могут сообщить один и тот же
-        терминальный статус; дубликат в журнале не нужен.
-        """
-        if not call_id or self._delegation_statuses.get(call_id) == status:
-            return None
-        self._delegation_statuses[call_id] = status
-        return RuntimeEvent(
-            EventKind.DELEGATION_STATUS,
-            delegation_status_payload(call_id=call_id, subagent=subagent, status=status),
-        )
-
     def _collect_tool_events(self, payload: Any) -> list[RuntimeEvent]:  # noqa: C901, PLR0912, PLR0915 - линейный разбор чанка с явными ветками
         """Собрать события вызовов инструментов из сообщений чанка.
 
@@ -466,19 +450,6 @@ class _ProjectionAccumulator:
                     continue
                 self._started_tools[call_id] = (name, perf_counter())
                 self.tool_call_count += 1
-                subagent = self._delegation_subagent(name, args)
-                if subagent is not None:
-                    self._delegations[call_id] = subagent
-                    events.append(
-                        RuntimeEvent(
-                            EventKind.DELEGATION_START,
-                            delegation_start_payload(call_id=call_id, subagent=subagent),
-                        )
-                    )
-                    status_event = self.delegation_status_event(call_id=call_id, subagent=subagent, status='running')
-                    if status_event is not None:
-                        events.append(status_event)
-                    continue
                 events.append(RuntimeEvent(EventKind.TOOL_START, tool_start_payload(call_id=call_id, tool=name)))
 
             if getattr(message, 'type', None) != 'tool':
@@ -497,34 +468,6 @@ class _ProjectionAccumulator:
                 continue
             self._finished_tools.add(call_id)
             duration_ms = int((perf_counter() - started_at) * 1000)
-            if call_id in self._delegations:
-                status, code = self._tool_status(message)
-                outcome: ToolOutcome = _tool_outcome(status, code)
-                if outcome == 'error':
-                    self.tool_failure_count += 1
-                self._caveat_items.append((outcome, ''))
-                subagent = self._delegations[call_id]
-                status_event = self.delegation_status_event(
-                    call_id=call_id,
-                    subagent=subagent,
-                    status=_delegation_final_status(outcome),
-                )
-                if status_event is not None:
-                    events.append(status_event)
-                events.append(
-                    RuntimeEvent(
-                        EventKind.DELEGATION_RESULT,
-                        delegation_result_payload(
-                            call_id=call_id,
-                            subagent=subagent,
-                            outcome=outcome,
-                            duration_ms=duration_ms,
-                            error_code=code,
-                        ),
-                    )
-                )
-                self._delegation_inflight.discard(call_id)
-                continue
             tool = started_name
             if tool in _INTERNAL_TOOLS or tool == THINK_TOOL_NAME:
                 continue
@@ -688,9 +631,6 @@ class _ProjectionAccumulator:
                 if not call_id or not name or name in _INTERNAL_TOOLS:
                     continue
                 self._started_tools.setdefault(call_id, (name, perf_counter()))
-                subagent = self._delegation_subagent(name, call.get('args'))
-                if subagent is not None:
-                    self._delegations[call_id] = subagent
             if getattr(message, 'type', None) != 'tool':
                 continue
             call_id = str(getattr(message, 'tool_call_id', '') or '')
@@ -708,12 +648,10 @@ class _ProjectionAccumulator:
             self._finished_tools.add(call_id)
             status, code = self._tool_status(message)
             outcome = _tool_outcome(status, code)
-            affects = '' if call_id in self._delegations else tool_affects(name)
-            self._caveat_items.append((outcome, affects))
+            self._caveat_items.append((outcome, tool_affects(name)))
             if outcome == 'ok':
-                for candidate in citation_candidates_from_tool_result(
-                    tool=name, envelope=self._candidate_envelope(message)
-                ):
+                envelope = self._candidate_envelope(message)
+                for candidate in citation_candidates_from_tool_result(tool=name, envelope=envelope):
                     self._queue_citation_candidate(candidate)
 
     def note_attempts(self, records: Any) -> None:
@@ -795,106 +733,6 @@ class _ProjectionAccumulator:
         return True
 
 
-def _message_type(message: Any) -> str:
-    """Тип сообщения LangChain/совместимого объекта."""
-    return str(getattr(message, 'type', None) or '')
-
-
-def _is_human_message(message: Any) -> bool:
-    """Является ли сообщение пользовательским ходом."""
-    return _message_type(message) in {'human', 'HumanMessage'}
-
-
-def _is_final_ai_message(message: Any) -> bool:
-    """Завершённый ответ ассистента: AI-сообщение без вызова инструментов."""
-    return _message_type(message) in {'ai', 'AIMessage'} and not getattr(message, 'tool_calls', None)
-
-
-def _message_text(message: Any) -> str:
-    """Текст сообщения (строка или текстовые блоки) для сверки prompt."""
-    content = getattr(message, 'content', '')
-    if isinstance(content, str):
-        return content
-    if isinstance(content, (list, tuple)):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, Mapping) and block.get('type') in {None, 'text'}:
-                parts.append(str(block.get('text', '')))
-        return ''.join(parts)
-    return ''
-
-
-def turn_marker_id(run_id: str) -> str:
-    """Вернуть серверный id стартового сообщения хода запуска (пусто без `run_id`)."""
-    value = str(run_id or '').strip()
-    return f'{TURN_MARKER_PREFIX}{value}' if value else ''
-
-
-def _message_has_wrapped_turn_prompt(message: Any, wrapped_prompt: str) -> bool:
-    """Содержит ли сообщение серверную обёртку исходного хода запуска."""
-    text = _message_text(message)
-    return text == wrapped_prompt or text.endswith(f'\n\n{wrapped_prompt}')
-
-
-def _message_matches_turn_prompt(message: Any, turn_prompt: str) -> bool:
-    """Совпадает ли текст сообщения с исходным ходом запуска (raw или обёрнутым)."""
-    text = _message_text(message)
-    if text == turn_prompt or text == turn_prompt.strip():
-        return True
-    return _message_has_wrapped_turn_prompt(message, isolate_user_request(turn_prompt))
-
-
-def _current_run_start_index(  # noqa: C901, PLR0912 - явный порядок приоритета границ хода
-    messages: Sequence[Any],
-    *,
-    run_prompt: str = '',
-    turn_prompt: str = '',
-    turn_marker: str = '',
-) -> int:
-    """Индекс первого сообщения текущего запуска в снимке `messages`.
-
-    Границы в порядке силы:
-        1. серверный маркер `HumanMessage.id` (`sisyphus:turn:<run_id>`),
-           который переживает checkpoint-resume, HITL и steer без опоры на
-           текст или наличие финального AI;
-        2. собранный executor prompt (`run_prompt`) нового хода;
-        3. исходный prompt запуска из `app.run_inputs` (`turn_prompt`) для
-           старых checkpoint без маркера;
-        4. legacy-эвристика «финальный AI + следующий Human»: последний
-           завершённый ответ ассистента отделяет прошлый ход.
-
-    Финальный AI текущего запуска в конце снимка границу не двигает, поэтому
-    tool-результаты текущего хода не теряются.
-    """
-    if turn_marker:
-        for index in range(len(messages) - 1, -1, -1):
-            message = messages[index]
-            if _is_human_message(message) and getattr(message, 'id', None) == turn_marker:
-                return index
-    if run_prompt:
-        for index in range(len(messages) - 1, -1, -1):
-            message = messages[index]
-            if _is_human_message(message) and _message_text(message) == run_prompt:
-                return index
-    if turn_prompt:
-        wrapped = isolate_user_request(turn_prompt)
-        for index in range(len(messages) - 1, -1, -1):
-            message = messages[index]
-            if _is_human_message(message) and _message_has_wrapped_turn_prompt(message, wrapped):
-                return index
-        for index in range(len(messages) - 1, -1, -1):
-            message = messages[index]
-            if _is_human_message(message) and _message_matches_turn_prompt(message, turn_prompt):
-                return index
-    start = 0
-    for index, message in enumerate(messages[:-1]):
-        if _is_final_ai_message(message) and _is_human_message(messages[index + 1]):
-            start = index + 1
-    return start
-
-
 def _text_continues(previous: str, current: str) -> bool:
     """Проверить, продолжает ли текущий текст уже открытый потоковый ответ."""
     if current == previous or not previous or not current:
@@ -928,32 +766,8 @@ def _tool_content_text(content: Any) -> str:
     return str(content)
 
 
-class _DelegationStreamSink:
-    """Приёмник обёртки субагента: кладёт её события в очередь запуска.
-
-    Вызывается синхронно из графа в том же event loop, поэтому неблокирующая
-    запись в очередь безопасна.
-    """
-
-    def __init__(self, queue: asyncio.Queue[tuple[str, Any]], accumulator: _ProjectionAccumulator) -> None:
-        self._queue = queue
-        self._accumulator = accumulator
-
-    def begin(self, subagent: str) -> str | None:
-        """Зарезервировать незавершённый вызов `task` для этого субагента."""
-        return self._accumulator.begin_delegation(subagent)
-
-    def emit(self, kind: str, payload: dict[str, Any]) -> None:
-        """Передать сырое событие субагента основному циклу executor'а."""
-        self._queue.put_nowait(('delegation', (kind, dict(payload))))
-
-
 async def _pump_graph_stream(stream: Any, queue: asyncio.Queue[tuple[str, Any]]) -> None:
-    """Переложить графовый стрим в общую очередь, не блокируя события субагента.
-
-    Отдельная задача нужна, потому что `async for` по графу блокируется на всё
-    время работы узла-субагента; без очереди его deltas пришли бы одним пакетом.
-    """
+    """Переложить графовый стрим в очередь, чтобы interrupt закрывал его до барьера"""
     try:
         async for chunk in stream:
             queue.put_nowait(('chunk', chunk))

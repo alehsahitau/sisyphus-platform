@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from src.application.approvals.proposal_service import MCP_TOOL_PREFIX, SUPPORT_ISSUE_SECTION
 from src.domain.autonomy import AutonomyPriority
-from src.domain.mcp import MCPToolRisk, classify_tool_risk
+from src.domain.mcp import MCPToolRisk
 
 __all__ = [
     'AutonomyPolicyDecision',
@@ -105,7 +105,7 @@ def _evaluate_mcp(
         return _p0(kind or _MCP_KIND, FAMILY_OTHER, 'mcp_metadata_mismatch')
     if not tool.startswith(MCP_TOOL_PREFIX) or not tool[len(MCP_TOOL_PREFIX) :].strip():
         return _p0(_MCP_KIND, FAMILY_OTHER, 'mcp_unknown_tool')
-    risk = _mcp_risk(tool, evidence)
+    risk = _mcp_risk(evidence)
     if risk == MCPToolRisk.DESTRUCTIVE.value:
         return _p0(_MCP_KIND, FAMILY_MCP, 'mcp_destructive', risk=risk)
     if risk not in _ALLOWED_MCP_RISKS:
@@ -120,20 +120,15 @@ def _evaluate_mcp(
     )
 
 
-def _mcp_risk(tool: str, evidence: Mapping[str, object]) -> str:
-    """Определить риск MCP: явный evidence важнее эвристики по имени инструмента."""
+def _mcp_risk(evidence: Mapping[str, object]) -> str:
+    """Прочитать риск MCP из `evidence.risk`; отсутствие или неизвестное значение → `unknown`."""
     raw = evidence.get('risk')
-    if raw is not None:
-        if not isinstance(raw, str):
-            return 'unknown'
-        normalized = raw.strip().lower()
-        if normalized in {'read', 'write', 'destructive'}:
-            return normalized
+    if not isinstance(raw, str):
         return 'unknown'
-    try:
-        return classify_tool_risk(tool).value
-    except Exception:  # noqa: BLE001 - неопределимый риск трактуется как P0
-        return 'unknown'
+    normalized = raw.strip().lower()
+    if normalized in {'read', 'write', 'destructive'}:
+        return normalized
+    return 'unknown'
 
 
 def _p0(kind: str, family: str, reason: str, *, risk: str = '') -> AutonomyPolicyDecision:

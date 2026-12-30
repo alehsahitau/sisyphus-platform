@@ -13,9 +13,11 @@ from typing import Any
 
 import reflex as rx
 
+from src.ui_reflex.blocks.charts import plotly_chart
 from src.ui_reflex.blocks.citations import citation_chips
+from src.ui_reflex.charts.plotly_spec import extract_plotly_charts, strip_plotly_blocks_streaming
 from src.ui_reflex.design.focus import focus_outline
-from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYOUT, RADII, SIZES, TYPE
+from src.ui_reflex.design.layout import BORDERS, COMPONENTS, ICONS, LAYOUT, RADII, SIZES, SPACE, TYPE
 from src.ui_reflex.design.markdown import MARKDOWN_COMPONENT_MAP, MARKDOWN_STYLE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
@@ -98,6 +100,131 @@ def _assistant_role_row() -> rx.Component:
     return component
 
 
+def _continuation_marker() -> rx.Component:
+    """Метка продолжения по результатам фоновых задач над ответом ассистента."""
+    component: rx.Component = rx.hstack(
+        rx.icon('bot', size=ICONS.sm, color=TOKENS.text_muted, flex_shrink='0'),
+        rx.text(
+            t('chat.continuation.label'),
+            font_size=TYPE.meta,
+            color=TOKENS.text_muted,
+            white_space='normal',
+        ),
+        spacing='1',
+        align='center',
+        custom_attrs={'data-continuation-label': 'true'},
+    )
+    return component
+
+
+def _charts_block(charts: Any) -> rx.Component:
+    """Графики ответа после markdown: статический список или `Var` ленты."""
+    if isinstance(charts, list):
+        if not charts:
+            return rx.fragment()
+        return rx.box(
+            rx.vstack(*(plotly_chart(chart) for chart in charts), spacing='3', width='100%'),
+            width='100%',
+            custom_attrs={'data-message-charts': 'true'},
+        )
+    chart_list = charts.to(list[dict[str, Any]])
+    return rx.cond(
+        chart_list.length() > 0,
+        rx.box(
+            rx.foreach(chart_list, plotly_chart),
+            width='100%',
+            custom_attrs={'data-message-charts': 'true'},
+        ),
+        rx.fragment(),
+    )
+
+
+def _resolve_content(item: Any, text_override: Any) -> tuple[Any, Any]:
+    """Текст и графики реплики: статический ответ без `charts` парсится сразу."""
+    if not isinstance(item, dict):
+        return (item['text'] if text_override is None else text_override), item.get('charts', [])
+    if item['role'] == 'user' or text_override is not None:
+        return (item['text'] if text_override is None else text_override), []
+    if item.get('streaming') == '1':
+        return strip_plotly_blocks_streaming(str(item.get('text') or '')), []
+    if 'charts' in item:
+        return item['text'], item.get('charts') or []
+    # Статический вызов без нормализованной ленты: вырезаем график
+    # из markdown здесь, чтобы JSON не показался кодом.
+    return extract_plotly_charts(str(item.get('text') or ''))
+
+
+def _message_charts(item: Any, charts: Any, is_user: Any) -> Any:
+    """Графики только у ответа ассистента и не во время потока."""
+    if isinstance(item, dict):
+        return rx.fragment() if is_user or not charts else _charts_block(charts)
+    return rx.cond(
+        is_user,
+        rx.fragment(),
+        rx.cond(
+            item.get('streaming', '') == '1',
+            rx.fragment(),
+            _charts_block(charts),
+        ),
+    )
+
+
+def _attached_file_chip(file_row: Any) -> rx.Component:
+    """Компактный чип прикреплённого текстового файла у реплики пользователя."""
+    component: rx.Component = rx.hstack(
+        rx.icon('paperclip', size=ICONS.sm, flex_shrink='0'),
+        rx.text(
+            file_row['filename'],
+            font_size=TYPE.micro,
+            color=TOKENS.text_secondary,
+            white_space='normal',
+            overflow_wrap='anywhere',
+            min_width='0',
+        ),
+        spacing='1',
+        align='center',
+        padding=f'{SPACE.gap_xs} {SPACE.gap_sm}',
+        background=TOKENS.surface_muted_bg,
+        border=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+        border_radius=RADII.pill,
+        max_width='100%',
+        min_width='0',
+        custom_attrs={'data-attached-file-chip': file_row['filename']},
+    )
+    return component
+
+
+def _attached_files_row(item: Any, *, is_user: Any) -> Any:
+    """Ряд чипов прикреплённых файлов у пользовательской реплики; без файлов — пусто."""
+    if isinstance(item, dict):
+        files = item.get('attached_files') or []
+        if not files or item.get('role') != 'user':
+            return rx.fragment()
+        return rx.hstack(
+            *(_attached_file_chip(dict(row)) for row in files),
+            spacing='1',
+            wrap='wrap',
+            width='100%',
+            custom_attrs={'data-attached-files': 'true'},
+        )
+    files = item.get('attached_files', []).to(list[dict[str, str]])
+    return rx.cond(
+        is_user,
+        rx.cond(
+            files.length() > 0,
+            rx.hstack(
+                rx.foreach(files, _attached_file_chip),
+                spacing='1',
+                wrap='wrap',
+                width='100%',
+                custom_attrs={'data-attached-files': 'true'},
+            ),
+            rx.fragment(),
+        ),
+        rx.fragment(),
+    )
+
+
 def message_bubble(item: Any, **options: Any) -> rx.Component:
     """Отрисовать сообщение пользователя/ассистента.
 
@@ -128,8 +255,9 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
     text_override = options.get('text')
     citation_open = options.get('citation_open')
     citation_expanded = options.get('citation_expanded')
-    text = item['text'] if text_override is None else text_override
     is_user = item['role'] == 'user'
+    text, charts = _resolve_content(item, text_override)
+    charts_row = _message_charts(item, charts, is_user)
     citations_row: rx.Component = (
         citation_chips(item, on_open=citation_open, expanded=citation_expanded)
         if citation_open is not None
@@ -165,7 +293,9 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
             user_row.append(rx.cond(is_user, _user_action_row()))
     component: rx.Component = rx.box(
         rx.vstack(
+            rx.cond(item.get('continuation', '') == '1', _continuation_marker()),
             role_row,
+            _attached_files_row(item, is_user=is_user),
             rx.cond(
                 item.get('caveat', '') != '',
                 rx.text(
@@ -191,6 +321,7 @@ def message_bubble(item: Any, **options: Any) -> rx.Component:
                 component_map=MARKDOWN_COMPONENT_MAP,
                 custom_attrs={'data-message-text': 'true'},
             ),
+            charts_row,
             citations_row,
             *user_row,
             rx.cond(

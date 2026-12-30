@@ -142,6 +142,7 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
             await self._reset_mcp_state()
             await self._reset_llm_state()
             await self._reset_cli_tokens_state()
+            await self.reset_automations_state()
             await self._reset_runs_state()
             await self._reset_docs_state()
             return
@@ -582,6 +583,7 @@ class WorkspaceState(_WorkspaceStateHelpersMixin, rx.State):
         await self._reset_mcp_state()
         await self._reset_llm_state()
         await self._reset_cli_tokens_state()
+        await self.reset_automations_state()
         await self._reset_runs_state()
         await self._reset_docs_state()
 

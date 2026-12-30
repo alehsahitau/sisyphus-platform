@@ -17,7 +17,6 @@ from src.agent_core import (
     AgentCapabilities,
     AgentRuntimeConfig,
     AgentSpec,
-    SubAgentSpec,
     build_agent,
 )
 from src.agent_core.agents import CapabilityDefaults
@@ -140,14 +139,6 @@ def _ping_call_message(offset: int = 1) -> AIMessage:
     return AIMessage(
         content='',
         tool_calls=[{'name': 'ping', 'args': {'offset': offset}, 'id': 'ping-1', 'type': 'tool_call'}],
-    )
-
-
-def _task_call_message() -> AIMessage:
-    """AIMessage родителя с делегированием субагенту `worker`."""
-    return AIMessage(
-        content='',
-        tool_calls=[{'name': 'task_worker', 'args': {'task': 'выполни проверку'}, 'id': 'task-1', 'type': 'tool_call'}],
     )
 
 
@@ -351,35 +342,3 @@ async def test_cost_budget_stops_run() -> None:
     terminal = events[-1]
     assert terminal.payload['status'] == RunStatus.DEGRADED.value
     assert terminal.payload['degraded_reason'] == 'cost_budget'
-
-
-async def test_subagent_step_budget_degrades_parent_run(monkeypatch: Any) -> None:
-    """Исчерпание бюджета субагента помечает родительский run `degraded`, а не `completed`."""
-    sub_model = _StreamingToolFakeModel(messages=itertools.repeat(_ping_call_message()))
-    monkeypatch.setattr('src.agent_core.agents.factory.get_chat_model', lambda *args, **kwargs: sub_model)
-
-    sub_spec = SubAgentSpec(
-        name='worker',
-        description='Выполняет узкую проверку.',
-        system_prompt='Ты рабочий субагент.',
-        tools=(_ping_tool(),),
-        recursion_limit=4,
-    )
-    parent_spec = AgentSpec(
-        name='parent_agent',
-        system_prompt='Ты координатор.',
-        capabilities=AgentCapabilities(
-            todo_list=False,
-            think=False,
-            filesystem_mode='none',
-            subagents=(sub_spec,),
-        ),
-    )
-    parent_model = _StreamingToolFakeModel(messages=iter([_task_call_message(), AIMessage(content='итог')]))
-
-    events = await _run(parent_spec, parent_model, _runtime())
-
-    terminal = events[-1]
-    assert terminal.kind is EventKind.RUN_TERMINAL
-    assert terminal.payload['status'] == RunStatus.DEGRADED.value
-    assert terminal.payload['degraded_reason'] == 'subagent_step_budget'

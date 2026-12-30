@@ -5,22 +5,23 @@
 
 Нюансы работы с `deepagents.create_deep_agent()`:
     1. Сборщики **не воспроизводят вручную** внутренний каркас `create_deep_agent`
-       (`FilesystemMiddleware`, `SubAgentMiddleware`, `SkillsMiddleware`,
-       `MemoryMiddleware`, `PatchToolCallsMiddleware`, `HumanInTheLoopMiddleware`).
-       Эти компоненты включаются самим `create_deep_agent` через параметры
-       `subagents=`, `backend=`, `skills=`, `memory=`, `permissions=`, `interrupt_on=`.
+       (`FilesystemMiddleware`, `SummarizationMiddleware`,
+       `SkillsMiddleware`, `MemoryMiddleware`, `PatchToolCallsMiddleware`,
+       `HumanInTheLoopMiddleware`). Эти компоненты включаются самим
+       `create_deep_agent` через параметры `backend=`, `skills=`, `memory=`,
+       `permissions=`, `interrupt_on=`.
     2. Замена встроенных middleware по совпадению `.name`:
        - `SummarizationMiddleware` создаётся только при `capabilities.summarization=True`
          (или явном вызове), пишет историю в общий backend агента и заменяет
          встроенный суммаризатор на месте по `.name == 'SummarizationMiddleware'`;
-       - `SubAgentMiddleware` и `HumanInTheLoopMiddleware` добавляются в `middleware=`
-         только тогда, когда в `MiddlewareDependencies` передан кастомный экземпляр
-         для замены по `.name`;
+       - `HumanInTheLoopMiddleware` добавляется в `middleware=` только тогда,
+         когда в `MiddlewareDependencies` передан кастомный экземпляр для
+         замены по `.name`;
        - `ThinkMiddleware` при явном `capabilities.think` (`True`/`False`) заменяет
          профильный `ThinkMiddleware` по `.name == 'ThinkMiddleware'`.
-    3. Для специализированных субагентов предусмотрены отдельные явно названные
-       сборщики (`build_reviewer_middlewares`,
-       `build_subagent_middlewares`), чтобы субагенты не копировали вслепую все
+    3. Для специализированных воркеров и ревьюеров предусмотрены отдельные явно
+       названные сборщики (`build_reviewer_middlewares`,
+       `build_subagent_middlewares`), чтобы они не копировали вслепую все
        политики родительского координатора.
 """
 
@@ -34,6 +35,7 @@ from deepagents.middleware.summarization import compute_summarization_defaults
 from src.agent_core.agents.middlewares import (
     create_agent_tool_policy_middleware,
     create_context_editing_middleware,
+    create_durable_subagent_middleware,
     create_human_in_the_loop_middleware,
     create_model_call_limit_middleware,
     create_model_fallback_middleware,
@@ -54,7 +56,7 @@ from src.agent_core.agents.middlewares.context_budget import (
 from src.agent_core.agents.middlewares.loop_guard import LoopGuardMiddleware
 from src.agent_core.agents.middlewares.steering import ModelSteeringMiddleware, SteeringQueuePort
 from src.agent_core.agents.middlewares.tool_screening import ScreeningBinding, ToolScreeningMiddleware
-from src.agent_core.agents.settings import CAPABILITY_DEFAULTS
+from src.agent_core.agents.settings import CAPABILITY_DEFAULTS, AsyncSubAgentSpec
 from src.agent_core.harness.think import ThinkMiddleware, ThinkSettings
 from src.infrastructure.logging import get_logger
 
@@ -63,12 +65,12 @@ if TYPE_CHECKING:
     from typing import Literal
 
     from deepagents.backends.protocol import BackendProtocol
-    from deepagents.middleware import SubAgentMiddleware
     from deepagents.middleware.summarization import TruncateArgsSettings
     from langchain.agents.middleware import ClearToolUsesEdit, ContextEditingMiddleware, HumanInTheLoopMiddleware
     from langchain.agents.middleware.types import AgentMiddleware
     from langchain_core.language_models import BaseChatModel
 
+    from src.agent_core.agents.async_subagents import SubagentTaskPort
     from src.agent_core.agents.middlewares.memory_flush import MemoryFlushPort
     from src.agent_core.agents.middlewares.summarization import SummarizationWindowSpec
     from src.agent_core.agents.middlewares.tool_error import (
@@ -77,9 +79,10 @@ if TYPE_CHECKING:
     )
     from src.agent_core.agents.settings import (
         AgentCapabilities,
+        AgentSpec,
         FilesystemToolsMode,
         LimitExitBehavior,
-        SubAgentSpec,
+        PreActionReviewerSpec,
     )
     from src.agent_core.models.capabilities import ReasoningCapability
 
@@ -101,9 +104,9 @@ class MiddlewareDependencies:
         aon_tool_error: Асинхронный обработчик для `ToolErrorMiddleware`.
         custom_hitl_middleware: Явный экземпляр `HumanInTheLoopMiddleware` для
             замены встроенного по `.name == 'HumanInTheLoopMiddleware'`.
-        custom_subagent_middleware: Явный экземпляр `SubAgentMiddleware` для
-            замены встроенного по `.name == 'SubAgentMiddleware'`.
         steering_queue: Очередь сообщений пользователя; при `None` доставка выключена.
+        subagent_tasks: Порт фоновых задач для `DurableSubAgentMiddleware`; при
+            `None` async-делегирование недоступно и сборка такой спеки падает.
         screening: Порт и набор наблюдаемых инструментов; при `None` слой выключен.
         backend: Backend агента; передаётся суммаризатору, чтобы история
             выгружалась в тот же backend, что и файлы графа.
@@ -129,8 +132,8 @@ class MiddlewareDependencies:
     on_tool_error: ToolErrorHandler | None = None
     aon_tool_error: AsyncToolErrorHandler | None = None
     custom_hitl_middleware: HumanInTheLoopMiddleware[Any, Any] | None = None
-    custom_subagent_middleware: SubAgentMiddleware | None = None
     steering_queue: SteeringQueuePort | None = None
+    subagent_tasks: SubagentTaskPort | None = None
     screening: ScreeningBinding | None = None
     backend: BackendProtocol | None = None
     context_window: int | None = None
@@ -440,17 +443,16 @@ def build_middlewares(  # noqa: PLR0913 - явный DI middleware-стека
            окне модели: `context_window` или профиль, после суммаризатора);
         4. `ThinkMiddleware` (только если `capabilities.think` задан явно —
            заменяет профильный `ThinkMiddleware` по `.name`);
-        5. `SubAgentMiddleware` (только если в `deps.custom_subagent_middleware`
-           передан кастомный экземпляр для замены по `.name`);
-        6. `ModelCallLimitMiddleware` и `ToolCallLimitMiddleware`, между ними —
+        5. `ModelCallLimitMiddleware` и `ToolCallLimitMiddleware`, между ними —
            `BudgetFinalizeMiddleware` (предупреждение и synthesis без tools);
-        7. `ModelFallbackMiddleware` (внешний) + `ModelRetryMiddleware` (внутренний);
-        8. `ToolErrorMiddleware` (внешний) + `ToolRetryMiddleware` (внутренний);
-        9. `ToolScreeningMiddleware` (только при `deps.screening`, до HITL);
-        10. `HumanInTheLoopMiddleware` (если передан `deps.custom_hitl_middleware`
-            для замены по `.name`, либо при `include_hitl_for_inspection=True`);
-        11. `AgentToolPolicyMiddleware` (по-агентная фильтрация инструментов ФС и `execute`);
-        12. `capabilities.extra_middleware`.
+        6. `ModelFallbackMiddleware` (внешний) + `ModelRetryMiddleware` (внутренний);
+        7. `ToolErrorMiddleware` (внешний) + `ToolRetryMiddleware` (внутренний);
+        8. `ToolScreeningMiddleware` (только при `deps.screening`, до HITL);
+        9. `HumanInTheLoopMiddleware` (если передан `deps.custom_hitl_middleware`
+           для замены по `.name`, либо при `include_hitl_for_inspection=True`);
+        10. `AgentToolPolicyMiddleware` (по-агентная фильтрация инструментов ФС и `execute`);
+        11. `capabilities.extra_middleware`, затем `DurableSubAgentMiddleware` при
+            `capabilities.async_subagents`.
 
     Args:
         capabilities: Декларативные способности агента (`AgentCapabilities`).
@@ -507,9 +509,6 @@ def build_middlewares(  # noqa: PLR0913 - явный DI middleware-стека
     if capabilities.think is not None:
         stack.append(_think_middleware(bool(capabilities.think), think_settings))
 
-    if effective_deps.custom_subagent_middleware is not None:
-        stack.append(effective_deps.custom_subagent_middleware)
-
     _append_resilience_middlewares(
         stack,
         model_call_limit=capabilities.model_call_limit,
@@ -542,6 +541,15 @@ def build_middlewares(  # noqa: PLR0913 - явный DI middleware-стека
         stack.append(tool_policy)
 
     stack.extend(capabilities.extra_middleware)
+    if capabilities.async_subagents:
+        if effective_deps.subagent_tasks is None:
+            raise ValueError('async_subagents требуют SubagentTaskPort в MiddlewareDependencies')
+        stack.append(
+            create_durable_subagent_middleware(
+                port=effective_deps.subagent_tasks,
+                subagents=capabilities.async_subagents,
+            )
+        )
     stack.extend(effective_deps.extra_middleware)
 
     _log.debug('middleware-стек собран', extra={'middleware': [type(item).__name__ for item in stack]})
@@ -655,7 +663,7 @@ def build_reviewer_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
 ) -> list[AgentMiddleware[Any, Any, Any]]:
     """Собрать специализированный стек middleware для субагента-ревьюера / аудитора.
 
-    Ревьюер (аудитор результата или верификатор рекомендаций):
+    Ревьюер (например, аудитор результата или верификатор рекомендаций):
         - работает строго в режиме `read_only` по файловой системе (без `write_file`/`edit_file`/`delete`/`execute`);
         - не тратит токены на `write_todos`;
         - имеет принудительно включённый `ThinkMiddleware` для пошаговой сверки критериев;
@@ -680,16 +688,38 @@ def build_reviewer_middlewares(  # noqa: PLR0913 - явный DI middleware-ст
     )
 
 
+def build_middlewares_for_agent_spec(
+    spec: AgentSpec,
+    *,
+    deps: MiddlewareDependencies,
+    think_settings: ThinkSettings | None,
+    backend: BackendProtocol | None,
+    model: BaseChatModel | None,
+    context_window: int | None,
+) -> list[AgentMiddleware[Any, Any, Any]]:
+    """Выбрать builder middleware: async-воркер получает subagent-профиль."""
+    if isinstance(spec, AsyncSubAgentSpec):
+        return build_middlewares_for_subagent_spec(spec, deps=deps, think_settings=think_settings)
+    return build_main_middlewares(
+        spec.capabilities,
+        deps=deps,
+        think_settings=think_settings,
+        backend=backend,
+        model=model,
+        context_window=context_window,
+    )
+
+
 def build_middlewares_for_subagent_spec(
-    spec: SubAgentSpec,
+    spec: PreActionReviewerSpec | AsyncSubAgentSpec,
     *,
     deps: MiddlewareDependencies | None = None,
     think_settings: ThinkSettings | None = None,
 ) -> list[AgentMiddleware[Any, Any, Any]]:
-    """Выбрать и выполнить явный builder middleware для `SubAgentSpec` по `spec.middleware_profile`.
+    """Выбрать и выполнить явный builder middleware для воркера или ревьюера по `spec.middleware_profile`.
 
     Args:
-        spec: Спецификация субагента.
+        spec: Спецификация воркера или ревьюера.
         deps: Явно внедрённые зависимости (например, для `custom`-профиля).
         think_settings: Бюджеты `think` из harness-секции провайдера субагента.
 

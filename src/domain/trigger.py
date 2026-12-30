@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import string
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ __all__ = [
     'TriggerRunSync',
     'TriggerScheduleType',
     'UserTrigger',
+    'WebhookReservation',
+    'WebhookReservationKind',
     'local_day_bounds',
     'new_trigger_id',
     'new_trigger_run_id',
@@ -45,6 +48,7 @@ __all__ = [
     'utc_now',
     'validate_template',
     'validate_trigger_payload',
+    'webhook_budget_skip_run_id',
 ]
 
 DEFAULT_MAX_RUNS_PER_DAY = 4
@@ -63,7 +67,9 @@ _SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
 _ALLOWED_PLACEHOLDERS = frozenset({'date', 'trigger_name'})
 _COMMON_EVENT_KEYS = frozenset({'stale_days', 'min_completed'})
 _KIND_KEYS: dict[str, frozenset[str]] = {
-    'agent_prompt': frozenset({'agent_id', 'prompt_template', 'attached_skill_slugs', 'conversation_mode'}),
+    'agent_prompt': frozenset(
+        {'agent_id', 'prompt_template', 'attached_skill_slugs', 'conversation_mode', 'webhook_enabled'}
+    ),
     'skill_curation': frozenset(),
     'memory_curation': frozenset(),
     'research_digest': frozenset({'title', 'question_template', 'prompt_template'}),
@@ -208,6 +214,16 @@ def _optional_int(raw: Mapping[str, Any], key: str, minimum: int, maximum: int) 
     return value
 
 
+def _optional_bool(raw: Mapping[str, Any], key: str, *, default: bool = False) -> bool:
+    """Проверить необязательный булев флаг payload без неявного приведения."""
+    if key not in raw:
+        return default
+    value = raw[key]
+    if not isinstance(value, bool):
+        raise ValueError(f'Параметр payload {key} должен быть булевым.')
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class TriggerPayload:
     """Нормализованный payload триггера.
@@ -217,6 +233,7 @@ class TriggerPayload:
         prompt_template: Шаблон промпта.
         attached_skill_slugs: Пользовательские скиллы, приложенные к запуску.
         conversation_mode: `dedicated` (стабильный разговор триггера) или `new`.
+        webhook_enabled: Явное разрешение владельца на запуск триггера через webhook.
         title: Название исследования для `research_digest`.
         question_template: Шаблон вопроса исследования.
         stale_days: Порог устаревания для событийного триггера.
@@ -227,6 +244,7 @@ class TriggerPayload:
     prompt_template: str = ''
     attached_skill_slugs: tuple[str, ...] = ()
     conversation_mode: str = 'dedicated'
+    webhook_enabled: bool = False
     title: str = ''
     question_template: str = ''
     stale_days: int | None = None
@@ -270,6 +288,7 @@ class TriggerPayload:
                 prompt_template=prompt_template,
                 attached_skill_slugs=_validate_slugs(data),
                 conversation_mode=str(mode),
+                webhook_enabled=_optional_bool(data, 'webhook_enabled', default=False),
                 stale_days=stale_days,
                 min_completed=min_completed,
             )
@@ -301,6 +320,8 @@ class TriggerPayload:
                 'attached_skill_slugs': list(self.attached_skill_slugs),
                 'conversation_mode': self.conversation_mode,
             }
+            if self.webhook_enabled:
+                result['webhook_enabled'] = True
             if self.stale_days is not None:
                 result['stale_days'] = self.stale_days
             if self.min_completed is not None:
@@ -413,6 +434,28 @@ class TriggerFireState:
     enabled: bool
 
 
+class WebhookReservationKind(StrEnum):
+    """Исход атомарного резервирования входящего webhook-события."""
+
+    NOT_FOUND = 'not_found'
+    INELIGIBLE = 'ineligible'
+    DISPATCH = 'dispatch'
+    DUPLICATE = 'duplicate'
+    IN_PROGRESS = 'in_progress'
+    BUDGET_EXHAUSTED = 'budget_exhausted'
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookReservation:
+    """Результат транзакционного резервирования webhook-срабатывания."""
+
+    kind: WebhookReservationKind
+    trigger: UserTrigger | None = None
+    run: TriggerRun | None = None
+    skip_recorded: bool = False
+    local_date: str | None = None
+
+
 def new_trigger_id() -> str:
     """Сгенерировать серверный идентификатор триггера."""
     return f'trg_{uuid4().hex}'
@@ -421,6 +464,12 @@ def new_trigger_id() -> str:
 def new_trigger_run_id() -> str:
     """Сгенерировать идентификатор срабатывания."""
     return f'trun_{uuid4().hex}'
+
+
+def webhook_budget_skip_run_id(trigger_id: str, local_date: str) -> str:
+    """Детерминированный `trigger_run_id` пропуска webhook по квоте на локальный день."""
+    digest = hashlib.sha256(f'{trigger_id}:budget:{local_date}'.encode()).hexdigest()
+    return f'trun_skip_{digest[:32]}'
 
 
 def utc_now() -> datetime:

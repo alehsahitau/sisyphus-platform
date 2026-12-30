@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -79,6 +79,18 @@ __all__ = [
 ]
 
 
+def _activity_group_has_details(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    hidden_label: str,
+    active: str,
+) -> str:
+    """Есть ли у группы раскрытие: скрытые строки, превью строки или активность."""
+    if active == '1' or hidden_label:
+        return '1'
+    return '1' if any(str(row.get('has_details') or '0') == '1' for row in rows) else '0'
+
+
 @dataclass(slots=True)
 class ChatView(_ChatActivityMixin):
     """Проекция одного разговора: сообщения, карточки, статус и курсор.
@@ -109,6 +121,7 @@ class ChatView(_ChatActivityMixin):
     """
 
     messages: list[dict[str, Any]] = field(default_factory=list)
+    context_snapshot: dict[str, Any] | None = None
     approvals: list[dict[str, str]] = field(default_factory=list)
     todos: list[dict[str, str]] = field(default_factory=list)
     receipts: list[dict[str, str]] = field(default_factory=list)
@@ -120,14 +133,14 @@ class ChatView(_ChatActivityMixin):
     run_id: str = ''
     assistant_index: int = -1
     locale: str = DEFAULT_LOCALE
-    activity: list[dict[str, str]] = field(default_factory=list)
+    activity: list[dict[str, Any]] = field(default_factory=list)
     activity_summary: str = ''
     activity_summary_short: str = ''
     activity_severity: str = 'idle'
     activity_announce: str = ''
     activity_hidden_count: int = 0
     answer_caveat: str = ''
-    _activity_rows: list[dict[str, str]] = field(default_factory=list, repr=False, compare=False)
+    _activity_rows: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
     _activity_calls: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
     #: Завершённые группы шагов: их строки и сводки переживают следующий ход.
     _archived_groups: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
@@ -144,7 +157,7 @@ class ChatView(_ChatActivityMixin):
         return bool(self.activity_rows_shown)
 
     @property
-    def activity_rows_shown(self) -> list[dict[str, str]]:
+    def activity_rows_shown(self) -> list[dict[str, Any]]:
         """Строки, которые сейчас видит пользователь."""
         return self.activity
 
@@ -255,24 +268,66 @@ class ChatView(_ChatActivityMixin):
             headers.append(self._group_header(current))
         return headers
 
+    def _sample_labels(self) -> tuple[str, str]:
+        """Подписи неполной выборки строк и оставшихся за ней проблем."""
+        shown = len(self.activity)
+        total = len(self._activity_rows)
+        if shown >= total:
+            return '', ''
+        shown_problem_ids = {str(row.get('row_id') or '') for row in self.activity if row.get('is_problem') == '1'}
+        if shown_problem_ids:
+            sample_label = _t('chat.activity.sample_problems', self.locale, shown=shown, total=total)
+        else:
+            sample_label = _t('chat.activity.sample_recent', self.locale, shown=shown, total=total)
+        hidden_problems = sum(
+            1
+            for row in self._activity_rows
+            if row.get('is_problem') == '1' and str(row.get('row_id') or '') not in shown_problem_ids
+        )
+        problems_note = (
+            _t('chat.activity.problems_left', self.locale, count=hidden_problems) if hidden_problems > 0 else ''
+        )
+        return sample_label, problems_note
+
     def _current_group(self) -> dict[str, Any] | None:
         """Группа шагов текущего запуска вместе со строками и признаком активности."""
         if not self.activity:
             return None
+        sample_label, problems_note = self._sample_labels()
+        all_rows = self._activity_rows or self.activity
+        single = '1' if len(all_rows) == 1 else '0'
+        summary_kind = str(all_rows[0].get('kind') or 'generic') if single == '1' else 'generic'
+        hidden_label = self._hidden_label()
         return {
             'kind': _TIMELINE_STEPS,
             'run_id': self._steps_run_id(),
             'summary': self.activity_summary,
             'summary_short': self.activity_summary_short,
             'severity': self.activity_severity,
-            'hidden_label': self._hidden_label(),
+            'hidden_label': hidden_label,
             'active': '1',
             'rows': [dict(row) for row in self.activity],
+            'single': single,
+            'summary_kind': summary_kind,
+            'has_details': _activity_group_has_details(self.activity, hidden_label=hidden_label, active='1'),
+            'sample_label': sample_label,
+            'problems_note': problems_note,
         }
+
+    def _has_assistant_text(self) -> bool:
+        """Есть ли у текущего запуска уже непустой текст ответа ассистента."""
+        return any(
+            str(message.get('role') or '') == 'assistant'
+            and str(message.get('run_id') or '') == self.run_id
+            and str(message.get('text') or '').strip()
+            for message in self.messages
+        )
 
     def _live_item(self) -> dict[str, str] | None:
         """Живая сводка активного запуска, пока у него ещё нет видимых шагов."""
         if self.status not in _LIVE_STATUSES or not self.run_id or self.activity:
+            return None
+        if self._has_assistant_text():
             return None
         summary, short, severity = _activity_summary(
             self._activity_rows,
@@ -302,22 +357,41 @@ class ChatView(_ChatActivityMixin):
 
     def _group_header(self, group: Mapping[str, Any]) -> dict[str, str]:
         """Поля группы для клиента: строки передаются отдельной картой."""
+        rows = group.get('rows') or []
+        if not isinstance(rows, (list, tuple)):
+            rows = []
+        single = group.get('single')
+        if not isinstance(single, str) or single not in {'0', '1'}:
+            single = '1' if len(rows) == 1 else '0'
+        summary_kind = str(group.get('summary_kind') or '')
+        if not summary_kind:
+            summary_kind = str(rows[0].get('kind') or 'generic') if single == '1' and rows else 'generic'
+        active = str(group.get('active') or '0')
+        hidden_label = str(group.get('hidden_label') or '')
+        has_details = group.get('has_details')
+        if not isinstance(has_details, str) or has_details not in {'0', '1'}:
+            has_details = _activity_group_has_details(rows, hidden_label=hidden_label, active=active)
         return {
             'kind': _TIMELINE_STEPS,
             'run_id': str(group.get('run_id') or ''),
             'summary': str(group.get('summary') or ''),
             'summary_short': str(group.get('summary_short') or ''),
             'severity': str(group.get('severity') or ''),
-            'hidden_label': str(group.get('hidden_label') or ''),
-            'active': str(group.get('active') or '0'),
+            'hidden_label': hidden_label,
+            'active': active,
             'reasoning': str(group.get('reasoning') or ''),
+            'single': single,
+            'summary_kind': summary_kind,
+            'has_details': has_details,
+            'sample_label': str(group.get('sample_label') or ''),
+            'problems_note': str(group.get('problems_note') or ''),
         }
 
     def group_headers(self) -> list[dict[str, str]]:
         """Заголовки завершённых групп для хранения в state."""
         return [self._group_header(group) for group in self._archived_groups]
 
-    def group_rows(self) -> dict[str, list[dict[str, str]]]:
+    def group_rows(self) -> dict[str, list[dict[str, Any]]]:
         """Строки завершённых групп по `run_id` для отрисовки в ленте."""
         return {
             str(group.get('run_id') or ''): [dict(row) for row in group.get('rows') or []]
@@ -330,6 +404,11 @@ class ChatView(_ChatActivityMixin):
         if group is None:
             return
         group['active'] = '0'
+        group['has_details'] = _activity_group_has_details(
+            group.get('rows') or [],
+            hidden_label=str(group.get('hidden_label') or ''),
+            active='0',
+        )
         self._archived_groups.append(group)
 
     def _steps_run_id(self) -> str:
@@ -339,7 +418,7 @@ class ChatView(_ChatActivityMixin):
         группа обязана остаться при своём ответе, а не уехать под него.
         """
         for row in self._activity_rows:
-            run_id = row.get('run_id', '')
+            run_id = str(row.get('run_id') or '')
             if run_id:
                 return run_id
         return self.run_id
@@ -672,6 +751,8 @@ class ChatView(_ChatActivityMixin):
 
     def _terminal(self, payload: RunTerminalPayload) -> None:
         """Зафиксировать терминальный статус, финальный текст и сообщение."""
+        context = payload.get('context')
+        self.context_snapshot = dict(context) if isinstance(context, Mapping) else {}
         # Отсутствующий статус — не успех: контракт нарушен, честнее показать сбой.
         raw_status = payload.get('status')
         status = _catalog_status(raw_status) if raw_status else ''
@@ -767,7 +848,7 @@ def run_activity_view(
     locale: str = DEFAULT_LOCALE,
     logger: ReducerLogger | None = None,
     all_rows: bool = False,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Собрать строки действий по журналу запуска.
 
     Журнал хранит только безопасные payload, поэтому лента в «Истории»
@@ -832,9 +913,20 @@ def activity_group_from_events(
             'hidden_label': '',
             'active': '0',
             'rows': [],
+            'single': '0',
+            'summary_kind': 'generic',
+            'has_details': '0',
+            'sample_label': '',
+            'problems_note': '',
         }
     else:
         group = dict(group)
+        group['active'] = '0'
+        group['has_details'] = _activity_group_has_details(
+            group.get('rows') or [],
+            hidden_label=str(group.get('hidden_label') or ''),
+            active='0',
+        )
     group['active'] = '0'
     group['reasoning'] = reasoning
     return group

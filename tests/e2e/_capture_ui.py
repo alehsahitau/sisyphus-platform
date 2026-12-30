@@ -2,8 +2,9 @@
 
 Поднимает стек E2E, входит и снимает: форму входа в обеих темах, разделы, чат в
 динамических состояниях (tool-call, HITL, running, cancelled, ошибка, портал),
-историю с разными статусами запусков и ширины 390–1920. Рядом пишется
-`geometry.json` с замерами документа, скроллера, композера, лаунчера
+многошаговый rich-след (сводка, выборка 3 из 12, полный список, превью, 390 и
+тёмная тема), историю с разными статусами запусков и ширины 390–1920. Рядом
+пишется `geometry.json` с замерами документа, скроллера, композера, лаунчера
 поддержки и колец фокуса. Файлы идут в `.ui_tests/`, имена детерминированные.
 
 Запуск: `uv run python -m tests.e2e._capture_ui`.
@@ -105,6 +106,27 @@ def _wait_turn_done(page: Page) -> None:
     expect(page.locator('[data-status-badge]')).not_to_contain_text('выполняется')
 
 
+def _assert_no_service_numbers(text: str, *, where: str) -> None:
+    """В сводке шага не должно быть служебных чисел, попыток и «готово»."""
+    assert not re.search(r'\d', text), f'{where}: служебные числа в сводке {text!r}'
+    for marker in ('Шаг ', 'попыт', 'готово', 'выполнено', '<0,1 с'):
+        assert marker not in text, f'{where}: служебная подпись {marker!r} в {text!r}'
+
+
+def _assert_no_raw_preview(text: str, *, where: str) -> None:
+    """В превью шага нет сырого JSON, идентификаторов, времени и попыток."""
+    for marker in (
+        'page_id',
+        'page_fixture_secret',
+        '{"status"',
+        'Шаг ',
+        'попыт',
+        'готово',
+        '<0,1 с',
+    ):
+        assert marker not in text, f'{where}: служебный фрагмент {marker!r} в {text!r}'
+
+
 def _capture_chat_states(page: Page) -> str:  # noqa: PLR0915 - линейный сценарий съёмки состояний чата
     """Снять чат: tool-call, HITL, running, cancelled и терминальную ошибку."""
     page.set_viewport_size({'width': 1440, 'height': 900})
@@ -122,13 +144,24 @@ def _capture_chat_states(page: Page) -> str:  # noqa: PLR0915 - линейный
     _wait_turn_done(page)
     _shot(page, 'chat_tool_call')
     bar = page.locator('[data-transcript] [data-activity="true"]').first
+    summary_text = bar.inner_text().strip()
+    assert summary_text == 'Поиск в памяти', summary_text
+    _assert_no_service_numbers(summary_text, where='сводка шага памяти')
     group = bar.locator('xpath=ancestor::details[1]')
+    assert group.evaluate('(el) => el.open') is False
     bar.click()
     expect(group).to_have_js_property('open', True)
-    step_details = group.locator('[data-step] details > summary').first
-    if step_details.count():
-        step_details.click()
-        expect(group.locator('[data-activity-based-on="memory"]')).to_be_visible()
+    expect(group.locator('[data-step]')).to_have_count(1)
+    expect(group.get_by_text('Запуск платёжного сервиса', exact=True)).to_be_visible()
+    expect(group.get_by_text('Развитие витрины данных', exact=True)).to_be_visible()
+    expect(group.get_by_text('Вывел платёжный сервис в прод', exact=False).first).to_be_visible()
+    expect(group.get_by_text('Собрал витрину данных для продуктовой аналитики', exact=False).first).to_be_visible()
+    expect(group.get_by_text('Из памяти', exact=True)).to_be_visible()
+    expect(group.locator('[data-activity-based-on="memory"]')).to_have_count(0)
+    expanded_text = group.inner_text()
+    _assert_no_raw_preview(expanded_text, where='раскрытая память')
+    assert '"query"' not in expanded_text, expanded_text
+    assert 'подтверждённые факты для ответа' not in expanded_text, expanded_text
     _shot(page, 'chat_tool_expanded')
     bar.click()
     expect(group).to_have_js_property('open', False)
@@ -149,22 +182,28 @@ def _capture_chat_states(page: Page) -> str:  # noqa: PLR0915 - линейный
     e2e._send_message(page, 'Сделай развёрнутый план проверки результата')
     expect(page.get_by_text('Проверяю условие задачи', exact=False).first).to_be_visible(timeout=30_000)
     expect(page.locator('[data-status-badge]')).to_contain_text('выполняется')
-    expect(page.locator('[data-live-run="true"]').first).to_be_visible(timeout=10_000)
+    running_bar = page.locator('[data-transcript] [data-activity="true"]').last
+    expect(running_bar).to_contain_text('Ищу в памяти')
+    # Активный шаг и текст ответа уже есть: отдельная live-строка не дублирует их.
+    expect(page.locator('[data-live-run="true"]')).to_have_count(0)
     _shot(page, 'chat_running')
-    # Пока агент работает, непустой черновик возвращает на место кнопку
-    # отправки/очереди, а Stop остаётся только при пустом поле.
+    # Непустой черновик возвращает кнопку очереди вместо Stop и подсказку под полем.
     field = page.locator('[data-chat-panel] [data-chat-input]')
-    field.fill('Уточни: добавь примеры измеримых результатов')
+    field.fill('Уточни: добавь ссылки на источники')
     page.wait_for_timeout(600)
     expect(page.locator('[data-composer-dock] [data-action="send"]')).to_be_visible()
     expect(page.locator('[data-action="cancel-run"]')).to_have_count(0)
+    queue_notice = page.locator('[data-composer-queue-notice="true"]')
+    expect(queue_notice).to_be_visible()
+    expect(queue_notice).to_contain_text('Сообщение попадёт в очередь')
     _shot(page, 'chat_running_steer')
     field.fill('')
     page.wait_for_timeout(600)
+    expect(queue_notice).to_have_count(0)
     expect(page.locator('[data-composer-dock] [data-action="cancel-run"]')).to_be_visible()
     e2e._cancel_run(page).click()
     expect(page.locator('[data-terminal-status="cancelled"]').first).to_be_visible(timeout=30_000)
-    expect(page.locator('[data-status-badge]')).to_contain_text('отменён')
+    expect(page.locator('[data-status-badge]')).to_contain_text('остановлен')
     _wait_turn_done(page)
     _shot(page, 'chat_cancelled')
 
@@ -217,7 +256,7 @@ def _capture_history_states(page: Page) -> None:
     runs = page.locator('#history-runs')
     expect(runs).to_be_visible()
     expect(runs.get_by_text('выполняется', exact=True).first).to_be_visible(timeout=30_000)
-    for status in ('завершён', 'отменён'):
+    for status in ('завершён', 'остановлен'):
         expect(runs.get_by_text(status, exact=True).first).to_be_visible()
     _shot(page, 'history_states')
     runs.screenshot(path=str(OUT / 'history_runs.png'))
@@ -229,6 +268,305 @@ def _capture_history_states(page: Page) -> None:
     e2e._cancel_run(page).click()
     expect(page.locator('[data-terminal-status="cancelled"]').first).to_be_visible(timeout=30_000)
     page.set_viewport_size({'width': 1440, 'height': 900})
+
+
+#: Запрос многошаговой съёмки и E2E-сценария rich-шагов.
+_MULTISTEP_PROMPT = 'Сделай многошаговый разбор задачи и источников'
+
+#: Замер ответа, пузыря пользователя и композера: видно ли всё над доком.
+_MULTISTEP_GEOMETRY_JS = """
+() => {
+  const rect = (node) => {
+    if (!node) return null;
+    const r = node.getBoundingClientRect();
+    return {
+      x: r.x,
+      y: r.y,
+      left: r.left,
+      top: r.top,
+      width: r.width,
+      height: r.height,
+      right: r.right,
+      bottom: r.bottom,
+    };
+  };
+  const doc = document.documentElement;
+  const transcript = document.querySelector('[data-transcript="true"]');
+  const action = document.querySelector('[data-transcript-action="bottom"]');
+  const actionStyle = action ? window.getComputedStyle(action) : null;
+  const composer = document.querySelector('[data-composer-dock]') || document.querySelector('[data-composer-card]');
+  const answers = document.querySelectorAll('[data-message="assistant"]');
+  const answer = answers.length ? answers[answers.length - 1] : null;
+  const answerText = answer ? answer.querySelector('[data-message-text="true"]') : null;
+  const heading = answerText ? answerText.querySelector('h1, h2, h3, h4') : null;
+  const users = document.querySelectorAll('[data-message="user"]');
+  const user = users.length ? users[users.length - 1] : null;
+  const userText = user ? user.querySelector('[data-message-text="true"]') : null;
+  const groupSummary = document.querySelector('[data-transcript] [data-activity="true"]');
+  return {
+    viewport: {width: window.innerWidth, height: window.innerHeight},
+    transcript: rect(transcript),
+    transcriptScrollTop: transcript ? transcript.scrollTop : null,
+    scrollButton: rect(action),
+    scrollButtonVisible: Boolean(
+      actionStyle &&
+      actionStyle.display !== 'none' &&
+      actionStyle.visibility !== 'hidden' &&
+      parseFloat(actionStyle.opacity) > 0.5
+    ),
+    user: rect(user),
+    userText: rect(userText),
+    userTextValue: userText ? (userText.innerText || '').trim() : '',
+    answer: rect(answer),
+    answerText: rect(answerText),
+    heading: rect(heading),
+    headingText: heading ? (heading.textContent || '').trim() : '',
+    composer: rect(composer),
+    groupSummary: rect(groupSummary),
+    horizontalScroll: {
+      document: doc.scrollWidth > doc.clientWidth + 1,
+      documentDelta: doc.scrollWidth - doc.clientWidth,
+      transcript: transcript ? transcript.scrollWidth > transcript.clientWidth + 1 : null,
+      transcriptDelta: transcript ? transcript.scrollWidth - transcript.clientWidth : null,
+    },
+  };
+}
+"""
+
+
+def _scroll_transcript_top(page: Page) -> None:
+    """Прокрутить ленту в начало: после resize пузырь пользователя не должен клипаться."""
+    page.evaluate(
+        """() => {
+            const transcript = document.querySelector('[data-transcript="true"]');
+            if (!transcript) return;
+            transcript.scrollTop = 0;
+            transcript.dispatchEvent(new Event('scroll', {bubbles: true}));
+        }"""
+    )
+    page.wait_for_timeout(250)
+
+
+def _scroll_transcript_to_fit_answer(page: Page) -> None:
+    """Минимально прокрутить ленту от верха, чтобы текст ответа не резался снизу."""
+    page.evaluate(
+        """() => {
+            const transcript = document.querySelector('[data-transcript="true"]');
+            if (!transcript) return;
+            const answers = document.querySelectorAll('[data-message="assistant"]');
+            const answer = answers.length ? answers[answers.length - 1] : null;
+            const text = answer ? answer.querySelector('[data-message-text="true"]') : null;
+            if (!text) return;
+            const transcriptRect = transcript.getBoundingClientRect();
+            const textRect = text.getBoundingClientRect();
+            const gap = 2;
+            const excess = Math.ceil(textRect.bottom - (transcriptRect.bottom - gap));
+            if (excess > 0) transcript.scrollTop += excess;
+            transcript.dispatchEvent(new Event('scroll', {bubbles: true}));
+        }"""
+    )
+    page.wait_for_timeout(250)
+
+
+def _multistep_geometry(page: Page) -> dict[str, Any]:
+    """Снять геометрию ленты, пузыря пользователя, ответа и композера в текущем viewport."""
+    measured = page.evaluate(_MULTISTEP_GEOMETRY_JS)
+    assert isinstance(measured, dict), measured
+    return measured
+
+
+def _assert_multistep_user_visible(geometry: dict[str, Any], *, prompt: str, where: str) -> None:
+    """Текст последней реплики пользователя непустой и не обрезан краями ленты."""
+    transcript = geometry.get('transcript')
+    user_text = geometry.get('userText')
+    viewport = geometry.get('viewport')
+    assert isinstance(transcript, dict), (where, geometry)
+    assert isinstance(user_text, dict), (where, geometry)
+    assert isinstance(viewport, dict), (where, geometry)
+    value = str(geometry.get('userTextValue') or '')
+    assert value, f'{where}: пустой текст реплики пользователя ({geometry})'
+    assert prompt in value, f'{where}: текст реплики пользователя не найден ({value!r})'
+    assert user_text.get('height', 0) > 0, (where, geometry)
+    scroll_top = geometry.get('transcriptScrollTop')
+    assert isinstance(scroll_top, (int, float)), (where, geometry)
+    assert 0 <= scroll_top <= 48, (where, geometry)
+    assert user_text['top'] >= 0, (where, geometry)
+    assert user_text['top'] >= transcript['top'] - 1, (where, geometry)
+    assert user_text['bottom'] <= transcript['bottom'] + 1, (where, geometry)
+    assert user_text['bottom'] <= viewport['height'] + 1, (where, geometry)
+
+
+def _assert_multistep_answer_visible(geometry: dict[str, Any]) -> None:
+    """Текст ответа целиком в ленте, заголовок и первая строка выше композера."""
+    transcript = geometry.get('transcript')
+    composer = geometry.get('composer')
+    answer = geometry.get('answer')
+    answer_text = geometry.get('answerText')
+    heading = geometry.get('heading')
+    viewport = geometry.get('viewport')
+    assert isinstance(transcript, dict), geometry
+    assert isinstance(composer, dict), geometry
+    assert isinstance(answer, dict), geometry
+    assert isinstance(answer_text, dict), geometry
+    assert isinstance(heading, dict), geometry
+    assert isinstance(viewport, dict), geometry
+    assert geometry.get('headingText') == 'Краткий вывод', geometry
+    assert heading.get('height', 0) > 0, geometry
+    assert answer['top'] < composer['top'], geometry
+    assert answer_text['top'] < composer['top'], geometry
+    assert answer_text['bottom'] <= transcript['bottom'] + 1, geometry
+    assert heading['top'] < composer['top'], geometry
+    assert heading['top'] >= 0, geometry
+    assert heading['bottom'] <= viewport['height'], geometry
+
+
+def _assert_scroll_button_clear(
+    geometry: dict[str, Any],
+    *,
+    where: str,
+    require_visible: bool = False,
+) -> None:
+    """Кнопка «Вниз» в собственной полосе под лентой и не пересекает текст."""
+    transcript = geometry.get('transcript')
+    button = geometry.get('scrollButton')
+    assert isinstance(transcript, dict), (where, geometry)
+    assert isinstance(button, dict), (where, geometry)
+    if require_visible:
+        assert geometry.get('scrollButtonVisible') is True, (where, geometry)
+    # Полоса кнопки начинается за нижней границей скролла ленты.
+    assert button['top'] >= transcript['bottom'] - 1, (where, geometry)
+    for key in ('userText', 'answerText', 'heading'):
+        rect = geometry.get(key)
+        if not isinstance(rect, dict):
+            continue
+        overlaps = (
+            button['left'] < rect['right']
+            and button['right'] > rect['left']
+            and button['top'] < rect['bottom']
+            and button['bottom'] > rect['top']
+        )
+        assert not overlaps, (where, key, geometry)
+
+
+def _capture_multistep_states(page: Page) -> dict[str, Any]:  # noqa: PLR0915 - линейный сценарий съёмки шагов
+    """Снять многошаговый rich-сценарий: выборку 3 из 12, превью, полный след и 390."""
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    page.goto(f'{e2e._BASE_URL}/chat', wait_until='domcontentloaded')
+    page.locator('[data-action="new-chat"]').click()
+    expect(page.locator('[data-mode="welcome"]')).to_be_visible()
+    e2e._send_message(page, _MULTISTEP_PROMPT)
+    expect(page.locator('[data-message="assistant"]').filter(has_text='Краткий вывод')).to_be_visible(timeout=60_000)
+    expect(page.get_by_text('5 из 7', exact=False).first).to_be_visible()
+    _wait_turn_done(page)
+
+    groups = page.locator('[data-transcript] [data-activity="true"]')
+    expect(groups).to_have_count(1)
+    bar = groups.last
+    run_id = bar.get_attribute('data-run-id')
+    assert run_id
+    summary_text = bar.inner_text().strip()
+    assert summary_text == 'Ход работы', summary_text
+    _assert_no_service_numbers(summary_text, where='сводка многошагового запуска')
+    details = page.locator(f'[id="activity-details-{run_id}"]')
+    assert details.evaluate('(el) => el.open') is False
+    background = page.evaluate(
+        """(runId) => {
+            const summary = document.querySelector(`[id="activity-details-${runId}"] > summary`);
+            return summary ? getComputedStyle(summary).backgroundColor : null;
+        }""",
+        run_id,
+    )
+    assert background in {'rgba(0, 0, 0, 0)', 'transparent'}, background
+    _shot(page, 'multistep_1440_collapsed')
+
+    bar.click()
+    assert details.evaluate('(el) => el.open') is True
+    expect(details.locator('[data-step]')).to_have_count(3)
+    sample = details.locator('[data-activity-sample="true"]')
+    expect(sample).to_be_visible()
+    expect(sample).to_have_text('Последние 3 из 12')
+    for label in ('Поиск в памяти', 'Страница открыта', 'Поиск в интернете'):
+        expect(details.locator('[data-step]').filter(has_text=label)).to_have_count(1)
+    full_button = details.locator('[data-action="show-full-activity"]')
+    expect(full_button).to_contain_text('Показать все шаги (12)')
+    visibility = _multistep_geometry(page)
+    _assert_multistep_answer_visible(visibility)
+    _assert_scroll_button_clear(visibility, where='многошаговый 1440')
+    _shot(page, 'multistep_1440_expanded')
+
+    page_step = details.locator('[data-step]').filter(has_text='Страница открыта')
+    page_step.locator('details[data-step-row] > summary').click()
+    expect(page_step.get_by_text('docs.example.test', exact=True)).to_be_visible()
+    expect(
+        page_step.get_by_text('Команда платформы описала шаги проверки результата', exact=False).first
+    ).to_be_visible()
+    _assert_no_raw_preview(page_step.inner_text(), where='страница')
+    _shot(page, 'multistep_1440_expanded_step')
+
+    full_button.click()
+    expect(details.locator('[data-step]')).to_have_count(12, timeout=20_000)
+    expect(details.locator('[data-activity-sample="true"]')).to_have_count(0)
+    expect(details.locator('[data-action="collapse-activity-full"]')).to_be_visible()
+    _shot(page, 'multistep_1440_full')
+
+    memory_step = details.locator('[data-step]').filter(has_text='Поиск в памяти').last
+    memory_step.locator('details[data-step-row] > summary').click()
+    expect(memory_step.get_by_text('Запуск платёжного сервиса', exact=True)).to_be_visible()
+    expect(memory_step.get_by_text('Развитие витрины данных', exact=True)).to_be_visible()
+    expect(memory_step.get_by_text('Из памяти', exact=True)).to_be_visible()
+    _assert_no_raw_preview(memory_step.inner_text(), where='память')
+    _shot(page, 'multistep_memory_step')
+
+    details.locator('[data-action="collapse-activity-full"]').click()
+    expect(details.locator('[data-step]')).to_have_count(3, timeout=20_000)
+    expect(details.locator('[data-activity-sample="true"]')).to_be_visible()
+    bar.click()
+    expect(details).to_have_js_property('open', False)
+
+    page.emulate_media(color_scheme='dark')
+    e2e._assert_color_mode(page, 'dark')
+    bar.click()
+    expect(details).to_have_js_property('open', True)
+    _shot(page, 'multistep_1440_expanded_dark')
+    page.emulate_media(color_scheme='light')
+    e2e._assert_color_mode(page, 'light')
+
+    page.set_viewport_size({'width': 390, 'height': 844})
+    _scroll_transcript_top(page)
+    _scroll_transcript_to_fit_answer(page)
+    _shot(page, 'multistep_390_expanded')
+    geometry_390 = _multistep_geometry(page)
+    _assert_multistep_user_visible(geometry_390, prompt=_MULTISTEP_PROMPT, where='многошаговый 390')
+    _assert_multistep_answer_visible(geometry_390)
+    _assert_scroll_button_clear(geometry_390, where='многошаговый 390', require_visible=True)
+    group_summary_390 = geometry_390.get('groupSummary')
+    composer_390 = geometry_390.get('composer')
+    heading_390 = geometry_390.get('heading')
+    assert isinstance(group_summary_390, dict), geometry_390
+    assert isinstance(composer_390, dict), geometry_390
+    assert isinstance(heading_390, dict), geometry_390
+    assert group_summary_390['top'] >= 0, geometry_390
+    assert group_summary_390['bottom'] <= composer_390['top'] + 1, geometry_390
+    assert heading_390['bottom'] <= composer_390['top'] + 1, geometry_390
+    e2e._assert_no_horizontal_overflow(page, where='многошаговый сценарий 390')
+    assert geometry_390['horizontalScroll']['documentDelta'] <= 1, geometry_390
+    assert geometry_390['horizontalScroll']['transcriptDelta'] <= 1, geometry_390
+
+    page.set_viewport_size({'width': 768, 'height': 900})
+    _scroll_transcript_top(page)
+    _scroll_transcript_to_fit_answer(page)
+    _shot(page, 'multistep_768_expanded')
+    geometry_768 = _multistep_geometry(page)
+    _assert_multistep_user_visible(geometry_768, prompt=_MULTISTEP_PROMPT, where='многошаговый 768')
+    _assert_multistep_answer_visible(geometry_768)
+    _assert_scroll_button_clear(geometry_768, where='многошаговый 768')
+    assert geometry_768['horizontalScroll']['documentDelta'] <= 1, geometry_768
+    assert geometry_768['horizontalScroll']['transcriptDelta'] <= 1, geometry_768
+
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    bar.click()
+    expect(details).to_have_js_property('open', False)
+    return {'1440_visibility': visibility, '390': geometry_390, '768': geometry_768}
 
 
 #: Замер документа, основного скроллера, композера и лаунчера поддержки на текущем viewport.
@@ -381,13 +719,14 @@ def _capture_widths(page: Page, conversation_id: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _write_geometry(entries: list[dict[str, Any]]) -> None:
+def _write_geometry(entries: list[dict[str, Any]], *, multistep: dict[str, Any]) -> None:
     """Записать замеры рядом со скриншотами."""
     payload = {
         'widths': list(WIDTHS),
         'height': WIDTH_HEIGHT,
         'screens': ['today', 'chat'],
         'entries': entries,
+        'multistep_visibility': multistep,
     }
     (OUT / 'geometry.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
@@ -422,7 +761,8 @@ def main() -> None:
                     conversation_id = _capture_chat_states(page)
                     _capture_chat_dark_portals(page)
                     _capture_history_states(page)
-                    _write_geometry(_capture_widths(page, conversation_id))
+                    multistep = _capture_multistep_states(page)
+                    _write_geometry(_capture_widths(page, conversation_id), multistep=multistep)
             finally:
                 e2e._cleanup_database()
     finally:

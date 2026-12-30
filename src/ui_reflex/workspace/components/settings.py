@@ -6,6 +6,11 @@
 from __future__ import annotations
 
 from src.ui_reflex.design.appearance import THEME_OPTIONS
+from src.ui_reflex.workspace.components.automations import (
+    _automation_form_dialog,
+    _automation_row,
+    _automations_section,
+)
 from src.ui_reflex.workspace.components.settings_appearance import (
     _LOCALE_LABEL_KEYS,
     _appearance_section,
@@ -14,6 +19,7 @@ from src.ui_reflex.workspace.components.settings_appearance import (
 )
 from src.ui_reflex.workspace.components.settings_common import (
     _SETTINGS_NAV,
+    SETTINGS_ANCHOR_AUTOMATIONS,
     _definition,
     _field_label,
     _reveal_key_script,
@@ -50,11 +56,15 @@ from src.ui_reflex.workspace.components.settings_tokens import (
 )
 
 __all__ = [
+    'SETTINGS_ANCHOR_AUTOMATIONS',
     'THEME_OPTIONS',
     '_CONFIRM_WORD',
     '_LOCALE_LABEL_KEYS',
     '_SETTINGS_NAV',
     '_appearance_section',
+    '_automation_form_dialog',
+    '_automation_row',
+    '_automations_section',
     '_cli_token_once_panel',
     '_cli_token_row',
     '_cli_tokens_section',

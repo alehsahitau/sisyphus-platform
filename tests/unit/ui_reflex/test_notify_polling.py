@@ -13,7 +13,7 @@ from src.application.events import RunStatus
 from src.ui_reflex.chat import follow
 from src.ui_reflex.chat.follow import _SessionGuardPort
 from src.ui_reflex.chat.follower import FollowStep, RunFollower
-from src.ui_reflex.chat.watcher import ConversationWatcher
+from src.ui_reflex.chat.watcher import ConversationWatcher, WatchSeed, WatchSnapshot
 from src.ui_reflex.runtime import notify_runtime
 from src.ui_reflex.runtime.wake_bus import get_wake_bus, reset_wake_bus
 
@@ -251,7 +251,7 @@ class _WatchPort:
         return self._current
 
     async def seed(self) -> Any:
-        return SimpleNamespace(
+        return WatchSeed(
             message_seq=0,
             latest='',
             cards='',
@@ -284,7 +284,7 @@ class _WatchPort:
 
 
 def _watch_snapshot(*, deleted: bool = False) -> Any:
-    return SimpleNamespace(
+    return WatchSnapshot(
         conversation_id='c1',
         deleted=deleted,
         message_seq=0,
@@ -292,8 +292,6 @@ def _watch_snapshot(*, deleted: bool = False) -> Any:
         active_status='',
         latest_run_id='',
         latest_status='',
-        pending_ids=(),
-        queue_count=0,
     )
 
 

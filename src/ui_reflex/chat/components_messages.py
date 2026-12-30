@@ -11,7 +11,8 @@ import reflex as rx
 from src.ui_reflex.blocks.chat import answer_action, copy_button, message_bubble
 from src.ui_reflex.chat.rewrite import supports_rewrite_surface
 from src.ui_reflex.chat.state import ChatState
-from src.ui_reflex.design.layout import BORDERS, CARD_LINE_HEIGHT, TYPE
+from src.ui_reflex.design.focus import focus_outline
+from src.ui_reflex.design.layout import BORDERS, CARD_LINE_HEIGHT, ICONS, SIZES, TYPE
 from src.ui_reflex.design.markdown import MARKDOWN_COMPONENT_MAP, MARKDOWN_STYLE
 from src.ui_reflex.design.tokens import TOKENS
 from src.ui_reflex.i18n import t
@@ -42,13 +43,66 @@ def _feedback_button(item: Any, *, value: str, icon: str, label: Any, state: Any
     )
 
 
+def _retry_blocked(item: Any, *, state: Any) -> Any:
+    """Почему Retry недоступен: файловые вложения исходного хода или черновика."""
+    attached = getattr(state, 'has_chat_attachments', False)
+    if isinstance(item, dict):
+        if item.get('attached_files'):
+            return True
+        return attached
+    files = item.get('attached_files', []).to(list[dict[str, str]])
+    has_files = files.length() > 0
+    if isinstance(attached, bool):
+        return True if attached else has_files
+    return rx.cond(attached, True, has_files)
+
+
+def _retry_action(item: Any, *, state: Any = ChatState) -> rx.Component:
+    """Кнопка повтора с честным disabled и объяснением для хода с вложениями."""
+    blocked = _retry_blocked(item, state=state)
+    blocked_flag = ('true' if blocked else 'false') if isinstance(blocked, bool) else rx.cond(blocked, 'true', 'false')
+    target = rx.breakpoints(initial=SIZES.touch_min, md=SIZES.touch_compact)
+    button: rx.Component = rx.button(
+        rx.icon('rotate-ccw', size=ICONS.sm, flex_shrink='0'),
+        type='button',
+        on_click=state.retry_turn(item.get('run_id', '')),
+        variant='ghost',
+        size='1',
+        background='transparent',
+        color=rx.cond(blocked, TOKENS.text_muted, TOKENS.text_secondary),
+        aria_label=t('common.retry'),
+        title=rx.cond(blocked, t('chat.attachments.retry_blocked'), t('common.retry')),
+        cursor=rx.cond(blocked, 'not-allowed', 'pointer'),
+        width=target,
+        height=target,
+        min_width=target,
+        min_height=target,
+        padding='0',
+        margin='0',
+        flex_shrink='0',
+        _focus_visible=focus_outline(),
+        custom_attrs={
+            'data-answer-action': 'retry',
+            'data-retry-blocked': blocked_flag,
+            'aria-disabled': blocked_flag,
+        },
+    )
+    component: rx.Component = rx.tooltip(
+        button,
+        content=rx.cond(blocked, t('chat.attachments.retry_blocked'), t('common.retry')),
+        side='bottom',
+    )
+    return component
+
+
 def _feedback_row(item: Any, *, state: Any = ChatState) -> rx.Component:
     """Действия успешного ответа: оценки, повтор и ответвление.
 
     Во время run ответ не записан: оценка была бы отклонена сервером.
     Пустой ответ и терминальный исход (`outcome`) не предлагают оценку,
     повтор или ветку: повторять и ответвлять нечего, а «Ответ не полезен»
-    относился бы к сбою.
+    относился бы к сбою. Ход с вложениями и активные файлы черновика выключают
+    Retry с подсказкой причины: повтор не переиспользует вложения другого хода.
     """
     available = (
         (item.get('run_id', '') != '')
@@ -59,12 +113,7 @@ def _feedback_row(item: Any, *, state: Any = ChatState) -> rx.Component:
     actions: list[rx.Component] = [
         _feedback_button(item, value='1', icon='thumbs-up', label=t('chat.feedback.up'), state=state),
         _feedback_button(item, value='-1', icon='thumbs-down', label=t('chat.feedback.down'), state=state),
-        answer_action(
-            'rotate-ccw',
-            label=t('common.retry'),
-            on_click=state.retry_turn(item.get('run_id', '')),
-            attrs={'data-answer-action': 'retry'},
-        ),
+        _retry_action(item, state=state),
     ]
     # Ветка — действие обычного ответа основного чата; виджет поддержки её не
     # показывает, а фейки без обработчика не получают лишнюю кнопку.

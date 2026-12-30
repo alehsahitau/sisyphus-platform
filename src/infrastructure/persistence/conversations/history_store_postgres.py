@@ -33,6 +33,7 @@ from src.infrastructure.persistence.conversations.fork_store_postgres import (
     HIDDEN_SPECULATIVE_BRANCH_SQL,
     _ConversationForkMixin,
 )
+from src.infrastructure.persistence.sql_visibility import visible_message_predicate
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -251,15 +252,16 @@ class PostgresConversationRepository(_ConversationForkMixin):
                 SELECT {_MESSAGE_COLUMNS}
                 FROM app.messages
                 WHERE run_id = %s AND role = 'user'
+                  AND {visible_message_predicate()}
                 ORDER BY created_at, message_id
-                """,  # noqa: S608 - подставляется только константа списка колонок
+                """,  # noqa: S608 - подставляется только константа списка колонок и условия видимости
                 (run_id,),
             )
             rows = await cur.fetchall()
         return tuple(_message(row) for row in rows)
 
     async def list_messages(self, conversation_id: str, *, limit: int) -> tuple[MessageRecord, ...]:
-        """Вернуть последние `limit` сообщений в порядке `seq`."""
+        """Вернуть последние `limit` видимых сообщений в порядке `seq`."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
@@ -268,21 +270,27 @@ class PostgresConversationRepository(_ConversationForkMixin):
                     SELECT {_MESSAGE_COLUMNS}
                     FROM app.messages
                     WHERE conversation_id = %s
+                      AND {visible_message_predicate()}
                     ORDER BY seq DESC
                     LIMIT %s
                 ) AS recent
                 ORDER BY seq ASC
-                """,  # noqa: S608 - подставляется только константа списка колонок
+                """,  # noqa: S608 - подставляется только константа списка колонок и условия видимости
                 (conversation_id, limit),
             )
             rows = await cur.fetchall()
         return tuple(_message(row) for row in rows)
 
     async def last_message_seq(self, conversation_id: str) -> int:
-        """Вернуть последний `seq` разговора либо `0`."""
+        """Вернуть последний `seq` видимой истории разговора либо `0`."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                'SELECT COALESCE(MAX(seq), 0) AS last_seq FROM app.messages WHERE conversation_id = %s',
+                f"""
+                SELECT COALESCE(MAX(seq), 0) AS last_seq
+                  FROM app.messages
+                 WHERE conversation_id = %s
+                   AND {visible_message_predicate()}
+                """,  # noqa: S608 - подставляется только константа условия видимости
                 (conversation_id,),
             )
             row = await cur.fetchone()
@@ -295,7 +303,7 @@ class PostgresConversationRepository(_ConversationForkMixin):
         max_seq: int,
         limit: int,
     ) -> tuple[MessageRecord, ...]:
-        """Вернуть последние сообщения с `seq <= max_seq` в порядке `seq`."""
+        """Вернуть последние видимые сообщения с `seq <= max_seq` в порядке `seq`."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
@@ -304,26 +312,28 @@ class PostgresConversationRepository(_ConversationForkMixin):
                     SELECT {_MESSAGE_COLUMNS}
                     FROM app.messages
                     WHERE conversation_id = %s AND seq <= %s
+                      AND {visible_message_predicate()}
                     ORDER BY seq DESC
                     LIMIT %s
                 ) AS frozen
                 ORDER BY seq ASC
-                """,  # noqa: S608 - подставляется только константа списка колонок
+                """,  # noqa: S608 - подставляется только константа списка колонок и условия видимости
                 (conversation_id, max_seq, limit),
             )
             rows = await cur.fetchall()
         return tuple(_message(row) for row in rows)
 
     async def list_messages_up_to(self, conversation_id: str, *, max_seq: int) -> tuple[MessageRecord, ...]:
-        """Вернуть все сообщения разговора с `seq <= max_seq` в порядке `seq`."""
+        """Вернуть все видимые сообщения разговора с `seq <= max_seq` в порядке `seq`."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
                 SELECT {_MESSAGE_COLUMNS}
                 FROM app.messages
                 WHERE conversation_id = %s AND seq <= %s
+                  AND {visible_message_predicate()}
                 ORDER BY seq ASC
-                """,  # noqa: S608 - подставляется только константа списка колонок
+                """,  # noqa: S608 - подставляется только константа списка колонок и условия видимости
                 (conversation_id, max_seq),
             )
             rows = await cur.fetchall()
@@ -336,7 +346,7 @@ class PostgresConversationRepository(_ConversationForkMixin):
         before_seq: int,
         limit: int,
     ) -> tuple[MessageRecord, ...]:
-        """Вернуть последние сообщения с `seq < before_seq` в порядке `seq`."""
+        """Вернуть последние видимые сообщения с `seq < before_seq` в порядке `seq`."""
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
@@ -345,11 +355,12 @@ class PostgresConversationRepository(_ConversationForkMixin):
                     SELECT {_MESSAGE_COLUMNS}
                     FROM app.messages
                     WHERE conversation_id = %s AND seq < %s
+                      AND {visible_message_predicate()}
                     ORDER BY seq DESC
                     LIMIT %s
                 ) AS older
                 ORDER BY seq ASC
-                """,  # noqa: S608 - подставляется только константа списка колонок
+                """,  # noqa: S608 - подставляется только константа списка колонок и условия видимости
                 (conversation_id, before_seq, limit),
             )
             rows = await cur.fetchall()

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -28,7 +30,7 @@ from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
 from src.agent_core.agents.factory import build_agent
-from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, SubAgentSpec
+from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, PreActionReviewerSpec
 from src.agent_core.harness.profiles import build_harness_profile, set_shell_execute_allowed
 from src.agent_core.skills import build_agent_backend
 from src.application.identity.data_lifecycle import DeleteAccountUseCase
@@ -41,7 +43,9 @@ from src.infrastructure.sandbox import (
     WorkspaceKey,
     build_sandbox_workspace,
     docker as docker_module,
+    docker_cli as docker_cli_module,
     make_workspace_provider,
+    task_scope,
     workspace_scope,
 )
 from src.infrastructure.sandbox.docker import (
@@ -65,24 +69,98 @@ def _normalize_docker(args: Sequence[str]) -> tuple[str, ...]:
     return call[1:] if call and str(call[0]).replace('\\', '/').endswith(('docker', 'docker.exe')) else call
 
 
+def _extract_labels(call: tuple[str, ...]) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    for idx, arg in enumerate(call):
+        if arg == '--label' and idx + 1 < len(call) and '=' in call[idx + 1]:
+            key, val = call[idx + 1].split('=', 1)
+            labels[key] = val
+    return labels
+
+
+def _extract_filters(call: tuple[str, ...]) -> dict[str, str]:
+    filters: dict[str, str] = {}
+    for idx, arg in enumerate(call):
+        if arg == '--filter' and idx + 1 < len(call) and call[idx + 1].startswith('label='):
+            pair = call[idx + 1].removeprefix('label=')
+            if '=' in pair:
+                key, val = pair.split('=', 1)
+                filters[key] = val
+    return filters
+
+
+def _make_posture_payload(  # noqa: PLR0913 - тестовая фабрика payload container inspect
+    *,
+    name: str,
+    image: str = 'sisyphus-sandbox:local',
+    volume: str,
+    user_hash: str,
+    conversation_hash: str,
+    running: bool = False,
+    expires_at: int | None = None,
+    memory_bytes: int = 256 * 1024 * 1024,
+    nano_cpus: int = 500_000_000,
+    pids_limit: int = 64,
+    runtime: str = '',
+) -> dict[str, Any]:
+    now = int(time.time())
+    labels: dict[str, str] = {
+        'sisyphus.sandbox.managed': 'true',
+        'sisyphus.sandbox.conversation_hash': conversation_hash,
+        'sisyphus.sandbox.created_at': str(now),
+        'sisyphus.sandbox.expires_at': str(expires_at if expires_at is not None else now + 3600),
+    }
+    if user_hash:
+        labels['sisyphus.sandbox.user_hash'] = user_hash
+    return {
+        'Name': f'/{name}',
+        'State': {'Running': running},
+        'Config': {'Image': image, 'User': '1000:1000', 'Labels': labels},
+        'HostConfig': {
+            'NetworkMode': 'none',
+            'ReadonlyRootfs': True,
+            'Privileged': False,
+            'CapDrop': ['ALL'],
+            'CapAdd': None,
+            'SecurityOpt': ['no-new-privileges:true'],
+            'PidMode': '',
+            'IpcMode': 'private',
+            'UTSMode': '',
+            'UsernsMode': '',
+            'Devices': [],
+            'Binds': None,
+            'Memory': memory_bytes,
+            'MemorySwap': memory_bytes,
+            'NanoCpus': nano_cpus,
+            'PidsLimit': pids_limit,
+            'Runtime': runtime,
+        },
+        'Mounts': [{'Type': 'volume', 'Name': volume, 'Destination': '/workspace', 'RW': True}],
+    }
+
+
 class _FakeDocker:
-    """Записывает argv Docker CLI и отвечает по сценарию."""
+    """Записывает argv Docker CLI и отвечает реалистичным JSON по сценарию."""
 
     def __init__(self, *, info_rc: int = 0, image_rc: int = 0, running: bool = False) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.info_rc = info_rc
         self.image_rc = image_rc
         self.running = running
-        self.containers: set[str] = set()
-        self.volumes: set[str] = set()
+        self.containers: dict[str, dict[str, Any]] = {}
+        self.volumes: dict[str, dict[str, Any]] = {}
 
-    def run(  # noqa: C901, PLR0911 - тестовый сценарий-диспетчер CLI
+    def register_container(self, name: str, payload: dict[str, Any]) -> None:
+        self.containers[name] = payload
+
+    def run(  # noqa: C901, PLR0911, PLR0912 - тестовый сценарий-диспетчер CLI
         self,
         args: Sequence[str],
         *,
         input_bytes: bytes | None = None,
         timeout: float | None = None,
     ) -> DockerResult:
+        del input_bytes, timeout
         call = _normalize_docker(args)
         self.calls.append(call)
         if call[:1] == ('info',):
@@ -91,29 +169,67 @@ class _FakeDocker:
             return DockerResult(self.image_rc)
         if call[:2] == ('container', 'inspect'):
             name = call[-1]
-            if name in self.containers:
-                return DockerResult(0, b'true' if self.running else b'false')
-            return DockerResult(1, b'No such container')
+            payload = self.containers.get(name)
+            if payload is not None:
+                return DockerResult(0, json.dumps(payload).encode('utf-8'))
+            return DockerResult(1, b'', b'No such container')
+        if call[:2] == ('volume', 'inspect'):
+            name = call[-1]
+            vol = self.volumes.get(name)
+            if vol is not None:
+                return DockerResult(0, json.dumps(vol).encode('utf-8'))
+            return DockerResult(1, b'', b'No such volume')
         if call[:2] == ('volume', 'create'):
-            self.volumes.add(call[-1])
-            return DockerResult(0, b'volume')
+            name = call[-1]
+            self.volumes[name] = {'Name': name, 'Labels': _extract_labels(call)}
+            return DockerResult(0, name.encode('utf-8'))
+        if call[:2] == ('volume', 'ls'):
+            filters = _extract_filters(call)
+            matched = [
+                name
+                for name, meta in self.volumes.items()
+                if all(meta.get('Labels', {}).get(k) == v for k, v in filters.items())
+            ]
+            return DockerResult(0, ('\n'.join(matched) + ('\n' if matched else '')).encode('utf-8'))
+        if call[:2] == ('ps', '-aq'):
+            filters = _extract_filters(call)
+            matched = [
+                name
+                for name, meta in self.containers.items()
+                if all(meta.get('Config', {}).get('Labels', {}).get(k) == v for k, v in filters.items())
+            ]
+            return DockerResult(0, ('\n'.join(matched) + ('\n' if matched else '')).encode('utf-8'))
         if call[:1] == ('create',):
             name = call[call.index('--name') + 1]
-            self.containers.add(name)
-            self.running = True
+            labels = _extract_labels(call)
+            mount_spec = call[call.index('--mount') + 1]
+            volume_name = next(part.split('=', 1)[1] for part in mount_spec.split(',') if part.startswith('source='))
+            image = call[-3]
+            self.containers[name] = _make_posture_payload(
+                name=name,
+                image=image,
+                volume=volume_name,
+                user_hash=labels.get('sisyphus.sandbox.user_hash', ''),
+                conversation_hash=labels.get('sisyphus.sandbox.conversation_hash', ''),
+                running=False,
+                expires_at=int(labels['sisyphus.sandbox.expires_at']),
+            )
             return DockerResult(0, b'id')
         if call[:1] == ('start',):
+            name = call[-1]
+            if name in self.containers:
+                self.containers[name]['State']['Running'] = True
             self.running = True
             return DockerResult(0)
         if call[:1] == ('run',):
             self.running = True
             return DockerResult(0)
         if call[:2] == ('rm', '-f'):
-            self.containers.discard(call[-1])
-            return DockerResult(0)
+            existed = self.containers.pop(call[-1], None) is not None
+            return DockerResult(0) if existed else DockerResult(1, b'', b'No such container')
         if call[:2] == ('volume', 'rm'):
-            self.volumes.discard(call[-1])
-            return DockerResult(0)
+            existed = self.volumes.pop(call[-1], None) is not None
+            return DockerResult(0) if existed else DockerResult(1, b'', b'No such volume')
         if call[:1] == ('exec',):
             return DockerResult(0, b'ok')
         return DockerResult(0)
@@ -163,14 +279,25 @@ def test_docker_workspace_restarts_stopped_container_and_reuses_volume() -> None
     """Остановленный контейнер перезапускается без пересоздания volume."""
     fake = _FakeDocker(running=False)
     key = WorkspaceKey('conv-1', 'user-1')
-    fake.containers.add(f'sisyphus-sandbox-{key.conversation_hash}')
+    cname = f'sisyphus-sandbox-{key.conversation_hash}'
+    vname = f'sisyphus-sandbox-vol-{key.conversation_hash}'
+    fake.register_container(
+        cname,
+        _make_posture_payload(
+            name=cname,
+            volume=vname,
+            user_hash=key.user_hash,
+            conversation_hash=key.conversation_hash,
+            running=False,
+        ),
+    )
     provider = _docker_provider(fake)
 
     backend = provider.ensure(key)
 
     assert backend.id.endswith(key.conversation_hash)
     assert not any(call[:1] == ('create',) for call in fake.calls)
-    assert ('start', f'sisyphus-sandbox-{key.conversation_hash}') in fake.calls
+    assert ('start', cname) in fake.calls
 
 
 def test_docker_probe_degrades_when_daemon_or_image_missing() -> None:
@@ -425,8 +552,8 @@ def test_routing_backend_degrades_to_vfs_and_disables_execute() -> None:
 
 
 def test_sandbox_workspace_backend_prompt_and_capabilities() -> None:
-    """Sandbox включает root write/shell, но сохраняет ограничения саб-агента."""
-    child = SubAgentSpec(
+    """Sandbox включает root write/shell, но сохраняет ограничения ревьюера."""
+    child = PreActionReviewerSpec(
         name='reviewer',
         description='review',
         system_prompt='reviewer prompt',
@@ -438,7 +565,7 @@ def test_sandbox_workspace_backend_prompt_and_capabilities() -> None:
         capabilities=AgentCapabilities(
             filesystem_mode='read_only',
             allow_shell_execute=False,
-            subagents=(child,),
+            pre_action_reviewers=(child,),
             skills=('/skills/shared/',),
         ),
     )
@@ -450,9 +577,9 @@ def test_sandbox_workspace_backend_prompt_and_capabilities() -> None:
     assert updated.capabilities.allow_shell_execute is True
     assert updated.backend is backend
     assert updated.system_prompt.endswith(SANDBOX_WORKSPACE_PROMPT)
-    assert updated.capabilities.subagents[0].backend is backend
-    assert updated.capabilities.subagents[0].capabilities.filesystem_mode == 'read_only'
-    assert updated.capabilities.subagents[0].capabilities.allow_shell_execute is False
+    assert updated.capabilities.pre_action_reviewers[0].backend is backend
+    assert updated.capabilities.pre_action_reviewers[0].capabilities.filesystem_mode == 'read_only'
+    assert updated.capabilities.pre_action_reviewers[0].capabilities.allow_shell_execute is False
     assert updated.capabilities.skills == ('/skills/shared/',)
 
 
@@ -703,7 +830,7 @@ def test_sandbox_allows_execute_even_for_reasoning_harness_profile() -> None:
 def test_docker_binary_comes_from_sandbox_config_not_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """`SANDBOX_DOCKER_BIN` из env не читается сырым `getenv`: путь задаёт SandboxConfig."""
     monkeypatch.setenv('SANDBOX_DOCKER_BIN', '/env/ignored-docker')
-    monkeypatch.setattr(docker_module.shutil, 'which', lambda _name: None)
+    monkeypatch.setattr(docker_cli_module.shutil, 'which', lambda _name: None)
 
     with pytest.raises(SandboxUnavailableError):
         docker_module._resolve_docker_binary()
@@ -717,7 +844,7 @@ def test_docker_binary_comes_from_sandbox_config_not_process_env(monkeypatch: py
 
 
 class _RecordingSdk:
-    """E2B SDK-двойник: принимает ключ явно и не требует env."""
+    """E2B SDK-двойник: принимает ключ и network-off явно и не требует env."""
 
     calls: ClassVar[list[tuple[str, dict[str, Any]]]] = []
 
@@ -726,12 +853,22 @@ class _RecordingSdk:
         cls,
         *,
         timeout: int,
+        allow_internet_access: bool = False,
         template: str | None = None,
         lifecycle: dict[str, Any] | None = None,
         api_key: str | None = None,
     ) -> _FakeSandbox:
         cls.calls.append(
-            ('create', {'timeout': timeout, 'template': template, 'lifecycle': lifecycle, 'api_key': api_key})
+            (
+                'create',
+                {
+                    'timeout': timeout,
+                    'allow_internet_access': allow_internet_access,
+                    'template': template,
+                    'lifecycle': lifecycle,
+                    'api_key': api_key,
+                },
+            )
         )
         return _FakeSandbox()
 
@@ -772,6 +909,7 @@ def test_e2b_passes_api_key_explicitly_without_mutating_process_env(
     assert os.environ['E2B_API_KEY'] == 'env-key-must-stay'
     create_call = next(payload for name, payload in _RecordingSdk.calls if name == 'create')
     assert create_call['api_key'] == 'secret-key'
+    assert create_call['allow_internet_access'] is False
     assert create_call['lifecycle'] == {'on_timeout': 'pause', 'auto_resume': True}
     assert all(
         payload.get('api_key') == 'secret-key'
@@ -781,14 +919,14 @@ def test_e2b_passes_api_key_explicitly_without_mutating_process_env(
 
 
 def test_e2b_legacy_sdk_without_lifecycle_or_key_is_called_once(tmp_path: Path) -> None:
-    """Старый SDK без `lifecycle`/`api_key` получает только поддерживаемые аргументы."""
+    """SDK без `lifecycle`/`api_key`, но с `allow_internet_access`, получает только поддерживаемые аргументы."""
 
     class _LegacySdk:
         calls: ClassVar[list[dict[str, Any]]] = []
 
         @classmethod
-        def create(cls, *, timeout: int) -> _FakeSandbox:
-            cls.calls.append({'timeout': timeout})
+        def create(cls, *, timeout: int, allow_internet_access: bool = False) -> _FakeSandbox:
+            cls.calls.append({'timeout': timeout, 'allow_internet_access': allow_internet_access})
             return _FakeSandbox()
 
     provider = E2BWorkspaceProvider(
@@ -805,7 +943,7 @@ def test_e2b_legacy_sdk_without_lifecycle_or_key_is_called_once(tmp_path: Path) 
     backend = provider.ensure(WorkspaceKey('conv-legacy', 'user-legacy'))
 
     assert backend.id
-    assert _LegacySdk.calls == [{'timeout': 300}]
+    assert _LegacySdk.calls == [{'timeout': 300, 'allow_internet_access': False}]
 
 
 def test_e2b_type_error_on_create_is_not_retried(tmp_path: Path) -> None:
@@ -815,9 +953,15 @@ def test_e2b_type_error_on_create_is_not_retried(tmp_path: Path) -> None:
         create_calls: ClassVar[int] = 0
 
         @classmethod
-        def create(cls, *, timeout: int, lifecycle: dict[str, Any] | None = None) -> _FakeSandbox:
+        def create(
+            cls,
+            *,
+            timeout: int,
+            allow_internet_access: bool = False,
+            lifecycle: dict[str, Any] | None = None,
+        ) -> _FakeSandbox:
             cls.create_calls += 1
-            del timeout, lifecycle
+            del timeout, allow_internet_access, lifecycle
             raise TypeError('unexpected lifecycle handling')
 
     provider = E2BWorkspaceProvider(
@@ -835,3 +979,118 @@ def test_e2b_type_error_on_create_is_not_retried(tmp_path: Path) -> None:
         provider.ensure(WorkspaceKey('conv-type-error', 'user-type-error'))
 
     assert _TypeErrorSdk.create_calls == 1
+
+
+def test_routing_enforces_task_scope_paths_for_artifacts() -> None:
+    """Artifacts-scope ограничивает запись task root, оставляя чтение workspace."""
+    provider = _ProviderStub()
+    routing = SandboxWorkspaceBackend(provider)
+
+    with (
+        workspace_scope('conv-task', 'user-1'),
+        task_scope('task-1', workspace_access='artifacts', workspace_dir='/workspace', conversation_id='conv-task'),
+    ):
+        allowed_write = routing.write('/workspace/tasks/task-1/out.txt', 'ok')
+        denied_write = routing.write('/workspace/shared.txt', 'nope')
+        traversal_write = routing.write('/workspace/tasks/task-1/../shared.txt', 'nope')
+        allowed_read = routing.read('/workspace/shared.csv')
+        denied_read = routing.read('/etc/passwd')
+        denied_ls = routing.ls('/etc')
+        denied_grep = routing.grep('x', '/etc')
+        denied_glob = routing.glob('*', '/etc')
+        uploads = routing.upload_files([('/workspace/tasks/task-1/a.txt', b'a'), ('/workspace/b.txt', b'b')])
+        downloads = routing.download_files(['/workspace/tasks/task-1/a.txt', '/etc/passwd'])
+        denied_exec = routing.execute('pwd')
+        allowed_exec = routing.execute('cd /workspace/tasks/task-1 && python3 -c print(1)')
+        typed_exec = routing.execute(
+            'mkdir -p /workspace/tasks/task-1 && cd /workspace/tasks/task-1 && python3 -c print(2)'
+        )
+
+    assert allowed_write.error is None
+    assert denied_write.error is not None
+    assert traversal_write.error is not None
+    assert allowed_read.error is None
+    assert denied_read.error is not None
+    assert denied_ls.error is not None
+    assert denied_grep.error is not None
+    assert denied_glob.error is not None
+    assert uploads[0].error is None
+    assert uploads[1].error == 'permission_denied'
+    assert set(provider.backend.files) == {'/workspace/tasks/task-1/out.txt', '/workspace/tasks/task-1/a.txt'}
+    assert downloads[0].error is None
+    assert downloads[1].error == 'permission_denied'
+    assert denied_exec.exit_code == 1
+    assert 'отклонена' in denied_exec.output
+    assert allowed_exec.exit_code == 0
+    assert typed_exec.exit_code == 0
+    assert provider.backend.commands == [
+        'cd /workspace/tasks/task-1 && python3 -c print(1)',
+        'mkdir -p /workspace/tasks/task-1 && cd /workspace/tasks/task-1 && python3 -c print(2)',
+    ]
+
+
+def test_routing_exclusive_scope_allows_workspace_writes_and_shell() -> None:
+    """Exclusive-scope пишет во весь workspace и не ограничивает shell-workdir."""
+    provider = _ProviderStub()
+    routing = SandboxWorkspaceBackend(provider)
+
+    with (
+        workspace_scope('conv-exclusive', 'user-1'),
+        task_scope(
+            'task-ex', workspace_access='exclusive', workspace_dir='/workspace', conversation_id='conv-exclusive'
+        ),
+    ):
+        write = routing.write('/workspace/shared.txt', 'ok')
+        executed = routing.execute('pwd')
+
+    assert write.error is None
+    assert executed.exit_code == 0
+    assert provider.backend.files['/workspace/shared.txt'] == b'ok'
+    assert provider.backend.commands == ['pwd']
+
+
+def test_routing_forbids_vfs_fallback_and_workspace_mismatch_for_task_scope() -> None:
+    """Subagent не деградирует в VFS, а чужой workspace и отсутствие контекста — отказ."""
+    provider = _ProviderStub(fail=True)
+    routing = SandboxWorkspaceBackend(provider, fallback_enabled=True)
+
+    with (
+        pytest.raises(SandboxUnavailableError),
+        task_scope('task-1', workspace_access='artifacts', workspace_dir='/workspace'),
+    ):
+        routing._resolve()
+
+    with (
+        pytest.raises(SandboxUnavailableError),
+        workspace_scope('conv-mismatch', 'user-1'),
+        task_scope('task-1', workspace_access='artifacts', workspace_dir='/workspace', conversation_id='conv-other'),
+    ):
+        routing._resolve()
+
+    with (
+        pytest.raises(SandboxUnavailableError),
+        workspace_scope('conv-down', 'user-1'),
+        task_scope('task-1', workspace_access='artifacts', workspace_dir='/workspace', conversation_id='conv-down'),
+    ):
+        routing.execute('pwd')
+    assert provider.keys
+    assert routing._degraded == set()
+
+
+def test_routing_degraded_conversation_cannot_fallback_for_task_scope() -> None:
+    """Ранее деградировавший разговор под task-scope не отдаёт VFS даже с fallback."""
+    provider = _ProviderStub(fail=True)
+    routing = SandboxWorkspaceBackend(provider, fallback_enabled=True)
+    with workspace_scope('conv-degraded-task', 'user-1'):
+        target, is_sandbox = routing._resolve()
+    assert isinstance(target, StateBackend)
+    assert is_sandbox is False
+
+    with (
+        pytest.raises(SandboxUnavailableError),
+        workspace_scope('conv-degraded-task', 'user-1'),
+        task_scope(
+            'task-1', workspace_access='artifacts', workspace_dir='/workspace', conversation_id='conv-degraded-task'
+        ),
+    ):
+        routing._resolve()

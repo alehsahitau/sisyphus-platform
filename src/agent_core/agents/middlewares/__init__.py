@@ -22,7 +22,8 @@
     * `LoopGuardMiddleware` (блокировка повторяющихся вызовов инструмента)
     * `ToolCallLimitMiddleware` (`create_tool_call_limit_middleware`)
     * `TodoListMiddleware` (`create_todo_list_middleware`)
-    * `SubAgentMiddleware` (`create_subagent_middleware`)
+    * `DurableSubAgentMiddleware` (`create_durable_subagent_middleware`)
+    * `PreActionReviewMiddleware` (`create_pre_action_review_middleware`)
     * `AgentToolPolicyMiddleware` (`create_agent_tool_policy_middleware`)
     * `ToolScreeningMiddleware` (тонкий адаптер screening-проверки вызова)
 """
@@ -54,6 +55,12 @@ from src.agent_core.agents.middlewares.context_editing import (
 from src.agent_core.agents.middlewares.critical_rubric import (
     CriticalRubricMiddleware,
     create_critical_rubric_middleware,
+)
+from src.agent_core.agents.middlewares.durable_subagents import (
+    DurableSubAgentMiddleware,
+    DurableSubAgentState,
+    create_durable_subagent_middleware,
+    merge_max_generation,
 )
 from src.agent_core.agents.middlewares.gearshift import (
     GearshiftMiddleware,
@@ -90,14 +97,23 @@ from src.agent_core.agents.middlewares.model_retry import (
     ModelRetryMiddleware,
     create_model_retry_middleware,
 )
+from src.agent_core.agents.middlewares.pre_action_review import (
+    REVIEW_UNAVAILABLE_MESSAGE,
+    GraphPreActionReviewer,
+    PreActionReviewMiddleware,
+    PreActionReviewRequest,
+    ProposedAction,
+    ReviewReport,
+    ReviewVerdict,
+    create_pre_action_review_middleware,
+    match_review_record,
+    review_state_key,
+    tool_call_fingerprint,
+)
 from src.agent_core.agents.middlewares.steering import (
     ModelSteeringMiddleware,
     SteeringMessage,
     SteeringQueuePort,
-)
-from src.agent_core.agents.middlewares.subagents import (
-    SubAgentMiddleware,
-    create_subagent_middleware,
 )
 from src.agent_core.agents.middlewares.summarization import (
     ANCHOR_INDEX_HEADER,
@@ -158,6 +174,7 @@ __all__ = [
     'LOCAL_PROVIDERS',
     'RECOVERY_HINT_HEADER',
     'RECOVERY_HINT_TEXT',
+    'REVIEW_UNAVAILABLE_MESSAGE',
     'SESSION_SUMMARY_HEADER',
     'WRITE_FILESYSTEM_TOOLS',
     'AgentToolPolicyMiddleware',
@@ -171,9 +188,12 @@ __all__ = [
     'ContextEditSummarizationMiddleware',
     'ContextEditingMiddleware',
     'CriticalRubricMiddleware',
+    'DurableSubAgentMiddleware',
+    'DurableSubAgentState',
     'FallbackPrivacyError',
     'GearshiftMiddleware',
     'GearshiftPolicy',
+    'GraphPreActionReviewer',
     'HumanInTheLoopMiddleware',
     'InterruptMode',
     'LoopGuardMiddleware',
@@ -183,9 +203,13 @@ __all__ = [
     'ModelFallbackMiddleware',
     'ModelLimitExitBehavior',
     'ModelRetryMiddleware',
+    'PreActionReviewMiddleware',
+    'PreActionReviewRequest',
+    'ProposedAction',
+    'ReviewReport',
+    'ReviewVerdict',
     'ScreeningBinding',
     'ScreeningVerdict',
-    'SubAgentMiddleware',
     'SummarizationMiddleware',
     'SummarizationWindowSpec',
     'TodoListMiddleware',
@@ -202,11 +226,12 @@ __all__ = [
     'create_agent_tool_policy_middleware',
     'create_context_editing_middleware',
     'create_critical_rubric_middleware',
+    'create_durable_subagent_middleware',
     'create_human_in_the_loop_middleware',
     'create_model_call_limit_middleware',
     'create_model_fallback_middleware',
     'create_model_retry_middleware',
-    'create_subagent_middleware',
+    'create_pre_action_review_middleware',
     'create_summarization_middleware',
     'create_todo_list_middleware',
     'create_tool_call_limit_middleware',
@@ -218,9 +243,13 @@ __all__ = [
     'extract_anchor_index',
     'format_compaction_summary',
     'format_safe_tool_error',
+    'match_review_record',
+    'merge_max_generation',
     'reset_loop_guard',
     'reset_recorder',
     'resolve_excluded_tools',
     'resolve_excluded_tools_by_mode',
+    'review_state_key',
+    'tool_call_fingerprint',
     'validate_fallback_privacy',
 ]

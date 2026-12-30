@@ -105,16 +105,58 @@ def _steps_item(active: str) -> dict[str, str]:
     return {
         'kind': 'steps',
         'run_id': 'run-steps',
-        'summary': 'Выполнено 2 действия',
-        'summary_short': '2 действия',
+        'summary': 'Поиск в памяти',
+        'summary_short': 'Поиск в памяти',
         'severity': 'ok',
         'hidden_label': '',
         'active': active,
+        'single': '0',
+        'summary_kind': 'memory',
+        'has_details': '1',
+        'sample_label': '',
+        'problems_note': '',
     }
 
 
+def _activity_item_fields(**overrides: Any) -> dict[str, Any]:
+    """Строка шага по контракту проекции: безопасное превью без служебных чисел."""
+    base = {
+        'row_id': 'c1',
+        'run_id': 'run-1',
+        'tool': 'search_memory',
+        'kind': 'memory',
+        'label': 'Поиск в памяти',
+        'status': 'ok',
+        'status_label': 'готово',
+        'detail': '',
+        'duration': '0,4 с',
+        'attempts': '1',
+        'attempts_label': 'попыток: 1',
+        'scope': 'root',
+        'affects': 'memory',
+        'args_preview': '{"query":"x"}',
+        'result_preview': '{"status":"ok","data":{"items":[]}}',
+        'args_truncated': '0',
+        'result_truncated': '0',
+        'preview_kind': 'memory',
+        'preview_title': '',
+        'preview_subtitle': '',
+        'preview_quote': 'Запуск платёжного сервиса',
+        'preview_source': 'Из памяти',
+        'preview_items': [],
+        'preview_truncated': '0',
+        'preview_line': 'Запуск платёжного сервиса',
+        'preview_version': '',
+        'has_details': '1',
+        'show_affects': '0',
+        'subagent_kind': 'default',
+        'is_subagent': '0',
+    }
+    return {**base, **overrides}
+
+
 def test_live_run_row_renders_spinner_summary_and_status() -> None:
-    """Живая строка запуска — карточка ленты с ролью status и спиннером."""
+    """Живая строка запуска — строка без карточки с ролью status и спиннером."""
     item = {
         'kind': 'live',
         'run_id': 'run-live',
@@ -134,8 +176,11 @@ def test_live_run_row_renders_spinner_summary_and_status() -> None:
         assert 'role:"status"' in markup
         assert '"aria-live":"polite"' in markup
         assert '"aria-atomic":"true"' in markup
+        assert '["minHeight"] : "44px"' in markup
         assert '["minHeight"] : "40px"' in markup
-        assert 'var(--sis-surface-card)' in markup
+        assert 'var(--sis-surface-card)' not in markup
+        assert '"border"' not in markup
+        assert '"background"' not in markup
 
 
 def test_live_run_row_falls_back_to_processing_without_summary() -> None:
@@ -171,12 +216,12 @@ def test_timeline_item_renders_live_from_reactive_var() -> None:
 
 @pytest.mark.parametrize('as_var', [False, True])
 def test_active_steps_group_is_open_and_finished_uses_default(as_var: bool) -> None:
-    """Активная ветка `<details>` открыта, завершённая — по настройке раскрытия."""
+    """Любая группа стартует свёрнутой: активная не раскрывается сама."""
     active_item: Any = rx.Var.create(_steps_item('1')) if as_var else _steps_item('1')
     finished_item: Any = rx.Var.create(_steps_item('0')) if as_var else _steps_item('0')
 
-    expected_default = 'true' if _ACTIVITY_OPEN_DEFAULT else 'false'
-    expected = ['open:true', f'open:{expected_default}']
+    assert _ACTIVITY_OPEN_DEFAULT is False
+    expected = ['open:false', 'open:false']
     assert _details_open_props(_steps_group(active_item)) == expected
     assert _details_open_props(_steps_group(finished_item)) == expected
 
@@ -273,7 +318,8 @@ def test_approval_receipt_is_compact_chip_with_history_link() -> None:
     assert 'LucideHistory' in markup
     assert '"data-action":"open-receipt-history"' in markup
     assert 'var(--sis-success-text)' in markup
-    assert 'var(--sis-danger-text)' in markup
+    # Отказ — спокойная квитанция решения, а не красный сигнал сбоя.
+    assert 'var(--sis-danger-text)' not in markup
     assert 'var(--sis-text-secondary)' in markup
     for icon in ('LucideCircleCheck', 'LucideCircleX', 'LucideCircleHelp'):
         assert icon in markup
@@ -335,49 +381,66 @@ def test_steps_summary_accessible_name_includes_summary(as_var: bool) -> None:
     aria_lines = [line for line in markup.split('\n') if '"aria-label":' in line]
 
     assert aria_lines
-    assert any('chat.activity.aria' in line and 'Выполнено 2 действия' in line for line in aria_lines)
+    assert any('chat.activity.aria' in line and 'Поиск в памяти' in line for line in aria_lines)
 
 
-def test_activity_row_has_decorative_kind_icon_and_label_title() -> None:
-    """Тип действия — декоративная иконка рядом со статусом; полная подпись в title."""
-    label = 'Искал в памяти: „очень длинный подтверждённый запрос“'
-    item = {
-        'row_id': 'c1',
-        'run_id': 'run-1',
-        'tool': 'search_memory',
-        'kind': 'memory',
-        'label': label,
-        'status': 'ok',
-        'status_label': 'готово',
-        'detail': '',
-        'duration': '0,4 с',
-        'attempts': '1',
-        'attempts_label': '',
-        'scope': 'root',
-        'affects': 'memory',
-        'args_preview': '',
-        'result_preview': '',
-        'args_truncated': '0',
-        'result_truncated': '0',
-    }
+def test_activity_row_has_single_kind_icon_and_no_service_fields() -> None:
+    """На успехе одна иконка типа; числа, статус-подпись и сырой вывод скрыты."""
+    label = 'Поиск в памяти'
+    item = _activity_item_fields(label=label)
+    item.update(
+        {
+            'args_preview': '{"query":"секретный запрос"}',
+            'result_preview': '{"status":"ok","data":{"snapshot_id":"s1"}}',
+            'preview_kind': 'none',
+            'preview_quote': '',
+            'preview_line': '',
+            'has_details': '0',
+            'show_affects': '0',
+        }
+    )
 
     markup = _markup(_activity_row(item))
 
     assert f'title:"{label}"' in markup
-    for icon in (
-        'LucideSearch',
-        'LucideBrain',
-        'LucideFileText',
-        'LucideGlobe',
-        'LucidePlug',
-        'LucideBot',
-        'LucideWrench',
-    ):
-        assert icon in markup, icon
-    # Иконки декоративны и не заменяют статусную иконку и текстовый статус.
+    assert 'LucideBrain' in markup
+    assert 'LucideCheck' not in markup
+    assert 'LucideCircleCheck' not in markup
     assert '"aria-hidden":"true"' in markup
-    assert 'LucideCheck' in markup
-    assert 'готово' in markup
+    assert 'готово' not in markup
+    assert '0,4 с' not in markup
+    assert 'попыток: 1' not in markup
+    assert 'секретный запрос' not in markup
+    assert 'snapshot_id' not in markup
+    assert '<pre' not in markup
+    assert 'FONT_MONO' not in markup
+    assert 'monospace' not in markup
+    # Успешный шаг без деталей не получает ни раскрытия, ни шеврона.
+    assert '"data-step-row"' not in markup
+    assert 'LucideChevronDown' not in markup
+
+
+def test_activity_row_problem_shows_state_icon_and_full_detail() -> None:
+    """Проблема читается без раскрытия: знак состояния и причина целиком."""
+    reason = 'search_public_web failed: источник недоступен целиком и без обрезания'
+    item = _activity_item_fields(
+        status='error',
+        status_label='ошибка',
+        detail=reason,
+        preview_kind='none',
+        preview_quote='',
+        preview_line='',
+        has_details='0',
+    )
+
+    markup = _markup(_activity_row(item))
+
+    assert 'LucideCircleAlert' in markup
+    assert 'LucideBrain' not in markup
+    assert reason in markup
+    assert 'truncate' not in markup
+    assert 'ошибка' not in markup
+    assert '0,4 с' not in markup
 
 
 def test_steps_group_renders_full_trace_button_and_states() -> None:
@@ -389,6 +452,7 @@ def test_steps_group_renders_full_trace_button_and_states() -> None:
     assert '"data-action":"show-full-activity"' in markup
     assert '"data-action":"collapse-activity-full"' in markup
     assert 'Показать все шаги (10)' in markup
+    assert 'chat.activity.retry_load' in markup
     assert 'chat.activity.full_hide' in markup
     assert 'chat.activity.full_loading' in markup
     assert 'activity_full_notice' in markup
@@ -399,3 +463,4 @@ def test_steps_group_renders_full_trace_button_and_states() -> None:
     # Кнопка не заменяет нативный details и существующие селекторы шагов.
     assert 'activity-details-run-steps' in markup
     assert '"data-activity":"true"' in markup
+    assert 'var(--sis-surface-card)' not in markup

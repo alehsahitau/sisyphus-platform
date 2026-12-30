@@ -4,7 +4,7 @@
     «Модули определяют, builder создаёт, composition root связывает, agent factory принимает».
     Фабрика принимает готовую модель (`BaseChatModel`), собранную последовательность
     пользовательских `middlewares` (`Sequence[AgentMiddleware]`) и нативно прокидывает
-    возможности `subagents=`, `backend=`, `skills=`, `memory=`, `permissions=`,
+    возможности `backend=`, `skills=`, `memory=`, `permissions=`,
     `interrupt_on=` в `create_deep_agent()`, не дублируя его внутренний стек.
 """
 
@@ -20,28 +20,27 @@ from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage
 from langgraph.errors import GraphBubbleUp, GraphRecursionError
 
 from src.agent_core.agent_tracing import is_tracing_enabled, trace_context
-from src.agent_core.agents.builders import MiddlewareDependencies, build_main_middlewares, middleware_names
+from src.agent_core.agents.builders import MiddlewareDependencies, build_middlewares_for_agent_spec, middleware_names
 from src.agent_core.agents.middlewares.context_budget import resolve_context_window
 from src.agent_core.agents.middlewares.critical_rubric import CriticalRubricMiddleware
 from src.agent_core.agents.middlewares.degraded import mark_degraded
+from src.agent_core.agents.middlewares.pre_action_review import PreActionReviewMiddleware
 from src.agent_core.agents.middlewares.tool_error import (
     default_async_tool_error_handler,
     default_tool_error_handler,
 )
+from src.agent_core.agents.pre_action_review_wiring import assemble_pre_action_review_middleware
 from src.agent_core.agents.settings import (
     DEFAULT_CHECKPOINT_DURABILITY,
     FALLBACK_RECURSION_LIMIT,
     AgentRuntimeConfig,
     CheckpointDurability,
     checkpoint_durability_of,
+    ensure_checkpoint_durability,
+    resolve_build_runtime,
     step_budget,
 )
-from src.agent_core.agents.subagents import (
-    SubAgentRuntime,
-    build_deep_subagents,
-    build_subagent_tools,
-    extract_text,
-)
+from src.agent_core.agents.text import extract_text
 from src.agent_core.harness import (
     ensure_model_harness_registered,
     resolve_harness_section,
@@ -54,7 +53,6 @@ from src.agent_core.models.identity import get_model_identifier
 from src.agent_core.models.tool_search import native_tool_search_provider
 from src.agent_core.prompts import (
     PromptTemplateSpec,
-    load_configured_subagent_prompts,
     prompt_trace_context,
     resolve_system_template,
 )
@@ -95,7 +93,6 @@ class AgentHandle:
         model_family: Семейство LLM (`qwen3`, `mistral`, `openai_gpt`, `deepseek_v3`, ...).
         harness_profile: Активный экземпляр `deepagents.HarnessProfile`.
         middleware: Имена переданных пользовательских middleware.
-        subagents: Имена подключённых субагентов / инструментов делегирования.
         interrupt_on: Инструменты, требующие подтверждения человеком.
         tracing_enabled: Уходят ли спаны в Phoenix.
         recursion_limit: Предел шагов графа по умолчанию: вычисляется фабрикой
@@ -113,12 +110,12 @@ class AgentHandle:
     model_family: str = 'generic'
     harness_profile: HarnessProfile | None = field(default=None, repr=False)
     middleware: tuple[str, ...] = ()
-    subagents: tuple[str, ...] = ()
     interrupt_on: frozenset[str] = frozenset()
     tracing_enabled: bool = False
     recursion_limit: int = FALLBACK_RECURSION_LIMIT
     stream_mode: StreamMode = 'values'
     checkpoint_durability: CheckpointDurability = DEFAULT_CHECKPOINT_DURABILITY
+    requires_sync_checkpoint: bool = False
     base_metadata: dict[str, Any] = field(default_factory=dict)
     base_tags: tuple[str, ...] = ()
     prompt_template: PromptTemplateSpec | None = field(default=None, repr=False)
@@ -451,7 +448,6 @@ class DeepAgentGraphParams:
         model: Инициализированный `BaseChatModel`.
         tools: Прикладные инструменты агента.
         middleware: Собранная последовательность экземпляров `AgentMiddleware`.
-        subagents: Нативные субагенты (`SubAgent | CompiledSubAgent`) для `subagents=`.
         backend: Единый backend агента для графа и суммаризатора.
         checkpointer: Checkpointer LangGraph.
         store: Store LangGraph.
@@ -461,24 +457,18 @@ class DeepAgentGraphParams:
     model: BaseChatModel
     tools: Sequence[Any] = ()
     middleware: Sequence[AgentMiddleware[Any, Any, Any]] = ()
-    subagents: Sequence[Any] = ()
     backend: Any = None
     checkpointer: Any = None
     store: Any = None
 
 
-def _build_optional_kwargs(
-    params: DeepAgentGraphParams,
-    subagents_list: list[Any],
-) -> dict[str, Any]:
+def _build_optional_kwargs(params: DeepAgentGraphParams) -> dict[str, Any]:
     """Собрать словарь нативных параметров для `create_deep_agent`."""
     spec = params.spec
     capabilities = spec.capabilities
-    has_custom_subagent_mw = any(getattr(mw, 'name', None) == 'SubAgentMiddleware' for mw in params.middleware)
     has_custom_hitl_mw = any(getattr(mw, 'name', None) == 'HumanInTheLoopMiddleware' for mw in params.middleware)
 
     candidates: dict[str, Any] = {
-        'subagents': (subagents_list or None) if not has_custom_subagent_mw else None,
         'skills': list(capabilities.skills) or None,
         'memory': list(capabilities.memory) or None,
         'permissions': list(capabilities.permissions) or None,
@@ -497,8 +487,8 @@ def create_deep_agent_graph(params: DeepAgentGraphParams) -> CompiledStateGraph[
     """Тонкая обёртка над `deepagents.create_deep_agent()`.
 
     Принимает уже созданные экземпляры `params.middleware` и передаёт нативные
-    параметры `subagents=`, `backend=`, `skills=`, `memory=`, `permissions=`,
-    `interrupt_on=` напрямую в `create_deep_agent()`.
+    параметры `backend=`, `skills=`, `memory=`, `permissions=`, `interrupt_on=`
+    напрямую в `create_deep_agent()`.
 
     Args:
         params: Контейнер параметров `DeepAgentGraphParams`.
@@ -507,17 +497,9 @@ def create_deep_agent_graph(params: DeepAgentGraphParams) -> CompiledStateGraph[
         Скомпилированный граф `CompiledStateGraph`.
     """
     from deepagents import create_deep_agent  # noqa: PLC0415 - ленивый импорт deepagents
-    from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT  # noqa: PLC0415 - ленивый импорт опциональной/тяжёлой зависимости
 
     spec = params.spec
-    capabilities = spec.capabilities
-    subagents_list: list[Any] = list(params.subagents)
-    if capabilities.general_purpose_subagent and not any(
-        isinstance(item, dict) and item.get('name') == GENERAL_PURPOSE_SUBAGENT['name'] for item in subagents_list
-    ):
-        subagents_list.insert(0, dict(GENERAL_PURPOSE_SUBAGENT))
-
-    optional = _build_optional_kwargs(params, subagents_list)
+    optional = _build_optional_kwargs(params)
 
     return create_deep_agent(
         model=params.model,
@@ -548,7 +530,7 @@ async def build_agent(  # noqa: PLR0913 - публичная точка вход
     Если `middlewares` передан явно (например, из Composition Root или из
     специализированного билдера `build_reviewer_middlewares()`), он передаётся
     напрямую в `create_deep_agent()` без пересборки. Иначе вызывается
-    `build_main_middlewares(spec.capabilities, deps=...)`.
+    `build_middlewares_for_agent_spec(...)`.
 
     Args:
         spec: Декларативное описание агента (`AgentSpec`).
@@ -565,39 +547,9 @@ async def build_agent(  # noqa: PLR0913 - публичная точка вход
     Returns:
         Экземпляр `AgentHandle`.
     """
-    return await build_agent_at_depth(
-        spec,
-        config=config,
-        model=model,
-        middlewares=middlewares,
-        deps=deps,
-        checkpointer=checkpointer,
-        store=store,
-        tracing=tracing,
-        context_window=context_window,
-        reasoning_capability=reasoning_capability,
-        depth=0,
-    )
-
-
-async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точка входа с параметром глубины subagent-дерева
-    spec: AgentSpec,
-    *,
-    config: AgentRuntimeConfig | None = None,
-    model: BaseChatModel | None = None,
-    middlewares: Sequence[AgentMiddleware[Any, Any, Any]] | None = None,
-    deps: MiddlewareDependencies | None = None,
-    checkpointer: Any = None,
-    store: Any = None,
-    tracing: bool | None = None,
-    context_window: int | None = None,
-    reasoning_capability: ReasoningCapability | None = None,
-    depth: int = 0,
-) -> AgentHandle:
-    """Внутренняя сборка агента с явным уровнем глубины `depth`."""
-    runtime = config or AgentRuntimeConfig.load()
-    load_configured_subagent_prompts(runtime)
+    runtime = resolve_build_runtime(spec, config)
     spec = spec.model_copy(update={'capabilities': spec.capabilities.resolve_with_runtime(runtime)})
+    requires_sync_checkpoint_flag = ensure_checkpoint_durability(spec, runtime)
     use_tracing = runtime.tracing if tracing is None else tracing
     tracing_enabled = is_tracing_enabled() if use_tracing else False
 
@@ -637,8 +589,8 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
             context_window=explicit_context_window,
             reasoning_capability=explicit_reasoning_capability,
         )
-        resolved_middlewares = build_main_middlewares(
-            spec.capabilities,
+        resolved_middlewares = build_middlewares_for_agent_spec(
+            spec,
             deps=effective_deps,
             think_settings=think_settings,
             backend=backend,
@@ -655,21 +607,25 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
     ):
         resolved_middlewares.append(CriticalRubricMiddleware(policy=critical_rubric, model=chat_model))
 
-    subagent_tools, deep_subagents, subagent_names = await _assemble_subagents(
-        spec,
-        runtime=runtime,
-        depth=depth,
-        deps=effective_deps,
-        runtime_state=SubAgentRuntime(checkpointer=checkpointer, store=store, tracing=tracing),
-    )
+    if spec.capabilities.pre_action_review is not None and not any(
+        isinstance(item, PreActionReviewMiddleware) for item in resolved_middlewares
+    ):
+        pre_action = await assemble_pre_action_review_middleware(
+            spec,
+            chat_model=chat_model,
+            config=runtime,
+            deps=deps,
+            parent_provider=provider or '',
+        )
+        if pre_action is not None:
+            resolved_middlewares.append(pre_action)
 
     graph = create_deep_agent_graph(
         DeepAgentGraphParams(
             spec=spec,
             model=chat_model,
-            tools=[*spec.tools, *subagent_tools],
+            tools=list(spec.tools),
             middleware=resolved_middlewares,
-            subagents=deep_subagents,
             backend=backend,
             checkpointer=checkpointer,
             store=store,
@@ -683,11 +639,10 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
         tool_call_limit=spec.capabilities.tool_call_limit,
         critical_rubric_turns=critical_rubric.max_iterations if rubric_active and critical_rubric is not None else 0,
     )
-    floor = runtime.recursion_limit if depth == 0 else runtime.subagent_recursion_limit
+    floor = runtime.recursion_limit
     recursion_limit = max(floor or 0, budget.required)
     budget_log = {
         'agent_id': spec.name,
-        'depth': depth,
         'recursion_limit': recursion_limit,
         'required_limit': budget.required,
         'config_limit': floor,
@@ -711,13 +666,13 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
         model_family=harness_sec.family.value,
         harness_profile=harness_profile,
         middleware=middleware_names(resolved_middlewares),
-        subagents=subagent_names,
         interrupt_on=frozenset(spec.capabilities.interrupt_on),
         tracing_enabled=tracing_enabled,
         recursion_limit=recursion_limit,
         stream_mode=runtime.stream_default,
         checkpoint_durability=runtime.checkpoint_durability,
-        base_metadata=_base_metadata(spec, runtime, chat_model, harness_sec=harness_sec, depth=depth),
+        requires_sync_checkpoint=requires_sync_checkpoint_flag,
+        base_metadata=_base_metadata(spec, runtime, chat_model, harness_sec=harness_sec),
         base_tags=(spec.name, *spec.tags),
         prompt_template=_prompt_template_for_spec(spec),
         max_total_tokens=spec.capabilities.max_total_tokens,
@@ -736,9 +691,7 @@ async def build_agent_at_depth(  # noqa: PLR0913 - внутренняя точк
             'family': handle.model_family,
             'checkpoint_durability': handle.checkpoint_durability,
             'middleware': list(handle.middleware),
-            'subagents': list(handle.subagents),
-            'count': len(spec.tools) + len(subagent_tools),
-            'depth': depth,
+            'count': len(spec.tools),
             'tracing': tracing_enabled,
         },
     )
@@ -791,57 +744,6 @@ def _resolve_default_deps(
     )
 
 
-async def _assemble_subagents(
-    spec: AgentSpec,
-    *,
-    runtime: AgentRuntimeConfig,
-    depth: int,
-    deps: MiddlewareDependencies | None,
-    runtime_state: SubAgentRuntime | None = None,
-) -> tuple[list[Any], list[Any], tuple[str, ...]]:
-    """Собрать инструменты `task_<name>` и/или нативные `CompiledSubAgent` по режиму `subagent_mode`."""
-    capabilities = spec.capabilities
-    if not capabilities.subagents:
-        return [], [], ()
-
-    mode = capabilities.subagent_mode
-    if mode != 'native':
-        for subagent in capabilities.subagents:
-            if subagent.mode == 'fork':
-                raise ValueError(
-                    f"SubAgentSpec {subagent.name!r} с mode='fork' требует subagent_mode='native': "
-                    f'режим {mode!r} не передаёт историю родителя'
-                )
-    subagent_tools: list[Any] = []
-    deep_subagents: list[Any] = []
-
-    if mode in ('tools', 'both'):
-        subagent_tools = await build_subagent_tools(
-            capabilities.subagents,
-            config=runtime,
-            depth=depth,
-            build_agent=build_agent_at_depth,
-            deps=deps,
-            parent_tools=spec.tools,
-            runtime_state=runtime_state,
-            parent_name=spec.name,
-        )
-    if mode in ('native', 'both'):
-        deep_subagents = await build_deep_subagents(
-            capabilities.subagents,
-            config=runtime,
-            depth=depth,
-            build_agent=build_agent_at_depth,
-            deps=deps,
-            parent_tools=spec.tools,
-            runtime_state=runtime_state,
-            parent_name=spec.name,
-        )
-
-    names = tuple(tool.name for tool in subagent_tools) or tuple(item['name'] for item in deep_subagents)
-    return subagent_tools, deep_subagents, names
-
-
 def _resolve_summarization_model(
     spec: AgentSpec,
     chat_model: BaseChatModel,
@@ -882,12 +784,11 @@ def _base_metadata(
     chat_model: BaseChatModel,
     *,
     harness_sec: ProviderHarnessSection,
-    depth: int,
 ) -> dict[str, Any]:
     """Собрать метаданные, добавляемые к каждому запуску глубокого агента."""
     metadata: dict[str, Any] = {
         'agent': spec.name,
-        'agent_depth': depth,
+        'agent_depth': 0,
         'engine': 'deepagents',
         'provider': spec.provider or runtime.default_provider or 'default',
         'model': get_model_identifier(chat_model) or 'unknown',

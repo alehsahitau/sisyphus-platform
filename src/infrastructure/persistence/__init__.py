@@ -57,6 +57,7 @@ from src.infrastructure.persistence.secrets.secret_repository_postgres import Po
 from src.infrastructure.persistence.skill_curator.postgres import PostgresSkillCuratorRepository
 from src.infrastructure.persistence.speculative_fork.postgres import PostgresForkGroupRepository
 from src.infrastructure.persistence.steer_triage.postgres import PostgresSteerProposalRepository
+from src.infrastructure.persistence.subagent_tasks.postgres import PostgresSubagentTaskRepository
 from src.infrastructure.persistence.triggers.trigger_repository_postgres import PostgresUserTriggerRepository
 from src.infrastructure.security.passwords import hash_password, verify_password
 
@@ -90,6 +91,7 @@ __all__ = [
     'PostgresSkillCuratorRepository',
     'PostgresSteerProposalRepository',
     'PostgresStoreCleaner',
+    'PostgresSubagentTaskRepository',
     'PostgresTurnAcceptUnitOfWork',
     'PostgresUserAutonomySettingsRepository',
     'PostgresUserLLMProviderRepository',

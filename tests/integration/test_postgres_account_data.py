@@ -247,6 +247,34 @@ async def _seed_user(cur: Any, ids: dict[str, str]) -> None:
         "VALUES (%s, %s, 'seed research', 'seed question', 'research_assistant', 'completed', %s, %s)",
         (ids['research_task'], ids['user'], ids['run'], ids['conversation']),
     )
+    subagent_task_id = str(uuid4())
+    await cur.execute(
+        'INSERT INTO app.conversations '
+        '(conversation_id, user_id, thread_id, title, conversation_kind) '
+        "VALUES (%s, %s, %s, 'subagent seed', 'subagent')",
+        (f'{ids["conversation"]}-subagent', ids['user'], f'{ids["thread"]}-subagent'),
+    )
+    await cur.execute(
+        'INSERT INTO app.subagent_tasks '
+        '(task_id, user_id, parent_conversation_id, parent_run_id, root_run_id, '
+        'task_conversation_id, agent_name, title, workspace_access, status, deadline_at) '
+        "VALUES (%s, %s, %s, %s, %s, %s, 'code_worker', 'seed', 'none', 'active', "
+        "NOW() + INTERVAL '15 minutes')",
+        (
+            subagent_task_id,
+            ids['user'],
+            ids['conversation'],
+            ids['run'],
+            ids['run'],
+            f'{ids["conversation"]}-subagent',
+        ),
+    )
+    await cur.execute(
+        'INSERT INTO app.subagent_task_inputs '
+        '(task_id, generation, instruction, source_run_id, source_tool_call_id) '
+        "VALUES (%s, 1, 'seed instruction', %s, %s)",
+        (subagent_task_id, ids['run'], f'tool-{ids["tag"]}'),
+    )
 
 
 async def _seed_vault_and_skills(cur: Any, ids: dict[str, str]) -> None:

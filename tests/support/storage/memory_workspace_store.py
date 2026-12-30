@@ -7,6 +7,10 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+from src.application.conversations.visibility import (
+    CONVERSATION_KIND_CHAT,
+    CURATION_EXCLUDED_EXECUTION_CLASSES,
+)
 from src.application.errors import MemoryEpochChangedError, VersionConflictError
 from src.application.memory_workspace.dto import (
     CurationCommitKind,
@@ -594,6 +598,22 @@ class InMemoryMemoryWorkspaceRepository:
     async def has_pending_inbox_since(self, *, user_id: str, since: datetime | None) -> bool:
         return await self.has_pending_since(user_id=user_id, since=since)
 
+    @staticmethod
+    def _run_visible_for_curation(run: MemoryCurationRun) -> bool:
+        """Повторить SQL-фильтр окна: только видимый chat без фоновых классов."""
+        return (
+            run.conversation_kind == CONVERSATION_KIND_CHAT
+            and run.execution_class not in CURATION_EXCLUDED_EXECUTION_CLASSES
+        )
+
+    @staticmethod
+    def _run_visible_for_curation(run: MemoryCurationRun) -> bool:
+        """Повторить SQL-фильтр окна: только видимый chat без фоновых классов."""
+        return (
+            run.conversation_kind == CONVERSATION_KIND_CHAT
+            and run.execution_class not in CURATION_EXCLUDED_EXECUTION_CLASSES
+        )
+
     async def list_runs_for_curation(
         self,
         *,
@@ -607,7 +627,8 @@ class InMemoryMemoryWorkspaceRepository:
             (
                 run
                 for run in self.curation_runs.get(user_id, ())
-                if run.created_at <= upper_bound
+                if self._run_visible_for_curation(run)
+                and run.created_at <= upper_bound
                 and (after_created_at is None or (run.created_at, run.run_id) > (after_created_at, after_run_id))
             ),
             key=lambda run: (run.created_at, run.run_id),
@@ -621,10 +642,16 @@ class InMemoryMemoryWorkspaceRepository:
         run_ids: Sequence[str],
     ) -> list[MemoryCurationMessage]:
         del user_id
+        runs = {run.run_id: run for items in self.curation_runs.values() for run in items}
         result: list[MemoryCurationMessage] = []
         for run_id in run_ids:
+            run = runs.get(run_id)
+            if run is not None and not self._run_visible_for_curation(run):
+                continue
             messages = [
-                message for message in self.curation_messages.get(run_id, ()) if message.role in {'user', 'assistant'}
+                message
+                for message in self.curation_messages.get(run_id, ())
+                if message.role in {'user', 'assistant'} and not message.is_system_origin
             ]
             assistants = [index for index, message in enumerate(messages) if message.role == 'assistant']
             last_assistant = assistants[-1] if assistants else None

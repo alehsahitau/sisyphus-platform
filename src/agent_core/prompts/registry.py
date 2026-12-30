@@ -21,7 +21,7 @@ from src.agent_core.prompts.loader import load_system_template
 from src.infrastructure.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable, Mapping
+    from collections.abc import Generator, Mapping
 
 _log = get_logger(__name__)
 
@@ -53,7 +53,6 @@ class PromptRegistry:
 
     _templates: dict[tuple[str, str], PromptTemplateSpec] = field(default_factory=dict)
     _latest_by_name: dict[str, str] = field(default_factory=dict)
-    _subagent_templates: dict[str, PromptTemplateSpec] = field(default_factory=dict)
 
     def register(self, spec: PromptTemplateSpec) -> None:
         """Зарегистрировать версию шаблона промпта."""
@@ -66,114 +65,6 @@ class PromptRegistry:
         if not resolved_version or (name, resolved_version) not in self._templates:
             raise KeyError(f'Шаблон промпта {name!r} (version={version!r}) не найден в реестре')
         return self._templates[(name, resolved_version)]
-
-    def register_subagent_prompt(
-        self,
-        key: str,
-        template: str,
-        *,
-        version: str = '1.0.0',
-        description: str = '',
-    ) -> None:
-        """Зарегистрировать переопределение промпта субагента по ключу `<agent>/<subagent>`.
-
-        Args:
-            key: Ключ `<agent>/<subagent>` (родитель/саб-агент).
-            template: Текст системного промпта.
-            version: Версия шаблона для трассировки.
-            description: Назначение шаблона.
-
-        Raises:
-            ValueError: Если ключ не в формате `<agent>/<subagent>` или шаблон пуст.
-        """
-        normalized, spec = _build_subagent_prompt_spec(
-            key,
-            template,
-            version=version,
-            description=description,
-        )
-        self._subagent_templates[normalized] = spec
-
-    def replace_subagent_prompts(
-        self,
-        prompts: Mapping[str, str],
-        *,
-        version: str = '1.0.0',
-    ) -> None:
-        """Атомарно заменить снимок переопределений промптов субагентов.
-
-        Сначала валидируются все записи, затем словарь подменяется целиком:
-        удалённый из конфигурации override исчезает, а ошибка в одной записи
-        не оставляет реестр в полусобранном состоянии.
-
-        Args:
-            prompts: Отображение `<agent>/<subagent>` → текст промпта.
-            version: Версия для новых записей (конфиг хранит только текст).
-
-        Raises:
-            ValueError: Если ключ или шаблон хотя бы одной записи некорректен.
-        """
-        replacement: dict[str, PromptTemplateSpec] = {}
-        for key, template in prompts.items():
-            normalized, spec = _build_subagent_prompt_spec(
-                str(key),
-                str(template),
-                version=version,
-                description='',
-            )
-            replacement[normalized] = spec
-        # Замена ссылки атомарна для читателей в одном event loop.
-        self._subagent_templates = replacement
-
-    def subagent_prompt_spec(self, agent_name: str, subagent_name: str) -> PromptTemplateSpec | None:
-        """Вернуть переопределение промпта субагента с именем и версией для трейсинга."""
-        return self._subagent_templates.get(f'{agent_name}/{subagent_name}')
-
-    def subagent_prompt(self, agent_name: str, subagent_name: str, *, default: str) -> str:
-        """Вернуть промпт субагента: переопределение из реестра либо дефолт спеки."""
-        override = self.subagent_prompt_spec(agent_name, subagent_name)
-        return override.template if override is not None else default
-
-    def subagent_prompt_keys(self) -> tuple[str, ...]:
-        """Вернуть зарегистрированные ключи промптов субагентов."""
-        return tuple(self._subagent_templates)
-
-    def validate_subagent_prompt_keys(self, known_keys: Iterable[str]) -> None:
-        """Проверить, что все переопределения ссылаются на существующего субагента.
-
-        Raises:
-            ValueError: Если в реестре есть ключ, которого нет среди известных
-                пар `<agent>/<subagent>`.
-        """
-        unknown = sorted(set(self._subagent_templates) - set(known_keys))
-        if unknown:
-            raise ValueError(f'промпты субагентов ссылаются на неизвестные пары: {unknown}')
-
-    def clear_subagent_prompts(self) -> None:
-        """Сбросить переопределения промптов субагентов (тесты и перезагрузка конфига)."""
-        self._subagent_templates = {}
-
-
-def _build_subagent_prompt_spec(
-    key: str,
-    template: str,
-    *,
-    version: str,
-    description: str,
-) -> tuple[str, PromptTemplateSpec]:
-    """Провалидировать и собрать `PromptTemplateSpec` субагента."""
-    normalized = key.strip()
-    parent, separator, child = normalized.partition('/')
-    if not separator or not parent.strip() or not child.strip() or '/' in child:
-        raise ValueError(f'ключ промпта субагента должен быть <agent>/<subagent>, получено {key!r}')
-    if not template.strip():
-        raise ValueError(f'промпт субагента {normalized!r} пуст')
-    return normalized, PromptTemplateSpec(
-        name=normalized,
-        version=version,
-        template=template,
-        description=description,
-    )
 
 
 def _isolate_block(label: str, trust_level: str, raw_content: str) -> str:
@@ -293,6 +184,20 @@ _PRODUCT_AGENT_PROMPTS = (
 )
 
 
+def _register_async_subagent_rules(registry: PromptRegistry) -> PromptRegistry:
+    """Зарегистрировать правила фонового делегирования из md-шаблона."""
+    template = load_system_template('async_subagents')
+    registry.register(
+        PromptTemplateSpec(
+            name='async_subagents.rules',
+            version=template.version,
+            description=template.description,
+            template=template.body,
+        )
+    )
+    return registry
+
+
 def _register_product_system_prompts(registry: PromptRegistry) -> PromptRegistry:
     """Зарегистрировать системные промпты продуктовых агентов из md-шаблонов.
 
@@ -312,7 +217,7 @@ def _register_product_system_prompts(registry: PromptRegistry) -> PromptRegistry
     return registry
 
 
-_DEFAULT_PROMPT_REGISTRY = _register_product_system_prompts(PromptRegistry())
+_DEFAULT_PROMPT_REGISTRY = _register_async_subagent_rules(_register_product_system_prompts(PromptRegistry()))
 
 
 def default_prompt_registry() -> PromptRegistry:
@@ -320,42 +225,18 @@ def default_prompt_registry() -> PromptRegistry:
     return _DEFAULT_PROMPT_REGISTRY
 
 
-def load_configured_subagent_prompts(
-    config: Any | None = None,
-    *,
-    registry: PromptRegistry | None = None,
-) -> PromptRegistry:
-    """Зарегистрировать переопределения промптов субагентов из конфигурации.
-
-    Источник — `AgentRuntimeConfig.subagent_prompts` (`[subagent_prompts]` в
-    `config/agents.toml`). Ключ `<agent>/<subagent>`; дефолтом остаётся текст
-    `SubAgentSpec.system_prompt`, поэтому без записи поведение не меняется.
-    Валидация ключей против известных пар выполняется сборкой реестра агентов.
-
-    Args:
-        config: Runtime-конфигурация; при `None` загружается `AgentRuntimeConfig`.
-        registry: Целевой реестр; при `None` — глобальный.
-
-    Returns:
-        Реестр с зарегистрированными переопределениями.
-    """
-    target = registry or default_prompt_registry()
-    if config is None:
-        from src.agent_core.agents.settings import AgentRuntimeConfig  # noqa: PLC0415 - разрыв импортного цикла
-
-        config = AgentRuntimeConfig.load()
-    configured = getattr(config, 'subagent_prompts', {}) or {}
-    target.replace_subagent_prompts({str(key): str(template) for key, template in configured.items()})
-    return target
+def async_subagent_rules() -> str:
+    """Вернуть текст правил фонового делегирования для системного промпта."""
+    return default_prompt_registry().get('async_subagents.rules').template
 
 
 __all__ = [
     'PromptRegistry',
     'PromptTemplateSpec',
+    'async_subagent_rules',
     'compose_runtime_user_prompt',
     'default_prompt_registry',
     'isolate_untrusted_block',
     'isolate_user_request',
-    'load_configured_subagent_prompts',
     'prompt_trace_context',
 ]

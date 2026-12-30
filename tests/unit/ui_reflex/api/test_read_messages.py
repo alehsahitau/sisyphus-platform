@@ -9,7 +9,12 @@ import pytest
 from tests.support.storage import InMemoryConversationRepository
 from tests.unit.ui_reflex.api.conftest import auth_service
 
-from src.application.conversations.dto import ConversationRecord, MessageRecord
+from src.application.conversations.dto import (
+    CONVERSATION_KIND_SUBAGENT,
+    SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP,
+    ConversationRecord,
+    MessageRecord,
+)
 from src.application.conversations.queries import GetConversationMessagesQuery
 
 _NOW = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
@@ -104,3 +109,63 @@ async def test_messages_foreign_and_unknown_are_404(make_client, principal, auth
 
     assert response.status_code == 404
     assert response.json()['code'] == 'not_found'
+
+
+async def test_messages_hide_system_origin_input_and_hidden_subagent(make_client, principal, auth_headers) -> None:
+    """API-лента скрывает служебный вход followup и не открывает скрытый subagent-чат."""
+    # Arrange
+    repo = InMemoryConversationRepository()
+    await repo.upsert(
+        ConversationRecord(conversation_id='c-1', user_id='u-1', thread_id='c-1', title='Чат'),
+        now=_NOW,
+    )
+    for message in (
+        MessageRecord(
+            conversation_id='c-1',
+            message_id='m-1',
+            run_id='r-1',
+            role='user',
+            content='Вопрос',
+            created_at=_NOW,
+        ),
+        MessageRecord(
+            conversation_id='c-1',
+            message_id='m-2',
+            run_id='r-followup',
+            role='user',
+            content='Служебный вход',
+            metadata={'origin': SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP},
+            created_at=_NOW,
+        ),
+        MessageRecord(
+            conversation_id='c-1',
+            message_id='m-3',
+            run_id='r-followup',
+            role='assistant',
+            content='Ответ продолжения',
+            created_at=_NOW,
+        ),
+    ):
+        await repo.append(message, now=_NOW)
+    await repo.upsert(
+        ConversationRecord(
+            conversation_id='c-sub',
+            user_id='u-1',
+            thread_id='c-sub',
+            conversation_kind=CONVERSATION_KIND_SUBAGENT,
+        ),
+        now=_NOW,
+    )
+
+    # Act
+    async with make_client(_container(principal, repo)) as client:
+        visible = await client.get('/conversations/c-1/messages', headers=auth_headers)
+        hidden = await client.get('/conversations/c-sub/messages', headers=auth_headers)
+
+    # Assert
+    assert visible.status_code == 200
+    body = visible.json()
+    assert [item['content'] for item in body['messages']] == ['Вопрос', 'Ответ продолжения']
+    assert body['message_seq'] == 3
+    assert hidden.status_code == 404
+    assert hidden.json()['code'] == 'not_found'

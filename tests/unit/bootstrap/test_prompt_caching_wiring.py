@@ -10,7 +10,12 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.agent_core.agents.middlewares import prompt_caching as prompt_caching_module
 from src.agent_core.agents.middlewares.prompt_caching import PromptCacheMiddleware
-from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, SubAgentSpec
+from src.agent_core.agents.settings import (
+    AgentCapabilities,
+    AgentSpec,
+    AsyncSubAgentSpec,
+    PreActionReviewerSpec,
+)
 from src.agent_core.harness.settings import HarnessConfig, ModelFamily, ProviderHarnessSection
 from src.agent_core.registry import ASSISTANT_ID, AgentRegistry
 from src.agent_core.registry.specs import ASSISTANT_SPEC
@@ -114,31 +119,70 @@ def test_factory_reads_openai_section_mode_and_min_tokens(monkeypatch: pytest.Mo
     assert 'prompt_cache_key' not in seen[2].model_settings
 
 
-def test_with_prompt_cache_subagents_recurses_and_is_idempotent() -> None:
-    """Middleware добавляется каждому вложенному саб-агенту один раз, корень не трогается."""
+def test_with_prompt_cache_subagents_covers_reviewer_and_workers_once() -> None:
+    """Middleware добавляется ревьюеру и async-воркерам один раз, корень не трогается."""
     middleware = PromptCacheMiddleware()
-    child = SubAgentSpec(name='child', description='Дочерний', system_prompt='Ты дочерний.')
-    parent = SubAgentSpec(
-        name='parent',
-        description='Родительский',
-        system_prompt='Ты родительский.',
-        capabilities=AgentCapabilities(subagents=(child,)),
+    reviewer = PreActionReviewerSpec(
+        name='action_reviewer',
+        description='Ревьюер предлагаемых действий.',
+        system_prompt='Ты ревьюер.',
+    )
+    worker = AsyncSubAgentSpec(
+        name='subagent.data_analyst',
+        description='Аналитик.',
+        system_prompt='Ты аналитик.',
+        capabilities=AgentCapabilities(
+            todo_list=False,
+            filesystem_mode='none',
+            allow_user_mcp=False,
+        ),
     )
     spec = AgentSpec(
         name='root',
         system_prompt='Ты корневой.',
-        capabilities=AgentCapabilities(subagents=(parent,)),
+        capabilities=AgentCapabilities(
+            pre_action_reviewers=(reviewer,),
+            async_subagents=(worker,),
+        ),
     )
 
     first = with_prompt_cache_subagents(spec, middleware)
     second = with_prompt_cache_subagents(first, middleware)
 
     assert not any(middleware is item for item in first.capabilities.extra_middleware)
-    parent_caps = first.capabilities.subagents[0].capabilities
-    child_caps = parent_caps.subagents[0].capabilities
-    assert any(middleware is item for item in parent_caps.extra_middleware)
-    assert any(middleware is item for item in child_caps.extra_middleware)
-    assert second is first or second == first
+    reviewer_caps = first.capabilities.pre_action_reviewers[0].capabilities
+    worker_caps = first.capabilities.async_subagents[0].capabilities
+    assert any(middleware is item for item in reviewer_caps.extra_middleware)
+    assert any(middleware is item for item in worker_caps.extra_middleware)
+    assert second == first
+
+
+def test_with_prompt_cache_subagents_covers_async_workers() -> None:
+    """Async-воркеры получают prompt caching в `extra_middleware` без дубля."""
+    middleware = PromptCacheMiddleware()
+    worker = AsyncSubAgentSpec(
+        name='subagent.data_analyst',
+        description='Аналитик.',
+        system_prompt='Ты аналитик.',
+        capabilities=AgentCapabilities(
+            todo_list=False,
+            filesystem_mode='none',
+            allow_user_mcp=False,
+        ),
+    )
+    spec = AgentSpec(
+        name='root',
+        system_prompt='Ты корневой.',
+        capabilities=AgentCapabilities(async_subagents=(worker,)),
+    )
+
+    updated = with_prompt_cache_subagents(spec, middleware)
+    again = with_prompt_cache_subagents(updated, middleware)
+
+    assert not any(middleware is item for item in updated.capabilities.extra_middleware)
+    worker_caps = updated.capabilities.async_subagents[0].capabilities
+    assert sum(middleware is item for item in worker_caps.extra_middleware) == 1
+    assert again.capabilities.async_subagents[0].capabilities.extra_middleware == worker_caps.extra_middleware
 
 
 def test_prompt_cache_helper_degrades_on_config_error(
@@ -157,13 +201,17 @@ def test_prompt_cache_helper_degrades_on_config_error(
     assert any(record.__dict__.get('event') == 'prompt_caching_disabled_misconfigured' for record in caplog.records)
 
 
-def test_composition_root_binds_prompt_caching_for_root_and_subagents() -> None:
-    """`build_agent_stack` кладёт middleware в deps и вложенные спеки саб-агентов."""
-    subagent = SubAgentSpec(name='helper', description='Вспомогательный', system_prompt='Ты помощник.')
+def test_composition_root_binds_prompt_caching_for_root_and_reviewers() -> None:
+    """`build_agent_stack` кладёт middleware в deps и вложенные спеки ревьюеров."""
+    reviewer = PreActionReviewerSpec(
+        name='action_reviewer',
+        description='Ревьюер действий.',
+        system_prompt='Ты ревьюер.',
+    )
     base = ASSISTANT_SPEC
     spec = base.model_copy(
         update={
-            'capabilities': base.capabilities.model_copy(update={'subagents': (subagent,)}),
+            'capabilities': base.capabilities.model_copy(update={'pre_action_reviewers': (reviewer,)}),
         }
     )
     container = build_test_container(registry=AgentRegistry([spec]))
@@ -172,6 +220,6 @@ def test_composition_root_binds_prompt_caching_for_root_and_subagents() -> None:
     assert any(isinstance(item, PromptCacheMiddleware) for item in deps.extra_middleware)
 
     registered = container.registry.get_spec(ASSISTANT_ID)
-    assert registered.capabilities.subagents
-    for child in registered.capabilities.subagents:
+    assert registered.capabilities.pre_action_reviewers
+    for child in registered.capabilities.pre_action_reviewers:
         assert any(isinstance(item, PromptCacheMiddleware) for item in child.capabilities.extra_middleware)

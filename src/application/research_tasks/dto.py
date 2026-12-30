@@ -8,9 +8,19 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from src.application.events import RunStatus
     from src.domain.research_task import ResearchTask, ResearchTaskStatus
 
-__all__ = ['CancelResearchTaskCommand', 'CreateResearchTaskCommand', 'ResearchTaskView']
+__all__ = ['CancelResearchTaskCommand', 'CreateResearchTaskCommand', 'ResearchOverview', 'ResearchTaskView']
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchOverview:
+    """Лёгкая сводка без вопроса и ссылок на скрытый разговор."""
+
+    title: str
+    status: ResearchTaskStatus
+    run_status: RunStatus | None = None
 
 
 @dataclass(frozen=True, slots=True)

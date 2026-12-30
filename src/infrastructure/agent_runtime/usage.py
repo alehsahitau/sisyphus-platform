@@ -1,17 +1,18 @@
-"""Run-scoped учёт токенов родителя и субагентов.
+"""Run-scoped учёт токенов родителя и вложенных графов (pre-action ревьюер).
 
-`UsageLedger` собирает usage-метаданные сообщений обоих графов в одном месте:
-ключ дедупликации — стабильный `message.id` либо хэш usage-метаданных, поэтому
-один и тот же ответ, пришедший потоком `messages`, снимком `values` или из
-состояния субагента, считается один раз. Токены раскладываются по бакетам
-`(provider, model)`; отдельно хранится root-часть родителя, по которой
+`UsageLedger` собирает usage-метаданные сообщений родителя и ревьюера в одном
+месте: ключ дедупликации — стабильный `message.id` либо хэш usage-метаданных,
+поэтому один и тот же ответ, пришедший потоком `messages`, снимком `values`
+или из состояния ревьюера, считается один раз. Токены раскладываются по
+бакетам `(provider, model)`; отдельно хранится root-часть родителя, по которой
 считается стоимость текущего запуска по тарифу `config/llm.toml`.
 
-Стоимость субагентов пока не включается в общий `cost_usd` запуска: бакеты и
-`price_hook` подготовлены для посубагентного расчёта, но при другом provider
-или model родителя тариф и итог не сходятся с уже существующей стоимостью
-родителя. Ограничение снимается отдельным изменением, когда появится единый
-контракт стоимости по бакетам.
+Стоимость ревьюера пока не включается в общий `cost_usd` запуска: бакеты и
+`price_hook` подготовлены для расчёта, но при другом provider или model
+родителя тариф и итог не сходятся с уже существующей стоимостью родителя.
+Ограничение снимается отдельным изменением, когда появится единый контракт
+стоимости по бакетам. Async-воркеры — отдельные durable-запуски: их usage
+агрегируется по `root_run_id`, а не прибавляется к строке родителя.
 """
 
 from __future__ import annotations
@@ -65,6 +66,100 @@ def usage_tokens(usage: Mapping[str, Any] | None) -> tuple[int, int, int] | None
     output_tokens = int(_first_value(usage, _USAGE_OUTPUT_KEYS) or 0)
     total = int(_first_value(usage, _USAGE_TOTAL_KEYS) or (input_tokens + output_tokens))
     return input_tokens, output_tokens, total
+
+
+def _optional_token_count(value: Any) -> int | None:
+    """Привести значение токенов к неотрицательному int либо вернуть `None`."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        parsed = int(value)
+    except TypeError, ValueError, OverflowError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def optional_usage_input_tokens(usage: Mapping[str, Any] | None) -> int | None:
+    """Вернуть достоверный положительный `input_tokens` либо `None` (неизвестно)."""
+    if not isinstance(usage, Mapping):
+        return None
+    raw = _first_value(usage, _USAGE_INPUT_KEYS)
+    count = _optional_token_count(raw)
+    return count if count is not None and count > 0 else None
+
+
+def _optional_cache_read_from_input_details(details: Any) -> int | None:
+    """Суммировать поля `*cache_read` из `input_token_details` при их наличии."""
+    if not isinstance(details, Mapping):
+        return None
+    found = False
+    total = 0
+    for key, value in details.items():
+        normalized = str(key).lower()
+        if normalized != 'cache_read' and not normalized.endswith('_cache_read'):
+            continue
+        parsed = _optional_token_count(value)
+        if parsed is not None:
+            total += parsed
+            found = True
+    return total if found else None
+
+
+def _sum_optional_fields(source: Mapping[str, Any], keys: tuple[str, ...]) -> tuple[int, bool]:
+    """Суммировать явно присутствующие неотрицательные целые поля."""
+    total = 0
+    found = False
+    for key in keys:
+        if key not in source:
+            continue
+        parsed = _optional_token_count(source.get(key))
+        if parsed is not None:
+            total += parsed
+            found = True
+    return total, found
+
+
+def optional_usage_cache_read_tokens(usage: Mapping[str, Any] | None) -> int | None:
+    """Вернуть `cache_read` при наличии поля провайдера; при отсутствии — `None`.
+
+    Отличает явный `0` (холодный кэш) от отсутствия телеметрии кэша (`None`).
+    """
+    if not isinstance(usage, Mapping):
+        return None
+    from_details = _optional_cache_read_from_input_details(usage.get('input_token_details'))
+    if from_details is not None:
+        return from_details
+    total, found = _sum_optional_fields(usage, ('cache_read_input_tokens', 'prompt_cache_hit_tokens', 'cache_read'))
+    for details_key in ('prompt_tokens_details', 'input_tokens_details'):
+        block = usage.get(details_key)
+        if isinstance(block, Mapping):
+            sub_total, sub_found = _sum_optional_fields(block, ('cached_tokens', 'cache_read'))
+            total += sub_total
+            found = found or sub_found
+    return total if found else None
+
+
+def _is_summarization_message(message: Any) -> bool:
+    """Проверить, относится ли сообщение к служебному вызову суммаризации."""
+    additional = getattr(message, 'additional_kwargs', None)
+    return isinstance(additional, Mapping) and bool(additional.get('lc_source') == 'summarization')
+
+
+def _is_summarization_source(source: Any) -> bool:
+    """Проверить, помечен ли источник записи как служебный вызов суммаризации."""
+    if source == 'summarization':
+        return True
+    return isinstance(source, tuple) and bool(source) and bool(source[0] == 'summarization')
+
+
+@dataclass(frozen=True, slots=True)
+class LatestContextUsage:
+    """Последняя достоверная оценка контекста корневой модели (не суммарный расход)."""
+
+    input_tokens: int | None
+    cache_read_tokens: int | None
+    provider: str
+    model: str
 
 
 def _token_count(value: Any) -> int:
@@ -260,6 +355,12 @@ class UsageLedger:
         self._root_input_tokens = 0
         self._root_output_tokens = 0
         self._root_total_tokens = 0
+        self._latest_root_context: LatestContextUsage | None = None
+
+    @property
+    def latest_root_context(self) -> LatestContextUsage | None:
+        """Последний достоверный снимок контекста корневой модели (без субагентов и seed)."""
+        return self._latest_root_context
 
     @property
     def input_tokens(self) -> int:
@@ -357,6 +458,16 @@ class UsageLedger:
             scope=scope,
             check_budget=True,
         )
+        if scope == 'root' and not _is_summarization_source(source) and not _is_summarization_message(message):
+            reliable_input = optional_usage_input_tokens(usage_map)
+            reliable_cache_read = optional_usage_cache_read_tokens(usage_map)
+            if reliable_input is not None or reliable_cache_read is not None:
+                self._latest_root_context = LatestContextUsage(
+                    input_tokens=reliable_input,
+                    cache_read_tokens=reliable_cache_read,
+                    provider=resolved_provider,
+                    model=resolved_model,
+                )
         return True
 
     def record_usage(  # noqa: PLR0913 - явные поля usage

@@ -33,7 +33,20 @@ from tests.unit.agent_core._fakes import ToolSupportingFakeModel
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-_TOOL = 'task_reviewer'
+_TOOL = 'screenable_lookup'
+_TASK_ID = 'reviewer_gate'
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Зарегистрировать тестовую задачу слоя: встроенных задач у платформы нет."""
+    question = BinaryQuestion(
+        id=_TASK_ID,
+        instructions='Нужен ли вызов?',
+        version='reviewer-gate.v1',
+    )
+    monkeypatch.setitem(screening_factory._TASK_TOOL_NAMES, _TASK_ID, frozenset({_TOOL}))
+    monkeypatch.setitem(screening_factory._TASK_QUESTIONS, _TASK_ID, (question,))
 
 
 def _enabled_config() -> ScreeningConfig:
@@ -41,7 +54,7 @@ def _enabled_config() -> ScreeningConfig:
     return ScreeningConfig(
         enabled=True,
         tasks={
-            'reviewer_gate': ScreeningTaskSection(
+            _TASK_ID: ScreeningTaskSection(
                 enabled=True,
                 accept_threshold=0.8,
                 calibration_id='reviewer-gate-cal-1',
@@ -100,10 +113,10 @@ def _tool_messages(state: dict[str, Any]) -> list[ToolMessage]:
 def _binding() -> tuple[ScreeningBinding, ScreeningRuntimePolicy, FakeScreeningModel]:
     """Собрать настоящий шлюз поверх fake-модели для прогрева графа."""
     task = ScreeningTaskDefinition(
-        task_id='reviewer_gate',
+        task_id=_TASK_ID,
         tool_names=frozenset({_TOOL}),
-        questions=(BinaryQuestion(id='reviewer_gate', instructions='Нужен ли ревьюер?', version='reviewer-gate.v1'),),
-        policy=ScreeningTaskPolicy(task_id='reviewer_gate', accept_threshold=0.8, calibration_id='cal-1'),
+        questions=(BinaryQuestion(id=_TASK_ID, instructions='Нужен ли ревьюер?', version='reviewer-gate.v1'),),
+        policy=ScreeningTaskPolicy(task_id=_TASK_ID, accept_threshold=0.8, calibration_id='cal-1'),
     )
     runtime = ScreeningRuntimePolicy(_enabled_config())
     model = FakeScreeningModel()
@@ -112,7 +125,7 @@ def _binding() -> tuple[ScreeningBinding, ScreeningRuntimePolicy, FakeScreeningM
         service=ScreeningService(deadline_s=0.5, max_questions=8, max_context_chars=4000),
         telemetry=ScreeningObserver(),
         runtime=runtime,
-        tasks={'reviewer_gate': task},
+        tasks={_TASK_ID: task},
         backend='fake',
     )
     return ScreeningBinding(port=gateway, monitored_tools=frozenset({_TOOL})), runtime, model
@@ -160,15 +173,15 @@ def test_monitored_tool_cannot_be_side_effect_or_hitl(monkeypatch: pytest.Monkey
     # Arrange: задача начинает наблюдать побочный инструмент.
     monkeypatch.setitem(
         screening_factory._TASK_TOOL_NAMES,
-        screening_factory.REVIEWER_GATE_TASK,
-        frozenset({'propose_memory_note'}),
+        _TASK_ID,
+        frozenset({'propose_support_issue'}),
     )
 
     # Act + Assert
     with pytest.raises(screening_factory.ScreeningSafetyConflict, match='побочный эффект'):
         screening_factory.build_screening(
             _enabled_config(),
-            side_effect_tools=('propose_memory_note',),
+            side_effect_tools=('propose_support_issue',),
             specs=(),
         )
 
@@ -247,8 +260,8 @@ def test_safety_conflict_degrades_to_disabled_with_error_log(
     _patch_config(monkeypatch, _enabled_config())
     monkeypatch.setitem(
         screening_factory._TASK_TOOL_NAMES,
-        screening_factory.REVIEWER_GATE_TASK,
-        frozenset({'propose_memory_note'}),
+        _TASK_ID,
+        frozenset({'propose_support_issue'}),
     )
     caplog.set_level(logging.WARNING)
 

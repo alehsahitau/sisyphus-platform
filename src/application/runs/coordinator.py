@@ -286,12 +286,25 @@ class RunCoordinator:
                 extra={'run_id': run_id, 'error_type': type(exc).__name__},
             )
 
-    async def claimable(self, *, limit: int = 10, max_active_per_user: int | None = None) -> list[str]:
-        """Вернуть запуски, которые worker может попытаться захватить (FIFO)."""
+    async def claimable(
+        self,
+        *,
+        limit: int = 10,
+        max_active_per_user: int | None = None,
+        max_running_subagent: int | None = None,
+        background_age_boost_after_sec: float = 120.0,
+        max_background_candidates: int | None = None,
+        prefer_foreground: bool = False,
+    ) -> list[str]:
+        """Вернуть запуски, которые worker может попытаться захватить (по приоритету)."""
         return await self._runs.list_claimable(
             now=self._clock(),
             limit=limit,
             max_active_per_user=max_active_per_user,
+            max_running_subagent=max_running_subagent,
+            background_age_boost_after_sec=background_age_boost_after_sec,
+            max_background_candidates=max_background_candidates,
+            prefer_foreground=prefer_foreground,
         )
 
     async def requeue(
@@ -324,6 +337,7 @@ class RunCoordinator:
         *,
         worker_id: str,
         max_active_per_user: int | None = None,
+        max_running_subagent: int | None = None,
     ) -> RunRecord | None:
         """Захватить запуск worker'ом (accepted/истёкший lease → running)."""
         now = self._clock()
@@ -334,6 +348,7 @@ class RunCoordinator:
             lease_seconds=self.lease_seconds,
             now=now,
             max_active_per_user=max_active_per_user,
+            max_running_subagent=max_running_subagent,
         )
         claim_latency_ms = max(0, int((time.monotonic() - claim_started) * 1000))
         if claimed is not None:
@@ -628,7 +643,7 @@ class RunCoordinator:
         return await self._runs.list_awaiting_before(cutoff=cutoff, limit=limit)
 
     async def delete_stale_inputs(self, *, cutoff: datetime, limit: int) -> int:
-        """Удалить входы незавершённых запусков старше `cutoff`."""
+        """Удалить входы терминальных запусков старше `cutoff`."""
         return await self._runs.delete_stale_inputs(cutoff=cutoff, limit=limit)
 
     async def last_seq(self, run_id: str) -> int:

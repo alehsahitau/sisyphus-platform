@@ -9,7 +9,6 @@ from src.agent_core import (
     AgentCapabilities,
     AgentRegistry,
     AgentSpec,
-    SubAgentSpec,
     build_agent,
     build_harness_profile,
 )
@@ -87,28 +86,6 @@ async def test_build_deep_agent_core_engine_and_isolation() -> None:
     assert 'write_file' not in bound_readonly
     assert 'execute' not in bound_readonly
     assert 'think' in bound_readonly
-
-    # Проверяем нативный режим саб-агентов (`subagent_mode='native'`) для `create_deep_agent`:
-    sub_model = _ToolSupportingFakeModel(messages=iter([AIMessage(content='sql ready')]))
-    parent_model = _ToolSupportingFakeModel(messages=iter([AIMessage(content='parent ready')]))
-    sub_spec = SubAgentSpec(
-        name='sql_worker',
-        description='Выполняет аналитические запросы.',
-        system_prompt='Ты SQL-агент.',
-        model_params={'model': 'qwen3:8b'},
-    )
-    parent_native_spec = AgentSpec(
-        name='orchestrator_native',
-        system_prompt='Ты оркестратор.',
-        capabilities=AgentCapabilities(
-            subagents=(sub_spec,),
-            subagent_mode='native',
-        ),
-    )
-    h_parent_native = await build_agent(parent_native_spec, model=parent_model, tracing=False)
-    assert h_parent_native.subagents == ('sql_worker',)
-    assert await h_parent_native.atext('запусти', session_id='s-native') == 'parent ready'
-    del sub_model
 
     # Проверяем AgentRegistry (регистрация, ACL, кэш, warmup):
     registry = AgentRegistry([spec_minimal, spec_readonly], default_agent='chat_agent')

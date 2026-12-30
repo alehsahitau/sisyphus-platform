@@ -8,12 +8,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ['MCPCallError', 'MCPCallResult', 'MCPClientError', 'MCPClientPort', 'MCPTimeoutError', 'MCPToolSpec']
+__all__ = [
+    'MCPCallError',
+    'MCPCallResult',
+    'MCPClientError',
+    'MCPClientPort',
+    'MCPContentKind',
+    'MCPTimeoutError',
+    'MCPToolSpec',
+]
+
+#: Тип сохранённого полезного содержимого ответа MCP.
+type MCPContentKind = Literal['text', 'json']
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,14 +47,23 @@ class MCPCallResult:
     """Нормализованный результат вызова MCP-инструмента.
 
     Attributes:
-        text: Текстовые блоки ответа (или сериализованный structured content).
+        text: Ограниченные текстовые блоки ответа (или сериализованный structured content).
         is_error: Сервер пометил результат как ошибку (`isError`).
-        structured: Структурированный ответ (`structuredContent`), если был.
+        structured: Ограниченный структурированный ответ (`structuredContent`), если был.
+        full_text: Санитизированный и отредактированный полный payload в пределах
+            жёсткого лимита байт для pass-by-reference больших read-only ответов
+            (скрыт из `repr`, чтобы не попадать в отладочный вывод).
+        full_text_truncated: Был ли исходный ответ сервера урезан на жёстком
+            пределе захвата байт до сохранения.
+        content_kind: Формат `full_text` (`text` или `json`).
     """
 
     text: str
     is_error: bool = False
     structured: dict[str, Any] | None = None
+    full_text: str | None = field(default=None, repr=False)
+    full_text_truncated: bool = False
+    content_kind: MCPContentKind = 'text'
 
 
 class MCPClientError(RuntimeError):

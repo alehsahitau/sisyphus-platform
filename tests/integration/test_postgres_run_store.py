@@ -20,7 +20,9 @@ from src.application.events import EventFactory, EventKind, RunStatus, RuntimeEv
 from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.dto import RunEventRecord, RunLease, RunRecord
 from src.application.runs.worker import RunWorker
+from src.application.secrets.dto import RunSecretRef
 from src.application.tasks import NullOutcomeSink, RunTaskHandler, RunTaskQueue, TaskLoop
+from src.domain.secrets_vault import SecretScope
 from src.infrastructure.persistence import (
     PostgresConversationRepository,
     PostgresRunEventStore,
@@ -356,6 +358,73 @@ def test_reconcile_stale_requeues_checkpoint_resume_once_on_postgres(
     assert status == RunStatus.ACCEPTED.value
     assert marker is True
     assert final_status == RunStatus.INTERRUPTED.value
+
+
+def test_reconcile_stale_requeue_preserves_secret_refs_on_postgres(
+    run_namespace: Any,
+    test_dsn: str,
+    pg_pool_factory: Callable[..., Awaitable[AsyncConnectionPool[Any]]],
+    cleanup_registry: Any,
+    selector_run: Callable[[Any], Any],
+) -> None:
+    """PostgreSQL: requeue в checkpoint-resume сохраняет `secret_refs` и вход; `interrupted` их удаляет."""
+    ns = run_namespace
+    prefix = ns.name('')
+    _register_cleanup(cleanup_registry, ns)
+    now = [_NOW]
+    secret_ref = RunSecretRef(secret_id='secret-1', scope=SecretScope.LLM_PROVIDER, binding_key='provider.openai')  # noqa: S106
+
+    async def _scenario() -> tuple[
+        str | None,
+        tuple[RunSecretRef, ...],
+        str | None,
+        tuple[RunSecretRef, ...],
+    ]:
+        fixture = await _open(pg_pool_factory, clock=lambda: now[0])
+        try:
+            run = await fixture.coordinator.accept(
+                conversation_id=f'{prefix}conv-refs',
+                thread_id=f'{prefix}conv-refs',
+                user_id=f'{prefix}user',
+                agent_id='agent',
+                run_id=f'{prefix}retry-refs',
+            )
+            await fixture.coordinator.save_input(
+                run_id=run.run_id,
+                prompt='Разбери задачу',
+                secret_refs=(secret_ref,),
+            )
+            await fixture.coordinator.claim(run.run_id, worker_id='worker-a')
+            now[0] = _NOW + timedelta(seconds=31)
+            assert await fixture.coordinator.reconcile_stale() == 1
+            requeued_prompt = await fixture.coordinator.input_for(run.run_id)
+            requeued_secrets = await fixture.coordinator.secret_refs_for(run.run_id)
+
+            await fixture.coordinator.claim(run.run_id, worker_id='worker-b')
+            now[0] = _NOW + timedelta(seconds=62)
+            assert await fixture.coordinator.reconcile_stale() == 1
+            interrupted_prompt = await fixture.coordinator.input_for(run.run_id)
+            interrupted_secrets = await fixture.coordinator.secret_refs_for(run.run_id)
+            return (
+                requeued_prompt,
+                requeued_secrets,
+                interrupted_prompt,
+                interrupted_secrets,
+            )
+        finally:
+            await fixture.pool.close()
+
+    (
+        requeued_prompt,
+        requeued_secrets,
+        interrupted_prompt,
+        interrupted_secrets,
+    ) = selector_run(_scenario())
+
+    assert requeued_prompt == 'Разбери задачу'
+    assert requeued_secrets == (secret_ref,)
+    assert interrupted_prompt is None
+    assert interrupted_secrets == ()
 
 
 def test_container_binds_postgres_run_store_when_database_available(
@@ -1141,49 +1210,74 @@ def test_delete_stale_inputs_honours_limit(
     cleanup_registry: Any,
     selector_run: Callable[[Any], Any],
 ) -> None:
-    """Batch-очистка входов не удаляет больше `limit` строк за вызов."""
+    """Batch-очистка удаляет входы терминальных запусков с `limit` и не трогает незавершённые."""
     ns = run_namespace
     prefix = ns.name('')
     _register_cleanup(cleanup_registry, ns)
 
-    async def _scenario() -> tuple[int, int]:
+    async def _scenario() -> tuple[int, int, int, int]:
         fixture = await _open(pg_pool_factory)
         now = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
         try:
             runs = PostgresRunRepository(pool=fixture.pool)
             for index in range(3):
-                run_id = f'{prefix}stale-{index}'
+                run_id = f'{prefix}stale-term-{index}'
                 await runs.create(
                     RunRecord(
                         run_id=run_id,
-                        conversation_id=f'{prefix}stale-conv-{index}',
-                        thread_id=f'{prefix}stale-thread-{index}',
+                        conversation_id=f'{prefix}stale-term-conv-{index}',
+                        thread_id=f'{prefix}stale-term-thread-{index}',
                         user_id=f'{prefix}user',
                         agent_id='agent',
-                        status=RunStatus.ACCEPTED,
+                        status=RunStatus.COMPLETED,
                         created_at=now - timedelta(hours=3),
                         updated_at=now - timedelta(hours=3),
                     )
                 )
                 await runs.save_input(
                     run_id=run_id,
-                    prompt='старый ход',
+                    prompt='старый терминальный ход',
+                    now=now - timedelta(hours=3) + timedelta(minutes=index),
+                )
+            for status in (RunStatus.ACCEPTED, RunStatus.RUNNING, RunStatus.AWAITING_DECISION):
+                run_id = f'{prefix}stale-live-{status.value}'
+                await runs.create(
+                    RunRecord(
+                        run_id=run_id,
+                        conversation_id=f'{prefix}stale-live-conv-{status.value}',
+                        thread_id=f'{prefix}stale-live-thread-{status.value}',
+                        user_id=f'{prefix}user',
+                        agent_id='agent',
+                        status=status,
+                        created_at=now - timedelta(hours=3),
+                        updated_at=now - timedelta(hours=3),
+                    )
+                )
+                await runs.save_input(
+                    run_id=run_id,
+                    prompt='активный ход',
                     now=now - timedelta(hours=3),
                 )
-            removed = await runs.delete_stale_inputs(cutoff=now - timedelta(hours=1), limit=2)
+            removed_first = await runs.delete_stale_inputs(cutoff=now - timedelta(hours=1), limit=2)
             async with fixture.pool.connection() as conn, conn.cursor() as cur:
                 await cur.execute(
                     'SELECT count(*) AS n FROM app.run_inputs WHERE run_id LIKE %s',
-                    (f'{prefix}stale-%',),
+                    (f'{prefix}stale-term-%',),
                 )
-                left = int((await cur.fetchone())['n'])
-            return removed, left
+                left_term = int((await cur.fetchone())['n'])
+                await cur.execute(
+                    'SELECT count(*) AS n FROM app.run_inputs WHERE run_id LIKE %s',
+                    (f'{prefix}stale-live-%',),
+                )
+                left_live = int((await cur.fetchone())['n'])
+            removed_second = await runs.delete_stale_inputs(cutoff=now - timedelta(hours=1), limit=10)
+            return removed_first, left_term, removed_second, left_live
         finally:
             await fixture.pool.close()
 
-    removed, left = selector_run(_scenario())
+    removed_first, left_term, removed_second, left_live = selector_run(_scenario())
 
-    assert (removed, left) == (2, 1)
+    assert (removed_first, left_term, removed_second, left_live) == (2, 1, 1, 3)
 
 
 def test_reconcile_deletes_inputs_only_inside_seven_day_window(

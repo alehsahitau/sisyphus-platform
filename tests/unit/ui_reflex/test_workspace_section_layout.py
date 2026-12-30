@@ -24,6 +24,7 @@ from src.ui_reflex.workspace.components import (
     _memory_content,
     _run_row,
 )
+from src.ui_reflex.workspace.components.history import _decision_section_label
 from src.ui_reflex.workspace.components.memory import _inbox_row
 from src.ui_reflex.workspace.components.memory_history import _diff_line
 from src.ui_reflex.workspace.components.memory_skills import _skill_form
@@ -431,3 +432,32 @@ def test_memory_diff_line_preserves_signs_and_wraps_long_lines() -> None:
     assert '+длинная строка' in markup
     assert '["whiteSpace"] : "pre-wrap"' in markup
     assert '["overflowWrap"] : "anywhere"' in markup
+
+
+def _switch_branch(js_expr: str, case_key: str | None) -> str:
+    """Извлечь тело конкретной ветки `case` или `default` из `rx.match`-выражения."""
+    marker = 'default:' if case_key is None else f'case JSON.stringify("{case_key}"):'
+    assert marker in js_expr, (marker, js_expr)
+    tail = js_expr.split(marker, maxsplit=1)[1]
+    return tail.split('break;', maxsplit=1)[0]
+
+
+def test_decision_row_maps_technical_decision_section_keys() -> None:
+    """В «Истории» каждая ветка `rx.match` ведёт к своему ключу каталога, не путая подписи."""
+    for section, key in (
+        ('mcp_tool', 'workspace.decision.kind.mcp_tool'),
+        ('support_issue', 'workspace.decision.kind.support_issue'),
+    ):
+        item = {**_decision_item(), 'section': section}
+        expr = str(_decision_section_label(item)._js_expr)
+        branch = _switch_branch(expr, section)
+        assert f'["{key}"]' in branch, (section, key, branch)
+        assert key in _markup(_decision_row(item)), section
+
+    unknown_expr = str(_decision_section_label({**_decision_item(), 'section': 'custom_section'})._js_expr)
+    default_branch = _switch_branch(unknown_expr, None)
+    assert '"custom_section"' in default_branch
+
+    empty_expr = str(_decision_section_label({**_decision_item(), 'section': ''})._js_expr)
+    assert empty_expr.startswith('(true ? ')
+    assert 'workspace.placeholder.unknown_title' not in empty_expr

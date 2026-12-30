@@ -12,9 +12,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.agent_core.agents.settings import AgentRuntimeConfig, CapabilityDefaults
+from src.agent_core.agents.settings import (
+    AgentCapabilities,
+    AgentRuntimeConfig,
+    AgentSpec,
+    CapabilityDefaults,
+    PreActionReviewerSpec,
+)
 from src.agent_core.registry import AgentRegistry
-from src.agent_core.registry.specs import DEFAULT_PRODUCT_SPECS, SUPPORT_ASSISTANT_SPEC
+from src.agent_core.registry.specs import DEFAULT_PRODUCT_SPECS, SUPPORT_ASSISTANT_SPEC, _inject_side_effect_tools
 from src.application.support.constants import SUPPORT_AGENT_ID
 from src.bootstrap.factories.mcp import with_required_tools
 from src.bootstrap.tools.tool_bundles import BUNDLES, FILE_MEMORY_BUNDLES
@@ -34,6 +40,27 @@ def test_container_product_specs_keep_injected_side_effect_tools() -> None:
     for product_spec in DEFAULT_PRODUCT_SPECS:
         registered = container.registry.get_spec(product_spec.name)
         assert expected <= set(registered.capabilities.side_effect_tools), registered.name
+
+
+def test_reviewer_receives_injected_side_effect_tools() -> None:
+    """Инъекция рекурсивна: валидатор ревьюера видит тот же набор, что и родитель."""
+    reviewer = PreActionReviewerSpec(
+        name='action_reviewer',
+        description='Ревьюер действий.',
+        system_prompt='Ты ревьюер.',
+        capabilities=AgentCapabilities(),
+    )
+    spec = AgentSpec(
+        name='reviewer_injection_probe',
+        system_prompt='Ты агент.',
+        capabilities=AgentCapabilities(pre_action_reviewers=(reviewer,)),
+    )
+
+    injected = _inject_side_effect_tools(spec, frozenset(side_effect_tool_names()))
+
+    assert set(side_effect_tool_names()) <= set(
+        injected.capabilities.pre_action_reviewers[0].capabilities.side_effect_tools
+    )
 
 
 def test_retryable_side_effect_rejected_for_mounted_spec() -> None:

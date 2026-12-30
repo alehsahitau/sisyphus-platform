@@ -2,39 +2,71 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from tests.support.storage.notifications_store import InMemoryNotificationRepository
 
-from src.application.errors import BusyError, InvalidCommandError, NotFoundError, VersionConflictError
+from src.application.errors import (
+    BusyError,
+    InvalidCommandError,
+    NotFoundError,
+    OperationInProgressError,
+    TooManyAttemptsError,
+    VersionConflictError,
+)
 from src.application.events import RunStatus
 from src.application.memory_workspace.dto import MemoryCurationRequestResult
 from src.application.notifications.service import NotificationPolicy, NotificationService
 from src.application.triggers import (
     CreateTriggerCommand,
+    FireTriggerWebhookUseCase,
     ListTriggersCommand,
     ToggleTriggerCommand,
     TriggerDispatcher,
     TriggerScheduler,
+    TriggerWebhookCommand,
     UpdateTriggerCommand,
     UserTriggerService,
+    webhook_conversation_id,
+    webhook_trigger_run_id,
+    webhook_turn_idempotency_key,
 )
 from src.domain.notification import NotificationArtifactType, NotificationKind
+from src.domain.schedule import ScheduleError, validate_timezone
 from src.domain.trigger import (
     TriggerFireState,
     TriggerKind,
+    TriggerPayload,
     TriggerRun,
     TriggerRunStatus,
     TriggerRunSync,
     TriggerScheduleType,
     UserTrigger,
+    WebhookReservation,
+    WebhookReservationKind,
+    local_day_bounds,
+    webhook_budget_skip_run_id,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
 NOW = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+
+
+def _is_webhook_eligible(trigger: UserTrigger) -> bool:
+    if trigger.kind is not TriggerKind.AGENT_PROMPT or not trigger.enabled:
+        return False
+    try:
+        parsed = TriggerPayload.parse(trigger.kind, trigger.payload, schedule_type=trigger.schedule_type)
+    except ValueError:
+        return False
+    return parsed.webhook_enabled
 
 
 class FakeTriggerRepository:
@@ -47,6 +79,7 @@ class FakeTriggerRepository:
         self.completed_runs: list[tuple[str, datetime]] = []
         self.windows: list[tuple[str, datetime, datetime]] = []
         self.claim_calls: list[tuple[datetime, int]] = []
+        self._trigger_locks: dict[str, asyncio.Lock] = {}
         self.force_count: int | None = None
 
     async def create(self, trigger: UserTrigger) -> UserTrigger:
@@ -128,6 +161,206 @@ class FakeTriggerRepository:
                 return existing, False
         self.runs.append(run)
         return run, True
+
+    async def get_run(self, *, trigger_id: str, trigger_run_id: str) -> TriggerRun | None:
+        for existing in self.runs:
+            if existing.trigger_id == trigger_id and existing.trigger_run_id == trigger_run_id:
+                return existing
+        return None
+
+    def _reserve_existing_webhook_run(
+        self,
+        *,
+        trigger: UserTrigger,
+        existing_idx: int,
+        retryable_failure_codes: Collection[str],
+        lease_timeout_seconds: float,
+        now: datetime,
+    ) -> WebhookReservation:
+        existing = self.runs[existing_idx]
+        terminal = {TriggerRunStatus.COMPLETED, TriggerRunStatus.AWAITING_DECISION}
+        if existing.run_id is not None or existing.status in terminal:
+            return WebhookReservation(kind=WebhookReservationKind.DUPLICATE, trigger=trigger, run=existing)
+        can_reclaim = existing.status is TriggerRunStatus.DEFERRED or (
+            existing.status is TriggerRunStatus.FAILED and existing.error_code in retryable_failure_codes
+        )
+        if existing.status is TriggerRunStatus.STARTED:
+            if existing.updated_at is not None and (now - existing.updated_at).total_seconds() < lease_timeout_seconds:
+                return WebhookReservation(kind=WebhookReservationKind.IN_PROGRESS, trigger=trigger, run=existing)
+            can_reclaim = True
+        if not can_reclaim:
+            return WebhookReservation(kind=WebhookReservationKind.DUPLICATE, trigger=trigger, run=existing)
+        lease_at = (
+            now
+            if existing.updated_at is None or now > existing.updated_at
+            else existing.updated_at + timedelta(microseconds=1)
+        )
+        claimed = replace(
+            existing,
+            status=TriggerRunStatus.STARTED,
+            error_code='dispatch_in_progress',
+            updated_at=lease_at,
+        )
+        self.runs[existing_idx] = claimed
+        return WebhookReservation(kind=WebhookReservationKind.DISPATCH, trigger=trigger, run=claimed)
+
+    async def reserve_webhook_run(
+        self,
+        *,
+        user_id: str,
+        trigger_id: str,
+        trigger_run_id: str,
+        scheduled_for: datetime,
+        retryable_failure_codes: Collection[str],
+        lease_timeout_seconds: float,
+        now: datetime,
+    ) -> WebhookReservation:
+        lock = self._trigger_locks.setdefault(trigger_id, asyncio.Lock())
+        async with lock:
+            trigger = self.triggers.get(trigger_id)
+            if trigger is None or trigger.user_id != user_id:
+                return WebhookReservation(kind=WebhookReservationKind.NOT_FOUND)
+            if not _is_webhook_eligible(trigger):
+                return WebhookReservation(kind=WebhookReservationKind.INELIGIBLE, trigger=trigger)
+
+            existing_idx = next(
+                (
+                    idx
+                    for idx, item in enumerate(self.runs)
+                    if item.trigger_id == trigger.trigger_id and item.trigger_run_id == trigger_run_id
+                ),
+                None,
+            )
+            if existing_idx is not None:
+                return self._reserve_existing_webhook_run(
+                    trigger=trigger,
+                    existing_idx=existing_idx,
+                    retryable_failure_codes=retryable_failure_codes,
+                    lease_timeout_seconds=lease_timeout_seconds,
+                    now=now,
+                )
+
+            day_start, day_end = local_day_bounds(now, trigger.timezone)
+            try:
+                local_date = now.astimezone(validate_timezone(trigger.timezone)).date().isoformat()
+            except ScheduleError:
+                local_date = now.astimezone(UTC).date().isoformat()
+            used_today = await self.count_runs_between(trigger_id=trigger.trigger_id, start=day_start, end=day_end)
+            if used_today >= trigger.max_runs_per_day:
+                skip_id = webhook_budget_skip_run_id(trigger.trigger_id, local_date)
+                existing_skip = next((item for item in self.runs if item.trigger_run_id == skip_id), None)
+                if existing_skip is not None:
+                    return WebhookReservation(
+                        kind=WebhookReservationKind.BUDGET_EXHAUSTED,
+                        trigger=trigger,
+                        run=existing_skip,
+                        skip_recorded=False,
+                        local_date=local_date,
+                    )
+                skip_time = scheduled_for
+                while any(
+                    item.trigger_id == trigger.trigger_id and item.scheduled_for == skip_time for item in self.runs
+                ):
+                    skip_time = skip_time + timedelta(microseconds=1)
+                skip_run = TriggerRun(
+                    trigger_run_id=skip_id,
+                    trigger_id=trigger.trigger_id,
+                    user_id=trigger.user_id,
+                    scheduled_for=skip_time,
+                    status=TriggerRunStatus.SKIPPED_BUDGET,
+                    error_code='daily_budget_exhausted',
+                    created_at=now,
+                    updated_at=now,
+                )
+                self.runs.append(skip_run)
+                self.triggers[trigger.trigger_id] = replace(
+                    trigger,
+                    last_status=TriggerRunStatus.SKIPPED_BUDGET.value,
+                    updated_at=now,
+                )
+                return WebhookReservation(
+                    kind=WebhookReservationKind.BUDGET_EXHAUSTED,
+                    trigger=trigger,
+                    run=skip_run,
+                    skip_recorded=True,
+                    local_date=local_date,
+                )
+
+            slot = scheduled_for
+            while any(item.trigger_id == trigger.trigger_id and item.scheduled_for == slot for item in self.runs):
+                slot = slot + timedelta(microseconds=1)
+            stored = TriggerRun(
+                trigger_run_id=trigger_run_id,
+                trigger_id=trigger.trigger_id,
+                user_id=trigger.user_id,
+                scheduled_for=slot,
+                status=TriggerRunStatus.STARTED,
+                error_code='dispatch_in_progress',
+                created_at=now,
+                updated_at=now,
+            )
+            self.runs.append(stored)
+            return WebhookReservation(
+                kind=WebhookReservationKind.DISPATCH,
+                trigger=trigger,
+                run=stored,
+                local_date=local_date,
+            )
+
+    async def record_webhook_dispatch_result(  # noqa: PLR0913 - зеркало PG-контракта
+        self,
+        *,
+        trigger_run_id: str,
+        trigger_id: str,
+        expected_updated_at: datetime,
+        status: TriggerRunStatus,
+        error_code: str | None,
+        run_id: str | None,
+        last_status: str,
+        failure_delta: int,
+        reset_failures: bool,
+        failure_threshold: int,
+        now: datetime,
+    ) -> TriggerFireState | None:
+        lock = self._trigger_locks.setdefault(trigger_id, asyncio.Lock())
+        async with lock:
+            run_index = next((i for i, item in enumerate(self.runs) if item.trigger_run_id == trigger_run_id), None)
+            trigger = self.triggers.get(trigger_id)
+            if run_index is None or trigger is None:
+                return None
+            existing = self.runs[run_index]
+            if (
+                existing.trigger_id != trigger_id
+                or existing.status is not TriggerRunStatus.STARTED
+                or existing.run_id is not None
+                or existing.updated_at != expected_updated_at
+            ):
+                return None
+            self.runs[run_index] = replace(
+                existing,
+                status=status,
+                error_code=error_code,
+                run_id=run_id or existing.run_id,
+                updated_at=now,
+            )
+            failures = 0 if reset_failures else trigger.consecutive_failures + max(0, failure_delta)
+            enabled = trigger.enabled
+            if failure_delta > 0 and failures >= failure_threshold:
+                enabled = False
+            updated = replace(
+                trigger,
+                last_status=last_status,
+                consecutive_failures=failures,
+                enabled=enabled,
+                updated_at=now,
+            )
+            self.triggers[trigger_id] = updated
+            return TriggerFireState(
+                trigger_id=trigger_id,
+                user_id=updated.user_id,
+                consecutive_failures=failures,
+                enabled=enabled,
+            )
 
     async def record_dispatch_result(  # noqa: PLR0913 - контракт порта
         self,
@@ -864,3 +1097,416 @@ async def test_duplicate_scheduled_for_is_not_dispatched_twice() -> None:
     assert accept.commands == []
     assert repository.triggers['trg_1'].next_fire_at == datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
     assert repository.runs[0].trigger_run_id == 'trun_existing'
+
+
+def _webhook_trigger(**overrides: Any) -> UserTrigger:
+    """Собрать допустимый `agent_prompt`-триггер с явным `webhook_enabled=True`."""
+    payload = {
+        'agent_id': 'assistant',
+        'prompt_template': 'Сводка {date} для {trigger_name}',
+        'attached_skill_slugs': ['structured-plan'],
+        'conversation_mode': 'dedicated',
+        'webhook_enabled': True,
+    }
+    defaults: dict[str, Any] = {
+        'payload': payload,
+        'next_fire_at': NOW + timedelta(hours=3),
+    }
+    defaults.update(overrides)
+    return _trigger(**defaults)
+
+
+def _webhook_use_case(
+    repository: FakeTriggerRepository,
+    *,
+    accept: FakeAcceptTurn | None = None,
+    notifications: NotificationService | None = None,
+    clock: Any = None,
+    dispatch_lease_seconds: float = 30.0,
+) -> FireTriggerWebhookUseCase:
+    dispatcher = TriggerDispatcher(accept_turn=cast('Any', accept or FakeAcceptTurn()))
+    return FireTriggerWebhookUseCase(
+        repository=cast('Any', repository),
+        dispatcher=dispatcher,
+        notifications=notifications,
+        clock=clock or (lambda: NOW),
+        dispatch_lease_seconds=dispatch_lease_seconds,
+    )
+
+
+async def test_webhook_opt_in_payload_validation() -> None:
+    """Флаг `webhook_enabled` принимается только у `agent_prompt` и строго как bool."""
+    repository = FakeTriggerRepository()
+    service = UserTriggerService(repository=cast('Any', repository), clock=lambda: NOW)
+
+    created = await service.create(
+        CreateTriggerCommand(
+            user_id='user-a',
+            name='Inbound Digest',
+            kind=TriggerKind.AGENT_PROMPT,
+            schedule_type=TriggerScheduleType.CRON,
+            cron_expr='0 9 * * *',
+            payload={
+                'agent_id': 'assistant',
+                'prompt_template': 'Дайджест {date}',
+                'webhook_enabled': True,
+            },
+        )
+    )
+    assert created.payload['webhook_enabled'] is True
+
+    default_trigger = await service.create(
+        CreateTriggerCommand(
+            user_id='user-a',
+            name='Scheduled Only',
+            kind=TriggerKind.AGENT_PROMPT,
+            schedule_type=TriggerScheduleType.CRON,
+            cron_expr='0 10 * * *',
+            payload={'agent_id': 'assistant', 'prompt_template': 'Дайджест {date}'},
+        )
+    )
+    assert 'webhook_enabled' not in default_trigger.payload
+
+    with pytest.raises(InvalidCommandError):
+        await service.create(
+            CreateTriggerCommand(
+                user_id='user-a',
+                name='Bad Type',
+                kind=TriggerKind.AGENT_PROMPT,
+                schedule_type=TriggerScheduleType.CRON,
+                cron_expr='0 11 * * *',
+                payload={'agent_id': 'assistant', 'prompt_template': 'Ок', 'webhook_enabled': 'true'},
+            )
+        )
+
+    with pytest.raises(InvalidCommandError):
+        await service.create(
+            CreateTriggerCommand(
+                user_id='user-a',
+                name='Wrong Kind',
+                kind=TriggerKind.MEMORY_CURATION,
+                schedule_type=TriggerScheduleType.CRON,
+                cron_expr='0 12 * * *',
+                payload={'webhook_enabled': True},
+            )
+        )
+
+
+async def test_webhook_fires_eligible_agent_prompt_preserves_schedule_and_suppresses_duplicates() -> None:
+    """Webhook запускает разрешённый `agent_prompt`, не трогает расписание/last_fired_at и подавляет дубликат."""
+    repository = FakeTriggerRepository()
+    scheduled_next = NOW + timedelta(hours=6)
+    previous_fired = NOW - timedelta(hours=2)
+    repository.triggers['trg_1'] = _webhook_trigger(
+        max_runs_per_day=1,
+        next_fire_at=scheduled_next,
+        last_fired_at=previous_fired,
+    )
+    accept = FakeAcceptTurn()
+    use_case = _webhook_use_case(repository, accept=accept)
+
+    first = await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_1', event_id='evt-100'))
+    assert first.duplicate is False
+    assert first.status == TriggerRunStatus.STARTED.value
+    assert first.run_id == 'run-1'
+    assert first.trigger_run_id == webhook_trigger_run_id('trg_1', 'evt-100')
+    assert len(accept.commands) == 1
+    command = accept.commands[0]
+    assert command.user_id == 'user-a'
+    assert command.user_role == 'user'
+    assert command.execution_class == 'scheduled'
+    assert command.modes == {'agent': 'assistant'}
+    assert command.prompt == 'Сводка 2026-01-01 для Morning\n\nAttached skills: structured-plan'
+    assert command.idempotency_key == webhook_turn_idempotency_key('trg_1', 'evt-100')
+    # Расписание и last_fired_at (окно debounce event-триггеров) не перезаписываются webhook-вызовом.
+    assert repository.triggers['trg_1'].next_fire_at == scheduled_next
+    assert repository.triggers['trg_1'].last_fired_at == previous_fired
+
+    # Повтор того же event_id подавляется даже при исчерпанной суточной квоте (max_runs_per_day=1).
+    second = await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_1', event_id='evt-100'))
+    assert second.duplicate is True
+    assert second.run_id == 'run-1'
+    assert second.trigger_run_id == first.trigger_run_id
+    assert len(accept.commands) == 1
+
+
+async def test_webhook_crash_recovery_reclaims_expired_lease_with_deterministic_conversation_and_cas() -> None:
+    """После сбоя между резервом и записью исхода повтор по истечении аренды передиспетчеризует без дубля."""
+    repository = FakeTriggerRepository()
+    repository.triggers['trg_new'] = _webhook_trigger(
+        trigger_id='trg_new',
+        payload={
+            'agent_id': 'assistant',
+            'prompt_template': 'Сводка {date} для {trigger_name}',
+            'attached_skill_slugs': [],
+            'conversation_mode': 'new',
+            'webhook_enabled': True,
+        },
+        max_runs_per_day=1,
+    )
+    current_time = [NOW]
+
+    # Имитируем падение процесса сразу после reserve_webhook_run (status=started, run_id=None).
+    orphaned_at = NOW - timedelta(hours=1)
+    stale_run = TriggerRun(
+        trigger_run_id=webhook_trigger_run_id('trg_new', 'evt-crash'),
+        trigger_id='trg_new',
+        user_id='user-a',
+        scheduled_for=orphaned_at,
+        run_id=None,
+        status=TriggerRunStatus.STARTED,
+        error_code='dispatch_in_progress',
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    repository.runs.append(stale_run)
+
+    accept = FakeAcceptTurn()
+    use_case = _webhook_use_case(repository, accept=accept, clock=lambda: current_time[0], dispatch_lease_seconds=30.0)
+
+    # Пока аренда не истекла (<30s), повтор честно сообщает 409 operation_in_progress.
+    current_time[0] = NOW + timedelta(seconds=10)
+    with pytest.raises(OperationInProgressError):
+        await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_new', event_id='evt-crash'))
+    assert accept.commands == []
+
+    # После истечения аренды повтор перехватывает аренду и запускает с детерминированным conversation_id и scheduled_for.
+    current_time[0] = NOW + timedelta(seconds=31)
+    recovered = await use_case.execute(
+        TriggerWebhookCommand(user_id='user-a', trigger_id='trg_new', event_id='evt-crash')
+    )
+    assert recovered.duplicate is False
+    assert recovered.status == TriggerRunStatus.STARTED.value
+    assert recovered.run_id == 'run-1'
+    assert recovered.scheduled_for == orphaned_at
+    assert len(accept.commands) == 1
+    cmd = accept.commands[0]
+    assert cmd.conversation_id == webhook_conversation_id('trg_new', 'evt-crash')
+    assert cmd.thread_id == cmd.conversation_id
+    assert cmd.idempotency_key == webhook_turn_idempotency_key('trg_new', 'evt-crash')
+
+    # Проснувшийся «зависший» воркер со старой меткой updated_at не может затереть run_id и счётчик ошибок.
+    stale_cas = await repository.record_webhook_dispatch_result(
+        trigger_run_id=stale_run.trigger_run_id,
+        trigger_id='trg_new',
+        expected_updated_at=NOW,
+        status=TriggerRunStatus.FAILED,
+        error_code='dispatch_failed',
+        run_id=None,
+        last_status='failed',
+        failure_delta=1,
+        reset_failures=False,
+        failure_threshold=5,
+        now=NOW + timedelta(seconds=32),
+    )
+    assert stale_cas is None
+    assert repository.runs[0].run_id == 'run-1'
+    assert repository.triggers['trg_new'].consecutive_failures == 0
+
+    # Дальнейший повтор — дубликат с тем же run_id.
+    dup = await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_new', event_id='evt-crash'))
+    assert dup.duplicate is True
+    assert dup.run_id == 'run-1'
+    assert len(accept.commands) == 1
+
+
+async def test_webhook_parallel_distinct_events_enforce_daily_budget_atomically() -> None:
+    """N параллельных разных `event_id` при остатке квоты 1 запускают ровно один run и одну строку skip."""
+    repository = FakeTriggerRepository()
+    scheduled_next = NOW + timedelta(hours=4)
+    previous_fired = NOW - timedelta(hours=1)
+    repository.triggers['trg_1'] = _webhook_trigger(
+        max_runs_per_day=1,
+        next_fire_at=scheduled_next,
+        last_fired_at=previous_fired,
+    )
+
+    class _YieldingAccept(FakeAcceptTurn):
+        async def execute(self, command: Any) -> SimpleNamespace:
+            await asyncio.sleep(0)
+            return await super().execute(command)
+
+    accept = _YieldingAccept()
+    notifications, store = _notifications()
+    use_case = _webhook_use_case(repository, accept=accept, notifications=notifications)
+
+    outcomes = await asyncio.gather(
+        *(
+            use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_1', event_id=f'evt-par-{idx}'))
+            for idx in range(6)
+        ),
+        return_exceptions=True,
+    )
+    succeeded = [item for item in outcomes if not isinstance(item, BaseException)]
+    rejected = [item for item in outcomes if isinstance(item, TooManyAttemptsError)]
+    assert len(succeeded) == 1
+    assert len(rejected) == 5
+    assert len(accept.commands) == 1
+    skip_runs = [run for run in repository.runs if run.status is TriggerRunStatus.SKIPPED_BUDGET]
+    assert len(skip_runs) == 1
+    assert skip_runs[0].trigger_run_id == webhook_budget_skip_run_id('trg_1', '2026-01-01')
+    assert repository.triggers['trg_1'].next_fire_at == scheduled_next
+    assert repository.triggers['trg_1'].last_fired_at == previous_fired
+    listed = await store.list_for_user(user_id='user-a', limit=10)
+    assert [item.kind for item in listed] == [NotificationKind.TRIGGER_BUDGET_EXHAUSTED]
+
+
+async def test_webhook_rejects_foreign_ineligible_and_paused_triggers() -> None:
+    """Чужой триггер — 404; не-`agent_prompt`, без opt-in или на паузе — отказ без запуска."""
+    repository = FakeTriggerRepository()
+    repository.triggers['trg_other'] = _webhook_trigger(trigger_id='trg_other', user_id='user-b')
+    repository.triggers['trg_no_opt_in'] = _trigger(trigger_id='trg_no_opt_in')
+    repository.triggers['trg_memory'] = _trigger(trigger_id='trg_memory', kind=TriggerKind.MEMORY_CURATION, payload={})
+    repository.triggers['trg_paused'] = _webhook_trigger(trigger_id='trg_paused', enabled=False)
+    accept = FakeAcceptTurn()
+    use_case = _webhook_use_case(repository, accept=accept)
+
+    with pytest.raises(NotFoundError):
+        await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_other', event_id='evt-1'))
+
+    with pytest.raises(NotFoundError):
+        await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_missing', event_id='evt-1'))
+
+    with pytest.raises(InvalidCommandError) as no_opt_in:
+        await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_no_opt_in', event_id='evt-1'))
+    assert no_opt_in.value.details['reason'] == 'webhook_not_enabled'
+
+    with pytest.raises(InvalidCommandError) as wrong_kind:
+        await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_memory', event_id='evt-1'))
+    assert wrong_kind.value.details['reason'] == 'unsupported_trigger_kind'
+
+    with pytest.raises(InvalidCommandError) as paused:
+        await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_paused', event_id='evt-1'))
+    assert paused.value.details['reason'] == 'trigger_paused'
+
+    assert accept.commands == []
+
+
+async def test_webhook_enforces_daily_budget_timezone_and_notifies_once_per_day() -> None:
+    """Суточная квота считается в часовом поясе триггера и создаёт одну skip-строку и одно уведомление в день."""
+    repository = FakeTriggerRepository()
+    scheduled_next = NOW + timedelta(hours=5)
+    previous_fired = NOW - timedelta(hours=3)
+    repository.triggers['trg_1'] = _webhook_trigger(
+        max_runs_per_day=1,
+        timezone='Europe/Moscow',
+        next_fire_at=scheduled_next,
+        last_fired_at=previous_fired,
+    )
+    notifications, notification_repo = _notifications()
+    current_time = [datetime(2026, 1, 1, 20, 30, tzinfo=UTC)]  # 23:30 MSK
+    accept = FakeAcceptTurn()
+    use_case = _webhook_use_case(repository, accept=accept, notifications=notifications, clock=lambda: current_time[0])
+
+    first = await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_1', event_id='evt-day1-a'))
+    assert first.status == TriggerRunStatus.STARTED.value
+
+    for suffix in ('b', 'c'):
+        with pytest.raises(TooManyAttemptsError) as exhausted:
+            await use_case.execute(
+                TriggerWebhookCommand(user_id='user-a', trigger_id='trg_1', event_id=f'evt-day1-{suffix}')
+            )
+        assert exhausted.value.details['reason'] == 'daily_budget_exhausted'
+
+    assert len(accept.commands) == 1
+    skip_runs = [run for run in repository.runs if run.status is TriggerRunStatus.SKIPPED_BUDGET]
+    assert len(skip_runs) == 1
+    assert repository.triggers['trg_1'].next_fire_at == scheduled_next
+    assert repository.triggers['trg_1'].last_fired_at == previous_fired
+    listed = await notification_repo.list_for_user(user_id='user-a', limit=10)
+    assert [item.kind for item in listed] == [NotificationKind.TRIGGER_BUDGET_EXHAUSTED]
+
+    # Через час в Москве уже 2026-01-02 00:30 — суточная квота сброшена, можно повторить evt-day1-b.
+    current_time[0] = datetime(2026, 1, 1, 21, 30, tzinfo=UTC)
+    next_day = await use_case.execute(
+        TriggerWebhookCommand(user_id='user-a', trigger_id='trg_1', event_id='evt-day1-b')
+    )
+    assert next_day.status == TriggerRunStatus.STARTED.value
+    assert next_day.duplicate is False
+    assert len(accept.commands) == 2
+
+
+async def test_webhook_deferred_and_transient_failure_retry_then_five_failures_auto_pause() -> None:
+    """`deferred` и временный `dispatch_failed` передиспетчеризуются на повторе; 5 ошибок дают авто-паузу."""
+    repository = FakeTriggerRepository()
+    repository.triggers['trg_busy'] = _webhook_trigger(trigger_id='trg_busy', max_runs_per_day=1)
+    busy_accept = FakeAcceptTurn()
+    busy_accept.fail = BusyError('busy')
+    busy_case = _webhook_use_case(repository, accept=busy_accept)
+
+    deferred = await busy_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_busy', event_id='evt-b'))
+    assert deferred.status == TriggerRunStatus.DEFERRED.value
+    assert deferred.error_code == 'conversation_busy'
+    assert repository.triggers['trg_busy'].consecutive_failures == 0
+
+    # Разговор освободился: повтор того же event_id передиспетчеризует без расхода дополнительной квоты.
+    busy_accept.fail = None
+    retried = await busy_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_busy', event_id='evt-b'))
+    assert retried.duplicate is False
+    assert retried.status == TriggerRunStatus.STARTED.value
+    assert retried.run_id == 'run-1'
+
+    # Третий вызов того же event_id — уже подавляемый дубликат.
+    dup = await busy_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_busy', event_id='evt-b'))
+    assert dup.duplicate is True
+    assert dup.run_id == 'run-1'
+    assert len(busy_accept.commands) == 2
+
+    # Временный сбой (dispatch_failed) повторяется многократно без инкремента consecutive_failures и авто-паузы.
+    repository.triggers['trg_transient'] = _webhook_trigger(trigger_id='trg_transient', max_runs_per_day=2)
+    transient_accept = FakeAcceptTurn()
+    transient_accept.fail = RuntimeError('db blip')
+    transient_case = _webhook_use_case(repository, accept=transient_accept)
+    for _ in range(6):
+        transient_err = await transient_case.execute(
+            TriggerWebhookCommand(user_id='user-a', trigger_id='trg_transient', event_id='evt-t')
+        )
+        assert transient_err.status == TriggerRunStatus.FAILED.value
+        assert transient_err.error_code == 'dispatch_failed'
+    assert repository.triggers['trg_transient'].enabled is True
+    assert repository.triggers['trg_transient'].consecutive_failures == 0
+    transient_accept.fail = None
+    transient_ok = await transient_case.execute(
+        TriggerWebhookCommand(user_id='user-a', trigger_id='trg_transient', event_id='evt-t')
+    )
+    assert transient_ok.duplicate is False
+    assert transient_ok.status == TriggerRunStatus.STARTED.value
+    assert transient_ok.run_id == 'run-1'
+
+    # 5 ошибок подряд ставят триггер на авто-паузу и публикуют TRIGGER_PAUSED_FAILURES.
+    repository.triggers['trg_fail'] = _webhook_trigger(trigger_id='trg_fail', max_runs_per_day=10)
+    notifications, notification_repo = _notifications()
+    fail_accept = FakeAcceptTurn()
+    fail_accept.fail = InvalidCommandError('broken')
+    fail_case = _webhook_use_case(repository, accept=fail_accept, notifications=notifications)
+    for idx in range(5):
+        failed = await fail_case.execute(
+            TriggerWebhookCommand(user_id='user-a', trigger_id='trg_fail', event_id=f'evt-fail-{idx}')
+        )
+        assert failed.status == TriggerRunStatus.FAILED.value
+    assert repository.triggers['trg_fail'].enabled is False
+    assert repository.triggers['trg_fail'].consecutive_failures == 5
+    listed = await notification_repo.list_for_user(user_id='user-a', limit=10)
+    assert [item.kind for item in listed] == [NotificationKind.TRIGGER_PAUSED_FAILURES]
+
+    with pytest.raises(InvalidCommandError) as paused:
+        await fail_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_fail', event_id='evt-fail-6'))
+    assert paused.value.details['reason'] == 'trigger_paused'
+
+
+async def test_webhook_run_syncs_through_scheduler_sync_runs() -> None:
+    """Срабатывание, созданное через webhook, сверяется планировщиком по статусу `app.runs`."""
+    repository = FakeTriggerRepository()
+    repository.triggers['trg_1'] = _webhook_trigger()
+    accept = FakeAcceptTurn()
+    use_case = _webhook_use_case(repository, accept=accept)
+
+    accepted = await use_case.execute(TriggerWebhookCommand(user_id='user-a', trigger_id='trg_1', event_id='evt-sync'))
+    assert accepted.run_id == 'run-1'
+
+    repository.external_run_statuses['run-1'] = RunStatus.COMPLETED.value
+    scheduler = _scheduler(repository, accept=accept)
+    await scheduler.tick(now=NOW + timedelta(minutes=1))
+
+    assert repository.runs[0].status is TriggerRunStatus.COMPLETED
+    assert repository.triggers['trg_1'].last_status == TriggerRunStatus.COMPLETED.value

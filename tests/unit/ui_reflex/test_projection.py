@@ -293,7 +293,7 @@ def test_terminal_states_map_to_stop_and_notice() -> None:
 
     view.apply(seq=1, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.CANCELLED.value})
     assert view.status == RunStatus.CANCELLED.value
-    assert view.notice == 'Запуск отменён.'
+    assert view.notice == CATALOGS['ru']['chat.notice.cancelled']
 
     view.apply(seq=2, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.AWAITING_DECISION.value})
     assert view.is_stopped is True

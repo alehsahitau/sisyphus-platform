@@ -31,6 +31,7 @@ from src.ui_reflex.api.reads import (
     list_conversations,
     list_runs,
 )
+from src.ui_reflex.api.stream import STREAM_RUNTIME_STATE_KEY, default_stream_runtime, stream_run_events
 from src.ui_reflex.api.tokens_routes import token_routes
 from src.ui_reflex.api.writes import write_routes
 from src.ui_reflex.runtime.body_limit import BodyLimitMiddleware
@@ -54,6 +55,7 @@ READ_ROUTES: tuple[Route, ...] = (
     Route('/runs', list_runs, methods=['GET']),
     Route('/runs/{run_id}', get_run, methods=['GET']),
     Route('/runs/{run_id}/events', get_run_events, methods=['GET']),
+    Route('/runs/{run_id}/stream', stream_run_events, methods=['GET']),
 )
 
 #: Точка расширения write-слоя: здесь маршруты, которые пишут состояние.
@@ -71,6 +73,7 @@ def build_api_app(settings: ApiSettings | None = None) -> Starlette:
         max_tracked_users=rate.max_tracked_users,
     )
     app = Starlette(routes=[*READ_ROUTES, *WRITE_ROUTES])
+    setattr(app.state, STREAM_RUNTIME_STATE_KEY, default_stream_runtime())
     app.add_middleware(BodyLimitMiddleware, policies=(api_body_limit_policy(),))
     app.add_middleware(
         ApiRateLimitMiddleware,

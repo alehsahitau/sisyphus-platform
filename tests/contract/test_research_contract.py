@@ -27,11 +27,9 @@ def test_research_spec_is_system_only_and_read_only() -> None:
     assert spec not in DEFAULT_PRODUCT_SPECS
     assert spec.allowed_roles == ('system',)
     assert capabilities.allow_user_mcp is False
-    assert capabilities.general_purpose_subagent is False
     assert capabilities.filesystem_mode == 'read_only'
     assert capabilities.allow_shell_execute is False
     assert capabilities.interrupt_on == {}
-    assert capabilities.subagents == ()
     assert capabilities.required_tools == ()
     assert capabilities.model_call_limit is not None
     assert capabilities.model_call_limit <= 20

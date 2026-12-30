@@ -229,3 +229,33 @@ async def test_memory_updated_uses_revision_artifact_and_is_idempotent() -> None
     assert [item.notification_id for item in page_a.items] == ['memory-revision-42']
     page_b = await _list_query(store).execute(user_id='user-b')
     assert [item.notification_id for item in page_b.items] == ['memory-revision-43']
+
+
+async def test_subagent_task_ready_publish_is_deterministic_and_owner_scoped() -> None:
+    """Новый вид фоновой задачи получает детерминированный id и не виден чужому."""
+    # Arrange
+    store = InMemoryNotificationRepository()
+    service = _service(store)
+
+    # Act
+    first = await service.publish(
+        user_id='user-a',
+        kind=NotificationKind.SUBAGENT_TASK_READY,
+        artifact_id='task-1',
+    )
+    second = await service.publish(
+        user_id='user-a',
+        kind=NotificationKind.SUBAGENT_TASK_READY,
+        artifact_id='task-1',
+    )
+    page_a = await _list_query(store).execute(user_id='user-a')
+    page_b = await _list_query(store).execute(user_id='user-b')
+
+    # Assert
+    assert first is not None
+    assert second is not None
+    assert first.notification_id == second.notification_id == 'subagent-task-ready-task-1'
+    assert first.kind is NotificationKind.SUBAGENT_TASK_READY
+    assert first.artifact_type is NotificationArtifactType.SUBAGENT_TASK
+    assert [item.artifact_id for item in page_a.items] == ['task-1']
+    assert page_b.items == ()

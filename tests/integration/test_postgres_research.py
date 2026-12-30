@@ -69,6 +69,15 @@ def _task(task_id: str, *, user_id: str, conversation_id: str) -> ResearchTask:
     )
 
 
+async def _assert_overview(tasks: PostgresResearchTaskRepository, task: ResearchTask, stranger: str) -> None:
+    """Сводка соединяет только принадлежащие владельцу задачи и запуски."""
+    overview = await tasks.list_overview(user_id=task.user_id, limit=5)
+    assert len(overview) == 1
+    assert overview[0].title == task.title
+    assert overview[0].run_status == RunStatus.ACCEPTED
+    assert await tasks.list_overview(user_id=stranger, limit=5) == ()
+
+
 def test_postgres_research_tasks_and_hidden_conversations(
     test_dsn: str,
     run_namespace: Any,
@@ -150,6 +159,7 @@ def test_postgres_research_tasks_and_hidden_conversations(
                 now=_NOW,
             )
             assert attached.run_id == run_id
+            await _assert_overview(tasks, task, stranger)
             running = await tasks.save(
                 replace(attached, status=ResearchTaskStatus.RUNNING, updated_at=_NOW),
                 expected_status=ResearchTaskStatus.QUEUED,

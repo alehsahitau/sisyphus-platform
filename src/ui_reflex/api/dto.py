@@ -9,6 +9,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from src.ui_reflex.projection import background_task_row
+
 if TYPE_CHECKING:
     from src.application.approvals.dto import Proposal
     from src.application.citations import CitationDetailView
@@ -21,9 +23,11 @@ if TYPE_CHECKING:
     )
     from src.application.runs.dto import RunEventRecord, RunRecord
     from src.application.shared.dto import AuthenticatedSessionDTO
+    from src.application.subagent_tasks.dto import SubagentTaskView
 
 __all__ = [
     'iso_datetime',
+    'serialize_background_task',
     'serialize_citation_detail',
     'serialize_conversation',
     'serialize_conversation_fork',
@@ -120,6 +124,42 @@ def serialize_message(record: MessageRecord) -> dict[str, Any]:
     if citations:
         payload['citations'] = [citation.to_metadata() for citation in citations]
     return payload
+
+
+def serialize_background_task(
+    view: SubagentTaskView,
+    *,
+    locale: str = 'ru',
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Безопасная карточка фоновой задачи для view: без run/conversation id.
+
+    Промпты, инструкции и внутренние идентификаторы скрытого разговора и
+    запусков не входят; текст результата открывается отдельным owner-scoped
+    запросом, чтобы список не носил содержимое в каждом poll-ответе.
+    """
+    row = background_task_row(view, locale=locale, now=now)
+    workspace_access = getattr(view, 'workspace_access', '')
+    return {
+        'task_id': row['task_id'],
+        'title': row['title'],
+        'agent_name': row['agent_name'],
+        'agent_label': row['agent_label'],
+        'status': row['status'],
+        'status_label': row['status_label'],
+        'status_tone': row['status_tone'],
+        'workspace_access': _value(workspace_access),
+        'error_code': row['error_code'],
+        'error_label': row['error_label'],
+        'cancel_requested': row['cancel_requested'] == 'true',
+        'can_cancel': row['can_cancel'] == 'true',
+        'result_available': row['result_available'] == 'true',
+        'result_undelivered': row['result_undelivered'] == 'true',
+        'duration_ms': int(row['duration_ms']) if row['duration_ms'] else None,
+        'created_at': row['created_at_iso'] or None,
+        'finished_at': row['finished_at_iso'] or None,
+        'deadline_at': row['deadline_at_iso'] or None,
+    }
 
 
 def serialize_citation_detail(detail: CitationDetailView) -> dict[str, Any]:

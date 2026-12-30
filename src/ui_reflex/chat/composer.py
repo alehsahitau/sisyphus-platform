@@ -20,6 +20,7 @@ from typing import Any
 
 import reflex as rx
 
+from src.ui_reflex.chat.attachments_ui import attachment_trigger, attachments_preview_strip
 from src.ui_reflex.chat.composer_actions import composer_action, mic_status
 from src.ui_reflex.chat.state import ChatState
 from src.ui_reflex.design.brand_icons import brand_icon
@@ -527,6 +528,19 @@ def _context_attachment_chip(*, state: Any = ChatState) -> rx.Component:
     return component
 
 
+def _context_send_blocked_hint(*, state: Any = ChatState) -> rx.Component:
+    """Честная подсказка, почему отправка с вложениями сейчас заблокирована."""
+    component: rx.Component = rx.text(
+        state.context_send_hint,
+        font_size=TYPE.micro,
+        color=TOKENS.warning_text,
+        white_space='normal',
+        width='100%',
+        custom_attrs={'data-context-send-blocked': 'true', 'data-context-send-hint': 'true'},
+    )
+    return component
+
+
 def _send_button(*, state: Any = ChatState) -> rx.Component:
     """Главная кнопка отправки: ход, очередь или недоступное действие без текста.
 
@@ -535,7 +549,11 @@ def _send_button(*, state: Any = ChatState) -> rx.Component:
     в DOM выключенной, чтобы форма и e2e видели один и тот же слот действия.
     """
     label = rx.cond(state.can_queue, t('chat.queue'), t('chat.send'))
-    hint = rx.cond(state.can_queue, t('chat.queue_hint'), label)
+    hint = rx.cond(
+        state.context_send_blocked,
+        state.context_send_hint,
+        rx.cond(state.can_queue, t('chat.queue_hint'), label),
+    )
     component: rx.Component = rx.tooltip(
         rx.button(
             rx.icon('arrow-up', size=ICONS.lg),
@@ -639,7 +657,12 @@ def _composer_field(*, state: Any = ChatState) -> rx.Component:
     return component
 
 
-def _composer_footer(*, state: Any = ChatState, compact: bool = False) -> rx.Component:
+def _composer_footer(
+    *,
+    state: Any = ChatState,
+    compact: bool = False,
+    show_context: bool = True,
+) -> rx.Component:
     """Нижний ряд: скрепка, контекст, параметры, микрофон и отправка.
 
     Все действия стоят под полем одной строкой: поле не делит ширину с
@@ -647,15 +670,28 @@ def _composer_footer(*, state: Any = ChatState, compact: bool = False) -> rx.Com
     основным действием, но не занимает его место. Ряд не переносится: на узком
     экране ширину освобождают подписи чипов. `compact` скрывает подписи всегда —
     в виджете поддержки (420 px) подписи с иконками уже не помещаются.
+    `show_context=False` убирает меню «Контекст» и вложения на поверхностях,
+    где они не поддерживаются.
     """
+    attach_control = (
+        attachment_trigger(state=state)
+        if show_context and state.supports_file_attachments()
+        else composer_action('attach')
+    )
+    actions: list[Any] = [attach_control]
+    if show_context and state.supports_composer_context():
+        actions.append(_context_chip(compact=compact, state=state))
+    actions.extend(
+        [
+            _mode_menu(show_label=not compact, state=state),
+            rx.spacer(),
+            mic_status(),
+            composer_action('mic'),
+            _submit_slot(state=state),
+        ]
+    )
     component: rx.Component = rx.hstack(
-        composer_action('attach'),
-        _context_chip(compact=compact, state=state),
-        _mode_menu(show_label=not compact, state=state),
-        rx.spacer(),
-        mic_status(),
-        composer_action('mic'),
-        _submit_slot(state=state),
+        *actions,
         width='100%',
         spacing='2',
         align='center',
@@ -725,14 +761,43 @@ def _outbox(*, state: Any = ChatState) -> rx.Component:
     return component
 
 
-def composer_card(*, dock: bool, state: Any = ChatState, compact: bool = False) -> rx.Component:
+def _queue_notice(*, state: Any = ChatState) -> rx.Component:
+    """Подсказка о судьбе черновика: при запуске сообщение встанет в очередь.
+
+    Черновики с вложениями в очередь не попадают. Для них показываем только
+    причину блокировки отправки.
+    """
+    component: rx.Component = rx.cond(
+        state.can_queue & state.has_draft & ~state.context_send_blocked,
+        rx.text(
+            t('chat.composer.queue_notice'),
+            font_size=TYPE.meta,
+            color=TOKENS.text_muted,
+            white_space='normal',
+            overflow_wrap='anywhere',
+            width='100%',
+            custom_attrs={'data-composer-queue-notice': 'true'},
+        ),
+        rx.fragment(),
+    )
+    return component
+
+
+def composer_card(
+    *,
+    dock: bool,
+    state: Any = ChatState,
+    compact: bool = False,
+    show_context: bool = True,
+) -> rx.Component:
     """Композер-карточка: поле, чипы и единственная кнопка отправки или остановки.
 
     `dock=True` — нижний док ленты чата: он не участвует в скролле транскрипта
     и держит безопасные отступы выреза экрана. На «Сегодня» композер стоит в
     потоке стартового экрана, поэтому `dock=False` и `data-composer-dock` не
     ставится: e2e чата обязан находить ровно один док. `compact` прячет подписи
-    чипов — вариант для узкого виджета поддержки.
+    чипов — вариант для узкого виджета поддержки. `show_context=False` убирает
+    меню контекста и вложения на поверхностях без этих возможностей.
     """
     frame_style: dict[str, Any] = {
         'border': f'{BORDERS.hairline} solid {TOKENS.border_control}',
@@ -770,8 +835,11 @@ def composer_card(*, dock: bool, state: Any = ChatState, compact: bool = False) 
             rx.vstack(
                 rx.cond(state.has_outbox, _outbox(state=state)),
                 rx.cond(state.has_context_attachment, _context_attachment_chip(state=state)),
+                rx.cond(state.has_chat_attachments, attachments_preview_strip(state=state)),
+                rx.cond(state.context_send_blocked, _context_send_blocked_hint(state=state)),
                 _composer_field(state=state),
-                _composer_footer(state=state, compact=compact),
+                _queue_notice(state=state),
+                _composer_footer(state=state, compact=compact, show_context=show_context),
                 spacing='2',
                 width='100%',
             ),

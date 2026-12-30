@@ -58,11 +58,13 @@ def test_mcp_read_and_write_are_non_p0_allowlist() -> None:
         proposal_kind='mcp_tool',
         section='mcp_tool',
         tool_name='mcp__my_server__lookup',
+        evidence={'kind': 'mcp_tool', 'risk': 'read'},
     )
     write = evaluate_autonomy_policy(
         proposal_kind='mcp_tool',
         section='mcp_tool',
         tool_name='mcp__my_server__update_item',
+        evidence={'kind': 'mcp_tool', 'risk': 'write'},
     )
 
     assert (read.priority, read.eligible, read.family, read.risk) == (
@@ -80,18 +82,30 @@ def test_mcp_read_and_write_are_non_p0_allowlist() -> None:
 
 
 @pytest.mark.parametrize(
-    ('tool', 'reason'),
+    ('tool', 'evidence', 'reason'),
     [
-        ('mcp__my_server__delete_item', 'mcp_destructive'),
-        ('mcp__my_server__send_email', 'mcp_destructive'),
-        ('mcp__', 'mcp_unknown_tool'),
-        ('delete_item', 'mcp_unknown_tool'),
-        ('', 'mcp_unknown_tool'),
+        ('mcp__my_server__delete_item', {'kind': 'mcp_tool', 'risk': 'destructive'}, 'mcp_destructive'),
+        ('mcp__my_server__send_email', {'kind': 'mcp_tool', 'risk': 'destructive'}, 'mcp_destructive'),
+        ('mcp__my_server__lookup', None, 'mcp_unknown_risk'),
+        ('mcp__my_server__update_item', {'kind': 'mcp_tool'}, 'mcp_unknown_risk'),
+        ('mcp__my_server__update_item', {'kind': 'mcp_tool', 'risk': 'unknown'}, 'mcp_unknown_risk'),
+        ('mcp__', {'kind': 'mcp_tool', 'risk': 'read'}, 'mcp_unknown_tool'),
+        ('delete_item', {'kind': 'mcp_tool', 'risk': 'read'}, 'mcp_unknown_tool'),
+        ('', {'kind': 'mcp_tool', 'risk': 'read'}, 'mcp_unknown_tool'),
     ],
 )
-def test_mcp_destructive_or_unknown_tool_is_p0(tool: str, reason: str) -> None:
-    """Destructive и неопознанный MCP-инструмент не допускаются к авто-резолву."""
-    decision = evaluate_autonomy_policy(proposal_kind='mcp_tool', section='mcp_tool', tool_name=tool)
+def test_mcp_destructive_or_unknown_tool_is_p0(
+    tool: str,
+    evidence: dict[str, object] | None,
+    reason: str,
+) -> None:
+    """Destructive, отсутствующий/неизвестный риск и неопознанный MCP-инструмент — всегда P0."""
+    decision = evaluate_autonomy_policy(
+        proposal_kind='mcp_tool',
+        section='mcp_tool',
+        tool_name=tool,
+        evidence=evidence,
+    )
 
     assert decision.priority is AutonomyPriority.P0
     assert decision.eligible is False
@@ -118,20 +132,36 @@ def test_mcp_evidence_risk_is_respected_and_unknown_risk_is_p0() -> None:
         tool_name='mcp__srv__lookup',
         evidence={'kind': 'mcp_tool', 'risk': 3},
     )
+    missing = evaluate_autonomy_policy(
+        proposal_kind='mcp_tool',
+        section='mcp_tool',
+        tool_name='mcp__srv__lookup',
+        evidence={'kind': 'mcp_tool'},
+    )
 
     assert (destructive.priority, destructive.reason) == (AutonomyPriority.P0, 'mcp_destructive')
     assert (unknown.priority, unknown.reason) == (AutonomyPriority.P0, 'mcp_unknown_risk')
     assert (non_string.priority, non_string.reason) == (AutonomyPriority.P0, 'mcp_unknown_risk')
+    assert (missing.priority, missing.reason, missing.risk) == (AutonomyPriority.P0, 'mcp_unknown_risk', 'unknown')
 
 
 def test_policy_for_proposal_reads_tool_from_evidence() -> None:
-    """Хелпер для proposal берёт имя инструмента из evidence без импорта DTO."""
+    """Хелпер для proposal берёт имя инструмента и риск из evidence без импорта DTO."""
     decision = autonomy_policy_for_proposal(
         proposal_kind='mcp_tool',
         section='mcp_tool',
-        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup'},
+        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup', 'risk': 'read'},
     )
 
     assert decision.priority is AutonomyPriority.NON_P0
     assert decision.eligible is True
     assert decision.risk == 'read'
+
+    legacy_pending = autonomy_policy_for_proposal(
+        proposal_kind='mcp_tool',
+        section='mcp_tool',
+        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup'},
+    )
+    assert legacy_pending.priority is AutonomyPriority.P0
+    assert legacy_pending.eligible is False
+    assert legacy_pending.reason == 'mcp_unknown_risk'

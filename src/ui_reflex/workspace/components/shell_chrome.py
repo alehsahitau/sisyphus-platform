@@ -20,6 +20,7 @@ from src.ui_reflex.workspace.components.shell_navigation import (
     _nav_groups,
     _nav_item,
     _sidebar_display,
+    _sidebar_support_item,
     _support_nav_item,
 )
 from src.ui_reflex.workspace.components.shell_profile import (
@@ -265,6 +266,7 @@ def _sidebar() -> rx.Component:
         rx.separator(width='100%'),
         rx.vstack(
             *[_nav_item(section) for section in sections_in(Menu.UTILITY)],
+            _sidebar_support_item(),
             spacing='1',
             width='100%',
             align_items='start',

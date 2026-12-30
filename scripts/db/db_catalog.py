@@ -63,6 +63,7 @@ OWNERS: frozenset[str] = frozenset(
         'goals',
         'research',
         'fork',
+        'subagent',
         'persistence',
         'triggers',
     }

@@ -152,14 +152,18 @@ async def test_run_events_gap_is_not_an_error(make_client, principal, auth_heade
 
 
 async def test_run_events_foreign_run_is_404(make_client, principal, auth_headers) -> None:
-    """Журнал чужого запуска не читается: 404."""
+    """Чужой и отсутствующий запуски в `/events` дают побайтово равный 404 без `params`."""
     runs, events = await _runs()
 
     async with make_client(_container(principal, runs, events)) as client:
-        response = await client.get('/runs/run-foreign/events', headers=auth_headers)
+        foreign = await client.get('/runs/run-foreign/events', headers=auth_headers)
+        missing = await client.get('/runs/run-missing/events', headers=auth_headers)
 
-    assert response.status_code == 404
-    assert response.json()['code'] == 'not_found'
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.content == missing.content
+    assert foreign.json() == missing.json()
+    assert foreign.json()['code'] == 'not_found'
+    assert 'params' not in foreign.json()
 
 
 async def test_run_events_refusal_logs_run_id(make_client, principal, auth_headers) -> None:

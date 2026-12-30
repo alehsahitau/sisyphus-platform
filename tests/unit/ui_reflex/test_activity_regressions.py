@@ -79,7 +79,7 @@ def test_hidden_problem_rows_survive_next_page_and_keep_caveat() -> None:
     second.apply(seq=500, kind=EventKind.RUN_TERMINAL, payload={'status': RunStatus.COMPLETED.value})
     state._sync(second)
 
-    assert state.activity_hidden_count == 2
+    assert state.activity_hidden_count == 7
     assert state.answer_caveat.startswith('Не удалось проверить')
     assert any(row['status'] == 'error' for row in state.activity)
 
@@ -90,12 +90,11 @@ def test_short_activity_summary_reaches_client_state() -> None:
     view = state._view()
     view.start_turn('привет', run_id='run-1')
     view.apply(seq=0, kind=EventKind.TOOL_START, payload=_START)
-    view.apply(seq=1, kind=EventKind.TOOL_RESULT, payload=_RESULT)
     state._sync(view)
 
-    assert state.activity_summary_short
+    assert state.activity_summary == 'Ищу в памяти…'
+    assert state.activity_summary_short == 'Ищу в памяти'
     assert state.activity_summary_short != state.activity_summary
-    assert state.activity_summary_short in state.activity_summary
 
 
 def test_terminal_without_status_is_not_success() -> None:
@@ -203,8 +202,8 @@ async def test_toggle_activity_steps_expands_current_run_and_syncs(monkeypatch: 
             payload={**_RESULT, 'call_id': call_id, 'tool': 'search_memory'},
         )
     state._sync(view)
-    assert state.activity_hidden_count == 2
-    assert len(state.activity) == 8
+    assert state.activity_hidden_count == 7
+    assert len(state.activity) == 3
 
     async def _principal(_: Any) -> str:
         return 'usr_owner'

@@ -8,22 +8,31 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, timedelta
 from typing import TYPE_CHECKING, Any
 
 from psycopg.errors import UniqueViolation
 
 from src.application.errors import InvalidCommandError, VersionConflictError
+from src.domain.schedule import ScheduleError, validate_timezone
 from src.domain.trigger import (
     TriggerFireState,
     TriggerKind,
+    TriggerPayload,
     TriggerRun,
     TriggerRunStatus,
     TriggerRunSync,
     TriggerScheduleType,
     UserTrigger,
+    WebhookReservation,
+    WebhookReservationKind,
+    local_day_bounds,
+    webhook_budget_skip_run_id,
 )
+from src.infrastructure.persistence.sql_visibility import TRIGGER_EXCLUDED_EXECUTION_CLASSES_SQL
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from datetime import datetime
 
     from psycopg_pool import AsyncConnectionPool
@@ -37,7 +46,9 @@ _TRIGGER_COLUMNS = (
 )
 _RUN_COLUMNS = 'trigger_run_id, trigger_id, user_id, scheduled_for, run_id, status, error_code, created_at, updated_at'
 _ACTIVE_SYNC_STATUSES = ('started', 'awaiting_decision')
+_TERMINAL_DUPLICATE_STATUSES = frozenset({TriggerRunStatus.COMPLETED, TriggerRunStatus.AWAITING_DECISION})
 _COUNTED_RUN_STATUSES = "('started', 'completed', 'failed', 'awaiting_decision', 'deferred')"
+_SCHEDULE_COLLISION_RETRIES = 16
 _DISPATCH_FAILURE_SQL = """
     UPDATE app.user_triggers
        SET next_fire_at = %s,
@@ -148,6 +159,68 @@ def _config_params(trigger: UserTrigger) -> tuple[Any, ...]:
         trigger.max_runs_per_day,
         trigger.next_fire_at,
     )
+
+
+def _is_webhook_eligible(trigger: UserTrigger) -> bool:
+    """Проверить, допускает ли сохранённый триггер приём входящего webhook."""
+    if trigger.kind is not TriggerKind.AGENT_PROMPT or not trigger.enabled:
+        return False
+    try:
+        payload = TriggerPayload.parse(trigger.kind, trigger.payload, schedule_type=trigger.schedule_type)
+    except ValueError:
+        return False
+    return payload.webhook_enabled
+
+
+def _local_date(now: datetime, timezone: str) -> str:
+    """Вернуть локальную дату триггера в ISO-формате с UTC-fallback."""
+    try:
+        return now.astimezone(validate_timezone(timezone)).date().isoformat()
+    except ScheduleError:
+        return now.astimezone(UTC).date().isoformat()
+
+
+async def _insert_run_with_schedule_retry(
+    conn: Any,
+    cur: Any,
+    run: TriggerRun,
+) -> tuple[TriggerRun | None, bool]:
+    """Вставить строку `trigger_runs` в savepoint, сдвигая `scheduled_for` при коллизии."""
+    scheduled_for = run.scheduled_for
+    for attempt in range(_SCHEDULE_COLLISION_RETRIES):
+        try:
+            async with conn.transaction():
+                await cur.execute(
+                    f"""
+                    INSERT INTO app.trigger_runs (
+                        trigger_run_id, trigger_id, user_id, scheduled_for, run_id, status, error_code,
+                        created_at, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()), COALESCE(%s, NOW()))
+                    ON CONFLICT (trigger_run_id) DO NOTHING
+                    RETURNING {_RUN_COLUMNS}
+                    """,  # noqa: S608 - константа колонок
+                    (
+                        run.trigger_run_id,
+                        run.trigger_id,
+                        run.user_id,
+                        scheduled_for,
+                        run.run_id,
+                        run.status.value,
+                        run.error_code,
+                        run.created_at,
+                        run.updated_at,
+                    ),
+                )
+                row = await cur.fetchone()
+            if row is not None:
+                return _to_run(row), True
+            return None, False
+        except UniqueViolation as exc:
+            if exc.diag.constraint_name != 'trigger_runs_schedule_uniq' or attempt + 1 >= _SCHEDULE_COLLISION_RETRIES:
+                raise
+            scheduled_for = scheduled_for + timedelta(microseconds=1)
+    return None, False  # pragma: no cover - цикл завершается return или raise
 
 
 class PostgresUserTriggerRepository:
@@ -373,6 +446,246 @@ class PostgresUserTriggerRepository:
             return run, False
         return _to_run(existing), False
 
+    async def get_run(self, *, trigger_id: str, trigger_run_id: str) -> TriggerRun | None:
+        """Вернуть срабатывание триггера по идентификатору либо `None`."""
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT {_RUN_COLUMNS}
+                  FROM app.trigger_runs
+                 WHERE trigger_id = %s AND trigger_run_id = %s
+                """,  # noqa: S608 - константа колонок
+                (trigger_id, trigger_run_id),
+            )
+            row = await cur.fetchone()
+        return _to_run(row) if row is not None else None
+
+    async def reserve_webhook_run(
+        self,
+        *,
+        user_id: str,
+        trigger_id: str,
+        trigger_run_id: str,
+        scheduled_for: datetime,
+        retryable_failure_codes: Collection[str],
+        lease_timeout_seconds: float,
+        now: datetime,
+    ) -> WebhookReservation:
+        """Атомарно проверить права/допуск/дедупликацию/квоту под `FOR UPDATE` триггера."""
+        async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT {_TRIGGER_COLUMNS}
+                  FROM app.user_triggers
+                 WHERE trigger_id = %s AND user_id = %s
+                   FOR UPDATE
+                """,  # noqa: S608 - константа колонок
+                (trigger_id, user_id),
+            )
+            trigger_row = await cur.fetchone()
+            if trigger_row is None:
+                return WebhookReservation(kind=WebhookReservationKind.NOT_FOUND)
+            trigger = _to_trigger(trigger_row)
+            if not _is_webhook_eligible(trigger):
+                return WebhookReservation(kind=WebhookReservationKind.INELIGIBLE, trigger=trigger)
+
+            await cur.execute(
+                f"""
+                SELECT {_RUN_COLUMNS}
+                  FROM app.trigger_runs
+                 WHERE trigger_id = %s AND trigger_run_id = %s
+                   FOR UPDATE
+                """,  # noqa: S608 - константа колонок
+                (trigger.trigger_id, trigger_run_id),
+            )
+            existing_row = await cur.fetchone()
+            if existing_row is not None:
+                return await self._reserve_existing_webhook_run(
+                    cur,
+                    trigger=trigger,
+                    existing=_to_run(existing_row),
+                    retryable_failure_codes=retryable_failure_codes,
+                    lease_timeout_seconds=lease_timeout_seconds,
+                    now=now,
+                )
+
+            day_start, day_end = local_day_bounds(now, trigger.timezone)
+            local_date = _local_date(now, trigger.timezone)
+            await cur.execute(
+                f"""
+                SELECT COUNT(*) AS total
+                  FROM app.trigger_runs
+                 WHERE trigger_id = %s
+                   AND scheduled_for >= %s AND scheduled_for < %s
+                   AND status IN {_COUNTED_RUN_STATUSES}
+                """,  # noqa: S608 - статический список статусов
+                (trigger.trigger_id, day_start, day_end),
+            )
+            count_row = await cur.fetchone()
+            used_today = int(count_row['total']) if count_row is not None else 0
+            if used_today >= trigger.max_runs_per_day:
+                skip_run = TriggerRun(
+                    trigger_run_id=webhook_budget_skip_run_id(trigger.trigger_id, local_date),
+                    trigger_id=trigger.trigger_id,
+                    user_id=trigger.user_id,
+                    scheduled_for=scheduled_for,
+                    status=TriggerRunStatus.SKIPPED_BUDGET,
+                    error_code='daily_budget_exhausted',
+                    created_at=now,
+                    updated_at=now,
+                )
+                inserted_skip, skip_recorded = await _insert_run_with_schedule_retry(conn, cur, skip_run)
+                if skip_recorded:
+                    await cur.execute(
+                        """
+                        UPDATE app.user_triggers
+                           SET last_status = %s,
+                               updated_at = %s
+                         WHERE trigger_id = %s
+                        """,
+                        (TriggerRunStatus.SKIPPED_BUDGET.value, now, trigger.trigger_id),
+                    )
+                return WebhookReservation(
+                    kind=WebhookReservationKind.BUDGET_EXHAUSTED,
+                    trigger=trigger,
+                    run=inserted_skip or skip_run,
+                    skip_recorded=skip_recorded,
+                    local_date=local_date,
+                )
+
+            new_run = TriggerRun(
+                trigger_run_id=trigger_run_id,
+                trigger_id=trigger.trigger_id,
+                user_id=trigger.user_id,
+                scheduled_for=scheduled_for,
+                status=TriggerRunStatus.STARTED,
+                error_code='dispatch_in_progress',
+                created_at=now,
+                updated_at=now,
+            )
+            inserted, _ = await _insert_run_with_schedule_retry(conn, cur, new_run)
+            return WebhookReservation(
+                kind=WebhookReservationKind.DISPATCH,
+                trigger=trigger,
+                run=inserted or new_run,
+                local_date=local_date,
+            )
+
+    async def _reserve_existing_webhook_run(
+        self,
+        cur: Any,
+        *,
+        trigger: UserTrigger,
+        existing: TriggerRun,
+        retryable_failure_codes: Collection[str],
+        lease_timeout_seconds: float,
+        now: datetime,
+    ) -> WebhookReservation:
+        """Решить судьбу уже существующего `trigger_run_id`: дубликат, аренда или повтор."""
+        if existing.run_id is not None or existing.status in _TERMINAL_DUPLICATE_STATUSES:
+            return WebhookReservation(kind=WebhookReservationKind.DUPLICATE, trigger=trigger, run=existing)
+
+        can_reclaim = False
+        if existing.status is TriggerRunStatus.DEFERRED or (
+            existing.status is TriggerRunStatus.FAILED and existing.error_code in retryable_failure_codes
+        ):
+            can_reclaim = True
+        elif existing.status is TriggerRunStatus.STARTED:
+            if existing.updated_at is not None and (now - existing.updated_at).total_seconds() < lease_timeout_seconds:
+                return WebhookReservation(kind=WebhookReservationKind.IN_PROGRESS, trigger=trigger, run=existing)
+            can_reclaim = True
+
+        if not can_reclaim:
+            return WebhookReservation(kind=WebhookReservationKind.DUPLICATE, trigger=trigger, run=existing)
+
+        lease_at = (
+            now
+            if existing.updated_at is None or now > existing.updated_at
+            else existing.updated_at + timedelta(microseconds=1)
+        )
+        await cur.execute(
+            f"""
+            UPDATE app.trigger_runs
+               SET status = %s,
+                   error_code = %s,
+                   updated_at = %s
+             WHERE trigger_run_id = %s
+            RETURNING {_RUN_COLUMNS}
+            """,  # noqa: S608 - константа колонок
+            (TriggerRunStatus.STARTED.value, 'dispatch_in_progress', lease_at, existing.trigger_run_id),
+        )
+        claimed_row = await cur.fetchone()
+        claimed = _to_run(claimed_row) if claimed_row is not None else existing
+        return WebhookReservation(kind=WebhookReservationKind.DISPATCH, trigger=trigger, run=claimed)
+
+    async def record_webhook_dispatch_result(  # noqa: PLR0913 - контракт CAS-записи исхода webhook
+        self,
+        *,
+        trigger_run_id: str,
+        trigger_id: str,
+        expected_updated_at: datetime,
+        status: TriggerRunStatus,
+        error_code: str | None,
+        run_id: str | None,
+        last_status: str,
+        failure_delta: int,
+        reset_failures: bool,
+        failure_threshold: int,
+        now: datetime,
+    ) -> TriggerFireState | None:
+        """Атомарно записать исход webhook по CAS без изменения `next_fire_at`/`last_fired_at`."""
+        async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            # Единый порядок блокировок с `reserve_webhook_run`: сначала `user_triggers`, затем `trigger_runs`.
+            await cur.execute(
+                'SELECT trigger_id FROM app.user_triggers WHERE trigger_id = %s FOR UPDATE', (trigger_id,)
+            )
+            if await cur.fetchone() is None:
+                return None
+            await cur.execute(
+                """
+                UPDATE app.trigger_runs
+                   SET status = %s,
+                       error_code = %s,
+                       run_id = COALESCE(%s, run_id),
+                       updated_at = %s
+                 WHERE trigger_run_id = %s
+                   AND trigger_id = %s
+                   AND status = %s
+                   AND run_id IS NULL
+                   AND updated_at = %s
+                RETURNING trigger_id
+                """,
+                (
+                    status.value,
+                    error_code,
+                    run_id,
+                    now,
+                    trigger_run_id,
+                    trigger_id,
+                    TriggerRunStatus.STARTED.value,
+                    expected_updated_at,
+                ),
+            )
+            if await cur.fetchone() is None:
+                return None
+            await cur.execute(
+                _SYNC_FAILURE_SQL,
+                (
+                    last_status,
+                    reset_failures,
+                    failure_delta,
+                    failure_delta,
+                    reset_failures,
+                    failure_delta,
+                    failure_delta,
+                    failure_threshold,
+                    now,
+                    trigger_id,
+                ),
+            )
+            row = await cur.fetchone()
+        return _fire_state(row) if row is not None else None
+
     async def record_dispatch_result(  # noqa: PLR0913 - контракт записи результата
         self,
         *,
@@ -391,6 +704,11 @@ class PostgresUserTriggerRepository:
     ) -> TriggerFireState | None:
         """Атомарно записать исход срабатывания и состояние расписания/ошибок."""
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute(
+                'SELECT trigger_id FROM app.user_triggers WHERE trigger_id = %s FOR UPDATE', (trigger_id,)
+            )
+            if await cur.fetchone() is None:
+                return None
             await cur.execute(
                 """
                 UPDATE app.trigger_runs
@@ -495,6 +813,11 @@ class PostgresUserTriggerRepository:
         """Закрыть активное срабатывание и обновить серию ошибок триггера."""
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
+                'SELECT trigger_id FROM app.user_triggers WHERE trigger_id = %s FOR UPDATE', (trigger_id,)
+            )
+            if await cur.fetchone() is None:
+                return None
+            await cur.execute(
                 """
                 UPDATE app.trigger_runs
                    SET status = %s, error_code = %s, updated_at = %s
@@ -524,18 +847,18 @@ class PostgresUserTriggerRepository:
         return _fire_state(row) if row is not None else None
 
     async def count_completed_runs(self, *, user_id: str, since: datetime, until: datetime) -> int:
-        """Посчитать завершённые не-scheduled запуски владельца для события."""
+        """Посчитать завершённые пользовательские запуски владельца без фоновых и системных."""
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS total
                   FROM app.runs
                  WHERE user_id = %s
                    AND status = 'completed'
-                   AND execution_class NOT IN ('scheduled', 'speculative_fork')
+                   AND execution_class NOT IN ({TRIGGER_EXCLUDED_EXECUTION_CLASSES_SQL})
                    AND COALESCE(finished_at, updated_at) > %s
                    AND COALESCE(finished_at, updated_at) <= %s
-                """,
+                """,  # noqa: S608 - подставляется только константа исключённых классов
                 (user_id, since, until),
             )
             row = await cur.fetchone()

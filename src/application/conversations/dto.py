@@ -13,6 +13,24 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 from src.application.citations import citations_from_metadata
+from src.application.conversations.visibility import (
+    BACKGROUND_EXECUTION_CLASSES,
+    CONVERSATION_KIND_CHAT,
+    CONVERSATION_KIND_RESEARCH,
+    CONVERSATION_KIND_SUBAGENT,
+    CURATION_EXCLUDED_EXECUTION_CLASSES,
+    HIDDEN_CONVERSATION_KINDS,
+    SEARCH_CONVERSATION_KINDS,
+    SYSTEM_ORIGIN_EXECUTION_CLASSES,
+    SYSTEM_ORIGIN_METADATA_KEY,
+    SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP,
+    TRIGGER_EXCLUDED_EXECUTION_CLASSES,
+    USER_RUN_LIST_EXCLUDED_CLASSES,
+    conversation_kind_for,
+    is_hidden_conversation_kind,
+    is_system_origin_message,
+    is_system_origin_metadata,
+)
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -26,11 +44,8 @@ MessageRole = Literal['user', 'assistant']
 #: Максимальная длина заголовка разговора (первая строка хода).
 MAX_TITLE_CHARS = 80
 
-#: Разговор пользователя в обычной истории чата.
-CONVERSATION_KIND_CHAT = 'chat'
-
-#: Скрытый разговор фоновой исследовательской задачи.
-CONVERSATION_KIND_RESEARCH = 'research'
+# Константы вида разговора реэкспортируются из visibility для существующих
+# импортов `application.conversations.dto`; источник правил — один модуль.
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +58,7 @@ class ConversationRecord:
         thread_id: Контекст графа LangGraph, к которому привязан разговор.
         agent_id: Последний использованный агент (`''` до первого хода).
         title: Заголовок для списка чатов (первая строка первого хода).
-        conversation_kind: Вид разговора (`chat` или скрытый `research`).
+        conversation_kind: Вид разговора (`chat`, скрытые `research`/`subagent`).
         created_at: Время создания.
         updated_at: Время последнего сообщения (сортировка списка).
     """
@@ -144,8 +159,8 @@ class MessageRecord:
         caveat: Системная оговорка к ответу (`''`, если проверки выполнены).
         seq: Порядковый номер внутри разговора (выдаёт хранилище).
         created_at: Время записи.
-        metadata: Машинные метаданные сообщения (`citations`); без
-            пользовательского текста и PII.
+        metadata: Машинные метаданные сообщения (`citations`, `origin`
+            служебного входа); без пользовательского текста и PII.
     """
 
     conversation_id: str
@@ -162,6 +177,11 @@ class MessageRecord:
     def citations(self) -> tuple[Citation, ...]:
         """Вернуть проверенные citations `metadata.citations` сообщения."""
         return citations_from_metadata(self.metadata)
+
+    @property
+    def is_system_origin(self) -> bool:
+        """Служебный вход системного запуска скрыт из пользовательской ленты."""
+        return is_system_origin_message(self.role, self.metadata)
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +313,9 @@ class ConversationState:
         latest_run: Последний запуск в любом статусе.
         pending_proposal_ids: `pending`-предложения активного запуска по `action_index`.
         queue_count: Сколько сообщений ждёт доставки в активном запуске.
+        background_tasks_active: Сколько фоновых задач разговора ещё активно.
+        background_tasks_undelivered: Сколько готовых исходов ещё не доставлено.
+        background_tasks_revision: Непрозрачная ревизия набора задач для polling.
     """
 
     conversation_id: str
@@ -303,6 +326,9 @@ class ConversationState:
     latest_run: RunRef | None = None
     pending_proposal_ids: tuple[str, ...] = ()
     queue_count: int = 0
+    background_tasks_active: int = 0
+    background_tasks_undelivered: int = 0
+    background_tasks_revision: str = ''
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,7 +354,7 @@ class SessionSearchHit:
         conversation_id: Найденный разговор владельца.
         title: Заголовок разговора.
         updated_at: Время последнего обновления (сортировка выдачи).
-        conversation_kind: Вид разговора (`chat` или `research`).
+        conversation_kind: Вид разговора (`chat` или `research`; `subagent` не ищется).
     """
 
     conversation_id: str
@@ -414,7 +440,19 @@ class ConversationDeletionResult:
 
 
 __all__ = [
+    'BACKGROUND_EXECUTION_CLASSES',
+    'CONVERSATION_KIND_CHAT',
+    'CONVERSATION_KIND_RESEARCH',
+    'CONVERSATION_KIND_SUBAGENT',
+    'CURATION_EXCLUDED_EXECUTION_CLASSES',
+    'HIDDEN_CONVERSATION_KINDS',
     'MAX_TITLE_CHARS',
+    'SEARCH_CONVERSATION_KINDS',
+    'SYSTEM_ORIGIN_EXECUTION_CLASSES',
+    'SYSTEM_ORIGIN_METADATA_KEY',
+    'SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP',
+    'TRIGGER_EXCLUDED_EXECUTION_CLASSES',
+    'USER_RUN_LIST_EXCLUDED_CLASSES',
     'ConversationDeleteStatus',
     'ConversationDeletionOutcome',
     'ConversationDeletionResult',
@@ -433,4 +471,8 @@ __all__ = [
     'RunRef',
     'SessionSearchHit',
     'SharedConversationPage',
+    'conversation_kind_for',
+    'is_hidden_conversation_kind',
+    'is_system_origin_message',
+    'is_system_origin_metadata',
 ]

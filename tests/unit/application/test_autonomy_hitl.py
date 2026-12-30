@@ -6,8 +6,9 @@ import itertools
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
+import pytest
 from tests.support.storage import (
     InMemoryProposalDecisionUnitOfWork,
     InMemoryProposalRepository,
@@ -27,15 +28,12 @@ from src.application.runs.coordinator import RunCoordinator
 from src.application.runs.dto import RunRecord
 from src.domain.autonomy import AutonomyMode, AutonomyOutcome, AutonomyPriority
 
-if TYPE_CHECKING:
-    import pytest
-
 _USER = 'usr_1'
 _USER_B = 'usr_2'
 _RUN = 'run-1'
 _NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
-_MCP_READ = {'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup'}
-_MCP_WRITE = {'kind': 'mcp_tool', 'tool': 'mcp__srv__update_item'}
+_MCP_READ = {'kind': 'mcp_tool', 'tool': 'mcp__srv__lookup', 'risk': 'read'}
+_MCP_WRITE = {'kind': 'mcp_tool', 'tool': 'mcp__srv__update_item', 'risk': 'write'}
 
 
 class _Clock:
@@ -327,7 +325,7 @@ async def test_p0_actions_remain_pending_and_never_reach_gate() -> None:
     await stack.add_proposal(
         proposal_id='prop-mcp-delete',
         section='mcp_tool',
-        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__delete_item'},
+        evidence={'kind': 'mcp_tool', 'tool': 'mcp__srv__delete_item', 'risk': 'destructive'},
         action_index=2,
     )
 
@@ -530,3 +528,28 @@ def test_autonomy_application_error_has_code() -> None:
     """`ApplicationError.code` используется в WARNING-логе причины отказа."""
     error = ApplicationError('x', details={})
     assert isinstance(error.code, str)
+
+
+@pytest.mark.parametrize(
+    'evidence',
+    [
+        {'kind': 'mcp_tool', 'tool': 'mcp__crm__update_item'},
+        {'kind': 'mcp_tool', 'tool': 'mcp__crm__update_item', 'risk': 'unknown'},
+        {'kind': 'mcp_tool', 'tool': 'mcp__user_crm__manage_account', 'risk': 'destructive'},
+    ],
+)
+async def test_mcp_missing_unknown_or_destructive_risk_never_passes_unattended(
+    evidence: dict[str, object],
+) -> None:
+    """В `unattended` отсутствующий, `unknown` и `destructive` риск MCP остаются человеку без вызова гейта."""
+    gate = _Gate()
+    stack = await _stack(mode=AutonomyMode.UNATTENDED, gate=gate)
+    await stack.add_proposal(proposal_id='prop-mcp-blocked', section='mcp_tool', evidence=evidence)
+
+    summary = await stack.service.resolve_after_pause(await _record(stack))
+
+    assert summary.auto_approved == 0
+    assert summary.pending == 1
+    assert summary.requeued is False
+    assert gate.requests == []
+    assert await stack.proposals.get_decision('prop-mcp-blocked') is None

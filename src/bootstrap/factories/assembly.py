@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from src.agent_core.mcp import MCPConfig
+from src.agent_core.mcp.policy import tool_alias
 from src.agent_core.models.settings import LLMConfig
 from src.agent_core.registry import AgentRegistry, default_registry, register_default_specs
-from src.application.approvals.proposal_service import ProposalService
+from src.application.approvals.proposal_service import MCP_TOOL_PREFIX, ProposalService, stricter_mcp_risk
 from src.application.approvals.queries import (
     GetProposalDecisionsQuery,
     GetProposalsQuery,
@@ -61,6 +63,7 @@ from src.application.memory_workspace.curation import (
 from src.application.memory_workspace.inbox import MemoryInboxService
 from src.application.memory_workspace.service import MemoryWorkspaceService
 from src.application.memory_workspace.ui_queries import MemoryUiFacade
+from src.application.runs.budget import SubagentBudgetGuard
 from src.application.runs.queries import (
     GetRunQuery,
     GetRunResumePlanQuery,
@@ -74,7 +77,12 @@ from src.application.skill_curator.trigger import SkillCurationTriggerAdapter
 from src.application.spend.dto import DeclaredSpendLimits
 from src.application.spend.queries import GetUserSpendSummaryQuery
 from src.application.support.docs import UserDocsService
-from src.application.triggers import TriggerDispatcher, TriggerScheduler, UserTriggerService
+from src.application.triggers import (
+    FireTriggerWebhookUseCase,
+    TriggerDispatcher,
+    TriggerScheduler,
+    UserTriggerService,
+)
 from src.bootstrap.agents.user_skills import build_user_skills_service, reserved_user_skill_names
 from src.bootstrap.factories.agent_options import product_agent_options
 from src.bootstrap.factories.agent_stack import build_agent_stack
@@ -91,18 +99,21 @@ from src.bootstrap.factories.persistence import resolve_execution_mode
 from src.bootstrap.factories.research import build_research_progress, build_research_services
 from src.bootstrap.factories.runs import RunStackDeps, build_run_stack, memory_context_provider
 from src.bootstrap.factories.speech import create_transcription_service
+from src.bootstrap.factories.subagent_tasks import build_parent_delivery_adapter, build_subagent_task_wiring
 from src.bootstrap.factories.web_access import build_public_web, build_web_search_service
 from src.bootstrap.tools.file_memory_tools import build_file_memory_tools
 from src.bootstrap.tools.search_tools import build_fetch_document_tool, build_search_tool
 from src.bootstrap.tools.session_search_tool import build_session_search_tool
 from src.bootstrap.tools.tool_catalog import side_effect_tool_names
+from src.bootstrap.tools.user_mcp_tools import user_server_alias
+from src.domain.mcp import classify_tool_risk
 from src.infrastructure.agent_runtime.memory_curator import (
     AgentCoreProductMemorySource,
     RegistryMemoryCuratorAgent,
 )
 from src.infrastructure.agent_runtime.memory_flush import MemoryInboxFlushAdapter
 from src.infrastructure.agent_runtime.skill_curator import RegistrySkillCuratorAgent
-from src.infrastructure.config import FileMemoryConfig, RunExecutionConfig
+from src.infrastructure.config import FileMemoryConfig, RunExecutionConfig, SubagentTasksConfig
 from src.infrastructure.config.decision_models import DecisionModelsConfig
 from src.infrastructure.config.secrets_vault import SecretsVaultConfig
 from src.infrastructure.config.spend_limits import SpendLimitsConfig
@@ -123,13 +134,35 @@ from src.infrastructure.security.secrets_vault import EnvelopeSecretCipher, EnvK
 from src.infrastructure.support.user_docs import FileDocsCatalog
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from src.agent_core.persistence import PersistenceHandle
     from src.application.identity.ports import IdentityUserRepositoryPort
+    from src.application.mcp.ports import UserMCPRepositoryPort
     from src.application.user_skills.service import UserSkillsService
     from src.bootstrap.container import AppContainer
     from src.bootstrap.factories.storage import StorageBundle
 
 _log = get_logger(__name__)
+
+
+def _build_mcp_risk_resolver(
+    repo: UserMCPRepositoryPort,
+) -> Callable[[str, str], Awaitable[str | None]]:
+    """Найти сохранённый риск MCP-инструмента владельца по alias; для прочих MCP — риск по имени."""
+    user_prefix = f'{MCP_TOOL_PREFIX}{user_server_alias("")}'
+
+    async def _resolve(user_id: str, tool_name: str) -> str | None:
+        if not tool_name.startswith(user_prefix):
+            return classify_tool_risk(tool_name).value
+        strictest: str | None = None
+        for server, tool in await repo.list_exposed(user_id=user_id):
+            if tool_alias(user_server_alias(server.name), tool.name) == tool_name:
+                risk = tool.risk.value
+                strictest = risk if strictest is None else stricter_mcp_risk(strictest, risk)
+        return strictest
+
+    return _resolve
 
 
 def create_app_container(  # noqa: C901, PLR0915 - линейная сборка composition root
@@ -274,6 +307,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
     goal_service = engagement.goal_service
     goal_starter = engagement.goal_starter
     goal_progress = engagement.goal_progress
+    goal_progress.bind_subagent_state(subagent_tasks=storage.subagent_tasks, runs=storage.runs)
     reconcile_goals = engagement.reconcile_goals
     reconcile_user_goals = engagement.reconcile_user_goals
     get_goal_query = engagement.get_goal_query
@@ -319,6 +353,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         user_skills_service=user_skills_service,
         memory_flush=memory_flush_adapter,
         secrets=user_secrets_service,
+        bind_middleware_deps=False,
     )
     user_llm_repo = storage.user_llm
     user_mcp_repo = storage.user_mcp
@@ -403,6 +438,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
     proposal_service = ProposalService(
         proposals=proposals,
         support=support_gateway,
+        mcp_risk_resolver=_build_mcp_risk_resolver(user_mcp_repo),
     )
     research_progress = build_research_progress(tasks=storage.research_tasks)
     execution_mode, fallback_reason = resolve_execution_mode(run_config.mode, backend)
@@ -430,12 +466,22 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         feature_enabled=autonomy_gate is not None,
     )
     spend_limits = SpendLimitsConfig.load()
+    declared_spend_limits = DeclaredSpendLimits(
+        max_cost_per_user_per_day_usd=spend_limits.max_cost_per_user_per_day_usd,
+        max_cost_per_run_usd=spend_limits.max_cost_per_run_usd,
+    )
     get_user_spend_summary_query = GetUserSpendSummaryQuery(
         repository=storage.spend,
-        declared_limits=DeclaredSpendLimits(
-            max_cost_per_user_per_day_usd=spend_limits.max_cost_per_user_per_day_usd,
-            max_cost_per_run_usd=spend_limits.max_cost_per_run_usd,
-        ),
+        declared_limits=declared_spend_limits,
+    )
+    subagent_tasks_config = SubagentTasksConfig.load()
+    subagent_budget_guard = SubagentBudgetGuard(
+        repository=storage.spend,
+        limits=declared_spend_limits,
+    )
+    parent_deliveries = build_parent_delivery_adapter(
+        checkpointer=persistence.checkpointer,
+        conversations=conversations,
     )
     run_stack = build_run_stack(
         RunStackDeps(
@@ -473,8 +519,26 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
             fork_adjudicator=fork_adjudicator,
             speculative_fork_enabled=speculative_fork_enabled,
             citation_verifier=citation_resolver,
+            subagent_tasks=storage.subagent_tasks,
+            subagent_settings=subagent_tasks_config.to_settings(),
+            subagent_budget_guard=subagent_budget_guard,
+            goals=storage.goals,
+            notifications=notification_service,
+            goal_progress=goal_progress,
+            parent_deliveries=parent_deliveries,
+            task_workspace_dir=agent_stack.sandbox_workspace_dir,
         )
     )
+    subagent_task_wiring = build_subagent_task_wiring(
+        run_stack=run_stack,
+        subagent_tasks=storage.subagent_tasks,
+        checkpointer=persistence.checkpointer,
+        conversations=conversations,
+    )
+    middleware_deps = agent_stack.middleware_deps
+    if middleware_deps is None:
+        raise RuntimeError('agent_stack не вернул middleware_deps для привязки subagent_tasks')
+    active_registry.bind_middleware_deps(replace(middleware_deps, subagent_tasks=subagent_task_wiring.port))
     start_goal_use_case = StartGoalUseCase(
         goals=storage.goals,
         service=goal_service,
@@ -497,6 +561,7 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
     trigger_service: UserTriggerService | None = None
     trigger_dispatcher: TriggerDispatcher | None = None
     trigger_scheduler: TriggerScheduler | None = None
+    fire_trigger_webhook_use_case: FireTriggerWebhookUseCase | None = None
     if trigger_repository is not None:
         trigger_service = UserTriggerService(repository=trigger_repository)
         trigger_dispatcher = TriggerDispatcher(
@@ -506,6 +571,11 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         )
         trigger_dispatcher.bind_skill_curation(SkillCurationTriggerAdapter(service=skill_curation_service))
         trigger_scheduler = TriggerScheduler(
+            repository=trigger_repository,
+            dispatcher=trigger_dispatcher,
+            notifications=notification_service,
+        )
+        fire_trigger_webhook_use_case = FireTriggerWebhookUseCase(
             repository=trigger_repository,
             dispatcher=trigger_dispatcher,
             notifications=notification_service,
@@ -615,11 +685,21 @@ def create_app_container(  # noqa: C901, PLR0915 - линейная сборка
         trigger_service=trigger_service,
         trigger_scheduler=trigger_scheduler,
         trigger_dispatcher=trigger_dispatcher,
+        fire_trigger_webhook_use_case=fire_trigger_webhook_use_case,
         goal_service=goal_service,
         get_goal_query=get_goal_query,
         list_goals_query=list_goals_query,
         start_goal_use_case=start_goal_use_case,
         reconcile_user_goals_use_case=reconcile_user_goals,
+        start_subagent_task_use_case=run_stack.start_subagent_task_use_case,
+        update_subagent_task_use_case=run_stack.update_subagent_task_use_case,
+        cancel_subagent_task_use_case=cast('Any', run_stack.cancel_subagent_task_use_case),
+        list_subagent_tasks_query=cast('Any', run_stack.list_subagent_tasks_query),
+        get_subagent_task_query=cast('Any', run_stack.get_subagent_task_query),
+        get_subagent_task_result_query=cast('Any', run_stack.get_subagent_task_result_query),
+        sweep_subagent_tasks_use_case=run_stack.subagent_task_sweep,
+        subagent_tasks_config=subagent_tasks_config,
+        subagent_task_wiring=subagent_task_wiring,
         start_research_task_use_case=research.start,
         cancel_research_task_use_case=research.cancel,
         list_research_tasks_query=research.list,

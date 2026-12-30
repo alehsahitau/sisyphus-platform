@@ -37,7 +37,7 @@ async def test_capabilities_returns_protocol_and_limits(make_client, principal, 
     assert body['locales'] == ['ru', 'en']
     assert body['limits']['view_events_max'] == view_module.VIEW_EVENTS_MAX
     assert body['features']['view_models'] is True
-    assert body['features']['sse'] is False
+    assert body['features']['sse'] is True
 
 
 async def test_capabilities_does_not_require_locale(make_client, principal, auth_headers) -> None:

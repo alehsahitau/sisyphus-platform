@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from src.application.errors import ForbiddenError
 from src.application.llm.capabilities import ALLOWED_REASONING_EFFORTS, normalize_reasoning_level
 from src.application.llm.catalog import ProviderCatalog
 from src.application.shared.dto import SelectionRequest, SelectionResult, SelectionSource
@@ -23,6 +24,9 @@ if TYPE_CHECKING:
 
 #: Префикс команды выбора агента (`agent.select.<agent_id>`).
 STARTER_AGENT_COMMAND_PREFIX = 'agent.select.'
+
+#: Префикс внутреннего id фонового воркера (`subagent.<name>`); клиент не выбирает его как обычного агента.
+INTERNAL_AGENT_ID_PREFIX = 'subagent.'
 
 #: Допустимый идентификатор модели: буквы, цифры, точка, дефис, слэш, двоеточие.
 _MODEL_ID = MODEL_ID_PATTERN
@@ -84,11 +88,14 @@ class ResolveAgentSelectionUseCase:
         Raises:
             UnknownAgentError / AgentAccessDeniedError: Если клиент передал несуществующий
                 или запрещённый по роли идентификатор агента.
+            ForbiddenError: Если клиент пытается выбрать внутренний id фонового воркера.
             ValueError: Если передан недопустимый провайдер или режим reasoning.
         """
         candidate_agent, source = self._pick_agent_candidate(request)
         if candidate_agent:
+            self._reject_internal_agent_id(candidate_agent)
             candidate_agent = self._legacy_agent_aliases.get(candidate_agent, candidate_agent)
+            self._reject_internal_agent_id(candidate_agent)
         spec = self._registry.check_access(candidate_agent, user_role=request.user_role)
         resolved_agent_id = spec.name
 
@@ -113,6 +120,20 @@ class ResolveAgentSelectionUseCase:
             requested_model=requested_model,
             requested_reasoning=reasoning,
         )
+
+    @staticmethod
+    def _reject_internal_agent_id(agent_id: str) -> None:
+        """Запретить выбор внутреннего id фонового воркера клиентским потоком.
+
+        Серверный приём фоновой задачи выбирает воркера отдельным путём
+        (`subagent_run_agent_id`), поэтому здесь id `subagent.*` запрещён из
+        любого источника (`command`, `modes`, session, profile) и для любой роли.
+        """
+        if agent_id.strip().startswith(INTERNAL_AGENT_ID_PREFIX):
+            raise ForbiddenError(
+                'Внутренний воркер недоступен для обычного выбора агента.',
+                details={'agent_id': agent_id.strip()},
+            )
 
     def _baseline_model(self, spec: AgentSpecView) -> tuple[str, str]:
         """Вернуть baseline-провайдера и модель профиля для режима auto/best."""
@@ -259,4 +280,9 @@ def _legacy_catalog(
     )
 
 
-__all__ = ['ALLOWED_REASONING_EFFORTS', 'STARTER_AGENT_COMMAND_PREFIX', 'ResolveAgentSelectionUseCase']
+__all__ = [
+    'ALLOWED_REASONING_EFFORTS',
+    'INTERNAL_AGENT_ID_PREFIX',
+    'STARTER_AGENT_COMMAND_PREFIX',
+    'ResolveAgentSelectionUseCase',
+]

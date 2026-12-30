@@ -130,9 +130,11 @@ async def test_hitl_only_for_write_and_destructive(monkeypatch: Any) -> None:
 
     interrupt_on = built[0].capabilities.interrupt_on
     assert 'mcp__user_jobs__list_jobs' not in interrupt_on
+    assert 'read_mcp_result_slice' not in interrupt_on
     assert 'mcp__user_jobs__update_job' in interrupt_on
     assert 'mcp__user_jobs__delete_job' in interrupt_on
-    assert len(built[0].tools) == len(ASSISTANT_SPEC.tools) + 1
+    assert any(getattr(tool, 'name', '') == 'read_mcp_result_slice' for tool in built[0].tools)
+    assert len(built[0].tools) == len(ASSISTANT_SPEC.tools) + 2
 
 
 def _admin_spec(*, extra: tuple[Any, ...]) -> AgentSpec:

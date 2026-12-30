@@ -200,6 +200,9 @@ async def test_task_worker_run_loops_starts_curation_loop_when_active(monkeypatc
     worker = SimpleNamespace(
         worker_id='w1',
         max_active_runs_per_user=1,
+        max_running_subagent=2,
+        background_worker_slots=2,
+        background_age_boost_after_sec=120,
         max_concurrent_runs=1,
         poll_interval=0.01,
         reconcile_interval=60.0,
@@ -230,6 +233,9 @@ async def test_task_worker_run_loops_skips_curation_without_service(monkeypatch:
     worker = SimpleNamespace(
         worker_id='w1',
         max_active_runs_per_user=1,
+        max_running_subagent=2,
+        background_worker_slots=2,
+        background_age_boost_after_sec=120,
         max_concurrent_runs=1,
         poll_interval=0.01,
         reconcile_interval=60.0,

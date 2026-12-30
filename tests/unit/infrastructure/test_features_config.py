@@ -23,11 +23,12 @@ def _reset_cache() -> Iterator[None]:
 
 
 def test_actions_reflect_what_is_implemented() -> None:
-    """Микрофон работает (локальный STT), скрепка — «скоро», а не исчезла."""
+    """Микрофон и текстовые вложения включены в поставке; дефолт класса скрепки остаётся `soon`."""
     config = FeatureConfig.load()
 
     assert config.composer_mic is FeatureState.ON
-    assert config.composer_attach is FeatureState.SOON
+    assert FeatureConfig.model_fields['composer_attach'].default is FeatureState.SOON
+    assert config.composer_attach is FeatureState.ON
 
 
 def test_env_override_turns_action_off(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -37,11 +38,11 @@ def test_env_override_turns_action_off(monkeypatch: pytest.MonkeyPatch) -> None:
     assert FeatureConfig.load().composer_mic is FeatureState.OFF
 
 
-def test_env_override_turns_action_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`on` включает действие, когда реализация появилась."""
-    monkeypatch.setenv('FEATURES_COMPOSER_ATTACH', 'on')
+def test_env_override_turns_action_soon(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Переменная окружения может вернуть скрепку в `soon` или `off` без правки кода."""
+    monkeypatch.setenv('FEATURES_COMPOSER_ATTACH', 'soon')
 
-    assert FeatureConfig.load().composer_attach is FeatureState.ON
+    assert FeatureConfig.load().composer_attach is FeatureState.SOON
 
 
 def test_unknown_state_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

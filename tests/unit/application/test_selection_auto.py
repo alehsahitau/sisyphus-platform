@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from src.application.errors import ForbiddenError
 from src.application.identity.selection import ResolveAgentSelectionUseCase
 from src.application.shared.dto import SelectionRequest
 
@@ -117,3 +118,37 @@ def test_auto_mode_rejects_unknown_reasoning() -> None:
 
     with pytest.raises(ValueError, match='Недопустимый режим reasoning'):
         resolver.execute(SelectionRequest(modes={'model': 'auto', 'reasoning': 'maximum'}))
+
+
+@pytest.mark.parametrize(
+    'request_payload',
+    [
+        {'command': 'agent.select.subagent.code_worker'},
+        {'command': 'subagent.code_worker'},
+        {'modes': {'agent': 'subagent.code_worker'}},
+        {'session_agent_id': 'subagent.code_worker'},
+        {'chat_profile': 'subagent.code_worker'},
+    ],
+)
+@pytest.mark.parametrize('user_role', ['user', 'system'])
+def test_internal_subagent_ids_are_rejected_from_every_selection_source(
+    request_payload: dict[str, Any],
+    user_role: str,
+) -> None:
+    """Клиент не выбирает внутреннего воркера ни из одного источника, даже с ролью system."""
+
+    class _InternalRegistry(_Registry):
+        def names(self) -> tuple[str, ...]:
+            return ('support_assistant', 'subagent.code_worker')
+
+        def check_access(self, name: str | None, *, user_role: str | None = None) -> AgentSpecView:
+            self.checked.append((name, user_role))
+            return _Spec(name=str(name), provider=None)
+
+    registry = _InternalRegistry()
+    resolver = ResolveAgentSelectionUseCase(registry=registry)
+
+    with pytest.raises(ForbiddenError):
+        resolver.execute(SelectionRequest(**request_payload, user_role=user_role))
+
+    assert registry.checked == []

@@ -34,6 +34,7 @@ for _module in _STATE_MODULES:
 _EXPECTED_STATES = frozenset(
     {
         'ActivityUiState',
+        'AutomationsState',
         'ChatState',
         'CliTokensState',
         'DocsState',

@@ -20,6 +20,7 @@ from src.ui_reflex.workspace.components.settings import (
 )
 from src.ui_reflex.workspace.components.settings_common import (
     _SETTINGS_NAV,
+    SETTINGS_ANCHOR_AUTOMATIONS,
 )
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ _SETTINGS_ANCHORS: tuple[str, ...] = (
     'settings-language',
     'settings-models',
     'settings-cli-tokens',
+    SETTINGS_ANCHOR_AUTOMATIONS,
     'settings-shortcuts',
     'settings-data',
     'settings-diagnostics',
@@ -247,8 +249,8 @@ def _heading_counts(component: rx.Component) -> tuple[int, int]:
     return markup.count('as:"h1"'), markup.count('as:"h2"')
 
 
-def test_settings_has_one_page_title_and_seven_section_headings() -> None:
-    """Заголовок экрана один, а секции (оформление, язык, модели, токены и т. д.) — второй уровень."""
+def test_settings_has_one_page_title_and_eight_section_headings() -> None:
+    """Заголовок экрана один, а секции (оформление, язык, модели, токены, автоматизации и т. д.) — второй уровень."""
     # Arrange
     component = _settings_content()
 
@@ -256,7 +258,7 @@ def test_settings_has_one_page_title_and_seven_section_headings() -> None:
     h1_count, h2_count = _heading_counts(component)
 
     # Assert
-    assert (h1_count, h2_count) == (1, 7)
+    assert (h1_count, h2_count) == (1, 8)
 
 
 def test_language_section_title_is_a_section_heading() -> None:

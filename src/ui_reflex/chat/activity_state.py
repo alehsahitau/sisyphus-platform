@@ -1,6 +1,7 @@
-"""Локальное раскрытие блока действий и ленивая загрузка полного следа запуска.
+"""Совместимое локальное раскрытие и ленивая загрузка полного следа запуска.
 
-`ActivityUiState` хранит стартовое раскрытие шагов. `ActivityTraceMixin`
+`ActivityUiState` оставлен для совместимости старого локального раскрытия:
+группы шагов стартуют свёрнутыми и не читают эту настройку. `ActivityTraceMixin`
 добавляет ограниченное состояние полного следа: пользователь раскрывает
 скрытые строки группы по кнопке, а журнал архивного запуска читается через
 `GetRunSnapshotQuery` с проверкой владельца владельцем сессии.
@@ -40,9 +41,10 @@ ACTIVITY_FULL_MAX_PAGES = 10
 
 
 def _activity_expanded_default() -> bool:
-    """Вернуть настроенное поведение блока действий.
+    """Вернуть совместимое значение настройки старого локального раскрытия.
 
-    Сбой конфигурации не должен ломать чат: показываем свёрнутый блок.
+    Лента групп его не использует: группы всегда стартуют свёрнутыми. Сбой
+    конфигурации не должен ломать совместимое состояние.
     """
     try:
         from src.infrastructure.config.reflex import ReflexSettings  # noqa: PLC0415 - конфиг нужен только здесь
@@ -57,12 +59,12 @@ def _activity_expanded_default() -> bool:
 
 
 def activity_expanded_by_default() -> bool:
-    """Стартовое раскрытие групп шагов из настройки UI-адаптера."""
+    """Совместимое значение настройки; группы шагов его не читают."""
     return _activity_expanded_default()
 
 
 class ActivityUiState(rx.State):
-    """Локальное раскрытие блока действий."""
+    """Совместимое локальное раскрытие: лента групп его не использует."""
 
     expanded: bool = False
 
@@ -125,10 +127,10 @@ def _limited_notice(locale: str, total: int) -> str:
     )
 
 
-def _current_activity_rows(state: Any, run_id: str) -> list[dict[str, str]] | None:
+def _current_activity_rows(state: Any, run_id: str) -> list[dict[str, Any]] | None:
     """Полные строки текущего запуска из backend-переменных состояния."""
     raw = getattr(state, '_activity_rows', None) or []
-    rows: list[dict[str, str]] = [dict(row) for row in raw if isinstance(row, dict)]
+    rows: list[dict[str, Any]] = [dict(row) for row in raw if isinstance(row, dict)]
     if not rows:
         return None
     current_run = _text(rows[0].get('run_id')) or _text(getattr(state, '_run_id', ''))
@@ -164,7 +166,7 @@ class ActivityTraceMixin(rx.State, mixin=True):
     #: Запуск, для которого раскрыт полный след (`''` — не раскрыт).
     activity_full_for: str = ''
     #: Строки раскрытого следа: не больше `ACTIVITY_FULL_ROW_LIMIT`.
-    activity_full_rows: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    activity_full_rows: list[dict[str, Any]] = []  # noqa: RUF012 - class-level state Reflex
     activity_full_loading: bool = False
     activity_full_loaded: bool = False
     activity_full_has_rows: bool = False
@@ -185,7 +187,7 @@ class ActivityTraceMixin(rx.State, mixin=True):
         target = self.activity_full_for
         if not target or self.activity_full_loading:
             return
-        rows: list[dict[str, str]] = [dict(row) for row in getattr(view, '_activity_rows', []) if isinstance(row, dict)]
+        rows: list[dict[str, Any]] = [dict(row) for row in getattr(view, '_activity_rows', []) if isinstance(row, dict)]
         if not rows:
             return
         current_run = _text(rows[0].get('run_id')) or _text(getattr(view, 'run_id', ''))
@@ -212,7 +214,7 @@ async def _load_trace_rows(
     target: str,
     user_id: str,
     locale: str,
-) -> tuple[list[dict[str, str]], str, bool]:
+) -> tuple[list[dict[str, Any]], str, bool]:
     """Прочитать строки полного следа: текущий запуск или журнал архивного."""
     try:
         current = _current_activity_rows(state, target)

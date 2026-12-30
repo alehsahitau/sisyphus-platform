@@ -16,8 +16,10 @@ from pydantic import BaseModel, Field
 
 from src.bootstrap.tools.sandbox_runner import (
     _ExecBackend,
-    normalize_workspace_path,
+    resolve_tool_path,
+    resolve_workspace_paths,
     untrusted_envelope,
+    workspace_enter_command,
 )
 from src.bootstrap.tools.tool_envelope import fail_envelope
 from src.infrastructure.logging import get_logger
@@ -67,15 +69,18 @@ def build_browser_tools(
     ) -> dict[str, Any]:
         """Запустить Playwright-скрипт или pytest-файл в sandbox и вернуть результат."""
         try:
-            script = normalize_workspace_path(script_path, root)
-            artifact = normalize_workspace_path(artifact_path, root, allow_empty=True)
+            paths = resolve_workspace_paths(root)
+            script = resolve_tool_path(script_path, paths)
+            artifact = resolve_tool_path(artifact_path, paths, for_write=True, allow_empty=True)
         except ValueError as exc:
             _log.debug('browser-инструмент отклонил путь', extra={'error_type': type(exc).__name__})
             return fail_envelope('invalid_argument', str(exc), impact='low')
         run_command = (
             f'python3 -m pytest -q {shlex.quote(script)}' if runner == 'pytest' else f'python3 {shlex.quote(script)}'
         )
-        command = f'cd {shlex.quote(root)} && {run_command}'
+        ensure_cwd = paths.scoped and paths.cwd != paths.read_root
+        prefix = workspace_enter_command(paths.cwd, ensure_dir=ensure_cwd)
+        command = f'{prefix}{run_command}'
         effective_timeout = max(5, min(int(timeout_sec), 300))
         try:
             response = await asyncio.to_thread(backend.execute, command, timeout=effective_timeout)
@@ -87,7 +92,7 @@ def build_browser_tools(
         if artifact:
             check = await asyncio.to_thread(
                 backend.execute,
-                f'cd {shlex.quote(root)} && test -f {shlex.quote(artifact)}',
+                f'{prefix}test -f {shlex.quote(artifact)}',
                 timeout=10,
             )
             if getattr(check, 'exit_code', None) == 0:

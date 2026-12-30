@@ -10,6 +10,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from src.application.errors import NotFoundError, VersionConflictError
+from src.application.events import RunStatus
+from src.application.research_tasks.dto import ResearchOverview
 from src.domain.research_task import ResearchTask, ResearchTaskStatus
 
 if TYPE_CHECKING:
@@ -169,6 +171,30 @@ class PostgresResearchTaskRepository:
                 'Исследовательская задача уже изменилась.', details={'research_task_id': task.research_task_id}
             )
         return _task(row)
+
+    async def list_overview(self, *, user_id: str, limit: int) -> tuple[ResearchOverview, ...]:
+        """Одна выборка без N+1, длинных вопросов и мутаций между create и attach_run."""
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT t.title, t.status, r.status AS run_status
+                  FROM app.research_tasks t
+                  LEFT JOIN app.runs r ON r.run_id = t.run_id AND r.user_id = t.user_id
+                 WHERE t.user_id = %s
+                 ORDER BY t.created_at DESC, t.research_task_id DESC
+                 LIMIT %s
+                """,
+                (user_id, max(0, limit)),
+            )
+            rows = await cur.fetchall()
+        return tuple(
+            ResearchOverview(
+                title=row['title'],
+                status=ResearchTaskStatus(row['status']),
+                run_status=RunStatus(row['run_status']) if row['run_status'] else None,
+            )
+            for row in rows
+        )
 
     async def list_for_user(self, *, user_id: str, limit: int) -> tuple[ResearchTask, ...]:
         """Вернуть задачи владельца от новых к старым."""

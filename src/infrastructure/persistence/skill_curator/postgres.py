@@ -24,6 +24,10 @@ from src.application.skill_curator.dto import (
     SkillCuratorState,
     SkillProposal,
 )
+from src.infrastructure.persistence.sql_visibility import (
+    CURATION_EXCLUDED_EXECUTION_CLASSES_SQL,
+    VISIBLE_MESSAGE_PREDICATE_M,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -188,7 +192,7 @@ class PostgresSkillCuratorRepository:
         del now
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                """
+                f"""
                 SELECT u.user_id
                   FROM app.users AS u
                   LEFT JOIN app.skill_curator_state AS s ON s.user_id = u.user_id
@@ -207,7 +211,7 @@ class PostgresSkillCuratorRepository:
                          FROM app.runs AS r
                         WHERE r.user_id = u.user_id
                           AND r.status = 'completed'
-                          AND r.execution_class NOT IN ('research', 'speculative_fork')
+                          AND r.execution_class NOT IN ({CURATION_EXCLUDED_EXECUTION_CLASSES_SQL})
                           AND NOT EXISTS (
                               SELECT 1
                                 FROM app.conversations AS c
@@ -459,12 +463,12 @@ class PostgresSkillCuratorRepository:
         """Вернуть completed-run'ы окна после watermark без research/deleted."""
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                """
+                f"""
                 SELECT r.run_id, r.conversation_id, r.created_at
                   FROM app.runs AS r
                  WHERE r.user_id = %s
                    AND r.status = 'completed'
-                   AND r.execution_class NOT IN ('research', 'speculative_fork')
+                   AND r.execution_class NOT IN ({CURATION_EXCLUDED_EXECUTION_CLASSES_SQL})
                    AND r.created_at <= %s
                    AND NOT EXISTS (
                        SELECT 1
@@ -502,12 +506,13 @@ class PostgresSkillCuratorRepository:
             return []
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                """
+                f"""
                 SELECT m.run_id, m.role, m.content
                   FROM app.messages AS m
                   JOIN app.runs AS r ON r.run_id = m.run_id AND r.user_id = %s
                  WHERE m.run_id = ANY(%s::text[])
                    AND m.role IN ('user', 'assistant')
+                   AND {VISIBLE_MESSAGE_PREDICATE_M}
                    AND (
                        m.role = 'user'
                        OR m.seq = (

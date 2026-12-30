@@ -24,12 +24,13 @@ from langgraph.errors import GraphBubbleUp, GraphDrained, GraphInterrupt, GraphR
 from langgraph.types import Command
 
 from src.agent_core.agent_tracing import trace_context
-from src.agent_core.agents.delegation_events import bind_delegation_sink, reset_delegation_sink
 from src.agent_core.agents.middlewares.attempts import AttemptRecorder, bind_recorder, reset_recorder
+from src.agent_core.agents.middlewares.compaction_control import consume_compaction_result, reset_compaction_result
 from src.agent_core.agents.middlewares.degraded import mark_degraded, reset_degraded
 from src.agent_core.agents.middlewares.loop_guard import reset_loop_guard
+from src.agent_core.agents.middlewares.pre_action_review import match_review_record
 from src.agent_core.agents.settings import checkpoint_durability_of
-from src.agent_core.agents.subagents import bind_usage_ledger, reset_usage_ledger
+from src.agent_core.agents.usage_ledger import bind_usage_ledger, reset_usage_ledger
 from src.agent_core.mcp.run_context import run_credential_scope
 from src.application.events import (
     ApprovalRequestedPayload,
@@ -37,12 +38,10 @@ from src.application.events import (
     RunStatus,
     RuntimeEvent,
 )
-from src.application.tool_events import (
-    delegation_delta_payload,
-    delegation_reasoning_payload,
-)
 from src.infrastructure.agent_runtime.budget import _default_price_resolver
 from src.infrastructure.agent_runtime.citation_payloads import final_citations
+from src.infrastructure.agent_runtime.context_snapshot import prepare_manual_compaction_turn, summary_usage_scope
+from src.infrastructure.agent_runtime.executor_stream import fatal_pump_error
 from src.infrastructure.agent_runtime.executor_support import (
     gearshift_configurable,
     prompt_with_memory,
@@ -50,15 +49,14 @@ from src.infrastructure.agent_runtime.executor_support import (
     resume_memory_message,
     run_secret_scope,
 )
+from src.infrastructure.agent_runtime.executor_workspace import ExecutorWorkspace, sandbox_unavailable_event
 from src.infrastructure.agent_runtime.fork_context import ForkContextProvider, build_run_graph_input
 from src.infrastructure.agent_runtime.projection import (
-    _DelegationStreamSink,
     _ProjectionAccumulator,
     _pump_graph_stream,
     turn_marker_id,
 )
 from src.infrastructure.agent_runtime.stream_helpers import (
-    _MODE_CHUNK_LEN,
     _batch_failure_events,
     _batch_id,
     _interrupt_actions,
@@ -71,7 +69,7 @@ from src.infrastructure.agent_runtime.stream_helpers import (
 from src.infrastructure.agent_runtime.terminal_sequence import terminal_sequence
 from src.infrastructure.agent_runtime.usage import UsageLedger
 from src.infrastructure.logging import get_logger, masked_error_detail
-from src.infrastructure.sandbox.context import workspace_scope
+from src.infrastructure.sandbox.contracts import SandboxUnavailableError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -86,6 +84,11 @@ if TYPE_CHECKING:
     from src.application.secrets.service import UserSecretsService
     from src.application.shared.dto import RunRequest
     from src.application.shared.ports import ResumeRequest
+    from src.infrastructure.agent_runtime.task_workspace import (
+        SubagentTaskScopeResolverPort,
+        WorkspaceBinding,
+    )
+    from src.infrastructure.sandbox.workspace_guard import WorkspaceWriteGuardPort
 
     #: Резолвер тарифа модели для расчёта стоимости запуска.
     type PriceResolver = Callable[[str | None, str], ModelPricingSection | None]
@@ -153,6 +156,9 @@ class RegistryRunExecutor:
         side_effect_tools: frozenset[str] | None = None,
         secrets: UserSecretsService | None = None,
         citation_verifier: CitationVerifierPort | None = None,
+        task_scope_resolver: SubagentTaskScopeResolverPort | None = None,
+        task_workspace_dir: str = '/workspace',
+        workspace_write_guard: WorkspaceWriteGuardPort | None = None,
     ) -> None:
         """Собрать исполнитель.
 
@@ -176,6 +182,13 @@ class RegistryRunExecutor:
                 контекст редактирования известных значений.
             citation_verifier: Owner-scoped проверка кандидатов citations для
                 `message.final.citations`; без неё citations не эмитятся.
+            task_scope_resolver: Резолвер `SubagentTask` по `run_id`/скрытому
+                разговору/владельцу; без него запуск `subagent` отклоняется
+                fail-closed (`sandbox_unavailable`).
+            task_workspace_dir: Корень workspace родительского разговора внутри
+                песочницы для `TaskScope.from_task`.
+            workspace_write_guard: Узкий порт координации эксклюзивного писателя;
+                без него используется процесс-локальный in-memory guard.
 
         Raises:
             ValueError: Если `stream_modes` не содержит `'values'`.
@@ -195,6 +208,11 @@ class RegistryRunExecutor:
         self._side_effect_tools = frozenset(side_effect_tools or ())
         self._secrets = secrets
         self._citation_verifier = citation_verifier
+        self._workspace = ExecutorWorkspace(
+            task_scope_resolver=task_scope_resolver,
+            task_workspace_dir=task_workspace_dir,
+            write_guard=workspace_write_guard,
+        )
 
     async def stream(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
         """Запустить агента и отдавать отредактированные события рантайма.
@@ -206,11 +224,24 @@ class RegistryRunExecutor:
             `RuntimeEvent` (дельты, проекции, `approval.requested`, терминальный статус).
         """
         with run_secret_scope(self._secrets, user_id=request.user_id, refs=request.secret_refs):
-            async for event in self._stream_impl(request):
-                yield redacted_event(event)
+            async with self._workspace.session(request) as outcome:
+                if isinstance(outcome, RuntimeEvent):
+                    yield redacted_event(outcome)
+                    return
+                async for event in self._stream_impl(request, workspace_binding=outcome):
+                    yield redacted_event(event)
 
-    async def _stream_impl(self, request: RunRequest) -> AsyncIterator[RuntimeEvent]:
+    async def _stream_impl(
+        self,
+        request: RunRequest,
+        *,
+        workspace_binding: WorkspaceBinding | None = None,
+    ) -> AsyncIterator[RuntimeEvent]:
         """Исполнить ход внутри уже привязанного контекста секретов запуска."""
+        binding = workspace_binding or self._workspace.default_binding(
+            conversation_id=request.conversation_id,
+            user_id=request.user_id,
+        )
         try:
             handle = await self._handle_for(request)
         except Exception as exc:  # noqa: BLE001 - контракт порта: сбой не выходит наружу
@@ -230,14 +261,20 @@ class RegistryRunExecutor:
 
         run_prompt = ''
         turn_prompt = request.turn_prompt or request.prompt
+        configurable: dict[str, Any] = dict(gearshift_configurable(request))
         if request.resume_from_checkpoint:
             # Повтор прерванного запуска: состояние уже в checkpoint, новый
             # пользовательский ход не добавляется и memory-блок не дублируется.
             graph_input: Any = None
         else:
-            prompt = await prompt_with_memory(self._memory_context_provider, request.prompt, request.user_id)
+            effective_prompt, compact_cfg = prepare_manual_compaction_turn(request.prompt, request.run_id)
+            if compact_cfg:
+                configurable.update(compact_cfg)
+            prompt = await prompt_with_memory(self._memory_context_provider, effective_prompt, request.user_id)
             run_prompt = prompt
-            turn_prompt = request.prompt
+            turn_prompt = effective_prompt
+            run_prompt = prompt
+            turn_prompt = effective_prompt
             graph_input = await build_run_graph_input(
                 request, handle, prompt=prompt, fork_context_provider=self._fork_context_provider
             )
@@ -253,7 +290,7 @@ class RegistryRunExecutor:
             stream_mode=list(self._stream_modes),
             reasoning=request.reasoning,
             metadata={'checkpoint_durability': durability},
-            config={'configurable': gearshift_configurable(request)},
+            config={'configurable': configurable},
         )
         async for event in self._events_from_stream(
             stream,
@@ -263,6 +300,7 @@ class RegistryRunExecutor:
             agent_id=request.agent_id,
             provider=getattr(handle, 'provider', '') or '',
             model_name=getattr(handle, 'model_name', '') or '',
+            context_window=getattr(handle, 'context_window', None),
             started=perf_counter(),
             recursion_limit=getattr(handle, 'recursion_limit', 0),
             max_total_tokens=getattr(handle, 'max_total_tokens', None),
@@ -272,6 +310,7 @@ class RegistryRunExecutor:
             prime_existing=bool(request.resume_from_checkpoint),
             run_prompt=run_prompt,
             turn_prompt=turn_prompt,
+            workspace_binding=binding,
         ):
             yield event
 
@@ -326,11 +365,24 @@ class RegistryRunExecutor:
             `RuntimeEvent` продолжения выполнения.
         """
         with run_secret_scope(self._secrets, user_id=request.user_id, refs=request.secret_refs):
-            async for event in self._resume_impl(request):
-                yield redacted_event(event)
+            async with self._workspace.session(request) as outcome:
+                if isinstance(outcome, RuntimeEvent):
+                    yield redacted_event(outcome)
+                    return
+                async for event in self._resume_impl(request, workspace_binding=outcome):
+                    yield redacted_event(event)
 
-    async def _resume_impl(self, request: ResumeRequest) -> AsyncIterator[RuntimeEvent]:
+    async def _resume_impl(
+        self,
+        request: ResumeRequest,
+        *,
+        workspace_binding: WorkspaceBinding | None = None,
+    ) -> AsyncIterator[RuntimeEvent]:
         """Возобновить граф внутри уже привязанного контекста секретов запуска."""
+        binding = workspace_binding or self._workspace.default_binding(
+            conversation_id=request.conversation_id,
+            user_id=request.user_id,
+        )
         try:
             handle = await self._handle_for(request)
         except Exception as exc:  # noqa: BLE001 - контракт порта: сбой не выходит наружу
@@ -399,6 +451,7 @@ class RegistryRunExecutor:
                 agent_id=request.agent_id,
                 provider=getattr(handle, 'provider', '') or '',
                 model_name=getattr(handle, 'model_name', '') or '',
+                context_window=getattr(handle, 'context_window', None),
                 started=perf_counter(),
                 recursion_limit=getattr(handle, 'recursion_limit', 0),
                 max_total_tokens=getattr(handle, 'max_total_tokens', None),
@@ -409,6 +462,7 @@ class RegistryRunExecutor:
                 turn_prompt=request.turn_prompt,
                 prior_usage=request.prior_usage,
                 elapsed_before_sec=request.elapsed_before_sec,
+                workspace_binding=binding,
             ):
                 yield event
 
@@ -444,6 +498,7 @@ class RegistryRunExecutor:
         started: float,
         max_total_tokens: int | None,
         max_wall_clock_sec: float | None,
+        context_window: int | None = None,
         max_cost_usd: float | None = None,
         hitl_tools: frozenset[str] = frozenset(),
         prime_existing: bool = False,
@@ -452,8 +507,13 @@ class RegistryRunExecutor:
         prior_usage: Mapping[str, int | float] | None = None,
         elapsed_before_sec: float = 0.0,
         recursion_limit: int = 0,
+        workspace_binding: WorkspaceBinding | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
         """Нормализовать поток графа в события (общий путь для старта и resume)."""
+        binding = workspace_binding or self._workspace.default_binding(
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
         usage_ledger = UsageLedger(
             max_total_tokens=max_total_tokens,
             price_hook=self._pricing,
@@ -471,22 +531,22 @@ class RegistryRunExecutor:
             hitl_tools=hitl_tools,
             provider=provider,
             model_name=model_name,
+            context_window=context_window,
             usage_ledger=usage_ledger,
         )
         started = started - max(0.0, elapsed_before_sec)
         recorder = AttemptRecorder()
         recorder_previous = bind_recorder(recorder)
-        # Очередь сводит графовый стрим и события субагента: без моста deltas
-        # субагента ждали бы завершения узла и не приходили в реальном времени.
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        sink_previous = bind_delegation_sink(_DelegationStreamSink(queue, accumulator))
         ledger_previous = bind_usage_ledger(usage_ledger)
         # MCP-tools читают credential текущего запуска из ContextVar.
         stack = ExitStack()
-        stack.enter_context(run_credential_scope(run_id))
-        # Sandbox-backend выбирает workspace по conversation_id/thread_id.
-        stack.enter_context(workspace_scope(conversation_id, user_id))
+        stack.enter_context(run_credential_scope(run_id, owner_id=user_id))
+        # Фоновая задача работает в workspace родителя; обычный запуск — в своём.
+        self._workspace.bind_execution(stack, binding, user_id)
+        stack.enter_context(summary_usage_scope(usage_ledger, provider=provider, model_name=model_name))
         reset_degraded()
+        reset_compaction_result()
         reset_loop_guard()
         budget_reason: str | None = None
         pending_interrupt: tuple[Any, int, str | None, Any] | None = None
@@ -500,10 +560,6 @@ class RegistryRunExecutor:
                     if item_kind == 'error':
                         raise item
                     if pending_interrupt is not None:
-                        continue
-                    if item_kind == 'delegation':
-                        for event in self._delegation_events(accumulator, item):
-                            yield event
                         continue
                     chunk = item
                     accumulator.note_attempts(recorder.take())
@@ -545,14 +601,14 @@ class RegistryRunExecutor:
                     },
                 )
                 _set_span_status(RunStatus.AWAITING_DECISION.value)
-                yield RuntimeEvent(
-                    EventKind.RUN_TERMINAL,
-                    {
-                        'status': RunStatus.AWAITING_DECISION.value,
-                        'usage': self._usage_payload(accumulator, provider, model_name),
-                        'elapsed_sec': perf_counter() - started,
-                    },
-                )
+                ctx = accumulator.context_snapshot_payload(compaction=consume_compaction_result())
+                payload_out: dict[str, Any] = {
+                    'status': RunStatus.AWAITING_DECISION.value,
+                    'usage': self._usage_payload(accumulator, provider, model_name),
+                    'elapsed_sec': perf_counter() - started,
+                    **({'context': ctx} if ctx is not None else {}),
+                }
+                yield RuntimeEvent(EventKind.RUN_TERMINAL, payload_out)
                 return
             except GraphDrained:
                 _log.warning(
@@ -611,6 +667,14 @@ class RegistryRunExecutor:
                 # Control-flow LangGraph не является ошибкой запуска: базовый
                 # класс и его подклассы должны дойти до вызывающего кода.
                 raise
+            except SandboxUnavailableError as exc:
+                yield sandbox_unavailable_event(
+                    exc,
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                )
+                return
             except Exception as exc:  # noqa: BLE001 - контракт порта: сбой не выходит наружу
                 _log.error(
                     'сбой потокового исполнения агента',
@@ -631,7 +695,7 @@ class RegistryRunExecutor:
             # остановки процесса. Фатальное исключение задачи иначе теряется в
             # `gather(return_exceptions=True)` и run фиксируется как `completed`.
             await asyncio.gather(pump, return_exceptions=True)
-            fatal = self._fatal_pump_error(pump)
+            fatal = fatal_pump_error(pump)
             if fatal is not None:
                 raise fatal
 
@@ -649,8 +713,9 @@ class RegistryRunExecutor:
                     agent_id=agent_id,
                     interrupts=interrupts,
                     usage=self._usage_payload(accumulator, provider, model_name),
+                    context=accumulator.context_snapshot_payload(compaction=consume_compaction_result()),
                     elapsed_sec=perf_counter() - started,
-                    origin_subagent=accumulator.take_interrupt_origin(),
+                    pre_action_reviews=accumulator.pre_action_reviews,
                 ):
                     yield event
                 return
@@ -687,57 +752,16 @@ class RegistryRunExecutor:
             ):
                 yield event
         finally:
-            # Привязка recorder, приёмник субагента и графовый стрим не должны
-            # жить после хода: следующий запуск в том же контексте увидел бы чужое.
+            # Привязка recorder, ledger и графовый стрим не должны жить после
+            # хода: следующий запуск в том же контексте увидел бы чужое.
             reset_recorder(recorder_previous)
-            reset_delegation_sink(sink_previous)
             reset_usage_ledger(ledger_previous)
+            reset_compaction_result()
             stack.close()
             if not pump.done():
                 pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
             await self._close_stream(stream)
-
-    def _delegation_events(self, accumulator: _ProjectionAccumulator, item: Any) -> list[RuntimeEvent]:  # noqa: PLR0911 - линейный разбор kind событий субагента
-        """Превратить сырое событие обёртки субагента в `RuntimeEvent` каталога."""
-        if not (isinstance(item, tuple) and len(item) == _MODE_CHUNK_LEN):
-            return []
-        kind, payload = item
-        if not isinstance(payload, Mapping):
-            return []
-        call_id = str(payload.get('call_id') or '')
-        subagent = str(payload.get('subagent') or '')
-        text = str(payload.get('text') or '')
-        if kind in {EventKind.DELEGATION_DELTA.value, EventKind.DELEGATION_REASONING.value}:
-            if not text:
-                return []
-            if kind == EventKind.DELEGATION_DELTA.value:
-                event_kind = EventKind.DELEGATION_DELTA
-                fragment = delegation_delta_payload(
-                    call_id=call_id,
-                    subagent=subagent,
-                    text=text,
-                    seq_in_agent=int(payload.get('seq_in_agent') or 0),
-                )
-            else:
-                event_kind = EventKind.DELEGATION_REASONING
-                fragment = delegation_reasoning_payload(call_id=call_id, subagent=subagent, text=text)
-            return [RuntimeEvent(event_kind, fragment)]
-        if kind == EventKind.DELEGATION_INTERRUPT.value:
-            # Мост субагента сообщает владельца прерывания раньше, чем LangGraph
-            # отдаёт чанк `__interrupt__`: к моменту создания proposal имя известно.
-            # Событие не публикуется в журнал: это внутренняя координация исполнителя.
-            accumulator.note_interrupt_origin(str(payload.get('subagent') or ''))
-            return []
-        if kind == EventKind.DELEGATION_STATUS.value:
-            status_event = accumulator.delegation_status_event(
-                call_id=call_id,
-                subagent=subagent,
-                status=str(payload.get('status') or ''),
-            )
-            return [status_event] if status_event is not None else []
-        _log.debug('неизвестное событие субагента пропущено', extra={'kind': str(kind)[:64]})
-        return []
 
     async def _interrupt_events(  # noqa: PLR0913 - контекст запуска и владелец прерывания передаются явно
         self,
@@ -749,8 +773,9 @@ class RegistryRunExecutor:
         agent_id: str,
         interrupts: int,
         usage: dict[str, float | int] | None = None,
+        context: dict[str, Any] | None = None,
         elapsed_sec: float = 0.0,
-        origin_subagent: str = '',
+        pre_action_reviews: Mapping[str, Any] | None = None,
     ) -> list[RuntimeEvent]:
         """Создать durable-предложения и события паузы HITL."""
         actions = _interrupt_actions(chunk)
@@ -760,6 +785,12 @@ class RegistryRunExecutor:
             # поэтому порядок action_requests фиксируется в action_index.
             batch_id = _batch_id(run_id, actions)
             for index, action in enumerate(actions):
+                review = match_review_record(
+                    pre_action_reviews,
+                    tool_name=str(action.get('name') or ''),
+                    args=action.get('args'),
+                    tool_call_id=str(action.get('id') or ''),
+                )
                 proposal = await self._proposals.create_from_action(
                     run_id=run_id,
                     conversation_id=conversation_id,
@@ -767,7 +798,7 @@ class RegistryRunExecutor:
                     action=action,
                     batch_id=batch_id,
                     action_index=index,
-                    origin_subagent=origin_subagent,
+                    review=review,
                 )
                 if proposal is not None:
                     proposal_ids.append(proposal.proposal_id)
@@ -795,7 +826,6 @@ class RegistryRunExecutor:
                 'user_id': user_id,
                 'interrupts': interrupts,
                 'proposals': len(proposal_ids),
-                'origin_subagent': origin_subagent,
             },
         )
         _set_span_status(RunStatus.AWAITING_DECISION.value)
@@ -808,6 +838,7 @@ class RegistryRunExecutor:
             'interrupt_count': interrupts,
             'usage': usage,
             'elapsed_sec': elapsed_sec,
+            **({'context': context} if context is not None else {}),
         }
         if proposal_ids:
             terminal['proposal_ids'] = proposal_ids
@@ -866,24 +897,6 @@ class RegistryRunExecutor:
         )
         if reason is not None:
             mark_degraded(reason)
-
-    @staticmethod
-    def _fatal_pump_error(pump: asyncio.Task[Any]) -> BaseException | None:
-        """Вернуть фатальное исключение pump-задачи, если она им завершилась.
-
-        `end` в очередь ставится из `finally`, поэтому после него нельзя понять,
-        дочитан ли граф. Обычный `Exception` доходит до цикла отдельным сигналом
-        `error`; здесь важны только `BaseException` вне `Exception`
-        (`SystemExit`/`KeyboardInterrupt`): остановка процесса не финализирует
-        run и не превращается в сбой запуска. Штатная отмена pump'а (бюджет)
-        сбоем не считается.
-        """
-        if not pump.done() or pump.cancelled():
-            return None
-        exception = pump.exception()
-        if isinstance(exception, Exception):
-            return None
-        return exception
 
     @staticmethod
     async def _close_stream(stream: Any) -> None:

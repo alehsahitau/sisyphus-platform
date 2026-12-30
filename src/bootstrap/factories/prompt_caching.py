@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from langchain.agents.middleware.types import AgentMiddleware
     from langchain_core.language_models import BaseChatModel
 
-    from src.agent_core.agents.settings import AgentSpec, SubAgentSpec
+    from src.agent_core.agents.settings import AgentSpec, AsyncSubAgentSpec, PreActionReviewerSpec
 
 __all__ = ['build_prompt_cache_middleware', 'with_prompt_cache_subagents']
 
@@ -71,23 +71,28 @@ def with_prompt_cache_subagents(
     Returns:
         Спека с middleware у всех вложенных саб-агентов (или та же спека, если их нет).
     """
-    subagents = tuple(_with_subagent_middleware(sub, middleware) for sub in spec.capabilities.subagents)
-    if subagents == spec.capabilities.subagents:
+    async_subagents = tuple(
+        _with_subagent_middleware(worker, middleware) for worker in spec.capabilities.async_subagents
+    )
+    reviewers = tuple(_with_subagent_middleware(rev, middleware) for rev in spec.capabilities.pre_action_reviewers)
+    if async_subagents == spec.capabilities.async_subagents and reviewers == spec.capabilities.pre_action_reviewers:
         return spec
-    capabilities = spec.capabilities.model_copy(update={'subagents': subagents})
+    capabilities = spec.capabilities.model_copy(
+        update={
+            'async_subagents': async_subagents,
+            'pre_action_reviewers': reviewers,
+        }
+    )
     return spec.model_copy(update={'capabilities': capabilities})
 
 
-def _with_subagent_middleware(
-    spec: SubAgentSpec,
+def _with_subagent_middleware[Spec: 'PreActionReviewerSpec | AsyncSubAgentSpec'](
+    spec: Spec,
     middleware: AgentMiddleware[Any, Any, Any],
-) -> SubAgentSpec:
-    """Рекурсивно добавить middleware в `extra_middleware` саб-агента и его потомков."""
-    nested = tuple(_with_subagent_middleware(child, middleware) for child in spec.capabilities.subagents)
+) -> Spec:
+    """Добавить middleware в `extra_middleware` воркера или ревьюера без дубля."""
     extras = spec.capabilities.extra_middleware
-    if not any(getattr(item, 'name', None) == middleware.name for item in extras):
-        extras = (*extras, middleware)
-    if extras == spec.capabilities.extra_middleware and nested == spec.capabilities.subagents:
+    if any(getattr(item, 'name', None) == middleware.name for item in extras):
         return spec
-    capabilities = spec.capabilities.model_copy(update={'extra_middleware': extras, 'subagents': nested})
+    capabilities = spec.capabilities.model_copy(update={'extra_middleware': (*extras, middleware)})
     return spec.model_copy(update={'capabilities': capabilities})

@@ -398,7 +398,28 @@ async def test_list_claimable_and_due_sql_exclude_research_deleted_paused() -> N
     assert 'app.deleted_users' in claimable_sql
     assert 'update_paused' in claimable_sql
     due_sql = sqls[1][0]
-    assert "r.execution_class NOT IN ('research', 'speculative_fork')" in due_sql
+    assert "r.execution_class NOT IN ('research', 'speculative_fork', 'subagent')" in due_sql
     assert 'c.deleted_at IS NOT NULL' in due_sql
     assert 'last_curated_run_created_at' in due_sql
     assert 'app.deleted_users' in due_sql
+
+
+async def test_curation_messages_filter_system_origin_input_sql() -> None:
+    """Выборка сообщений куратора исключает metadata.origin служебного входа."""
+    cursor, sqls = _cursor(many=[[], []])
+    repo = _repo(cursor)
+
+    await repo.list_curation_messages(user_id='u1', run_ids=['run-1'])
+    await repo.list_runs_for_curation(
+        user_id='u1',
+        after_created_at=None,
+        after_run_id='',
+        upper_bound=_NOW,
+        limit=5,
+    )
+
+    message_sql = sqls[0][0]
+    assert "COALESCE(m.metadata->>'origin', '') IN ('subagent_followup')" in message_sql
+    assert "c.conversation_kind <> 'chat'" in message_sql
+    runs_sql = sqls[1][0]
+    assert "r.execution_class NOT IN ('research', 'speculative_fork', 'subagent')" in runs_sql

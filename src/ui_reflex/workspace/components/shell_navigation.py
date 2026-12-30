@@ -40,6 +40,11 @@ def _mobile_display() -> Any:
     return rx.breakpoints(initial='flex', md='none')
 
 
+def _sidebar_support_display() -> Any:
+    """Порог пункта «Помощь» в боковой панели: только от `md` (62em) до `lg` (80em)."""
+    return rx.breakpoints(initial='none', md='block', lg='none')
+
+
 def _label_display() -> Any:
     """Видимость подписи пункта в зависимости от состояния сайдбара."""
     return rx.cond(WorkspaceState.sidebar_open, 'block', 'none')
@@ -95,7 +100,7 @@ def _nav_item(
                 flex_shrink='0',
             )
         )
-    elif section in {'chat', 'goals'}:
+    elif section == 'chat':
         children.append(
             rx.box(
                 rx.cond(
@@ -259,6 +264,23 @@ def _support_nav_item(
         rx.tooltip(button, content=content, side='right'),
     )
     return item
+
+
+def _sidebar_support_item() -> rx.Component:
+    """Пункт «Помощь» в боковой панели только на ширине от `md` до `lg`.
+
+    Ниже `md` (62em) вход живёт в мобильном меню, начиная с `lg` (80em) — в
+    плавающей кнопке `support_launcher`. На `[md, lg)` оба скрыты.
+    """
+    if SUPPORT_FEATURE is FeatureState.OFF:
+        return cast('rx.Component', rx.fragment())
+    component: rx.Component = rx.box(
+        _support_nav_item(),
+        width='100%',
+        display=_sidebar_support_display(),
+        custom_attrs={'data-sidebar-support': 'true'},
+    )
+    return component
 
 
 def _nav_group_label(label_key: str, *, labels_visible: Any | None = None) -> rx.Component:

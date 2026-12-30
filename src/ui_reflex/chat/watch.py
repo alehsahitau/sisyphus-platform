@@ -95,6 +95,9 @@ class _ConversationWatchPort(_SessionGuardPort):
             latest_status=latest.status.value if latest is not None else '',
             pending_ids=tuple(str(item) for item in response.pending_proposal_ids),
             queue_count=int(response.queue_count),
+            background_tasks_active=int(getattr(response, 'background_tasks_active', 0) or 0),
+            background_tasks_undelivered=int(getattr(response, 'background_tasks_undelivered', 0) or 0),
+            background_tasks_revision=str(getattr(response, 'background_tasks_revision', '') or ''),
         )
         return self._snapshot
 
@@ -110,6 +113,7 @@ class _ConversationWatchPort(_SessionGuardPort):
                 cards=cards_key(cards),
                 outbox_count=len(self._state.outbox),
                 attached=dict(self._state._watch_attached),
+                background_tasks=str(getattr(self._state, '_background_tasks_key', '') or ''),
             )
 
     async def remember(self, step: WatchStep, snapshot: WatchSnapshot) -> None:
@@ -123,6 +127,8 @@ class _ConversationWatchPort(_SessionGuardPort):
                 self._state._watch_latest = snapshot.latest_run_id
             if step.reload_history:
                 self._state._watch_message_seq = snapshot.message_seq
+            if step.reload_background_tasks:
+                self._state._background_tasks_key = snapshot.background_tasks_key
 
     async def connection(self, status: str, *, reason: str = '') -> None:
         """Записать транспортное состояние (унаследовано от session-guard порта)."""
@@ -156,6 +162,17 @@ class _ConversationWatchPort(_SessionGuardPort):
                 return False
         if step.reload_outbox:
             await self._state._load_outbox(self._user_id)
+            if not await self.is_current(self._conversation_id, self._generation):
+                return False
+        if step.reload_background_tasks:
+            snapshot_key = self._snapshot.background_tasks_key if self._snapshot is not None else ''
+            reloaded = await self._state._reload_background_tasks(
+                self._container,
+                user_id=self._user_id,
+                summary_key=snapshot_key,
+            )
+            if not reloaded:
+                return False
             if not await self.is_current(self._conversation_id, self._generation):
                 return False
         if step.restore_terminal:

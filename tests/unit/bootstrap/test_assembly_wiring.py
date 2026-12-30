@@ -22,9 +22,11 @@ from src.bootstrap.support.proposals import SupportProposalGateway
 from src.bootstrap.tools.mcp_tool_search import McpToolSearchMiddleware
 from src.bootstrap.tools.skill_tool_disclosure import DeferredToolGateMiddleware
 from src.bootstrap.tools.tool_bundles import BUNDLES
+from src.infrastructure.agent_runtime.subagent_tasks import DurableSubagentTaskAdapter
 from src.infrastructure.config.features import FeatureState
 from src.infrastructure.github import GitHubIssuesClient
 from src.infrastructure.persistence import FailClosedGoalArtifactAdapter
+from src.infrastructure.persistence.subagent_tasks.checkpoint import CheckpointParentDeliveryAdapter
 from tests.support.container import build_test_container
 
 if TYPE_CHECKING:
@@ -480,3 +482,20 @@ async def test_register_mcp_tools_keeps_internal_search_when_mcp_search_disabled
     assert len(middlewares) == 1
     assert middlewares[0]._static_names == set(BUNDLES[ASSISTANT_ID])
     assert any(getattr(tool, 'name', '') == 'mcp__admin__read_quotes' for tool in spec.tools)
+
+
+async def test_container_wires_subagent_task_port_and_checkpoint_parent_deliveries() -> None:
+    """Assembly связывает durable-порт задач в middleware deps и реальный checkpoint-адаптер."""
+    container = build_test_container(registry=AgentRegistry())
+    deps = container.registry.middleware_deps
+    wiring = container.subagent_task_wiring
+
+    assert deps is not None
+    assert wiring is not None
+    assert isinstance(wiring.port, DurableSubagentTaskAdapter)
+    assert deps.subagent_tasks is wiring.port
+    assert isinstance(wiring.parent_deliveries, CheckpointParentDeliveryAdapter)
+    assert container.start_subagent_task_use_case is not None
+    assert container.cancel_subagent_task_use_case is not None
+    assert container.subagent_tasks_config is not None
+    assert container.subagent_tasks_config.enabled is False

@@ -23,11 +23,14 @@ from typing import TYPE_CHECKING
 
 from src.application.citations import citations_from_message_final, message_metadata_with_citations
 from src.application.conversations.dto import (
-    CONVERSATION_KIND_CHAT,
-    CONVERSATION_KIND_RESEARCH,
     ConversationRecord,
     FinalReply,
     MessageRecord,
+    conversation_kind_for,
+)
+from src.application.conversations.visibility import (
+    SYSTEM_ORIGIN_METADATA_KEY,
+    SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP,
 )
 from src.application.errors import FinalReplyWriteError, RunFinalizeUnavailableError
 from src.application.events import (
@@ -84,9 +87,9 @@ def _queue_wait_ms(record: RunRecord) -> int:
 async def load_turn_prompt(runs: RunCoordinator, run_id: str) -> str:
     """Прочитать исходный prompt запуска для границы citations на resume.
 
-    После reconcile checkpoint-resume вход уже удалён — тогда границу держит
-    серверный маркер сообщения в checkpoint. Сбой чтения не отменяет resume
-    и логируется без текста хода.
+    Если вход отсутствует, границу дополнительно держит серверный маркер
+    сообщения в checkpoint. Сбой чтения не отменяет resume и логируется без
+    текста хода.
     """
     try:
         prompt = await runs.input_for(run_id)
@@ -227,7 +230,7 @@ class WorkerFinalizeMixin:
         if not text:
             return None
         now = datetime.now(tz=UTC)
-        kind = CONVERSATION_KIND_RESEARCH if record.execution_class == 'research' else CONVERSATION_KIND_CHAT
+        kind = conversation_kind_for(record.execution_class)
         return FinalReply(
             conversation=ConversationRecord(
                 conversation_id=record.conversation_id,
@@ -272,6 +275,10 @@ class WorkerFinalizeMixin:
         if not str(terminal.get('final_text') or '').strip():
             return {}
         metadata: dict[str, Any] = {}
+        if record.execution_class == SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP:
+            # Метка ведёт UI-подпись «Продолжение по результатам фоновых задач»;
+            # служебный пользовательский вход остаётся скрыт по тому же ключу.
+            metadata[SYSTEM_ORIGIN_METADATA_KEY] = SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP
         try:
             metadata.update(message_metadata_with_citations(citations))
         except Exception as exc:  # noqa: BLE001 - metadata citations не должны ломать финал
@@ -447,9 +454,7 @@ class WorkerFinalizeMixin:
                 agent_id=record.agent_id,
                 run_id=record.run_id,
                 payload=payload,
-                conversation_kind=(
-                    CONVERSATION_KIND_RESEARCH if record.execution_class == 'research' else CONVERSATION_KIND_CHAT
-                ),
+                conversation_kind=conversation_kind_for(record.execution_class),
                 metadata=metadata,
             )
         except Exception as exc:  # noqa: BLE001 - терминал уже зафиксирован
@@ -499,9 +504,7 @@ class WorkerFinalizeMixin:
                 agent_id=record.agent_id,
                 run_id=record.run_id,
                 payload=terminal,
-                conversation_kind=(
-                    CONVERSATION_KIND_RESEARCH if record.execution_class == 'research' else CONVERSATION_KIND_CHAT
-                ),
+                conversation_kind=conversation_kind_for(record.execution_class),
                 metadata=reply_metadata,
             )
             if not history_ok and status is RunStatus.COMPLETED:

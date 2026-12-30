@@ -5,10 +5,11 @@
     * `AgentRuntimeConfig` — то, что меняется от окружения к окружению (лимиты,
       `recursion_limit`, дефолты capabilities). Живёт в `BaseAppConfig` с префиксом
       `AGENT_` и файлом `config/agents.toml`.
-    * `AgentSpec` / `SubAgentSpec` / `AgentCapabilities` — то, что описывает
-      конкретного агента в коде: промпт, инструменты, набор способностей,
-      навыки (`skills`), память (`memory`), права ФС (`permissions`) и бэкенд
-      (`StateBackend` / `StoreBackend` / `FilesystemBackend`).
+    * `AgentSpec` / `PreActionReviewerSpec` / `AsyncSubAgentSpec` /
+      `AgentCapabilities` — то, что описывает конкретного агента в коде:
+      промпт, инструменты, набор способностей, навыки (`skills`), память
+      (`memory`), права ФС (`permissions`) и бэкенд (`StateBackend` /
+      `StoreBackend` / `FilesystemBackend`).
       Это не конфиг окружения, поэтому обычные frozen-модели pydantic.
 """
 
@@ -33,13 +34,7 @@ type StreamMode = Literal['values', 'updates', 'messages', 'debug']
 #: Режим доступности встроенных инструментов `FilesystemMiddleware` из `deepagents`.
 type FilesystemToolsMode = Literal['all', 'read_only', 'none']
 
-#: Способ публикации саб-агентов родителю (`task_<name>` инструменты, нативный `task` из `deepagents`, либо оба).
-type SubAgentDispatchMode = Literal['tools', 'native', 'both']
-
-#: Режим контекстной изоляции саб-агента в `deepagents` (`isolated` — чистый вход, `fork` — наследование истории).
-type SubAgentIsolationMode = Literal['isolated', 'fork']
-
-#: Явный профиль сборки middleware для специализированных субагентов (вместо копирования родителя).
+#: Явный профиль сборки middleware для воркеров и ревьюеров (вместо копирования родителя).
 type SubAgentMiddlewareProfile = Literal['subagent', 'reviewer']
 
 #: Режим хвоста после суммаризации: `lean` ограничивает дословный хвост бюджетом
@@ -92,12 +87,22 @@ def validate_inherited_tool_names(inherit_tool_names: Iterable[str], *, capabili
 def checkpoint_durability_of(handle: Any) -> CheckpointDurability:
     """Вернуть effective durability handle; отсутствие поля означает дефолт `async`.
 
+    Агент с async-делегированием обязан работать в режиме `sync`: иначе ACK
+    доставки мог бы обогнать запись checkpoint, а повтор узла модели после
+    падения создал бы вторую задачу с новым `tool_call_id`.
+
     Raises:
-        ValueError: Если поле handle содержит недопустимый режим.
+        ValueError: Если поле handle содержит недопустимый режим или async-агенту
+            выбран не `sync`.
     """
     raw = getattr(handle, 'checkpoint_durability', DEFAULT_CHECKPOINT_DURABILITY)
     if isinstance(raw, str) and raw in CHECKPOINT_DURABILITY_MODES:
-        return cast('CheckpointDurability', raw)
+        durability = cast('CheckpointDurability', raw)
+        if getattr(handle, 'requires_sync_checkpoint', False) and durability != 'sync':
+            raise ValueError(
+                f'агент с async-делегированием требует checkpoint_durability=sync; получено {durability!r}'
+            )
+        return durability
     allowed = ', '.join(CHECKPOINT_DURABILITY_MODES)
     raise ValueError(f'checkpoint_durability handle должен быть одним из {allowed}; получено {raw!r}')
 
@@ -212,8 +217,6 @@ class CapabilityDefaults(ConfigSection):
         limit_exit_behavior: Что делать при упоре в лимит.
         filesystem_mode: Режим доступности виртуальной ФС (`all`, `read_only`, `none`).
         allow_shell_execute: Разрешать ли инструмент `execute` (требует sandbox backend).
-        general_purpose_subagent: Включать ли встроенного `general-purpose` саб-агента.
-        subagent_mode: Способ публикации `SubAgentSpec` (`tools`, `native`, `both`).
     """
 
     todo_list: bool = True
@@ -245,8 +248,6 @@ class CapabilityDefaults(ConfigSection):
     limit_exit_behavior: LimitExitBehavior = 'end'
     filesystem_mode: FilesystemToolsMode = 'read_only'
     allow_shell_execute: bool = False
-    general_purpose_subagent: bool = False
-    subagent_mode: SubAgentDispatchMode = 'tools'
 
     @model_validator(mode='after')
     def _validate_summarization_fractions(self) -> CapabilityDefaults:
@@ -261,34 +262,6 @@ class CapabilityDefaults(ConfigSection):
 
 #: Единый экземпляр дефолтов для фабрик middleware и builder-ов (не читает env/TOML).
 CAPABILITY_DEFAULTS: CapabilityDefaults = CapabilityDefaults()
-
-
-class DelegationSection(ConfigSection):
-    """Тексты и метки делегирования из секции `[delegation]`.
-
-    Attributes:
-        tag: Тег спанов Phoenix для запусков саб-агентов.
-        tool_description_template: Шаблон описания инструмента `task_<name>`;
-            обязан содержать подстановку `{description}`.
-        empty_result_message: Ответ родителю, если саб-агент не вернул текста.
-    """
-
-    tag: str = Field(default='subagent', min_length=1)
-    tool_description_template: str = (
-        '{description}\n\n'
-        'Делегируй этому саб-агенту законченную подзадачу одним вызовом: он не видит '
-        'историю диалога, поэтому в `task` опиши задачу, входные данные и требуемый '
-        'формат результата. Вернётся только итоговый ответ саб-агента.'
-    )
-    empty_result_message: str = Field(default='Саб-агент не вернул текстового результата.', min_length=1)
-
-    @field_validator('tool_description_template')
-    @classmethod
-    def _has_description_placeholder(cls, value: str) -> str:
-        """Проверить наличие подстановки `{description}`."""
-        if '{description}' not in value:
-            raise ValueError('tool_description_template должен содержать подстановку {description}')
-        return value
 
 
 def runtime_config() -> AgentRuntimeConfig:
@@ -343,6 +316,47 @@ class CriticalRubricPolicy(SpecModel):
         return value
 
 
+class PreActionReviewPolicy(SpecModel):
+    """Фиксированная политика предварительного ревью действия до HITL.
+
+    Политика принадлежит коду спеки: модель и клиентский ввод не выбирают
+    ревьюера, список триггерных инструментов и глубину ревизий. Проверка
+    предложенного, ещё не подтверждённого действия выражена детерминированно:
+    ревью запускается для каждого триггерного tool call до паузы HITL, без
+    вероятностного гейта.
+
+    Attributes:
+        trigger_tools: Имена инструментов, вызовы которых требуют ревью.
+        reviewer: Имя изолированного ревьюера из `pre_action_reviewers`.
+        max_revisions: Сколько раз модель может переработать ответ после
+            `RISK` (`0..2`); после исчерпания предложение уходит в HITL как есть.
+        timeout_sec: Предел времени одного вызова ревьюера.
+    """
+
+    trigger_tools: tuple[str, ...] = Field(min_length=1)
+    reviewer: str = Field(min_length=1)
+    max_revisions: int = Field(default=1, ge=0, le=2)
+    timeout_sec: float = Field(default=60, gt=0)
+
+    @field_validator('trigger_tools')
+    @classmethod
+    def _validate_trigger_tools(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        """Отклонить пустые и повторяющиеся имена триггерных инструментов."""
+        if any(not item.strip() for item in value):
+            raise ValueError('trigger_tools не должен содержать пустые имена')
+        if len(set(value)) != len(value):
+            raise ValueError('trigger_tools не должен содержать дубли')
+        return value
+
+    @field_validator('reviewer')
+    @classmethod
+    def _validate_reviewer(cls, value: str) -> str:
+        """Отклонить пустое имя ревьюера."""
+        if not value.strip():
+            raise ValueError('reviewer не должен быть пустым')
+        return value
+
+
 class AgentCapabilities(CapabilityDefaults):
     """Набор способностей глубокого агента (`create_deep_agent`).
 
@@ -384,7 +398,12 @@ class AgentCapabilities(CapabilityDefaults):
         critical_rubric: Фиксированная политика проверки критической мутации данных;
             `None` — агент не проверяется. Включается флагом
             `AgentRuntimeConfig.critical_rubric_enabled`.
-        subagents: Спеки саб-агентов (`SubAgentSpec`).
+        pre_action_review: Политика ревью предлагаемых действий до HITL;
+            `None` — ревью выключено.
+        pre_action_reviewers: Изолированные спеки ревьюеров для
+            `pre_action_review`; не публикуются как инструменты делегирования.
+        async_subagents: Спеки фоновых воркеров (`AsyncSubAgentSpec`); при
+            непустом наборе агент получает `DurableSubAgentMiddleware`.
         extra_middleware: Готовые middleware, добавляемые в стек агента.
         tail_mode: Режим дословного хвоста после сжатия (`lean` по умолчанию).
         min_tail_user_messages: Минимум последних реальных `HumanMessage`, которые
@@ -414,7 +433,9 @@ class AgentCapabilities(CapabilityDefaults):
     permissions: tuple[Any, ...] = ()
     interrupt_on: dict[str, bool] = Field(default_factory=dict)
     critical_rubric: CriticalRubricPolicy | None = None
-    subagents: tuple[SubAgentSpec, ...] = ()
+    pre_action_review: PreActionReviewPolicy | None = None
+    pre_action_reviewers: tuple[PreActionReviewerSpec, ...] = ()
+    async_subagents: tuple[AsyncSubAgentSpec, ...] = ()
     extra_middleware: tuple[Any, ...] = ()
     tail_mode: TailMode = 'lean'
     min_tail_user_messages: int = Field(default=2, ge=1)
@@ -469,9 +490,7 @@ class AgentCapabilities(CapabilityDefaults):
         Args:
             runtime: Runtime-настройки фабрики.
             defaults: Секция дефолтов; при `None` берётся `runtime.capabilities`.
-                Субагенты используют отдельную секцию (`subagent_capabilities`),
-                чтобы их middleware-бюджеты были сжаты и срабатывали раньше
-                предохранителя шагов.
+                Ревьюеры и воркеры могут задать явные бюджеты в своей спеке.
         """
         resolved = defaults or runtime.capabilities
         updates: dict[str, Any] = {
@@ -490,22 +509,28 @@ class AgentCapabilities(CapabilityDefaults):
         return result
 
     @model_validator(mode='after')
-    def _validate_subagent_fork_mode(self) -> AgentCapabilities:
-        """Запретить `mode='fork'` там, где publish-режим его не поддерживает.
+    def _validate_pre_action_reviewers(self) -> AgentCapabilities:
+        """Проверить связь политики ревью с объявленными ревьюерами."""
+        names = [reviewer.name for reviewer in self.pre_action_reviewers]
+        if len(set(names)) != len(names):
+            raise ValueError('имена pre_action_reviewers не уникальны')
+        if self.pre_action_review is not None and self.pre_action_review.reviewer not in names:
+            raise ValueError(
+                f'pre_action_review.reviewer={self.pre_action_review.reviewer!r} отсутствует в pre_action_reviewers'
+            )
+        return self
 
-        В `SubAgentDispatchMode='tools'` саб-агент запускается изолированным
-        вызовом `task_<name>` без истории родителя; молчаливая подмена fork на
-        isolated недопустима — такой граф падает на валидации. `both` тоже
-        отвергается, потому что tools-ветка не умеет fork.
-        """
-        if self.subagent_mode == 'native':
+    @model_validator(mode='after')
+    def _validate_async_subagents(self) -> AgentCapabilities:
+        """Проверить уникальность имён и типов async-воркеров."""
+        if not self.async_subagents:
             return self
-        for subagent in self.subagents:
-            if subagent.mode == 'fork':
-                raise ValueError(
-                    f"SubAgentSpec {subagent.name!r} с mode='fork' требует subagent_mode='native': "
-                    f'режим {self.subagent_mode!r} публикует изолированный task_<name> без истории родителя'
-                )
+        names = [item.name for item in self.async_subagents]
+        if len(set(names)) != len(names):
+            raise ValueError('имена async_subagents не уникальны')
+        agent_types = [item.agent_type for item in self.async_subagents]
+        if len(set(agent_types)) != len(agent_types):
+            raise ValueError('типы async_subagents не уникальны')
         return self
 
 
@@ -515,12 +540,12 @@ class AgentSpec(SpecModel):
     Attributes:
         name: Имя агента; попадает в имя графа и в трейсы Phoenix.
         system_prompt: Системный промпт агента (`USER`-слот перед `BASE` и `SUFFIX`).
-        description: Для чего агент нужен; используется в UI и при делегировании.
+        description: Для чего агент нужен; используется в UI и при ревью.
         provider: Имя профиля провайдера из `LLMConfig`; при `None` берётся
             `default_provider` (локальный сервинг).
         model_params: Переопределения профиля модели (`temperature`, `num_ctx`, ...).
         tools: Прикладные инструменты агента.
-        capabilities: Набор способностей (планирование, делегирование, VFS, skills, memory, HITL).
+        capabilities: Набор способностей (планирование, VFS, skills, memory, HITL).
         response_format: Схема структурированного ответа для `create_deep_agent`.
         state_schema: Кастомная схема состояния (подкласс `DeepAgentState`).
         context_schema: Схема неизменяемого runtime-контекста LangGraph.
@@ -547,68 +572,118 @@ class AgentSpec(SpecModel):
     allowed_roles: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     metadata: dict[str, Any] = Field(default_factory=dict)
-    #: Runtime-резолв промпта (например, переопределение субагента из
-    #: `[subagent_prompts]`) для трейсинга; в сериализацию спеки не входит.
+    #: Runtime-резолв промпта (например, продуктовая память) для трейсинга;
+    #: в сериализацию спеки не входит.
     resolved_prompt_template: Any = Field(default=None, exclude=True, repr=False)
 
 
-class SubAgentSpec(AgentSpec):
-    """Спека саб-агента, публикуемого родителю через `subagents=` (`task`) или `task_<name>`.
+class PreActionReviewerSpec(AgentSpec):
+    """Спека изолированного ревьюера предлагаемого действия до HITL.
+
+    Ревьюер не публикуется как инструмент делегирования и собирается в
+    отдельный граф `create_agent`: получает только собственный промпт,
+    разрешённые read-only инструменты родителя и структурный `ReviewReport`.
 
     Attributes:
-        description: Обязательно: по этому тексту родительский агент решает,
-            когда делегировать задачу.
-        tool_name: Имя инструмента делегирования; по умолчанию `task_<name>`.
-        recursion_limit: Явный предел шагов графа саб-агента; при `None`
-            используется бюджет, вычисленный по собранному графу субагента
-            (или пол `runtime.subagent_recursion_limit`).
-        inherit_tools: Добавлять ли инструменты родителя к собственным.
-        inherit_tool_names: Allow-list имён инструментов родителя при `inherit_tools=True`
-            (пустой кортеж — не наследовать ничего); защищает от передачи write-инструментов.
-        mode: Режим контекста (`'isolated'` — чистый вход, `'fork'` — продолжение истории родителя).
-        middleware_profile: Именованный профиль сборки middleware субагента
-            (`'subagent'`, `'reviewer'`, `'sql_analyst'`, `'custom'`), чтобы
-            субагент получал собственные политики вместо копирования родительских.
+        description: Назначение ревьюера для трейсинга и документации.
+        inherit_tools: Добавлять ли разрешённые инструменты родителя.
+        inherit_tool_names: Allow-list имён инструментов родителя при
+            `inherit_tools=True` (пустой кортеж — не наследовать ничего).
+        middleware_profile: Профиль сборки middleware ревьюера.
     """
 
     description: str = Field(min_length=1)
-    tool_name: str | None = None
-    recursion_limit: int | None = Field(default=None, gt=0)
     inherit_tools: bool = False
     inherit_tool_names: tuple[str, ...] = ()
-    mode: SubAgentIsolationMode = 'isolated'
-    middleware_profile: SubAgentMiddlewareProfile = 'subagent'
+    middleware_profile: SubAgentMiddlewareProfile = 'reviewer'
 
     @model_validator(mode='after')
-    def _validate_inherited_tools(self) -> SubAgentSpec:
-        """Запретить write/interrupt-инструменты в allow-list наследования у любого саб-агента."""
+    def _validate_inherited_tools(self) -> PreActionReviewerSpec:
+        """Запретить write/interrupt-инструменты в allow-list наследования ревьюера."""
         validate_inherited_tool_names(self.inherit_tool_names, capabilities=self.capabilities)
         return self
 
-    def resolve_recursion_limit(self, runtime: AgentRuntimeConfig, *, derived: int | None = None) -> int:
-        """Вернуть предел шагов саб-агента с учётом бюджета его графа.
 
-        Приоритет: явный `recursion_limit` спеки → `derived` (бюджет
-        скомпилированного графа саб-агента) → `runtime.subagent_recursion_limit`
-        → последний резерв для handle вне фабрики.
-        """
-        if self.recursion_limit is not None:
-            return self.recursion_limit
-        if derived is not None:
-            return derived
-        if runtime.subagent_recursion_limit is not None:
-            return runtime.subagent_recursion_limit
-        return FALLBACK_RECURSION_LIMIT
+class AsyncSubAgentSpec(AgentSpec):
+    """Спека фонового воркера, исполняемого durable-запуском `app.runs`.
+
+    Воркер не создаёт HITL, вложенных делегирований и не получает
+    пользовательский MCP или продуктовые write-инструменты. Внутренний id
+    воркера в реестре может содержать точку (`subagent.code_worker`), а
+    инструменты фонового делегирования адресуют его коротким `agent_type`.
+
+    Attributes:
+        description: Обязательное описание для выбора типа задачи моделью.
+        workspace_access: Правило записи воркера в workspace родителя.
+        update_strategy: `interrupt` отменяет текущий запуск при уточнении,
+            `enqueue` дорабатывает текущий и запускает новое поколение после.
+        deadline_sec: Срок задачи по умолчанию для этого воркера.
+        middleware_profile: Профиль сборки middleware воркера.
+        sandbox_side_effect_tools: Явный allow-list side-effect инструментов,
+            которым разрешено работать только внутри sandbox задачи (например,
+            графики и экспорт в `/workspace/tasks/{task_id}`). Инструменты
+            остаются в `capabilities.side_effect_tools` для ретраев, loop guard
+            и HITL-политики; поле лишь не даёт валидатору спутать их с
+            побочным write-инструментом.
+    """
+
+    name: str = Field(min_length=1, pattern=r'^[a-z0-9_\-\.]+$')
+    description: str = Field(min_length=1)
+    workspace_access: Literal['none', 'artifacts', 'exclusive'] = 'none'
+    update_strategy: Literal['interrupt', 'enqueue'] = 'interrupt'
+    deadline_sec: int = Field(default=900, gt=0)
+    middleware_profile: SubAgentMiddlewareProfile = 'subagent'
+    sandbox_side_effect_tools: tuple[str, ...] = ()
 
     @property
-    def delegation_tool_name(self) -> str:
-        """Имя инструмента делегирования (`tool_name` либо `task_<name>`)."""
-        return self.tool_name or f'task_{self.name}'
+    def agent_type(self) -> str:
+        """Короткое имя типа задачи без внутреннего префикса `subagent.`."""
+        return self.name.removeprefix('subagent.')
+
+    def _sandbox_side_effect_allowlist(self) -> frozenset[str]:
+        """Проверить allow-list sandbox-only side-effect инструментов."""
+        capabilities = self.capabilities
+        allowed = set(self.sandbox_side_effect_tools)
+        if any(not name.strip() for name in allowed):
+            raise ValueError('sandbox_side_effect_tools не должен содержать пустые имена')
+        if len(allowed) != len(self.sandbox_side_effect_tools):
+            raise ValueError('sandbox_side_effect_tools не должен содержать дубли')
+        unknown = allowed - set(capabilities.side_effect_tools)
+        if unknown:
+            raise ValueError(
+                f'sandbox_side_effect_tools должен входить в capabilities.side_effect_tools: {sorted(unknown)}'
+            )
+        if allowed & set(capabilities.interrupt_on):
+            raise ValueError('sandbox_side_effect_tools не может пересекаться с interrupt_on')
+        return frozenset(allowed)
+
+    @model_validator(mode='after')
+    def _validate_async_worker(self) -> AsyncSubAgentSpec:
+        """Запретить воркеру HITL, вложенность, MCP и write/async-инструменты."""
+        capabilities = self.capabilities
+        if capabilities.interrupt_on:
+            raise ValueError('AsyncSubAgentSpec не допускает interrupt_on: воркер не создаёт HITL')
+        if capabilities.async_subagents:
+            raise ValueError('AsyncSubAgentSpec не допускает вложенных async-саб-агентов')
+        if capabilities.allow_user_mcp:
+            raise ValueError('AsyncSubAgentSpec требует allow_user_mcp=False')
+        allowed_sandbox = self._sandbox_side_effect_allowlist()
+        forbidden = (set(capabilities.side_effect_tools) | set(capabilities.interrupt_on)) - allowed_sandbox
+        for tool in self.tools:
+            tool_name = str(getattr(tool, 'name', '') or '')
+            if not tool_name:
+                continue
+            if tool_name == 'task' or tool_name.startswith('task_') or tool_name.endswith('_async_task'):
+                raise ValueError(f'AsyncSubAgentSpec не допускает инструмент делегирования {tool_name!r}')
+            if tool_name in forbidden:
+                raise ValueError(f'AsyncSubAgentSpec не допускает write-инструмент {tool_name!r}')
+        return self
 
 
 AgentCapabilities.model_rebuild()
 AgentSpec.model_rebuild()
-SubAgentSpec.model_rebuild()
+PreActionReviewerSpec.model_rebuild()
+AsyncSubAgentSpec.model_rebuild()
 
 
 class AgentRuntimeConfig(BaseAppConfig):
@@ -619,8 +694,6 @@ class AgentRuntimeConfig(BaseAppConfig):
     config_files: ClassVar[tuple[str, ...]] = ('config/agents.toml',)
 
     recursion_limit: int | None = Field(default=None, gt=0)
-    subagent_recursion_limit: int | None = Field(default=None, gt=0)
-    max_subagent_depth: int = Field(default=2, ge=0)
     default_provider: str | None = None
     tracing: bool = True
     critical_rubric_enabled: bool = False
@@ -628,9 +701,6 @@ class AgentRuntimeConfig(BaseAppConfig):
     stream_default: StreamMode = 'values'
     checkpoint_durability: CheckpointDurability = DEFAULT_CHECKPOINT_DURABILITY
     capabilities: CapabilityDefaults = CapabilityDefaults()
-    subagent_capabilities: CapabilityDefaults = CapabilityDefaults(model_call_limit=15, tool_call_limit=10)
-    delegation: DelegationSection = DelegationSection()
-    subagent_prompts: dict[str, str] = Field(default_factory=dict)
 
     @field_validator('checkpoint_durability', mode='before')
     @classmethod
@@ -645,27 +715,52 @@ class AgentRuntimeConfig(BaseAppConfig):
 
     def check_invariants(self) -> None:
         """Проверить согласованность runtime-настроек."""
-        if (
-            self.recursion_limit is not None
-            and self.subagent_recursion_limit is not None
-            and self.subagent_recursion_limit > self.recursion_limit
-        ):
+        section = self.capabilities
+        if section.summarization_keep >= section.summarization_trigger:
             raise ValueError(
-                f'subagent_recursion_limit={self.subagent_recursion_limit} '
-                f'не может превышать recursion_limit={self.recursion_limit}'
+                f'capabilities.summarization_keep={section.summarization_keep} должен быть меньше '
+                f'capabilities.summarization_trigger={section.summarization_trigger}'
+            )
+        if section.summarization_keep_fraction >= section.summarization_trigger_fraction:
+            raise ValueError(
+                f'capabilities.summarization_keep_fraction={section.summarization_keep_fraction} должен быть меньше '
+                f'capabilities.summarization_trigger_fraction={section.summarization_trigger_fraction}'
             )
 
-        for name, section in (
-            ('capabilities', self.capabilities),
-            ('subagent_capabilities', self.subagent_capabilities),
-        ):
-            if section.summarization_keep >= section.summarization_trigger:
-                raise ValueError(
-                    f'{name}.summarization_keep={section.summarization_keep} должен быть меньше '
-                    f'{name}.summarization_trigger={section.summarization_trigger}'
-                )
-            if section.summarization_keep_fraction >= section.summarization_trigger_fraction:
-                raise ValueError(
-                    f'{name}.summarization_keep_fraction={section.summarization_keep_fraction} должен быть меньше '
-                    f'{name}.summarization_trigger_fraction={section.summarization_trigger_fraction}'
-                )
+
+def requires_sync_checkpoint(spec: AgentSpec) -> bool:
+    """Требует ли спека синхронной записи checkpoint для async-делегирования.
+
+    Воркер (`AsyncSubAgentSpec`) и родитель с непустым
+    `capabilities.async_subagents` обязаны работать в режиме `sync`: иначе ACK
+    доставки мог бы обогнать запись checkpoint, а повтор узла модели после
+    падения создал бы вторую задачу с новым `tool_call_id`.
+    """
+    return isinstance(spec, AsyncSubAgentSpec) or bool(spec.capabilities.async_subagents)
+
+
+def resolve_build_runtime(spec: AgentSpec, config: AgentRuntimeConfig | None) -> AgentRuntimeConfig:
+    """Вернуть runtime сборки: async-спека при неявном конфиге получает `sync`.
+
+    Глобальный дефолт durability остаётся `async`; явный `async`/`exit` в
+    `config` не подменяется и отклоняется `ensure_checkpoint_durability`.
+    """
+    runtime = config or AgentRuntimeConfig.load()
+    if config is None and requires_sync_checkpoint(spec) and runtime.checkpoint_durability != 'sync':
+        return runtime.model_copy(update={'checkpoint_durability': 'sync'})
+    return runtime
+
+
+def ensure_checkpoint_durability(spec: AgentSpec, runtime: AgentRuntimeConfig) -> bool:
+    """Проверить `sync` durability для async-агента и вернуть признак требования.
+
+    Raises:
+        ValueError: Агент с async-делегированием собран с `async`/`exit`.
+    """
+    requires_sync = requires_sync_checkpoint(spec)
+    if requires_sync and runtime.checkpoint_durability != 'sync':
+        raise ValueError(
+            'агент с async-делегированием требует checkpoint_durability=sync; '
+            f'получено {runtime.checkpoint_durability!r}'
+        )
+    return requires_sync

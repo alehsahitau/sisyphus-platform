@@ -11,7 +11,7 @@ from src.agent_core.agents.settings import (
     AgentRuntimeConfig,
     AgentSpec,
     CapabilityDefaults,
-    SubAgentSpec,
+    PreActionReviewerSpec,
 )
 from src.domain.exceptions import (
     InvalidOnboardingTransitionError,
@@ -21,32 +21,31 @@ from src.domain.value_objects import (
 )
 
 
-def test_agent_capabilities_and_subagent_spec_pure_value_objects() -> None:
-    """Спеки `AgentCapabilities` и `SubAgentSpec` не должны вызывать `AgentRuntimeConfig.load()` при создании."""
+def test_agent_capabilities_and_reviewer_spec_pure_value_objects() -> None:
+    """Спеки `AgentCapabilities` и `PreActionReviewerSpec` не вызывают `AgentRuntimeConfig.load()` при создании."""
     with patch.object(AgentRuntimeConfig, 'load', side_effect=AssertionError('load() called on spec init')):
         caps = AgentCapabilities(todo_list=False)
-        sub = SubAgentSpec(
-            name='pure_sub',
-            description='Pure value object subagent',
-            system_prompt='You are a pure subagent.',
+        reviewer = PreActionReviewerSpec(
+            name='pure_reviewer',
+            description='Pure value object reviewer',
+            system_prompt='You are a pure reviewer.',
         )
         spec = AgentSpec(
             name='pure_main',
             system_prompt='You are a pure main agent.',
-            capabilities=caps.model_copy(update={'subagents': (sub,)}),
+            capabilities=caps.model_copy(update={'pre_action_reviewers': (reviewer,)}),
         )
 
     assert spec.capabilities.todo_list is False
-    assert sub.recursion_limit is None
+    assert reviewer.inherit_tools is False
+    assert spec.capabilities.pre_action_reviewers == (reviewer,)
 
     runtime = AgentRuntimeConfig.load(
-        subagent_recursion_limit=17,
         capabilities=CapabilityDefaults(model_call_limit=33, todo_list=True),
     )
     resolved_caps = caps.resolve_with_runtime(runtime)
     assert resolved_caps.todo_list is False
     assert resolved_caps.model_call_limit == 33
-    assert sub.resolve_recursion_limit(runtime) == 17
 
 
 def test_onboarding_status_state_machine() -> None:

@@ -27,7 +27,7 @@
     "event_page_max": 1000,
     "view_messages_max": 200,
     "view_events_max": 5000,
-    "activity_rows": 8,
+    "activity_rows": 3,
     "card_text_chars": 4000,
     "tool_args_preview_chars": 1200,
     "tool_result_preview_chars": 2000
@@ -41,6 +41,7 @@
     "idempotent_turns": true,
     "tokens": true,
     "locale_query": true,
-    "sse": false
+    "background_tasks": true,
+    "sse": true
   }
 }

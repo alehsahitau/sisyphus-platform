@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import reflex as rx
 
+from src.application.chat_attachments import split_prompt_and_attachments
 from src.application.errors import ApplicationError
 from src.application.runs.turn import MAX_TURN_PROMPT_CHARS
 from src.bootstrap import get_app_container
@@ -90,6 +91,11 @@ def supports_rewrite_surface(state: Any) -> bool:
         return False
 
 
+def _has_non_rewritable_context(message: Mapping[str, Any]) -> bool:
+    """Есть ли у реплики файловые вложения, которые rewrite не перенесёт."""
+    return bool(message.get('attached_files') or '<attached_file ' in _text(message.get('text')))
+
+
 def eligible_rewrite_run_id(state: Any) -> str:  # noqa: PLR0911 - линейные условия доступности действия
     """Вернуть `run_id` последней user-реплики, если rewrite сейчас допустим.
 
@@ -111,7 +117,7 @@ def eligible_rewrite_run_id(state: Any) -> str:  # noqa: PLR0911 - линейн�
     same_run_users = sum(
         1 for item in messages if item.get('role') == 'user' and _text(item.get('run_id')).strip() == run_id
     )
-    if same_run_users != 1:
+    if same_run_users != 1 or _has_non_rewritable_context(last_user):
         return ''
     if _text(getattr(state, 'status', '') or '') in BUSY_STATUSES:
         return ''
@@ -140,7 +146,8 @@ def _source_text_for(state: Any, run_id: str) -> str | None:
     last_user = _last_user_message(_messages(state))
     if last_user is None or _text(last_user.get('run_id')).strip() != run_id:
         return None
-    return _text(last_user.get('text'))
+    clean_text, _ = split_prompt_and_attachments(_text(last_user.get('text')))
+    return clean_text
 
 
 def _source_title(state: Any, conversation_id: str) -> str:

@@ -7,26 +7,57 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import reflex as rx
 
+from src.application.chat_attachments import split_prompt_and_attachments
 from src.application.conversations.sharing import EXPIRED_SHARE_MESSAGE
 from src.application.errors import ApplicationError
 from src.bootstrap import get_app_container
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.auth.state import PrincipalState
-from src.ui_reflex.chat.state import _sharing_enabled
+from src.ui_reflex.charts.plotly_spec import extract_plotly_charts
+from src.ui_reflex.chat.sharing_flag import _sharing_enabled
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, LOCALES, resolve
 from src.ui_reflex.i18n.dates import format_short_datetime
 from src.ui_reflex.workspace.navigation import router_param
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from datetime import datetime
 
 _log = get_logger(__name__)
 
-__all__ = ['SharedChatState']
+__all__ = ['SharedChatState', 'normalize_share_messages']
+
+
+def normalize_share_messages(messages: Iterable[Any]) -> list[dict[str, Any]]:
+    """Построить строки read-only ленты: вложения и графики в JSON-примитивах.
+
+    Текст ответа ассистента очищается от plotly-блоков тем же парсером, что
+    и лента чата; у сообщения без графиков ключ `charts` не добавляется,
+    чтобы форма строки совпадала с прежней. У пользовательской реплики
+    скрытые тела `<attached_file>` заменяются безопасными метаданными вложений.
+    """
+    rows: list[dict[str, Any]] = []
+    for message in messages:
+        role = str(getattr(message, 'role', '') or '')
+        text = str(getattr(message, 'content', '') or '')
+        caveat = str(getattr(message, 'caveat', '') or '')
+        row: dict[str, Any] = {'role': role, 'text': text, 'caveat': caveat}
+        if role == 'user':
+            visible_text, attached_files = split_prompt_and_attachments(text)
+            row['text'] = visible_text
+            if attached_files:
+                row['attached_files'] = attached_files
+        elif role == 'assistant':
+            stripped, charts = extract_plotly_charts(text)
+            row['text'] = stripped
+            if charts:
+                row['charts'] = charts
+        rows.append(row)
+    return rows
 
 
 def _format_time(value: datetime | None, locale: str = DEFAULT_LOCALE) -> str:
@@ -49,7 +80,7 @@ class SharedChatState(rx.State):
     """Просмотр разговора по ссылке без возможности продолжить."""
 
     conversation_title: str = ''
-    messages: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    messages: list[dict[str, str | list[dict[str, str]]]] = []  # noqa: RUF012 - class-level state Reflex
     notice: str = ''
     shared_at_label: str = ''
     shared_at_iso: str = ''
@@ -113,10 +144,12 @@ class SharedChatState(rx.State):
             self.conversation_title = page.title or resolve('chat.share.untitled', self.locale)
             self.shared_at_label = _format_time(page.shared_at, self.locale)
             self.shared_at_iso = page.shared_at.isoformat() if page.shared_at is not None else ''
-            self.messages = [
-                {'role': message.role, 'text': message.content, 'caveat': message.caveat or ''}
-                for message in page.messages
-            ]
+            # Аннотация поля — JSON-примитивы для контракта состояния;
+            # вложения и графики хранятся как вложенные словари и списки.
+            self.messages = cast(
+                'list[dict[str, str | list[dict[str, str]]]]',
+                normalize_share_messages(page.messages),
+            )
         self.loaded = True
 
     def _reset(self) -> None:

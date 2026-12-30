@@ -45,12 +45,25 @@ _DYNAMIC_PLURAL_BASES: tuple[str, ...] = (
     'chat.fork_group.branches',
     'chat.activity.active_many',
     'chat.activity.active_many_short',
+    'chat.activity.active_checks',
     'chat.activity.done_many',
     'chat.activity.done_many_short',
     'chat.activity.retry_suffix',
     'notifications.unread',
     'workspace.memory.skill_proposal_sources',
     'workspace.memory.skill_schedule_failures',
+)
+
+#: Отставные подписи ленты шагов и зарезервированный ключ перехода к
+#: источникам до появления проверенной связи с шагом.
+_RETIRED_KEYS: frozenset[str] = frozenset(
+    {
+        'chat.activity.cancelled_tail',
+        'chat.activity.failed_with',
+        'chat.activity.quoted_object',
+        'chat.activity.step',
+        'chat.activity.preview.open_sources',
+    }
 )
 
 #: Явное исключение для ролей токенов: пустой список — каждая роль нужна UI.
@@ -101,6 +114,8 @@ def test_catalog_has_no_dead_keys() -> None:
     dynamic = _dynamic_keys()
     dead: list[str] = []
     for key in sorted(keys - used - dynamic):
+        if key in _RETIRED_KEYS:
+            continue
         if any(key.startswith(prefix) for prefix in _DYNAMIC_PREFIXES):
             continue
         if any(key.startswith(f'{base}.') for base in _DYNAMIC_PLURAL_BASES):

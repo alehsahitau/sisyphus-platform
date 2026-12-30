@@ -16,6 +16,7 @@ import reflex as rx
 from src.application.identity.user_locale import DEFAULT_LOCALE, normalize_locale
 from src.ui_reflex.auth.state import PrincipalState
 from src.ui_reflex.i18n import resolve
+from src.ui_reflex.workspace.automations_state import AutomationsState
 from src.ui_reflex.workspace.cli_tokens_state import CliTokensState
 from src.ui_reflex.workspace.docs_state import DocsState
 from src.ui_reflex.workspace.goals_state import GoalsState
@@ -26,6 +27,7 @@ from src.ui_reflex.workspace.navigation import router_param
 from src.ui_reflex.workspace.notifications_state import NotificationsState
 from src.ui_reflex.workspace.research_state import ResearchTasksState
 from src.ui_reflex.workspace.runs_state import RunsState
+from src.ui_reflex.workspace.sections.research import today_research
 
 if TYPE_CHECKING:
     from src.bootstrap.container import AppContainer
@@ -205,9 +207,10 @@ class _WorkspaceStateHelpersMixin:
             if runs is not None:
                 runs._clear_run_activity()
         elif previous == 'settings':
-            # У настроек два локальных сообщения — модели и CLI-токены. Уход из
-            # раздела гасит и одноразовый показ токена: credential не должен
-            # оставаться в состоянии вкладки.
+            # Закрыть редактор и убрать одноразовый показ токена при уходе.
+            automations = await self._neighbour_state(AutomationsState)
+            if automations is not None:
+                automations.clear_notice()
             llm = await self._llm_state()
             if llm is not None:
                 llm.clear_notice()
@@ -256,11 +259,14 @@ class _WorkspaceStateHelpersMixin:
                 self._load_conversations,
                 self._load_decisions,
             ),
-            'settings': (self._load_llm_providers, self._load_cli_tokens),
+            'settings': (self._load_llm_providers, self._load_cli_tokens, self._load_automations),
         }
         # Очередь решений и активные запуски читает оболочка (счётчики рейла),
         # поэтому они обновляются на каждом разделе, а не только на «Сегодня».
-        await self._run_loaders((self._load_pending, self._load_runs), container, user_id=user_id)
+        common_loaders: list[Callable[..., Awaitable[None]]] = [self._load_pending, self._load_runs]
+        if self.section == 'today':
+            common_loaders.append(self._load_today_research)
+        await self._run_loaders(common_loaders, container, user_id=user_id)
         section_loaders: list[Callable[..., Awaitable[None]]] = list(loaders.get(self.section, ()))
         if self.section == 'goals':
             section_loaders.append(self._load_goals_section)
@@ -309,6 +315,16 @@ class _WorkspaceStateHelpersMixin:
                 first_error = error
         if first_error is not None:
             raise first_error
+
+    async def _load_today_research(self, container: AppContainer, *, user_id: str) -> None:
+        """Для стартового экрана не загружать тексты вопросов в публичное состояние."""
+        runs = await self._runs_state()
+        if runs is None:
+            return
+        rows = await today_research(container, user_id=user_id, locale=self.locale)
+        if self.section == 'today' and self.user_id in {'', user_id}:
+            runs.research_overview = rows or []
+            runs.research_overview_failed = rows is None
 
     async def _load_goals_section(self, container: AppContainer, *, user_id: str) -> None:
         """Прочитать цели раздела в `GoalsState`."""
@@ -360,6 +376,19 @@ class _WorkspaceStateHelpersMixin:
             return
         llm.locale = self.locale
         await llm.load_section_data(container, user_id=user_id, keep_notice=keep_notice)
+
+    async def _load_automations(self, container: AppContainer, *, user_id: str) -> None:
+        """Прочитать автоматизации только при открытии настроек владельца."""
+        automations = await self._neighbour_state(AutomationsState)
+        if automations is not None:
+            automations.locale = self.locale
+            await automations.load_section_data(container, user_id=user_id)
+
+    async def reset_automations_state(self) -> None:
+        """Снять черновик расписания и данные предыдущего пользователя."""
+        automations = await self._neighbour_state(AutomationsState)
+        if automations is not None:
+            automations.reset_content()
 
     async def _load_cli_tokens(self, container: AppContainer, *, user_id: str, keep_notice: bool = False) -> None:
         """Прочитать токены CLI в `CliTokensState`: сырое значение здесь не выдаётся."""

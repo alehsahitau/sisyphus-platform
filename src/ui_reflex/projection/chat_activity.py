@@ -10,10 +10,12 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from src.application.events import RunStatus
+from src.ui_reflex.projection.activity_preview import build_activity_preview, empty_preview, first_line
 from src.ui_reflex.projection.chat_common import (
     _CARD_FINAL_STATUSES,
     _CARD_STATUSES,
     _DELEGATION_TOOL,
+    _KNOWN_AFFECTS,
     _ROW_CANCELLED,
     _ROW_EMPTY,
     _ROW_ERROR,
@@ -34,13 +36,45 @@ from src.ui_reflex.projection.chat_format import (
     _answer_caveat,
     _approval_scope,
     _attempts_label,
-    _format_duration,
     _outcome_detail,
     _outcome_row_status,
     _settle_detail,
     _status_stage,
     _visible_rows,
+    format_duration,
+    subagent_kind,
 )
+
+_SOURCE_PREVIEW_KINDS: frozenset[str] = frozenset({'memory', 'document', 'page'})
+_SOURCE_NAMED_TOOLS: frozenset[str] = frozenset(
+    {
+        'search_memory',
+        'search_public_web',
+        'read_document',
+        'fetch_public_document',
+    }
+)
+
+
+#: Инструменты записи с побочным эффектом: неизвестный исход требует проверки,
+#: а не общей фразы «результат неизвестен».
+_SIDE_EFFECT_WRITE_TOOLS: frozenset[str] = frozenset({'propose_support_issue', 'propose_memory_note'})
+
+
+def _outcome_from_status(status: str) -> str:
+    """Итог вызова по статусу строки для повторного расчёта превью."""
+    if status == _ROW_OK:
+        return 'ok'
+    if status == _ROW_EMPTY:
+        return 'empty'
+    if status == _ROW_ERROR:
+        return 'error'
+    if status == _ROW_CANCELLED:
+        return 'cancelled'
+    if status == _ROW_UNKNOWN:
+        return 'unknown'
+    return ''
+
 
 if TYPE_CHECKING:
     from src.application.tool_events import (
@@ -60,7 +94,7 @@ class _ChatActivityMixin:
     """Трекинг шагов, карточек субагентов и сводки блока действий."""
 
     if TYPE_CHECKING:
-        activity: list[dict[str, str]]
+        activity: list[dict[str, Any]]
         activity_summary: str
         activity_summary_short: str
         activity_severity: str
@@ -72,7 +106,7 @@ class _ChatActivityMixin:
         logger: ReducerLogger
         run_id: str
         status: str
-        _activity_rows: list[dict[str, str]]
+        _activity_rows: list[dict[str, Any]]
         _activity_calls: dict[str, dict[str, Any]]
 
     def _reset_activity(self) -> None:
@@ -86,6 +120,98 @@ class _ChatActivityMixin:
         self.activity_announce = ''
         self.activity_hidden_count = 0
         self.answer_caveat = ''
+
+    def _row_template(
+        self,
+        *,
+        call_id: str,
+        tool: str,
+        subagent: str,
+        attempt: int,
+        affects: str,
+        server_label: str,
+        scope: str,
+        delegation: bool,
+    ) -> dict[str, Any]:
+        """Новая строка действия с полным набором полей превью и раскрытия."""
+        row: dict[str, Any] = {
+            'row_id': call_id,
+            'run_id': self.run_id,
+            **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
+            'tool': tool,
+            'kind': _action_kind(tool),
+            'label': '',
+            'status': _ROW_RUNNING,
+            'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
+            'detail': '',
+            'duration': '',
+            'duration_ms': '0',
+            'attempts': str(attempt),
+            'attempts_label': _attempts_label(attempt, self.locale),
+            'scope': scope,
+            'is_problem': '0',
+            'affects': affects,
+            'server_label': server_label,
+            'args_preview': '',
+            'result_preview': '',
+            'args_truncated': '0',
+            'result_truncated': '0',
+            'preview_format': 'text',
+            **empty_preview(),
+            'has_details': '0',
+            'show_affects': '0',
+            'subagent_kind': '',
+        }
+        self._apply_derived(row)
+        return row
+
+    def _apply_derived(self, row: dict[str, Any], *, outcome: str = '') -> None:
+        """Пересчитать подпись, превью и признаки раскрытия по текущей строке."""
+        tool = str(row.get('tool') or '')
+        status = str(row.get('status') or _ROW_RUNNING)
+        server_label = str(row.get('server_label') or '')
+        if row.get('is_subagent') == '1' or tool == _DELEGATION_TOOL:
+            subagent = str(row.get('subagent') or '')
+            row['subagent_kind'] = subagent_kind(subagent)
+            row['show_affects'] = '0'
+            row['label'] = _action_label(
+                _DELEGATION_TOOL,
+                _status_stage(status),
+                self.locale,
+                server_label,
+                subagent=subagent,
+            )
+            content = str(row.get('content') or '')
+            reasoning = str(row.get('reasoning') or '')
+            row['preview_line'] = first_line(content)
+            row['has_details'] = '1' if (content.strip() or reasoning.strip()) else '0'
+            return
+        effective_outcome = outcome or _outcome_from_status(status)
+        row['subagent_kind'] = ''
+        row['label'] = _action_label(
+            tool,
+            _status_stage(status),
+            self.locale,
+            server_label,
+            outcome=effective_outcome,
+        )
+        preview = build_activity_preview(
+            tool=tool,
+            outcome=effective_outcome,
+            args_preview=str(row.get('args_preview') or ''),
+            result_preview=str(row.get('result_preview') or ''),
+            result_truncated=row.get('result_truncated') == '1',
+            locale=self.locale,
+        )
+        row.update(preview)
+        affects = str(row.get('affects') or '')
+        source_named = preview.get('preview_kind') in _SOURCE_PREVIEW_KINDS or tool in _SOURCE_NAMED_TOOLS
+        show_affects = '1' if affects in _KNOWN_AFFECTS and not source_named else '0'
+        row['show_affects'] = show_affects
+        has_preview = preview.get('preview_kind') != 'none' or bool(
+            preview.get('preview_title') or preview.get('preview_quote') or preview.get('preview_items')
+        )
+        row['has_details'] = '1' if has_preview or show_affects == '1' else '0'
 
     def _tool_start(self, payload: ToolStartPayload) -> None:
         """Добавить строку действия обычного инструмента."""
@@ -129,7 +255,7 @@ class _ChatActivityMixin:
         if not call_id or not tool:
             return
         changes = self._activity_calls.get(call_id)
-        row: dict[str, str] | None
+        row: dict[str, Any] | None
         if changes is None:
             changes = {
                 'tool': tool,
@@ -139,30 +265,16 @@ class _ChatActivityMixin:
                 'started': monotonic(),
             }
             self._activity_calls[call_id] = changes
-            row = {
-                'row_id': call_id,
-                'run_id': self.run_id,
-                **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
-                'tool': tool,
-                'kind': _action_kind(tool),
-                'label': _action_label(tool, 'running', self.locale, changes['server_label']),
-                'status': _ROW_RUNNING,
-                'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
-                'detail': '',
-                'duration': '',
-                'duration_ms': '0',
-                'attempts': str(attempt),
-                'attempts_label': _attempts_label(attempt, self.locale),
-                'scope': scope,
-                'is_problem': '0',
-                'affects': changes['affects'],
-                'server_label': changes['server_label'],
-                'args_preview': '',
-                'result_preview': '',
-                'args_truncated': '0',
-                'result_truncated': '0',
-                'preview_format': 'text',
-            }
+            row = self._row_template(
+                call_id=call_id,
+                tool=tool,
+                subagent=subagent,
+                attempt=attempt,
+                affects=affects,
+                server_label=server_label,
+                scope=scope,
+                delegation=delegation,
+            )
             self._activity_rows.append(row)
         else:
             changes['attempt'] = attempt
@@ -172,8 +284,9 @@ class _ChatActivityMixin:
                 row['attempts_label'] = _attempts_label(attempt, self.locale)
                 if delegation and subagent and not row.get('subagent'):
                     row['subagent'] = subagent[:64]
+                self._apply_derived(row)
         self.activity_announce = (
-            _t('chat.activity.announce.started', self.locale, label=_announce_text(row['label']))
+            _t('chat.activity.announce.started', self.locale, label=_announce_text(str(row['label'])))
             if row is not None
             else ''
         )
@@ -236,48 +349,29 @@ class _ChatActivityMixin:
 
         row = self._row(call_id)
         if row is None:
-            row = {
-                'row_id': call_id,
-                'run_id': self.run_id,
-                **_card_fields(is_subagent=delegation, subagent=subagent, locale=self.locale),
-                'tool': tool,
-                'kind': _action_kind(tool),
-                'label': _action_label(tool, 'running', self.locale, server_label),
-                'status': _ROW_RUNNING,
-                'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
-                'detail': '',
-                'duration': '',
-                'duration_ms': '0',
-                'attempts': str(attempt),
-                'attempts_label': _attempts_label(attempt, self.locale),
-                'scope': scope,
-                'is_problem': '0',
-                'affects': affects,
-                'server_label': server_label,
-                'args_preview': '',
-                'result_preview': '',
-                'args_truncated': '0',
-                'result_truncated': '0',
-                'preview_format': 'text',
-            }
+            row = self._row_template(
+                call_id=call_id,
+                tool=tool,
+                subagent=subagent,
+                attempt=attempt,
+                affects=affects,
+                server_label=server_label,
+                scope=scope,
+                delegation=delegation,
+            )
             self._activity_rows.append(row)
 
         status = _outcome_row_status(outcome)
-        attempt = attempt or int(row['attempts'])
+        attempt = attempt or int(str(row.get('attempts') or 1))
+        detail = _outcome_detail(outcome, error_code, self.locale)
+        if outcome == 'unknown' and tool in _SIDE_EFFECT_WRITE_TOOLS:
+            detail = _t('chat.activity.preview.unknown_change', self.locale)
         row.update(
             {
-                'label': _action_label(
-                    tool,
-                    _status_stage(status),
-                    self.locale,
-                    server_label,
-                    args_preview=row.get('args_preview', ''),
-                    result_preview=row.get('result_preview', ''),
-                ),
                 'status': status,
                 'status_label': _t(_ROW_STATUS_KEYS[status], self.locale),
-                'detail': _outcome_detail(outcome, error_code, self.locale),
-                'duration': _format_duration(duration_ms, self.locale),
+                'detail': detail,
+                'duration': format_duration(duration_ms, self.locale),
                 'duration_ms': str(max(0, duration_ms)),
                 'attempts': str(attempt),
                 'attempts_label': _attempts_label(attempt, self.locale),
@@ -293,11 +387,12 @@ class _ChatActivityMixin:
             row['reasoning_collapsed'] = '1'
             if not row.get('subagent'):
                 row['subagent'] = subagent[:64]
+        self._apply_derived(row, outcome=outcome)
         if status == _ROW_ERROR:
             self.activity_announce = _t(
                 'chat.activity.announce.failed',
                 self.locale,
-                detail=row['detail'] or _t('chat.activity.detail.failed', self.locale),
+                detail=str(row.get('detail') or '') or _t('chat.activity.detail.failed', self.locale),
             )
         elif status == _ROW_EMPTY:
             self.activity_announce = _t('chat.activity.announce.empty', self.locale)
@@ -318,20 +413,13 @@ class _ChatActivityMixin:
                 'preview_format': str(payload.get('preview_format') or 'text'),
             }
         )
-        row['label'] = _action_label(
-            str(row.get('tool') or ''),
-            _status_stage(str(row.get('status') or _ROW_RUNNING)),
-            self.locale,
-            str(row.get('server_label') or ''),
-            args_preview=row['args_preview'],
-            result_preview=row['result_preview'],
-        )
+        self._apply_derived(row)
         self._refresh_activity()
 
     def _delegation_row(
         self,
         payload: DelegationDeltaPayload | DelegationReasoningPayload | DelegationStatusPayload,
-    ) -> dict[str, str] | None:
+    ) -> dict[str, Any] | None:
         """Найти или создать строку карточки субагента по `call_id`.
 
         `delegation.delta`/`delegation.status` могут прийти раньше
@@ -361,30 +449,16 @@ class _ChatActivityMixin:
                 'started': monotonic(),
             },
         )
-        row = {
-            'row_id': call_id,
-            'run_id': self.run_id,
-            **_card_fields(is_subagent=True, subagent=str(payload.get('subagent') or ''), locale=self.locale),
-            'tool': _DELEGATION_TOOL,
-            'kind': _action_kind(_DELEGATION_TOOL),
-            'label': _action_label(_DELEGATION_TOOL, 'running', self.locale),
-            'status': _ROW_RUNNING,
-            'status_label': _t(_ROW_STATUS_KEYS[_ROW_RUNNING], self.locale),
-            'detail': '',
-            'duration': '',
-            'duration_ms': '0',
-            'attempts': '1',
-            'attempts_label': _attempts_label(1, self.locale),
-            'scope': 'delegation',
-            'is_problem': '0',
-            'affects': '',
-            'server_label': '',
-            'args_preview': '',
-            'result_preview': '',
-            'args_truncated': '0',
-            'result_truncated': '0',
-            'preview_format': 'text',
-        }
+        row = self._row_template(
+            call_id=call_id,
+            tool=_DELEGATION_TOOL,
+            subagent=str(payload.get('subagent') or ''),
+            attempt=1,
+            affects='',
+            server_label='',
+            scope='delegation',
+            delegation=True,
+        )
         self._activity_rows.append(row)
         return row
 
@@ -420,6 +494,7 @@ class _ChatActivityMixin:
         else:
             marker = _t('chat.tool.delegation.truncated', self.locale, limit=MAX_CARD_TEXT)
             row[field] = combined[:MAX_CARD_TEXT] + marker
+        self._apply_derived(row)
         self._refresh_activity()
 
     def _delegation_status(self, payload: DelegationStatusPayload) -> None:
@@ -438,9 +513,9 @@ class _ChatActivityMixin:
         if status in {'complete', 'error', 'cancelled'}:
             row['reasoning_collapsed'] = '1'
             row['is_problem'] = '0' if status == 'complete' else '1'
-            row['label'] = _action_label(_DELEGATION_TOOL, 'done' if status == 'complete' else 'failed', self.locale)
         if not row.get('subagent'):
             row['subagent'] = str(payload.get('subagent') or '')[:64]
+        self._apply_derived(row)
         self._refresh_activity()
 
     def _activity_wait(self) -> None:
@@ -472,9 +547,10 @@ class _ChatActivityMixin:
                     row['card_status'] = card_status
                     row['card_status_label'] = _t(_CARD_STATUSES[card_status][1], self.locale)
                     row['reasoning_collapsed'] = '1'
+                self._apply_derived(row)
         self._refresh_activity()
 
-    def _row(self, call_id: str) -> dict[str, str] | None:
+    def _row(self, call_id: str) -> dict[str, Any] | None:
         """Найти строку по идентификатору вызова."""
         for row in self._activity_rows:
             if row['row_id'] == call_id:

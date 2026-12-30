@@ -114,7 +114,6 @@ class ProviderHarnessSection(ConfigSection):
         think_max_thought_chars: Лимит символов одной заметки `thought`.
         excluded_tools: Инструменты, скрываемые на уровне профиля провайдера.
         excluded_middleware: Имена middleware, исключаемых из стека `create_deep_agent`.
-        enable_general_purpose_subagent: Автоматически добавлять ли `general-purpose` саб-агента.
         base_system_prompt: Опциональная замена базового системного промпта (`BASE` слот).
         system_prompt_suffix: Дополнение в конец системного промпта (`SUFFIX` слот).
         tool_description_overrides: Переопределения описаний инструментов по их именам.
@@ -138,7 +137,6 @@ class ProviderHarnessSection(ConfigSection):
     think_max_thought_chars: int = Field(default=THINK_MAX_THOUGHT_CHARS, gt=0)
     excluded_tools: tuple[str, ...] = ('execute',)
     excluded_middleware: tuple[str, ...] = ()
-    enable_general_purpose_subagent: bool = False
     base_system_prompt: str | None = None
     system_prompt_suffix: str = ''
     tool_description_overrides: dict[str, str] = Field(default_factory=dict)

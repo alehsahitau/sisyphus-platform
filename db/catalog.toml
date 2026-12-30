@@ -199,6 +199,28 @@ retention = 'account'
 deletion = 'cascade'
 source = 'derived'
 
+# --- subagent tasks -----------------------------------------------------
+
+# Фоновые задачи саб-агентов: метаданные задачи и ссылки без текста результата.
+[[tables]]
+name = 'app.subagent_tasks'
+owner = 'subagent'
+tier = 'T1'
+pii = 'sensitive'
+retention = 'account'
+deletion = 'explicit'
+source = 'system_of_record'
+
+# Инструкции поколений задачи (PII) и ключ идемпотентности tool call.
+[[tables]]
+name = 'app.subagent_task_inputs'
+owner = 'subagent'
+tier = 'T1'
+pii = 'sensitive'
+retention = 'account'
+deletion = 'cascade'
+source = 'system_of_record'
+
 # --- история разговоров -------------------------------------------------
 
 [[tables]]

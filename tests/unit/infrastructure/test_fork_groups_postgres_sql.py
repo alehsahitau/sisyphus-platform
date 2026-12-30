@@ -400,5 +400,25 @@ async def test_curators_and_triggers_exclude_speculative_fork_runs() -> None:
     assert len(pool.queries) == 4
     for sql, _params in pool.queries:
         assert 'speculative_fork' in sql
-    assert "r.execution_class NOT IN ('research', 'speculative_fork')" in pool.queries[0][0]
-    assert "execution_class NOT IN ('scheduled', 'speculative_fork')" in pool.queries[3][0]
+    assert "r.execution_class NOT IN ('research', 'speculative_fork', 'subagent')" in pool.queries[0][0]
+    assert (
+        "execution_class NOT IN ('scheduled', 'speculative_fork', 'subagent', 'subagent_followup')"
+        in pool.queries[3][0]
+    )
+
+
+async def test_curators_filter_system_origin_input_and_background_runs() -> None:
+    """Кураторы не считают служебный followup-вход словами пользователя."""
+    pool = _Pool([], [], [], [])
+    memory_jobs = PostgresMemoryCurationJobRepository(pool=pool)  # ty: ignore[invalid-argument-type]
+    skill_curator = PostgresSkillCuratorRepository(pool=pool)  # ty: ignore[invalid-argument-type]
+
+    await memory_jobs.list_curation_messages(user_id='usr-a', run_ids=['run-1'])
+    await skill_curator.list_curation_messages(user_id='usr-a', run_ids=['run-1'])
+
+    assert len(pool.queries) == 2
+    for sql, _params in pool.queries:
+        normalized = ' '.join(sql.split())
+        assert "COALESCE(m.metadata->>'origin', '') IN ('subagent_followup')" in normalized
+        assert "m.role = 'user'" in normalized
+        assert "c.conversation_kind <> 'chat'" in normalized

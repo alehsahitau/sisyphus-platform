@@ -29,11 +29,12 @@ import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from langchain_core.runnables import RunnableConfig  # noqa: TC002 - инъекция конфига StructuredTool в рантайме
 from langchain_core.tools import StructuredTool
 
-from src.agent_core.mcp.client import MCPCallError, MCPTimeoutError, MCPToolSpec
+from src.agent_core.mcp.client import MCPCallError, MCPCallResult, MCPTimeoutError, MCPToolSpec
 from src.agent_core.mcp.policy import tool_alias
-from src.agent_core.mcp.run_context import current_run_id
+from src.agent_core.mcp.run_context import current_run_id, resolve_active_run_scope
 from src.agent_core.mcp.settings import MCPConfig, MCPServerConfig
 from src.agent_core.mcp.tools import (
     mcp_call_error_message,
@@ -59,6 +60,7 @@ from src.infrastructure.security.secret_redaction import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from src.agent_core.mcp.result_store import MCPResultStore
     from src.application.mcp.dto import ExposedMCPTool
     from src.application.mcp.ports import MCPAuditPort
     from src.application.secrets.service import UserSecretsService
@@ -109,6 +111,7 @@ def build_user_mcp_tools(
     audit: MCPAuditPort | None = None,
     grant_check: Callable[[str, str, str], Awaitable[bool]] | None = None,
     timeout_sec: float | None = None,
+    result_store: MCPResultStore | None = None,
 ) -> tuple[StructuredTool, ...]:
     """Собрать инструменты из подтверждённого снимка каталога.
 
@@ -120,6 +123,8 @@ def build_user_mcp_tools(
         grant_check: Повторная проверка «сервер активен + инструмент подтверждён».
         timeout_sec: Таймаут discovery и вызова; при `None` берётся
             `MCPConfig.user_timeout_sec` (единый дефолт конфигурации MCP).
+        result_store: Ограниченное process-local хранилище больших read-only
+            результатов MCP (передаётся парой с `read_mcp_result_slice`).
     """
     effective_timeout = MCPConfig().user_timeout_sec if timeout_sec is None else timeout_sec
     return tuple(
@@ -129,6 +134,7 @@ def build_user_mcp_tools(
             audit=audit,
             grant_check=grant_check,
             timeout_sec=effective_timeout,
+            result_store=result_store,
         )
         for item in exposed
     )
@@ -141,6 +147,7 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
     audit: MCPAuditPort | None,
     grant_check: Callable[[str, str, str], Awaitable[bool]] | None,
     timeout_sec: float,
+    result_store: MCPResultStore | None,
 ) -> StructuredTool:
     """Один инструмент с проверкой прав, ключа из Vault и схемы на каждом вызове."""
     server_name = user_server_alias(item.server_name)
@@ -155,7 +162,7 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
     expected_hash = str(getattr(item.tool, 'schema_hash', '') or '')
     discovery_cache: dict[_DiscoveryKey, tuple[float, MCPToolSpec]] = {}
 
-    async def _invoke(**kwargs: Any) -> str:  # noqa: C901, PLR0911, PLR0912, PLR0915 - явные ветки отказа
+    async def _invoke(config: RunnableConfig, **kwargs: Any) -> str:  # noqa: C901, PLR0911, PLR0912, PLR0915 - явные ветки отказа
         digest = _args_digest(kwargs)
         allowed = await _grant_allowed(grant_check, item, tool_name)
         if allowed is False:
@@ -207,7 +214,7 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
         token = token_value.reveal()
         register_current_secret(token)
         redactor = SecretRedactor([token])
-        config = MCPConfig(
+        client_config = MCPConfig(
             enabled=True,
             servers=(
                 MCPServerConfig(
@@ -232,10 +239,11 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
             token_digest,
         )
         manager = MCPClientManager(
-            config,
+            client_config,
             token=token,
             token_allowed_hosts=None,
             redactor=redactor,
+            max_stored_bytes=result_store.max_artifact_bytes if result_store is not None else None,
         )
         try:
             live = _cached_discovery(discovery_cache, discovery_key)
@@ -435,7 +443,20 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
             await _audit(audit, item, tool_name, status='error', code=REASON_MCP_ERROR, digest=digest)
         else:
             await _audit(audit, item, tool_name, status='ok', code=REASON_OK, digest=digest)
-        envelope = mcp_result_envelope(server_name, tool_name, result)
+        redacted_result = _redact_call_result(result, redactor)
+        scope = (
+            resolve_active_run_scope(config, expected_owner=item.user_id)
+            if result_store is not None and not is_write
+            else None
+        )
+        envelope = mcp_result_envelope(
+            server_name,
+            tool_name,
+            redacted_result,
+            is_write=is_write,
+            result_store=result_store,
+            scope=scope,
+        )
         return redact_current_secrets(redactor.redact(envelope))
 
     return StructuredTool.from_function(
@@ -444,6 +465,37 @@ def _make_user_tool(  # noqa: C901, PLR0915 - сборка одного инст
         description=tool_description(server_name, spec),
         args_schema=sanitized_tool_schema(spec.input_schema),
         metadata=mcp_tool_metadata(server_name),
+    )
+
+
+def _redact_structured_value(value: Any, redactor: SecretRedactor) -> Any:
+    """Рекурсивно затереть известные секреты в structured-ответе до сохранения."""
+    if isinstance(value, str):
+        return redact_current_secrets(redactor.redact(value))
+    if isinstance(value, dict):
+        return {
+            redact_current_secrets(redactor.redact(str(k))): _redact_structured_value(v, redactor)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_structured_value(item, redactor) for item in value]
+    return value
+
+
+def _redact_call_result(result: MCPCallResult, redactor: SecretRedactor) -> MCPCallResult:
+    """Отредактировать все текстовые поля результата MCP до записи в `MCPResultStore`."""
+    redacted_text = redact_current_secrets(redactor.redact(result.text))
+    redacted_full = redact_current_secrets(redactor.redact(result.full_text)) if result.full_text is not None else None
+    redacted_structured = (
+        _redact_structured_value(result.structured, redactor) if result.structured is not None else None
+    )
+    return MCPCallResult(
+        text=redacted_text,
+        is_error=result.is_error,
+        structured=redacted_structured,
+        full_text=redacted_full,
+        full_text_truncated=result.full_text_truncated,
+        content_kind=result.content_kind,
     )
 
 

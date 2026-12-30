@@ -82,6 +82,17 @@ class MCPConfig(BaseAppConfig):
             (`MCP_TOOL_SEARCH_NATIVE_ENABLED`): отложенные схемы MCP уходят
             провайдеру; только для сертифицированного прямого провайдера и без
             fallback-провайдеров. По умолчанию выключен.
+        result_inline_max_chars: Порог символов, до которого read-only ответ
+            внешнего MCP отдаётся inline без выноса по ссылке.
+        result_preview_chars: Размер компактного превью при pass-by-reference.
+        result_max_artifact_bytes: Жёсткий предел одного сохранённого
+            результата MCP в байтах UTF-8.
+        result_max_total_bytes: Жёсткий предел всего эфемерного process-local
+            хранилища результатов MCP в байтах UTF-8.
+        result_max_entries: Максимальное число записей в хранилище результатов.
+        result_ttl_sec: Время жизни записи в хранилище результатов (секунды).
+        result_slice_max_chars: Максимальный размер одного фрагмента, который
+            возвращает `read_mcp_result_slice`.
     """
 
     model_config = BaseAppConfig.build_config(env_prefix='MCP_')
@@ -96,14 +107,25 @@ class MCPConfig(BaseAppConfig):
     user_timeout_sec: float = Field(default=30.0, gt=0)
     tool_search_enabled: bool = True
     tool_search_native_enabled: bool = False
+    result_inline_max_chars: int = Field(default=4_000, ge=256, le=20_000)
+    result_preview_chars: int = Field(default=1_500, ge=128, le=8_000)
+    result_max_artifact_bytes: int = Field(default=262_144, ge=4_096, le=2_097_152)
+    result_max_total_bytes: int = Field(default=4_194_304, ge=16_384, le=33_554_432)
+    result_max_entries: int = Field(default=64, ge=1, le=512)
+    result_ttl_sec: float = Field(default=900.0, gt=0, le=3_600.0)
+    result_slice_max_chars: int = Field(default=8_000, ge=256, le=16_000)
 
     def check_invariants(self) -> None:
-        """Имена серверов уникальны; default_deny нельзя отключить."""
+        """Имена серверов уникальны; default_deny и лимиты ссылок согласованы."""
         names = [server.name for server in self.servers]
         if len(names) != len(set(names)):
             raise ValueError('Имена MCP-серверов должны быть уникальны')
         if not self.default_deny:
             raise ValueError('default_deny=false запрещён: MCP работает по принципу default-deny')
+        if self.result_preview_chars > self.result_inline_max_chars:
+            raise ValueError('result_preview_chars не может превышать result_inline_max_chars')
+        if self.result_max_artifact_bytes > self.result_max_total_bytes:
+            raise ValueError('result_max_artifact_bytes не может превышать result_max_total_bytes')
 
 
 __all__ = ['MCPConfig', 'MCPServerConfig', 'MCPTransport']

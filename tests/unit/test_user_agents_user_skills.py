@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from deepagents.backends.composite import CompositeBackend
 from deepagents.middleware.skills import SkillsMiddleware
 
-from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, SubAgentSpec
+from src.agent_core.agents.settings import AgentCapabilities, AgentSpec, PreActionReviewerSpec
 from src.agent_core.registry import AgentRegistry
 from src.agent_core.registry.specs import (
     ASSISTANT_ID,
@@ -151,8 +151,8 @@ async def test_user_skills_capability_builds_per_user_handle_without_memory_or_m
     assert built
     assert handle.name == ASSISTANT_ID
     assert built[0].backend == ('skills-backend', 'u1')
-    # Не-composite backend — fail-closed: саб-агенты сохраняют собственный backend.
-    assert all(sub.backend is None for sub in built[0].capabilities.subagents)
+    # Не-composite backend — fail-closed: вложенные спеки сохраняют собственный backend.
+    assert built[0].capabilities.pre_action_reviewers == ()
 
     async def _shared(name: str | None = None, **_kwargs: Any) -> Any:
         return ('shared', name)
@@ -197,11 +197,15 @@ async def test_missing_user_skills_factory_logs_and_keeps_chat_build(
 async def test_only_subagents_with_capability_get_per_user_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Backend user skills не расширяет права саб-агента без capability."""
-    enabled_sub = SubAgentSpec(name='enabled_sub', description='x', system_prompt='x')
+    """Backend user skills не расширяет права вложенной спеки без capability."""
+    enabled_reviewer = PreActionReviewerSpec(
+        name='enabled_reviewer',
+        description='x',
+        system_prompt='x',
+    )
     disabled_backend = object()
-    disabled_sub = SubAgentSpec(
-        name='disabled_sub',
+    disabled_reviewer = PreActionReviewerSpec(
+        name='disabled_reviewer',
         description='x',
         system_prompt='x',
         backend=disabled_backend,
@@ -211,8 +215,15 @@ async def test_only_subagents_with_capability_get_per_user_backend(
         AgentSpec(
             name=ASSISTANT_ID,
             system_prompt='x',
-            capabilities=AgentCapabilities(subagents=(enabled_sub, disabled_sub)),
+            capabilities=AgentCapabilities(pre_action_reviewers=(enabled_reviewer,)),
         )
+    )
+    main = main.model_copy(
+        update={
+            'capabilities': main.capabilities.model_copy(
+                update={'pre_action_reviewers': (*main.capabilities.pre_action_reviewers, disabled_reviewer)}
+            )
+        }
     )
     provider, built = _provider(
         monkeypatch,
@@ -222,10 +233,10 @@ async def test_only_subagents_with_capability_get_per_user_backend(
 
     await provider.resolve(ASSISTANT_ID, 'u1')
 
-    subs = {item.name: item for item in built[0].capabilities.subagents}
+    reviewers = built[0].capabilities.pre_action_reviewers
     assert built[0].backend == ('skills-backend', 'u1')
-    assert subs['enabled_sub'].backend is None
-    assert subs['disabled_sub'].backend is disabled_backend
+    assert reviewers[0].backend is None
+    assert reviewers[1].backend is disabled_backend
 
 
 async def test_custom_skills_middleware_rebinds_to_per_user_backend(
@@ -265,7 +276,7 @@ async def test_custom_skills_middleware_rebinds_to_per_user_backend(
 async def test_capable_subagent_with_own_composite_gets_only_user_skills_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Саб-агент с собственным CompositeBackend получает только `/skills/user/`."""
+    """Вложенная спека с собственным CompositeBackend получает только `/skills/user/`."""
     service, content = await _service()
     memory_service = MemoryWorkspaceService(
         repository=InMemoryMemoryWorkspaceRepository(),
@@ -297,8 +308,8 @@ async def test_capable_subagent_with_own_composite_gets_only_user_skills_route(
         workspace_backend=PackagedSkillsBackend(),
         extra_routes={'/product-memory/': product_route},
     )
-    worker = SubAgentSpec(
-        name='worker',
+    reviewer = PreActionReviewerSpec(
+        name='action_reviewer',
         description='Исполнитель с собственным backend.',
         system_prompt='x',
         backend=own_backend,
@@ -307,7 +318,7 @@ async def test_capable_subagent_with_own_composite_gets_only_user_skills_route(
         AgentSpec(
             name=ASSISTANT_ID,
             system_prompt='x',
-            capabilities=AgentCapabilities(subagents=(worker,)),
+            capabilities=AgentCapabilities(pre_action_reviewers=(reviewer,)),
         )
     )
     provider, built = _provider(monkeypatch, specs=[main], factory=lambda _uid: per_user)
@@ -319,7 +330,7 @@ async def test_capable_subagent_with_own_composite_gets_only_user_skills_route(
     assert {'/memory/', '/input/', '/skills/user/'} <= set(spec.backend.routes)
     assert (await spec.backend.aread('/memory/MEMORY.md')).file_data is not None
     assert (await spec.backend.aread('/input/doc-1')).file_data is not None
-    sub = spec.capabilities.subagents[0]
+    sub = spec.capabilities.pre_action_reviewers[0]
     sub_backend = sub.backend
     assert isinstance(sub_backend, CompositeBackend)
     assert sub_backend is not per_user

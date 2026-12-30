@@ -17,6 +17,7 @@ from src.agent_core.models import check_default_provider_on_startup
 from src.application.errors import SecretsVaultUnavailableError
 from src.application.mcp.changes import UserMCPChangeService
 from src.application.shared.runtime_status import GetRuntimeStatusQuery
+from src.bootstrap.chat_attachments import get_chat_attachment_service
 from src.bootstrap.factories.assembly import create_app_container
 from src.bootstrap.factories.mcp import register_mcp_tools
 from src.bootstrap.factories.persistence import (
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from src.application.approvals.resume_run import ResumeRunUseCase
     from src.application.autonomy.hitl import AutonomyHitlService
     from src.application.autonomy.settings import GetAutonomySettingsQuery, SetAutonomyModeUseCase
+    from src.application.chat_attachments import ChatAttachmentService
     from src.application.citations import GetCitationDetailQuery
     from src.application.conversations.deletion import DeleteConversationUseCase
     from src.application.conversations.feedback import (
@@ -172,12 +174,23 @@ if TYPE_CHECKING:
     from src.application.speculative_fork.start import StartSpeculativeForkUseCase
     from src.application.speech.service import SpeechTranscriptionService
     from src.application.spend.queries import GetUserSpendSummaryQuery
+    from src.application.subagent_tasks import (
+        CancelSubagentTaskUseCase,
+        GetSubagentTaskQuery,
+        GetSubagentTaskResultQuery,
+        ListSubagentTasksQuery,
+        StartSubagentTaskUseCase,
+        SubagentTaskSweepUseCase,
+        UpdateSubagentTaskUseCase,
+    )
     from src.application.support.docs import UserDocsService
     from src.application.triggers.dispatcher import TriggerDispatcher
     from src.application.triggers.scheduler import TriggerScheduler
     from src.application.triggers.use_cases import UserTriggerService
+    from src.application.triggers.webhook import FireTriggerWebhookUseCase
+    from src.bootstrap.factories.subagent_tasks import SubagentTaskWiring
     from src.domain.entities import User
-    from src.infrastructure.config import RunExecutionConfig
+    from src.infrastructure.config import RunExecutionConfig, SubagentTasksConfig
     from src.infrastructure.config.secrets_vault import SecretsVaultConfig
     from src.infrastructure.decision_models import DecisionModelRuntimePolicy
     from src.infrastructure.github import GitHubIssuesClient
@@ -420,11 +433,16 @@ class AppContainer:
     resolve_fork_proposal_use_case: ResolveForkProposalUseCase
     adopt_speculative_branch_use_case: AdoptSpeculativeBranchUseCase
     start_speculative_fork_use_case: StartSpeculativeForkUseCase
+    cancel_subagent_task_use_case: CancelSubagentTaskUseCase
+    list_subagent_tasks_query: ListSubagentTasksQuery
+    get_subagent_task_query: GetSubagentTaskQuery
+    get_subagent_task_result_query: GetSubagentTaskResultQuery
     run_worker: RunWorker | None = None
-    #: Пользовательские триггеры: CRUD-фасад, планировщик и диспетчер.
+    #: Пользовательские триггеры: CRUD-фасад, планировщик, диспетчер и webhook-приём.
     trigger_service: UserTriggerService | None = None
     trigger_scheduler: TriggerScheduler | None = None
     trigger_dispatcher: TriggerDispatcher | None = None
+    fire_trigger_webhook_use_case: FireTriggerWebhookUseCase | None = None
     #: Файловая память и куратор; `None` при `FILE_MEMORY_ENABLED=false` или curator off.
     memory_workspace_service: MemoryWorkspaceService | None = None
     memory_inbox_service: MemoryInboxService | None = None
@@ -458,10 +476,19 @@ class AppContainer:
     support_publisher: GitHubIssuesClient | None = None
     #: Инструменты, обнаруженные у MCP-серверов (пусто, если слой выключен).
     mcp_tools: tuple[Any, ...] = ()
+    start_subagent_task_use_case: StartSubagentTaskUseCase | None = None
+    update_subagent_task_use_case: UpdateSubagentTaskUseCase | None = None
+    sweep_subagent_tasks_use_case: SubagentTaskSweepUseCase | None = None
+    #: Флаги и лимиты фоновых задач саб-агентов (`SUBAGENT_TASKS_*`).
+    subagent_tasks_config: SubagentTasksConfig | None = None
+    #: Собранные durable-порт и checkpoint-адаптер доставки фоновых задач.
+    subagent_task_wiring: SubagentTaskWiring | None = None
     #: Диагностика рантайма для UI без доступа к адаптерам.
     get_runtime_status_query: GetRuntimeStatusQuery = field(init=False, repr=False)
     #: Изменение MCP-каталога с инвалидацией кэша и отзывом токена в Vault.
     user_mcp_change_service: UserMCPChangeService = field(init=False, repr=False)
+    #: Импорт безопасных текстовых вложений чата с ограничением размера и сканированием.
+    chat_attachment_service: ChatAttachmentService = field(init=False, repr=False)
     #: Параметры Secret Vault: в `prod` проверяются до первого запроса.
     secrets_vault_config: SecretsVaultConfig | None = None
     #: Хранилища уже собраны фабрикой; повторный bind запрещён.
@@ -493,6 +520,7 @@ class AppContainer:
             service=self.user_mcp_service,
             runtime_cache=self.user_agent_provider,
         )
+        self.chat_attachment_service = get_chat_attachment_service()
 
     async def ensure_runtime_ready(
         self,

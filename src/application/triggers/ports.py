@@ -5,9 +5,17 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from datetime import datetime
 
-    from src.domain.trigger import TriggerFireState, TriggerRun, TriggerRunStatus, TriggerRunSync, UserTrigger
+    from src.domain.trigger import (
+        TriggerFireState,
+        TriggerRun,
+        TriggerRunStatus,
+        TriggerRunSync,
+        UserTrigger,
+        WebhookReservation,
+    )
 
 __all__ = ['SkillCurationEnqueuePort', 'UserTriggerRepositoryPort']
 
@@ -58,6 +66,42 @@ class UserTriggerRepositoryPort(Protocol):
 
     async def insert_run(self, run: TriggerRun) -> tuple[TriggerRun, bool]:
         """Вставить срабатывание идемпотентно по `(trigger_id, scheduled_for)`."""
+        ...
+
+    async def get_run(self, *, trigger_id: str, trigger_run_id: str) -> TriggerRun | None:
+        """Вернуть срабатывание триггера по идентификатору либо `None`."""
+        ...
+
+    async def reserve_webhook_run(
+        self,
+        *,
+        user_id: str,
+        trigger_id: str,
+        trigger_run_id: str,
+        scheduled_for: datetime,
+        retryable_failure_codes: Collection[str],
+        lease_timeout_seconds: float,
+        now: datetime,
+    ) -> WebhookReservation:
+        """Атомарно зарезервировать webhook-срабатывание под `FOR UPDATE` триггера."""
+        ...
+
+    async def record_webhook_dispatch_result(  # noqa: PLR0913 - контракт CAS-записи исхода webhook
+        self,
+        *,
+        trigger_run_id: str,
+        trigger_id: str,
+        expected_updated_at: datetime,
+        status: TriggerRunStatus,
+        error_code: str | None,
+        run_id: str | None,
+        last_status: str,
+        failure_delta: int,
+        reset_failures: bool,
+        failure_threshold: int,
+        now: datetime,
+    ) -> TriggerFireState | None:
+        """Записать исход webhook без перезаписи `next_fire_at` и `last_fired_at`."""
         ...
 
     async def record_dispatch_result(  # noqa: PLR0913 - контракт записи результата срабатывания

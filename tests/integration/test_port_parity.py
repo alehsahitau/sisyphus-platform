@@ -21,6 +21,7 @@ import asyncpg
 import pytest
 
 from src.application.conversations.dto import (
+    SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP,
     ConversationDeleteStatus,
     ConversationRecord,
     MessageRecord,
@@ -127,6 +128,7 @@ def _message(
     role: Literal['user', 'assistant'],
     content: str,
     created_at: datetime,
+    metadata: dict[str, Any] | None = None,
 ) -> MessageRecord:
     """Собрать сообщение с явным временем для проверки стабильного порядка."""
     return MessageRecord(
@@ -135,6 +137,7 @@ def _message(
         run_id=run_id,
         role=role,
         content=content,
+        metadata=metadata or {},
         created_at=created_at,
     )
 
@@ -556,6 +559,151 @@ def test_conversation_history_parity(  # noqa: PLR0915 - линейный parity
                 registry,
                 ns,
                 'DELETE FROM app.runs WHERE user_id LIKE $1',
+                'DELETE FROM app.conversations WHERE user_id LIKE $1',
+                'DELETE FROM app.deleted_conversations WHERE user_id LIKE $1',
+            )
+        async with parity_storage(backend, pool_factory=pool_factory) as storage:
+            await _scenario(storage)
+
+    selector_run(_run())
+
+
+@pytest.mark.parametrize('backend', PARITY_BACKENDS, ids=PARITY_BACKENDS)
+def test_conversation_visibility_parity(
+    backend: ParityBackend,
+    run_namespace: Any,
+    selector_run: Callable[[Any], Any],
+    request: pytest.FixtureRequest,
+) -> None:
+    """Оба бэкенда скрывают служебный вход followup из чтений и курсоров."""
+    pool_factory, registry = _db_fixtures(backend, request)
+    ns = run_namespace
+
+    async def _scenario(storage: StorageBundle) -> None:
+        conversations = storage.conversations
+        read_model = storage.conversation_read_model
+        user_id = ns.user('visibility')
+        conversation_id = ns.conversation('visibility')
+        normal_run = ns.run('visibility-normal')
+        followup_run = ns.run('visibility-followup')
+        await conversations.upsert(
+            ConversationRecord(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                thread_id=conversation_id,
+                title='Разговор',
+            ),
+            now=_NOW,
+        )
+        first = await conversations.append(
+            _message(
+                ns=ns,
+                conversation_id=conversation_id,
+                suffix='vis-1',
+                run_id=normal_run,
+                role='user',
+                content='Обычный вопрос',
+                created_at=_NOW,
+            ),
+            now=_NOW,
+        )
+        answer = await conversations.append(
+            _message(
+                ns=ns,
+                conversation_id=conversation_id,
+                suffix='vis-2',
+                run_id=normal_run,
+                role='assistant',
+                content='Обычный ответ',
+                created_at=_NOW + timedelta(seconds=1),
+            ),
+            now=_NOW + timedelta(seconds=1),
+        )
+        hidden_input = await conversations.append(
+            _message(
+                ns=ns,
+                conversation_id=conversation_id,
+                suffix='vis-3',
+                run_id=followup_run,
+                role='user',
+                content='Служебный вход продолжения',
+                created_at=_NOW + timedelta(seconds=2),
+                metadata={'origin': SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP},
+            ),
+            now=_NOW + timedelta(seconds=2),
+        )
+        followup_answer = await conversations.append(
+            _message(
+                ns=ns,
+                conversation_id=conversation_id,
+                suffix='vis-4',
+                run_id=followup_run,
+                role='assistant',
+                content='Ответ продолжения',
+                created_at=_NOW + timedelta(seconds=3),
+            ),
+            now=_NOW + timedelta(seconds=3),
+        )
+        assert first is not None
+        assert answer is not None
+        assert hidden_input is not None
+        assert followup_answer is not None
+
+        visible = await conversations.list_messages(conversation_id, limit=10)
+        assert [item.message_id for item in visible] == [
+            first.message_id,
+            answer.message_id,
+            followup_answer.message_id,
+        ]
+        assert [item.message_id for item in await conversations.list_messages(conversation_id, limit=2)] == [
+            answer.message_id,
+            followup_answer.message_id,
+        ]
+        assert await conversations.last_message_seq(conversation_id) == followup_answer.seq
+        assert [
+            item.message_id
+            for item in await conversations.list_messages_before(
+                conversation_id, before_seq=followup_answer.seq, limit=10
+            )
+        ] == [first.message_id, answer.message_id]
+        assert [
+            item.message_id
+            for item in await conversations.list_messages_until(conversation_id, max_seq=followup_answer.seq, limit=10)
+        ] == [first.message_id, answer.message_id, followup_answer.message_id]
+        assert [
+            item.message_id
+            for item in await conversations.list_messages_up_to(conversation_id, max_seq=followup_answer.seq)
+        ] == [first.message_id, answer.message_id, followup_answer.message_id]
+        assert await conversations.list_user_messages_for_run(followup_run) == ()
+        assert await conversations.get_message_by_run(followup_run, role='user') == hidden_input
+
+        state = await read_model.read_state(conversation_id=conversation_id, actor_user_id=user_id)
+        assert state is not None
+        assert state.message_seq == followup_answer.seq
+        snapshot = await read_model.read_snapshot(
+            conversation_id=conversation_id,
+            actor_user_id=user_id,
+            message_limit=10,
+            event_limit=10,
+            after_seq=-1,
+        )
+        assert snapshot is not None
+        assert snapshot.message_seq == followup_answer.seq
+        assert [item.message_id for item in snapshot.messages] == [
+            first.message_id,
+            answer.message_id,
+            followup_answer.message_id,
+        ]
+        summaries = await read_model.list_conversations(user_id=user_id, limit=10)
+        assert [item.last_message_seq for item in summaries if item.conversation_id == conversation_id] == [
+            followup_answer.seq
+        ]
+
+    async def _run() -> None:
+        if registry is not None:
+            _register_cleanup(
+                registry,
+                ns,
                 'DELETE FROM app.conversations WHERE user_id LIKE $1',
                 'DELETE FROM app.deleted_conversations WHERE user_id LIKE $1',
             )

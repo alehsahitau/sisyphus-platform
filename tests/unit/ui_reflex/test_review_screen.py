@@ -13,15 +13,22 @@ import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from reflex.istate.data import RouterData
 
 from src.application.errors import VersionConflictError
+from src.ui_reflex.workspace.components import review as review_module
 from src.ui_reflex.workspace.components.review import (
+    _approve_label,
+    _egress_label,
+    _object_label,
     _review_card,
     _review_conflict,
     _review_content,
+    _review_hint,
     _review_resolved,
     _review_scope,
+    _section_label,
     _visible_review_item,
 )
 from src.ui_reflex.workspace.navigation import (
@@ -36,7 +43,6 @@ from src.ui_reflex.workspace.runs_state import RunsState
 from src.ui_reflex.workspace.state import WorkspaceState
 
 if TYPE_CHECKING:
-    import pytest
     import reflex as rx
 
 _USER = 'usr_review'
@@ -458,6 +464,13 @@ def test_review_card_marks_proposal_and_actions() -> None:
     assert '"data-review-action":"back-to-chat"' in markup
 
 
+def test_review_card_without_section_does_not_show_placeholder_label() -> None:
+    """У side-effect proposal без section шапка не показывает бессмысленный «Раздел»."""
+    markup = _markup(_review_card(_item(section='')))
+    assert 'workspace.placeholder.unknown_title' not in markup
+    assert 'Раздел' not in markup
+
+
 def test_review_callouts_announce_state() -> None:
     """Подсказка и конфликт несут роль, live-режим и общий маркер `data-notice`."""
     card = _markup(_review_card(_item()))
@@ -502,3 +515,120 @@ def test_review_scope_shows_server_write_after_confirmation() -> None:
     assert 'workspace.review.scope_write_after_confirm' in markup
     assert 'workspace.review.scope_egress' in markup
     assert 'workspace.review.scope_object' in markup
+
+
+def _switch_branch(js_expr: str, case_key: str | None) -> str:
+    """Извлечь тело конкретной ветки `case` или `default` из `rx.match`-выражения."""
+    marker = 'default:' if case_key is None else f'case JSON.stringify("{case_key}"):'
+    assert marker in js_expr, (marker, js_expr)
+    tail = js_expr.split(marker, maxsplit=1)[1]
+    return tail.split('break;', maxsplit=1)[0]
+
+
+def _active_markup(component: rx.Component) -> str:
+    """Собрать только активные ветки render-дерева, разворачивая константные `Cond`."""
+    chunks: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            cond_state = node.get('cond_state')
+            if cond_state == 'true':
+                walk(node.get('true_value'))
+                return
+            if cond_state == 'false' or (isinstance(cond_state, str) and cond_state.startswith('pyAnd(false,')):
+                walk(node.get('false_value'))
+                return
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, (list, tuple)):
+            for value in node:
+                walk(value)
+        elif isinstance(node, str):
+            chunks.append(node)
+        else:
+            expression = getattr(node, '_js_expr', None)
+            chunks.append(str(expression) if expression is not None else str(node))
+
+    walk(component.render())
+    return '\n'.join(chunks)
+
+
+def test_review_support_issue_labels_object_egress_button_and_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Обращение в поддержку показывает объект, репозиторий, заголовок тела и скрывает `base_version`."""
+    item = _item(
+        kind='support_issue',
+        kind_label='обращение в поддержку',
+        section='support_issue',
+        base_version='v0',
+        issue_title='[failed] agent: timeout',
+        issue_repo='owner/repo',
+    )
+
+    obj_branch = _switch_branch(str(_object_label(item)._js_expr), 'support_issue')
+    egress_branch = _switch_branch(str(_egress_label(item)._js_expr), 'support_issue')
+    section_branch = _switch_branch(str(_section_label(item)._js_expr), 'support_issue')
+    approve_branch = _switch_branch(str(_approve_label(item)._js_expr), 'support_issue')
+    hint_branch = _switch_branch(str(_review_hint(item)._js_expr), 'support_issue')
+
+    assert '[failed] agent: timeout' in obj_branch
+    assert 'workspace.review.object_unknown' not in obj_branch
+    assert 'workspace.review.scope_egress_required' in egress_branch
+    assert 'workspace.review.scope_egress_none' not in egress_branch
+    assert 'workspace.decision.kind.support_issue' in section_branch
+    assert 'workspace.review.approve_support' in approve_branch
+    assert 'workspace.review.approve_call' not in approve_branch
+    assert 'workspace.review.hint_support' in hint_branch
+    assert 'workspace.review.hint_action' not in hint_branch
+
+    scope_markup = _markup(_review_scope(item))
+    support_active = _active_markup(_review_card(item))
+    mcp_active = _active_markup(_review_card(_item(kind='mcp_tool', base_version='v0', tool='github.create_issue')))
+
+    assert 'workspace.review.scope_egress_required' in scope_markup
+    assert 'workspace.review.approve_support' in support_active
+    assert 'workspace.review.hint_support' in support_active
+    # `base_version` не показывается для внешних видов предложений.
+    assert 'v0' not in support_active
+    # Репозиторий назначения показан отдельным бейджем независимо от `_object_label`.
+    monkeypatch.setattr(review_module, '_object_label', lambda _item: 'OBJECT_PLACEHOLDER')
+    badge_only_active = _active_markup(_review_card(item))
+    assert 'OBJECT_PLACEHOLDER' in badge_only_active
+    assert 'owner/repo' in badge_only_active
+    # Над телом обращения — «Текст обращения», а не «Аргументы вызова» (которые остаются у `mcp_tool`).
+    assert 'chat.approval.issue_body' in support_active
+    assert 'workspace.review.call_args' not in support_active
+    assert 'workspace.review.call_args' in mcp_active
+
+
+def test_review_unknown_kind_does_not_claim_no_egress() -> None:
+    """Неизвестный вид не получает «Не требуется» для внешней передачи."""
+    item = _item(kind='unknown_future_kind', section='summary')
+
+    obj_default = _switch_branch(str(_object_label(item)._js_expr), None)
+    egress_default = _switch_branch(str(_egress_label(item)._js_expr), None)
+
+    assert 'workspace.review.object_unknown' in obj_default
+    assert 'workspace.review.scope_egress_none' not in egress_default
+    assert 'workspace.review.scope_egress_unknown' in egress_default
+
+
+@pytest.mark.parametrize(
+    ('kind', 'expected_egress', 'overrides'),
+    [
+        ('mcp_tool', 'workspace.review.scope_egress_required', {'tool': 'github.create_issue'}),
+        (
+            'support_issue',
+            'workspace.review.scope_egress_required',
+            {'issue_title': 'Bug report', 'issue_repo': 'owner/repo'},
+        ),
+    ],
+)
+def test_review_scope_egress_for_all_projected_kinds(
+    kind: str,
+    expected_egress: str,
+    overrides: dict[str, str],
+) -> None:
+    """Каждый фактический вид из проекции получает точную метку внешней передачи."""
+    branch = _switch_branch(str(_egress_label(_item(kind=kind, **overrides))._js_expr), kind)
+
+    assert expected_egress in branch

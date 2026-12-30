@@ -63,7 +63,14 @@ class TriggerDispatcher:
         """Подключить узкий hook курации скиллов без пересборки контейнера."""
         self._skill_curation = port
 
-    async def dispatch(self, trigger: UserTrigger, *, scheduled_for: datetime) -> DispatchOutcome:
+    async def dispatch(
+        self,
+        trigger: UserTrigger,
+        *,
+        scheduled_for: datetime,
+        idempotency_key: str | None = None,
+        new_conversation_id: str | None = None,
+    ) -> DispatchOutcome:
         """Выполнить действие триггера для конкретного момента срабатывания."""
         try:
             payload = TriggerPayload.parse(trigger.kind, trigger.payload, schedule_type=trigger.schedule_type)
@@ -74,7 +81,13 @@ class TriggerDispatcher:
             )
             return DispatchOutcome(status=TriggerRunStatus.FAILED, error_code='invalid_payload')
         if trigger.kind is TriggerKind.AGENT_PROMPT:
-            return await self._dispatch_agent_prompt(trigger, payload, scheduled_for)
+            return await self._dispatch_agent_prompt(
+                trigger,
+                payload,
+                scheduled_for,
+                idempotency_key=idempotency_key,
+                new_conversation_id=new_conversation_id,
+            )
         if trigger.kind is TriggerKind.MEMORY_CURATION:
             return await self._dispatch_memory_curation(trigger)
         if trigger.kind is TriggerKind.RESEARCH_DIGEST:
@@ -88,6 +101,9 @@ class TriggerDispatcher:
         trigger: UserTrigger,
         payload: TriggerPayload,
         scheduled_for: datetime,
+        *,
+        idempotency_key: str | None = None,
+        new_conversation_id: str | None = None,
     ) -> DispatchOutcome:
         """Принять durable run по шаблону промпта."""
         try:
@@ -108,7 +124,7 @@ class TriggerDispatcher:
         conversation_id = (
             f'trigger-conv-{trigger.trigger_id}'
             if payload.conversation_mode == 'dedicated'
-            else self._conversation_id_factory()
+            else (new_conversation_id or self._conversation_id_factory())
         )
         command = SubmitTurnCommand(
             user_id=trigger.user_id,
@@ -117,7 +133,7 @@ class TriggerDispatcher:
             thread_id=conversation_id,
             prompt=prompt,
             modes={'agent': payload.agent_id},
-            idempotency_key=f'trigger:{trigger.trigger_id}:{scheduled_for.isoformat()}',
+            idempotency_key=idempotency_key or f'trigger:{trigger.trigger_id}:{scheduled_for.isoformat()}',
             execution_class='scheduled',
         )
         try:

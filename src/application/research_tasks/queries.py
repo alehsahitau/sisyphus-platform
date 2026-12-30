@@ -5,8 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from src.application.errors import InvalidCommandError, NotFoundError
-from src.application.research_tasks.dto import ResearchTaskView
+from src.application.events import RunStatus
+from src.application.research_tasks.dto import ResearchOverview, ResearchTaskView
+from src.application.research_tasks.progress import terminal_status_for_run
 from src.application.shared.query_limits import MAX_WORKSPACE_PAGE
+from src.domain.research_task import TERMINAL_RESEARCH_TASK_STATUSES, ResearchTaskStatus
 
 if TYPE_CHECKING:
     from src.application.conversations.ports import ConversationRepositoryPort
@@ -63,6 +66,23 @@ class ListResearchTasksQuery:
     def __init__(self, *, tasks: ResearchTaskRepositoryPort) -> None:
         """Собрать запрос."""
         self._tasks = tasks
+
+    async def overview(self, *, user_id: str, limit: int = 50) -> tuple[ResearchOverview, ...]:
+        """Сверить отображение с запуском без записи статуса или завершения ещё не привязанной задачи."""
+        actor = _require_user(user_id)
+        if not 1 <= limit <= MAX_WORKSPACE_PAGE:
+            raise InvalidCommandError('Недопустимый размер сводки исследований.')
+        rows = await self._tasks.list_overview(user_id=actor, limit=limit)
+        result: list[ResearchOverview] = []
+        for row in rows:
+            status = row.status
+            if status not in TERMINAL_RESEARCH_TASK_STATUSES and row.run_status is not None:
+                if row.run_status in {RunStatus.RUNNING, RunStatus.AWAITING_DECISION}:
+                    status = ResearchTaskStatus.RUNNING
+                else:
+                    status = terminal_status_for_run(row.run_status) or status
+            result.append(ResearchOverview(title=row.title, status=status))
+        return tuple(result)
 
     async def execute(self, *, user_id: str, limit: int = 50) -> tuple[ResearchTaskView, ...]:
         """Вернуть карточки задач владельца.

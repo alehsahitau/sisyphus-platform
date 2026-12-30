@@ -301,7 +301,13 @@ def _resolve_prices(options: WrapperOptions, provider: str, model_name: str) -> 
     return float(pricing.input_per_1m), float(pricing.output_per_1m)
 
 
-def _system_prompt(*, workspace_mode: str, workspace_dir: str, has_workers: bool, has_web: bool = False) -> str:
+def _system_prompt(
+    *,
+    workspace_mode: str,
+    workspace_dir: str,
+    has_workers: bool,
+    has_web: bool = False,
+) -> str:
     date = datetime.now(tz=UTC).date().isoformat()
     if workspace_mode == 'sandbox':
         location = (
@@ -313,15 +319,17 @@ def _system_prompt(*, workspace_mode: str, workspace_dir: str, has_workers: bool
             "Your virtual filesystem root '/' is the isolated task workspace. "
             'Create and edit files at absolute paths such as /weather.py.'
         )
-    delegation = (
-        ' For tabular data analysis delegate to task_data_analyst; for code execution, multi-file edits '
-        'that need shell, or running tests delegate to task_code_worker; for PDFs, DOCX/PPTX, HTML, '
-        'large logs or transcripts delegate to task_doc_analyst. For gws/gh CLI workflows, run the CLI '
-        'commands directly with execute in the sandbox so tool calls are visible in the transcript; use '
-        'task_integration_worker only for planning/synthesis if needed.'
-        if has_workers
-        else ''
-    )
+    if has_workers:
+        delegation = (
+            ' For tabular data analysis use start_async_task with subagent_type data_analyst; for code execution, '
+            'multi-file edits that need shell, or running tests use subagent_type code_worker; for PDFs, '
+            'DOCX/PPTX, HTML, large logs or transcripts use subagent_type doc_analyst. For gws/gh CLI workflows, '
+            'run the CLI commands directly with execute in the sandbox so tool calls are visible in the transcript; '
+            'use subagent_type integration_worker only for planning/synthesis if needed. After starting a task, '
+            'finish your turn; the result arrives automatically in the continuation.'
+        )
+    else:
+        delegation = ''
     web = ' Use web_search and fetch_page for current external facts and cite source URLs.' if has_web else ''
     return (
         'You are an autonomous benchmark agent. Use the available tools to inspect the workspace and complete '
@@ -436,9 +444,10 @@ async def _build_task_handle(
     backend: Any,
     workspace_mode: str,
     workspace_dir: str,
-    workers: tuple[Any, ...],
     options: WrapperOptions,
     tools: Sequence[Any] = (),
+    async_workers: Sequence[Any] = (),
+    subagent_tasks: Any | None = None,
 ) -> Any:
     from src.agent_core.agents.factory import build_agent  # noqa: PLC0415 - тяжёлый импорт только в runner-е
     from src.agent_core.agents.settings import AgentCapabilities, AgentSpec  # noqa: PLC0415 - тяжёлый импорт
@@ -448,10 +457,10 @@ async def _build_task_handle(
         'filesystem_mode': 'all',
         'allow_shell_execute': workspace_mode == 'sandbox',
         'allow_user_mcp': False,
-        'general_purpose_subagent': False,
         'interrupt_on': {},
-        'subagents': workers,
     }
+    if async_workers:
+        capability_kwargs['async_subagents'] = tuple(async_workers)
     if options.model_call_limit is not None:
         capability_kwargs['model_call_limit'] = options.model_call_limit
     if options.tool_call_limit is not None:
@@ -465,7 +474,7 @@ async def _build_task_handle(
         system_prompt=_system_prompt(
             workspace_mode=workspace_mode,
             workspace_dir=workspace_dir,
-            has_workers=bool(workers),
+            has_workers=bool(async_workers),
             has_web=bool(tools),
         ),
         provider=options.provider or None,
@@ -473,7 +482,23 @@ async def _build_task_handle(
         capabilities=AgentCapabilities(**capability_kwargs),
         backend=backend,
     )
-    return await build_agent(spec, model=model, tracing=False)
+    if not async_workers:
+        return await build_agent(spec, model=model, tracing=False)
+    from langgraph.checkpoint.memory import InMemorySaver  # noqa: PLC0415 - benchmark-контур без БД
+
+    from src.agent_core.agents.builders import MiddlewareDependencies  # noqa: PLC0415 - только async-путь
+    from src.agent_core.agents.settings import AgentRuntimeConfig  # noqa: PLC0415 - только async-путь
+
+    runtime = AgentRuntimeConfig.load().model_copy(update={'checkpoint_durability': 'sync'})
+    deps = MiddlewareDependencies(subagent_tasks=subagent_tasks)
+    return await build_agent(
+        spec,
+        model=model,
+        config=runtime,
+        deps=deps,
+        checkpointer=InMemorySaver(),
+        tracing=False,
+    )
 
 
 class _InMemorySearchUsage:
@@ -616,6 +641,53 @@ def _build_row(  # noqa: PLR0913 - явные поля trial
     }
 
 
+_CONTINUATION_PROMPT = 'Продолжи работу по результатам фоновых задач.'
+_MAX_ASYNC_CONTINUATIONS = 5
+
+
+async def _drain_async_tasks(
+    handle: Any,
+    *,
+    task_id: str,
+    thread_id: str,
+    run_id: str,
+    deadline: float,
+    subagent_tasks: Any,
+    messages: list[Any],
+    seen: dict[str, int],
+) -> None:
+    """Дождаться локальных фоновых задач и повторить вызов родителя с результатами."""
+    for _ in range(_MAX_ASYNC_CONTINUATIONS):
+        if not subagent_tasks.has_active_tasks() and not subagent_tasks.has_pending_outcomes():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'таймаут задачи {task_id} (ожидание фоновых задач)')
+        if subagent_tasks.has_active_tasks():
+            await subagent_tasks.wait_for_tasks(timeout_sec=remaining)
+        if not subagent_tasks.has_pending_outcomes():
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'таймаут задачи {task_id} (продолжение по фоновым задачам)')
+        try:
+            state = await asyncio.wait_for(
+                handle.ainvoke(
+                    _CONTINUATION_PROMPT,
+                    thread_id=thread_id,
+                    user_id='benchmark',
+                    run_id=run_id,
+                ),
+                timeout=remaining,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(f'таймаут задачи {task_id} (продолжение по фоновым задачам)') from exc
+        current_messages = list(state.get('messages', [])) if isinstance(state, dict) else []
+        previous_count = seen.get(thread_id, 0)
+        messages.extend(current_messages[previous_count:])
+        seen[thread_id] = len(current_messages)
+
+
 async def _invoke_task_sessions(  # noqa: C901 - разбор multi-session frontmatter и агрегация сообщений
     handle: Any,
     task: Any,
@@ -623,6 +695,7 @@ async def _invoke_task_sessions(  # noqa: C901 - разбор multi-session fron
     conversation_id: str,
     run_id: str,
     timeout_sec: float,
+    subagent_tasks: Any | None = None,
 ) -> list[Any]:
     """Выполнить prompt или последовательность `frontmatter.sessions` с общим workspace."""
     frontmatter = getattr(task, 'frontmatter', {}) or {}
@@ -650,13 +723,14 @@ async def _invoke_task_sessions(  # noqa: C901 - разбор multi-session fron
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f'таймаут задачи {task.task_id} (сессия {session_id}, {timeout_sec:.1f}s)')
+        session_run_id = f'{run_id}-{session_id}' if len(sessions) > 1 else run_id
         try:
             state = await asyncio.wait_for(
                 handle.ainvoke(
                     prompt,
                     thread_id=current_thread,
                     user_id='benchmark',
-                    run_id=f'{run_id}-{session_id}' if len(sessions) > 1 else run_id,
+                    run_id=session_run_id,
                 ),
                 timeout=remaining,
             )
@@ -666,7 +740,51 @@ async def _invoke_task_sessions(  # noqa: C901 - разбор multi-session fron
         previous_count = seen.get(current_thread, 0)
         messages.extend(current_messages[previous_count:])
         seen[current_thread] = len(current_messages)
+        if subagent_tasks is not None:
+            await _drain_async_tasks(
+                handle,
+                task_id=str(task.task_id),
+                thread_id=current_thread,
+                run_id=session_run_id,
+                deadline=deadline,
+                subagent_tasks=subagent_tasks,
+                messages=messages,
+                seen=seen,
+            )
     return messages
+
+
+def _build_async_worker_runner(
+    *,
+    workers: Sequence[Any],
+    model: Any,
+    conversation_id: str,
+    run_id: str,
+) -> Callable[[str, str], Any]:
+    """Собрать исполнитель локального адаптера задач для benchmark-воркеров."""
+    from src.agent_core.agents.factory import build_agent  # noqa: PLC0415 - тяжёлый импорт только в runner-е
+    from src.agent_core.agents.text import extract_text  # noqa: PLC0415 - ленивый импорт
+
+    specs_by_type = {str(getattr(worker, 'agent_type', getattr(worker, 'name', ''))): worker for worker in workers}
+    handles: dict[str, Any] = {}
+
+    async def _run(agent_name: str, instruction: str) -> str:
+        spec = specs_by_type.get(agent_name)
+        if spec is None:
+            raise ValueError(f'неизвестный тип фонового воркера: {agent_name}')
+        handle = handles.get(agent_name)
+        if handle is None:
+            handle = await build_agent(spec, model=model, tracing=False)
+            handles[agent_name] = handle
+        state = await handle.ainvoke(
+            instruction,
+            thread_id=f'{conversation_id}-{agent_name}',
+            user_id='benchmark',
+            run_id=f'{run_id}-{agent_name}',
+        )
+        return extract_text(state) if isinstance(state, dict) else ''
+
+    return _run
 
 
 async def _run_task(  # noqa: C901, PLR0912, PLR0913, PLR0915 - жизненный цикл одной задачи
@@ -681,6 +799,8 @@ async def _run_task(  # noqa: C901, PLR0912, PLR0913, PLR0915 - жизненны
     sandbox_config: Any | None,
     model_factory: Callable[[], Any] | None = None,
     web_tools: Sequence[Any] = (),
+    async_workers: Sequence[Any] = (),
+    subagent_tasks: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Выполнить одну PinchBench-задачу в local или sandbox workspace."""
     from deepagents.backends import FilesystemBackend  # noqa: PLC0415 - backend нужен только на задаче
@@ -727,19 +847,34 @@ async def _run_task(  # noqa: C901, PLR0912, PLR0913, PLR0915 - жизненны
         from src.bootstrap.factories.sandbox_workers import (  # noqa: PLC0415 - factory нужен только в sandbox-режиме
             build_sandbox_worker_subagents,
         )
-
-        worker_specs = build_sandbox_worker_subagents(
-            backend=routing,
-            workspace_dir=workspace_dir,
-            timeout_sec=max(1, int(sandbox_config.command_timeout_sec)),
-            include_integration=True,
+        from src.infrastructure.agent_runtime.local_subagent_tasks import (  # noqa: PLC0415 - только benchmark-контур
+            LocalSubagentTaskAdapter,
         )
-        worker_updates: dict[str, Any] = {'backend': composite}
-        if options.provider:
-            worker_updates['provider'] = options.provider
-        if options.model:
-            worker_updates['model_params'] = {'model': options.model}
-        workers = tuple(worker.model_copy(update=worker_updates) for worker in worker_specs)
+
+        if async_workers:
+            workers = tuple(async_workers)
+        else:
+            worker_specs = build_sandbox_worker_subagents(
+                backend=routing,
+                workspace_dir=workspace_dir,
+                timeout_sec=max(1, int(sandbox_config.command_timeout_sec)),
+                include_integration=True,
+                agent_backend=composite,
+            )
+            worker_updates: dict[str, Any] = {'backend': composite}
+            if options.provider:
+                worker_updates['provider'] = options.provider
+            if options.model:
+                worker_updates['model_params'] = {'model': options.model}
+            workers = tuple(worker.model_copy(update=worker_updates) for worker in worker_specs)
+        adapter = subagent_tasks or LocalSubagentTaskAdapter(
+            runner=_build_async_worker_runner(
+                workers=workers,
+                model=model,
+                conversation_id=conversation_id,
+                run_id=f'{run_id}-{task.task_id}',
+            )
+        )
         details['judge_model'] = f'{options.judge_provider or options.provider}:{options.judge_model or options.model}'
         with workspace_scope(conversation_id, 'benchmark'):
             try:
@@ -755,9 +890,10 @@ async def _run_task(  # noqa: C901, PLR0912, PLR0913, PLR0915 - жизненны
                     backend=composite,
                     workspace_mode='sandbox',
                     workspace_dir=workspace_dir,
-                    workers=workers,
                     options=options,
                     tools=web_tools,
+                    async_workers=workers,
+                    subagent_tasks=adapter,
                 )
                 messages = await _invoke_task_sessions(
                     handle,
@@ -765,6 +901,7 @@ async def _run_task(  # noqa: C901, PLR0912, PLR0913, PLR0915 - жизненны
                     conversation_id=conversation_id,
                     run_id=f'{run_id}-{task.task_id}',
                     timeout_sec=timeout_sec,
+                    subagent_tasks=adapter,
                 )
                 transcript, usage = _transcript_from_messages(messages)
                 tool_stats = _collect_tool_stats(messages)
@@ -778,6 +915,8 @@ async def _run_task(  # noqa: C901, PLR0912, PLR0913, PLR0915 - жизненны
                     )
                 )
             finally:
+                if subagent_tasks is None:
+                    await adapter.shutdown()
                 try:
                     await asyncio.to_thread(provider.remove, WorkspaceKey(conversation_id, 'benchmark'))
                 except Exception as exc:  # noqa: BLE001 - очистка best-effort, задача уже завершена
@@ -791,9 +930,10 @@ async def _run_task(  # noqa: C901, PLR0912, PLR0913, PLR0915 - жизненны
             backend=composite,
             workspace_mode='local',
             workspace_dir=workspace_dir,
-            workers=(),
             options=options,
             tools=web_tools,
+            async_workers=async_workers,
+            subagent_tasks=subagent_tasks,
         )
         messages = await _invoke_task_sessions(
             handle,
@@ -801,6 +941,7 @@ async def _run_task(  # noqa: C901, PLR0912, PLR0913, PLR0915 - жизненны
             conversation_id=conversation_id,
             run_id=f'{run_id}-{task.task_id}',
             timeout_sec=timeout_sec,
+            subagent_tasks=subagent_tasks,
         )
         transcript, usage = _transcript_from_messages(messages)
         tool_stats = _collect_tool_stats(messages)

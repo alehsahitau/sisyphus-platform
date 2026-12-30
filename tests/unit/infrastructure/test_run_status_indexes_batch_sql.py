@@ -133,9 +133,12 @@ async def test_run_claim_rejects_any_live_lease_without_pre_read() -> None:
     assert len(cursor.queries) == 1
     sql, params = cursor.queries[0]
     assert 'r.lease_expires_at IS NULL' in sql
-    assert 'r.lease_expires_at <= %s' in sql
-    assert 'r.leased_by = %s' not in sql
-    assert len(params) == 13
+    assert 'r.lease_expires_at <= %(now)s' in sql
+    assert 'r.leased_by =' not in sql
+    assert params['run_id'] == 'run-1'
+    assert params['worker_id'] == 'worker-a'
+    assert params['background_limit'] is None
+    assert params['max_active_per_user'] is None
 
 
 async def test_proposal_list_by_runs_uses_one_any_select() -> None:

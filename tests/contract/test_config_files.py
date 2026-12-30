@@ -44,6 +44,7 @@ from src.infrastructure.config.secrets_vault import SecretsVaultConfig
 from src.infrastructure.config.speech import SpeechConfig
 from src.infrastructure.config.spend_limits import SpendLimitsConfig
 from src.infrastructure.config.storage import StorageConfig
+from src.infrastructure.config.subagent_tasks import SubagentTasksConfig
 from src.infrastructure.config.support import SupportConfig
 from src.infrastructure.config.ui import UiConfig
 from src.infrastructure.http.settings import HttpConfig
@@ -108,6 +109,7 @@ _CLASSES = (
     SecretsVaultConfig,
     SpeechConfig,
     SpendLimitsConfig,
+    SubagentTasksConfig,
     InjectionScannerConfig,
     ListenNotifyConfig,
     StorageConfig,
@@ -159,6 +161,7 @@ _FOREIGN_ENV_PREFIXES = (
     'SUPPORT_',
     'SANDBOX_',
     'SPEND_LIMITS_',
+    'SUBAGENT_TASKS_',
     'DATABASE_URL',
     'EXA_API_KEY',
 )
@@ -530,7 +533,6 @@ def test_harness_section_has_no_unread_fields() -> None:
         'think_max_thought_chars',
         'excluded_tools',
         'excluded_middleware',
-        'enable_general_purpose_subagent',
         'base_system_prompt',
         'system_prompt_suffix',
         'tool_description_overrides',
@@ -580,8 +582,6 @@ _EXPECTED_EFFECTIVE: tuple[tuple[type[BaseAppConfig], str, str, Any], ...] = (
     (AgentRuntimeConfig, 'local', 'capabilities.model_call_limit', 100),
     (AgentRuntimeConfig, 'local', 'capabilities.tool_call_limit', 200),
     (AgentRuntimeConfig, 'local', 'capabilities.loop_guard_threshold', 10),
-    (AgentRuntimeConfig, 'local', 'subagent_capabilities.model_call_limit', 15),
-    (AgentRuntimeConfig, 'local', 'subagent_capabilities.tool_call_limit', 10),
     (HarnessConfig, 'local', 'ollama.think_max_calls_per_turn', 3),
     (HarnessConfig, 'local', 'ollama.think_max_thought_chars', 1200),
     (HarnessConfig, 'prod', 'mistral.strict_json_schema', True),
@@ -589,6 +589,12 @@ _EXPECTED_EFFECTIVE: tuple[tuple[type[BaseAppConfig], str, str, Any], ...] = (
     (HarnessConfig, 'prod', 'openai_compatible.family', 'generic'),
     (HarnessConfig, 'prod', 'think.enabled', True),
     (ApiSettings, 'local', 'rate_limit.requests', 1200),
+    (SubagentTasksConfig, 'local', 'enabled', False),
+    (SubagentTasksConfig, 'local', 'auto_wake', False),
+    (SubagentTasksConfig, 'local', 'goal_delegation_enabled', False),
+    (SubagentTasksConfig, 'local', 'max_running_subagent_per_user', 2),
+    (SubagentTasksConfig, 'local', 'background_worker_slots', 2),
+    (SubagentTasksConfig, 'local', 'background_age_boost_after_sec', 120),
 )
 
 

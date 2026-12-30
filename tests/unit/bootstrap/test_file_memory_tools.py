@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from src.agent_core.agents.settings import AgentCapabilities, SubAgentSpec
+from src.agent_core.agents.settings import AgentCapabilities, PreActionReviewerSpec
 from src.application.memory_workspace.inbox import MemoryInboxService
 from src.application.memory_workspace.policy import FileMemoryPolicy
 from src.application.memory_workspace.service import MemoryWorkspaceService
@@ -71,7 +71,7 @@ def test_tool_names_bundles_and_policy_catalogue() -> None:
             side_effect_tools=side_effect_tool_names(),
         )
     with pytest.raises(ValueError, match='наследовать write-инструменты'):
-        SubAgentSpec(
+        PreActionReviewerSpec(
             name='reviewer_probe',
             description='Проверка наследования.',
             system_prompt='Ты ревьюер.',

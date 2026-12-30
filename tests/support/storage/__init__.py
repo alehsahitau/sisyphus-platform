@@ -78,6 +78,7 @@ from tests.support.storage.secrets_repository import InMemoryUserSecretRepositor
 from tests.support.storage.skill_curator_store import InMemorySkillCuratorStore
 from tests.support.storage.speculative_fork_store import InMemoryForkGroupRepository
 from tests.support.storage.steer_triage_store import InMemorySteerProposalRepository
+from tests.support.storage.subagent_tasks_store import InMemorySubagentTaskRepository
 
 __all__ = [
     'PARITY_BACKENDS',
@@ -108,6 +109,7 @@ __all__ = [
     'InMemorySkillCuratorStore',
     'InMemorySpendRun',
     'InMemorySteerProposalRepository',
+    'InMemorySubagentTaskRepository',
     'InMemoryTurnAcceptUnitOfWork',
     'InMemoryUserAutonomySettingsRepository',
     'InMemoryUserLLMProviderRepository',

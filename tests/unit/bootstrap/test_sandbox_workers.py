@@ -7,20 +7,31 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from deepagents.backends import StateBackend
+from langchain_core.messages import AIMessage
 
 import src.bootstrap.factories.agent_stack as agent_stack_module
 from src.agent_core.agents.builders import build_middlewares_for_subagent_spec
+from src.agent_core.agents.factory import build_agent
 from src.agent_core.agents.middlewares.tool_policy import AgentToolPolicyMiddleware
-from src.agent_core.agents.settings import AgentSpec
+from src.agent_core.agents.settings import (
+    AgentRuntimeConfig,
+    AgentSpec,
+    AsyncSubAgentSpec,
+)
 from src.agent_core.registry import (
     ASSISTANT_ID,
+    CODE_WORKER_AGENT_ID,
     CODE_WORKER_ID,
     CODE_WORKER_SUBAGENT,
+    DATA_ANALYST_AGENT_ID,
     DATA_ANALYST_ID,
     DATA_ANALYST_SUBAGENT,
+    DOC_ANALYST_AGENT_ID,
     DOC_ANALYST_ID,
     DOC_ANALYST_SUBAGENT,
+    INTEGRATION_WORKER_AGENT_ID,
     INTEGRATION_WORKER_ID,
+    AgentRegistry,
 )
 from src.bootstrap.factories.sandbox_workers import (
     build_sandbox_worker_subagents,
@@ -31,6 +42,7 @@ from src.bootstrap.tools.tool_bundles import BUNDLES
 from src.infrastructure.sandbox import SandboxConfig
 from src.infrastructure.sandbox.factory import SandboxWorkspaceRuntime
 from tests.support.container import build_test_container
+from tests.unit.agent_core._fakes import ToolSupportingFakeModel
 
 if TYPE_CHECKING:
     import pytest
@@ -165,22 +177,55 @@ def test_worker_specs_have_distinct_capabilities_and_tools() -> None:
     """code_worker умеет all+shell, data_analyst — файлы без shell и только data tools."""
     backend = _FakeExecBackend()
     workers = {worker.name: worker for worker in build_sandbox_worker_subagents(backend=backend)}
-    code_tools = {tool.name for tool in workers[CODE_WORKER_ID].tools}
-    data_tools = {tool.name for tool in workers[DATA_ANALYST_ID].tools}
-    doc_tools = {tool.name for tool in workers[DOC_ANALYST_ID].tools}
+    code_tools = {tool.name for tool in workers[CODE_WORKER_AGENT_ID].tools}
+    data_tools = {tool.name for tool in workers[DATA_ANALYST_AGENT_ID].tools}
+    doc_tools = {tool.name for tool in workers[DOC_ANALYST_AGENT_ID].tools}
     all_bundled = {name for names in BUNDLES.values() for name in names}
 
-    assert set(workers) == {CODE_WORKER_ID, DATA_ANALYST_ID, DOC_ANALYST_ID}
-    assert workers[CODE_WORKER_ID].capabilities.filesystem_mode == 'all'
-    assert workers[CODE_WORKER_ID].capabilities.allow_shell_execute is True
-    assert workers[DATA_ANALYST_ID].capabilities.filesystem_mode == 'all'
-    assert workers[DATA_ANALYST_ID].capabilities.allow_shell_execute is False
-    assert workers[DOC_ANALYST_ID].capabilities.filesystem_mode == 'all'
-    assert workers[DOC_ANALYST_ID].capabilities.allow_shell_execute is False
+    assert set(workers) == {CODE_WORKER_AGENT_ID, DATA_ANALYST_AGENT_ID, DOC_ANALYST_AGENT_ID}
+    assert all(isinstance(worker, AsyncSubAgentSpec) for worker in workers.values())
+    code = workers[CODE_WORKER_AGENT_ID]
+    data = workers[DATA_ANALYST_AGENT_ID]
+    doc = workers[DOC_ANALYST_AGENT_ID]
+    assert (code.agent_type, code.workspace_access, code.update_strategy, code.deadline_sec) == (
+        CODE_WORKER_ID,
+        'exclusive',
+        'enqueue',
+        1800,
+    )
+    assert (data.agent_type, data.workspace_access, data.update_strategy, data.deadline_sec) == (
+        DATA_ANALYST_ID,
+        'artifacts',
+        'interrupt',
+        900,
+    )
+    assert (doc.agent_type, doc.workspace_access, doc.update_strategy, doc.deadline_sec) == (
+        DOC_ANALYST_ID,
+        'artifacts',
+        'interrupt',
+        900,
+    )
+    assert code.capabilities.filesystem_mode == 'all'
+    assert code.capabilities.allow_shell_execute is True
+    assert data.capabilities.filesystem_mode == 'all'
+    assert data.capabilities.allow_shell_execute is False
+    assert doc.capabilities.filesystem_mode == 'all'
+    assert doc.capabilities.allow_shell_execute is False
+    for worker in (code, data, doc):
+        assert worker.capabilities.model_call_limit == 30
+        assert worker.capabilities.tool_call_limit == 25
+        assert worker.capabilities.allow_user_mcp is False
+        assert worker.capabilities.interrupt_on == {}
+        assert worker.allowed_roles == ('system',)
+        assert worker.metadata.get('system_only') is True
     assert code_tools == {'run_playwright'}
     assert data_tools == {'inspect_dataset', 'query_dataset', 'render_chart', 'export_table'}
     assert doc_tools == {'extract_document_text', 'search_document'}
     assert (code_tools | data_tools | doc_tools).isdisjoint(all_bundled)
+    assert set(code.sandbox_side_effect_tools) == {'execute'}
+    assert set(data.sandbox_side_effect_tools) == {'render_chart', 'export_table'}
+    assert doc.sandbox_side_effect_tools == ()
+    assert {'render_chart', 'export_table', 'execute'} <= set(data.capabilities.side_effect_tools)
     assert DATA_ANALYST_SUBAGENT.tools == ()
     assert DOC_ANALYST_SUBAGENT.tools == ()
     assert CODE_WORKER_SUBAGENT.tools == ()
@@ -200,14 +245,14 @@ def test_worker_middleware_honors_allow_shell_execute() -> None:
 
 
 def test_with_sandbox_workers_adds_without_duplicating() -> None:
-    """Повторное подключение воркеров не дублирует субагентов."""
+    """Повторное подключение воркеров не дублирует async-субагентов."""
     spec = AgentSpec(name='demo', system_prompt='Ты агент.')
     workers = build_sandbox_worker_subagents(backend=_FakeExecBackend())
 
     first = with_sandbox_workers(spec, workers)
     second = with_sandbox_workers(first, workers)
 
-    assert [sub.name for sub in second.capabilities.subagents] == [
+    assert [worker.agent_type for worker in second.capabilities.async_subagents] == [
         CODE_WORKER_ID,
         DATA_ANALYST_ID,
         DOC_ANALYST_ID,
@@ -215,41 +260,116 @@ def test_with_sandbox_workers_adds_without_duplicating() -> None:
 
 
 def test_composition_root_attaches_workers_only_when_sandbox_active(monkeypatch: pytest.MonkeyPatch) -> None:
-    """При активном sandbox продуктовые спеки получают воркеров, а main bundle не меняется."""
+    """При активном sandbox продуктовые спеки получают async-воркеров, а main bundle не меняется."""
     config = SandboxConfig(enabled=True)
     monkeypatch.setattr(SandboxConfig, 'load', classmethod(lambda cls, **_kwargs: config))
     runtime = SandboxWorkspaceRuntime(backend=StateBackend(), provider=None, degraded=False, reason='enabled')
     monkeypatch.setattr(agent_stack_module, 'build_sandbox_workspace', lambda *_args, **_kwargs: runtime)
     monkeypatch.setattr(agent_stack_module, 'set_shell_execute_allowed', lambda _enabled: False)
 
-    container = build_test_container()
+    container = build_test_container(registry=AgentRegistry())
     spec = container.registry.get_spec(ASSISTANT_ID)
-    subagents = {sub.name: sub for sub in spec.capabilities.subagents}
+    async_workers = {worker.agent_type: worker for worker in spec.capabilities.async_subagents}
 
-    assert {CODE_WORKER_ID, DATA_ANALYST_ID, DOC_ANALYST_ID} <= set(subagents)
-    assert {tool.name for tool in subagents[DATA_ANALYST_ID].tools} == {
+    assert set(async_workers) == {CODE_WORKER_ID, DATA_ANALYST_ID, DOC_ANALYST_ID}
+    assert spec.capabilities.pre_action_review is None
+    assert spec.capabilities.pre_action_reviewers == ()
+    assert {tool.name for tool in async_workers[DATA_ANALYST_ID].tools} == {
         'inspect_dataset',
         'query_dataset',
         'render_chart',
         'export_table',
     }
-    assert {tool.name for tool in subagents[DOC_ANALYST_ID].tools} == {
+    assert {tool.name for tool in async_workers[DOC_ANALYST_ID].tools} == {
         'extract_document_text',
         'search_document',
     }
     assert {tool.name for tool in spec.tools} == set(BUNDLES[ASSISTANT_ID])
-    assert all(sub.backend is not None for sub in subagents.values())
+    assert all(worker.backend is not None for worker in async_workers.values())
+    for agent_id in (CODE_WORKER_AGENT_ID, DATA_ANALYST_AGENT_ID, DOC_ANALYST_AGENT_ID):
+        registered = container.registry.get_spec(agent_id)
+        assert isinstance(registered, AsyncSubAgentSpec)
+        assert registered.allowed_roles == ('system',)
+        assert any(
+            getattr(item, 'name', '') == 'AnthropicPromptCachingMiddleware'
+            for item in registered.capabilities.extra_middleware
+        )
+    assert all(
+        spec_item.name not in {CODE_WORKER_AGENT_ID, DATA_ANALYST_AGENT_ID, DOC_ANALYST_AGENT_ID}
+        for spec_item in container.registry.allowed_specs(user_role='user')
+    )
+    research = container.registry.get_spec('research_assistant')
+    speculative = container.registry.get_spec('speculative_fork_assistant')
+    assert research.capabilities.async_subagents == ()
+    assert speculative.capabilities.async_subagents == ()
+    assert container.registry.get_spec('memory_curator').capabilities.async_subagents == ()
+    assert container.registry.get_spec('skill_curator').capabilities.async_subagents == ()
+    assert container.subagent_task_wiring is not None
+    assert container.registry.middleware_deps is not None
+    assert container.registry.middleware_deps.subagent_tasks is container.subagent_task_wiring.port
+
+
+async def test_sandbox_composition_builds_async_product_and_worker_graphs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Продукт с sandbox собирает async-граф с портом, а root-воркер — в sync."""
+    config = SandboxConfig(enabled=True)
+    monkeypatch.setattr(SandboxConfig, 'load', classmethod(lambda cls, **_kwargs: config))
+    runtime = SandboxWorkspaceRuntime(backend=StateBackend(), provider=None, degraded=False, reason='enabled')
+    monkeypatch.setattr(agent_stack_module, 'build_sandbox_workspace', lambda *_args, **_kwargs: runtime)
+    monkeypatch.setattr(agent_stack_module, 'set_shell_execute_allowed', lambda _enabled: False)
+    container = build_test_container(registry=AgentRegistry())
+    agent_spec = container.registry.get_spec(ASSISTANT_ID)
+    assert container.registry.middleware_deps is not None
+
+    agent_handle = await build_agent(
+        agent_spec,
+        config=AgentRuntimeConfig(checkpoint_durability='sync'),
+        model=ToolSupportingFakeModel(messages=iter([AIMessage(content='ok')])),
+        deps=container.registry.middleware_deps,
+        tracing=False,
+    )
+    worker_handle = await container.registry.get_handle(
+        CODE_WORKER_AGENT_ID,
+        model=ToolSupportingFakeModel(messages=iter([AIMessage(content='ok')])),
+        tracing=False,
+    )
+
+    assert 'DurableSubAgentMiddleware' in agent_handle.middleware
+    assert 'SubAgentMiddleware' not in agent_handle.middleware
+    assert agent_handle.requires_sync_checkpoint is True
+    assert worker_handle.checkpoint_durability == 'sync'
+    assert worker_handle.requires_sync_checkpoint is True
+
+
+def test_composition_root_has_no_async_workers_without_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Выключенный sandbox сохраняет поведение по умолчанию: async-воркеров нет."""
+    config = SandboxConfig(enabled=False)
+    monkeypatch.setattr(SandboxConfig, 'load', classmethod(lambda cls, **_kwargs: config))
+    runtime = SandboxWorkspaceRuntime(backend=None, provider=None, degraded=False, reason='disabled')
+    monkeypatch.setattr(agent_stack_module, 'build_sandbox_workspace', lambda *_args, **_kwargs: runtime)
+
+    container = build_test_container(registry=AgentRegistry())
+    spec = container.registry.get_spec(ASSISTANT_ID)
+
+    assert spec.capabilities.async_subagents == ()
+    assert CODE_WORKER_AGENT_ID not in container.registry.names()
 
 
 def test_integration_worker_is_benchmark_only_and_has_shell() -> None:
     """integration_worker подключается только по флагу wrapper-а и умеет shell."""
-    default_names = {worker.name for worker in build_sandbox_worker_subagents(backend=_FakeExecBackend())}
+    default_types = {worker.agent_type for worker in build_sandbox_worker_subagents(backend=_FakeExecBackend())}
     benchmark_workers = {
-        worker.name: worker
+        worker.agent_type: worker
         for worker in build_sandbox_worker_subagents(backend=_FakeExecBackend(), include_integration=True)
     }
 
-    assert INTEGRATION_WORKER_ID not in default_names
+    assert INTEGRATION_WORKER_ID not in default_types
     assert INTEGRATION_WORKER_ID in benchmark_workers
-    assert benchmark_workers[INTEGRATION_WORKER_ID].capabilities.allow_shell_execute is True
-    assert benchmark_workers[INTEGRATION_WORKER_ID].tools == ()
+    integration = benchmark_workers[INTEGRATION_WORKER_ID]
+    assert isinstance(integration, AsyncSubAgentSpec)
+    assert integration.name == INTEGRATION_WORKER_AGENT_ID
+    assert integration.capabilities.allow_shell_execute is True
+    assert integration.workspace_access == 'exclusive'
+    assert integration.update_strategy == 'enqueue'
+    assert integration.tools == ()

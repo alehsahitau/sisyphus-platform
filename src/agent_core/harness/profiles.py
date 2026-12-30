@@ -383,9 +383,9 @@ def build_harness_profile_config(
         tool_description_overrides=dict(section.tool_description_overrides),
         excluded_tools=excluded,
         excluded_middleware=frozenset(section.excluded_middleware),
-        general_purpose_subagent=GeneralPurposeSubagentProfile(
-            enabled=section.enable_general_purpose_subagent,
-        ),
+        # Sync general-purpose даёт инструмент `task`; профиль всегда выключен,
+        # чтобы граф не получил его в обход спек.
+        general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
     )
 
 

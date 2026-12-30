@@ -57,7 +57,7 @@ def test_steps_go_before_answer_of_same_run() -> None:
 
 
 def test_steps_item_carries_run_summary_and_severity() -> None:
-    """Группа адресуется запуском: id, сводка и тональность приходят из проекции."""
+    """Группа адресуется запуском: id, сводка и новые поля раскрытия из проекции."""
     view = ChatView()
     view.start_turn('что в памяти?', run_id='run-1')
     view.apply(seq=0, kind=EventKind.TOOL_START, payload=_start())
@@ -67,9 +67,14 @@ def test_steps_item_carries_run_summary_and_severity() -> None:
 
     assert steps['run_id'] == 'run-1'
     assert steps['severity'] == 'ok'
-    assert steps['summary'] == view.activity_summary
-    assert steps['summary_short'] == view.activity_summary_short
-    assert '4,2' in steps['summary']
+    assert steps['summary'] == view.activity_summary == 'Поиск в памяти'
+    assert steps['summary_short'] == view.activity_summary_short == 'Поиск в памяти'
+    assert '4,2' not in steps['summary']
+    assert steps['single'] == '1'
+    assert steps['summary_kind'] == 'memory'
+    assert steps['has_details'] == '1'
+    assert steps['sample_label'] == ''
+    assert steps['problems_note'] == ''
 
 
 def test_steps_stay_last_until_the_answer_starts() -> None:
@@ -84,15 +89,16 @@ def test_steps_stay_last_until_the_answer_starts() -> None:
     assert view.timeline[0]['role'] == 'user'
 
 
-def test_answer_without_tools_has_no_steps_item() -> None:
-    """Ответ без проверок не получает группу шагов, но сохраняет живую сводку."""
+def test_answer_without_tools_has_no_steps_item_or_live() -> None:
+    """Ответ без проверок не получает ни группы шагов, ни живой заглушки."""
     view = ChatView()
     view.start_turn('привет', run_id='run-1')
     _answer(view, 'Привет!', seq=0)
 
     kinds = [item['kind'] for item in view.timeline]
-    assert kinds == ['message', 'live', 'message']
+    assert kinds == ['message', 'message']
     assert 'steps' not in kinds
+    assert 'live' not in kinds
     assert view.has_activity is False
 
 
@@ -138,7 +144,7 @@ def test_cancelled_answer_keeps_its_steps_group() -> None:
     status = timeline[-1]
     assert status['run_id'] == 'run-1'
     assert status['status'] == RunStatus.CANCELLED.value
-    assert status['label'] == 'Запуск отменён'
+    assert status['label'] == 'Остановлено'
     assert status['index'] == '1'
 
 
@@ -160,7 +166,7 @@ def test_cancelled_partial_answer_gets_single_status_after_answer() -> None:
     status = statuses[0]
     assert status['run_id'] == 'run-1'
     assert status['status'] == 'cancelled'
-    assert status['label'] == 'Запуск отменён'
+    assert status['label'] == 'Остановлено'
     assert status['detail'] == ''
     assert status['index'] == '1'
     assert timeline.index(status) == 2
@@ -452,31 +458,33 @@ def test_running_without_activity_shows_single_live_after_user_message() -> None
     }
 
 
-def test_live_precedes_streaming_answer_and_survives_deltas() -> None:
-    """Стримящийся ответ идёт после live, а новые дельты не дублируют сводку."""
-    # Arrange
+def test_live_is_hidden_once_assistant_text_appears() -> None:
+    """После появления текста ответа общая заглушка снимается, а не дублирует его."""
+    # Arrange: запуск идёт без шагов и без текста — видна живая строка.
     view = ChatView(locale='ru')
     view.start_turn('ответь', run_id='run-1')
     view.apply(seq=0, kind=EventKind.RUN_STATUS, payload={'status': RunStatus.RUNNING.value})
+    before = view.timeline
+    assert [item['kind'] for item in before] == ['message', 'live']
+    assert before[1]['run_id'] == 'run-1'
+    assert before[1]['summary'] == 'Обрабатываю запрос…'
 
     # Act: первая дельта создаёт потоковый пузырь ответа.
     _answer(view, 'Нач', seq=1)
     first = view.timeline
 
-    # Assert
-    assert [item['kind'] for item in first] == ['message', 'live', 'message']
-    assert first[1]['run_id'] == 'run-1'
-    assert first[1]['summary'] == 'Обрабатываю запрос…'
-    assert first[2]['streaming'] == '1'
+    # Assert: live исчезает, потоковый ответ остаётся один.
+    assert [item['kind'] for item in first] == ['message', 'message']
+    assert first[1]['streaming'] == '1'
 
-    # Act: вторая дельта дописывает текст, не добавляя второй live.
+    # Act: вторая дельта дописывает текст.
     _answer(view, 'ало', seq=2)
     second = view.timeline
 
     # Assert
-    assert [item['kind'] for item in second] == ['message', 'live', 'message']
-    assert len([item for item in second if item['kind'] == 'live']) == 1
-    assert second[2]['text'] == 'Начало'
+    assert [item['kind'] for item in second] == ['message', 'message']
+    assert all(item['kind'] != 'live' for item in second)
+    assert second[1]['text'] == 'Начало'
 
 
 def test_accepted_without_activity_shows_accepted_live_summary() -> None:
@@ -492,8 +500,8 @@ def test_accepted_without_activity_shows_accepted_live_summary() -> None:
     assert [item['kind'] for item in timeline] == ['message', 'live']
     live = timeline[1]
     assert live['run_id'] == 'run-1'
-    assert live['summary'] == 'Готовлю запуск…'
-    assert live['summary_short'] == 'Подготовка…'
+    assert live['summary'] == 'В очереди на выполнение'
+    assert live['summary_short'] == 'В очереди'
     assert live['severity'] == 'running'
 
 
@@ -554,7 +562,7 @@ def test_terminal_outcome_replaces_live_with_status(status: str) -> None:
     view.start_turn('ответь', run_id='run-1')
     view.apply(seq=0, kind=EventKind.RUN_STATUS, payload={'status': RunStatus.RUNNING.value})
     _answer(view, 'Начало.', seq=1)
-    assert [item['kind'] for item in view.timeline] == ['message', 'live', 'message']
+    assert [item['kind'] for item in view.timeline] == ['message', 'message']
 
     # Act
     view.apply(seq=2, kind=EventKind.RUN_TERMINAL, payload={'status': status})

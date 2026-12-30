@@ -32,16 +32,31 @@ class RunTaskQueue:
         runs: RunCoordinator,
         worker_id: str,
         max_active_per_user: int | None = None,
+        max_running_subagent: int | None = None,
+        background_worker_slots: int | None = None,
+        background_age_boost_after_sec: float = 120.0,
+        prefer_foreground: bool = False,
     ) -> None:
-        """Запомнить координатор и владельца lease."""
+        """Запомнить координатор, владельца lease и лимиты claim-очереди."""
         self._runs = runs
         self._worker_id = worker_id
         self._max_active_per_user = max_active_per_user
+        self._max_running_subagent = max_running_subagent
+        self._background_worker_slots = background_worker_slots
+        self._background_age_boost_after_sec = background_age_boost_after_sec
+        self._prefer_foreground = prefer_foreground
 
     async def list_claimable(self, *, now: datetime, limit: int) -> list[TaskRecord]:
-        """Получить claimable-запуски и их метаданные (FIFO) одним батчем."""
+        """Получить claimable-запуски и их метаданные (по приоритету) одним батчем."""
         del now  # время использует координатор; порт передаёт его для единообразия
-        run_ids = await self._runs.claimable(limit=limit, max_active_per_user=self._max_active_per_user)
+        run_ids = await self._runs.claimable(
+            limit=limit,
+            max_active_per_user=self._max_active_per_user,
+            max_running_subagent=self._max_running_subagent,
+            background_age_boost_after_sec=self._background_age_boost_after_sec,
+            max_background_candidates=self._background_worker_slots,
+            prefer_foreground=self._prefer_foreground,
+        )
         if not run_ids:
             return []
         records = await self._runs.get_many(run_ids)
@@ -56,6 +71,7 @@ class RunTaskQueue:
             task.task_id,
             worker_id=self._worker_id,
             max_active_per_user=self._max_active_per_user,
+            max_running_subagent=self._max_running_subagent,
         )
         if record is None:
             return None

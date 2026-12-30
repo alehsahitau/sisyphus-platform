@@ -22,6 +22,7 @@ from src.application.errors import ApplicationError
 from src.application.events import is_terminal_run_status
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.i18n.catalog import DEFAULT_LOCALE, resolve
+from src.ui_reflex.projection.background_tasks import background_tasks_key
 from src.ui_reflex.projection.status import ConnectionStatus
 from src.ui_reflex.runtime import notify_runtime
 
@@ -59,6 +60,18 @@ class WatchSnapshot:
     latest_status: str
     pending_ids: tuple[str, ...] = ()
     queue_count: int = 0
+    background_tasks_active: int = 0
+    background_tasks_undelivered: int = 0
+    background_tasks_revision: str = ''
+
+    @property
+    def background_tasks_key(self) -> str:
+        """Ключ набора фоновых задач: пустой, если задач ещё не было."""
+        return background_tasks_key(
+            self.background_tasks_active,
+            self.background_tasks_undelivered,
+            self.background_tasks_revision,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +83,7 @@ class WatchStep:
     reload_cards: bool = False
     restore_terminal: bool = False
     reload_outbox: bool = False
+    reload_background_tasks: bool = False
     stop_reason: str = ''
     notice_key: str = ''
 
@@ -83,6 +97,7 @@ class WatchStep:
                 self.reload_cards,
                 self.restore_terminal,
                 self.reload_outbox,
+                self.reload_background_tasks,
                 self.stop_reason,
             )
         )
@@ -102,6 +117,7 @@ class WatchSeed:
     cards: str
     outbox_count: int
     attached: dict[str, str] = field(default_factory=dict)
+    background_tasks: str = ''
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,6 +391,7 @@ def _decide(snapshot: WatchSnapshot, seed: WatchSeed) -> WatchStep:
         reload_cards=cards_key(snapshot.pending_ids) != seed.cards,
         restore_terminal=restore_terminal,
         reload_outbox=snapshot.queue_count != seed.outbox_count,
+        reload_background_tasks=snapshot.background_tasks_key != seed.background_tasks,
     )
 
 

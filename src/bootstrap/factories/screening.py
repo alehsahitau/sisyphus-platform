@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from src.agent_core.agents.middlewares.tool_screening import ScreeningBinding
-from src.application.screening.contracts import BinaryQuestion, ScreeningTaskPolicy
+from src.application.screening.contracts import ScreeningTaskPolicy
 from src.application.screening.service import ScreeningService
 from src.infrastructure.screening.fake import FakeScreeningModel
 from src.infrastructure.screening.gateway import ScreeningTaskDefinition, ToolScreeningGateway
@@ -36,27 +36,12 @@ __all__ = [
     'build_screening',
 ]
 
-#: Идентификатор задачи проверки делегирования субагенту-ревьюеру.
-REVIEWER_GATE_TASK: str = 'reviewer_gate'
+#: Известные задачи и наблюдаемые инструменты; неизвестный ключ валит старт.
+#: Проверка действий вынесена в `PreActionReviewPolicy`, встроенных задач нет.
+_TASK_TOOL_NAMES: dict[str, frozenset[str]] = {}
 
-#: Инструмент делегирования, который наблюдает задача.
-_REVIEWER_GATE_TOOL: str = 'task_reviewer'
-
-#: Известные задачи и их наблюдаемые инструменты; неизвестный ключ валит старт.
-_TASK_TOOL_NAMES: dict[str, frozenset[str]] = {
-    REVIEWER_GATE_TASK: frozenset({_REVIEWER_GATE_TOOL}),
-}
-
-#: Вопрос задачи `reviewer_gate`: нейтральная инструкция, версия фиксируется.
-_REVIEWER_GATE_QUESTION = BinaryQuestion(
-    id=REVIEWER_GATE_TASK,
-    instructions=(
-        'Проверяемый вызов — делегирование субагенту-ревьюеру. Оцени, нужен ли он: '
-        'accept — вызов проверяет новый результат и не дублирует уже известный вердикт; '
-        'reject — вызов лишний либо повторяет уже принятое решение.'
-    ),
-    version='reviewer-gate.v1',
-)
+#: Вопросы задач слоя: состав фиксируется кодом, а не конфигом стенда.
+_TASK_QUESTIONS: dict[str, tuple[Question, ...]] = {}
 
 
 class ScreeningMisconfiguredError(Exception):
@@ -186,9 +171,10 @@ def _task_definitions(sections: dict[str, ScreeningTaskSection]) -> dict[str, Sc
 
 def _task_questions(task_id: str) -> tuple[Question, ...]:
     """Вернуть вопросы задачи; набор фиксирован определением, а не конфигом."""
-    if task_id == REVIEWER_GATE_TASK:
-        return (_REVIEWER_GATE_QUESTION,)
-    raise ScreeningConfigurationError(f'screening: у задачи {task_id!r} нет вопросов')
+    questions = _TASK_QUESTIONS.get(task_id)
+    if questions is None:
+        raise ScreeningConfigurationError(f'screening: у задачи {task_id!r} нет вопросов')
+    return questions
 
 
 def _forbidden_tools(side_effect_tools: Iterable[str], specs: Iterable[AgentSpec]) -> frozenset[str]:
@@ -202,12 +188,13 @@ def _forbidden_tools(side_effect_tools: Iterable[str], specs: Iterable[AgentSpec
 
 
 def _iter_specs(specs: Iterable[AgentSpec]) -> Iterator[AgentSpec]:
-    """Обойти корневые спеки и их саб-агентов."""
+    """Обойти корневые спеки, их ревьюеров и async-воркеров."""
     stack = list(specs)
     while stack:
         spec = stack.pop()
         yield spec
-        stack.extend(spec.capabilities.subagents)
+        stack.extend(spec.capabilities.pre_action_reviewers)
+        stack.extend(spec.capabilities.async_subagents)
 
 
 def _validate_monitored_tools(monitored: frozenset[str], *, forbidden: frozenset[str]) -> None:

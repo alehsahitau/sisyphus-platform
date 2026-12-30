@@ -18,6 +18,8 @@ __all__ = [
     'ToggleTriggerCommand',
     'TriggerRunView',
     'TriggerView',
+    'TriggerWebhookCommand',
+    'TriggerWebhookResult',
     'UpdateTriggerCommand',
 ]
 
@@ -155,3 +157,30 @@ class DispatchOutcome:
     status: TriggerRunStatus
     run_id: str | None = None
     error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerWebhookCommand:
+    """Команда входящего webhook-события для триггера владельца.
+
+    Не содержит промпта, шаблона и параметров модели/агента: исполняется только
+    заранее сохранённая конфигурация триггера владельца.
+    """
+
+    user_id: str
+    trigger_id: str
+    event_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerWebhookResult:
+    """Исход приёма входящего webhook-события триггера."""
+
+    trigger_id: str
+    trigger_run_id: str
+    event_id: str
+    status: str
+    run_id: str | None = None
+    duplicate: bool = False
+    error_code: str | None = None
+    scheduled_for: datetime | None = None

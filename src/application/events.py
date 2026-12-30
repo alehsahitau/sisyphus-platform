@@ -14,8 +14,9 @@ HTTP-клиент). Правила контракта доставки:
 
 Модуль не зависит от UI-фреймворков, LangChain и LangGraph. Форма payload
 описана `TypedDict`-типами и реестром `PAYLOAD_TYPES`; семейство `tool.*` и
-`delegation.*` берёт типы из `tool_events`. На границе сериализации payload
-остаётся JSON-совместимым словарём: тип выбирается по `kind`, а не по данным.
+legacy `delegation.*` (только чтение старых журналов) берёт типы из
+`tool_events`. На границе сериализации payload остаётся JSON-совместимым
+словарём: тип выбирается по `kind`, а не по данным.
 """
 
 from __future__ import annotations
@@ -56,7 +57,8 @@ class EventKind(StrEnum):
     """Закрытый каталог событий v1 (`schema_version = 1`).
 
     Расширение каталога — осознанное изменение контракта: добавлять `kind` можно,
-    переименовывать и удалять — нельзя.
+    переименовывать и удалять — нельзя. `delegation.*` сохранены для чтения
+    старых журналов после удаления синхронного делегирования.
     """
 
     RUN_ACCEPTED = 'run.accepted'
@@ -204,6 +206,30 @@ class RunUsagePayload(TypedDict, total=False):
     cost_usd: float
 
 
+class CompactionResultPayload(TypedDict, total=False):
+    """Исход ручного сжатия контекста; пользовательский текст фокуса не передаётся."""
+
+    status: Required[str]
+    focus_applied: bool
+    messages_compacted: int
+    error_code: str
+
+
+class RunContextPayload(TypedDict, total=False):
+    """Последняя достоверная оценка контекста фактической корневой модели.
+
+    Поля со значением `None` означают неизвестное измерение и не равны нулю;
+    накопленный расход всего запуска хранится отдельно в `usage`.
+    """
+
+    input_tokens: int | None
+    context_window: int | None
+    cache_read_tokens: int | None
+    provider: str
+    model: str
+    compaction: CompactionResultPayload
+
+
 class RunTerminalDiagnosticsPayload(TypedDict, total=False):
     """Диагностика срабатывания предохранителя шагов.
 
@@ -228,6 +254,7 @@ class RunTerminalPayload(TypedDict, total=False):
     degraded_reason: str
     diagnostics: RunTerminalDiagnosticsPayload
     usage: RunUsagePayload | None
+    context: RunContextPayload
     cost_usd: float
     provider: str
     model: str
@@ -527,6 +554,7 @@ __all__ = [
     'ApprovalResolvedPayload',
     'ArtifactReferencePayload',
     'CitationPayload',
+    'CompactionResultPayload',
     'EventEnvelope',
     'EventFactory',
     'EventKind',
@@ -535,6 +563,7 @@ __all__ = [
     'MessageFinalPayload',
     'ReasoningDeltaPayload',
     'RunAcceptedPayload',
+    'RunContextPayload',
     'RunStatus',
     'RunStatusPayload',
     'RunTerminalDiagnosticsPayload',

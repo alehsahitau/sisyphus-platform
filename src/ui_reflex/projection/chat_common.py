@@ -51,6 +51,7 @@ STOP_STATUSES: frozenset[str] = frozenset(status.value for status in TERMINAL_RU
 _TOOL_NAMES: frozenset[str] = frozenset(
     {
         'fetch_public_document',
+        'read_document',
         'search_public_web',
         'search_memory',
         'propose_memory_note',
@@ -87,7 +88,19 @@ _ERROR_DEFAULT_KEY = 'chat.tool_error.default'
 
 #: Сколько строк действия держим в чате; остальное уходит в историю запуска.
 #: Публичное имя: capabilities и view берут лимит у владельца значения.
-ACTIVITY_LIMIT = 8
+ACTIVITY_LIMIT = 3
+
+#: Известные коды провенанса: неизвестный код не даёт ложного «На основе».
+_KNOWN_AFFECTS: frozenset[str] = frozenset(
+    {
+        'public_page',
+        'web_search',
+        'memory',
+        'shell_execution',
+        'support_issue',
+        'external_service',
+    }
+)
 
 #: Виды элементов плоской ленты: сообщение, группа шагов, квитанция HITL,
 #: компактный терминальный статус хода без ответа и живая сводка запуска.

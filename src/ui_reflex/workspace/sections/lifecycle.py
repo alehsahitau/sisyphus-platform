@@ -37,6 +37,7 @@ _RESET_HOOKS = (
     'reset_mcp_state',
     'reset_llm_state',
     'reset_cli_tokens_state',
+    'reset_automations_state',
     'reset_runs_state',
     'reset_docs_state',
 )

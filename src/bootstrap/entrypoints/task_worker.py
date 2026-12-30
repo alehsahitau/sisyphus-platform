@@ -131,6 +131,10 @@ async def _run_loops(container: AppContainer, worker: Any, stop: asyncio.Event) 
         runs=container.run_coordinator,
         worker_id=worker.worker_id,
         max_active_per_user=worker.max_active_runs_per_user,
+        max_running_subagent=worker.max_running_subagent,
+        background_worker_slots=worker.background_worker_slots,
+        background_age_boost_after_sec=worker.background_age_boost_after_sec,
+        prefer_foreground=worker.max_concurrent_runs == 1,
     )
     run_loop = TaskLoop(
         queue=run_queue,

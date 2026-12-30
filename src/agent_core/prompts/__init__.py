@@ -19,11 +19,11 @@ from src.agent_core.prompts.loader import (
 from src.agent_core.prompts.registry import (
     PromptRegistry,
     PromptTemplateSpec,
+    async_subagent_rules,
     compose_runtime_user_prompt,
     default_prompt_registry,
     isolate_untrusted_block,
     isolate_user_request,
-    load_configured_subagent_prompts,
     prompt_trace_context,
 )
 
@@ -31,12 +31,12 @@ __all__ = [
     'PromptRegistry',
     'PromptTemplateSpec',
     'SystemPromptTemplate',
+    'async_subagent_rules',
     'clear_system_prompt_cache',
     'compose_runtime_user_prompt',
     'default_prompt_registry',
     'isolate_untrusted_block',
     'isolate_user_request',
-    'load_configured_subagent_prompts',
     'load_system_prompt',
     'load_system_template',
     'parse_system_template',

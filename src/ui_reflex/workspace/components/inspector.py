@@ -73,6 +73,119 @@ def _kv(label: Any, value: Any) -> rx.Component:
     return component
 
 
+def _context_usage_row(item: Any) -> rx.Component:
+    """Строка метрики окна контекста (`label` — `value`)."""
+    return _kv(item['label'], item['value'])
+
+
+_CONTEXT_HIGH_FILL_PERCENT = 85
+
+
+def _context_fill_bar() -> rx.Component:
+    """Мини-индикатор заполненности окна контекста (только при известном проценте)."""
+    percent: Any = ChatState.context_fill_percent
+    component: rx.Component = rx.box(
+        rx.box(
+            width=percent.to_string() + '%',
+            height='100%',
+            background=rx.cond(percent >= _CONTEXT_HIGH_FILL_PERCENT, TOKENS.accent_text, TOKENS.success_solid),
+            border_radius=RADII.pill,
+        ),
+        width='100%',
+        height='4px',
+        background=TOKENS.surface_muted_bg,
+        border_radius=RADII.pill,
+        overflow='hidden',
+        custom_attrs={
+            'data-context-fill-bar': 'true',
+            'role': 'progressbar',
+            'aria-label': ChatState.context_inspector_title,
+            'aria-valuemin': '0',
+            'aria-valuemax': '100',
+            'aria-valuenow': percent.to_string(),
+        },
+    )
+    return component
+
+
+def _compaction_status_banner() -> rx.Component:
+    """Явная обратная связь об исходе ручного `/compact` на последнем ходе."""
+    status = ChatState.context_compaction_status
+    component: rx.Component = rx.hstack(
+        rx.match(
+            status,
+            ('compacted', rx.icon('circle-check', size=ICONS.sm, color=TOKENS.success_text, flex_shrink='0')),
+            ('failed', rx.icon('triangle-alert', size=ICONS.sm, color=TOKENS.accent_text, flex_shrink='0')),
+            rx.icon('info', size=ICONS.sm, color=TOKENS.text_muted, flex_shrink='0'),
+        ),
+        rx.text(
+            ChatState.context_compaction_text,
+            font_size=TYPE.meta,
+            color=rx.match(
+                status,
+                ('compacted', TOKENS.success_text),
+                ('failed', TOKENS.accent_text),
+                TOKENS.text_secondary,
+            ),
+            white_space='normal',
+            word_break='break-word',
+            flex='1',
+            min_width='0',
+        ),
+        spacing='2',
+        align='start',
+        width='100%',
+        padding=SPACE.gap_xs,
+        background=TOKENS.surface_muted_bg,
+        border_radius=RADII.control,
+        custom_attrs={
+            'data-context-compaction': 'true',
+            'data-compaction-status': status,
+            'role': 'status',
+        },
+    )
+    return component
+
+
+def _context_usage_block() -> rx.Component:
+    """Карточка последней оценки контекста модели и статуса `/compact`.
+
+    Показывает последний достоверный `input_tokens`, окно фактической модели,
+    `cache_read` при наличии и итог сжатия (отдельно от расхода за весь запуск).
+    """
+    component: rx.Component = rx.cond(
+        ChatState.has_context_inspector,
+        rx.vstack(
+            rx.text(ChatState.context_inspector_title, **_LABEL_STYLE),
+            rx.cond(ChatState.has_context_fill_percent, _context_fill_bar(), rx.fragment()),
+            rx.cond(
+                ChatState.has_context_usage_rows,
+                rx.data_list.root(
+                    rx.foreach(ChatState.context_usage_rows, _context_usage_row),
+                    orientation='vertical',
+                    spacing='2',
+                    width='100%',
+                ),
+                rx.fragment(),
+            ),
+            rx.cond(
+                ChatState.has_context_compaction_status,
+                _compaction_status_banner(),
+                rx.fragment(),
+            ),
+            spacing='2',
+            width='100%',
+            min_width='0',
+            align_items='start',
+            padding_bottom=SPACE.gap_md,
+            border_bottom=f'{BORDERS.hairline} solid {TOKENS.border_default}',
+            custom_attrs={'data-context-usage': 'true'},
+        ),
+        rx.fragment(),
+    )
+    return component
+
+
 def _todo_status_label(status: Any) -> Any:
     """Подпись статуса шага для скринридера: форма иконки не заменяет текст."""
     return rx.match(
@@ -302,18 +415,25 @@ def _actions_tab() -> rx.Component:
 
 
 def _params_tab() -> rx.Component:
-    """«Параметры»: модель, глубина и режим исполнения — только чтение.
+    """«Параметры»: окно контекста, модель, глубина и режим исполнения.
 
     Значения приходят из существующих полей состояния; правка остаётся в
     композере и настройках, поэтому панель не дублирует контролы.
     """
-    component: rx.Component = rx.data_list.root(
-        _kv(t('chat.inspector.label_model'), ChatState.selected_model_label),
-        _kv(t('chat.inspector.label_reasoning'), ChatState.selected_reasoning),
-        _kv(t('chat.inspector.label_mode'), WorkspaceState.execution_mode),
-        orientation='vertical',
+    component: rx.Component = rx.vstack(
+        _context_usage_block(),
+        rx.data_list.root(
+            _kv(t('chat.inspector.label_model'), ChatState.selected_model_label),
+            _kv(t('chat.inspector.label_reasoning'), ChatState.selected_reasoning),
+            _kv(t('chat.inspector.label_mode'), WorkspaceState.execution_mode),
+            orientation='vertical',
+            spacing='3',
+            width='100%',
+        ),
         spacing='3',
         width='100%',
+        min_width='0',
+        align_items='start',
     )
     return component
 

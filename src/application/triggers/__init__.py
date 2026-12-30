@@ -8,6 +8,8 @@ from src.application.triggers.dto import (
     ToggleTriggerCommand,
     TriggerRunView,
     TriggerView,
+    TriggerWebhookCommand,
+    TriggerWebhookResult,
     UpdateTriggerCommand,
 )
 from src.application.triggers.ports import SkillCurationEnqueuePort, UserTriggerRepositoryPort
@@ -22,12 +24,21 @@ from src.application.triggers.use_cases import (
     UserTriggerService,
     build_trigger_config,
 )
+from src.application.triggers.webhook import (
+    RETRYABLE_WEBHOOK_FAILURE_CODES,
+    FireTriggerWebhookUseCase,
+    webhook_conversation_id,
+    webhook_trigger_run_id,
+    webhook_turn_idempotency_key,
+)
 
 __all__ = [
+    'RETRYABLE_WEBHOOK_FAILURE_CODES',
     'CreateTriggerCommand',
     'CreateTriggerUseCase',
     'DeleteTriggerUseCase',
     'DispatchOutcome',
+    'FireTriggerWebhookUseCase',
     'GetTriggerQuery',
     'ListTriggersCommand',
     'ListTriggersQuery',
@@ -38,9 +49,14 @@ __all__ = [
     'TriggerRunView',
     'TriggerScheduler',
     'TriggerView',
+    'TriggerWebhookCommand',
+    'TriggerWebhookResult',
     'UpdateTriggerCommand',
     'UpdateTriggerUseCase',
     'UserTriggerRepositoryPort',
     'UserTriggerService',
     'build_trigger_config',
+    'webhook_conversation_id',
+    'webhook_trigger_run_id',
+    'webhook_turn_idempotency_key',
 ]

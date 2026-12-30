@@ -236,7 +236,9 @@
   window.addEventListener('keydown', function (event) {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.isComposing) return;
     // Открытый Radix-диалог владеет клавиатурой: хоткеи не уводят со страницы.
-    if (document.querySelector('[role="dialog"]')) return;
+    // Скрытый диалог без отрисованной геометрии не считается открытым.
+    var openDialog = document.querySelector('[role="dialog"]');
+    if (openDialog && openDialog.getClientRects().length > 0) return;
 
     if (!event.altKey) {
       if (physicalAction(event) === 'blur' && isTyping(document.activeElement)) {

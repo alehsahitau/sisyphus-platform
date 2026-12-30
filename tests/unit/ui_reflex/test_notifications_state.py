@@ -402,3 +402,47 @@ async def test_skill_proposal_notification_opens_selected_proposal_path() -> Non
     # Assert
     assert path == '/memory?tab=skills&proposal=proposal-7'
     assert state.notifications[0]['kind_label'] == 'Skill curator proposed a change'
+
+
+async def test_subagent_task_notification_routes_to_task_card_with_owner_scope() -> None:
+    """Уведомление о фоновой задаче ведёт на карточку и не раскрывает чужой id."""
+    # Arrange
+    state = _workspace()
+    state.locale = 'ru'
+    state.notifications_enabled = True
+    task_notification = Notification(
+        notification_id='subagent-task-ready-task-1-1',
+        user_id='user-a',
+        kind=NotificationKind.SUBAGENT_TASK_READY,
+        artifact_type=NotificationArtifactType.SUBAGENT_TASK,
+        artifact_id='task 1',
+        created_at=_NOW,
+    )
+    page = NotificationPage(items=(task_notification,))
+    service = _Service()
+
+    # Act
+    await load_notifications(state, _container(page=page, unread=1, service=service), user_id='user-a')
+    path = await open_notification(
+        state,
+        _container(service=service, unread=0),
+        user_id='user-a',
+        notification_id='subagent-task-ready-task-1-1',
+    )
+    foreign_state = _workspace()
+    foreign_state.locale = 'ru'
+    foreign_state.notifications_enabled = True
+    foreign = await open_notification(
+        foreign_state,
+        _container(service=service, unread=0),
+        user_id='user-b',
+        notification_id='subagent-task-ready-task-1-1',
+    )
+
+    # Assert
+    assert state.notifications[0]['kind_label'] == 'Фоновая задача завершена'
+    assert path == '/chat?task=task%201'
+    assert foreign == ''
+    assert foreign_state.notifications_missing is True
+    assert service.marked == ['subagent-task-ready-task-1-1']
+    assert state.notifications[0]['is_read'] == 'true'

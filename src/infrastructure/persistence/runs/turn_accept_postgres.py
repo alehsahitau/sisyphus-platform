@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from src.application.runs.ports import TurnAcceptContext
 from src.infrastructure.persistence.conversations.history_store_postgres import PostgresConversationRepository
 from src.infrastructure.persistence.speculative_fork.postgres import PostgresForkGroupRepository
+from src.infrastructure.persistence.subagent_tasks.postgres import PostgresSubagentTaskRepository
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
@@ -42,6 +43,7 @@ class PostgresTurnAcceptUnitOfWork:
                 conversations=PostgresConversationRepository(pool=self._pool, conn=conn),
                 runs=_TransactionBoundRunRepository(runs=self._runs, conn=conn),
                 fork_groups=PostgresForkGroupRepository(pool=self._pool, conn=conn),
+                subagent_tasks=PostgresSubagentTaskRepository(pool=self._pool, conn=conn),
             )
 
 
@@ -63,6 +65,14 @@ class _TransactionBoundRunRepository:
     async def get_run(self, run_id: str) -> RunRecord | None:
         """Прочитать запуск на соединении транзакции, не занимая второе из пула."""
         return await self._runs.get(run_id, conn=self._conn)
+
+    async def find_active_by_conversation(self, conversation_id: str) -> RunRecord | None:
+        """Прочитать активный запуск разговора на соединении транзакции."""
+        return await self._runs.find_active_by_conversation(conversation_id, conn=self._conn)
+
+    async def find_latest_by_conversation(self, conversation_id: str) -> RunRecord | None:
+        """Прочитать последний запуск разговора на соединении транзакции."""
+        return await self._runs.find_latest_by_conversation(conversation_id, conn=self._conn)
 
     async def accept_with_input(
         self,

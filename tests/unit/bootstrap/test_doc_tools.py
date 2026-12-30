@@ -4,23 +4,22 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import shlex
 import subprocess
 import sys
 import zipfile
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from src.bootstrap.tools.doc_tools import (
-    _DOC_RUNNER_SCRIPT,
-    _MAX_INFLATED_BYTES,
-    _MAX_PDF_CHARS,
-    _MAX_PDF_PAGES,
-    _MAX_PDF_STREAMS,
-    _build_doc_runner_script,
-    build_doc_analyst_tools,
-)
+from src.bootstrap.tools.doc_tools import _DOC_RUNNER_SCRIPT, _build_doc_runner_script, build_doc_analyst_tools
+from src.domain.subagent_task import SubagentWorkspaceAccess
+from src.infrastructure.sandbox.task_scope import TaskScopeError, task_scope
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _MARKER = '__SISYPHUS_DOC_RESULT__'
 
@@ -48,12 +47,12 @@ class _FakeDocBackend:
         )
 
 
-def _tools(backend: _FakeDocBackend) -> dict[str, Any]:
+def _tools(backend: _FakeDocBackend, *, workspace_dir: str = '/workspace') -> dict[str, Any]:
     return {
         tool.name: tool
         for tool in build_doc_analyst_tools(
             backend=backend,
-            workspace_dir='/workspace',
+            workspace_dir=workspace_dir,
             timeout_sec=19,
         )
     }
@@ -135,6 +134,7 @@ def _run_runner(
         cwd=tmp_path,
         capture_output=True,
         text=True,
+        encoding='utf-8',
         check=True,
     )
     marker_at = completed.stdout.rfind(_MARKER)
@@ -247,7 +247,6 @@ def test_doc_runner_rejects_pptx_zip_bomb_total_budget(tmp_path: Any) -> None:
 
 def test_doc_runner_rejects_pdf_stream_bomb_before_pypdf(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """PDF с числом потоков выше предела не доходит до pypdf."""
-    import sys  # noqa: PLC0415 - подмена модуля для проверки ленивости
     import types  # noqa: PLC0415 - подмена модуля для проверки ленивости
 
     workspace = tmp_path / 'workspace'
@@ -311,10 +310,17 @@ def test_doc_runner_pdf_extracts_only_selected_pages_lazily(tmp_path: Any, monke
 
 def test_doc_runner_embeds_extraction_limits() -> None:
     """Автономный скрипт вшивает пределы doc_tools, а не локальные числа."""
+    from src.bootstrap.tools.doc_tools import (  # noqa: PLC0415 - проверяется связь констант и скрипта
+        _MAX_INFLATED_BYTES,
+        _MAX_PDF_LITERAL_CHARS,
+        _MAX_PDF_PAGES,
+        _MAX_PDF_STREAMS,
+    )
+
     assert f'MAX_INFLATED_BYTES = {_MAX_INFLATED_BYTES}' in _DOC_RUNNER_SCRIPT
     assert f'MAX_PDF_STREAMS = {_MAX_PDF_STREAMS}' in _DOC_RUNNER_SCRIPT
     assert f'MAX_PDF_PAGES = {_MAX_PDF_PAGES}' in _DOC_RUNNER_SCRIPT
-    assert f'MAX_PDF_CHARS = {_MAX_PDF_CHARS}' in _DOC_RUNNER_SCRIPT
+    assert f'MAX_PDF_CHARS = {_MAX_PDF_LITERAL_CHARS}' in _DOC_RUNNER_SCRIPT
 
 
 def test_doc_runner_internal_error_omits_exception_text(tmp_path: Any) -> None:
@@ -330,3 +336,98 @@ def test_doc_runner_internal_error_omits_exception_text(tmp_path: Any) -> None:
     assert 'sk-1234567890abcdef' not in str(result)
     assert 'invalid literal' not in str(result)
     assert result['message'].startswith('ValueError:')
+
+
+def _doc_command_parts(command: str) -> tuple[str, dict[str, Any]]:
+    tokens = shlex.split(command)
+    if tokens[0] == 'mkdir':
+        assert tokens[1] == '-p'
+        assert tokens[3] == '&&'
+        assert tokens[4] == 'cd'
+        assert tokens[6] == '&&'
+        cwd = tokens[5]
+    else:
+        assert tokens[0] == 'cd'
+        assert tokens[2] == '&&'
+        cwd = tokens[1]
+    payload = json.loads(base64.b64decode(tokens[-1]).decode('utf-8'))
+    return cwd, payload
+
+
+async def test_doc_tools_artifacts_scope_uses_task_root_and_workspace_reads() -> None:
+    """doc-инструменты работают из task root, читая файлы разрешённого workspace."""
+    backend = _FakeDocBackend()
+    tools = _tools(backend)
+
+    with task_scope('task-9', workspace_access=SubagentWorkspaceAccess.ARTIFACTS, workspace_dir='/workspace'):
+        absolute = await tools['extract_document_text'].ainvoke({'path': '/workspace/shared/report.pdf'})
+        relative = await tools['search_document'].ainvoke({'path': 'local.md', 'query': 'deadline'})
+
+    assert absolute['status'] == 'ok'
+    assert relative['status'] == 'ok'
+    first_cwd, first_payload = _doc_command_parts(backend.calls[0][0])
+    second_cwd, second_payload = _doc_command_parts(backend.calls[1][0])
+    assert first_cwd == second_cwd == '/workspace/tasks/task-9'
+    assert first_payload['workspace'] == '/workspace'
+    assert first_payload['args']['path'] == '/workspace/shared/report.pdf'
+    assert second_payload['workspace'] == '/workspace'
+    assert second_payload['args']['path'] == '/workspace/tasks/task-9/local.md'
+
+
+async def test_doc_tools_reject_absolute_and_traversal_outside_workspace_in_scope() -> None:
+    """Абсолютный путь вне workspace и `..` отклоняются до runner-а."""
+    backend = _FakeDocBackend()
+    tools = _tools(backend)
+
+    with task_scope('task-9', workspace_access='artifacts', workspace_dir='/workspace'):
+        absolute = await tools['extract_document_text'].ainvoke({'path': '/etc/passwd'})
+        traversal = await tools['search_document'].ainvoke({'path': '../secret.pdf', 'query': 'x'})
+        nested = await tools['extract_document_text'].ainvoke({'path': '/workspace/tasks/task-9/../../secret.pdf'})
+
+    for result in (absolute, traversal, nested):
+        assert result['status'] == 'error'
+        assert result['error_code'] == 'invalid_argument'
+        assert '/etc' not in result['message']
+    assert backend.calls == []
+
+
+async def test_doc_tools_fail_closed_on_workspace_mismatch_and_empty_task_id() -> None:
+    """Несовпадение workspace инструмента со scope и пустой task_id — отказ."""
+    backend = _FakeDocBackend()
+    tools = _tools(backend, workspace_dir='/workspace')
+
+    with task_scope('task-9', workspace_access='artifacts', workspace_dir='/other'):
+        mismatch = await tools['extract_document_text'].ainvoke({'path': 'report.pdf'})
+
+    assert mismatch['status'] == 'error'
+    assert mismatch['error_code'] == 'invalid_argument'
+    assert backend.calls == []
+    with pytest.raises(TaskScopeError):
+        task_scope('', workspace_access='artifacts')
+
+
+def _make_directory_link(link: Path, target: Path) -> None:
+    if os.name == 'nt':
+        import _winapi  # noqa: PLC0415 - Windows-специфичный junction
+
+        _winapi.CreateJunction(str(target), str(link))
+        return
+    link.symlink_to(target, target_is_directory=True)
+
+
+def test_doc_runner_blocks_symlink_escape(tmp_path: Path) -> None:
+    """Runner проверяет реальный путь после resolve: symlink/junction наружу отклоняется."""
+    workspace = tmp_path / 'workspace'
+    task_root = workspace / 'tasks' / 'task-9'
+    task_root.mkdir(parents=True)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'secret.md').write_text('secret', encoding='utf-8')
+    _make_directory_link(task_root / 'linkdir', outside)
+
+    result = _run_runner(tmp_path, 'extract', {'path': 'tasks/task-9/linkdir/secret.md'})
+
+    assert result['ok'] is False
+    assert result['error_code'] == 'invalid_argument'
+    assert 'secret.md' not in str(result)
+    assert 'разрешённого каталога' in result['message']

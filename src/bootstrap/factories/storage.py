@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from src.application.secrets.ports import UserSecretRepositoryPort
     from src.application.skill_curator.ports import SkillCuratorStorePort
     from src.application.speculative_fork.ports import ForkGroupRepositoryPort
+    from src.application.subagent_tasks.ports import SubagentTaskRepositoryPort
     from src.application.triggers.ports import UserTriggerRepositoryPort
     from src.domain.ports import UserRepositoryPort
     from src.domain.ports.contracts import ObjectStorePort
@@ -91,6 +92,7 @@ from src.infrastructure.persistence import (
     PostgresSessionRepository,
     PostgresSkillCuratorRepository,
     PostgresSteerProposalRepository,
+    PostgresSubagentTaskRepository,
     PostgresTurnAcceptUnitOfWork,
     PostgresUserAutonomySettingsRepository,
     PostgresUserLLMProviderRepository,
@@ -131,6 +133,7 @@ class StorageBundle:
     run_messages: RunMessageQueuePort
     steer_proposals: SteerProposalRepositoryPort
     fork_groups: ForkGroupRepositoryPort
+    subagent_tasks: SubagentTaskRepositoryPort
     run_events: RunEventStorePort
     finalizer: RunFinalizerPort
     turn_accept_uow: TurnAcceptUnitOfWorkPort
@@ -194,6 +197,7 @@ def build_postgres_storage(
         run_messages=PostgresRunMessageQueue(pool=pool),
         steer_proposals=PostgresSteerProposalRepository(pool=pool),
         fork_groups=PostgresForkGroupRepository(pool=pool),
+        subagent_tasks=PostgresSubagentTaskRepository(pool=pool),
         run_events=PostgresRunEventStore(pool=pool, notify=notify),
         finalizer=PostgresRunFinalizer(pool=pool, notify=notify),
         turn_accept_uow=turn_accept_uow,

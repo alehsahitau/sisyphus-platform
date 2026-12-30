@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from src.application.errors import NotFoundError, VersionConflictError
+from src.application.research_tasks.dto import ResearchOverview
 from tests.support.storage._locks import ReentrantLock
 
 if TYPE_CHECKING:
@@ -102,6 +103,11 @@ class InMemoryResearchTaskRepository:
         owned = [task for task in self._items.values() if task.user_id == user_id]
         owned.sort(key=lambda item: (item.created_at or _EPOCH, item.research_task_id), reverse=True)
         return tuple(owned[: max(0, limit)])
+
+    async def list_overview(self, *, user_id: str, limit: int) -> tuple[ResearchOverview, ...]:
+        """Без связанного run-хранилища показывается последнее состояние карточки."""
+        tasks = await self.list_for_user(user_id=user_id, limit=limit)
+        return tuple(ResearchOverview(title=task.title, status=task.status) for task in tasks)
 
     def _all(self) -> dict[str, Any]:
         """Вернуть внутренний словарь для диагностики в тестах."""

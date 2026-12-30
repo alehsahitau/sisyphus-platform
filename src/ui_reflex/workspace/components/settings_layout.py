@@ -7,6 +7,9 @@ import reflex as rx
 from src.ui_reflex.design.headings import eyebrow, page_lead, page_title
 from src.ui_reflex.design.layout import LAYOUT, narrow_container
 from src.ui_reflex.i18n import t
+from src.ui_reflex.workspace.components.automations import (
+    _automations_section,
+)
 from src.ui_reflex.workspace.components.helpers import (
     _notice,
 )
@@ -50,6 +53,7 @@ def _settings_content() -> rx.Component:
                     _language_section(),
                     _models_section(),
                     _cli_tokens_section(),
+                    _automations_section(),
                     _shortcuts_section(),
                     _data_section(),
                     _diagnostics_section(),

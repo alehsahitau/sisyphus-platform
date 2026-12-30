@@ -445,8 +445,10 @@ def _annotation_type_names(annotation: ast.expr, imports: dict[str, str]) -> lis
     parsed = _parsed_string_type_names(annotation, imports)
     if parsed is not None:
         return parsed
+    if isinstance(annotation, ast.Constant) and annotation.value is None:
+        return []
     if isinstance(annotation, ast.Name):
-        result = [] if annotation.id == 'None' else [imports.get(annotation.id, annotation.id)]
+        result = [imports.get(annotation.id, annotation.id)]
     elif isinstance(annotation, ast.Attribute):
         result = [_attribute_type_name(annotation, imports)]
     elif isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
@@ -846,6 +848,17 @@ async def load(container):
     assert _ui_container_offenders_for(source, annotations, imports) == ['infra_service', 'any_service']
 
 
+def test_ui_container_recognizes_optional_application_services_without_allowing_adapters() -> None:
+    """В AST операнд None имеет вид Constant, но сам по себе фасадом не является."""
+    imports = {'Service': 'src.application.triggers.UserTriggerService', 'Repo': 'src.infrastructure.Repo'}
+    assert _ui_container_annotation_allowed('Service | None', imports)
+    assert _ui_container_annotation_allowed('None | Service', imports)
+    assert not _ui_container_annotation_allowed('None', imports)
+    assert not _ui_container_annotation_allowed('Repo | None', imports)
+    assert not _ui_container_annotation_allowed('Service | Repo | None', imports)
+    assert not _ui_container_annotation_allowed('Service | Any | None', imports)
+
+
 def test_ui_container_contract_rejects_unknown_and_domain_port_fields() -> None:
     """Неизвестное поле и доменный порт под `_service` не считаются фасадом UI."""
     container_source = """
@@ -1233,13 +1246,9 @@ _AGENT_CORE_MODULE_EDGES: dict[str, frozenset[str]] = {
     'registry': frozenset({'agents', 'harness', 'memory', 'prompts', 'skills'}),
 }
 
-#: Ленивые импорты между подпакетами: разрешены только как разрыв цикла.
-#: `prompts → agents` разрывает `agents → prompts → agents`,
-#: `registry → prompts` берёт символ из пакета после его базовых импортов.
-_AGENT_CORE_LAZY_EDGES: dict[str, frozenset[str]] = {
-    'prompts': frozenset({'agents'}),
-    'registry': frozenset({'prompts'}),
-}
+#: Ленивые импорты между подпакетами: разрешены только как разрыв цикла;
+#: после удаления sync-делегирования и prompt-overrides их нет.
+_AGENT_CORE_LAZY_EDGES: dict[str, frozenset[str]] = {}
 
 _AGENT_CORE_ROOT = Path('src/agent_core')
 

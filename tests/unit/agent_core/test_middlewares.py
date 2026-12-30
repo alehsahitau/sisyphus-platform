@@ -13,10 +13,10 @@ from langgraph.errors import GraphBubbleUp
 
 from src.agent_core.agents import (
     AgentCapabilities,
+    AsyncSubAgentSpec,
     FallbackPrivacyError,
     MiddlewareDependencies,
-    SubAgentSpec,
-    build_declarative_subagents,
+    PreActionReviewerSpec,
     build_main_middlewares,
     build_middlewares_for_subagent_spec,
     build_reviewer_middlewares,
@@ -25,7 +25,6 @@ from src.agent_core.agents import (
     create_model_call_limit_middleware,
     create_model_fallback_middleware,
     create_model_retry_middleware,
-    create_subagent_middleware,
     create_summarization_middleware,
     create_todo_list_middleware,
     create_tool_call_limit_middleware,
@@ -48,8 +47,8 @@ class _NeverCalledPort:
         raise AssertionError('порт не должен вызываться на этапе сборки middleware')
 
 
-def test_all_ten_middleware_factories_create_fresh_instances() -> None:
-    """Проверить, что все 10 фабрик создают новые экземпляры (без глобальных синглтонов)."""
+def test_middleware_factories_create_fresh_instances() -> None:
+    """Проверить, что фабрики создают новые экземпляры (без глобальных синглтонов)."""
     fake_m1 = _FakeChatModel(messages=iter([AIMessage(content='m1')]))
     fake_m2 = _FakeChatModel(messages=iter([AIMessage(content='m2')]))
 
@@ -87,35 +86,6 @@ def test_all_ten_middleware_factories_create_fresh_instances() -> None:
         create_tool_call_limit_middleware(run_limit=5),
     )
     todo1, todo2 = create_todo_list_middleware(), create_todo_list_middleware()
-    sub1, sub2 = (
-        create_subagent_middleware(
-            backend=StateBackend(),
-            subagents=[
-                {
-                    'name': 'worker',
-                    'description': 'Тестовый воркер',
-                    'system_prompt': 'Ты воркер.',
-                    'model': fake_m1,
-                    'tools': [],
-                    'middleware': [],
-                }
-            ],
-        ),
-        create_subagent_middleware(
-            backend=StateBackend(),
-            subagents=[
-                {
-                    'name': 'worker',
-                    'description': 'Тестовый воркер',
-                    'system_prompt': 'Ты воркер.',
-                    'model': fake_m2,
-                    'tools': [],
-                    'middleware': [],
-                }
-            ],
-        ),
-    )
-
     pairs = [
         (te1, te2, 'ToolErrorMiddleware'),
         (tr1, tr2, 'ToolRetryMiddleware'),
@@ -126,7 +96,6 @@ def test_all_ten_middleware_factories_create_fresh_instances() -> None:
         (mcl1, mcl2, 'ModelCallLimitMiddleware'),
         (tcl1, tcl2, 'ToolCallLimitMiddleware'),
         (todo1, todo2, 'TodoListMiddleware'),
-        (sub1, sub2, 'SubAgentMiddleware'),
     ]
     for first, second, expected_name in pairs:
         assert first is not second
@@ -142,11 +111,11 @@ def test_tool_retry_allow_list_excludes_side_effects() -> None:
 
     assert retry_mw._should_retry_tool('search_memory')  # проверка контракта allow-list
     assert retry_mw._should_retry_tool('search_public_web')
-    assert not retry_mw._should_retry_tool('propose_memory')
+    assert not retry_mw._should_retry_tool('propose_memory_note')
     assert not retry_mw._should_retry_tool('execute')
 
     with pytest.raises(ValueError, match='side-effect'):
-        AgentCapabilities(retryable_tools=('propose_memory',), side_effect_tools=('propose_memory',))
+        AgentCapabilities(retryable_tools=('propose_memory_note',), side_effect_tools=('propose_memory_note',))
     with pytest.raises(ValueError, match='side-effect'):
         AgentCapabilities(retryable_tools=('execute',), side_effect_tools=('execute',))
 
@@ -163,7 +132,9 @@ async def test_tool_error_and_tool_retry_onion_composition() -> None:
     )
 
     attempts = 0
-    req = _StubToolRequest(tool_call={'name': 'read_document', 'args': {'section': 'summary'}, 'id': 'call-sql-1'})
+    req = _StubToolRequest(
+        tool_call={'name': 'fetch_public_document', 'args': {'url': 'https://example.test'}, 'id': 'call-fetch-1'}
+    )
 
     async def _failing_tool(_r: Any) -> ToolMessage:
         nonlocal attempts
@@ -177,7 +148,7 @@ async def test_tool_error_and_tool_retry_onion_composition() -> None:
     assert attempts == 3  # 1 основная попытка + 2 ретрая
     assert isinstance(result, ToolMessage)
     assert result.status == 'error'
-    assert 'read_document' in str(result.content)
+    assert 'fetch_public_document' in str(result.content)
     assert 'RuntimeError' in str(result.content)
     assert 'sk-1234567890abcdef1234567890abcdef' not in str(result.content)
     assert '<API_KEY>' in str(result.content)
@@ -314,21 +285,20 @@ def test_middleware_ordering_and_specialized_subagent_builders() -> None:
     )
     assert getattr(worker_token, 'enabled', True) is False
 
-    # Проверяем декларативную сборку SubAgent для create_deep_agent(subagents=...):
-    reviewer_spec = SubAgentSpec(
-        name='reviewer',
-        description='Проверяет корректность изменений.',
-        system_prompt='Ты ревьюер документа.',
-        middleware_profile='reviewer',
+    # Проверяем изолированную сборку ревьюера и async-воркера:
+    reviewer_spec = PreActionReviewerSpec(
+        name='action_reviewer',
+        description='Проверяет корректность предлагаемого действия.',
+        system_prompt='Ты ревьюер действия.',
     )
-    planner_spec = SubAgentSpec(
-        name='market_planner',
-        description='Считает зарплатные перцентили.',
-        system_prompt='Ты аналитик рынка.',
-        middleware_profile='subagent',
+    planner_spec = AsyncSubAgentSpec(
+        name='subagent.data_analyst',
+        description='Анализирует табличные данные.',
+        system_prompt='Ты аналитик данных.',
+        capabilities=AgentCapabilities(allow_user_mcp=False),
     )
-    decl_subagents = build_declarative_subagents((reviewer_spec, planner_spec), default_model=sum_model)
-    assert len(decl_subagents) == 2
-    assert decl_subagents[0]['name'] == 'reviewer'
-    assert 'TodoListMiddleware' not in middleware_names(decl_subagents[0]['middleware'])
-    assert build_middlewares_for_subagent_spec(planner_spec)
+    reviewer_names_spec = middleware_names(build_middlewares_for_subagent_spec(reviewer_spec))
+    planner_names_spec = middleware_names(build_middlewares_for_subagent_spec(planner_spec))
+    assert 'TodoListMiddleware' not in reviewer_names_spec
+    assert 'ThinkMiddleware' in reviewer_names_spec
+    assert 'TodoListMiddleware' not in planner_names_spec

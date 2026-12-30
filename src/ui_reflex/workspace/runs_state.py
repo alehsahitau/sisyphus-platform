@@ -69,6 +69,8 @@ class RunsState(rx.State):
     #: переключатель на клиенте.
     review_conflict: str = ''
     runs: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    research_overview: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
+    research_overview_failed: bool = False
     conversations: list[dict[str, str]] = []  # noqa: RUF012 - class-level state Reflex
     #: Поиск по названию разговора: поле раскрывается кнопкой с лупой.
     history_search_open: bool = False
@@ -91,6 +93,11 @@ class RunsState(rx.State):
     run_activity_for: str = ''
     has_run_activity: bool = False
     run_activity_notice: str = ''
+
+    @rx.var
+    def research_overview_count(self) -> int:
+        """Число исследований в компактном окне, а не общий счётчик задач."""
+        return len(self.research_overview)
 
     @rx.var
     def has_decisions(self) -> bool:
@@ -322,6 +329,8 @@ class RunsState(rx.State):
         self.review_proposal_id = ''
         self.review_conflict = ''
         self.runs = []
+        self.research_overview = []
+        self.research_overview_failed = False
         self.conversations = []
         self.history_search_open = False
         self.history_search_closed = False

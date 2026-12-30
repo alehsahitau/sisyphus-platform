@@ -700,11 +700,80 @@ def _assert_cancel_slow_run(page: Page, *, prompt: str) -> None:
     expect(page.get_by_text(f'e2e-ответ: {follow_up}', exact=False)).to_be_visible()
 
 
+#: Служебные подписи, которых не должно быть в строках шагов.
+_ACTIVITY_SERVICE_MARKERS: tuple[str, ...] = ('Шаг ', 'попыт', 'готово', 'выполнено', '<0,1 с')
+
+#: Сырой JSON, идентификаторы и query из rich-фикстуры не должны попадать в UI.
+_RICH_FORBIDDEN_MARKERS: tuple[str, ...] = (
+    'page_id',
+    'page_fixture_secret',
+    '/guide/42?',
+    'page-query-secret',
+    '{"status"',
+    '"query"',
+)
+
+
+def _assert_activity_text_clean(text: str, *, where: str, digits: bool = False) -> None:
+    """В сводке/строке шага нет служебных чисел, попыток и «готово»."""
+    for marker in _ACTIVITY_SERVICE_MARKERS:
+        assert marker not in text, f'{where}: служебная подпись {marker!r} в {text!r}'
+    if digits:
+        assert not re.search(r'\d', text), f'{where}: служебные числа в {text!r}'
+
+
+def _assert_no_forbidden_activity_text(text: str, *, where: str) -> None:
+    """В превью шага нет сырого JSON, идентификаторов, query и служебных подписей."""
+    for marker in _RICH_FORBIDDEN_MARKERS:
+        assert marker not in text, f'{where}: служебный фрагмент {marker!r} в {text!r}'
+    for marker in ('Шаг ', 'попыт', 'готово', '<0,1 с'):
+        assert marker not in text, f'{where}: служебная подпись {marker!r} в {text!r}'
+
+
+def _assert_activity_error_group(
+    page: Page,
+    groups: Locator,
+    *,
+    baseline: int,
+    first_details: Locator,
+) -> None:
+    """Ошибочный шаг: сводка «Не удалось выполнить», раскрытие независимо."""
+    error_prompt = f'tool-error: проверка ошибки {int(time.time())}'
+    _send_message(page, error_prompt)
+    # Новый ход не закрывает прошлую группу: шаги первого хода остаются на месте.
+    expect(groups).to_have_count(baseline + 2)
+    _wait_turn_done(page)
+    expect(groups.nth(baseline)).to_be_visible()
+    expect(first_details.locator('[data-step]')).to_have_count(1)
+    # На 375 видна короткая сводка, полная строка остаётся в том же summary.
+    error_summary = groups.last.inner_text().strip()
+    assert error_summary == 'Сбой: источник недоступен', error_summary
+    expect(groups.last).to_contain_text('Не удалось выполнить: источник недоступен')
+
+    # Раскрытие независимо: открытие второй группы не меняет первую.
+    last_run_id = groups.last.get_attribute('data-run-id')
+    assert last_run_id
+    last_details = page.locator(f'[id="activity-details-{last_run_id}"]')
+    first_open_before = first_details.evaluate('(el) => el.open')
+    assert last_details.evaluate('(el) => el.open') is False
+    groups.last.focus()
+    page.keyboard.press('Enter')
+    assert last_details.evaluate('(el) => el.open') is True
+    assert first_details.evaluate('(el) => el.open') is first_open_before
+    expect(last_details.locator('[data-step]')).to_have_count(1)
+    expect(last_details.get_by_text('источник недоступен', exact=True).first).to_be_visible()
+    expect(page.get_by_text(f'e2e-ответ: {error_prompt}', exact=False)).to_be_visible()
+
+    # Полный след: длинный запуск держит выборку 3 из 10 и раскрывает все по кнопке.
+    _assert_activity_full_trace(page, groups, baseline=baseline)
+
+
 def _assert_activity_block(page: Page) -> None:
-    """Шаги — часть ленты: до ответа, свёрнуты в строку, раскрытие с клавиатуры.
+    """Шаги — часть ленты: свёрнутая сводка, раскрытие с клавиатуры, превью без чисел.
 
     Группа — нативный `<details>`: раскрытие не требует серверного раундтрипа,
-    а каждая группа раскрывается независимо. Проверяется порядок чтения:
+    а каждая группа раскрывается независимо. Одиночный шаг раскрывается сразу
+    до человеческого результата без второго клика. Проверяется порядок чтения:
     вопрос пользователя → шаги запуска → ответ этого же запуска.
     """
     page.set_viewport_size({'width': 375, 'height': 820})
@@ -718,31 +787,33 @@ def _assert_activity_block(page: Page) -> None:
     expect(groups).to_have_count(baseline + 1)
     bar = groups.last
     expect(bar).to_be_visible()
+    run_id = bar.get_attribute('data-run-id')
+    assert run_id
+    details = page.locator(f'[id="activity-details-{run_id}"]')
+    assert details.evaluate('(el) => el.open') is False
+    # Сводка меняется с «Ищу в памяти» на «Поиск в памяти» при завершении.
+    _wait_turn_done(page)
     box = bar.bounding_box()
     assert box is not None
-    assert box['height'] <= 52, box
+    assert 44 <= box['height'] <= 52, box
+    summary_text = bar.inner_text().strip()
+    assert summary_text == 'Поиск в памяти', summary_text
+    _assert_activity_text_clean(summary_text, where='сводка одиночного шага', digits=True)
 
-    run_id = bar.get_attribute('data-run-id')
-    details = page.locator(f'[id="activity-details-{run_id}"]')
-    expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible(timeout=60_000)
-    page.wait_for_function(
-        """(id) => {
-            const group = document.getElementById(id);
-            return !!group && !group.open;
-        }""",
-        arg=f'activity-details-{run_id}',
-        timeout=10_000,
-    )
     assert details.evaluate('(el) => el.open') is False
     bar.focus()
     page.keyboard.press('Enter')
     assert details.evaluate('(el) => el.open') is True
     # Раскрытие показывает именно шаги: строка адресуема `data-step`.
     expect(details.locator('[data-step]')).to_have_count(1)
-    expect(details.get_by_text('Искал в памяти: „проверка действий“', exact=False).first).to_be_visible()
-    details.get_by_text('Искал в памяти: „проверка действий“', exact=False).first.click()
-    expect(details.get_by_text('проверка действий', exact=False).first).to_be_visible()
+    expect(details.get_by_text('Из памяти', exact=True)).to_be_visible()
     expect(details.get_by_text('Найдено 2 подтверждённые записи.', exact=False).first).to_be_visible()
+    expect(details.get_by_text('Искал в памяти', exact=False)).to_have_count(0)
+    expect(details.locator('[data-activity-based-on]')).to_have_count(0)
+    expect(details.get_by_text('проверка действий', exact=False)).to_have_count(0)
+    details_text = details.inner_text()
+    _assert_activity_text_clean(details_text, where='раскрытие одиночного шага')
+    assert '"query"' not in details_text, details_text
     overflow = page.evaluate(
         """() => {
             const t = document.querySelector('[data-transcript="true"]');
@@ -752,6 +823,7 @@ def _assert_activity_block(page: Page) -> None:
     assert overflow['scrollWidth'] <= overflow['clientWidth'], overflow
     assert overflow['scrollLeft'] == 0, overflow
 
+    expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible()
     assert bar.evaluate(
         """(group) => {
             const answers = document.querySelectorAll('[data-message="assistant"]');
@@ -767,66 +839,250 @@ def _assert_activity_block(page: Page) -> None:
         }"""
     ), 'вопрос пользователя должен стоять до шагов'
 
-    error_prompt = f'tool-error: проверка ошибки {int(time.time())}'
-    _send_message(page, error_prompt)
-    # Новый ход не закрывает прошлую группу: шаги первого хода остаются на месте.
-    expect(groups).to_have_count(baseline + 2)
-    first_run_id = groups.nth(baseline).get_attribute('data-run-id')
-    first_details = page.locator(f'[id="activity-details-{first_run_id}"]')
-    expect(groups.nth(baseline)).to_be_visible()
-    expect(first_details.locator('[data-step]')).to_have_count(1)
-    expect(groups.last.get_by_text('Сбой: источник недоступен', exact=False)).to_be_visible()
-
-    # Раскрытие независимо: открытие второй группы не меняет первую.
-    last_run_id = groups.last.get_attribute('data-run-id')
-    last_details = page.locator(f'[id="activity-details-{last_run_id}"]')
-    expect(page.get_by_text(f'e2e-ответ: {error_prompt}', exact=False)).to_be_visible()
-    page.wait_for_function(
-        """(id) => {
-            const group = document.getElementById(id);
-            return !!group && !group.open;
-        }""",
-        arg=f'activity-details-{last_run_id}',
-        timeout=10_000,
-    )
-    first_open_before = details.evaluate('(el) => el.open')
-    assert last_details.evaluate('(el) => el.open') is False
-    groups.last.focus()
-    page.keyboard.press('Enter')
-    assert last_details.evaluate('(el) => el.open') is True
-    assert details.evaluate('(el) => el.open') is first_open_before
-
-    # Полный след: длинный запуск держит окно 8 строк и раскрывает все по кнопке.
-    _assert_activity_full_trace(page, groups, baseline=baseline)
+    _assert_activity_error_group(page, groups, baseline=baseline, first_details=details)
 
 
 def _assert_activity_full_trace(page: Page, groups: Locator, *, baseline: int) -> None:
-    """Длинный запуск держит окно 8 строк и раскрывает весь след по кнопке."""
+    """Длинный запуск держит выборку 3 из 10 и раскрывает весь след по кнопке."""
     many_prompt = f'tools-many: полный след {int(time.time())}'
     _send_message(page, many_prompt)
-    expect(page.get_by_text(f'e2e-ответ: {many_prompt}', exact=False)).to_be_visible(timeout=60_000)
+    expect(page.get_by_text(f'e2e-ответ: {many_prompt}', exact=False)).to_be_visible()
     expect(groups).to_have_count(baseline + 3)
+    _wait_turn_done(page)
     many_run_id = groups.last.get_attribute('data-run-id')
+    assert many_run_id
     many_details = page.locator(f'[id="activity-details-{many_run_id}"]')
-    page.wait_for_function(
-        """(id) => {
-            const group = document.getElementById(id);
-            return !!group && !group.open;
-        }""",
-        arg=f'activity-details-{many_run_id}',
-        timeout=10_000,
-    )
+    many_summary = groups.last.inner_text().strip()
+    assert many_summary == 'Ход работы', many_summary
+    _assert_activity_text_clean(many_summary, where='сводка длинного следа', digits=True)
     groups.last.focus()
     page.keyboard.press('Enter')
-    assert many_details.evaluate('(el) => el.open') is True
-    expect(many_details.locator('[data-step]')).to_have_count(8)
+    expect(many_details.locator('[data-step]')).to_have_count(3)
+    sample = many_details.locator('[data-activity-sample="true"]')
+    expect(sample).to_be_visible()
+    expect(sample).to_have_text('Последние 3 из 10')
+    expect(many_details.get_by_text('Найдено записей: 8', exact=True).first).to_be_visible()
+    expect(many_details.get_by_text('Найдено записей: 10', exact=True).first).to_be_visible()
     full_button = many_details.locator('[data-action="show-full-activity"]')
     expect(full_button).to_be_visible()
     expect(full_button).to_contain_text('Показать все шаги (10)')
     full_button.click()
     expect(many_details.locator('[data-step]')).to_have_count(10, timeout=20_000)
-    expect(many_details.get_by_text('Искал в памяти: „запрос 1“', exact=False).first).to_be_visible()
-    expect(many_details.locator('[data-action="collapse-activity-full"]')).to_be_visible()
+    expect(many_details.locator('[data-activity-sample="true"]')).to_have_count(0)
+    expect(many_details.get_by_text('Найдено записей: 1', exact=True).first).to_be_visible()
+    collapse = many_details.locator('[data-action="collapse-activity-full"]')
+    expect(collapse).to_be_visible()
+    expect(collapse).to_contain_text('Свернуть шаги')
+    expect(many_details.get_by_text('Искал в памяти', exact=False)).to_have_count(0)
+    expect(many_details.get_by_text('запрос 1', exact=False)).to_have_count(0)
+    first_row = many_details.locator('[data-step] summary').first
+    first_box = first_row.bounding_box()
+    assert first_box is not None, first_box
+    assert 44 <= first_box['height'] <= 52, first_box
+
+
+def _assert_rich_steps_activity(page: Page) -> None:  # noqa: PLR0915 - линейный сценарий rich-шагов
+    """`rich_steps:`: сводка, выборка 3 из 12, превью, полный след, reload и 390."""
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    _nav(page, 'chat').click()
+    page.locator('[data-action="new-chat"]').click()
+    expect(page.locator('[data-mode="welcome"]')).to_be_visible()
+    prompt = f'rich_steps: анализ задачи {int(time.time())}'
+    _send_message(page, prompt)
+    expect(page.locator('[data-message="assistant"]').filter(has_text='Краткий вывод')).to_be_visible(timeout=60_000)
+    expect(page.get_by_text('5 из 7', exact=False).first).to_be_visible()
+    _wait_turn_done(page)
+
+    groups = page.locator('[data-transcript] [data-activity="true"]')
+    expect(groups).to_have_count(1)
+    bar = groups.last
+    run_id = bar.get_attribute('data-run-id')
+    assert run_id
+    summary_text = bar.inner_text().strip()
+    assert summary_text == 'Ход работы', summary_text
+    details = page.locator(f'[id="activity-details-{run_id}"]')
+    assert details.evaluate('(el) => el.open') is False
+    _assert_no_forbidden_activity_text(page.locator('[data-transcript="true"]').inner_text(), where='свёрнутая лента')
+
+    bar.click()
+    assert details.evaluate('(el) => el.open') is True
+    expect(details.locator('[data-step]')).to_have_count(3)
+    sample = details.locator('[data-activity-sample="true"]')
+    expect(sample).to_be_visible()
+    expect(sample).to_have_text('Последние 3 из 12')
+    full_button = details.locator('[data-action="show-full-activity"]')
+    expect(full_button).to_contain_text('Показать все шаги (12)')
+
+    memory_step = details.locator('[data-step]').filter(has_text='Поиск в памяти')
+    page_step = details.locator('[data-step]').filter(has_text='Страница открыта')
+    web_step = details.locator('[data-step]').filter(has_text='Поиск в интернете')
+    expect(memory_step).to_have_count(1)
+    expect(page_step).to_have_count(1)
+    expect(web_step).to_have_count(1)
+
+    memory_step.locator('details[data-step-row] > summary').click()
+    expect(memory_step.get_by_text('Запуск платёжного сервиса', exact=True)).to_be_visible()
+    expect(memory_step.get_by_text('Развитие витрины данных', exact=True)).to_be_visible()
+    expect(memory_step.get_by_text('Вывел платёжный сервис в прод', exact=False).first).to_be_visible()
+    expect(
+        memory_step.get_by_text('Собрал витрину данных для продуктовой аналитики', exact=False).first
+    ).to_be_visible()
+    expect(memory_step.locator('[data-activity-based-on]')).to_have_count(0)
+    _assert_no_forbidden_activity_text(memory_step.inner_text(), where='раскрытая память')
+
+    page_step.locator('details[data-step-row] > summary').click()
+    expect(page_step.get_by_text('docs.example.test', exact=True)).to_be_visible()
+    expect(
+        page_step.get_by_text('Команда платформы описала шаги проверки результата', exact=False).first
+    ).to_be_visible()
+    _assert_no_forbidden_activity_text(page_step.inner_text(), where='раскрытая страница')
+
+    web_step.locator('details[data-step-row] > summary').click()
+    expect(web_step.get_by_text('Найдено 3 публикации о надёжных сервисах', exact=False).first).to_be_visible()
+    _assert_no_forbidden_activity_text(web_step.inner_text(), where='раскрытый веб-поиск')
+
+    full_button.click()
+    expect(details.locator('[data-step]')).to_have_count(12, timeout=20_000)
+    expect(details.locator('[data-activity-sample="true"]')).to_have_count(0)
+    expect(details.locator('[data-action="collapse-activity-full"]')).to_be_visible()
+
+    # Память, страница и веб-поиск раскрываются и после полного списка.
+    memory_full = details.locator('[data-step]').filter(has_text='Поиск в памяти').last
+    memory_row_details = memory_full.locator('details[data-step-row]').first
+    if not memory_row_details.evaluate('(el) => el.open'):
+        memory_full.locator('details[data-step-row] > summary').first.click()
+    expect(memory_full.get_by_text('Запуск платёжного сервиса', exact=True)).to_be_visible()
+    expect(memory_full.get_by_text('Развитие витрины данных', exact=True)).to_be_visible()
+    _assert_no_forbidden_activity_text(memory_full.inner_text(), where='память в полном следе')
+
+    full_page = details.locator('[data-step]').filter(has_text='Страница открыта').last
+    full_page.locator('details[data-step-row] > summary').click()
+    expect(full_page.get_by_text('docs.example.test', exact=True)).to_be_visible()
+    expect(
+        full_page.get_by_text('Команда платформы описала шаги проверки результата', exact=False).first
+    ).to_be_visible()
+    _assert_no_forbidden_activity_text(full_page.inner_text(), where='страница в полном следе')
+
+    subagent_step = details.locator('[data-step]').filter(has_text='Проверка специалиста')
+    expect(subagent_step).to_have_count(1)
+    expect(subagent_step.get_by_text('researcher', exact=True)).to_have_count(0)
+    subagent_step.locator('details[data-step-row] > summary').click()
+    expect(subagent_step.get_by_text('Ответ специалиста', exact=True)).to_be_visible()
+    expect(subagent_step.get_by_text('Проверено: подтверждены очереди и ретраи.', exact=False).first).to_be_visible()
+    reasoning = subagent_step.locator('details details')
+    expect(reasoning).to_have_count(1)
+    expect(reasoning.get_by_text('Рассуждения', exact=True)).to_be_visible()
+    expect(reasoning.get_by_text('Сверяю требования задачи с подтверждёнными фактами', exact=False)).to_be_hidden()
+    reasoning.locator('summary').click()
+    expect(reasoning.get_by_text('Сверяю требования задачи с подтверждёнными фактами', exact=False)).to_be_visible()
+    _assert_no_forbidden_activity_text(details.inner_text(), where='полный след rich-шагов')
+
+    # Reload: группа снова свёрнута, выборка и шаги восстановлены из журнала.
+    page.reload(wait_until='domcontentloaded')
+    expect(page.locator('[data-message="assistant"]').filter(has_text='Краткий вывод')).to_be_visible(timeout=60_000)
+    groups = page.locator('[data-transcript] [data-activity="true"]')
+    expect(groups).to_have_count(1)
+    bar = groups.last
+    restored_run_id = bar.get_attribute('data-run-id')
+    assert restored_run_id
+    restored_summary = bar.inner_text().strip()
+    assert restored_summary == 'Ход работы', restored_summary
+    details = page.locator(f'[id="activity-details-{restored_run_id}"]')
+    assert details.evaluate('(el) => el.open') is False
+    bar.click()
+    assert details.evaluate('(el) => el.open') is True
+    expect(details.locator('[data-step]')).to_have_count(3)
+    expect(details.locator('[data-activity-sample="true"]')).to_have_text('Последние 3 из 12')
+
+    # 390: после resize лента прокручена в начало — реплика пользователя не клипается.
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.evaluate(
+        """() => {
+            const transcript = document.querySelector('[data-transcript="true"]');
+            if (!transcript) return;
+            transcript.scrollTop = 0;
+            transcript.dispatchEvent(new Event('scroll', {bubbles: true}));
+        }"""
+    )
+    page.wait_for_timeout(250)
+    user_geometry = page.evaluate(
+        """() => {
+            const transcript = document.querySelector('[data-transcript="true"]');
+            const action = document.querySelector('[data-transcript-action="bottom"]');
+            const users = document.querySelectorAll('[data-message="user"]');
+            const user = users.length ? users[users.length - 1] : null;
+            const text = user ? user.querySelector('[data-message-text="true"]') : null;
+            const textRect = text ? text.getBoundingClientRect() : null;
+            const transcriptRect = transcript ? transcript.getBoundingClientRect() : null;
+            const actionRect = action ? action.getBoundingClientRect() : null;
+            return {
+                text: text ? (text.innerText || '').trim() : '',
+                height: textRect ? textRect.height : 0,
+                top: textRect ? textRect.top : null,
+                bottom: textRect ? textRect.bottom : null,
+                left: textRect ? textRect.left : null,
+                right: textRect ? textRect.right : null,
+                transcriptTop: transcriptRect ? transcriptRect.top : null,
+                transcriptBottom: transcriptRect ? transcriptRect.bottom : null,
+                scrollTop: transcript ? transcript.scrollTop : null,
+                action: actionRect
+                    ? {
+                        top: actionRect.top,
+                        bottom: actionRect.bottom,
+                        left: actionRect.left,
+                        right: actionRect.right,
+                    }
+                    : null,
+            };
+        }"""
+    )
+    assert isinstance(user_geometry, dict), user_geometry
+    assert user_geometry.get('text'), user_geometry
+    assert prompt in str(user_geometry['text']), user_geometry
+    assert user_geometry.get('height', 0) > 0, user_geometry
+    assert user_geometry.get('scrollTop') == 0, user_geometry
+    assert user_geometry['top'] is not None, user_geometry
+    assert user_geometry['top'] >= 0, user_geometry
+    assert user_geometry['transcriptTop'] is not None, user_geometry
+    assert user_geometry['top'] >= user_geometry['transcriptTop'] - 1, user_geometry
+    assert user_geometry['transcriptBottom'] is not None, user_geometry
+    assert user_geometry['bottom'] <= user_geometry['transcriptBottom'] + 1, user_geometry
+    # Кнопка «Вниз» в отдельной полосе под лентой и не перекрывает реплику.
+    action_rect = user_geometry.get('action')
+    assert isinstance(action_rect, dict), user_geometry
+    assert action_rect['top'] >= user_geometry['transcriptBottom'] - 1, user_geometry
+    assert not (
+        action_rect['left'] < user_geometry['right']
+        and action_rect['right'] > user_geometry['left']
+        and action_rect['top'] < user_geometry['bottom']
+        and action_rect['bottom'] > user_geometry['top']
+    ), user_geometry
+
+    # 390: раскрытие строки не включает горизонтальный скролл ленты.
+    page_step = details.locator('[data-step]').filter(has_text='Страница открыта')
+    page_step.locator('details[data-step-row] > summary').click()
+    expect(page_step.get_by_text('docs.example.test', exact=True)).to_be_visible()
+    _assert_no_horizontal_overflow(page, where='rich-шаги 390')
+    overflow = page.evaluate(
+        """() => {
+            const t = document.querySelector('[data-transcript="true"]');
+            return {scrollWidth: t.scrollWidth, clientWidth: t.clientWidth, scrollLeft: t.scrollLeft};
+        }"""
+    )
+    assert overflow['scrollWidth'] <= overflow['clientWidth'] + 1, overflow
+    assert overflow['scrollLeft'] == 0, overflow
+    page.set_viewport_size({'width': 1440, 'height': 900})
+
+    # Раскрытая группа не сбрасывается, когда приходят события следующего запуска.
+    next_prompt = f'slow: следующий запуск {int(time.time())}'
+    _send_message(page, next_prompt)
+    expect(page.get_by_text('работа ещё идёт', exact=False)).to_be_visible(timeout=30_000)
+    assert details.evaluate('(el) => el.open') is True
+    expect(details.locator('[data-step]')).to_have_count(3)
+    _cancel_run(page).click()
+    expect(page.locator('[data-terminal-status="cancelled"]').first).to_be_visible(timeout=30_000)
+    assert details.evaluate('(el) => el.open') is True
+    expect(details.locator('[data-step]')).to_have_count(3)
 
 
 def _nav(page: Page, section: str) -> Locator:
@@ -1299,11 +1555,12 @@ def _assert_navigation_links(page: Page) -> None:
     expect(page.get_by_role('heading', name='Настройки', exact=True)).to_be_visible()
     _nav(page, 'docs').click()
     expect(page.get_by_role('heading', name='Документация', exact=True)).to_be_visible()
-    _assert_docs_geometry(page)
     # Первый документ открыт автоматически; выбираем другой, чтобы событие
     # open_doc наблюдаемо завершилось до повторного клика по разделу.
     expect(page.locator('#docs-content')).to_be_visible()
     doc_rows = page.locator('[data-doc]')
+    expect(doc_rows.first).to_be_visible()
+    _assert_docs_geometry(page)
     second_doc = doc_rows.nth(1)
     expect(second_doc).to_be_visible()
     second_path = second_doc.get_attribute('data-doc')
@@ -1435,6 +1692,8 @@ def _assert_feedback(page: Page) -> None:
 
 def _assert_approval_geometry(card: Locator, button: Locator) -> None:
     """Карточка HITL не клипует ряд действий, а кнопка сохраняет 44 px."""
+    # Дождаться стабильной раскладки после обновления дока, не принимая решение.
+    button.click(trial=True)
     card_box = card.bounding_box()
     button_box = button.bounding_box()
     assert card_box is not None
@@ -1647,6 +1906,16 @@ def test_worker_mode_streams_answer_and_restores_history(stack: subprocess.Popen
         _assert_feedback(page)
         _assert_chat_composer_pinned(page)
         _assert_activity_block(page)
+        assert not console_errors, console_errors[:5]
+
+
+def test_rich_steps_activity_previews_and_reload(stack: subprocess.Popen[str]) -> None:
+    """`rich_steps:`: выборка 3 из 12, превью шагов, полный след, reload и 390."""
+    del stack
+    with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
+        page.goto(_BASE_URL, wait_until='domcontentloaded')
+        _login(page)
+        _assert_rich_steps_activity(page)
         assert not console_errors, console_errors[:5]
 
 
@@ -2079,7 +2348,7 @@ def test_failed_run_restores_status_after_reload(stack: subprocess.Popen[str]) -
 
 
 def test_cancelled_run_restores_status_after_reload(stack: subprocess.Popen[str]) -> None:
-    """Reload отменённого запуска показывает «отменён» и причину отмены."""
+    """Reload отменённого запуска показывает «остановлен» и причину отмены."""
     del stack
     with sync_playwright() as playwright, open_page(playwright) as (_browser, _context, page, console_errors):
         page.goto(_BASE_URL, wait_until='domcontentloaded')
@@ -2087,8 +2356,8 @@ def test_cancelled_run_restores_status_after_reload(stack: subprocess.Popen[str]
         _assert_terminal_status_survives_reload(
             page,
             prompt=f'slow: отмена перед reload {int(time.time())}',
-            badge='отменён',
-            notice='Запуск отменён',
+            badge='остановлен',
+            notice='Остановлено',
             cancel=True,
         )
         assert not console_errors, console_errors[:5]
@@ -2241,14 +2510,16 @@ def test_delete_conversation_from_history_removes_it(stack: subprocess.Popen[str
         prompt = f'удалить меня {int(time.time())}'
         _send_message(page, prompt)
         expect(page.get_by_text(f'e2e-ответ: {prompt}', exact=False)).to_be_visible(timeout=60_000)
+        _wait_turn_done(page)
+        expect(page).to_have_url(_CHAT_URL)
+        conversation_id = _current_conversation_id(page)
+        assert conversation_id
         # История открывается триггером; строку ищем в шторке, потому что
         # на широком экране та же строка есть в постоянной колонке.
         page.locator('[data-history-trigger]').click()
         drawer = page.locator('[data-chat-history]')
-        conversation = drawer.locator('[data-conversation]').first
+        conversation = drawer.locator(f'[data-conversation="{conversation_id}"]')
         expect(conversation).to_be_visible(timeout=20_000)
-        conversation_id = conversation.get_attribute('data-conversation')
-        assert conversation_id, 'строка истории должна нести data-conversation'
 
         drawer.locator(f'[data-conversation-delete="{conversation_id}"]').click()
         confirm = page.locator(f'[data-conversation-delete-confirm="{conversation_id}"]')
@@ -2551,6 +2822,18 @@ def test_composer_controls_sit_in_one_row_below_the_field(stack: subprocess.Pope
         assert controls['mic']['right'] <= controls['send']['x'] + 1
         assert controls['settings']['right'] <= controls['mic']['x'] + 1
 
+        # В основном чате платформенный нейтральный контекст остаётся,
+        # а в виджете поддержки меню контекста и вложения скрыты.
+        page.locator('[data-support-launcher]').click()
+        support_widget = page.locator('[data-support-widget]')
+        # Первый старт поддержки поднимает каталог моделей; на холодном стенде
+        # это дольше стандартных 5 с.
+        expect(support_widget).to_be_visible(timeout=20_000)
+        expect(support_widget.locator('[data-composer-context="true"]')).to_have_count(0)
+        support_widget.locator('[data-support-close]').click()
+        expect(support_widget).to_be_hidden()
+        expect(page.locator('[data-support-launcher]')).to_be_visible()
+
         # На узком экране ряд не переносится: отправка остаётся крайней
         # справа, микрофон — левее неё, а подписи чипов уступают место.
         page.set_viewport_size({'width': 390, 'height': 844})
@@ -2585,6 +2868,11 @@ def test_composer_controls_sit_in_one_row_below_the_field(stack: subprocess.Pope
         assert overflow['doc'][0] <= overflow['doc'][1], overflow
         if overflow['transcript'] is not None:
             assert overflow['transcript'][0] <= overflow['transcript'][1], overflow
+
+        # На «Сегодня» платформенный контекст доступен так же, как в чате.
+        page.goto(f'{_BASE_URL}/today', wait_until='domcontentloaded')
+        expect(page.locator('[data-composer-card]')).to_be_visible(timeout=20_000)
+        expect(page.locator('[data-composer-context="true"]')).to_be_visible()
         assert not console_errors, console_errors[:5]
 
 

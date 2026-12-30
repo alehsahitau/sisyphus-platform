@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from src.application.conversations.visibility import is_system_origin_message
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import datetime
@@ -191,11 +193,17 @@ class MemoryCurationStatusView:
 
 @dataclass(frozen=True, slots=True)
 class MemoryCurationRun:
-    """Завершённый run в окне куратора (без content)."""
+    """Завершённый run в окне куратора (без content).
+
+    `execution_class` и `conversation_kind` заполняет in-memory двойник:
+    SQL-выборка отсекает скрытые классы и виды до создания DTO.
+    """
 
     run_id: str
     conversation_id: str
     created_at: datetime
+    execution_class: str = 'interactive'
+    conversation_kind: str = 'chat'
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +213,12 @@ class MemoryCurationMessage:
     run_id: str
     role: str
     content: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_system_origin(self) -> bool:
+        """Служебный вход системного запуска не считается словами пользователя."""
+        return is_system_origin_message(self.role, self.metadata)
 
 
 @dataclass(frozen=True, slots=True)

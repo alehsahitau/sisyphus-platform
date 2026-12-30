@@ -130,6 +130,9 @@ def test_new_sections_exist_in_both_catalogs() -> None:
         'today.composer_hint',
         'today.continue_heading',
         'today.continue_memory_title',
+        'today.research_recent',
+        'today.research_all',
+        'today.scheduled_run',
         'chat.composer.context',
         'chat.composer.settings',
     )

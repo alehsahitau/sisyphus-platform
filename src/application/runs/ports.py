@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     )
     from src.application.secrets.dto import RunSecretRef
     from src.application.speculative_fork.ports import ForkGroupRepositoryPort
+    from src.application.subagent_tasks.ports import SubagentTaskRepositoryPort
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +49,7 @@ class TurnAcceptContext:
     conversations: ConversationRepositoryPort
     runs: TurnAcceptRunsPort
     fork_groups: ForkGroupRepositoryPort | None = None
+    subagent_tasks: SubagentTaskRepositoryPort | None = None
 
 
 @runtime_checkable
@@ -64,6 +66,14 @@ class TurnAcceptRunsPort(Protocol):
 
     async def get_run(self, run_id: str) -> RunRecord | None:
         """Вернуть запуск, прочитанный на соединении транзакции приёма."""
+        ...
+
+    async def find_active_by_conversation(self, conversation_id: str) -> RunRecord | None:
+        """Вернуть активный запуск разговора на соединении транзакции приёма."""
+        ...
+
+    async def find_latest_by_conversation(self, conversation_id: str) -> RunRecord | None:
+        """Вернуть последний запуск разговора на соединении транзакции приёма."""
         ...
 
     async def accept_with_input(
@@ -123,7 +133,7 @@ class GearshiftResolverPort(Protocol):
     """Резолвер начальной передачи CognitiveGearshift на приёме хода.
 
     Вход содержит только пользовательский текст, baseline-выбор и запрошенные
-    режимы; секреты, история и CV не передаются. Реализация обязана вернуть
+    режимы; секреты, история и пользовательские данные не передаются. Реализация обязана вернуть
     безопасный `GearshiftResolution` (fail-open на baseline при любом сбое).
     """
 
@@ -238,7 +248,7 @@ class RunRepositoryPort(Protocol):
         ...
 
     async def delete_stale_inputs(self, *, cutoff: datetime, limit: int) -> int:
-        """Удалить входы незавершённых запусков старше `cutoff`; вернуть число."""
+        """Удалить входы терминальных запусков старше `cutoff`; вернуть число."""
         ...
 
     async def save_input(
@@ -275,16 +285,29 @@ class RunRepositoryPort(Protocol):
         now: datetime,
         limit: int,
         max_active_per_user: int | None = None,
+        max_running_subagent: int | None = None,
+        background_age_boost_after_sec: float = 120.0,
+        max_background_candidates: int | None = None,
+        prefer_foreground: bool = False,
     ) -> list[str]:
-        """Вернуть идентификаторы запусков, доступных для claim (FIFO, не больше `limit`).
+        """Вернуть идентификаторы запусков, доступных для claim (не больше `limit`).
 
         Кандидаты: только `accepted` с входом или `resume_payload` (HITL или
         checkpoint-resume). `running` с истёкшим lease не отдаётся: reconcile сначала
         возвращает его в очередь или помечает `interrupted`. Список — подсказка:
         окончательное решение принимает атомарный `claim`.
 
+        Порядок: HITL-resume → aged `subagent` (ожидание дольше
+        `background_age_boost_after_sec`, в пределах фоновой квоты) →
+        `interactive`/`subagent_followup` → остальные классы → `subagent`.
+
         `max_active_per_user` отсекает пользователей, у которых уже столько же
-        `running`-запусков: их новые запуски остаются в `accepted` («подготовка»).
+        `running` не-фоновых запусков: фоновые `subagent` не занимают этот лимит.
+        `max_running_subagent` — глобальный предел одновременно `running`
+        `subagent`; список дополнительно ограничивает фоновых кандидатов
+        `max_background_candidates` (слоты конкретного worker'а).
+        `prefer_foreground` исключает фон, пока есть доступный интерактивный
+        кандидат (контракт worker'а с одним слотом).
         """
         ...
 
@@ -313,6 +336,7 @@ class RunRepositoryPort(Protocol):
         lease_seconds: float,
         now: datetime,
         max_active_per_user: int | None = None,
+        max_running_subagent: int | None = None,
     ) -> RunRecord | None:
         """Захватить конкретный запуск: `accepted`/истёкший lease → `running` + lease.
 
@@ -325,12 +349,15 @@ class RunRepositoryPort(Protocol):
         сначала возвращает в очередь на checkpoint-resume, а после лимита попыток
         помечает `interrupted` и повторно не исполняет.
 
-        Если задан `max_active_per_user`, claim отклоняется, когда у владельца уже
-        столько же запусков в `running`; запуск остаётся `accepted` и ждёт слота.
+        Для не-фонового запуска `max_active_per_user` ограничивает число
+        `running` запусков владельца (фоновые `subagent` не считаются). Для
+        `subagent` проверяется глобальная квота `max_running_subagent`; обе
+        проверки идут под общей транзакционной advisory-блокировкой, чтобы два
+        worker'а не превысили квоту одновременно.
 
         Returns:
             Обновлённый запуск либо `None`, если он уже терминальный, удерживается
-            другим worker'ом или исчерпал лимит пользователя.
+            другим worker'ом или исчерпал лимит пользователя/фоновой квоты.
         """
         ...
 

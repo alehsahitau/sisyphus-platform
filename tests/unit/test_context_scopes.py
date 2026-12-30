@@ -11,11 +11,6 @@ import asyncio
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from src.agent_core.agents.delegation_events import (
-    bind_delegation_sink,
-    current_delegation_sink,
-    reset_delegation_sink,
-)
 from src.agent_core.agents.middlewares.attempts import (
     AttemptRecorder,
     bind_recorder,
@@ -75,36 +70,6 @@ async def test_recorder_binding_survives_task_switch() -> None:
             await asyncio.create_task(_next(iterator))
 
     assert current_recorder() is None
-
-
-async def test_delegation_sink_survives_task_switch() -> None:
-    """Приёмник субагента восстанавливается без token-reset."""
-
-    class _Sink:
-        def begin(self, subagent: str) -> str | None:
-            del subagent
-            return None
-
-        def emit(self, kind: str, payload: dict[str, Any]) -> None:
-            del kind, payload
-
-    sink = _Sink()
-
-    async def _stream() -> AsyncIterator[object]:
-        previous = bind_delegation_sink(sink)
-        try:
-            yield current_delegation_sink()
-        finally:
-            reset_delegation_sink(previous)
-
-    iterator = _stream()
-    try:
-        assert await asyncio.create_task(_next(iterator)) is sink
-    finally:
-        with suppress(StopAsyncIteration):
-            await asyncio.create_task(_next(iterator))
-
-    assert current_delegation_sink() is None
 
 
 async def test_nested_recorder_binding_restores_outer() -> None:

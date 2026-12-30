@@ -257,12 +257,14 @@ def test_panel_header_titles_cover_truncated_texts() -> None:
 
 
 def test_activity_row_exposes_full_failure_reason() -> None:
-    """Причина отказа обрезана в заголовке, но видна целиком в раскрытии."""
+    """Причина отказа видна целиком без раскрытия и без служебных полей."""
     # Arrange
-    reason = 'search_memory failed: source unavailable XYZ'
+    reason = 'source unavailable XYZ without truncation'
     item = {
         'row_id': 'call-1',
+        'run_id': 'run-1',
         'label': 'search_memory',
+        'kind': 'memory',
         'status': 'error',
         'status_label': 'ошибка',
         'detail': reason,
@@ -270,18 +272,28 @@ def test_activity_row_exposes_full_failure_reason() -> None:
         'attempts': '2',
         'attempts_label': 'попыток: 2',
         'scope': 'root',
+        'affects': '',
         'args_preview': '{"snapshot_id":"s1"}',
         'result_preview': '',
         'args_truncated': '0',
         'result_truncated': '0',
+        'preview_kind': 'none',
+        'preview_quote': '',
+        'preview_line': '',
+        'has_details': '0',
+        'show_affects': '0',
+        'is_subagent': '0',
     }
 
     # Act
     rendered = _rendered(_activity_row(item))
 
-    # Assert: тултип и раскрытая секция дублируют полную причину.
-    assert 'title:' in rendered
-    assert rendered.count(reason) >= 2
+    # Assert: причина показана один раз и целиком, служебные поля скрыты.
+    assert rendered.count(reason) == 1
+    assert 'truncate' not in rendered
+    assert '{"snapshot_id":"s1"}' not in rendered
+    assert '1.2 с' not in rendered
+    assert 'попыток: 2' not in rendered
 
 
 def test_mode_menu_is_neutral_and_shows_live_values() -> None:

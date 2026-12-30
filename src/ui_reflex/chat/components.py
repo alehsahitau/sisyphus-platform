@@ -26,6 +26,10 @@ from src.ui_reflex.chat.components_approvals import (
     _approval_receipt,
     _approvals_dock,
 )
+from src.ui_reflex.chat.components_background_tasks import (
+    _background_task_card,
+    background_tasks_dock,
+)
 from src.ui_reflex.chat.components_fork_groups import (
     _fork_group_card,
     _fork_groups_dock,
@@ -91,6 +95,7 @@ __all__ = [
     '_approval_card',
     '_approval_receipt',
     '_approvals_dock',
+    '_background_task_card',
     '_card_markdown',
     '_chat_panel',
     '_connection_badge',
@@ -127,6 +132,7 @@ __all__ = [
     '_welcome_area',
     '_welcome_stage',
     '_with_reasoning',
+    'background_tasks_dock',
     'chat_view',
     'rewrite_dialog',
     'subagent_card',

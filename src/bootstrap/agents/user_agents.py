@@ -27,7 +27,13 @@ from deepagents.middleware.skills import SkillsMiddleware
 
 from src.agent_core.agents.factory import build_agent
 from src.agent_core.mcp.policy import tool_alias
+from src.agent_core.mcp.result_store import (
+    MCPResultStore,
+    configure_mcp_result_store,
+    is_mcp_result_slice_tool,
+)
 from src.agent_core.mcp.settings import MCPConfig
+from src.agent_core.mcp.tools import build_mcp_result_slice_tool
 from src.agent_core.models.capabilities import ReasoningCapability
 from src.agent_core.models.errors import ProviderConfigError
 from src.application.errors import InvalidCommandError
@@ -72,7 +78,8 @@ _log = get_logger(__name__)
 _MAX_CACHED_AGENTS = 16
 
 #: Ключ кэша: спека, владелец, провайдер, модель, ревизия каталога, хэш ключа,
-#: поколение DI-привязки и отпечаток метаданных модели (смена окна/reasoning пересобирает стек).
+#: поколение DI-привязки и отпечаток метаданных модели. Граф захватывает
+#: middleware навсегда, поэтому смена окна/reasoning пересобирает стек.
 type _CacheKey = tuple[str, str, str, str, str, str, int, str]
 
 
@@ -99,6 +106,7 @@ class UserAgentProvider:
         model_resolver: ModelResolver | None = None,
         builtin_providers: frozenset[str] = frozenset(),
         mcp_config: MCPConfig | None = None,
+        mcp_result_store: MCPResultStore | None = None,
         max_entries: int = _MAX_CACHED_AGENTS,
         file_memory_active: bool = False,
         user_memory_backend_factory: Callable[[str], Any] | None = None,
@@ -123,6 +131,9 @@ class UserAgentProvider:
             mcp_config: Конфигурация MCP процесса; при `None` загружается
                 `MCPConfig.load()` на сборке графа. Единый владелец
                 `user_timeout_sec` и флагов tool-search.
+            mcp_result_store: Process-local хранилище больших read-only ответов
+                внешних MCP для pass-by-reference; при `None` синхронизируется
+                из `mcp_config`.
             max_entries: Предел кэша пользовательских графов.
             file_memory_active: Включена ли файловая память (`FileMemoryConfig.enabled`).
             user_memory_backend_factory: Фабрика per-user `BackendProtocol` с
@@ -142,6 +153,7 @@ class UserAgentProvider:
         self._model_resolver = model_resolver or _default_resolver(user_llm=user_llm, secrets=secrets)
         self._builtin_providers = frozenset(builtin_providers)
         self._mcp_config = mcp_config
+        self._mcp_result_store = mcp_result_store
         self._max_entries = max(1, max_entries)
         self._entries: OrderedDict[_CacheKey, _Entry] = OrderedDict()
         self._locks: dict[_CacheKey, asyncio.Lock] = {}
@@ -493,6 +505,46 @@ class UserAgentProvider:
             reasoning_known=True,
         )
 
+    def _assemble_user_mcp_tools(
+        self,
+        *,
+        base: AgentSpec,
+        user_id: str,
+        exposed: list[ExposedMCPTool],
+        mcp_config: MCPConfig,
+    ) -> tuple[tuple[Any, ...], dict[str, bool]]:
+        """Собрать инструменты пользователя, `interrupt_on` и owner-bound reader ссылок MCP."""
+        result_store = self._mcp_result_store or configure_mcp_result_store(mcp_config)
+        user_tools = (
+            build_user_mcp_tools(
+                exposed=exposed,
+                secrets=self._secrets,
+                audit=self._audit,
+                grant_check=self._service.tool_allowed,
+                timeout_sec=mcp_config.user_timeout_sec,
+                result_store=result_store,
+            )
+            if exposed
+            else ()
+        )
+        interrupt_on = dict(base.capabilities.interrupt_on)
+        has_read_only_user_mcp = False
+        for item in exposed:
+            risk = str(getattr(item.tool, 'risk', 'write'))
+            if risk not in {'write', 'destructive'}:
+                has_read_only_user_mcp = True
+            if bool(getattr(item.tool, 'requires_approval', True)):
+                name = tool_alias(user_server_alias(item.server_name), str(item.tool.name))
+                interrupt_on[name] = True
+        if has_read_only_user_mcp:
+            # Заменяем возможный общий reader фрагментов на owner-bound вариант без дубликата.
+            base_tools = tuple(tool for tool in base.tools if not is_mcp_result_slice_tool(tool))
+            slice_tools = (build_mcp_result_slice_tool(store=result_store, bound_owner_id=user_id),)
+        else:
+            base_tools = tuple(base.tools)
+            slice_tools = ()
+        return (*base_tools, *user_tools, *slice_tools), interrupt_on
+
     async def _build(
         self,
         *,
@@ -507,23 +559,12 @@ class UserAgentProvider:
         """Собрать граф: базовая спека + инструменты пользователя + выбранная модель."""
         base = self._registry.get_spec(agent_id)
         mcp_config = self._mcp_config or MCPConfig.load()
-        tools = (
-            build_user_mcp_tools(
-                exposed=exposed,
-                secrets=self._secrets,
-                audit=self._audit,
-                grant_check=self._service.tool_allowed,
-                timeout_sec=mcp_config.user_timeout_sec,
-            )
-            if exposed
-            else ()
+        final_tools, interrupt_on = self._assemble_user_mcp_tools(
+            base=base,
+            user_id=user_id,
+            exposed=exposed,
+            mcp_config=mcp_config,
         )
-        interrupt_on = dict(base.capabilities.interrupt_on)
-        for item in exposed:
-            if bool(getattr(item.tool, 'requires_approval', True)):
-                name = tool_alias(user_server_alias(item.server_name), str(item.tool.name))
-                interrupt_on[name] = True
-        final_tools = (*base.tools, *tools)
         needs_memory = self._needs_user_memory(base, user_id)
         needs_skills = self._needs_user_skills(base, user_id)
         updates: dict[str, Any] = {

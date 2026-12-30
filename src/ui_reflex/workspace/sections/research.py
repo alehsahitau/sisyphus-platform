@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -29,6 +30,7 @@ __all__ = [
     'load_research',
     'load_result',
     'start_research',
+    'today_research',
 ]
 
 _log = logging.getLogger(__name__)
@@ -57,6 +59,26 @@ _STATUS_TONES: dict[str, str] = {
 
 _CANCELLABLE_STATUSES = frozenset({'queued', 'running'})
 _RESULT_STATUSES = frozenset({'completed', 'degraded'})
+_TODAY_LIMIT = 5
+
+
+async def today_research(container: AppContainer, *, user_id: str, locale: str) -> list[dict[str, str]] | None:
+    """Последние известные статусы без скрытых id и вопросов. None означает отказ чтения."""
+    try:
+        async with asyncio.timeout(2):
+            tasks = await container.list_research_tasks_query.overview(user_id=user_id, limit=RESEARCH_LIST_LIMIT)
+    except Exception as exc:  # noqa: BLE001 - отказ фоновой панели не блокирует основной экран
+        _log.warning('workspace: сводка исследований не прочитана', extra={'error_type': type(exc).__name__})
+        return None
+    prioritized = sorted(tasks, key=lambda task: _status_value(task.status) not in _CANCELLABLE_STATUSES)
+    return [
+        {
+            'title': str(task.title)[:RESEARCH_TITLE_MAX_CHARS],
+            'status_label': _status_label(task.status, locale),
+            'status_tone': _STATUS_TONES.get(_status_value(task.status), 'neutral'),
+        }
+        for task in prioritized[:_TODAY_LIMIT]
+    ]
 
 
 class ResearchStateView(Protocol):

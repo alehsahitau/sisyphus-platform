@@ -24,7 +24,6 @@ def test_product_specs_declare_capabilities_without_subagents() -> None:
     """`assistant` ведёт план и думает; поддержка — read-only без todo и think."""
     assert ASSISTANT_SPEC.capabilities.think is True
     assert ASSISTANT_SPEC.capabilities.todo_list is True
-    assert ASSISTANT_SPEC.capabilities.subagents == ()
 
     assert SUPPORT_ASSISTANT_SPEC.capabilities.think is False
     assert SUPPORT_ASSISTANT_SPEC.capabilities.todo_list is False
@@ -32,7 +31,6 @@ def test_product_specs_declare_capabilities_without_subagents() -> None:
         'search_product_docs',
         'get_run_diagnostics',
     )
-    assert SUPPORT_ASSISTANT_SPEC.capabilities.subagents == ()
 
 
 async def test_agent_registry_passes_bound_checkpointer_and_store_into_build_agent() -> None:

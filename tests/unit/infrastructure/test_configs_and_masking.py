@@ -28,7 +28,6 @@ def test_configs_and_masking_invariants() -> None:
     assert llm_cfg.default_provider in llm_cfg.provider_names()
     assert http_cfg.timeout > 0
     assert agent_cfg.recursion_limit is None  # бюджет шагов вычисляется по графу, а не задаётся константой
-    assert (agent_cfg.subagent_capabilities.model_call_limit or 0) > 0
     assert harness_cfg.enabled is True
 
     dumped = llm_cfg.safe_dump()

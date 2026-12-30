@@ -46,17 +46,95 @@ __all__ = ['_review_content']
 _ASIDE_WIDTH = '285px'
 
 
+#: Подписи технических видов предложений из каталога решений.
+_SECTION_LABELS: tuple[tuple[str, Any], ...] = (
+    ('mcp_tool', t('workspace.decision.kind.mcp_tool')),
+    ('support_issue', t('workspace.decision.kind.support_issue')),
+)
+
+
+def _section_label(item: Any) -> Any:
+    """Человекочитаемый раздел предложения; пустой раздел не подменяется заглушкой."""
+    section = item.get('section', '')
+    return rx.cond(
+        section == '',
+        '',
+        rx.match(section, *_SECTION_LABELS, section),
+    )
+
+
 def _object_label(item: Any) -> Any:
     """Что именно выполняется: внешний инструмент или обращение в поддержку."""
-    return rx.cond(
-        item['kind'] == 'mcp_tool',
-        rx.cond(item['tool'] != '', item['tool'], item['kind_label']),
+    tool_label = rx.cond(item.get('tool', '') != '', item.get('tool', ''), item.get('kind_label', ''))
+    support_label = rx.cond(
+        item.get('issue_title', '') != '',
+        item.get('issue_title', ''),
         rx.cond(
-            (item['kind'] == 'support_issue') & (item['issue_title'] != ''),
-            item['issue_title'],
-            item['kind_label'],
+            item.get('issue_repo', '') != '',
+            item.get('issue_repo', ''),
+            t('workspace.review.object_support_issue'),
         ),
     )
+    return rx.match(
+        item['kind'],
+        ('mcp_tool', tool_label),
+        ('support_issue', support_label),
+        t('workspace.review.object_unknown'),
+    )
+
+
+def _egress_label(item: Any) -> Any:
+    """Нужна ли внешняя передача: неизвестный вид не получает «Не требуется»."""
+    return rx.match(
+        item['kind'],
+        ('mcp_tool', t('workspace.review.scope_egress_required')),
+        ('support_issue', t('workspace.review.scope_egress_required')),
+        t('workspace.review.scope_egress_unknown'),
+    )
+
+
+def _approve_label(item: Any) -> Any:
+    """Подпись кнопки подтверждения по виду предложения."""
+    return rx.match(
+        item['kind'],
+        ('support_issue', t('workspace.review.approve_support')),
+        t('workspace.review.approve_call'),
+    )
+
+
+def _review_hint(item: Any) -> Any:
+    """Подсказка перед подтверждением по виду предложения."""
+    return rx.match(
+        item['kind'],
+        ('support_issue', t('workspace.review.hint_support')),
+        t('workspace.review.hint_action'),
+    )
+
+
+def _support_body(item: Any) -> rx.Component:
+    """Тело обращения в поддержку: текст и метки из каталога подтверждений."""
+    component: rx.Component = rx.vstack(
+        rx.text(t('chat.approval.issue_body'), font_size=TYPE.meta, weight='bold'),
+        text_panel(
+            text=item['after_text'],
+            text_size=TYPE.body_sm,
+            padding=SPACE.gap_md,
+        ),
+        rx.cond(
+            item.get('issue_labels', '') != '',
+            rx.text(
+                t('chat.approval.issue_labels'),
+                ': ',
+                item.get('issue_labels', ''),
+                font_size=TYPE.meta,
+                color=TOKENS.text_muted,
+            ),
+            rx.fragment(),
+        ),
+        spacing='1',
+        width='100%',
+    )
+    return component
 
 
 def _action_body(item: Any) -> rx.Component:
@@ -74,21 +152,7 @@ def _action_body(item: Any) -> rx.Component:
     component: rx.Component = rx.cond(
         item['kind'] == 'mcp_tool',
         fallback,
-        rx.vstack(
-            rx.text(t('chat.approval.issue_body'), font_size=TYPE.meta, weight='bold'),
-            text_panel(
-                text=item['after_text'],
-                text_size=TYPE.body_sm,
-                padding=SPACE.gap_md,
-            ),
-            rx.cond(
-                item['issue_labels'] != '',
-                rx.text(f'{t("chat.approval.issue_labels")}: {item["issue_labels"]}', font_size=TYPE.meta),
-                rx.fragment(),
-            ),
-            spacing='1',
-            width='100%',
-        ),
+        _support_body(item),
     )
     return component
 
@@ -97,19 +161,26 @@ def _review_card(item: Any) -> rx.Component:
     """Карточка проверки: объект, аргументы, основание и действия для одного предложения."""
     conflict = RunsState.review_conflict == item['proposal_id']
     locked = RunsState.deciding | conflict
-    approve_label: Any = rx.cond(
-        item['kind'] == 'support_issue',
-        t('chat.approval.send_issue'),
-        t('workspace.review.approve_call'),
-    )
+    approve_label: Any = _approve_label(item)
+    hint: Any = _review_hint(item)
     card: rx.Component = proposal_card(
         rx.hstack(
             rx.text(_object_label(item), font_size=TYPE.lead, weight='bold', min_width='0', truncate=True),
+            rx.cond(
+                item.get('section', '') != '',
+                rx.text(
+                    _section_label(item),
+                    font_size=TYPE.body_sm,
+                    color=TOKENS.text_muted,
+                    white_space='nowrap',
+                ),
+                rx.fragment(),
+            ),
             rx.spacer(),
             status_badge(item['kind_label'], 'accent'),
             rx.cond(
-                (item['kind'] == 'support_issue') & (item['issue_repo'] != ''),
-                status_badge(item['issue_repo'], 'neutral'),
+                (item['kind'] == 'support_issue') & (item.get('issue_repo', '') != ''),
+                status_badge(item.get('issue_repo', ''), 'neutral'),
                 rx.fragment(),
             ),
             spacing='2',
@@ -152,7 +223,7 @@ def _review_card(item: Any) -> rx.Component:
                 rx.icon('triangle_alert', size=ICONS.md, flex_shrink='0'),
                 rx.vstack(
                     rx.text(t('workspace.review.hint_title'), font_size=TYPE.body_sm, weight='medium'),
-                    rx.text(t('workspace.review.hint_action'), font_size=TYPE.meta),
+                    rx.text(hint, font_size=TYPE.meta),
                     spacing='0',
                     align_items='start',
                 ),
@@ -255,11 +326,7 @@ def _review_scope(item: Any) -> rx.Component:
             _scope_kv(t('workspace.review.scope_object'), _object_label(item)),
             _scope_kv(
                 t('workspace.review.scope_egress'),
-                rx.cond(
-                    item['kind'] == 'mcp_tool',
-                    t('workspace.review.scope_egress_required'),
-                    t('workspace.review.scope_egress_none'),
-                ),
+                _egress_label(item),
             ),
             _scope_kv(t('workspace.review.scope_write'), t('workspace.review.scope_write_after_confirm')),
             spacing='3',

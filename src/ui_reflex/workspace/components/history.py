@@ -216,14 +216,39 @@ def _conversation_row(item: Any) -> rx.Component:
     return component
 
 
+#: Подписи технических видов предложений для строк истории решений.
+_DECISION_SECTION_LABELS: tuple[tuple[str, Any], ...] = (
+    ('mcp_tool', t('workspace.decision.kind.mcp_tool')),
+    ('support_issue', t('workspace.decision.kind.support_issue')),
+)
+
+
+def _decision_section_label(item: Any) -> Any:
+    """Человекочитаемая подпись раздела или вида решения из каталога."""
+    section = item.get('section', '')
+    return rx.cond(
+        section == '',
+        '',
+        rx.match(section, *_DECISION_SECTION_LABELS, section),
+    )
+
+
 def _decision_row(item: Any) -> rx.Component:
     """Строка решения: тип, объект, статус справа и переход в разговор."""
     component: rx.Component = _list_row(
         rx.vstack(
             rx.hstack(
                 status_badge(item['kind_label'], 'neutral'),
-                rx.text(
-                    item['section'], font_size=TYPE.body_sm, weight='medium', color=TOKENS.text_primary, truncate=True
+                rx.cond(
+                    item.get('section', '') != '',
+                    rx.text(
+                        _decision_section_label(item),
+                        font_size=TYPE.body_sm,
+                        weight='medium',
+                        color=TOKENS.text_primary,
+                        truncate=True,
+                    ),
+                    rx.fragment(),
                 ),
                 spacing='2',
                 align='center',

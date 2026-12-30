@@ -387,6 +387,39 @@ def _zone_runs(active: bool) -> rx.Component:
     return component
 
 
+def _research_overview() -> rx.Component:
+    """Работа в фоне доступна через доменный раздел, не через скрытые диалоги."""
+    return rx.cond(
+        (RunsState.research_overview_count > 0) | RunsState.research_overview_failed,
+        _zone_card(
+            section='research',
+            icon='search',
+            title=t('today.research_recent'),
+            count=0,
+            tone='accent',
+            body=rx.vstack(
+                rx.cond(
+                    RunsState.research_overview_failed,
+                    rx.text(t('research.error_load'), role='alert', color=TOKENS.danger_text),
+                    rx.foreach(
+                        RunsState.research_overview,
+                        lambda row: rx.hstack(
+                            rx.text(row['title'], truncate=True, min_width='0', flex='1'),
+                            status_badge(row['status_label'], row['status_tone'], size='1'),
+                            align='center',
+                            width='100%',
+                        ),
+                    ),
+                ),
+                rx.link(t('today.research_all'), href=section_route('research')),
+                width='100%',
+                spacing='2',
+            ),
+        ),
+        rx.fragment(),
+    )
+
+
 def _activity_block() -> rx.Component:
     """Активность одним компактным блоком: идущие запуски и последние результаты.
 
@@ -416,6 +449,7 @@ def _activity_block() -> rx.Component:
                 ),
             ),
         ),
+        _research_overview(),
         _zone_card(
             section='finished',
             icon='circle-check',
@@ -598,6 +632,9 @@ def _today_run_row(item: Any) -> rx.Component:
         rx.vstack(
             rx.hstack(
                 rx.text(_run_title(item), font_size=TYPE.body, weight='medium', truncate=True, min_width='0'),
+                rx.cond(
+                    item.get('is_scheduled', '0') == '1', status_badge(t('today.scheduled_run'), 'neutral', size='1')
+                ),
                 status_badge(item['status_label'], item['status_tone'], size='1'),
                 spacing='2',
                 align='center',

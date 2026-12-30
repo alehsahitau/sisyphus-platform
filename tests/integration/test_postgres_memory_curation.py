@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -170,11 +171,27 @@ async def _seed_message(
     role: str,
     content: str,
     message_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     async with pool.connection() as conn, conn.cursor() as cur:
+        if metadata is None:
+            await cur.execute(
+                'INSERT INTO app.messages (conversation_id, message_id, run_id, role, content) '
+                'VALUES (%s, %s, %s, %s, %s)',
+                (conversation_id, message_id or f'{run_id}-{role}-{uuid4().hex[:6]}', run_id, role, content),
+            )
+            return
         await cur.execute(
-            'INSERT INTO app.messages (conversation_id, message_id, run_id, role, content) VALUES (%s, %s, %s, %s, %s)',
-            (conversation_id, message_id or f'{run_id}-{role}-{uuid4().hex[:6]}', run_id, role, content),
+            'INSERT INTO app.messages (conversation_id, message_id, run_id, role, content, metadata) '
+            'VALUES (%s, %s, %s, %s, %s, %s::jsonb)',
+            (
+                conversation_id,
+                message_id or f'{run_id}-{role}-{uuid4().hex[:6]}',
+                run_id,
+                role,
+                content,
+                json.dumps(metadata),
+            ),
         )
 
 
@@ -234,6 +251,14 @@ def test_due_users_and_run_window_exclude_research_deleted_and_paused(
             )
             await _seed_message(
                 pool, conversation_id=f'{due_user}-conv', run_id=f'{due_user}-run', role='assistant', content='Принял'
+            )
+            await _seed_message(
+                pool,
+                conversation_id=f'{due_user}-conv',
+                run_id=f'{due_user}-run',
+                role='user',
+                content='Служебный вход продолжения',
+                metadata={'origin': 'subagent_followup'},
             )
 
             await _seed_conversation(pool, user_id=research_user, conversation_id=f'{research_user}-conv')

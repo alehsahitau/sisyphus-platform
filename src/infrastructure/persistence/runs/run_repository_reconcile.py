@@ -40,7 +40,8 @@ class _RunReconcileMixin:
         """Вернуть просроченный `running` в очередь или прервать после лимита.
 
         Первый обрыв с непотраченной checkpoint-попыткой продолжается из
-        checkpoint: `accepted` + маркер в `resume_payload`, вход не нужен.
+        checkpoint: `accepted` + маркер в `resume_payload`, вход (`prompt`,
+        `secret_refs`) сохраняется до терминала.
         `resume_count` отделён от `attempt`: HITL-resume после падения тоже
         получает ровно одну checkpoint-попытку, а решения в `resume_payload`
         сохраняются. Терминальные переходы (`interrupted`, `failed`) пишут
@@ -149,9 +150,8 @@ class _RunReconcileMixin:
                     error_message='Входной ход запуска не сохранился: повторите запрос.',
                     now=now,
                 )
-            changed_ids = [*retryable_ids, *interrupted_ids]
-            if changed_ids:
-                await cur.execute('DELETE FROM app.run_inputs WHERE run_id = ANY(%s)', (changed_ids,))
+            if interrupted_ids:
+                await cur.execute('DELETE FROM app.run_inputs WHERE run_id = ANY(%s)', (interrupted_ids,))
             terminal_ids = [*interrupted_ids, *stale_inputs]
             if terminal_ids:
                 await cur.execute(

@@ -53,11 +53,29 @@ from src.application.speculative_fork.adjudicator_service import ForkAdjudicator
 from src.application.speculative_fork.advisor import ForkAdvisorService
 from src.application.speculative_fork.queries import GetForkGroupQuery, ListForkGroupsQuery
 from src.application.speculative_fork.start import StartSpeculativeForkUseCase
+from src.application.subagent_tasks import (
+    CancelSubagentTaskUseCase,
+    DispatchPendingGenerationUseCase,
+    GetSubagentTaskQuery,
+    GetSubagentTaskResultQuery,
+    ListSubagentTasksQuery,
+    SettleSubagentTaskUseCase,
+    StartSubagentTaskUseCase,
+    SubagentTaskProgressService,
+    SubagentTaskSettings,
+    SubagentTaskSweepUseCase,
+    UpdateSubagentTaskUseCase,
+    WakeParentUseCase,
+)
+from src.bootstrap.factories.subagent_tasks import build_parent_delivery_adapter
 from src.bootstrap.tools.tool_catalog import TOOL_CRITICALITY, side_effect_tool_names
-from src.infrastructure.agent_runtime import RegistryRunExecutor
+from src.infrastructure.agent_runtime import RegistryRunExecutor, SubagentTaskRepositoryScopeResolver
 from src.infrastructure.agent_runtime.file_memory_context import build_file_memory_context_provider
+from src.infrastructure.agent_runtime.subagent_observability import OpenTelemetrySubagentTelemetry
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from src.agent_core.registry import AgentRegistry
     from src.application.approvals.ports import ProposalDecisionUnitOfWorkPort, ProposalRepositoryPort
     from src.application.approvals.proposal_service import ProposalService
@@ -65,11 +83,14 @@ if TYPE_CHECKING:
     from src.application.citations import CitationVerifierPort
     from src.application.conversations.history import ConversationHistoryService
     from src.application.conversations.ports import ConversationRepositoryPort
+    from src.application.goals.ports import GoalRepositoryPort
+    from src.application.goals.progress import GoalProgressService
     from src.application.identity.ports import AccountDataPort
     from src.application.identity.selection import ResolveAgentSelectionUseCase
     from src.application.llm.service import UserLLMProviderService
     from src.application.mcp.service import UserMCPService
     from src.application.memory_workspace.service import MemoryWorkspaceService
+    from src.application.notifications.service import NotificationService
     from src.application.runs.ports import (
         GearshiftResolverPort,
         RunEventStorePort,
@@ -88,6 +109,13 @@ if TYPE_CHECKING:
         ForkAdvisorPort,
         ForkGroupRepositoryPort,
     )
+    from src.application.subagent_tasks.ports import (
+        SubagentBudgetGuardPort,
+        SubagentFollowupAuthorizerPort,
+        SubagentParentDeliveryPort,
+        SubagentTaskRepositoryPort,
+    )
+    from src.infrastructure.agent_runtime.task_workspace import SubagentTaskScopeResolverPort
     from src.infrastructure.config import RunExecutionConfig
 
 
@@ -129,6 +157,16 @@ class RunStackDeps:
     fork_adjudicator: BranchAdjudicatorPort | None = None
     speculative_fork_enabled: bool = False
     citation_verifier: CitationVerifierPort | None = None
+    subagent_tasks: SubagentTaskRepositoryPort | None = None
+    subagent_settings: SubagentTaskSettings | None = None
+    goals: GoalRepositoryPort | None = None
+    notifications: NotificationService | None = None
+    goal_progress: GoalProgressService | None = None
+    parent_deliveries: SubagentParentDeliveryPort | None = None
+    subagent_authorizer: SubagentFollowupAuthorizerPort | None = None
+    subagent_budget_guard: SubagentBudgetGuardPort | None = None
+    task_scope_resolver: SubagentTaskScopeResolverPort | None = None
+    task_workspace_dir: str = '/workspace'
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,9 +202,43 @@ class RunStack:
     fork_adjudicator_service: ForkAdjudicatorService | None = None
     gearshift_resolver: GearshiftResolverPort | None = None
     autonomy_hitl_service: AutonomyHitlService | None = None
+    start_subagent_task_use_case: StartSubagentTaskUseCase | None = None
+    update_subagent_task_use_case: UpdateSubagentTaskUseCase | None = None
+    cancel_subagent_task_use_case: CancelSubagentTaskUseCase | None = None
+    list_subagent_tasks_query: ListSubagentTasksQuery | None = None
+    get_subagent_task_query: GetSubagentTaskQuery | None = None
+    get_subagent_task_result_query: GetSubagentTaskResultQuery | None = None
+    subagent_task_sweep: SubagentTaskSweepUseCase | None = None
 
 
-def build_run_stack(deps: RunStackDeps) -> RunStack:
+class _RegistrySubagentFollowupAuthorizer:
+    """Повторная проверка агента и модели перед continuation-запуском."""
+
+    def __init__(self, *, registry: AgentRegistry, llm_providers: UserLLMProviderService | None) -> None:
+        self._registry = registry
+        self._llm_providers = llm_providers
+
+    async def authorize(self, *, user_id: str, agent_id: str, provider: str, model: str) -> bool:
+        """Разрешить продолжение только для существующего пользовательского агента и модели."""
+        try:
+            spec = self._registry.get_spec(agent_id)
+        except Exception:  # noqa: BLE001 - неизвестный агент не должен будить родителя
+            return False
+        if bool(spec.metadata.get('system_only')):
+            return False
+        if spec.allowed_roles and not ({'user', 'admin'} & {str(role).lower() for role in spec.allowed_roles}):
+            return False
+        if provider and model and self._llm_providers is not None:
+            try:
+                options = await self._llm_providers.catalog(user_id=user_id)
+            except Exception:  # noqa: BLE001 - недоступный каталог моделей не будит родителя
+                return False
+            if f'{provider}:{model}' not in {item.id for item in options}:
+                return False
+        return True
+
+
+def build_run_stack(deps: RunStackDeps) -> RunStack:  # noqa: PLR0915 - композиция run-стека
     """Собрать run-стек один раз на выбранных адаптерах."""
     coordinator = RunCoordinator(
         runs=deps.run_repository,
@@ -175,6 +247,9 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         persist_deltas=deps.worker_mode,
         finalizer=deps.finalizer,
     )
+    task_scope_resolver = deps.task_scope_resolver
+    if task_scope_resolver is None and deps.subagent_tasks is not None:
+        task_scope_resolver = SubagentTaskRepositoryScopeResolver(tasks=deps.subagent_tasks)
     executor = RegistryRunExecutor(
         registry=deps.registry,
         proposals=deps.proposal_service,
@@ -185,6 +260,8 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         side_effect_tools=side_effect_tool_names(),
         secrets=deps.secrets,
         citation_verifier=deps.citation_verifier,
+        task_scope_resolver=task_scope_resolver,
+        task_workspace_dir=deps.task_workspace_dir,
     )
     accept = AcceptTurnUseCase(
         selection=deps.selection,
@@ -226,6 +303,121 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         runs=coordinator,
     )
     cancel = CancelRunUseCase(runs=coordinator, proposals=deps.proposals)
+    terminal_hooks: tuple[RunTerminalHookPort, ...] = deps.terminal_hooks
+    sweep_subagent_tasks: Callable[[], Awaitable[int]] | None = None
+    start_subagent: StartSubagentTaskUseCase | None = None
+    update_subagent: UpdateSubagentTaskUseCase | None = None
+    cancel_subagent: CancelSubagentTaskUseCase | None = None
+    list_subagent_tasks: ListSubagentTasksQuery | None = None
+    get_subagent_task: GetSubagentTaskQuery | None = None
+    get_subagent_task_result: GetSubagentTaskResultQuery | None = None
+    subagent_sweep: SubagentTaskSweepUseCase | None = None
+    subagent_settings = deps.subagent_settings or SubagentTaskSettings()
+    subagent_telemetry = OpenTelemetrySubagentTelemetry()
+    if deps.subagent_tasks is not None:
+        dispatch_subagent = DispatchPendingGenerationUseCase(
+            unit_of_work=deps.turn_accept_uow,
+            runs=coordinator,
+            subagent_tasks=deps.subagent_tasks,
+            history=deps.history,
+            secrets=deps.secrets,
+            settings=subagent_settings,
+            budget_guard=deps.subagent_budget_guard,
+            telemetry=subagent_telemetry,
+        )
+        wake_parent = WakeParentUseCase(
+            unit_of_work=deps.turn_accept_uow,
+            runs=coordinator,
+            subagent_tasks=deps.subagent_tasks,
+            conversations=deps.conversations,
+            goals=deps.goals,
+            notifications=deps.notifications,
+            settings=subagent_settings,
+            parent_deliveries=deps.parent_deliveries
+            or build_parent_delivery_adapter(
+                checkpointer=deps.registry.default_checkpointer,
+                conversations=deps.conversations,
+            ),
+            authorizer=deps.subagent_authorizer
+            or _RegistrySubagentFollowupAuthorizer(registry=deps.registry, llm_providers=deps.llm_providers),
+            history=deps.history,
+            secrets=deps.secrets,
+            telemetry=subagent_telemetry,
+        )
+        settle_subagent = SettleSubagentTaskUseCase(
+            subagent_tasks=deps.subagent_tasks,
+            runs=deps.run_repository,
+            dispatch=dispatch_subagent,
+            wake=wake_parent,
+            conversations=deps.conversations,
+            events=deps.run_events,
+            cancel_run=cancel,
+            telemetry=subagent_telemetry,
+        )
+        cancel_subagent = CancelSubagentTaskUseCase(
+            unit_of_work=deps.turn_accept_uow,
+            subagent_tasks=deps.subagent_tasks,
+            cancel_run=cancel,
+            settle=settle_subagent,
+        )
+        start_subagent = StartSubagentTaskUseCase(
+            unit_of_work=deps.turn_accept_uow,
+            runs=coordinator,
+            dispatch=dispatch_subagent,
+            subagent_tasks=deps.subagent_tasks,
+            history=deps.history,
+            secrets=deps.secrets,
+            settings=subagent_settings,
+            budget_guard=deps.subagent_budget_guard,
+            telemetry=subagent_telemetry,
+        )
+        update_subagent = UpdateSubagentTaskUseCase(
+            unit_of_work=deps.turn_accept_uow,
+            dispatch=dispatch_subagent,
+            subagent_tasks=deps.subagent_tasks,
+            cancel_run=cancel,
+            settings=subagent_settings,
+        )
+        subagent_progress = SubagentTaskProgressService(
+            settle=settle_subagent,
+            subagent_tasks=deps.subagent_tasks,
+            goal_progress=deps.goal_progress,
+        )
+        subagent_sweep = SubagentTaskSweepUseCase(
+            subagent_tasks=deps.subagent_tasks,
+            runs=deps.run_repository,
+            settle=settle_subagent,
+            dispatch=dispatch_subagent,
+            wake=wake_parent,
+            cancel_task=cancel_subagent,
+            cancel_run=cancel,
+            conversations=deps.conversations,
+            goals=deps.goals,
+            goal_progress=deps.goal_progress,
+            events=deps.run_events,
+            batch_size=100,
+            telemetry=subagent_telemetry,
+        )
+        list_subagent_tasks = ListSubagentTasksQuery(
+            subagent_tasks=deps.subagent_tasks,
+            runs=deps.run_repository,
+        )
+        get_subagent_task = GetSubagentTaskQuery(
+            subagent_tasks=deps.subagent_tasks,
+            conversations=deps.conversations,
+            runs=deps.run_repository,
+            events=deps.run_events,
+            settings=subagent_settings,
+        )
+        get_subagent_task_result = GetSubagentTaskResultQuery(
+            subagent_tasks=deps.subagent_tasks,
+            conversations=deps.conversations,
+            runs=deps.run_repository,
+            events=deps.run_events,
+            settings=subagent_settings,
+        )
+        terminal_hooks = (*terminal_hooks, subagent_progress)
+        sweep_subagent_tasks = subagent_sweep.execute
     enqueue_message = EnqueueRunMessageUseCase(
         runs=coordinator,
         queue=deps.run_messages,
@@ -328,14 +520,18 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
             claim_batch=deps.run_config.worker_claim_batch,
             max_concurrent_runs=deps.run_config.worker_max_concurrent_runs,
             max_active_runs_per_user=deps.run_config.worker_max_active_runs_per_user,
+            max_running_subagent=subagent_settings.max_running_subagent_per_user,
+            background_worker_slots=subagent_settings.background_worker_slots,
+            background_age_boost_after_sec=subagent_settings.background_age_boost_after_sec,
             drain_timeout=deps.run_config.worker_drain_seconds,
             delta_flush_interval=deps.run_config.worker_delta_flush_ms / 1000.0,
             proposals=deps.proposals,
             history=deps.history,
             expire_stale=expire.execute,
             sweep_deleted=deps.sweep_deleted,
+            sweep_subagent_tasks=sweep_subagent_tasks,
             tombstones=deps.tombstones,
-            terminal_hooks=deps.terminal_hooks,
+            terminal_hooks=terminal_hooks,
             reconcile_goals=deps.reconcile_goals,
             flush_tracing=flush_tracing,
             run_messages=deps.run_messages,
@@ -378,6 +574,13 @@ def build_run_stack(deps: RunStackDeps) -> RunStack:
         adopt_speculative_branch_use_case=adopt_speculative_branch,
         gearshift_resolver=deps.gearshift_resolver,
         autonomy_hitl_service=autonomy_hitl,
+        start_subagent_task_use_case=start_subagent,
+        update_subagent_task_use_case=update_subagent,
+        cancel_subagent_task_use_case=cancel_subagent,
+        list_subagent_tasks_query=list_subagent_tasks,
+        get_subagent_task_query=get_subagent_task,
+        get_subagent_task_result_query=get_subagent_task_result,
+        subagent_task_sweep=subagent_sweep,
     )
 
 

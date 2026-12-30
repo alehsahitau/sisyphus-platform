@@ -112,6 +112,8 @@ class NotificationService:
             resolved_id = f'skill-proposal-{artifact}'
         elif kind is NotificationKind.SKILL_AUTO_APPLIED:
             resolved_id = f'skill-auto-applied-{artifact}'
+        elif kind is NotificationKind.SUBAGENT_TASK_READY:
+            resolved_id = f'subagent-task-ready-{artifact}'
         else:
             resolved_id = self._id_factory()
         notification_id = resolved_id

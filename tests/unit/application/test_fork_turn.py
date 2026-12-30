@@ -26,6 +26,7 @@ from src.agent_core.agents import AgentCapabilities, AgentSpec
 from src.agent_core.registry import AgentRegistry
 from src.application.conversations.dto import (
     CONVERSATION_KIND_CHAT,
+    SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP,
     ConversationForkView,
     ConversationRecord,
     MessageRecord,
@@ -280,6 +281,7 @@ async def _append(
     role: str,
     content: str,
     caveat: str = '',
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     await conversations.append(
         MessageRecord(
@@ -289,6 +291,7 @@ async def _append(
             role=cast('Any', role),
             content=content,
             caveat=caveat,
+            metadata=metadata or {},
             created_at=_NOW,
         ),
         now=_NOW,
@@ -1013,6 +1016,132 @@ async def test_rewrite_creates_branch_before_last_user_message_without_mutating_
         message_count=2,
         created_at=_NOW,
     )
+
+
+async def test_fork_excludes_system_origin_input_and_does_not_mutate_source() -> None:
+    """Fork копирует ответ продолжения, но не служебный вход и не меняет источник."""
+    stack = _stack(ids=['fork-followup'])
+    await stack.conversations.upsert(
+        ConversationRecord(
+            conversation_id=_SOURCE_CONV,
+            user_id=_USER,
+            thread_id=_SOURCE_CONV,
+            agent_id=_AGENT,
+            title='Разговор с продолжением',
+            created_at=_NOW,
+            updated_at=_NOW,
+        ),
+        now=_NOW,
+    )
+    await _append(
+        stack.conversations,
+        conversation_id=_SOURCE_CONV,
+        message_id='m1',
+        run_id='run-first',
+        role='user',
+        content='Первый вопрос',
+    )
+    await _append(
+        stack.conversations,
+        conversation_id=_SOURCE_CONV,
+        message_id='m2',
+        run_id='run-first',
+        role='assistant',
+        content='Первый ответ',
+    )
+    await _append(
+        stack.conversations,
+        conversation_id=_SOURCE_CONV,
+        message_id='m3-hidden',
+        run_id='run-followup',
+        role='user',
+        content='Служебный вход продолжения',
+        metadata={'origin': SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP},
+    )
+    await _append(
+        stack.conversations,
+        conversation_id=_SOURCE_CONV,
+        message_id='m4',
+        run_id='run-followup',
+        role='assistant',
+        content='Ответ продолжения',
+    )
+    raw_before = tuple(stack.conversations._messages[_SOURCE_CONV])
+
+    record = await stack.use_case.execute(_command(source_run_id='run-followup', idempotency_key='fork-followup'))
+
+    fork = await stack.conversations.get_fork(record.conversation_id)
+    assert fork is not None
+    assert fork.context_messages == (
+        ('user', 'Первый вопрос'),
+        ('assistant', 'Первый ответ'),
+        ('assistant', 'Ответ продолжения'),
+    )
+    branch_messages = await stack.conversations.list_messages(record.conversation_id, limit=10)
+    assert 'Служебный вход продолжения' not in [message.content for message in branch_messages]
+    assert tuple(stack.conversations._messages[_SOURCE_CONV]) == raw_before
+    assert [item.role for item in await stack.conversations.list_messages(_SOURCE_CONV, limit=10)] == [
+        'user',
+        'assistant',
+        'assistant',
+    ]
+
+
+async def test_rewrite_does_not_target_system_origin_input() -> None:
+    """Служебный вход не становится целью rewrite и не попадает в контекст ветки."""
+    stack = _stack(ids=['rewrite-followup', 'rewrite-hidden-target'])
+    await stack.conversations.upsert(
+        ConversationRecord(
+            conversation_id=_SOURCE_CONV,
+            user_id=_USER,
+            thread_id=_SOURCE_CONV,
+            agent_id=_AGENT,
+            title='Разговор с продолжением',
+            created_at=_NOW,
+            updated_at=_NOW,
+        ),
+        now=_NOW,
+    )
+    await _append(
+        stack.conversations,
+        conversation_id=_SOURCE_CONV,
+        message_id='m1',
+        run_id=_SOURCE_RUN,
+        role='user',
+        content='Второй вопрос',
+    )
+    await _append(
+        stack.conversations,
+        conversation_id=_SOURCE_CONV,
+        message_id='m2',
+        run_id=_SOURCE_RUN,
+        role='assistant',
+        content='Второй ответ',
+    )
+    await _append(
+        stack.conversations,
+        conversation_id=_SOURCE_CONV,
+        message_id='m3-hidden',
+        run_id='run-followup',
+        role='user',
+        content='Служебный вход продолжения',
+        metadata={'origin': SYSTEM_ORIGIN_SUBAGENT_FOLLOWUP},
+    )
+    await _seed_run(stack.runs, run_id=_SOURCE_RUN)
+    raw_before = tuple(stack.conversations._messages[_SOURCE_CONV])
+
+    record = await stack.use_case.execute(_rewrite_command(idempotency_key='rewrite-followup'))
+
+    fork = await stack.conversations.get_fork(record.conversation_id)
+    assert fork is not None
+    assert fork.source_excerpt == fork_source_excerpt('Второй вопрос')
+    assert fork.context_messages == ()
+    assert tuple(stack.conversations._messages[_SOURCE_CONV]) == raw_before
+
+    with pytest.raises(VersionConflictError):
+        await stack.use_case.execute(
+            _rewrite_command(source_run_id='run-followup', idempotency_key='rewrite-hidden-target')
+        )
 
 
 async def test_rewrite_first_turn_has_empty_context() -> None:

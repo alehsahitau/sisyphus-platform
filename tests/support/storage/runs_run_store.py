@@ -16,6 +16,10 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
+from src.application.conversations.visibility import (
+    BACKGROUND_EXECUTION_CLASSES,
+    USER_RUN_LIST_EXCLUDED_CLASSES,
+)
 from src.application.errors import (
     AccountDeletedError,
     BusyError,
@@ -37,6 +41,8 @@ from src.application.runs.policy import (
     BUSY_CONVERSATION_MESSAGE,
     CHECKPOINT_RESUME_LIMIT,
     CHECKPOINT_RESUME_MARKER,
+    CLAIM_INTERACTIVE_CLASSES,
+    DEFAULT_BACKGROUND_AGE_BOOST_AFTER_SEC,
     STALE_INPUT_AFTER,
     terminal_payload,
 )
@@ -87,6 +93,28 @@ _EPOCH = datetime.min.replace(tzinfo=UTC)
 def _created_key(run: RunRecord) -> tuple[bool, datetime, str]:
     """Ключ «свежий сверху», повторяющий `ORDER BY created_at DESC, run_id DESC`."""
     return (run.created_at is not None, run.created_at or _EPOCH, run.run_id)
+
+
+def _claim_priority_key(
+    run: RunRecord,
+    *,
+    now: datetime,
+    background_age_boost_after_sec: float,
+) -> tuple[int, datetime, str]:
+    """Ключ приоритета claim-очереди: HITL → aged фон → интерактив → прочие → фон."""
+    is_background = run.execution_class in BACKGROUND_EXECUTION_CLASSES
+    created_at = run.created_at or _EPOCH
+    if run.resume_payload is not None:
+        priority = 0
+    elif is_background and created_at < now - timedelta(seconds=max(float(background_age_boost_after_sec), 0.0)):
+        priority = 1
+    elif run.execution_class in CLAIM_INTERACTIVE_CLASSES:
+        priority = 2
+    elif is_background:
+        priority = 4
+    else:
+        priority = 3
+    return (priority, created_at, run.run_id)
 
 
 class InMemoryRunRepository:
@@ -356,7 +384,7 @@ class InMemoryRunRepository:
         runs = [
             run
             for run in self._runs.values()
-            if run.user_id == user_id and run.execution_class not in {'research', 'speculative_fork'}
+            if run.user_id == user_id and run.execution_class not in USER_RUN_LIST_EXCLUDED_CLASSES
         ]
         runs.sort(key=_created_key, reverse=True)
         return tuple(runs[: max(0, limit)])
@@ -424,14 +452,12 @@ class InMemoryRunRepository:
         return tuple(run for _, run in rows[: max(0, limit)])
 
     async def delete_stale_inputs(self, *, cutoff: datetime, limit: int) -> int:
-        """Удалить входы незавершённых запусков старше `cutoff`."""
+        """Удалить входы терминальных запусков старше `cutoff`."""
         async with self._lock:
             stale = [
                 run_id
-                for run_id, created_at in self._input_times.items()
-                if created_at <= cutoff
-                and run_id in self._runs
-                and self._runs[run_id].status in {RunStatus.ACCEPTED, RunStatus.RUNNING, RunStatus.AWAITING_DECISION}
+                for run_id, created_at in sorted(self._input_times.items(), key=lambda item: item[1])
+                if created_at <= cutoff and run_id in self._runs and self._runs[run_id].is_terminal
             ][: max(0, limit)]
             for run_id in stale:
                 self._inputs.pop(run_id, None)
@@ -445,26 +471,80 @@ class InMemoryRunRepository:
         now: datetime,
         limit: int,
         max_active_per_user: int | None = None,
+        max_running_subagent: int | None = None,
+        background_age_boost_after_sec: float = DEFAULT_BACKGROUND_AGE_BOOST_AFTER_SEC,
+        max_background_candidates: int | None = None,
+        prefer_foreground: bool = False,
     ) -> list[str]:
-        """Вернуть `accepted` с входом/resume-payload в порядке создания.
+        """Вернуть `accepted` с входом/resume-payload по приоритету claim-очереди.
 
         `running` с истёкшим lease намеренно не отдаётся: повторный `astream(prompt)`
         добавил бы второй user-turn в тот же thread. Такие запуски переводит в
         `interrupted` периодический `reconcile_stale`.
         """
         per_user_limit = max_active_per_user if max_active_per_user and max_active_per_user > 0 else None
+        background_limit = max_running_subagent if max_running_subagent and max_running_subagent > 0 else None
+        bg_cap = None if max_background_candidates is None else max(0, int(max_background_candidates))
         async with self._lock:
-            active = self._active_count_by_user()
+            foreground_active = self._foreground_active_by_user()
+            background_running = self._background_running_count()
             candidates = [
                 run
                 for run in self._runs.values()
                 # `accepted` без входа ещё не готов: UI мог не успеть сохранить `app.run_inputs` между accept и claim.
                 if run.status is RunStatus.ACCEPTED
                 and (run.resume_payload is not None or run.run_id in self._inputs)
-                and (per_user_limit is None or active.get(run.user_id, 0) < per_user_limit)
+                and (
+                    run.execution_class in BACKGROUND_EXECUTION_CLASSES
+                    or per_user_limit is None
+                    or foreground_active.get(run.user_id, 0) < per_user_limit
+                )
             ]
-        candidates.sort(key=_created_key)
-        return [run.run_id for run in candidates[: max(0, limit)]]
+        if prefer_foreground and any(run.execution_class not in BACKGROUND_EXECUTION_CLASSES for run in candidates):
+            candidates = [run for run in candidates if run.execution_class not in BACKGROUND_EXECUTION_CLASSES]
+        candidates.sort(
+            key=lambda run: _claim_priority_key(
+                run,
+                now=now,
+                background_age_boost_after_sec=background_age_boost_after_sec,
+            )
+        )
+        remaining = None if background_limit is None else max(0, background_limit - background_running)
+        selected: list[str] = []
+        background_selected = 0
+        for run in candidates:
+            if len(selected) >= max(0, limit):
+                break
+            if run.execution_class in BACKGROUND_EXECUTION_CLASSES:
+                if remaining is not None and background_selected >= remaining:
+                    continue
+                if bg_cap is not None and background_selected >= bg_cap:
+                    continue
+                background_selected += 1
+            selected.append(run.run_id)
+        return selected
+
+    def _foreground_active_by_user(self, *, exclude: str | None = None) -> dict[str, int]:
+        """Посчитать `running` не-фоновые запуски по владельцам."""
+        counts: dict[str, int] = {}
+        for run in self._runs.values():
+            if (
+                run.status is RunStatus.RUNNING
+                and run.run_id != exclude
+                and run.execution_class not in BACKGROUND_EXECUTION_CLASSES
+            ):
+                counts[run.user_id] = counts.get(run.user_id, 0) + 1
+        return counts
+
+    def _background_running_count(self, *, exclude: str | None = None) -> int:
+        """Посчитать все `running` фоновые запуски (глобальная квота)."""
+        return sum(
+            1
+            for run in self._runs.values()
+            if run.status is RunStatus.RUNNING
+            and run.run_id != exclude
+            and run.execution_class in BACKGROUND_EXECUTION_CLASSES
+        )
 
     def _active_count_by_user(self, *, exclude: str | None = None) -> dict[str, int]:
         """Посчитать `running`-запуски по владельцам (для лимита параллелизма)."""
@@ -527,6 +607,7 @@ class InMemoryRunRepository:
         lease_seconds: float,
         now: datetime,
         max_active_per_user: int | None = None,
+        max_running_subagent: int | None = None,
     ) -> RunRecord | None:
         """Захватить запуск: `accepted` или истёкший lease → `running` + новый lease."""
         async with self._lock:
@@ -537,10 +618,15 @@ class InMemoryRunRepository:
             if lease_alive:
                 return None
             # Повторный claim собственного запуска не должен упираться в свой же счётчик.
-            limit = max_active_per_user if max_active_per_user and max_active_per_user > 0 else None
-            active = self._active_count_by_user(exclude=run_id).get(run.user_id, 0)
-            if limit is not None and active >= limit:
-                return None
+            if run.execution_class in BACKGROUND_EXECUTION_CLASSES:
+                background_limit = max_running_subagent if max_running_subagent and max_running_subagent > 0 else None
+                if background_limit is not None and self._background_running_count(exclude=run_id) >= background_limit:
+                    return None
+            else:
+                limit = max_active_per_user if max_active_per_user and max_active_per_user > 0 else None
+                active = self._foreground_active_by_user(exclude=run_id).get(run.user_id, 0)
+                if limit is not None and active >= limit:
+                    return None
             updated = _replace(
                 run,
                 status=RunStatus.RUNNING,
@@ -777,7 +863,9 @@ class InMemoryRunRepository:
                     error_code='lease_expired',
                     error_message='Исполнение прервано: worker не подтвердил lease.',
                 )
-            self._inputs.pop(run_id, None)
+                self._inputs.pop(run_id, None)
+                self._input_times.pop(run_id, None)
+                self._secret_refs.pop(run_id, None)
             restored += 1
         return restored
 
@@ -849,6 +937,8 @@ class InMemoryRunRepository:
         for run_id, run in tuple(self._runs.items()):
             if run.is_terminal:
                 self._inputs.pop(run_id, None)
+                self._input_times.pop(run_id, None)
+                self._secret_refs.pop(run_id, None)
 
 
 class InMemoryRunEventStore:

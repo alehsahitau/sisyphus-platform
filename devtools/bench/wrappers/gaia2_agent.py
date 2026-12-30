@@ -107,7 +107,6 @@ async def _build_gaia2_handle(*, model: Any, env: Gaia2Environment, options: Gai
             filesystem_mode='none',
             allow_shell_execute=False,
             allow_user_mcp=False,
-            general_purpose_subagent=False,
             model_call_limit=25,
             tool_call_limit=40,
             interrupt_on={},

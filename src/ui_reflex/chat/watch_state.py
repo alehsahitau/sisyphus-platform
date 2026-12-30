@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from src.application.errors import ApplicationError
 from src.application.events import RunStatus
+from src.application.shared.query_limits import MAX_EVENT_PAGE
 from src.infrastructure.logging import get_logger
 from src.ui_reflex.chat import feedback as chat_feedback, fork_groups as chat_fork_groups, hitl as chat_hitl
+from src.ui_reflex.chat.composer_guards import retry_block_reason
 from src.ui_reflex.chat.follow import BUSY_STATUSES
 from src.ui_reflex.chat.history_rows import history_message_row
 from src.ui_reflex.chat.watcher import CONNECTED
@@ -33,6 +35,7 @@ __all__ = [
     'restore_terminal_view',
     'resume_stream',
     'retry_turn',
+    'run_activity_events',
     'stop_watcher',
     'sync_pending_cards',
 ]
@@ -114,7 +117,11 @@ async def reload_history_messages(state: Any, container: Any, *, user_id: str) -
         user_id=user_id,
         conversation_id=conversation_id,
     )
-    page_rows = [history_message_row(item, rating=str(ratings.get(item.run_id, 0))) for item in page.messages]
+    page_rows = [
+        history_message_row(item, rating=str(ratings.get(item.run_id, 0)))
+        for item in page.messages
+        if not item.is_system_origin
+    ]
     # Исходы ходов (отмена/ошибка) не хранятся в app.messages: переносим их из
     # уже показанной ленты, чтобы перечитывание истории не теряло строку статуса.
     local_outcomes = {
@@ -290,19 +297,46 @@ async def attach_run(state: Any, container: Any, *, user_id: str, run_id: str) -
     return outcome
 
 
+#: Сколько страниц журнала дочитывать при восстановлении шагов после reload.
+#: Предел ограничивает объём чтения: старые ходы остаются за «Историей».
+_HYDRATION_MAX_PAGES = 5
+
+
+async def run_activity_events(query: Any, *, run_id: str, user_id: str) -> list[Any]:
+    """Дочитать журнал одного запуска постранично, не выгружая всю историю."""
+    events: list[Any] = []
+    cursor = -1
+    for _ in range(_HYDRATION_MAX_PAGES):
+        page = await query.execute(run_id=run_id, actor_user_id=user_id, after_seq=cursor, limit=MAX_EVENT_PAGE)
+        events.extend(page.events)
+        if not page.events or page.next_seq <= cursor:
+            break
+        cursor = page.next_seq
+        if cursor >= page.run.last_seq:
+            break
+    return events
+
+
 async def retry_turn(state: Any, run_id: str) -> Any:
     """Повторить ход: отправить тот же текст реплики новым запуском."""
     if state._run_id and state.status in BUSY_STATUSES:
         return
-    prompt = next(
+    source = next(
         (
-            str(item.get('text') or '')
+            item
             for item in reversed(state._messages)
             if item.get('role') == 'user' and str(item.get('run_id') or '') == run_id
         ),
-        '',
+        None,
     )
+    if source is None:
+        return
+    prompt = str(source.get('text') or '')
     if not prompt:
+        return
+    block_key = retry_block_reason(state, source)
+    if block_key:
+        state._notify(resolve(block_key, state.locale), 'info')
         return
     async for event in state._send_prompt(prompt):
         yield event
@@ -329,6 +363,8 @@ def restore_terminal_view(state: Any, terminal: Any) -> None:
     if text:
         state._notify(text, kind)
     view = state._view()
+    context = payload.get('context')
+    view.context_snapshot = dict(context) if isinstance(context, dict) else {}
     if state.status in {RunStatus.CANCELLED.value, RunStatus.FAILED.value, RunStatus.INTERRUPTED.value}:
         detail = '' if state.status == RunStatus.CANCELLED.value else text
         view.record_terminal_outcome(state.status, detail, run_id=run.run_id)

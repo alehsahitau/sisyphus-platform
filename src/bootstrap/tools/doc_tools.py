@@ -1,6 +1,6 @@
 """Типизированные инструменты документа-аналитика в sandbox.
 
-Инструменты получает только субагент `doc_analyst` через `SubAgentSpec.tools`.
+Инструменты получает только async-воркер `doc_analyst` через `AsyncSubAgentSpec.tools`.
 Runner исполняется внутри sandbox-контейнера и извлекает текст из PDF, DOCX,
 PPTX, HTML и текстовых форматов (TXT/MD/log/JSON/YAML/код), а также ищет
 фрагменты с локаторами (`page N`, `line N`, `paragraph N`, `slide N`).
@@ -15,9 +15,11 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 from src.bootstrap.tools.sandbox_runner import (
+    WorkspacePaths,
     _ExecBackend,
     invoke_runner,
-    normalize_workspace_path as _normalize_workspace_path,
+    resolve_tool_path,
+    resolve_workspace_paths,
     untrusted_envelope,
 )
 from src.bootstrap.tools.tool_envelope import fail_envelope
@@ -37,7 +39,7 @@ _MAX_PATH_CHARS = 260
 _MAX_INFLATED_BYTES = 20 * 1024 * 1024
 _MAX_PDF_STREAMS = 256
 _MAX_PDF_PAGES = 20
-_MAX_PDF_CHARS = 200_000
+_MAX_PDF_LITERAL_CHARS = 200_000
 
 
 class ExtractDocumentArgs(BaseModel):
@@ -67,6 +69,7 @@ class SearchDocumentArgs(BaseModel):
 _DOC_RUNNER_TEMPLATE = r"""
 import base64
 import json
+import posixpath
 import re
 import sys
 import zipfile
@@ -101,20 +104,31 @@ def emit(ok, data=None, error_code="", message=""):
     print(MARKER + json.dumps(payload, ensure_ascii=False, default=str))
 
 
+def _has_parent_reference(text):
+    return ".." in text.replace("\\", "/").split("/")
+
+
+def _within_root(resolved, root):
+    return resolved == root or root in resolved.parents
+
+
 def _resolve_path(raw, workspace):
     text = str(raw or "").strip()
-    if not text or "\x00" in text:
+    if not text or "\x00" in text or "\\" in text or _has_parent_reference(text):
         raise ToolError("invalid_argument", "путь не задан или некорректен")
     root = Path(str(workspace or "/workspace")).resolve()
     candidate = Path(text)
     if not candidate.is_absolute():
         candidate = root / candidate
+    normalized = Path(posixpath.normpath(str(candidate)))
+    if not _within_root(normalized, root):
+        raise ToolError("invalid_argument", "чтение разрешено только внутри разрешённого каталога")
     try:
-        resolved = candidate.resolve(strict=False)
-    except OSError as exc:
-        raise ToolError("invalid_argument", "некорректный путь") from exc
-    if root not in resolved.parents:
-        raise ToolError("invalid_argument", "чтение разрешено только внутри /workspace")
+        resolved = normalized.resolve(strict=True)
+    except (FileNotFoundError, OSError) as exc:
+        raise ToolError("not_found", "файл не найден") from exc
+    if not _within_root(resolved, root):
+        raise ToolError("invalid_argument", "чтение разрешено только внутри разрешённого каталога")
     if not resolved.is_file():
         raise ToolError("not_found", "файл не найден")
     if resolved.stat().st_size > MAX_INPUT_BYTES:
@@ -429,26 +443,29 @@ def _build_doc_runner_script(
 
 
 #: Скрипт исполняется внутри sandbox и не может импортировать `src`, поэтому
-#: пределы вшиваются в шаблон при сборке строки.
+#: пределы вшиваются локальными константами при сборке строки.
 _DOC_RUNNER_SCRIPT = _build_doc_runner_script(
     max_inflated_bytes=_MAX_INFLATED_BYTES,
     max_pdf_streams=_MAX_PDF_STREAMS,
     max_pdf_pages=_MAX_PDF_PAGES,
-    max_pdf_chars=_MAX_PDF_CHARS,
+    max_pdf_chars=_MAX_PDF_LITERAL_CHARS,
 )
 
 
 async def _run_doc_op(
     backend: _ExecBackend,
     *,
-    workspace_dir: str,
+    paths: WorkspacePaths,
     timeout_sec: int,
     op: str,
     args: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     data, error = await invoke_runner(
         backend,
-        workspace_dir=workspace_dir,
+        workspace_dir=paths.cwd,
+        read_root=paths.read_root,
+        write_root=paths.write_root,
+        ensure_cwd=paths.scoped and paths.cwd != paths.read_root,
         timeout_sec=timeout_sec,
         script=_DOC_RUNNER_SCRIPT,
         marker=_DOC_RESULT_MARKER,
@@ -483,13 +500,14 @@ def build_doc_analyst_tools(
     ) -> dict[str, Any]:
         """Извлечь текст из PDF/DOCX/PPTX/HTML или текстового файла в /workspace."""
         try:
-            normalized = _normalize_workspace_path(path, root)
+            paths = resolve_workspace_paths(root)
+            normalized = resolve_tool_path(path, paths)
         except ValueError as exc:
             _log.debug('doc-инструмент отклонил путь', extra={'error_type': type(exc).__name__})
             return fail_envelope('invalid_argument', str(exc), impact='low')
         data, error = await _run_doc_op(
             backend,
-            workspace_dir=root,
+            paths=paths,
             timeout_sec=effective_timeout,
             op='extract',
             args={
@@ -509,13 +527,14 @@ def build_doc_analyst_tools(
     ) -> dict[str, Any]:
         """Найти фрагменты документа по строке без учёта регистра с локаторами."""
         try:
-            normalized = _normalize_workspace_path(path, root)
+            paths = resolve_workspace_paths(root)
+            normalized = resolve_tool_path(path, paths)
         except ValueError as exc:
             _log.debug('doc-инструмент отклонил путь', extra={'error_type': type(exc).__name__})
             return fail_envelope('invalid_argument', str(exc), impact='low')
         data, error = await _run_doc_op(
             backend,
-            workspace_dir=root,
+            paths=paths,
             timeout_sec=effective_timeout,
             op='search',
             args={

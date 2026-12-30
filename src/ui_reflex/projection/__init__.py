@@ -12,6 +12,17 @@ read-модели рабочей области, `types` — общие стру
 from __future__ import annotations
 
 from src.application.tool_events import MAX_ARGS_PREVIEW, MAX_RESULT_PREVIEW
+from src.ui_reflex.projection.background_tasks import (
+    BACKGROUND_TASK_STATUS_KEYS,
+    BACKGROUND_TASK_STATUS_TONES,
+    background_task_row,
+    background_task_status_label,
+    background_task_status_tone,
+    background_tasks_key,
+    background_tasks_state_key,
+    subagent_task_agent_label,
+    subagent_task_error_label,
+)
 from src.ui_reflex.projection.chat import (
     ACTIVITY_LIMIT,
     MAX_CARD_TEXT,
@@ -48,6 +59,8 @@ from src.ui_reflex.projection.workspace import (
 
 __all__ = [
     'ACTIVITY_LIMIT',
+    'BACKGROUND_TASK_STATUS_KEYS',
+    'BACKGROUND_TASK_STATUS_TONES',
     'MAX_ARGS_PREVIEW',
     'MAX_CARD_TEXT',
     'MAX_RESULT_PREVIEW',
@@ -58,6 +71,11 @@ __all__ = [
     'SubagentCardView',
     'activity_group_from_events',
     'approval_view',
+    'background_task_row',
+    'background_task_status_label',
+    'background_task_status_tone',
+    'background_tasks_key',
+    'background_tasks_state_key',
     'decision_history_view',
     'iso_moment_value',
     'mcp_server_view',
@@ -76,6 +94,8 @@ __all__ = [
     'skill_proposal_diff_rows',
     'skill_proposal_row',
     'skill_schedule_row',
+    'subagent_task_agent_label',
+    'subagent_task_error_label',
     'terminal_notice',
     'terminal_restore_notice',
 ]

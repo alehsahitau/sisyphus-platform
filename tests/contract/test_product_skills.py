@@ -111,9 +111,6 @@ def test_library_layout_matches_declared_sources() -> None:
 
 def test_skill_mentions_only_tools_available_to_loading_agents() -> None:
     """Скилл не обещает инструмент вне bundle загрузившего его агента."""
-    subagent_tasks = {
-        spec.name: {f'task_{sub.name}' for sub in spec.capabilities.subagents} for spec in DEFAULT_PRODUCT_SPECS
-    }
     skills_by_agent: dict[str, list[tuple[str, str, str]]] = {name: [] for name in AGENT_SKILL_SOURCES}
     for source_dir, skill_name, content in _skill_files():
         for agent, sources in AGENT_SKILL_SOURCES.items():
@@ -123,7 +120,7 @@ def test_skill_mentions_only_tools_available_to_loading_agents() -> None:
 
     for agent, loaded in skills_by_agent.items():
         assert loaded, f'{agent}: источники не указывают ни на один скилл'
-        allowed = _bundle_tools(agent) | _BUILTIN_TOOLS | subagent_tasks[agent]
+        allowed = _bundle_tools(agent) | _BUILTIN_TOOLS
         for source_dir, skill_name, content in loaded:
             mentioned = {token for token in _BACKTICK_TOKEN.findall(content) if token in known}
             missing = mentioned - allowed
