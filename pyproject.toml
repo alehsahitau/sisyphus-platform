@@ -1,6 +1,6 @@
 [project]
 name = "sisyphus-platform"
-version = "0.2.0"
+version = "0.3.0"
 description = "Agentic workspace на Reflex + DeepAgents: durable runs, HITL-подтверждения, память, цели и MCP"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
@@ -44,6 +44,8 @@ dependencies = [
     # Прямой импорт `dotenv_values` в `src/infrastructure/config/env.py`.
     "python-dotenv>=1.2.4",
     "playwright>=1.66.1",
+    # `rx.plotly.cartesian` требует Python-пакет plotly (`plotly.io.templates` в `create()`).
+    "plotly>=7.3.0",
     "reflex==0.12.1",
     # ASGI-примитивы импортируются напрямую в `src/ui_reflex/{api,auth,runtime}`;
     # это прямая зависимость адаптера, а не транзитивная через Reflex.

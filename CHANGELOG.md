@@ -3,6 +3,50 @@
 Формат: записи о синках с живым Sisyphus и заметные изменения базы.
 Источник провенанса — [ADR-0001](docs/adr/0001-engine-extraction.md).
 
+## 2026-12-30 — Синк с Sisyphus `051bae45..1d809df4` (PR #15–#17), релиз `0.3.0`
+
+- Версия платформы поднята до `0.3.0` (тег `v0.3.0`).
+- Движок синхронизирован со срезом
+  `051bae4503ab51624fdb4b5a52dcf6d3f8447073..1d809df42a46aa75a1d6b95e8804b76870b9048a`
+  (PR #15 `feat/chat-agent-steps`, PR #16 `fix/quick-wins`, PR #17
+  `feat/durable-async-subagents`; локальное дерево `e9533f2c` совпадает с
+  `origin/main`). Продуктовые домены/экраны/тесты/доки источника (31 путь)
+  не переносились; в `sync_rules.toml` добавлены исключения для Artifact
+  Canvas/резюме-контекста, lifecycle-проверок артефактов и исторических
+  материалов, адаптации под платформу и термины `artifact_refs` в лексиконе.
+- Durable async subagents: `AsyncSubAgentSpec`/порт задач, middleware
+  доставки исходов, домен и use cases фоновых задач, PostgreSQL-хранилище
+  (`app.subagent_tasks`, `app.subagent_task_inputs`, миграция
+  `357_subagent_tasks`), sandbox hardening/task scope/readiness, квоты,
+  aging и учёт usage, уведомления `subagent_task_ready`, API/UI фоновых
+  задач, SSE-поток запуска; синхронное делегирование и его тесты удалены.
+- Compaction/контекст: ручное сжатие `/compact [focus]`, снимок контекста,
+  usage ledger, инспектор контекста во вкладке «Параметры»; сохранены три
+  вкладки инспектора и RU `plan_progress`.
+- HITL/автономия/MCP: generic pre-action review с изолированным ревьюером
+  (без CV-ревьюера), fail-closed учёт риска MCP в `evidence.risk`, ссылки на
+  большие read-only MCP-ответы (`read_mcp_result_slice`), сохранение входов
+  и `secret_refs` запуска до терминала; memory-only citations сохранены.
+- UI/UX: редизайн шагов активности с безопасными превью и выборкой 3 из 12,
+  вложения черновика (generic-экстрактор TXT/MD/CSV/PDF/DOCX, лимиты и
+  санитизация, `FEATURES_COMPOSER_ATTACH=on`), Plotly-графики из fenced
+  блоков, автоматизации/расписания/webhook-триггеры в настройках, обзор
+  исследований и запланированных запусков на «Сегодня», честные подписи
+  поддержки/запусков; платформенный нейтральный `context_ref` сохранён.
+- Платформенные контракты сохранены: 10 CI jobs, Python 3.14.10, coverage
+  floors, `module_size ≤1000`, порядок restore-drill, три вкладки
+  инспектора, memory-only citations, агенты `assistant`/
+  `support_assistant`/`research_assistant` и `platform.*`; обновлены
+  `AGENTS.md`, `docs/arch/**`, `docs/user/**`, `docs/plans/**`,
+  `docs/reference/events.md`, реестр `docs/README.md`; миграция 357
+  согласована с `db/catalog.toml`, `account_data_registry` и seed
+  account-data теста.
+- Гейты: `make check` (8500 passed, coverage 84.29%), интеграционные тесты
+  на свежей PostgreSQL (285 passed), `make test-ui` (58 E2E + browser-unit),
+  `make audit` (deps/OSV/SBOM), `domain_trace --check` и
+  `db_catalog --check` — зелёные; визуальные baseline пересняты на
+  платформенном UI.
+
 ## 2026-12-28 — Синк с Sisyphus `7d9ff73d..051bae45` (19 коммитов), релиз `0.2.0`
 
 - Версия платформы поднята до `0.2.0` (тег `v0.2.0`).
